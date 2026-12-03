@@ -49,7 +49,9 @@ class AuthFromConfigError(ValueError):
     """
 
 
-def resolve_auth_from_config(auth: Any, settings: Settings | None = None) -> Any:
+def resolve_auth_from_config(
+    auth: Any, settings: Settings | None = None, target_url: str | None = None
+) -> Any:
     """Turn a ``from_config`` reference into the named backend config value.
 
     Returns *auth* unchanged when it carries no reference, so every write path
@@ -71,8 +73,26 @@ def resolve_auth_from_config(auth: Any, settings: Settings | None = None) -> Any
         )
     if not key:
         raise AuthFromConfigError("auth.from_config must name a config key")
-    available = (settings or get_settings()).get_forwardable_config()
+    settings = settings or get_settings()
+    available = settings.get_forwardable_config()
     if key not in available:
         raise AuthFromConfigError(f"config key '{key}' is not set on this backend")
+    # A backend secret only goes to the hosts it is bound to: otherwise any
+    # data source author could point base_url at their own server and receive
+    # e.g. an LLM provider key (Nov 2026 incident hardening).
+    hosts = (settings.secret_host_bindings or {}).get(key) or []
+    if not hosts:
+        raise AuthFromConfigError(
+            f"config key '{key}' is not bound to any host; an operator must add it "
+            "to SECRET_HOST_BINDINGS before a data source can use it"
+        )
+    from app.infrastructure.net.egress import host_matches
+    from app.infrastructure.net.secret_binding import url_host
+    target_host = url_host(target_url)
+    if not target_host or not host_matches(target_host, hosts):
+        raise AuthFromConfigError(
+            f"config key '{key}' may only be sent to {', '.join(hosts)}, "
+            f"not to {target_host or 'an unknown host'}"
+        )
     resolved[fields[0]] = available[key]
     return resolved

@@ -50,3 +50,21 @@ def _fake_container(registry: YamlGraphRegistry) -> ApplicationContainer:
 @pytest.fixture
 def fake_llm():
     return _fake_llm()
+
+
+# Keys the from_config tests resolve, bound to the hosts those tests use
+# (SECRET_HOST_BINDINGS — app.infrastructure.auth.config_secrets).
+_TEST_SECRET_HOST_BINDINGS = {
+    key: ["api.github.com", "api.example", "api.test"]
+    for key in ("CRM_SERVICE_TOKEN", "JIRA_API_TOKEN", "ROTATED_TOKEN", "SPEC_TOKEN")
+}
+
+
+@pytest.fixture(autouse=True)
+def _secret_host_bindings(monkeypatch):
+    import json as _json
+
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("SECRET_HOST_BINDINGS", _json.dumps(_TEST_SECRET_HOST_BINDINGS))
+    monkeypatch.setattr(get_settings(), "secret_host_bindings", dict(_TEST_SECRET_HOST_BINDINGS))

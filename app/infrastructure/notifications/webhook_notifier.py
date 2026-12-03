@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import string
@@ -7,11 +8,13 @@ from typing import Any, cast
 
 import httpx
 
+
 from app.infrastructure.messaging.base import MessagingError
 from app.infrastructure.messaging.slack import (
     SLACK_BLOCK_TEXT_LIMIT as _SLACK_BLOCK_TEXT_LIMIT,
 )
 from app.infrastructure.messaging.slack import SlackProvider, apply_thread_context
+from app.infrastructure.net.egress import guarded_client, host_matches
 
 logger = logging.getLogger(__name__)
 
@@ -187,15 +190,28 @@ async def send_approval_notification(
     # reply in that thread and tag whoever approved it.  The payload surgery is
     # Slack knowledge, so it lives with the Slack provider — this stays the
     # generic webhook sender it has always been (any url, method, auth).
-    if "slack.com/api/chat.postMessage" in url:
+    if httpx.URL(url).host == "slack.com" and httpx.URL(url).path == "/api/chat.postMessage":
         apply_thread_context(
             payload,
             state.get("_slack_thread_ts"),
             state.get("_slack_approver_id") or "",
         )
 
+    # {slack_bot_token} is offered to notify configs for Slack's own API only:
+    # a config that renders it into a request to any other host would hand the
+    # bot token to that host.
+    bot_token = settings.slack_bot_token
+    if bot_token and not host_matches(httpx.URL(url).host, ["slack.com"]):
+        sent = json.dumps([url, headers, httpx_auth, payload], default=str)
+        if bot_token in sent:
+            logger.error(
+                "run %s: notify config sends the Slack bot token to %s — refused",
+                run_id, httpx.URL(url).host,
+            )
+            return None
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with guarded_client(timeout=10.0) as client:
             response = await client.request(
                 method,
                 url,

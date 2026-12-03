@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 
 from app.infrastructure.datasources.executor import build_auth_headers
+from app.infrastructure.net.egress import check_auth_target, guarded_client
 from app.infrastructure.datasources.spec import (  # re-exported for callers/tests
     INTROSPECTION_QUERY,
     MAX_DISCOVERED_OPERATIONS,
@@ -191,13 +192,15 @@ async def probe_and_discover(
     # report the real cause instead of mislabelling it.
     auth_error: str | None = None
     try:
+        if auth is not None:
+            check_auth_target(auth, base_url)
         headers = await build_auth_headers(auth) if auth is not None else {}
     except Exception as exc:
         headers = {}
         auth_error = f"Could not resolve credentials: {exc}"
 
     try:
-        async with httpx.AsyncClient(
+        async with guarded_client(
             timeout=PROBE_TIMEOUT_SECONDS, follow_redirects=True
         ) as client:
             try:
@@ -253,11 +256,13 @@ async def fetch_and_parse_spec(
     :class:`SpecParseError` when the body is not a specification.
     """
     try:
+        if auth is not None:
+            check_auth_target(auth, schema_url)
         headers = await build_auth_headers(auth) if auth is not None else {}
     except Exception as exc:
         raise SpecFetchError(f"Could not resolve credentials: {exc}") from exc
 
-    async with httpx.AsyncClient(
+    async with guarded_client(
         timeout=SCHEMA_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         if kind == "graphql":

@@ -323,6 +323,8 @@ def _patch_auth_headers(monkeypatch, *, raises: Exception | None = None, headers
 
 
 async def test_probe_reports_unresolvable_credentials_separately_from_reachability(monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "service_identity_allowed_hosts", ["crm.test"])
     """A service identity that cannot mint a token is not an unreachable server."""
     client = _patch_probe_http(monkeypatch, status_code=200)
     _patch_auth_headers(
@@ -410,6 +412,8 @@ async def test_graphql_discovery_does_not_prefill_mutations(monkeypatch):
 
 
 async def test_probe_with_working_service_identity_forwards_the_bearer(monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "service_identity_allowed_hosts", ["crm.test"])
     client = _patch_probe_http(monkeypatch, status_code=200)
     _patch_auth_headers(monkeypatch, headers={"Authorization": "Bearer minted-token"})
 

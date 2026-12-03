@@ -122,8 +122,8 @@ EXPECTED_TOOL_PERMISSIONS: dict[str, Permission] = {
     # data sources
     "list_datasources": Permission.READ,
     "get_datasource": Permission.READ,
-    "create_datasource": Permission.WRITE,
-    "update_datasource": Permission.WRITE,
+    "create_datasource": Permission.ADMIN,
+    "update_datasource": Permission.ADMIN,
     "delete_datasource": Permission.DELETE,
     "create_pubsub_datasource": Permission.WRITE,
     "list_pubsub_subscriptions": Permission.READ,
@@ -171,8 +171,8 @@ EXPECTED_TOOL_PERMISSIONS: dict[str, Permission] = {
     # Fetches an arbitrary remote URL with optional credentials, so it is a
     # WRITE-tier action even though it only returns a description of a spec.
     "import_datasource_schema": Permission.WRITE,
-    "create_datasource_from_schema": Permission.WRITE,
-    "add_datasource_operations_from_schema": Permission.WRITE,
+    "create_datasource_from_schema": Permission.ADMIN,
+    "add_datasource_operations_from_schema": Permission.ADMIN,
     # run control — gated inside app.application.run_control, which raises
     # RunControlError(403) instead of returning a refusal string.
     "terminate_run": Permission.WRITE,

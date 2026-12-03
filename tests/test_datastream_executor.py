@@ -78,7 +78,7 @@ def patched_client(monkeypatch):
         real = httpx.AsyncClient
 
         def factory(**kwargs):
-            return real(transport=_transport(report_total), **kwargs)
+            return real(**{**kwargs, "transport": _transport(report_total)})
 
         monkeypatch.setattr(mod.httpx, "AsyncClient", factory)
 
@@ -361,7 +361,7 @@ async def test_a_failed_fetch_leaves_no_orphan_stream_file(patched_client, store
         )
 
     real = httpx.AsyncClient
-    mod.httpx.AsyncClient = lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+    mod.httpx.AsyncClient = lambda **kw: real(**{**kw, "transport": httpx.MockTransport(handler)})
     try:
         with pytest.raises(httpx.HTTPStatusError):
             await DataSourceExecutor(stream_store=store).execute(
@@ -462,7 +462,7 @@ def fanout_client(monkeypatch):
     real = httpx.AsyncClient
     monkeypatch.setattr(
         mod.httpx, "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+        lambda **kw: real(**{**kw, "transport": httpx.MockTransport(handler)}),
     )
     return seen
 

@@ -46,7 +46,7 @@ def _install(monkeypatch, handler):
     real = httpx.AsyncClient
     monkeypatch.setattr(
         mod.httpx, "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+        lambda **kw: real(**{**kw, "transport": httpx.MockTransport(handler)}),
     )
 
 

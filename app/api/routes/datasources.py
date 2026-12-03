@@ -247,7 +247,26 @@ def _redact_secrets(payload: dict[str, Any]) -> dict[str, Any]:
         for field in _SECRET_FIELDS.get(auth.get("type", ""), ()):
             if field in auth:
                 auth[field] = REDACTED_SECRET
+        if auth.get("bound_host") is None:
+            auth.pop("bound_host", None)
     return payload
+
+
+def _require_admin(request: Request) -> None:
+    """Data source definitions need ADMIN to create or change.
+
+    A data source names a URL and the credential the backend sends there; the
+    Nov 2026 attacker used one to read the backend's token. Same convention as
+    the workflow sandbox gate: no middleware (OAuth off, direct test client)
+    means full permissions.
+    """
+    from app.infrastructure.auth.authorization import Permission
+    permissions = getattr(request.state, "permissions", None)
+    if permissions is not None and Permission.ADMIN not in permissions:
+        raise HTTPException(
+            status_code=403,
+            detail="Creating or changing a data source requires admin permission.",
+        )
 
 
 def _merge_auth_secrets(incoming: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
@@ -259,13 +278,17 @@ def _merge_auth_secrets(incoming: dict[str, Any], existing: dict[str, Any]) -> d
     existing_auth = existing.get("auth")
     if not isinstance(existing_auth, dict) or incoming.get("type") != existing_auth.get("type"):
         return incoming
+    incoming.pop("bound_host", None)  # never the caller's to choose
     for field in _SECRET_FIELDS.get(incoming.get("type", ""), ()):
         if incoming.get(field) == REDACTED_SECRET and field in existing_auth:
             incoming[field] = existing_auth[field]
+            # A stored secret keeps the host it was entered for (see
+            # app.infrastructure.net.secret_binding).
+            incoming["bound_host"] = existing_auth.get("bound_host")
     return incoming
 
 
-def _resolve_auth_from_config(auth: Any, settings: Settings) -> Any:
+def _resolve_auth_from_config(auth: Any, settings: Settings, target_url: str | None) -> Any:
     """Resolve a ``from_config`` reference, reporting failure as a 422.
 
     Callers that must not handle a secret themselves may send, in place of the
@@ -278,7 +301,7 @@ def _resolve_auth_from_config(auth: Any, settings: Settings) -> Any:
     failure is reported differs.
     """
     try:
-        return resolve_auth_from_config(auth, settings)
+        return resolve_auth_from_config(auth, settings, target_url)
     except AuthFromConfigError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -448,6 +471,7 @@ async def list_datasources(
 @router.post("", status_code=201)
 async def create_datasource(
     body: CreateDataSourceRequest,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     """Register a new data source definition.
@@ -455,6 +479,7 @@ async def create_datasource(
     Auth secrets must be real values (the redaction placeholder is rejected);
     the response echoes the definition with secrets redacted.
     """
+    _require_admin(request)
     _require_backend(container)
     assert container.data_source_backend is not None
 
@@ -464,7 +489,7 @@ async def create_datasource(
 
     payload = body.model_dump(exclude_none=True)
     if payload.get("auth") is not None:
-        payload["auth"] = _resolve_auth_from_config(payload["auth"], container.settings)
+        payload["auth"] = _resolve_auth_from_config(payload["auth"], container.settings, payload.get("base_url"))
     _reject_placeholder_secrets(payload.get("auth"))
     _reject_foreign_google_subject(payload.get("auth"), container.settings)
     defn = _build_definition(payload)
@@ -494,7 +519,7 @@ async def probe_datasource(
     """
     auth_model = None
     if body.auth is not None:
-        auth = _resolve_auth_from_config(body.auth, settings)
+        auth = _resolve_auth_from_config(body.auth, settings, body.base_url)
         try:
             auth_model = _AUTH_ADAPTER.validate_python(auth)
         except ValidationError as exc:
@@ -606,7 +631,7 @@ async def fetch_datasource_schema(
     """
     auth_model = None
     if body.auth is not None:
-        auth = _resolve_auth_from_config(body.auth, settings)
+        auth = _resolve_auth_from_config(body.auth, settings, body.schema_url)
         try:
             auth_model = _AUTH_ADAPTER.validate_python(auth)
         except ValidationError as exc:
@@ -662,7 +687,7 @@ async def try_datasource_operation(
     size-capped ``api_output`` sample plus a meta-LLM ``suggested_mapping``
     (JMESPath), or ``status: error`` with detail when the call fails.
     """
-    auth = _resolve_auth_from_config(body.auth, container.settings)
+    auth = _resolve_auth_from_config(body.auth, container.settings, body.base_url)
     if body.source_id and container.data_source_backend is not None:
         stored = await container.data_source_backend.get(body.source_id)
         if stored is not None:
@@ -819,6 +844,7 @@ async def get_datasource(
 async def update_datasource(
     source_id: str,
     body: UpdateDataSourceRequest,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     """Update an existing data source definition (omitted fields are preserved).
@@ -827,6 +853,7 @@ async def update_datasource(
     value (same auth type only); an omitted auth block keeps the stored auth
     entirely.  The response redacts secrets.
     """
+    _require_admin(request)
     _require_backend(container)
     assert container.data_source_backend is not None
 
@@ -837,7 +864,10 @@ async def update_datasource(
     existing_payload = existing.model_dump(mode="json")
     incoming = body.model_dump(exclude_none=True)
     if isinstance(incoming.get("auth"), dict):
-        incoming["auth"] = _resolve_auth_from_config(incoming["auth"], container.settings)
+        incoming["auth"] = _resolve_auth_from_config(
+            incoming["auth"], container.settings,
+            incoming.get("base_url") or existing_payload.get("base_url"),
+        )
         incoming["auth"] = _merge_auth_secrets(incoming["auth"], existing_payload)
         _reject_placeholder_secrets(incoming["auth"])
         _reject_foreign_google_subject(incoming["auth"], container.settings)
