@@ -29,6 +29,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests.integration.conftest import build_int_client, make_mock_llm
 
+
+@pytest.fixture(autouse=True)
+def _allow_localhost_notify(monkeypatch):
+    """The notify step targets an unreachable localhost port on purpose (a
+    connection error the run survives); the egress guard would otherwise
+    refuse localhost before any connection is attempted."""
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "egress_allowed_internal_hosts", ["localhost"])
+
 # Derives the routing boolean from the reviewer's prose. Runs in-process
 # (sandbox: false) so the test does not need a sandbox runtime.
 _GATE_CODE = 'output = "lgtm" in (state.get("feedback") or "").lower()'

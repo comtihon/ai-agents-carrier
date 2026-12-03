@@ -221,6 +221,16 @@ _SYSTEM_ONLY_ALIASES = {
     # /mcp/brain with a scoped grant; forwarding this key would hand them
     # unscoped read/write access to the whole company memory.
     "GBRAIN_API_KEY",
+    # The backend's own access keys and signing material. Whoever holds one
+    # of these controls carrier itself, so no agent, data source or step may
+    # ever receive it (Nov 2026 incident hardening).
+    "MANAGEMENT_MCP_API_KEY",
+    "MCP_DATASOURCES_API_KEY",
+    "DATASOURCE_GRANT_SIGNING_KEY",
+    "BRAIN_GRANT_SIGNING_KEY",
+    "SERVICE_AUTH_PRIVATE_KEY",
+    "SERVICE_AUTH_CLIENT_SECRET",
+    "GOOGLE_APPLICATION_CREDENTIALS_JSON",
 }
 
 # Suffixes that identify credential/secret fields worth forwarding to agents.
@@ -315,6 +325,33 @@ class Settings(BaseSettings):
     # globs, matched against the full projects/<p>/topics/<t> path and the
     # short topic name. Empty (default) disables publishing altogether.
     pubsub_publish_allowed_topics: str = Field(default="", alias="PUBSUB_PUBLISH_ALLOWED_TOPICS")
+
+    # --- Egress policy (see app.infrastructure.net.egress) ---
+    # Hosts a data source / http_call may reach although they resolve to a
+    # private address, e.g. '["rc-auto-automate.default.svc.cluster.local"]'.
+    # Subdomains match. Link-local and metadata targets stay blocked regardless.
+    egress_allowed_internal_hosts: list[str] = Field(
+        default_factory=list, alias="EGRESS_ALLOWED_INTERNAL_HOSTS"
+    )
+    # Hosts the backend's own service-identity token may be sent to
+    # (http_call ``auth: service_identity`` and data sources with
+    # ``type: service_identity``). Subdomains match.
+    service_identity_allowed_hosts: list[str] = Field(
+        default_factory=list, alias="SERVICE_IDENTITY_ALLOWED_HOSTS"
+    )
+    # Which hosts a ``from_config`` secret may be stored against, e.g.
+    # '{"LEXOFFICE_API_KEY": ["api.lexoffice.io"]}'. A key that is not listed
+    # cannot be used through from_config at all.
+    secret_host_bindings: dict[str, list[str]] = Field(
+        default_factory=dict, alias="SECRET_HOST_BINDINGS"
+    )
+    # Backend credentials forwarded to every agent step besides the LLM
+    # integration keys. Empty by default: tools carry their own secrets
+    # (AGENT_TOOLS), anything else must be listed here deliberately. Also the
+    # only keys a step's env_vars may take ``from_config``.
+    agent_forwarded_config_keys: list[str] = Field(
+        default_factory=list, alias="AGENT_FORWARDED_CONFIG_KEYS"
+    )
 
     # --- OAuth ---
     oauth_enabled: bool = Field(default=False, alias="OAUTH_ENABLED")
@@ -820,6 +857,40 @@ class Settings(BaseSettings):
         auth wrappers read as "no usable key" and fail closed on.
         """
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator(
+        "egress_allowed_internal_hosts",
+        "service_identity_allowed_hosts",
+        "agent_forwarded_config_keys",
+        mode="before",
+    )
+    @classmethod
+    def _parse_str_list(cls, value: Any) -> list[str]:
+        """Accept a JSON array or a comma-separated string."""
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+            else:
+                value = text.split(",")
+        return [str(v).strip() for v in value if str(v).strip()]
+
+    @field_validator("secret_host_bindings", mode="before")
+    @classmethod
+    def _parse_secret_bindings(cls, value: Any) -> dict[str, list[str]]:
+        """``{"KEY": ["host", ...]}`` as JSON; a bare string host becomes a list."""
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            value = json.loads(value)
+        if not isinstance(value, dict):
+            raise ValueError("SECRET_HOST_BINDINGS must be a JSON object")
+        return {
+            str(k): ([v] if isinstance(v, str) else [str(h) for h in v])
+            for k, v in value.items()
+        }
 
     @field_validator("gbrain_write_prefixes_allowed", mode="before")
     @classmethod

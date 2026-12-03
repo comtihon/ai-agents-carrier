@@ -36,18 +36,30 @@ from app.domain.models.sheet_binding import SheetBinding
 class BearerAuth(BaseModel):
     type: Literal["bearer"] = "bearer"
     token: str
+    # Host the secret was entered for (set by the backend on save, never by
+    # the caller). The executor refuses to send the secret anywhere else, so
+    # changing base_url requires entering the credential again.
+    bound_host: str | None = None
 
 
 class BasicAuth(BaseModel):
     type: Literal["basic"] = "basic"
     username: str
     password: str
+    # Host the secret was entered for (set by the backend on save, never by
+    # the caller). The executor refuses to send the secret anywhere else, so
+    # changing base_url requires entering the credential again.
+    bound_host: str | None = None
 
 
 class HeaderAuth(BaseModel):
     type: Literal["header"] = "header"
     header_name: str
     value: str
+    # Host the secret was entered for (set by the backend on save, never by
+    # the caller). The executor refuses to send the secret anywhere else, so
+    # changing base_url requires entering the credential again.
+    bound_host: str | None = None
 
 
 class NoAuth(BaseModel):

@@ -159,10 +159,33 @@ def test_unresolvable_env_entry_is_dropped(monkeypatch):
     assert env["TRACKER_TOKEN"] == "tracker-secret"
 
 
-def test_non_tool_credentials_always_forwarded():
-    cfg = _cfg([])  # no tools at all — unrelated creds still go out
+def test_only_llm_keys_forwarded_by_default():
+    settings = Settings(
+        AGENT_TOOLS=json.dumps(REGISTRY),
+        MCP_INTEGRATIONS=json.dumps(MCP_REGISTRY),
+        LLM_INTEGRATIONS=json.dumps([{"name": "anthropic", "api_key_env": "ANTHROPIC_API_KEY", "base_url": "https://api.anthropic.com", "default_model": "claude-sonnet-5-5"}]),
+    )
+    agent_def = AgentDefinition(id="a", name="A", default_runtime="docker", addons=[])
+    cfg = _build_agent_config(agent_def, settings)
     assert cfg["credentials"].get("ANTHROPIC_API_KEY") == "anthropic-secret"
+    assert "HF_TOKEN" not in cfg["credentials"]
+
+
+def test_listed_config_keys_forwarded_but_never_system_keys(monkeypatch):
+    monkeypatch.setenv("MANAGEMENT_MCP_API_KEY", "mgmt-secret")
+    monkeypatch.setenv("MCP_DATASOURCES_API_KEY", "ds-secret")
+    settings = Settings(
+        AGENT_TOOLS=json.dumps(REGISTRY),
+        MCP_INTEGRATIONS=json.dumps(MCP_REGISTRY),
+        AGENT_FORWARDED_CONFIG_KEYS=json.dumps(
+            ["HF_TOKEN", "MANAGEMENT_MCP_API_KEY", "MCP_DATASOURCES_API_KEY"]
+        ),
+    )
+    agent_def = AgentDefinition(id="a", name="A", default_runtime="docker", addons=[])
+    cfg = _build_agent_config(agent_def, settings)
     assert cfg["credentials"].get("HF_TOKEN") == "hf-secret"
+    assert "MANAGEMENT_MCP_API_KEY" not in cfg["credentials"]
+    assert "MCP_DATASOURCES_API_KEY" not in cfg["credentials"]
 
 
 def test_mcp_addon_with_semble_included_in_mcp_servers():

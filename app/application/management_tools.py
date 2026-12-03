@@ -2028,7 +2028,7 @@ def _google_subject_error(auth: Any) -> str | None:
     return check_impersonate_subject(auth)
 
 
-def _resolved_auth(auth: Any) -> tuple[Any, str | None]:
+def _resolved_auth(auth: Any, target_url: str | None) -> tuple[Any, str | None]:
     """Resolve an auth block's ``from_config`` reference, or say why it cannot.
 
     The MCP surface honours ``from_config`` for the same reason the REST one
@@ -2042,7 +2042,7 @@ def _resolved_auth(auth: Any) -> tuple[Any, str | None]:
         resolve_auth_from_config,
     )
     try:
-        return resolve_auth_from_config(auth), None
+        return resolve_auth_from_config(auth, target_url=target_url), None
     except AuthFromConfigError as exc:
         return auth, str(exc)
 
@@ -2861,7 +2861,7 @@ def list_pubsub_subscriptions(deps: ManagementDeps) -> str:
     )
 
 
-@requires(Permission.WRITE)
+@requires(Permission.ADMIN)
 async def create_datasource(
     deps: ManagementDeps,
     source_id: str,
@@ -2893,7 +2893,7 @@ async def create_datasource(
     if subject_error:
         return subject_error
 
-    auth, from_config_error = _resolved_auth(auth)
+    auth, from_config_error = _resolved_auth(auth, base_url)
     if from_config_error:
         return from_config_error
 
@@ -2924,7 +2924,7 @@ async def create_datasource(
     return f"Data source '{source_id}' created with {len(defn.operations)} operation(s)."
 
 
-@requires(Permission.WRITE)
+@requires(Permission.ADMIN)
 async def update_datasource(
     deps: ManagementDeps,
     source_id: str,
@@ -2967,7 +2967,7 @@ async def update_datasource(
         subject_error = _google_subject_error(payload["auth"])
         if subject_error:
             return subject_error
-        payload["auth"], from_config_error = _resolved_auth(payload["auth"])
+        payload["auth"], from_config_error = _resolved_auth(payload["auth"], payload.get("base_url"))
         if from_config_error:
             return from_config_error
     if pubsub_json is not None:
@@ -3003,7 +3003,7 @@ async def update_datasource(
 # document out of the context window and out of the failure modes of
 # transcribing JSON.
 
-def _parse_auth_block(auth_json: str):
+def _parse_auth_block(auth_json: str, target_url: str | None = None):
     """(auth_model, None) or (None, error_str) from a JSON auth block.
 
     Resolves ``from_config`` first, so a schema behind a credential can be
@@ -3018,7 +3018,7 @@ def _parse_auth_block(auth_json: str):
         raw = json.loads(auth_json)
     except json.JSONDecodeError as exc:
         return None, f"Invalid auth_json: {exc}"
-    raw, from_config_error = _resolved_auth(raw)
+    raw, from_config_error = _resolved_auth(raw, target_url)
     if from_config_error:
         return None, from_config_error
     try:
@@ -3034,7 +3034,7 @@ async def _load_spec(schema_url: str, kind: str, auth_json: str):
         SpecParseError,
         fetch_and_parse_spec,
     )
-    auth_model, err = _parse_auth_block(auth_json)
+    auth_model, err = _parse_auth_block(auth_json, schema_url)
     if err:
         return None, err
     try:
@@ -3093,7 +3093,7 @@ async def import_datasource_schema(
     return "\n".join(lines)
 
 
-@requires(Permission.WRITE)
+@requires(Permission.ADMIN)
 async def create_datasource_from_schema(
     deps: ManagementDeps,
     source_id: str,
@@ -3135,7 +3135,7 @@ async def create_datasource_from_schema(
     subject_error = _google_subject_error(auth)
     if subject_error:
         return subject_error
-    auth, from_config_error = _resolved_auth(auth)
+    auth, from_config_error = _resolved_auth(auth, resolved_base)
     if from_config_error:
         return from_config_error
 
@@ -3166,7 +3166,7 @@ async def create_datasource_from_schema(
     )
 
 
-@requires(Permission.WRITE)
+@requires(Permission.ADMIN)
 async def add_datasource_operations_from_schema(
     deps: ManagementDeps,
     source_id: str,

@@ -6,6 +6,7 @@ from typing import Any
 
 from app.domain.models.ownership import COMPUTED_FIELDS
 from app.domain.models.data_source_definition import DataSourceDefinition
+from app.infrastructure.net.secret_binding import bind_legacy_doc, bind_on_save
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
         return self._from_doc(doc) if doc else None
 
     async def create(self, definition: DataSourceDefinition) -> DataSourceDefinition:
+        definition = bind_on_save(definition, None)
         definition.touch()
         await self._col.replace_one(
             {"_id": definition.id},
@@ -66,6 +68,7 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
         return definition
 
     async def update(self, source_id: str, definition: DataSourceDefinition) -> DataSourceDefinition:
+        definition = bind_on_save(definition, await self.get(source_id))
         definition.id = source_id
         definition.touch()
         await self._col.replace_one(
@@ -89,6 +92,6 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
 
     @staticmethod
     def _from_doc(doc: dict[str, Any]) -> DataSourceDefinition:
-        data = dict(doc)
+        data = bind_legacy_doc(dict(doc))
         data["id"] = data.pop("_id")
         return DataSourceDefinition.model_validate(data)

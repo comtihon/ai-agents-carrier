@@ -42,6 +42,9 @@ from app.infrastructure.datasources.bigquery import (
     run_operation as run_bigquery_operation,
 )
 from app.infrastructure.datasources.destructive import DESTRUCTIVE_METHODS
+from app.infrastructure.net.egress import check_auth_target, guarded_client
+from app.infrastructure.net.redact import redact
+from app.infrastructure.net.secret_binding import check_secret_target
 from app.infrastructure.datasources.datastream import NotStreamable, StreamBuilder
 
 logger = logging.getLogger(__name__)
@@ -274,7 +277,7 @@ class DataSourceExecutor:
             self._check_required_params(op_in_closure, params)
 
         memo: dict[str, Any] = {}
-        async with httpx.AsyncClient(timeout=source.timeout_seconds) as client:
+        async with guarded_client(timeout=source.timeout_seconds) as client:
             for level in levels:
                 ops = [source.get_operation(name) for name in level]
                 results = await asyncio.gather(
@@ -405,7 +408,7 @@ class DataSourceExecutor:
             self._check_required_params(op_in_closure, params)
 
         memo: dict[str, Any] = {}
-        async with httpx.AsyncClient(timeout=source.timeout_seconds) as client:
+        async with guarded_client(timeout=source.timeout_seconds) as client:
             for level in levels:
                 ops = [
                     o for name in level
@@ -964,6 +967,10 @@ class DataSourceExecutor:
         bound: dict[str, Any],
         extra: dict[str, Any],
     ) -> Any:
+        # A Google or service-identity token is minted per request: refuse to
+        # mint one for a host it is not meant for.
+        check_auth_target(source.auth, source.base_url)
+        check_secret_target(source.auth, source.base_url)
         auth_headers = await build_auth_headers(source.auth, self._token_provider)
         headers = {**source.default_headers, **auth_headers}
 
@@ -980,7 +987,7 @@ class DataSourceExecutor:
                 headers=headers,
             )
             resp.raise_for_status()
-            return resp.json()
+            return redact(resp.json())
 
         path = self._render_path(op, params, memo, bound)
         base = source.base_url.rstrip("/")
@@ -1043,7 +1050,9 @@ class DataSourceExecutor:
                 headers=headers,
             )
         resp.raise_for_status()
-        return resp.json()
+        # Run state is readable by whoever sees the run: no credential that a
+        # response happens to carry may land there.
+        return redact(resp.json())
 
     # ------------------------------------------------------------------
     # Post-processing

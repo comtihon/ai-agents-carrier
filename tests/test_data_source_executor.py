@@ -445,7 +445,13 @@ class _FakeTokenProvider:
         return {"Authorization": f"Bearer {self.token}"}
 
 
-async def test_service_identity_auth_injects_provider_token(http):
+@pytest.fixture
+def svc_hosts(monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "service_identity_allowed_hosts", ["api.test"])
+
+
+async def test_service_identity_auth_injects_provider_token(http, svc_hosts):
     provider = _FakeTokenProvider()
     source = _source(
         auth={"type": "service_identity"},
@@ -457,7 +463,7 @@ async def test_service_identity_auth_injects_provider_token(http):
     assert provider.calls == 1
 
 
-async def test_service_identity_auth_error_propagates(http):
+async def test_service_identity_auth_error_propagates(http, svc_hosts):
     class FailingProvider:
         async def get_auth_header(self, identity: str | None = None):
             raise RuntimeError("service auth not configured")
@@ -574,7 +580,7 @@ def test_validate_operations_accepts_valid_dag():
     validate_operations(source)  # does not raise
 
 
-async def test_service_identity_auth_forwards_the_named_identity(http):
+async def test_service_identity_auth_forwards_the_named_identity(http, svc_hosts):
     """A source may target a specific identity when several are configured."""
     provider = _FakeTokenProvider()
     source = _source(
@@ -586,7 +592,7 @@ async def test_service_identity_auth_forwards_the_named_identity(http):
     assert provider.identities == ["crm"]
 
 
-async def test_service_identity_auth_without_identity_defers_to_the_default(http):
+async def test_service_identity_auth_without_identity_defers_to_the_default(http, svc_hosts):
     provider = _FakeTokenProvider()
     source = _source(
         auth={"type": "service_identity"},
@@ -970,6 +976,7 @@ async def test_google_auth_sends_the_impersonated_bearer_token(http, monkeypatch
 
     http.handler = lambda call: {"ok": True}
     source = _source(
+        base_url="https://sheets.googleapis.com",
         auth={"type": "google", "scopes": ["https://www.googleapis.com/auth/spreadsheets"]},
         operations=[{"name": "read", "path": "/v4/spreadsheets/x"}],
     )
@@ -1007,6 +1014,7 @@ async def test_google_auth_ignores_a_foreign_impersonate_subject(http, monkeypat
 
     http.handler = lambda call: {"ok": True}
     source = _source(
+        base_url="https://sheets.googleapis.com",
         auth={
             "type": "google",
             "impersonate_subject": "someone-else@example.iam.gserviceaccount.com",
@@ -1040,6 +1048,7 @@ async def test_google_auth_drops_a_scope_outside_the_deployment_allow_list(http,
 
     http.handler = lambda call: {"ok": True}
     source = _source(
+        base_url="https://sheets.googleapis.com",
         auth={
             "type": "google",
             "scopes": [
@@ -1052,3 +1061,33 @@ async def test_google_auth_drops_a_scope_outside_the_deployment_allow_list(http,
     await _executor().execute_value(source, "read", {})
     assert minted == [["https://www.googleapis.com/auth/spreadsheets"]]
     google_token_provider.reset_token_cache()
+
+
+async def test_service_identity_token_refused_for_foreign_host(http, monkeypatch):
+    from app.core.config import get_settings
+    from app.infrastructure.net.egress import EgressBlockedError
+    monkeypatch.setattr(get_settings(), "service_identity_allowed_hosts", ["airteam.cloud"])
+    provider = _FakeTokenProvider()
+    source = _source(
+        auth={"type": "service_identity"},
+        operations=[{"name": "op", "path": "/x"}],
+    )
+    http.handler = lambda call: {}
+    with pytest.raises(EgressBlockedError):
+        await _executor(token_provider=provider).execute_value(source, "op", {})
+    assert provider.calls == 0
+    assert http.calls == []
+
+
+async def test_google_token_refused_for_non_google_host(http, monkeypatch):
+    from app.infrastructure.auth import google_token_provider
+    from app.infrastructure.net.egress import EgressBlockedError
+    minted = []
+    google_token_provider.reset_token_cache()
+    monkeypatch.setattr(google_token_provider, "_mint_token",
+                        lambda subject, scopes: (minted.append(1), ("t", 3600.0))[1])
+    source = _source(auth={"type": "google"}, operations=[{"name": "op", "path": "/x"}])
+    http.handler = lambda call: {}
+    with pytest.raises(EgressBlockedError):
+        await _executor().execute_value(source, "op", {})
+    assert minted == [] and http.calls == []

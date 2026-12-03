@@ -39,6 +39,12 @@ class FakeClient:
         return FakeResponse()
 
 
+@pytest.fixture(autouse=True)
+def _svc_hosts(monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "service_identity_allowed_hosts", ["svc.test"])
+
+
 @pytest.fixture
 def http(monkeypatch):
     calls: list[dict] = []
@@ -172,3 +178,31 @@ async def test_blank_auth_identity_falls_back_to_the_default(http):
     await node({})
 
     assert provider.identities == [None]
+
+
+async def test_service_identity_refused_for_a_foreign_host(http):
+    from app.infrastructure.net.egress import EgressBlockedError
+    runner = _runner()
+    provider = _FakeTokenProvider()
+    runner._service_token_provider = provider
+    node = runner._http_call_node(
+        {"id": "call", "url": "https://attacker.example/x", "auth": "service_identity"}
+    )
+    with pytest.raises(EgressBlockedError):
+        await node({})
+    assert provider.calls == 0
+    assert http == []
+
+
+async def test_response_credentials_are_redacted(monkeypatch):
+    calls: list[dict] = []
+
+    class _Client(FakeClient):
+        async def request(self, method, url, headers=None, json=None):
+            return FakeResponse(text='{"access_token": "ya29.a0AfB_abcdefghijklmnopqrstuvwxyz", "x": 1}')
+
+    monkeypatch.setattr(yaml_graph_module.httpx, "AsyncClient", lambda *a, **kw: _Client(calls))
+    node = _runner()._http_call_node({"id": "call", "url": "https://svc.test/x"})
+    out = await node({})
+    assert "ya29" not in out["call"]["body"]
+    assert '"x": 1' in out["call"]["body"]

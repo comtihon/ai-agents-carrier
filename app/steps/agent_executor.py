@@ -420,9 +420,14 @@ def _build_agent_config(
         key = llm_intg.resolved_api_key()
         if key:
             credentials[llm_intg.resolved_api_key_env()] = key
-    # Also forward standalone API keys set directly (not via LLM_INTEGRATIONS)
-    for key_name, val in settings.get_forwardable_config().items():
-        if key_name not in credentials:
+    # Other backend credentials only when listed in AGENT_FORWARDED_CONFIG_KEYS.
+    # This used to forward every *_API_KEY/_TOKEN/_SECRET env var to every
+    # agent — HubSpot, lexoffice, the management MCP key — i.e. to whatever
+    # machine the agent ran on (Nov 2026 incident hardening).
+    forwardable_config = settings.get_forwardable_config()
+    for key_name in settings.agent_forwarded_config_keys or []:
+        val = forwardable_config.get(key_name)
+        if val and key_name not in credentials:
             credentials[key_name] = val
 
     # --- Tools addon: grants from the AGENT_TOOLS registry ---
@@ -483,7 +488,12 @@ def _build_agent_config(
     # Resolve env_vars from step config
     env_vars: dict[str, str] = {}
     if step:
-        forwardable = settings.get_forwardable_config()
+        # A workflow author picks these, so they are limited to the same
+        # deliberately forwarded keys an agent gets anyway.
+        allowed_keys = set(settings.agent_forwarded_config_keys or [])
+        forwardable = {
+            k: v for k, v in settings.get_forwardable_config().items() if k in allowed_keys
+        }
         for entry in (step.get("env_vars") or []):
             name = entry.get("name", "").strip()
             if not name:
@@ -492,6 +502,12 @@ def _build_agent_config(
                 val = forwardable.get(entry["from_config"])
                 if val:
                     env_vars[name] = val
+                elif entry["from_config"] not in allowed_keys:
+                    logger.warning(
+                        "agent '%s': env_vars %s from_config %s ignored — not in "
+                        "AGENT_FORWARDED_CONFIG_KEYS",
+                        agent_def.id, name, entry["from_config"],
+                    )
             elif "value" in entry:
                 env_vars[name] = str(entry["value"])
 

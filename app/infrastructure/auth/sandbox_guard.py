@@ -153,16 +153,42 @@ def find_admin_only_python_steps(definition: Any) -> dict[str, str]:
     return offending
 
 
+class HttpStepNotPermittedError(SandboxNotPermittedError):
+    """Raised when a caller without ADMIN submits an ``http_call`` step."""
+
+    def __init__(self, step_ids: list[str]) -> None:
+        PermissionError.__init__(
+            self,
+            "http_call steps require admin permission (steps: "
+            + (", ".join(step_ids) or "unknown")
+            + "). An http_call sends a request to a URL the definition chooses, "
+            "optionally with the service's own token; use a data source "
+            "(reviewed once, reusable) or have an administrator submit this workflow.",
+        )
+        self.step_ids = step_ids
+        self.reasons = {sid: "http_call step" for sid in step_ids}
+
+
+def find_http_call_steps(definition: Any) -> list[str]:
+    """Ids of ``http_call`` steps (outbound HTTP to a definition-chosen URL)."""
+    return [_step_id(step) for step in _steps_of(definition) if step.get("type") == "http_call"]
+
+
 def assert_sandbox_allowed(definition: Any, permissions: frozenset[Permission] | set[Permission]) -> None:
     """Raise :class:`SandboxNotPermittedError` unless the caller may submit *definition*.
 
-    Call this on every path that persists a workflow definition.
+    Call this on every path that persists a workflow definition. Besides
+    unsandboxed python, ``http_call`` steps need ADMIN: a step that reaches an
+    arbitrary URL is how the Nov 2026 attacker pulled a token out of carrier.
     """
     if Permission.ADMIN in permissions:
         return
     offending = find_admin_only_python_steps(definition)
     if offending:
         raise SandboxNotPermittedError(list(offending), offending)
+    http_steps = find_http_call_steps(definition)
+    if http_steps:
+        raise HttpStepNotPermittedError(http_steps)
 
 
 # ---------------------------------------------------------------------------

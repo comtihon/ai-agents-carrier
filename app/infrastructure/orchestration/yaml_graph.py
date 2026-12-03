@@ -19,6 +19,8 @@ import httpx
 
 from langchain_core.language_models import BaseChatModel
 from app.domain.models.datastream import as_data_ref, find_data_refs
+from app.infrastructure.net.egress import EgressBlockedError, check_auth_target, guarded_client
+from app.infrastructure.net.redact import redact_text
 from app.infrastructure.notifications.webhook_notifier import send_approval_notification
 
 logger = logging.getLogger(__name__)
@@ -2487,24 +2489,31 @@ class YamlGraphRunner:
                 url = self._render(step.get("url", ""), state)
                 raw_headers = step.get("headers", {})
                 headers = {k: self._render(str(v), state) for k, v in raw_headers.items()}
+                if step.get("auth"):
+                    # The service-identity token only goes to the hosts it is
+                    # meant for, never to whatever URL a definition names.
+                    check_auth_target("service_identity", url)
                 headers = {**await self._auth_headers(step), **headers}
                 raw_body = step.get("body")
                 body = self._render_deep(raw_body, state) if raw_body else None
                 logger.info("[%s] step '%s' url=%s", graph_id, step_id, url)
-                async with httpx.AsyncClient(timeout=60) as client:
+                # Egress policy: no metadata server, no private/internal
+                # targets unless allowlisted (app.infrastructure.net.egress).
+                async with guarded_client(timeout=60) as client:
                     if method in ("GET", "DELETE", "HEAD"):
                         resp = await client.request(method, url, headers=headers)
                     else:
                         resp = await client.request(method, url, headers=headers, json=body)
-                result: dict[str, Any] = {"status": resp.status_code, "body": resp.text}
+                result: dict[str, Any] = {"status": resp.status_code, "body": redact_text(resp.text)}
                 logger.info("[%s] step '%s' finished (status=%d)", graph_id, step_id, resp.status_code)
                 if resp.status_code >= 400 and not step.get("ignore_http_errors"):
                     raise ValueError(
-                        f"HTTP {resp.status_code} from {method} {url}: {resp.text[:500]}"
+                        f"HTTP {resp.status_code} from {method} {url}: {redact_text(resp.text[:500])}"
                     )
                 return {output_key: result}
-            except ValueError:
-                # Re-raise HTTP error responses so the step is marked failed.
+            except (ValueError, EgressBlockedError):
+                # Re-raise HTTP error responses and policy refusals so the step
+                # is marked failed.
                 raise
             except Exception as exc:
                 logger.exception("[%s] step '%s' http_call failed", graph_id, step_id)
