@@ -42,6 +42,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
+from app.api.mcp.audit import AuditedFastMCP
 from app.domain.models.datastream import as_data_ref
 from app.domain.models.data_source_definition import (
     OperationDefinition,
@@ -114,13 +115,16 @@ def grant_tool_names(grant: DatasourceGrant) -> frozenset[str]:
     )
 
 
-class ScopedDatasourcesMCP(FastMCP):
+class ScopedDatasourcesMCP(AuditedFastMCP):
     """FastMCP that answers only for the operations the caller was granted.
 
     ``FastMCP._setup_handlers`` registers ``self.list_tools`` / ``self.call_tool``
     as bound methods, so overriding them here is enough to gate every protocol
     request without touching the tool manager or re-registering per caller.
     """
+
+    audit_server = "datasources"
+
 
     async def list_tools(self):  # type: ignore[override]
         tools = await super().list_tools()
@@ -130,7 +134,7 @@ class ScopedDatasourcesMCP(FastMCP):
         allowed = grant_tool_names(grant)
         return [tool for tool in tools if tool.name in allowed]
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+    async def dispatch_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
         grant = _GRANT.get()
         if grant is not None and name not in grant_tool_names(grant):
             # Refuse before the handler runs, so nothing resolves a data source
@@ -142,7 +146,7 @@ class ScopedDatasourcesMCP(FastMCP):
                 grant.run_id, grant.agent_id, name,
             )
             raise ToolError(f"Operation not granted: {name}")
-        return await super().call_tool(name, arguments)
+        return await super().dispatch_tool(name, arguments)
 
 
 # Host header values FastMCP's DNS-rebinding guard accepts without being told.

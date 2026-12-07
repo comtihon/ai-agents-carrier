@@ -24,6 +24,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from app.api.mcp.audit import AuditedFastMCP
 from app.application import management_tools as core
 from app.application import run_control
 from app.application.management_tools import _spawn_background, deps_from_container
@@ -69,7 +70,7 @@ def _transport_security(
 
 def build_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:
     """Create the (stateless) FastMCP server instance for platform management."""
-    return FastMCP(
+    mcp = AuditedFastMCP(
         "management",
         instructions=(
             "Manage this workflow automation platform: list/create/update/delete "
@@ -89,6 +90,8 @@ def build_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:
         streamable_http_path=STREAMABLE_HTTP_PATH,
         transport_security=_transport_security(allowed_hosts),
     )
+    mcp.audit_server = "management"
+    return mcp
 
 
 def get_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:

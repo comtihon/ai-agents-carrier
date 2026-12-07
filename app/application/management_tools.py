@@ -2028,6 +2028,12 @@ def _google_subject_error(auth: Any) -> str | None:
     return check_impersonate_subject(auth)
 
 
+async def _definition_url_error(defn: Any) -> str | None:
+    """Save-time egress check of a data source's base_url (metadata / private)."""
+    from app.infrastructure.net.egress import definition_url_error
+    return await definition_url_error(defn.kind, defn.base_url)
+
+
 def _resolved_auth(auth: Any, target_url: str | None) -> tuple[Any, str | None]:
     """Resolve an auth block's ``from_config`` reference, or say why it cannot.
 
@@ -2121,6 +2127,9 @@ async def create_google_sheets_datasource(
         validate_operations(defn)
     except Exception as exc:
         return f"Invalid data source definition: {exc}"
+    url_error = await _definition_url_error(defn)
+    if url_error:
+        return url_error
 
     await deps.data_source_backend.create(defn)
     await _publish_datasources(deps)
@@ -2918,6 +2927,9 @@ async def create_datasource(
         validate_operations(defn)
     except Exception as exc:
         return f"Invalid data source definition: {exc}"
+    url_error = await _definition_url_error(defn)
+    if url_error:
+        return url_error
 
     await deps.data_source_backend.create(defn)
     await _publish_datasources(deps)
@@ -2989,6 +3001,9 @@ async def update_datasource(
         validate_operations(defn)
     except Exception as exc:
         return f"Invalid data source definition: {exc}"
+    url_error = await _definition_url_error(defn)
+    if url_error:
+        return url_error
 
     await deps.data_source_backend.update(resolved, defn)
     await _publish_datasources(deps)
@@ -3156,6 +3171,9 @@ async def create_datasource_from_schema(
         validate_operations(defn)
     except Exception as exc:
         return f"Invalid data source definition: {exc}"
+    url_error = await _definition_url_error(defn)
+    if url_error:
+        return url_error
 
     await deps.data_source_backend.create(defn)
     await _publish_datasources(deps)
@@ -3207,6 +3225,9 @@ async def add_datasource_operations_from_schema(
         validate_operations(defn)
     except Exception as exc:
         return f"Invalid data source definition: {exc}"
+    url_error = await _definition_url_error(defn)
+    if url_error:
+        return url_error
 
     await deps.data_source_backend.update(resolved, defn)
     await _publish_datasources(deps)
