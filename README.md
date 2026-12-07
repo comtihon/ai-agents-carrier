@@ -56,7 +56,8 @@ API at `http://localhost:8000`. Health check: `GET /health`.
 | `AUTH_LOGIN_SCRIPT` | — | JavaScript run when a user logs in, to derive their roles, profile and team from the token (see [Login script](#login-script)) |
 | `AUTH_LOGIN_SCRIPT_PATH` | — | Path to a file holding the login script, e.g. a mounted ConfigMap. Set this or `AUTH_LOGIN_SCRIPT`, not both: startup fails if both are set |
 | `AUTH_LOGIN_SCRIPT_TIMEOUT_MS` | `1000` | Wall-clock budget for one run of the login script |
-| `MANAGEMENT_MCP_API_KEY` | — | Static key for `/mcp/management`. Capped below ADMIN: a shared secret cannot be attributed to a person |
+| `MANAGEMENT_MCP_API_KEY` | — | Static key for `/mcp/management`. Capped below ADMIN: a shared secret cannot be attributed to a person, so it can never create or change a data source (`base_url`, credentials) or submit an `http_call` step — both need ADMIN, i.e. a user token |
+| `MCP_DATASOURCES_API_KEY_LOOPBACK_ONLY` | `true` | Accept the unscoped static `MCP_DATASOURCES_API_KEY` only from loopback (the backend's own MCP client). Agents use per-run grants and are unaffected; an off-pod caller presenting the static key gets 401. Set `false` only if `MCP_DATASOURCES_URL` points the backend at itself by a non-loopback address |
 | `OPENHANDS_BASE_URL` | `http://openhands:3000` | OpenHands service URL |
 | `OPENHANDS_API_KEY` | — | OpenHands auth token |
 | `OPENHANDS_MOCK_MODE` | `true` | Return stub results instead of calling OpenHands |
@@ -279,6 +280,12 @@ loopback while agents are handed `AGENT_CALLBACK_URL` (or `BASE_URL`) +
 `/mcp/datasources` — set `MCP_DATASOURCES_API_KEY` so they are let in. Disable
 the bridge with `MCP_DATASOURCES_ENABLED=false`, or declare an entry named
 `datasources` to override its addressing.
+
+**Audit log.** Every tool call on `/mcp/management` and `/mcp/datasources` logs one
+line on the `app.audit.mcp` logger: `mcp_audit {"server", "tool", "caller", "outcome",
+"duration_ms", "arg_keys", ...}`. `caller` is `user` (with `user_id`, `email`), `grant`
+(with `run_id`, `agent_id`) or `static_key`; `outcome` is `ok`, `refused` or `error`.
+Argument values are never logged, only their names.
 
 ### Docker runtime — private registry auth
 

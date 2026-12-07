@@ -690,6 +690,15 @@ class Settings(BaseSettings):
     mcp_datasources_enabled: bool = Field(default=True, alias="MCP_DATASOURCES_ENABLED")
     mcp_datasources_url: str | None = Field(default=None, alias="MCP_DATASOURCES_URL")
     mcp_datasources_api_key: str | None = Field(default=None, alias="MCP_DATASOURCES_API_KEY")
+    # The static key above is unscoped (every data source tool). Its only
+    # intended caller is this backend's own loopback MCP client, so by default
+    # it is accepted from loopback only; agents present scoped grants, and an
+    # off-pod caller holding the key gets 401 (Dec 2026 incident: the key was
+    # used from outside through the ingress). Set false only for a deployment
+    # whose MCP_DATASOURCES_URL points the backend at itself by another address.
+    mcp_datasources_api_key_loopback_only: bool = Field(
+        default=True, alias="MCP_DATASOURCES_API_KEY_LOOPBACK_ONLY"
+    )
     # Signs the per-run capability grants an agent presents to /mcp/datasources
     # (see app.infrastructure.auth.datasource_grant).  A grant names the exact
     # source/operation pairs one agent may call; it is NOT a shared credential,

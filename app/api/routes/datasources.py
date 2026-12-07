@@ -96,6 +96,7 @@ from app.infrastructure.datasources.sheet_binding_runtime import (
     run_read_binding,
 )
 from app.infrastructure.datasources.try_run import shrink_sample, try_operation
+from app.infrastructure.net.egress import definition_url_error
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +379,13 @@ def _require_backend(container: ApplicationContainer) -> None:
         raise HTTPException(status_code=501, detail="Data source backend not configured")
 
 
+async def _reject_blocked_url(defn: DataSourceDefinition) -> None:
+    """422 for a base_url the egress policy can never reach (metadata, private)."""
+    error = await definition_url_error(defn.kind, defn.base_url)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+
+
 def _build_definition(data: dict[str, Any]) -> DataSourceDefinition:
     """Validate the payload into a definition, mapping errors onto HTTP 422."""
     # Pub/Sub topics are their own resource now — a data source is a callable
@@ -493,6 +501,7 @@ async def create_datasource(
     _reject_placeholder_secrets(payload.get("auth"))
     _reject_foreign_google_subject(payload.get("auth"), container.settings)
     defn = _build_definition(payload)
+    await _reject_blocked_url(defn)
     saved = await container.data_source_backend.create(defn)
     await _refresh_datasource_tools(container)
     return _present(saved)
@@ -709,6 +718,7 @@ async def try_datasource_operation(
     if auth is not None:
         payload["auth"] = auth
     defn = _build_definition(payload)
+    await _reject_blocked_url(defn)
     if defn.get_operation(body.operation) is None:
         raise HTTPException(status_code=422, detail=f"Unknown operation '{body.operation}'")
 
@@ -876,6 +886,7 @@ async def update_datasource(
     payload["id"] = source_id
     payload["created_at"] = existing.created_at
     defn = _build_definition(payload)
+    await _reject_blocked_url(defn)
     # A PUT that replaces ``operations`` wholesale would drop the operations the
     # source's bindings compiled to, leaving bindings the runtime can no longer
     # reach. Recompiling here keeps the two halves of a binding together no

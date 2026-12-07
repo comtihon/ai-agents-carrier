@@ -256,3 +256,25 @@ def check_auth_target(auth: Any, url: str | httpx.URL, settings: Any = None) -> 
             f"the service identity token is only sent to SERVICE_IDENTITY_ALLOWED_HOSTS "
             f"({', '.join(allowed) or 'none configured'}), not {host}"
         )
+
+
+async def definition_url_error(kind: str | None, base_url: str | None) -> str | None:
+    """Why a data source's ``base_url`` can never be reached, or ``None``.
+
+    Save-time counterpart of :class:`GuardedTransport` (which still checks every
+    request): a definition aimed at the metadata server or a private address
+    the egress policy refuses is rejected when it is created or updated, not
+    only when it first runs. A host that does not resolve (yet) or a templated
+    URL is left to the request-time check.
+    """
+    if (kind or "http") not in ("http", "graphql") or not (base_url or "").strip():
+        return None
+    if "{" in base_url:
+        return None
+    try:
+        await check_url(base_url.strip())
+    except EgressBlockedError as exc:
+        return f"base_url refused by the egress policy: {exc}"
+    except Exception:  # noqa: BLE001 - unresolvable / malformed: request time decides
+        return None
+    return None

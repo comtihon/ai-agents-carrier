@@ -91,6 +91,14 @@ from app.infrastructure.orchestration.router_agent import build_router_graph
 logger = logging.getLogger(__name__)
 
 
+def _is_loopback_client(scope) -> bool:
+    """Whether the connection's peer is loopback (proxy headers are only
+    trusted from loopback by uvicorn, so a forwarded address cannot fake it)."""
+    client = scope.get("client") or ()
+    host = str(client[0]) if client else ""
+    return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+
+
 class _DatasourcesAuthWrapper:
     """Pure-ASGI bearer-auth gate for the mounted ``/mcp/datasources`` app.
 
@@ -127,8 +135,10 @@ class _DatasourcesAuthWrapper:
         api_key: str | None,
         oauth_enabled: bool,
         grant_signing_key: str | None = None,
+        static_key_loopback_only: bool = False,
     ) -> None:
         self._app = app
+        self._static_key_loopback_only = static_key_loopback_only
         # Surrounding whitespace is stripped (Secret Manager values often carry a
         # trailing newline, which no HTTP header value can hold — such a key can
         # never match anything).  A key that is *configured but empty* after
@@ -176,7 +186,15 @@ class _DatasourcesAuthWrapper:
             # characters (any header byte >= 0x80), and secrets.compare_digest
             # raises TypeError on those -> 500 instead of 401.
             expected = b"Bearer " + self._api_key.encode()
-            if not secrets.compare_digest(raw_auth, expected):
+            key_ok = secrets.compare_digest(raw_auth, expected)
+            if key_ok and self._static_key_loopback_only and not _is_loopback_client(scope):
+                # The unscoped key is for this backend's own loopback client.
+                logger.warning(
+                    "/mcp/datasources: static key presented from non-loopback "
+                    "client %s - refused", (scope.get("client") or ("?",))[0],
+                )
+                key_ok = False
+            if not key_ok:
                 grant = self._verify_grant(raw_auth)
                 if grant is None:
                     await _send_401(send)
@@ -787,6 +805,7 @@ def create_app() -> FastAPI:
             api_key=settings.mcp_datasources_api_key,
             oauth_enabled=settings.oauth_enabled,
             grant_signing_key=settings.resolved_datasource_grant_signing_key(),
+            static_key_loopback_only=settings.mcp_datasources_api_key_loopback_only,
         ),
     }
     # Management MCP — the platform's own CRUD + run control tools for external
