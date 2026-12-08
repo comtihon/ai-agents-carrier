@@ -1,0 +1,171 @@
+{{- /*
+Locked-down namespace for the pods the backend creates (values.yaml `sandbox`).
+In the release namespace a pod the backend creates could mount the backend's
+Secrets or run as its ServiceAccount. Here a pod can reach no credential.
+*/}}
+{{- with (.Values.sandbox).namespace }}
+{{- $sbx := . }}
+{{- $name := include "ai-agents-carrier.fullname" $ }}
+{{- $sa := include "ai-agents-carrier.serviceAccountName" $ }}
+{{- $ns := $.Release.Namespace }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $sbx }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    # Host namespaces, hostPath, privileged and added capabilities are refused
+    # by Pod Security as well as by the policy below.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+---
+# Nothing to mount: no Secret can exist in this namespace.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandbox-limits
+  namespace: {{ $sbx }}
+spec:
+  hard:
+    secrets: "0"
+    persistentvolumeclaims: "0"
+    services: "0"
+    pods: {{ $.Values.sandbox.maxPods | default 50 | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-sandbox
+  namespace: {{ $sbx }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+rules:
+  # One-shot script pods and their payload ConfigMaps
+  # (app/infrastructure/orchestration/script_sandbox.py).
+  - apiGroups: [""]
+    resources: ["pods", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # Data streams are pushed in over the pod's stdin.
+  - apiGroups: [""]
+    resources: ["pods/attach"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-sandbox
+  namespace: {{ $sbx }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns }}
+roleRef:
+  kind: Role
+  name: {{ $name }}-sandbox
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-egress
+  namespace: {{ $sbx }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Public internet only (workspace restore/upload via pre-signed GCS URLs).
+    # No cluster, VPC or metadata-server addresses.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $sbx }}-no-credentials
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers
+        + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v, has(v.configMap) || has(v.emptyDir))
+      message: "sandbox pods may only use configMap and emptyDir volumes"
+    - expression: >-
+        has(object.spec.automountServiceAccountToken) &&
+        object.spec.automountServiceAccountToken == false
+      message: "sandbox pods must set automountServiceAccountToken: false"
+    - expression: >-
+        !has(object.spec.serviceAccountName) || object.spec.serviceAccountName == 'default'
+      message: "sandbox pods must run as the default ServiceAccount"
+    - expression: "!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0"
+      message: "sandbox pods may not use imagePullSecrets"
+    - expression: >-
+        variables.containers.all(c,
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+          (!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))))
+      message: "sandbox pods may not read Secrets into the environment"
+    - expression: >-
+        !(has(object.spec.hostNetwork) && object.spec.hostNetwork) &&
+        !(has(object.spec.hostPID) && object.spec.hostPID) &&
+        !(has(object.spec.hostIPC) && object.spec.hostIPC)
+      message: "sandbox pods may not use host namespaces"
+    - expression: >-
+        variables.containers.all(c, !has(c.securityContext) ||
+          ((!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+           (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+            size(c.securityContext.capabilities.add) == 0)))
+      message: "sandbox pods may not be privileged or add capabilities"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $sbx }}-no-credentials
+spec:
+  policyName: {{ $sbx }}-no-credentials
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $sbx }}
+{{- end }}

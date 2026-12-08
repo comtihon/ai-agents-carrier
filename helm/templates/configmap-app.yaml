@@ -1,4 +1,4 @@
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url }}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sandbox).namespace }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,6 +6,11 @@ metadata:
 data:
 {{- range $key, $val := .Values.config }}
   {{ $key }}: {{ $val | quote }}
+{{- end }}
+{{- with (.Values.sandbox).namespace }}
+{{- if not (hasKey $.Values.config "AGENT_NAMESPACE") }}
+  AGENT_NAMESPACE: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- with .Values.gbrain }}
 {{- if .url }}
