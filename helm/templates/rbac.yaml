@@ -1,6 +1,9 @@
 {{- $name := include "ai-agents-carrier.fullname" . }}
 {{- $sa := include "ai-agents-carrier.serviceAccountName" . }}
 {{- $ns := .Release.Namespace }}
+{{- /* With sandbox.namespace set, the backend gets no write rights in its own
+     namespace at all: templates/sandbox.yaml grants the minimum there. */}}
+{{- if not (.Values.sandbox).namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -44,3 +47,4 @@ roleRef:
   kind: Role
   name: {{ $name }}-agent-manager
   apiGroup: rbac.authorization.k8s.io
+{{- end }}

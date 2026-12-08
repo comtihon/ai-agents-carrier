@@ -17,6 +17,29 @@ serviceAccount:
   #   iam.gke.io/gcp-service-account: my-gsa@my-project.iam.gserviceaccount.com
   annotations: {}
 
+# Dedicated namespace for the pods the backend creates (k8s script sandbox and
+# the k8s agent runtime). Empty = the release namespace with the old broad
+# agent-manager Role (secrets, deployments, jobs, ...).
+#
+# Set (prod: carrier-sandbox), templates/sandbox.yaml creates the namespace and
+# locks it down:
+#   - the backend's ServiceAccount may only create/delete pods and configmaps
+#     there (plus read logs, attach, events) -- and nothing in its own namespace
+#   - a ValidatingAdmissionPolicy rejects any pod there that could reach a
+#     credential: only configMap/emptyDir volumes, no secret env/envFrom, no
+#     imagePullSecrets, automountServiceAccountToken must be false, only the
+#     `default` ServiceAccount (no Workload Identity), no host namespaces,
+#     no privileged/added capabilities
+#   - a ResourceQuota allows zero Secrets, so there is nothing to mount
+#   - a NetworkPolicy denies ingress and blocks egress to private ranges and
+#     the metadata server (public HTTPS stays open for workspace signed URLs)
+# The k8s agent runtime (helm-installed agents with LLM keys) does NOT work in
+# such a namespace: it needs Secrets.
+sandbox:
+  namespace: ""
+  # Upper bound on concurrent sandbox pods.
+  maxPods: 50
+
 service:
   type: ClusterIP
   port: 8000
