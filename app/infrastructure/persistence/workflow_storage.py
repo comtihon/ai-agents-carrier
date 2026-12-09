@@ -25,6 +25,8 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any
 
+from app.infrastructure.net.secret_mask import mask_secrets
+
 logger = logging.getLogger(__name__)
 
 # A single entry is meant for bookkeeping, not for parking a dataset. Mongo's own
@@ -101,6 +103,7 @@ class MongoWorkflowStorageBackend(WorkflowStorageBackend):
         return doc.get("value") if doc else None
 
     async def set(self, workflow_id: str, key: str, value: Any) -> None:
+        value = mask_secrets(value)
         check_value_size(value)
         now = datetime.now(timezone.utc)
         await self._col.update_one(
@@ -150,6 +153,7 @@ class InMemoryWorkflowStorageBackend(WorkflowStorageBackend):
         return self._data.get(_doc_id(workflow_id, key))
 
     async def set(self, workflow_id: str, key: str, value: Any) -> None:
+        value = mask_secrets(value)
         check_value_size(value)
         self._data[_doc_id(workflow_id, key)] = value
 

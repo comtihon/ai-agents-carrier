@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app.infrastructure.net.secret_mask import child_env
 from app.runtime.base import AgentRuntime
 
 if TYPE_CHECKING:
@@ -174,13 +175,15 @@ class LocalRuntime(AgentRuntime):
         port = _free_port()
         agent_url = f"http://127.0.0.1:{port}"
 
-        env = {
-            **os.environ,
+        # Not the backend's environment: that holds MONGODB_URI, every API key
+        # and signing secret. The agent gets an allow-listed base (PATH, HOME,
+        # locale, CA bundles) plus exactly what the caller passes it.
+        env = child_env({
             **(extra_env or {}),
             "AGENT_PORT": str(port),
             "BACKEND_CALLBACK_URL": callback_base_url,
             "RUN_ID": run_id,
-        }
+        })
 
         argv = shlex.split(self._agent_command)
         logger.info(

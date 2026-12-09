@@ -352,6 +352,13 @@ class Settings(BaseSettings):
     agent_forwarded_config_keys: list[str] = Field(
         default_factory=list, alias="AGENT_FORWARDED_CONFIG_KEYS"
     )
+    # Environment variables a workflow template may read as ``{env.NAME}``.
+    # Empty by default: templates get no process environment at all. Only
+    # non-secret config belongs here; secret-looking names (*_KEY, *_TOKEN,
+    # *_SECRET, *_PASSWORD, MONGODB_URI, ...) are refused even when listed.
+    template_env_allowlist: list[str] = Field(
+        default_factory=list, alias="TEMPLATE_ENV_ALLOWLIST"
+    )
 
     # --- OAuth ---
     oauth_enabled: bool = Field(default=False, alias="OAUTH_ENABLED")
@@ -871,6 +878,7 @@ class Settings(BaseSettings):
         "egress_allowed_internal_hosts",
         "service_identity_allowed_hosts",
         "agent_forwarded_config_keys",
+        "template_env_allowlist",
         mode="before",
     )
     @classmethod
