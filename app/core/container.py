@@ -1329,7 +1329,7 @@ def _make_llm_factory(settings: Settings) -> Callable[[str | None, str | None], 
 
 def _build_workflow_backend(settings: Settings) -> WorkflowDefinitionBackend:
     if settings.workflow_backend_type == "mongodb":
-        return MongoWorkflowBackend(settings.mongodb_uri, settings.mongodb_database)
+        return MongoWorkflowBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Local-files backend: treat every loaded definition as read-only because
     # in production the directory is a k8s ConfigMap volume (readOnly: true).
     return LocalFilesWorkflowBackend(settings.graph_definitions_path, readonly=False)
@@ -1384,15 +1384,15 @@ def build_container(settings: Settings) -> ApplicationContainer:
     warm_pod_repository = mongo_provider.get_warm_pod_repository()
     workflow_backend = _build_workflow_backend(settings)
     # Agent definitions are always stored in MongoDB (no local-files backend).
-    agent_backend = MongoAgentBackend(settings.mongodb_uri, settings.mongodb_database)
+    agent_backend = MongoAgentBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Data source definitions are likewise MongoDB-only.
-    data_source_backend = MongoDataSourceBackend(settings.mongodb_uri, settings.mongodb_database)
+    data_source_backend = MongoDataSourceBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Events (Pub/Sub topics workflows subscribe to) are likewise MongoDB-only.
-    event_backend = MongoEventBackend(settings.mongodb_uri, settings.mongodb_database)
+    event_backend = MongoEventBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Python script library is likewise MongoDB-only.
-    script_backend = MongoScriptBackend(settings.mongodb_uri, settings.mongodb_database)
+    script_backend = MongoScriptBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Per-workflow storage: one collection, entries owned by workflow id.
-    workflow_storage = MongoWorkflowStorageBackend(settings.mongodb_uri, settings.mongodb_database)
+    workflow_storage = MongoWorkflowStorageBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     service_token_provider = ServiceTokenProvider(settings)
     # Where every data source result is written.
     # Required, not optional: results do not travel as values, so every
@@ -1401,7 +1401,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
     data_source_executor = DataSourceExecutor(
         token_provider=service_token_provider, stream_store=stream_store
     )
-    approval_backend = MongoApprovalBackend(settings.mongodb_uri, settings.mongodb_database)
+    approval_backend = MongoApprovalBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     approval_service = ApprovalService(
         approval_backend,
         settings,
@@ -1409,16 +1409,16 @@ def build_container(settings: Settings) -> ApplicationContainer:
         run_repository=run_repository,
     )
     checkpointer = MongoDBCheckpointSaver(
-        MongoClient(settings.mongodb_uri),
+        MongoClient(settings.resolved_mongodb_uri()),
         db_name=settings.mongodb_database,
     )
-    team_directory = MongoTeamDirectory(settings.mongodb_uri, settings.mongodb_database)
+    team_directory = MongoTeamDirectory(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.runner_backend import MongoRunnerBackend
-    runner_backend = MongoRunnerBackend(settings.mongodb_uri, settings.mongodb_database)
+    runner_backend = MongoRunnerBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.runtime_pool_backend import MongoRuntimePoolBackend
-    runtime_pool_backend = MongoRuntimePoolBackend(settings.mongodb_uri, settings.mongodb_database)
+    runtime_pool_backend = MongoRuntimePoolBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.concurrency_backend import MongoConcurrencyBackend
-    concurrency_backend = MongoConcurrencyBackend(settings.mongodb_uri, settings.mongodb_database)
+    concurrency_backend = MongoConcurrencyBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     # Registry starts empty; populated asynchronously in startup().
     return ApplicationContainer(
         settings=settings,
@@ -1435,7 +1435,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
         data_source_executor=data_source_executor,
         stream_store=stream_store,
         data_artifact_backend=MongoDataArtifactBackend(
-            settings.mongodb_uri, settings.mongodb_database
+            settings.resolved_mongodb_uri(), settings.mongodb_database
         ),
         approval_backend=approval_backend,
         approval_service=approval_service,

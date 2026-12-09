@@ -20,7 +20,7 @@ from typing import Annotated, Any, Literal, Union
 
 from typing import ClassVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.domain.models.ownership import GrantableResource
 from app.domain.models.sheet_binding import SheetBinding
@@ -30,32 +30,60 @@ from app.domain.models.sheet_binding import SheetBinding
 # Auth (discriminated union — mirrors app/domain/models/agent_addon.py)
 # ---------------------------------------------------------------------------
 
-# NOTE: secret values (token / password / value) are stored unencrypted in
-# the persistence backend (Mongo). The REST API redacts them in responses.
+# NOTE: with DATASOURCE_SECRET_STORAGE=plaintext (the default) secret values
+# (token / password / value) are stored as entered. With "protected" the
+# secret field is left empty and one of the reference fields below is stored
+# instead; the value is resolved per request inside the backend
+# (app.infrastructure.auth.datasource_secrets). The REST API redacts both.
 
-class BearerAuth(BaseModel):
+
+class _SecretRefs(BaseModel):
+    # Name of a backend config/secret key (SECRET_REFS / env), host-bound by
+    # SECRET_HOST_BINDINGS, resolved at request time.
+    from_config: str | None = None
+    # A Secret Manager reference ("<secret>[#prop][@version]"), host-bound by
+    # SECRET_HOST_BINDINGS under the same string, resolved at request time.
+    secret_ref: str | None = None
+    # "kms1:<base64>": a hand-typed secret encrypted with
+    # DATASOURCE_SECRET_KMS_KEY (AAD bound to bound_host).
+    secret_enc: str | None = None
+
+    _secret_field: ClassVar[str] = ""
+
+    @model_validator(mode="after")
+    def _has_secret_source(self):
+        if not (getattr(self, self._secret_field, "") or self.from_config or self.secret_ref or self.secret_enc):
+            raise ValueError(
+                f"auth.{self._secret_field} is required (or auth.from_config / auth.secret_ref)"
+            )
+        return self
+
+class BearerAuth(_SecretRefs):
     type: Literal["bearer"] = "bearer"
-    token: str
+    _secret_field: ClassVar[str] = "token"
+    token: str = ""
     # Host the secret was entered for (set by the backend on save, never by
     # the caller). The executor refuses to send the secret anywhere else, so
     # changing base_url requires entering the credential again.
     bound_host: str | None = None
 
 
-class BasicAuth(BaseModel):
+class BasicAuth(_SecretRefs):
     type: Literal["basic"] = "basic"
+    _secret_field: ClassVar[str] = "password"
     username: str
-    password: str
+    password: str = ""
     # Host the secret was entered for (set by the backend on save, never by
     # the caller). The executor refuses to send the secret anywhere else, so
     # changing base_url requires entering the credential again.
     bound_host: str | None = None
 
 
-class HeaderAuth(BaseModel):
+class HeaderAuth(_SecretRefs):
     type: Literal["header"] = "header"
+    _secret_field: ClassVar[str] = "value"
     header_name: str
-    value: str
+    value: str = ""
     # Host the secret was entered for (set by the backend on save, never by
     # the caller). The executor refuses to send the secret anywhere else, so
     # changing base_url requires entering the credential again.

@@ -104,10 +104,18 @@ def _user_key(request: Request) -> str:
 
 
 def _require_enroller() -> None:
-    """WRITE (checked by the middleware) plus, when configured, an enroll role."""
+    """WRITE (checked by the middleware) plus an enroll role (default: ADMIN)."""
     roles = get_settings().acp_runner_enroll_roles
     subject = get_current_subject()
-    if not roles or subject is None or subject.is_super_admin:
+    if not roles:
+        # Unset: connecting a machine is an admin action. "*" restores the
+        # old behaviour (anyone with WRITE).
+        from app.infrastructure.auth.authorization import Permission, missing_permission
+
+        if missing_permission(Permission.ADMIN) is not None:
+            raise HTTPException(status_code=403, detail="Connecting a machine needs admin permission")
+        return
+    if "*" in roles or subject is None or subject.is_super_admin:
         return
     if not (set(subject.roles or ()) & set(roles)):
         raise HTTPException(status_code=403, detail="You may not connect machines to carrier")
@@ -285,6 +293,33 @@ async def delete_self(request: Request, container: ApplicationContainer = Depend
     await backend.delete_runner(runner.id)
     await get_runner_hub().drop(runner.id)
     return Response(status_code=204)
+
+
+@router.put("/self/device-key")
+async def put_device_key(request: Request, container: ApplicationContainer = Depends(get_container)):
+    """Register (or, with a proof signed by the current key, rotate) this
+    machine's device key — the key broker grants for its runs are bound to."""
+    from app.application.runners import set_device_key
+
+    backend = _backend(container)
+    authorization = request.headers.get("authorization")
+    runner = await authenticate_runner(backend, authorization)
+    if runner is None:
+        raise HTTPException(status_code=401, detail="Invalid runner credential")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="JSON body required")
+    try:
+        thumb = await set_device_key(
+            backend, runner, (body or {}).get("device_key") if isinstance(body, dict) else None,
+            proof=request.headers.get("x-carrier-proof"), url=str(request.url),
+            runner_token=(authorization or "").split(" ", 1)[-1].strip(),
+            max_age=get_settings().runner_proof_max_age_seconds,
+        )
+    except EnrollmentError as err:
+        raise _http(err)
+    return {"runner_id": runner.id, "device_key_thumbprint": thumb}
 
 
 # ─── signed-in users ─────────────────────────────────────────────────────────

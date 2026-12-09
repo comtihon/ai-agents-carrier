@@ -248,6 +248,30 @@ async def list_agents(
     return [_present(a, workflow_id) for a in agents]
 
 
+def _require_admin_for_helm(
+    helm_chart: str | None, helm_values: dict | None, existing: AgentDefinition | None = None
+) -> None:
+    """Setting or changing a helm chart / helm values needs ADMIN.
+
+    A chart and its values decide what runs in the cluster under the backend's
+    deployment rights; they are an operator decision, not an agent author's.
+    Re-sending the stored values unchanged (a UI round trip) or clearing them
+    is always allowed.
+    """
+    from app.infrastructure.auth.authorization import Permission, missing_permission
+
+    if not helm_chart and not helm_values:
+        return
+    if existing is not None and (helm_chart or None) == (existing.helm_chart or None) \
+            and (helm_values or {}) == (existing.helm_values or {}):
+        return
+    if missing_permission(Permission.ADMIN) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Setting an agent's helm_chart or helm_values requires admin permission.",
+        )
+
+
 @router.post("", status_code=201)
 async def create_agent(
     body: AgentDefinitionRequest,
@@ -260,6 +284,7 @@ async def create_agent(
     existing = await container.agent_backend.get(body.id)
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"Agent '{body.id}' already exists")
+    _require_admin_for_helm(body.helm_chart, body.helm_values)
 
     from pydantic import TypeAdapter
     _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])
@@ -325,6 +350,7 @@ async def update_agent(
     existing = await container.agent_backend.get(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    _require_admin_for_helm(body.helm_chart, body.helm_values, existing)
 
     from pydantic import TypeAdapter
     _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])

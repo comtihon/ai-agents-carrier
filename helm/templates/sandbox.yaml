@@ -127,10 +127,16 @@ spec:
         + (has(object.spec.initContainers) ? object.spec.initContainers : [])
         + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
   validations:
+    # A projected ServiceAccount token is allowed only for carrier's own
+    # audience (agent identity, app/infrastructure/auth/agent_identity.py):
+    # the API server rejects such a token, so it grants nothing in-cluster.
     - expression: >-
         !has(object.spec.volumes) ||
-        object.spec.volumes.all(v, has(v.configMap) || has(v.emptyDir))
-      message: "sandbox pods may only use configMap and emptyDir volumes"
+        object.spec.volumes.all(v, has(v.configMap) || has(v.emptyDir) ||
+          (has(v.projected) && v.projected.sources.all(s,
+            has(s.serviceAccountToken) && has(s.serviceAccountToken.audience) &&
+            s.serviceAccountToken.audience == {{ ($.Values.agentIdentity).audience | default "carrier" | quote }})))
+      message: "sandbox pods may only use configMap, emptyDir and carrier-audience token volumes"
     - expression: >-
         has(object.spec.automountServiceAccountToken) &&
         object.spec.automountServiceAccountToken == false

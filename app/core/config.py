@@ -7,7 +7,7 @@ import re
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -25,12 +25,24 @@ class LLMIntegrationConfig(BaseModel):
     # Name of the env var holding the API key. Defaults to `<NAME>_API_KEY`
     # so a single helm secret-ref is enough for built-in providers.
     api_key_env: str | None = None
+    # Models an agent may request through the carrier LLM proxy
+    # (MCP_BROKER_ENABLED), as fnmatch globs. ["*"] allows any.
+    allowed_models: list[str] = Field(default_factory=lambda: ["*"])
+    # Wire format of the upstream, for the LLM proxy: "anthropic" (Messages
+    # API, x-api-key) or "openai" (Bearer). "auto" infers it from the URL.
+    api_style: Literal["auto", "anthropic", "openai"] = "auto"
+
+    def resolved_api_style(self) -> str:
+        if self.api_style != "auto":
+            return self.api_style
+        return "anthropic" if "anthropic.com" in self.base_url else "openai"
 
     def resolved_api_key_env(self) -> str:
         return self.api_key_env or _default_api_key_env(self.name)
 
     def resolved_api_key(self) -> str | None:
-        return os.environ.get(self.resolved_api_key_env())
+        # Through the secret provider: env, or Secret Manager at time of use.
+        return get_settings().get_config_value(self.resolved_api_key_env())
 
 
 DEFAULT_SERVICE_IDENTITY = "default"
@@ -68,7 +80,7 @@ class ServiceIdentityConfig(BaseModel):
         """
         raw = self.private_key
         if not raw and self.private_key_env:
-            raw = os.environ.get(self.private_key_env)
+            raw = get_settings().get_config_value(self.private_key_env)
         if not raw:
             return None
         return raw.replace("\\n", "\n")
@@ -97,7 +109,10 @@ class McpIntegrationConfig(BaseModel):
     # credential, which is what keeps a tokenless entry from being reported as
     # ready when it is really just unconfigured.  Ignored for stdio servers,
     # which authenticate through ``env`` / ``env_from_config`` instead.
-    auth: Literal["bearer", "none"] = "bearer"
+    # "github_app" mints a GitHub App installation token per request inside
+    # carrier (app.infrastructure.integrations.github_app); only the MCP
+    # broker uses it, so such a server is always proxied.
+    auth: Literal["bearer", "none", "github_app"] = "bearer"
     # Bearer token: inlined (local dev) or named (production).
     api_key: str | None = None
     api_key_env: str | None = None
@@ -124,6 +139,31 @@ class McpIntegrationConfig(BaseModel):
     # backend uses — a loopback or in-cluster address the agent's own pod cannot
     # resolve. Empty means the agent gets ``url``.
     agent_url: str | None = None
+    # MCP broker (MCP_BROKER_ENABLED): "auto" proxies the server through
+    # carrier's /mcp/proxy/<name> whenever it carries a credential (a bearer
+    # token, env_from_config, or a GitHub App), so the agent gets only a grant;
+    # "proxy" always proxies, "direct" never does (a credential-free server,
+    # or an agent-side stdio binary such as a local code index).
+    broker: Literal["auto", "proxy", "direct"] = "auto"
+    # Operator ceiling on the tools an agent may call through the broker
+    # (fnmatch globs). None: every tool the server lists. An agent's mcp
+    # addon may narrow this further, never widen it.
+    allowed_tools: list[str] | None = None
+
+    def carries_credential(self) -> bool:
+        return bool(
+            self.auth == "github_app"
+            or (self.transport != "stdio" and self.auth == "bearer" and (self.api_key or self.api_key_env))
+            or self.env_from_config
+        )
+
+    def brokered(self) -> bool:
+        """Whether agents reach this server only through carrier's MCP proxy."""
+        if self.broker == "proxy" or self.auth == "github_app":
+            return True
+        if self.broker == "direct":
+            return False
+        return self.carries_credential()
 
     def resolved_agent_url(self) -> str | None:
         """The endpoint to hand a spawned agent for this server."""
@@ -134,7 +174,7 @@ class McpIntegrationConfig(BaseModel):
         if self.api_key:
             return self.api_key
         if self.api_key_env:
-            return os.environ.get(self.api_key_env) or None
+            return get_settings().get_config_value(self.api_key_env) or None
         return None
 
 
@@ -250,6 +290,35 @@ BRAIN_MCP_NAME = "brain"
 
 _logger = logging.getLogger(__name__)
 
+# Settings fields that hold a secret. With SECRETS_SOURCE=gsm and the field's
+# env name listed in SECRET_REFS, reading the attribute returns the value from
+# Secret Manager (cached in memory) instead of anything in the environment —
+# so every existing ``settings.slack_bot_token``-style call site reads it at
+# time of use without being rewritten.
+_SECRET_FIELDS: dict[str, str] = {
+    "webhook_secret": "WEBHOOK_SECRET",
+    "slack_signing_secret": "SLACK_SIGNING_SECRET",
+    "slack_bot_token": "SLACK_BOT_TOKEN",
+    "openhands_api_key": "OPENHANDS_API_KEY",
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+    "openai_api_key": "OPENAI_API_KEY",
+    "google_api_key": "GOOGLE_API_KEY",
+    "groq_api_key": "GROQ_API_KEY",
+    "mistral_api_key": "MISTRAL_API_KEY",
+    "google_application_credentials_json": "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+    "docker_registry_password": "DOCKER_REGISTRY_PASSWORD",
+    "mcp_datasources_api_key": "MCP_DATASOURCES_API_KEY",
+    "datasource_grant_signing_key": "DATASOURCE_GRANT_SIGNING_KEY",
+    "gbrain_api_key": "GBRAIN_API_KEY",
+    "brain_grant_signing_key": "BRAIN_GRANT_SIGNING_KEY",
+    "management_mcp_api_key": "MANAGEMENT_MCP_API_KEY",
+    "service_auth_client_id": "SERVICE_AUTH_CLIENT_ID",
+    "service_auth_key_id": "SERVICE_AUTH_KEY_ID",
+    "service_auth_private_key": "SERVICE_AUTH_PRIVATE_KEY",
+    "agent_grant_signing_key": "AGENT_GRANT_SIGNING_KEY",
+    "mongodb_uri": "MONGODB_URI",
+}
+
 
 def normalize_brain_write_prefix(prefix: Any) -> str | None:
     """Normalize a gbrain write prefix to ``a/b/`` form, or ``None`` if unsafe.
@@ -358,6 +427,91 @@ class Settings(BaseSettings):
     # *_SECRET, *_PASSWORD, MONGODB_URI, ...) are refused even when listed.
     template_env_allowlist: list[str] = Field(
         default_factory=list, alias="TEMPLATE_ENV_ALLOWLIST"
+    )
+
+    # --- Secrets source (app.core.secrets) ---
+    # "env": secrets are read from the process environment (historical).
+    # "gsm": every name in SECRET_REFS is read from Secret Manager at time of
+    # use with the pod's Workload Identity, cached in memory for
+    # SECRETS_CACHE_TTL_SECONDS, and never placed in the environment.
+    secrets_source: Literal["env", "gsm"] = Field(default="env", alias="SECRETS_SOURCE")
+    # {"NAME": "<secret>[#property][@version]" | "projects/.../versions/N"}.
+    # Names, not values: safe to keep in a ConfigMap.
+    secret_refs: dict[str, str] = Field(default_factory=dict, alias="SECRET_REFS")
+    # Project short secret names resolve in; empty uses GOOGLE_CLOUD_PROJECT.
+    secrets_gsm_project: str | None = Field(default=None, alias="SECRETS_GSM_PROJECT")
+    secrets_cache_ttl_seconds: float = Field(default=300.0, alias="SECRETS_CACHE_TTL_SECONDS")
+
+    # --- MongoDB authentication ---
+    # "uri": MONGODB_URI carries the credential (from env, or from Secret
+    # Manager when SECRET_REFS names MONGODB_URI). "gcp-oidc": MONGODB_URI is
+    # a credential-free URI and the driver authenticates with the pod's
+    # Google identity (MONGODB-OIDC, ENVIRONMENT:gcp) for MONGODB_OIDC_AUDIENCE.
+    mongodb_auth: Literal["uri", "gcp-oidc"] = Field(default="uri", alias="MONGODB_AUTH")
+    mongodb_oidc_audience: str | None = Field(default=None, alias="MONGODB_OIDC_AUDIENCE")
+
+    # --- Data source credential storage (app.infrastructure.auth.datasource_secrets) ---
+    # "plaintext": historical — secrets (and from_config values) are stored
+    # in the definition. "protected": from_config / secret_ref are stored as
+    # references and resolved per request; a hand-typed secret is encrypted
+    # with DATASOURCE_SECRET_KMS_KEY before it is stored.
+    datasource_secret_storage: Literal["plaintext", "protected"] = Field(
+        default="plaintext", alias="DATASOURCE_SECRET_STORAGE"
+    )
+    # projects/*/locations/*/keyRings/*/cryptoKeys/* (symmetric).
+    datasource_secret_kms_key: str | None = Field(default=None, alias="DATASOURCE_SECRET_KMS_KEY")
+
+    # --- Credential broker for agents (app.api.broker) ---
+    # On: agents get a signed, run-bound grant instead of MCP tokens and LLM
+    # keys; MCP servers that carry a credential are reached through
+    # /mcp/proxy/<name> and LLM providers through /llm-proxy/<name>, where
+    # carrier injects the real credential. Off: historical behaviour.
+    mcp_broker_enabled: bool = Field(default=False, alias="MCP_BROKER_ENABLED")
+    # Asymmetric KMS key version (EC_SIGN_P256_SHA256) that signs agent
+    # grants; carrier verifies with its public key. Preferred.
+    agent_grant_kms_key_version: str | None = Field(default=None, alias="AGENT_GRANT_KMS_KEY_VERSION")
+    # HMAC alternative (a secret; give it through SECRET_REFS). Used only when
+    # no KMS key is configured. Deliberately not MCP_DATASOURCES_API_KEY.
+    agent_grant_signing_key: str | None = Field(default=None, alias="AGENT_GRANT_SIGNING_KEY")
+    # Grants live as long as the step that minted them, capped here.
+    agent_grant_max_ttl_seconds: int = Field(default=12 * 3600, alias="AGENT_GRANT_MAX_TTL_SECONDS")
+    # Seconds a broker tool list is cached per upstream server.
+    mcp_proxy_tools_cache_seconds: float = Field(default=300.0, alias="MCP_PROXY_TOOLS_CACHE_SECONDS")
+
+    # --- Agent identity (app.infrastructure.auth.agent_identity) ---
+    # On: a grant is honoured only together with proof of the agent it was
+    # issued to — a cluster agent's projected ServiceAccount token (verified
+    # with TokenReview and matched to the pod carrier created for the run),
+    # or a runner's request signed with its enrolled device key.
+    agent_identity_required: bool = Field(default=False, alias="AGENT_IDENTITY_REQUIRED")
+    agent_identity_audience: str = Field(default="carrier", alias="AGENT_IDENTITY_AUDIENCE")
+    # Image digests (sha256:...) an agent pod's containers may run. Empty:
+    # the digest is not checked (pod name/UID/namespace still are).
+    agent_image_digest_allowlist: list[str] = Field(
+        default_factory=list, alias="AGENT_IMAGE_DIGEST_ALLOWLIST"
+    )
+    # Accepted clock skew for a runner's signed request proof.
+    runner_proof_max_age_seconds: int = Field(default=300, alias="RUNNER_PROOF_MAX_AGE_SECONDS")
+
+    # --- GitHub App (app.infrastructure.integrations.github_app) ---
+    # Non-secret: the App's private key lives in Cloud KMS and signs the App
+    # JWT there (asymmetricSign); it is never in carrier's memory.
+    github_app_id: str | None = Field(default=None, alias="GITHUB_APP_ID")
+    github_app_installation_id: str | None = Field(default=None, alias="GITHUB_APP_INSTALLATION_ID")
+    github_app_kms_key_version: str | None = Field(default=None, alias="GITHUB_APP_KMS_KEY_VERSION")
+    github_api_url: str = Field(default="https://api.github.com", alias="GITHUB_API_URL")
+
+    # --- Helm agent runtime hardening (app.runtime.k8s) ---
+    # Charts (fnmatch globs over the chart reference) an agent definition may
+    # deploy. Empty: no helm chart may be deployed at all. Only ADMIN may set
+    # helm_chart / helm_values on an agent definition.
+    agent_helm_chart_allowlist: list[str] = Field(
+        default_factory=list, alias="AGENT_HELM_CHART_ALLOWLIST"
+    )
+    # OCI registries (fnmatch over "<host>/<path>") the backend may log in to
+    # with its own Workload Identity token. Empty: never.
+    agent_helm_registry_login_allowlist: list[str] = Field(
+        default_factory=list, alias="AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST"
     )
 
     # --- OAuth ---
@@ -847,6 +1001,8 @@ class Settings(BaseSettings):
     meta_llm_provider: str | None = Field(default="openrouter", alias="META_LLM_PROVIDER")
     meta_llm_model: str = Field(default="moonshotai/kimi-k2.6", alias="META_LLM_MODEL")
 
+    _secret_provider: Any = PrivateAttr(default=None)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -879,6 +1035,9 @@ class Settings(BaseSettings):
         "service_identity_allowed_hosts",
         "agent_forwarded_config_keys",
         "template_env_allowlist",
+        "agent_image_digest_allowlist",
+        "agent_helm_chart_allowlist",
+        "agent_helm_registry_login_allowlist",
         mode="before",
     )
     @classmethod
@@ -893,6 +1052,17 @@ class Settings(BaseSettings):
             else:
                 value = text.split(",")
         return [str(v).strip() for v in value if str(v).strip()]
+
+    @field_validator("secret_refs", mode="before")
+    @classmethod
+    def _parse_secret_refs(cls, value: Any) -> dict[str, str]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            value = json.loads(value)
+        if not isinstance(value, dict):
+            raise ValueError("SECRET_REFS must be a JSON object of {NAME: secret reference}")
+        return {str(k): str(v) for k, v in value.items() if str(v).strip()}
 
     @field_validator("secret_host_bindings", mode="before")
     @classmethod
@@ -930,6 +1100,66 @@ class Settings(BaseSettings):
             if normalized not in out:
                 out.append(normalized)
         return out
+
+    # ── Secrets ────────────────────────────────────────────────────────────
+
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        env_name = _SECRET_FIELDS.get(name)
+        if env_name is None:
+            return value
+        provider = super().__getattribute__("secret_provider")()
+        if not provider.is_managed(env_name):
+            return value
+        fetched = provider.get(env_name)
+        if fetched is None:
+            # Unreadable (and nothing cached): behave as unset, never as the
+            # stale env value, so a removed env secret cannot resurface.
+            return "" if isinstance(value, str) else None
+        return fetched
+
+    def secret_provider(self):
+        """This configuration's :class:`app.core.secrets.SecretProvider`."""
+        provider = self._secret_provider
+        if provider is None:
+            from app.core.secrets import build_secret_provider
+
+            provider = build_secret_provider(self)
+            self._secret_provider = provider
+        return provider
+
+    def resolved_mongodb_uri(self) -> str:
+        """The URI every Mongo client connects with.
+
+        ``MONGODB_AUTH=gcp-oidc`` appends MONGODB-OIDC with the GCP built-in
+        provider: the driver obtains an ID token for MONGODB_OIDC_AUDIENCE from
+        the metadata server (Workload Identity), so the URI holds no password.
+        Otherwise the URI is used as given — read from Secret Manager into
+        memory when SECRET_REFS names MONGODB_URI.
+        """
+        provider = self.secret_provider()
+        if provider.is_managed("MONGODB_URI"):
+            # Startup cannot proceed without it: fail loudly, not with "".
+            uri = provider.get("MONGODB_URI", required=True) or ""
+        else:
+            uri = super().__getattribute__("mongodb_uri")
+        if self.mongodb_auth != "gcp-oidc":
+            return uri
+        audience = (self.mongodb_oidc_audience or "").strip()
+        if not audience:
+            raise ValueError("MONGODB_AUTH=gcp-oidc needs MONGODB_OIDC_AUDIENCE")
+        from urllib.parse import quote, urlsplit
+
+        if urlsplit(uri).password:
+            raise ValueError("MONGODB_AUTH=gcp-oidc: MONGODB_URI must not carry a password")
+        if "?" in uri:
+            sep = "&"
+        elif uri.endswith("/") or uri.split("://", 1)[-1].count("/") >= 1:
+            sep = "?"
+        else:
+            sep = "/?"
+        props = f"ENVIRONMENT:gcp,TOKEN_RESOURCE:{quote(audience, safe='')}"
+        return f"{uri}{sep}authMechanism=MONGODB-OIDC&authMechanismProperties={props}"
 
     def resolved_mcp_datasources_url(self) -> str:
         """URL of the in-process data sources MCP server.
@@ -1156,6 +1386,9 @@ class Settings(BaseSettings):
         a tool needs its endpoint and identity variables too, and the operator
         named the key explicitly.
         """
+        provider = self.secret_provider()
+        if provider.is_managed(key):
+            return provider.get(key)
         val = os.environ.get(key)
         if val:
             return val
@@ -1231,7 +1464,36 @@ class Settings(BaseSettings):
                 continue
             if any(key.endswith(s) for s in _CREDENTIAL_SUFFIXES):
                 result[key] = val
+        # Secrets read from Secret Manager are forwardable under the same
+        # rules; their values are fetched (and cached) only here.
+        provider = self.secret_provider()
+        for key in provider.managed_names():
+            if key in _SYSTEM_ONLY_ALIASES or not any(key.endswith(s) for s in _CREDENTIAL_SUFFIXES):
+                continue
+            value = provider.get(key)
+            if value:
+                result[key] = value
+            else:
+                result.pop(key, None)
         return result
+
+    def forwardable_config_names(self) -> list[str]:
+        """Names :meth:`get_forwardable_config` would return, reading no secret."""
+        names = set()
+        from dotenv import dotenv_values
+        env_file = self.model_config.get("env_file", ".env")
+        try:
+            dot = dotenv_values(env_file) if env_file else {}
+        except Exception:
+            dot = {}
+        for key, val in {**{k: v for k, v in dot.items() if v}, **os.environ}.items():
+            if val:
+                names.add(key)
+        names.update(self.secret_provider().managed_names())
+        return sorted(
+            k for k in names
+            if k not in _SYSTEM_ONLY_ALIASES and any(k.endswith(s) for s in _CREDENTIAL_SUFFIXES)
+        )
 
     # ── MCP server registry ────────────────────────────────────────────────
 

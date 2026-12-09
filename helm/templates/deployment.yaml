@@ -21,10 +21,18 @@ spec:
 {{- end }}
     spec:
       serviceAccountName: {{ include "ai-agents-carrier.serviceAccountName" . }}
+{{- with .Values.podSecurityContext }}
+      securityContext:
+{{ toYaml . | indent 8 }}
+{{- end }}
       containers:
         - name: backend
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+{{- with .Values.securityContext }}
+          securityContext:
+{{ toYaml . | indent 12 }}
+{{- end }}
           ports:
             - containerPort: 8000
               name: http
@@ -93,8 +101,12 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 20
-{{- if or .Values.graphs $loginScript }}
+{{- if or .Values.graphs $loginScript .Values.writableDirs }}
           volumeMounts:
+{{- range $i, $dir := .Values.writableDirs }}
+            - name: writable-{{ $i }}
+              mountPath: {{ $dir.path }}
+{{- end }}
 {{- if .Values.graphs }}
             - name: graph-definitions
               mountPath: /app/graphs
@@ -108,8 +120,16 @@ spec:
 {{- end }}
           resources:
 {{ toYaml .Values.resources | indent 12 }}
-{{- if or .Values.graphs $loginScript }}
+{{- if or .Values.graphs $loginScript .Values.writableDirs }}
       volumes:
+{{- range $i, $dir := .Values.writableDirs }}
+        - name: writable-{{ $i }}
+          emptyDir:
+{{- if $dir.sizeLimit }}
+            sizeLimit: {{ $dir.sizeLimit }}
+{{- else }} {}
+{{- end }}
+{{- end }}
 {{- if .Values.graphs }}
         - name: graph-definitions
           configMap:

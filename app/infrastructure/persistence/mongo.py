@@ -449,25 +449,25 @@ class MongoClientProvider:
 
     def get_repository(self) -> MongoGraphRunRepository:
         if self._client is None:
-            self._client = AsyncIOMotorClient(self._settings.mongodb_uri)
+            self._client = AsyncIOMotorClient(self._settings.resolved_mongodb_uri())
         db = self._client[self._settings.mongodb_database]
         return MongoGraphRunRepository(db[self._COLLECTION])
 
     def get_pvc_lease_repository(self) -> MongoPvcLeaseRepository:
         if self._client is None:
-            self._client = AsyncIOMotorClient(self._settings.mongodb_uri)
+            self._client = AsyncIOMotorClient(self._settings.resolved_mongodb_uri())
         db = self._client[self._settings.mongodb_database]
         return MongoPvcLeaseRepository(db[_PVC_COLLECTION])
 
     def get_agent_task_repository(self) -> MongoAgentTaskRepository:
         if self._client is None:
-            self._client = AsyncIOMotorClient(self._settings.mongodb_uri)
+            self._client = AsyncIOMotorClient(self._settings.resolved_mongodb_uri())
         db = self._client[self._settings.mongodb_database]
         return MongoAgentTaskRepository(db[_AGENT_TASK_COLLECTION])
 
     def get_warm_pod_repository(self) -> MongoWarmPodRepository:
         if self._client is None:
-            self._client = AsyncIOMotorClient(self._settings.mongodb_uri)
+            self._client = AsyncIOMotorClient(self._settings.resolved_mongodb_uri())
         db = self._client[self._settings.mongodb_database]
         return MongoWarmPodRepository(db[_WARM_POD_COLLECTION])
 

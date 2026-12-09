@@ -248,6 +248,12 @@ def _redact_secrets(payload: dict[str, Any]) -> dict[str, Any]:
         for field in _SECRET_FIELDS.get(auth.get("type", ""), ()):
             if field in auth:
                 auth[field] = REDACTED_SECRET
+        # Ciphertext is not for callers; reference names are not secret.
+        if auth.get("secret_enc"):
+            auth["secret_enc"] = REDACTED_SECRET
+        for ref_field in ("from_config", "secret_ref", "secret_enc"):
+            if ref_field in auth and auth[ref_field] is None:
+                auth.pop(ref_field)
         if auth.get("bound_host") is None:
             auth.pop("bound_host", None)
     return payload
@@ -283,6 +289,14 @@ def _merge_auth_secrets(incoming: dict[str, Any], existing: dict[str, Any]) -> d
     for field in _SECRET_FIELDS.get(incoming.get("type", ""), ()):
         if incoming.get(field) == REDACTED_SECRET and field in existing_auth:
             incoming[field] = existing_auth[field]
+            # A stored reference or ciphertext travels with the placeholder,
+            # unless the caller named a new reference.
+            if not incoming.get("from_config") and not incoming.get("secret_ref"):
+                for ref_field in ("from_config", "secret_ref", "secret_enc"):
+                    if existing_auth.get(ref_field):
+                        incoming[ref_field] = existing_auth[ref_field]
+            if incoming.get("secret_enc") == REDACTED_SECRET:
+                incoming["secret_enc"] = existing_auth.get("secret_enc")
             # A stored secret keeps the host it was entered for (see
             # app.infrastructure.net.secret_binding).
             incoming["bound_host"] = existing_auth.get("bound_host")

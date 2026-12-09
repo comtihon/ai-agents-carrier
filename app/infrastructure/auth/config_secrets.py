@@ -61,7 +61,26 @@ def resolve_auth_from_config(
     empty secret would resurface later as an opaque 401 from the target API,
     with the definition looking perfectly well-formed.
     """
-    if not isinstance(auth, dict) or FROM_CONFIG_FIELD not in auth:
+    if not isinstance(auth, dict):
+        return auth
+    settings = settings or get_settings()
+    if settings.datasource_secret_storage == "protected":
+        if FROM_CONFIG_FIELD not in auth and "secret_ref" not in auth:
+            return auth
+        # Store the reference, not the value: resolved per request.
+        from app.infrastructure.auth.datasource_secrets import (
+            DatasourceSecretError,
+            validate_reference,
+        )
+        try:
+            return validate_reference(auth, target_url, settings)
+        except DatasourceSecretError as exc:
+            raise AuthFromConfigError(str(exc)) from None
+    if "secret_ref" in auth:
+        raise AuthFromConfigError(
+            "auth.secret_ref needs DATASOURCE_SECRET_STORAGE=protected on this backend"
+        )
+    if FROM_CONFIG_FIELD not in auth:
         return auth
     resolved = dict(auth)
     key = (resolved.pop(FROM_CONFIG_FIELD) or "").strip()
@@ -73,7 +92,6 @@ def resolve_auth_from_config(
         )
     if not key:
         raise AuthFromConfigError("auth.from_config must name a config key")
-    settings = settings or get_settings()
     available = settings.get_forwardable_config()
     if key not in available:
         raise AuthFromConfigError(f"config key '{key}' is not set on this backend")

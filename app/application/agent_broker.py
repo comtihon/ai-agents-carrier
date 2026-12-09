@@ -1,0 +1,141 @@
+"""Hand agents a run-bound grant instead of credentials (``MCP_BROKER_ENABLED``).
+
+``_build_agent_config`` (synchronous) writes placeholders where a credential
+used to go — the proxy URL base and the grant itself — and records what the
+grant must allow under ``agent_config["_broker"]``. Once the runtime knows who
+will run the step (which pod, which runner), :func:`materialize_grant` mints
+the grant (KMS signing is async) bound to that identity and fills the
+placeholders in.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+from typing import Any
+
+from app.core.config import BRAIN_MCP_NAME, DATASOURCES_MCP_NAME
+
+logger = logging.getLogger(__name__)
+
+GRANT_PLACEHOLDER = "__CARRIER_AGENT_GRANT__"
+BASE_PLACEHOLDER = "__CARRIER_BROKER_BASE__"
+BROKER_KEY = "_broker"
+
+
+def broker_active(settings: Any) -> bool:
+    return bool(
+        getattr(settings, "mcp_broker_enabled", False)
+        and (getattr(settings, "agent_grant_kms_key_version", None)
+             or getattr(settings, "agent_grant_signing_key", None))
+    )
+
+
+def proxy_entry(intg: Any) -> dict[str, Any]:
+    return {
+        "name": intg.name,
+        "transport": "streamable_http",
+        "env": {},
+        "url": f"{BASE_PLACEHOLDER}/mcp/proxy/{intg.name}",
+        "api_key": GRANT_PLACEHOLDER,
+        "brokered": True,
+    }
+
+
+def llm_broker_env(llm_intg: Any) -> dict[str, str]:
+    """Env an agent's LLM SDK needs to go through carrier's LLM proxy."""
+    url = f"{BASE_PLACEHOLDER}/llm-proxy/{llm_intg.name}"
+    env = {llm_intg.resolved_api_key_env(): GRANT_PLACEHOLDER}
+    if llm_intg.resolved_api_style() == "anthropic":
+        env["ANTHROPIC_BASE_URL"] = url
+        env.setdefault("ANTHROPIC_API_KEY", GRANT_PLACEHOLDER)
+    else:
+        env[f"{llm_intg.name.upper().replace('-', '_')}_BASE_URL"] = url
+        if llm_intg.name.lower() == "openai":
+            env["OPENAI_BASE_URL"] = url
+    return env
+
+
+def _fill(value: Any, grant: str, base: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(GRANT_PLACEHOLDER, grant).replace(BASE_PLACEHOLDER, base)
+    if isinstance(value, list):
+        return [_fill(v, grant, base) for v in value]
+    if isinstance(value, dict):
+        return {k: _fill(v, grant, base) for k, v in value.items()}
+    return value
+
+
+def is_grant_entry(entry: dict[str, Any]) -> bool:
+    """An MCP entry whose credential is a carrier-minted, scoped grant."""
+    return bool(entry.get("brokered")) or entry.get("name") in (DATASOURCES_MCP_NAME, BRAIN_MCP_NAME)
+
+
+def strip_raw_credentials(servers: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Drop MCP entries that would hand a machine outside carrier a raw token."""
+    kept, dropped = [], []
+    for s in servers or []:
+        if s.get("api_key") and not is_grant_entry(s):
+            dropped.append(str(s.get("name")))
+            continue
+        kept.append(s)
+    return kept, dropped
+
+
+async def materialize_grant(
+    agent_config: dict[str, Any],
+    *,
+    settings: Any,
+    agent_id: str,
+    run_id: str,
+    scope: str,
+    workflow_id: str | None,
+    base_url: str,
+    cnf: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return *agent_config* with a minted grant in place of the placeholders.
+
+    Without a ``_broker`` spec the config is returned unchanged (broker off).
+    If minting fails, every brokered entry and proxied credential is removed
+    rather than sent with a placeholder.
+    """
+    spec = agent_config.get(BROKER_KEY)
+    if not spec:
+        return agent_config
+    config = {k: v for k, v in agent_config.items() if k != BROKER_KEY}
+    from app.infrastructure.auth.agent_grant import AgentGrant, GrantError, mint_agent_grant
+
+    grant = AgentGrant(
+        run_id=run_id or "", scope=scope or "", agent_id=agent_id, workflow_id=workflow_id or "",
+        mcp=spec.get("mcp") or {}, mcp_opts=spec.get("mcp_opts") or {}, llm=spec.get("llm") or {},
+        cnf=cnf or {},
+    )
+    try:
+        token = await mint_agent_grant(grant, settings)
+    except (GrantError, Exception) as exc:  # noqa: BLE001
+        logger.error("agent '%s' (run '%s'): could not mint the broker grant (%s); "
+                     "brokered MCP servers and LLM access withheld", agent_id, run_id, type(exc).__name__)
+        config["mcp_servers"] = [s for s in config.get("mcp_servers") or [] if not s.get("brokered")]
+        config["credentials"] = {
+            k: v for k, v in (config.get("credentials") or {}).items()
+            if GRANT_PLACEHOLDER not in str(v) and BASE_PLACEHOLDER not in str(v)
+        }
+        return config
+    base = base_url.rstrip("/")
+    for key in ("mcp_servers", "credentials", "llm_proxy"):
+        if key in config:
+            config[key] = _fill(copy.deepcopy(config[key]), token, base)
+    logger.info(
+        "agent '%s' (run '%s', scope '%s'): broker grant %s for MCP %s, LLM %s, bound to %s",
+        agent_id, run_id, scope, grant.jti[:12], sorted(grant.mcp), sorted(grant.llm),
+        (cnf or {}).get("kind") or "nothing",
+    )
+    return config
+
+
+def pod_binding(settings: Any, namespace: str, release: str) -> dict[str, Any]:
+    return {"kind": "pod", "namespace": namespace, "release": release}
+
+
+def runner_binding(runner: Any) -> dict[str, Any]:
+    thumb = getattr(runner, "device_key_thumbprint", None) or ""
+    return {"kind": "runner", "runners": {runner.id: thumb} if thumb else {}}

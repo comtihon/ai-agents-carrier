@@ -38,6 +38,10 @@ class Runner(OwnedResource):
     labels: dict[str, str] = Field(default_factory=dict)
     # sha256 of the runner credential's secret; never returned by the API.
     secret_hash: str = ""
+    # Public P-256 JWK the machine signs broker requests with
+    # (app.infrastructure.auth.agent_identity), and its RFC 7638 thumbprint.
+    device_key: dict[str, str] | None = None
+    device_key_thumbprint: str | None = None
     approved_by: str | None = None
     approved_by_name: str | None = None
     created_at: datetime | None = None
@@ -68,6 +72,7 @@ class RunnerEnrollment(BaseModel):
     agents: list[str] = Field(default_factory=list)
     default_agent: str | None = None
     request_ip: str | None = None
+    device_key: dict[str, str] | None = None
     created_at: datetime
     expires_at: datetime
     # Set on approval: the runner the poll hands out a credential for.

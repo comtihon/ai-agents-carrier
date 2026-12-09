@@ -69,7 +69,7 @@ class MongoDBCheckpointSaver(BaseCheckpointSaver):
     Usage::
 
         from pymongo import MongoClient
-        client = MongoClient(settings.mongodb_uri)
+        client = MongoClient(settings.resolved_mongodb_uri())
         checkpointer = MongoDBCheckpointSaver(client, db_name="mydb")
         graph = sg.compile(checkpointer=checkpointer)
     """
