@@ -53,6 +53,8 @@ def same_secret(a: Any, b: Any) -> bool:
     if not da or not db or da.get("type") != db.get("type"):
         return False
     fields = SECRET_FIELDS.get(da.get("type", ""), ())
+    # A stored reference / ciphertext counts as the secret too.
+    fields = fields + ("from_config", "secret_ref", "secret_enc")
     return bool(fields) and all(da.get(f) == db.get(f) for f in fields)
 
 

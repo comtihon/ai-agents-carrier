@@ -194,7 +194,7 @@ async def probe_and_discover(
     try:
         if auth is not None:
             check_auth_target(auth, base_url)
-        headers = await build_auth_headers(auth) if auth is not None else {}
+        headers = await build_auth_headers(auth, url=base_url) if auth is not None else {}
     except Exception as exc:
         headers = {}
         auth_error = f"Could not resolve credentials: {exc}"
@@ -258,7 +258,7 @@ async def fetch_and_parse_spec(
     try:
         if auth is not None:
             check_auth_target(auth, schema_url)
-        headers = await build_auth_headers(auth) if auth is not None else {}
+        headers = await build_auth_headers(auth, url=schema_url) if auth is not None else {}
     except Exception as exc:
         raise SpecFetchError(f"Could not resolve credentials: {exc}") from exc
 

@@ -971,7 +971,7 @@ class DataSourceExecutor:
         # mint one for a host it is not meant for.
         check_auth_target(source.auth, source.base_url)
         check_secret_target(source.auth, source.base_url)
-        auth_headers = await build_auth_headers(source.auth, self._token_provider)
+        auth_headers = await build_auth_headers(source.auth, self._token_provider, source.base_url)
         headers = {**source.default_headers, **auth_headers}
 
         if source.kind == "graphql":
@@ -1365,7 +1365,9 @@ def _leaf_name(path: str) -> str:
     return leaf.split("[")[0] or path
 
 
-async def build_auth_headers(auth: Any, token_provider: Any = None) -> dict[str, str]:
+async def build_auth_headers(
+    auth: Any, token_provider: Any = None, url: str | None = None
+) -> dict[str, str]:
     """Resolve the auth block into request headers using the stored secrets.
 
     Shared by the executor and the probe/discovery endpoint
@@ -1396,6 +1398,11 @@ async def build_auth_headers(auth: Any, token_provider: Any = None) -> dict[str,
             )
             provider = get_service_token_provider()
         return await provider.get_auth_header(getattr(auth, "identity", None))
+    if kind in ("bearer", "basic", "header"):
+        # A stored reference / ciphertext is resolved for this request only,
+        # host-checked against *url* (app.infrastructure.auth.datasource_secrets).
+        from app.infrastructure.auth.datasource_secrets import materialize_auth
+        auth = await materialize_auth(auth, url)
     if kind == "bearer":
         return {"Authorization": f"Bearer {auth.token}"}
     if kind == "basic":

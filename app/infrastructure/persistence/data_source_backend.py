@@ -6,6 +6,7 @@ from typing import Any
 
 from app.domain.models.ownership import COMPUTED_FIELDS
 from app.domain.models.data_source_definition import DataSourceDefinition
+from app.infrastructure.auth.datasource_secrets import protect_definition
 from app.infrastructure.net.secret_binding import bind_legacy_doc, bind_on_save
 from app.infrastructure.net.secret_mask import forget_datasource, register_datasource
 
@@ -60,6 +61,9 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
 
     async def create(self, definition: DataSourceDefinition) -> DataSourceDefinition:
         definition = bind_on_save(definition, None)
+        # DATASOURCE_SECRET_STORAGE=protected: a typed-in secret is encrypted
+        # here, the one place every write path goes through.
+        definition = await protect_definition(definition)
         definition.touch()
         await self._col.replace_one(
             {"_id": definition.id},
@@ -71,6 +75,7 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
 
     async def update(self, source_id: str, definition: DataSourceDefinition) -> DataSourceDefinition:
         definition = bind_on_save(definition, await self.get(source_id))
+        definition = await protect_definition(definition)
         definition.id = source_id
         definition.touch()
         await self._col.replace_one(

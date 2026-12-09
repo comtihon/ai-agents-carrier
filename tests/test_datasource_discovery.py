@@ -314,7 +314,7 @@ def _patch_probe_http(monkeypatch, status_code: int = 200) -> _FakeClient:
 
 
 def _patch_auth_headers(monkeypatch, *, raises: Exception | None = None, headers: dict | None = None):
-    async def _build(auth, token_provider=None):
+    async def _build(auth, token_provider=None, url=None):
         if raises is not None:
             raise raises
         return headers or {}
