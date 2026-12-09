@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import app.compat  # noqa: F401 — must be first, patches langgraph.graph.graph
+import asyncio
 
 import logging
 import secrets
@@ -599,6 +600,15 @@ async def lifespan(app: FastAPI):
     # create_app stashes the Settings it resolved; reuse it so the mount and the
     # tool registration below cannot disagree with it.
     settings = getattr(app.state, "settings", None) or get_settings()
+    provider = settings.secret_provider()
+    if provider.source == "gsm":
+        # Warm the in-memory cache and report, by name only, what is readable.
+        readable = await asyncio.to_thread(provider.prefetch)
+        missing = sorted(k for k, ok in readable.items() if not ok)
+        logger.info(
+            "secrets: %d read from Secret Manager%s", len(readable) - len(missing),
+            f"; unreadable: {', '.join(missing)}" if missing else "",
+        )
     container = build_container(settings)
     await container.startup()
     app.state.container = container
