@@ -30,6 +30,7 @@ from app.api.mcp.brain_server import (
 )
 from app.api.mcp.management_server import get_management_mcp, register_management_tools
 from app.api.middleware.auth import OAuthMiddleware
+from app.api.middleware.secret_mask import SecretMaskingMiddleware
 from app.infrastructure.auth.authorization import (
     AuthorizationPolicy,
     Permission,
@@ -83,6 +84,7 @@ from app.infrastructure.auth.datasource_grant import (
     looks_like_grant,
     verify_grant,
 )
+from app.infrastructure.net.secret_mask import get_secret_masker, install_log_masking
 from app.infrastructure.orchestration.chat_agent_loader import load_chat_agent_config
 from app.infrastructure.orchestration.default_workflow import build_default_workflow
 from app.infrastructure.orchestration.router_agent import build_router_graph
@@ -600,6 +602,12 @@ async def lifespan(app: FastAPI):
     container = build_container(settings)
     await container.startup()
     app.state.container = container
+    # Loading the data sources registers their stored credentials with the
+    # secret masker, so they are masked from the first run on.
+    try:
+        await unwrap(container.data_source_backend).list()
+    except Exception:
+        logger.exception("failed to load data source credentials for masking")
 
     # Data sources MCP server: publish the current tool list, then keep its
     # streamable-http session manager running for the app's lifetime.
@@ -709,6 +717,9 @@ async def _visibility_error_response(request: Request, exc: VisibilityError) -> 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # Know the backend's secret values before anything can log or answer.
+    get_secret_masker().load(settings=settings)
+    install_log_masking()
     app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
     app.state.settings = settings
     # Built once and shared by OAuthMiddleware and the management MCP gate.
@@ -743,6 +754,8 @@ def create_app() -> FastAPI:
     # Ownership/visibility refusals are raised from the scoped backends, below
     # every route; this turns them into the status each one names.
     app.add_exception_handler(VisibilityError, _visibility_error_response)
+    # Every response body leaves with the backend's own secret values masked.
+    app.add_middleware(SecretMaskingMiddleware)
     # CORSMiddleware must be outermost — added after OAuthMiddleware so it wraps it
     app.add_middleware(
         CORSMiddleware,

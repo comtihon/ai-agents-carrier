@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import string
 from typing import Any, cast
 
 import httpx
@@ -15,6 +14,8 @@ from app.infrastructure.messaging.slack import (
 )
 from app.infrastructure.messaging.slack import SlackProvider, apply_thread_context
 from app.infrastructure.net.egress import guarded_client, host_matches
+from app.infrastructure.net.secret_mask import mask_secrets
+from app.infrastructure.orchestration.safe_format import render_safe
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +42,9 @@ def _md_to_slack(text: str) -> str:
 
 
 def _render(template: str, ctx: dict) -> str:
-    class _DefaultDict(dict):
-        def __missing__(self, key: str) -> str:
-            return ""
-    try:
-        return string.Formatter().vformat(template, [], _DefaultDict(ctx))  # type: ignore[arg-type]
-    except ValueError:
-        return template
+    # Data-only field lookup: a notify template cannot walk from a state value
+    # to module globals (and from there to the process environment).
+    return render_safe(template, ctx, strict_spec=True)
 
 
 def _truncate(value: str, limit: int = _SLACK_BLOCK_TEXT_LIMIT) -> str:
@@ -135,7 +132,8 @@ async def send_approval_notification(
       {run_id}                  — the workflow run ID
       {approve_url}             — callback URL to approve the run
       {reject_url}              — callback URL to reject the run
-      {slack_bot_token}         — injected from SLACK_BOT_TOKEN setting
+      {slack_bot_token}         — SLACK_BOT_TOKEN, in ``headers`` / ``auth`` only,
+                                  and only when ``url`` is Slack's own API
       {slack_approvals_channel} — injected from SLACK_APPROVALS_CHANNEL setting
       Any key from the current graph state (e.g. {plan}, {request}).
 
@@ -160,16 +158,33 @@ async def send_approval_notification(
     base = base_url.rstrip("/")
     ctx["approve_url"] = f"{base}/api/v1/callbacks/{run_id}/approve"
     ctx["reject_url"] = f"{base}/api/v1/callbacks/{run_id}/reject"
-    # Inject Slack credentials so notify configs can reference them as {slack_bot_token}
-    # and {slack_approvals_channel} without storing sensitive values in the database.
-    ctx.setdefault("slack_bot_token", settings.slack_bot_token)
     ctx.setdefault("slack_approvals_channel", settings.slack_approvals_channel)
+    # The bot token is never part of the general context: a state value of the
+    # same name is dropped, and the real token is only offered to the request's
+    # credentials (headers / auth), never to its url or payload.
+    ctx.pop("slack_bot_token", None)
 
     url = _render(url, ctx)
     method = notify.get("method", "POST").upper()
 
+    # {slack_bot_token} -- configs reference it instead of storing the token --
+    # resolves only for a request to Slack's own API. A config that asks for
+    # it on any other host is refused outright rather than sent without it.
+    cred_ctx = dict(ctx)
+    if host_matches(httpx.URL(url).host, ["slack.com"]):
+        cred_ctx["slack_bot_token"] = settings.slack_bot_token or ""
+    elif "slack_bot_token" in json.dumps(
+        [notify.get("url"), notify.get("headers"), notify.get("auth"), notify.get("payload")],
+        default=str,
+    ):
+        logger.error(
+            "run %s: notify config sends the Slack bot token to %s — refused",
+            run_id, httpx.URL(url).host,
+        )
+        return None
+
     headers: dict[str, str] = {
-        k: _render(str(v), ctx)
+        k: _render(str(v), cred_ctx)
         for k, v in notify.get("headers", {}).items()
     }
 
@@ -177,14 +192,14 @@ async def send_approval_notification(
     auth_config = notify.get("auth", {})
     auth_type = auth_config.get("type", "").lower()
     if auth_type == "bearer":
-        token = _render(auth_config.get("token", ""), ctx)
+        token = _render(auth_config.get("token", ""), cred_ctx)
         headers["Authorization"] = f"Bearer {token}"
     elif auth_type == "basic":
-        username = _render(auth_config.get("username", ""), ctx)
-        password = _render(auth_config.get("password", ""), ctx)
+        username = _render(auth_config.get("username", ""), cred_ctx)
+        password = _render(auth_config.get("password", ""), cred_ctx)
         httpx_auth = (username, password)
 
-    payload = await _render_value(notify.get("payload", {}), ctx, settings)
+    payload = mask_secrets(await _render_value(notify.get("payload", {}), ctx, settings))
 
     # For Slack chat.postMessage: if a previous approval already created a thread,
     # reply in that thread and tag whoever approved it.  The payload surgery is
@@ -332,9 +347,10 @@ async def post_slack_addon_notification(
     ctx["run_id"] = run_id
     ctx["questions"] = _format_questions(questions) if questions else ""
     ctx.setdefault("request", "")
-    # Inject Slack credentials so payload templates can reference {slack_bot_token}
-    # and {slack_approvals_channel} without storing them in the workflow definition.
-    ctx.setdefault("slack_bot_token", settings.slack_bot_token or "")
+    # {slack_approvals_channel} saves storing the channel in the definition.
+    # The bot token is not offered: the provider authenticates the post itself,
+    # and a token rendered into the payload would be posted as message text.
+    ctx.pop("slack_bot_token", None)
     ctx.setdefault("slack_approvals_channel", settings.slack_approvals_channel or "")
 
     try:
@@ -344,7 +360,7 @@ async def post_slack_addon_notification(
         logger.warning("run %s: slack addon payload JSON parse failed: %s", run_id, exc)
         return
 
-    payload = await _render_value(payload, ctx, settings)
+    payload = mask_secrets(await _render_value(payload, ctx, settings))
 
     try:
         await _slack(bot_token).post_payload(payload)

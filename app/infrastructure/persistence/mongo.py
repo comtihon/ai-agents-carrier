@@ -10,6 +10,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import Settings
 from app.domain.models.graph_run import GraphRun
+from app.infrastructure.net.secret_mask import mask_secrets
 
 
 class DuplicateTriggerError(Exception):
@@ -180,7 +181,7 @@ class MongoGraphRunRepository:
             {"_id": run_id, "status": {"$in": list(INCOMPLETE_STATUSES)}},
             {"$set": {
                 "status": "failed",
-                "state.error": error,
+                "state.error": mask_secrets(error),
                 "agent_url": None,
                 "updated_at": datetime.now(timezone.utc),
             }},
@@ -253,6 +254,12 @@ class MongoGraphRunRepository:
     def _to_doc(run: GraphRun) -> dict[str, Any]:
         data = run.model_dump(mode="python")
         data["_id"] = data.pop("id")
+        # Run documents are what GET /runs hands back: no backend secret value
+        # is stored in one. The definition snapshot is left alone -- it is a
+        # copy of the stored definition, which a resume rebuilds the graph from.
+        definition = data.pop("workflow_definition", None)
+        data = mask_secrets(data)
+        data["workflow_definition"] = definition
         return data
 
     @staticmethod
@@ -267,7 +274,9 @@ class MongoGraphRunRepository:
 
     async def set_dynamic(self, run_id: str, step_id: str, data: dict[str, Any]) -> None:
         """Write one dynamic step's DAG without touching the rest of the run."""
-        await self._collection.update_one({"_id": run_id}, {"$set": {f"dynamic.{step_id}": data}})
+        await self._collection.update_one(
+            {"_id": run_id}, {"$set": {f"dynamic.{step_id}": mask_secrets(data)}}
+        )
 
     async def list_children(self, parent_run_id: str) -> list[GraphRun]:
         """Dynamic job attempts spawned by *parent_run_id* (summary projection)."""
@@ -324,6 +333,7 @@ class MongoAgentTaskRepository:
         _insert_only_keys = {"run_id", "step_id", "agent_id", "created_at", "max_loops", "outputs", "loop_count"}
         set_on_insert: dict[str, Any] = {}
         set_fields: dict[str, Any] = {}
+        task = mask_secrets(task)
         for key, value in task.items():
             if key == "_id":
                 continue
@@ -345,6 +355,7 @@ class MongoAgentTaskRepository:
         return await self._col.find_one({"_id": task_id})
 
     async def update_task(self, task_id: str, fields: dict[str, Any]) -> None:
+        fields = dict(mask_secrets(fields))
         fields["updated_at"] = datetime.now(timezone.utc)
         await self._col.update_one({"_id": task_id}, {"$set": fields})
 
@@ -352,7 +363,7 @@ class MongoAgentTaskRepository:
         if outputs:
             await self._col.update_one(
                 {"_id": task_id},
-                {"$push": {"outputs": {"$each": outputs}}, "$set": {"updated_at": datetime.now(timezone.utc)}},
+                {"$push": {"outputs": {"$each": mask_secrets(outputs)}}, "$set": {"updated_at": datetime.now(timezone.utc)}},
             )
 
     async def list_running_tasks(self) -> list[dict[str, Any]]:

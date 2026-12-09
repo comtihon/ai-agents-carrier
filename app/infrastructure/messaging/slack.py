@@ -155,6 +155,11 @@ class SlackProvider(MessagingProvider):
             )
         url = f"{API_BASE}/{method}"
         headers = {"Authorization": f"Bearer {token}"}
+        # Whatever a workflow posts, a backend secret value goes out as ****.
+        from app.infrastructure.net.secret_mask import mask_secrets
+
+        json_body = mask_secrets(json_body) if json_body is not None else None
+        form = mask_secrets(form) if form else form
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 if json_body is not None:

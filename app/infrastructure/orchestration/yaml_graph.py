@@ -8,8 +8,6 @@ import contextlib
 import os
 import tempfile
 import re
-import string
-from _string import formatter_field_name_split as _formatter_field_name_split
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
@@ -880,6 +878,30 @@ def _approval_interrupt_payload(case: Any) -> dict[str, Any]:
     }
 
 
+def _mask_step_result(result: Any) -> Any:
+    """A step's state update with the backend's own secret values masked.
+
+    Every step's output passes through here before it reaches run state, the
+    checkpoint or the step output store: whatever a script printed, an agent
+    returned or a tool answered, a backend credential comes out as ``****``.
+    """
+    from app.infrastructure.net.secret_mask import mask_secrets
+
+    if isinstance(result, dict):
+        return mask_secrets(result)
+    update = getattr(result, "update", None)
+    if isinstance(update, dict):
+        masked = mask_secrets(update)
+        if masked is not update:
+            import dataclasses
+
+            try:
+                return dataclasses.replace(result, update=masked)  # langgraph Command
+            except Exception:  # noqa: BLE001 — not a dataclass: leave as is
+                logger.warning("could not mask a %s step update", type(result).__name__)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # YAML graph runner
 # ---------------------------------------------------------------------------
@@ -912,6 +934,16 @@ class _StreamRef:
             return getattr(self._handle, str(key))
         except AttributeError as exc:
             raise KeyError(key) from exc
+
+    def template_get(self, key: Any) -> Any:
+        """``{result.items}`` for the safe template renderer: plain fields only."""
+        name = str(key)
+        if name.startswith("_"):
+            raise KeyError(key)
+        value = getattr(self._handle, name, None)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        raise KeyError(key)
 
     def __format__(self, fmt: str) -> str:
         return self._handle.summary()
@@ -1407,7 +1439,8 @@ class YamlGraphRunner:
         async def _io(state: dict, config=None) -> dict:
             store = self._step_output_store
             if store is None:
-                return (await fn(state)) if is_async else fn(state)
+                result = (await fn(state)) if is_async else fn(state)
+                return _mask_step_result(result)
             run_id = self._run_id_from(config)
             try:
                 hydrated = await store.hydrate(state, needed, step_id=step_id)
@@ -1418,7 +1451,7 @@ class YamlGraphRunner:
                 if run is not None and getattr(run, "id", None) == run_id:
                     run.step_statuses[step_id] = "running"
                 raise
-            result = (await fn(hydrated)) if is_async else fn(hydrated)
+            result = _mask_step_result((await fn(hydrated)) if is_async else fn(hydrated))
             if not run_id or not isinstance(result, dict) or not result:
                 return result
             return await store.offload(
@@ -3047,6 +3080,12 @@ class YamlGraphRunner:
                 raise ValueError(
                     "`workspace` needs a sandboxed step with sandbox_runtime 'docker' or 'k8s'"
                 )
+            # In-process code can reach whatever this process can (os.environ,
+            # module globals): there is no isolating it here, which is why it
+            # is ADMIN-only (sandbox_guard). It is handed only `state` and the
+            # stream accessors -- no settings, no container -- and whatever it
+            # outputs passes through the secret masker like every step's.
+            #
             # Single namespace for globals and locals -- see the same
             # fix in script_sandbox's bootstrap. Two namespaces make a
             # top-level `def` invisible to another function's body, so
@@ -3871,48 +3910,27 @@ class YamlGraphRunner:
     def _render(template: str, state: dict) -> str:
         """Render a {key} template against state; missing keys render as empty string.
 
-        Supports {env.VAR_NAME} and {env[VAR_NAME]} to read environment variables.
-        Chained access like {obj[key1][key2]} renders as empty string when any level is missing.
+        Fields may only walk data: ``{a.b}`` / ``{a[b]}`` read a dict key and
+        ``{rows[0]}`` indexes a list. Attribute access on anything else and any
+        ``_``-prefixed name render empty (see ``safe_format``). Process env vars
+        are not reachable, except names in ``TEMPLATE_ENV_ALLOWLIST`` as
+        ``{env.NAME}`` (non-secret config only; empty by default).
         """
-        class _EnvAccessor:
-            def __getattr__(self, name: str) -> str:
-                return os.environ.get(name, "")
-            def __getitem__(self, name: str) -> str:
-                return os.environ.get(name, "")
+        from app.core.config import get_settings
+        from app.infrastructure.orchestration.safe_format import (
+            render_safe,
+            template_env_namespace,
+        )
 
-        class _Safe:
-            """Returned for missing keys; silently absorbs further attribute/item access."""
-            def __getattr__(self, name: str) -> "_Safe":
-                return _Safe()
-            def __getitem__(self, key: object) -> "_Safe":
-                return _Safe()
-            def __format__(self, fmt: str) -> str:
-                return ""
-            def __str__(self) -> str:
-                return ""
-
-        class _DefaultDict(dict):
-            def __missing__(self, key: str) -> "_Safe":
-                return _Safe()
-
-        class _Formatter(string.Formatter):
-            """``{event.field}`` reads a dict key, as the trigger docs promise."""
-            def get_field(self, field_name, args, kwargs):  # type: ignore[override]
-                first, rest = _formatter_field_name_split(field_name)
-                obj = self.get_value(first, args, kwargs)
-                for is_attr, key in rest:
-                    if is_attr and isinstance(obj, dict):
-                        obj = obj[key] if key in obj else _Safe()
-                    else:
-                        obj = getattr(obj, key) if is_attr else obj[key]
-                return obj, first
-
-        d = _DefaultDict(_stream_safe_state(state))
-        d["env"] = _EnvAccessor()
+        ctx = dict(_stream_safe_state(state))
         try:
-            return _Formatter().vformat(template, [], d)  # type: ignore[arg-type]
-        except ValueError:
-            return template
+            allowed = get_settings().template_env_allowlist
+        except Exception:  # noqa: BLE001 — no settings, no env
+            allowed = []
+        # Always shadow a state key called "env": "{env.X}" must never mean
+        # anything but the allow-listed config values.
+        ctx["env"] = template_env_namespace(allowed)
+        return render_safe(template, ctx)
 
     # A config value that is exactly one placeholder, e.g. "{rows}".
     _WHOLE_PLACEHOLDER = re.compile(r"^\{([A-Za-z_][A-Za-z0-9_]*)((?:\[[^\]]+\]|\.[A-Za-z_][A-Za-z0-9_]*)*)\}$")
@@ -3941,11 +3959,15 @@ class YamlGraphRunner:
         current: Any = state[head]
         for part in re.findall(r"\[([^\]]+)\]|\.([A-Za-z_][A-Za-z0-9_]*)", path):
             key = part[0] or part[1]
+            if key.startswith("_"):
+                return None
             try:
                 if isinstance(current, (list, tuple)) and key.lstrip("-").isdigit():
                     current = current[int(key)]
-                else:
+                elif isinstance(current, dict):
                     current = current[key]
+                else:
+                    return None
             except (KeyError, IndexError, TypeError):
                 return None
         if as_data_ref(current) is not None:

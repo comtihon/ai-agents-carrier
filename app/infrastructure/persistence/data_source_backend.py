@@ -7,6 +7,7 @@ from typing import Any
 from app.domain.models.ownership import COMPUTED_FIELDS
 from app.domain.models.data_source_definition import DataSourceDefinition
 from app.infrastructure.net.secret_binding import bind_legacy_doc, bind_on_save
+from app.infrastructure.net.secret_mask import forget_datasource, register_datasource
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
             self._to_doc(definition),
             upsert=True,
         )
+        register_datasource(definition)
         return definition
 
     async def update(self, source_id: str, definition: DataSourceDefinition) -> DataSourceDefinition:
@@ -76,10 +78,12 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
             self._to_doc(definition),
             upsert=True,
         )
+        register_datasource(definition)
         return definition
 
     async def delete(self, source_id: str) -> None:
         await self._col.delete_one({"_id": source_id})
+        forget_datasource(source_id)
 
     async def close(self) -> None:
         self._client.close()
@@ -94,4 +98,7 @@ class MongoDataSourceBackend(DataSourceDefinitionBackend):
     def _from_doc(doc: dict[str, Any]) -> DataSourceDefinition:
         data = bind_legacy_doc(dict(doc))
         data["id"] = data.pop("_id")
-        return DataSourceDefinition.model_validate(data)
+        definition = DataSourceDefinition.model_validate(data)
+        # Every load refreshes what the secret masker knows of this source.
+        register_datasource(definition)
+        return definition
