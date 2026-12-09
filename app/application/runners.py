@@ -123,6 +123,14 @@ class EnrollmentService:
                 break
         else:  # pragma: no cover - a million codes are not all pending
             raise EnrollmentError(503, "no free approval number; try again")
+        device_key = None
+        if body.get("device_key") is not None:
+            from app.infrastructure.auth.agent_identity import IdentityError, normalize_public_jwk
+
+            try:
+                device_key = normalize_public_jwk(body.get("device_key"))
+            except (IdentityError, Exception) as exc:  # noqa: BLE001
+                raise EnrollmentError(400, f"invalid device_key: {exc}") from None
         poll_token = secrets.token_urlsafe(32)
         agents = clean_agents(body.get("agents"))
         default_agent = body.get("default_agent")
@@ -138,6 +146,7 @@ class EnrollmentService:
             agents=agents,
             default_agent=default_agent if default_agent in agents else (agents[0] if agents else None),
             request_ip=ip,
+            device_key=device_key,
             created_at=now,
             expires_at=now + timedelta(seconds=self.ttl_s),
         )
@@ -196,6 +205,8 @@ class EnrollmentService:
             team_id=team_id if visibility == "team" else None,
             approved_by=getattr(subject, "id", None),
             approved_by_name=getattr(subject, "name", None) or getattr(subject, "email", None),
+            device_key=e.device_key,
+            device_key_thumbprint=_thumbprint(e.device_key),
             created_at=utcnow(),
         )
         if not await self.backend.transition_enrollment(
@@ -231,6 +242,49 @@ class EnrollmentService:
         secret = secrets.token_urlsafe(32)
         await self.backend.update_runner(runner.id, {"secret_hash": sha256(secret)})
         return {"status": "approved", "runner_id": runner.id, "runner_name": runner.name, "token": f"{runner.id}.{secret}"}
+
+
+def _new_replay_cache():
+    from app.infrastructure.auth.agent_identity import ProofReplayCache
+
+    return ProofReplayCache()
+
+
+_ROTATION_REPLAY = _new_replay_cache()
+
+
+def _thumbprint(jwk: dict[str, Any] | None) -> str | None:
+    if not jwk:
+        return None
+    from app.infrastructure.auth.agent_identity import jwk_thumbprint
+
+    return jwk_thumbprint(jwk)
+
+
+async def set_device_key(backend: Any, runner: Runner, jwk: Any, *, proof: str | None, url: str,
+                         runner_token: str, max_age: int) -> str:
+    """Register or rotate a runner's device key.
+
+    The first key needs only the runner credential. Replacing a key needs a
+    request proof signed with the current key as well, so a leaked runner
+    token alone cannot re-bind the machine's broker grants to another key.
+    """
+    from app.infrastructure.auth.agent_identity import IdentityError, normalize_public_jwk, verify_runner_proof
+
+    try:
+        key = normalize_public_jwk(jwk)
+        if runner.device_key_thumbprint:
+            if not proof:
+                raise IdentityError("replacing the device key needs a proof signed with the current key")
+            verify_runner_proof(
+                proof, runner_token, {runner.device_key_thumbprint}, method="PUT", url=url,
+                max_age=max_age, replay=_ROTATION_REPLAY,
+            )
+    except IdentityError as exc:
+        raise EnrollmentError(403 if runner.device_key_thumbprint else 400, str(exc)) from None
+    thumb = _thumbprint(key) or ""
+    await backend.update_runner(runner.id, {"device_key": key, "device_key_thumbprint": thumb})
+    return thumb
 
 
 async def authenticate_runner(backend: Any, authorization: str | None) -> Runner | None:
