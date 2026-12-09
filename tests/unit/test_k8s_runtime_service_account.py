@@ -96,8 +96,8 @@ async def test_no_service_account_flags_when_unset():
 
 
 @pytest.mark.asyncio
-async def test_agent_helm_values_override_the_default():
-    """A per-agent serviceAccount.* is the more specific intent and must win."""
+async def test_agent_helm_values_cannot_override_the_service_account():
+    """An agent's helm_values may not pick its identity: the operator's wins."""
     agent_def = AgentDefinition(
         id="researcher",
         default_runtime="k8s",
@@ -108,5 +108,4 @@ async def test_agent_helm_values_override_the_default():
 
     pairs = _set_pairs(await _deploy(runtime, agent_def))
 
-    assert pairs["serviceAccount.name"] == "special-agent"
-    assert "serviceAccount.create" not in pairs
+    assert pairs["serviceAccount.name"] == "langgraph-agent"

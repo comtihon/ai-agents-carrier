@@ -44,6 +44,17 @@ RUN pip install --no-cache-dir --upgrade pip \
 # Copy application source (graphs are mounted via ConfigMap at runtime)
 COPY app/ ./app/
 
+# Run as an unprivileged user. The root filesystem can then be mounted
+# read-only (helm chart: securityContext.readOnlyRootFilesystem); everything
+# the process writes goes to /tmp or $HOME, which the chart mounts as emptyDir:
+# uv's cache for stdio MCP servers, helm's config/cache, data source streams.
+ENV HOME=/home/carrier \
+    UV_CACHE_DIR=/tmp/uv-cache \
+    PYTHONDONTWRITEBYTECODE=1
+RUN groupadd --gid 10001 carrier \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/carrier --create-home --shell /usr/sbin/nologin carrier
+USER 10001:10001
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -56,6 +67,8 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 FROM ${PI_AGENT_IMAGE} AS agent
 
 FROM base AS full
+
+USER root
 
 # node is dynamically linked against libstdc++, which python:3.12-slim omits.
 # git/ripgrep/jq are what the agent's own tools shell out to.
@@ -83,6 +96,8 @@ RUN git config --system credential.helper env \
     && mkdir -p /workspace /tmp/pi/agent \
     && chmod -R a+rX /opt/pi /opt/pi-cloud-agent \
     && chmod 777 /workspace /tmp/pi /tmp/pi/agent
+
+USER 10001:10001
 
 # ---------------------------------------------------------------------------
 # slim — the default target, identical to base

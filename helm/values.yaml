@@ -44,6 +44,28 @@ service:
   type: ClusterIP
   port: 8000
 
+# The backend runs as uid 10001 (Dockerfile USER) with a read-only root
+# filesystem; /tmp (data source streams, uv cache) and $HOME (helm config,
+# uvx-installed stdio MCP servers) are emptyDir volumes. Set either context
+# to {} to drop it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+writableDirs:
+  - path: /tmp
+    sizeLimit: 2Gi
+  - path: /home/carrier
+    sizeLimit: 1Gi
+
 # All non-secret env vars passed to the container as a ConfigMap.
 # Keys become env var names; values become env var values.
 #

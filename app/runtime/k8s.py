@@ -90,11 +90,34 @@ class K8sRuntime(AgentRuntime):
 
         release_name = self._release_name(agent_def, run_id)
 
+        from app.core.config import get_settings
+        from app.runtime.helm_policy import chart_allowed, filter_helm_values
+
+        settings = get_settings()
+        allowlist = settings.agent_helm_chart_allowlist
+        if not chart_allowed(agent_def.helm_chart, allowlist):
+            raise ValueError(
+                f"K8sRuntime: chart '{agent_def.helm_chart}' of agent '{agent_def.id}' is not "
+                "in AGENT_HELM_CHART_ALLOWLIST"
+            )
+        if not allowlist:
+            logger.warning(
+                "K8sRuntime: AGENT_HELM_CHART_ALLOWLIST is empty — any chart may be deployed; "
+                "set it to the charts agents are meant to use"
+            )
+        helm_values, dropped = filter_helm_values(agent_def.helm_values)
+        if dropped:
+            logger.warning(
+                "K8sRuntime: agent '%s' helm_values keys ignored (identity, mounts, env, "
+                "privileges and placement are not the agent's to set): %s",
+                agent_def.id, ", ".join(sorted(dropped)),
+            )
+
         # Build --set arguments from helm_values plus runtime overrides.
         # Skip dict values — they can't be serialised to --set and indicate a
         # corrupted/nested helm_values document (e.g. from a bad $set path).
         set_args: list[str] = []
-        for key, value in (agent_def.helm_values or {}).items():
+        for key, value in helm_values.items():
             if isinstance(value, dict):
                 continue
             set_args += ["--set", f"{key}={value}"]
@@ -143,7 +166,9 @@ class K8sRuntime(AgentRuntime):
             release_name, agent_def.helm_chart, run_id,
         )
 
-        await self._try_oci_registry_login(agent_def.helm_chart)
+        await self._try_oci_registry_login(
+            agent_def.helm_chart, settings.agent_helm_registry_login_allowlist
+        )
 
         _helm_retries = 3
         _helm_retry_delay = 10.0
@@ -570,23 +595,22 @@ class K8sRuntime(AgentRuntime):
             return False
 
     @staticmethod
-    async def _try_oci_registry_login(chart_ref: str) -> None:
-        """Authenticate helm to an OCI registry before pulling the chart.
+    async def _try_oci_registry_login(chart_ref: str, allowlist: list[str] | None = None) -> None:
+        """Authenticate helm to an allow-listed OCI registry before pulling.
 
-        Extracts the registry hostname from an ``oci://`` chart reference and
-        attempts ``helm registry login`` using an OAuth2 access token obtained
-        from the GCP instance metadata server.  This is the standard approach
-        for GKE workloads accessing Google Artifact Registry.
+        Uses the backend's own Workload Identity access token, so it is done
+        only for registries in AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST (matched as
+        ``<host>/<path>``); any other chart reference — public charts included —
+        is pulled anonymously. The token goes over stdin, never on the argv.
 
-        Silently skips when:
-        - *chart_ref* is not an OCI reference
-        - the metadata server is unreachable (non-GKE environments)
-        - the login command fails (will surface later in helm upgrade)
+        Silently skips when the registry is not allow-listed, the metadata
+        server is unreachable, or the login fails (surfaces in helm upgrade).
         """
-        if not chart_ref.startswith("oci://"):
-            return
+        from app.runtime.helm_policy import registry_login_target
 
-        registry = chart_ref[len("oci://"):].split("/")[0]
+        registry = registry_login_target(chart_ref, allowlist)
+        if registry is None:
+            return
 
         # Fetch an access token from the GCP metadata server (GKE only).
         try:
@@ -605,15 +629,16 @@ class K8sRuntime(AgentRuntime):
         proc = await asyncio.create_subprocess_exec(
             "helm", "registry", "login", registry,
             "--username", "oauth2accesstoken",
-            "--password", access_token,
+            "--password-stdin",
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
+        _, stderr = await proc.communicate(access_token.encode())
         if proc.returncode == 0:
             logger.info("K8sRuntime: authenticated helm to OCI registry %s", registry)
         else:
             logger.warning(
-                "K8sRuntime: helm registry login to %s failed: %s",
-                registry, stderr.decode(),
+                "K8sRuntime: helm registry login to %s failed (exit %s)",
+                registry, proc.returncode,
             )
