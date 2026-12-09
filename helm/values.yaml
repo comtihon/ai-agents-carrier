@@ -60,6 +60,14 @@ securityContext:
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+# Agent identity: lets the backend verify that a broker request comes from the
+# agent pod it created (TokenReview + pod lookup). Turn on together with
+# AGENT_IDENTITY_REQUIRED=true; agent charts must mount a projected
+# ServiceAccount token with this audience and send it as X-Carrier-Agent-Token.
+agentIdentity:
+  enabled: false
+  audience: carrier
+
 writableDirs:
   - path: /tmp
     sizeLimit: 2Gi
@@ -90,6 +98,26 @@ writableDirs:
 #   AUTH_DENY_ROLES: '["customer"]'        # denies everything, even with an
 #                                          # allowed role; default: AFP's
 #                                          # customer roles, '[]' disables
+#
+# Credentials without long-lived secrets (README "Zero-secret deployment"),
+# every flag defaults to the previous behaviour:
+#   SECRETS_SOURCE: gsm                     # read secrets from Secret Manager
+#   SECRETS_GSM_PROJECT: <project>          #   at time of use (Workload Identity)
+#   SECRET_REFS: '{"ANTHROPIC_API_KEY": "<gsm-secret-name>", ...}'
+#   DATASOURCE_SECRET_STORAGE: protected    # data source secrets: references
+#   DATASOURCE_SECRET_KMS_KEY: projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>
+#   MONGODB_AUTH: gcp-oidc                  # MONGODB-OIDC via Workload Identity
+#   MONGODB_OIDC_AUDIENCE: <audience>
+#   MCP_BROKER_ENABLED: "true"              # agents get grants, not credentials
+#   AGENT_GRANT_KMS_KEY_VERSION: projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
+#   AGENT_IDENTITY_REQUIRED: "true"         # with agentIdentity.enabled below
+#   AGENT_IMAGE_DIGEST_ALLOWLIST: '["sha256:..."]'
+#   GITHUB_APP_ID: "<app id>"               # GitHub MCP via a GitHub App whose
+#   GITHUB_APP_INSTALLATION_ID: "<id>"      #   key stays in Cloud KMS
+#   GITHUB_APP_KMS_KEY_VERSION: projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
+#   AGENT_HELM_CHART_ALLOWLIST: '["oci://<registry>/<path>/*"]'
+#   AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST: '["*-docker.pkg.dev/<project>/*"]'
+#   ACP_RUNNER_ENROLL_ROLES: '["*"]'        # unset: only admins connect machines
 config: {}
 
 # Login script (README "Login script"): JavaScript defining onLogin(ctx), run
