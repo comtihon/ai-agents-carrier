@@ -292,6 +292,11 @@ def _build_agent_config(
     else:
         enabled_mcp = agent_def.mcp_addon.enabled_servers()
     mcp_servers: list[dict[str, Any]] = []
+    from app.application.agent_broker import broker_active, llm_broker_env, proxy_entry
+
+    use_broker = broker_active(settings)
+    broker_mcp: dict[str, list[str]] = {}
+    broker_mcp_opts: dict[str, dict[str, Any]] = {}
     for intg in raw_integrations:
         if intg.name in (DATASOURCES_MCP_NAME, BRAIN_MCP_NAME):
             # Granted only by datasource addons / brain_access, below — never
@@ -299,6 +304,23 @@ def _build_agent_config(
             continue
         if intg.name not in enabled_mcp:
             continue
+        if intg.brokered():
+            if not use_broker:
+                if intg.auth == "github_app" or intg.broker == "proxy":
+                    logger.warning(
+                        "agent '%s': MCP server '%s' is only reachable through the "
+                        "credential broker (MCP_BROKER_ENABLED + a grant signing key) — skipped",
+                        agent_def.id, intg.name,
+                    )
+                    continue
+            else:
+                # The agent gets carrier's proxy and a grant, never the credential.
+                mcp_servers.append(proxy_entry(intg))
+                broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
+                repos = (step or {}).get("github_repositories")
+                if intg.auth == "github_app" and isinstance(repos, list) and repos:
+                    broker_mcp_opts[intg.name] = {"repositories": [str(r) for r in repos]}
+                continue
         entry: dict[str, Any] = {"name": intg.name, "transport": intg.transport, "env": intg.env}
         if intg.transport == "stdio":
             cmd = [intg.command] if intg.command else []
@@ -416,9 +438,15 @@ def _build_agent_config(
 
     # --- Credentials (resolved API-key values) ---
     credentials: dict[str, str] = {}
+    broker_llm: dict[str, list[str]] = {}
     for llm_intg in settings.get_llm_integrations():
         key = llm_intg.resolved_api_key()
-        if key:
+        if key and use_broker:
+            # The agent's SDK talks to carrier's LLM proxy with the grant as key.
+            for env_name, env_value in llm_broker_env(llm_intg).items():
+                credentials.setdefault(env_name, env_value)
+            broker_llm[llm_intg.name] = list(llm_intg.allowed_models or ["*"])
+        elif key:
             credentials[llm_intg.resolved_api_key_env()] = key
     # Other backend credentials only when listed in AGENT_FORWARDED_CONFIG_KEYS.
     # This used to forward every *_API_KEY/_TOKEN/_SECRET env var to every
@@ -517,7 +545,7 @@ def _build_agent_config(
     if hasattr(settings, 'meta_llm_model') and settings.meta_llm_model:
         env_vars["META_LLM_MODEL"] = settings.meta_llm_model
 
-    return {
+    result: dict[str, Any] = {
         "system_prompt": system_prompt,
         "model": model,
         "tools": granted_tools,
@@ -528,6 +556,11 @@ def _build_agent_config(
         "env_vars": env_vars,
         "expected_output_fields": list(_protocol_keys),
     }
+    if use_broker and (broker_mcp or broker_llm):
+        from app.application.agent_broker import BROKER_KEY
+
+        result[BROKER_KEY] = {"mcp": broker_mcp, "mcp_opts": broker_mcp_opts, "llm": broker_llm}
+    return result
 
 
 def _brain_mcp_entry(
@@ -925,7 +958,7 @@ async def execute_agent_step(
     # A runner agent runs on a machine that dialled carrier: nothing to spawn.
     # A pool agent runs on a member of its runtime pool, which is a runner.
     if agent_def.default_runtime in ("runner", "pool"):
-        if agent_def.protocol != "acp":
+        if agent_def.protocol != "acp" and agent_config_payload.get("_broker"):
             raise ValueError(f"[step '{step_id}'] agent '{agent_id}' runs on a runner and must use protocol 'acp'")
         runtime_type = "runner"
     elif runtime_type in ("runner", "pool"):
@@ -946,6 +979,21 @@ async def execute_agent_step(
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
     )
     resolved_env_vars: dict[str, str] = agent_config_payload.get("env_vars") or {}
+    if agent_def.protocol != "acp":
+        # ACP agents get their grant in acp_executor, once the runner (if any)
+        # is known; everything else is bound to the pod/container spawned here.
+        from app.application.agent_broker import materialize_grant, pod_binding
+
+        _cnf = None
+        if runtime_type == "k8s" and hasattr(runtime, "_release_name"):
+            _cnf = pod_binding(settings, getattr(runtime, "_namespace", settings.agent_namespace),
+                               runtime._release_name(agent_def, run_id))
+        agent_config_payload = await materialize_grant(
+            agent_config_payload, settings=settings, agent_id=agent_def.id, run_id=run_id,
+            scope=task_key, workflow_id=workflow_id,
+            base_url=getattr(settings, "agent_callback_url", None) or callback_base_url or settings.base_url,
+            cnf=_cnf,
+        )
 
     # ACP agents (behind acp-web-proxy) are driven over a WebSocket instead of
     # /start + /poll; everything after the raw output is shared.
@@ -968,6 +1016,7 @@ async def execute_agent_step(
             agent_backend=agent_backend,
             workflow_id=workflow_id,
         )
+        await _revoke_step_grant(settings, task_key)
         return await _finalize_agent_output(
             step, raw_output, input_data, settings,
             run_id=run_id, run_repository=run_repository, use_meta_llm=use_meta_llm,
@@ -1409,11 +1458,26 @@ async def execute_agent_step(
             await _sink.flush()
             await _sink.set_state(f"_queue_wait_{step_id}", None)
 
+    await _revoke_step_grant(settings, task_key)
     return await _finalize_agent_output(
         step, raw_output, input_data, settings,
         run_id=run_id, run_repository=run_repository, use_meta_llm=use_meta_llm,
     )
 
+
+
+async def _revoke_step_grant(settings: Any, task_key: str) -> None:
+    """The step is over: its broker grant stops working now, not at ``exp``."""
+    from app.application.agent_broker import broker_active
+
+    if not broker_active(settings):
+        return
+    try:
+        from app.infrastructure.auth.agent_grant import revoke_scope
+
+        await revoke_scope(task_key)
+    except Exception:  # noqa: BLE001
+        logger.exception("could not revoke the broker grant of %s", task_key)
 
 
 async def _clear_pending_question(run_repository: Any, run_id: str) -> None:

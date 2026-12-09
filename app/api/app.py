@@ -717,6 +717,21 @@ async def lifespan(app: FastAPI):
         brain_mcp = getattr(app.state, "brain_mcp", None)
         if brain_mcp is not None:
             await stack.enter_async_context(brain_mcp.session_manager.run())
+        proxy_manager = getattr(app.state, "mcp_proxy_manager", None)
+        if proxy_manager is not None:
+            await stack.enter_async_context(proxy_manager.run())
+            from app.infrastructure.auth.agent_grant import get_revocations
+
+            if settings.workflow_backend_type == "mongodb":
+                try:
+                    revocations = get_revocations()
+                    revocations.attach(settings.resolved_mongodb_uri(), settings.mongodb_database)
+                    await revocations.ensure_indexes()
+                except Exception:  # noqa: BLE001
+                    logger.exception("grant revocations: Mongo unavailable, keeping them in memory only")
+            proxy_pool = getattr(app.state, "mcp_proxy_pool", None)
+            if proxy_pool is not None:
+                stack.push_async_callback(proxy_pool.close)
         yield
     await container.shutdown()
 
@@ -870,6 +885,26 @@ def create_app() -> FastAPI:
         mcp_routes["/brain"] = _BrainAuthWrapper(
             brain_mcp.streamable_http_app(),
             grant_signing_key=settings.resolved_brain_grant_signing_key(),
+        )
+    # Credential broker (MCP_BROKER_ENABLED): agents hold a run-bound grant,
+    # carrier holds the credentials (app.api.broker).
+    app.state.mcp_proxy_manager = None
+    app.state.mcp_proxy_pool = None
+    if settings.mcp_broker_enabled:
+        from app.api.broker import LLM_PROXY_PATH, PROXY_PREFIX, build_mcp_proxy, llm_proxy
+
+        if not (settings.agent_grant_kms_key_version or settings.agent_grant_signing_key):
+            logger.warning(
+                "MCP_BROKER_ENABLED is true but neither AGENT_GRANT_KMS_KEY_VERSION nor "
+                "AGENT_GRANT_SIGNING_KEY is set: agents get no brokered access."
+            )
+        proxy_app, proxy_manager, proxy_pool = build_mcp_proxy(settings.datasources_mcp_allowed_hosts())
+        app.state.mcp_proxy_manager = proxy_manager
+        app.state.mcp_proxy_pool = proxy_pool
+        mcp_routes[PROXY_PREFIX] = proxy_app
+        app.add_route(
+            f"{LLM_PROXY_PATH}/{{provider}}/{{path:path}}", llm_proxy,
+            methods=["GET", "POST"], include_in_schema=False,
         )
     app.mount("/mcp", _McpDispatcher(mcp_routes))
     return app

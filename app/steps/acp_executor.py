@@ -493,6 +493,17 @@ async def run_acp_agent(
 
     def session_mcp_servers() -> list[dict[str, Any]]:
         servers = agent_config.get("mcp_servers") or []
+        if runner is not None:
+            # A user's machine gets scoped grants only (data sources, shared
+            # memory, the credential broker), never a raw MCP token.
+            from app.application.agent_broker import strip_raw_credentials
+
+            servers, withheld = strip_raw_credentials(servers)
+            if withheld:
+                sink.add(
+                    "MCP servers that need a carrier credential are not offered to a runner "
+                    f"(enable MCP_BROKER_ENABLED to broker them): {', '.join(withheld)}"
+                )
         if runner is not None and hasattr(settings, "resolved_runner_mcp_datasources_url"):
             # The bridge's agent address is cluster-internal; a machine dials the public one.
             runner_url = settings.resolved_runner_mcp_datasources_url()
@@ -678,12 +689,46 @@ async def run_acp_agent(
                 env["ACP_PROXY_TOKEN"] = token
                 agent_url = await runtime.spawn(agent_def, step, run_id, callback_base_url, extra_env=env)
             conn = await open_connection()
+            from app.application.agent_broker import (
+                materialize_grant,
+                pod_binding,
+                runner_binding,
+                strip_raw_credentials,
+            )
+
+            if agent_config.get("_broker"):
+                _local_base = (getattr(settings, "agent_callback_url", None) or callback_base_url
+                               or getattr(settings, "base_url", ""))
+                if runner is not None:
+                    _cnf = runner_binding(runner)
+                    _base = getattr(settings, "base_url", "") or _local_base
+                elif runtime is not None and hasattr(runtime, "_release_name"):
+                    _cnf = pod_binding(settings, getattr(runtime, "_namespace", None)
+                                       or getattr(settings, "agent_namespace", ""),
+                                       runtime._release_name(agent_def, run_id))
+                    _base = _local_base
+                else:
+                    _cnf, _base = None, _local_base
+                agent_config = await materialize_grant(
+                    agent_config, settings=settings, agent_id=agent_def.id, run_id=run_id,
+                    scope=task_key, workflow_id=workflow_id, base_url=_base, cnf=_cnf,
+                )
             carrier_meta = {**agent_config, "run_id": run_id, "task_id": task_key}
             if runner is not None:
                 # A user's machine gets no carrier-side credentials: no step env,
-                # no backend API keys, no tool secrets.
+                # no backend API keys, no tool secrets, no raw MCP tokens. A
+                # brokered LLM grant (credentials pointing at carrier's proxy)
+                # is all it may get.
                 carrier_meta.pop("env_vars", None)
-                carrier_meta.pop("credentials", None)
+                from app.infrastructure.auth.agent_grant import looks_like_grant
+
+                _creds = {
+                    k: v for k, v in (carrier_meta.pop("credentials", None) or {}).items()
+                    if "/llm-proxy/" in str(v) or looks_like_grant(str(v))
+                }
+                if _creds:
+                    carrier_meta["credentials"] = _creds
+                carrier_meta["mcp_servers"], _ = strip_raw_credentials(carrier_meta.get("mcp_servers") or [])
                 carrier_meta["tools"] = [{**t, "env": {}} for t in carrier_meta.get("tools") or []]
             meta: dict[str, Any] = {"carrier": carrier_meta}
             if agent_config.get("system_prompt"):

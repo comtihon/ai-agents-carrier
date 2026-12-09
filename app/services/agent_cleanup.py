@@ -9,6 +9,13 @@ async def cleanup_run_agents(run_id: str, settings, warm_pod_repository: Any = N
 
     Idempotent and never raises — safe to call on already-cleaned runs.
     """
+    if getattr(settings, "mcp_broker_enabled", False):
+        try:
+            from app.infrastructure.auth.agent_grant import revoke_run
+
+            await revoke_run(run_id)
+        except Exception:
+            logger.debug("run %s: broker grant revocation failed", run_id, exc_info=True)
     try:
         from app.runtime.k8s import K8sRuntime
         await K8sRuntime(namespace=settings.agent_namespace).terminate_by_run_id(None, run_id)
