@@ -89,7 +89,8 @@ _AGENT_CALLBACK_PATH = re.compile(
 
 # Runner enrollment and self-service (app.api.routes.runners): a machine that
 # has no credential yet asks for an enrollment and polls it with its own poll
-# token; an enrolled runner revokes itself with its runner token. Approving
+# token; an enrolled runner revokes itself and registers its device key with
+# its runner token. Approving
 # (lookup/approve/deny) and managing runners stays user-authenticated. The
 # runner sockets are WebSockets, which this HTTP middleware never sees; they
 # check the runner token themselves.
@@ -98,6 +99,9 @@ _RUNNER_PUBLIC = (
     ("POST", re.compile(r"^/api/v1/acp/runners/enrollments$")),
     ("GET", re.compile(r"^/api/v1/acp/runners/enrollments/[^/]+/poll$")),
     ("DELETE", re.compile(r"^/api/v1/acp/runners/self$")),
+    # The runner registers/rotates its device key with its runner token (and a
+    # proof signed by the key); app.api.routes.runners.put_device_key checks both.
+    ("PUT", re.compile(r"^/api/v1/acp/runners/self/device-key$")),
 )
 
 
