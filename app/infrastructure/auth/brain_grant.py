@@ -59,7 +59,7 @@ class BrainGrant(BaseModel):
     write_prefixes: list[str] = Field(default_factory=list)
     # The agent identity the grant is bound to, the same ``cnf`` broker grants
     # carry (app.infrastructure.auth.agent_identity): a pod or a runner's device
-    # key. Empty = unbound. Set by app.application.agent_broker.bind_brain_grant
+    # key. Empty = unbound. Set by app.application.agent_broker.bind_agent_grants
     # once it is known where the step runs.
     cnf: dict[str, Any] = Field(default_factory=dict)
     # Unix seconds; 0 ("no expiry stated") is rejected by verification.

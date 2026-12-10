@@ -690,7 +690,7 @@ async def run_acp_agent(
                 agent_url = await runtime.spawn(agent_def, step, run_id, callback_base_url, extra_env=env)
             conn = await open_connection()
             from app.application.agent_broker import (
-                bind_brain_grant,
+                bind_agent_grants,
                 materialize_grant,
                 pod_binding,
                 runner_binding,
@@ -714,7 +714,7 @@ async def run_acp_agent(
                     agent_config, settings=settings, agent_id=agent_def.id, run_id=run_id,
                     scope=task_key, workflow_id=workflow_id, base_url=_base, cnf=_cnf,
                 )
-            agent_config = bind_brain_grant(agent_config, settings=settings, cnf=_cnf)
+            agent_config = bind_agent_grants(agent_config, settings=settings, cnf=_cnf)
             carrier_meta = {**agent_config, "run_id": run_id, "task_id": task_key}
             if runner is not None:
                 # A user's machine gets no carrier-side credentials: no step env,

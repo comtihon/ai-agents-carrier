@@ -35,6 +35,8 @@ from __future__ import annotations
 import logging
 import time
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 # Token encoding and signing are shared with the brain grant.
@@ -74,6 +76,12 @@ class DatasourceGrant(BaseModel):
     # Unix seconds.  0 means "no expiry stated", which verification rejects —
     # an unbounded grant is never what anybody meant to mint.
     expires_at: int = 0
+    # The agent identity the grant is bound to, the same ``cnf`` broker grants
+    # carry (``app.infrastructure.auth.agent_identity``): a pod or the runner(s)
+    # whose device key must sign each request. Empty = unbound. Set by
+    # ``app.application.agent_broker.bind_agent_grants`` once it is known where
+    # the step runs.
+    cnf: dict[str, Any] = Field(default_factory=dict)
 
     def is_empty(self) -> bool:
         """True when the grant authorizes no operation at all."""

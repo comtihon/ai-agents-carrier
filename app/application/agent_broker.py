@@ -132,36 +132,67 @@ async def materialize_grant(
     return config
 
 
-def bind_brain_grant(agent_config: dict[str, Any], *, settings: Any, cnf: dict[str, Any] | None) -> dict[str, Any]:
-    """Return *agent_config* with its shared memory grant bound to *cnf*.
+def bind_agent_grants(agent_config: dict[str, Any], *, settings: Any, cnf: dict[str, Any] | None) -> dict[str, Any]:
+    """Return *agent_config* with its scoped grants bound to *cnf*.
 
-    The brain grant is minted while the agent config is built, before it is
-    known which pod or runner will run the step. Once it is, the grant is
-    re-signed with the same ``cnf`` a broker grant gets, so ``/mcp/brain``
-    can check the caller like the broker does. Its expiry is kept. Without a
-    binding, or without a brain entry, the config is returned unchanged.
+    The shared memory (``/mcp/brain``) and data sources (``/mcp/datasources``)
+    grants are minted while the agent config is built, before it is known which
+    pod or runner will run the step. Once it is, each is re-signed with the same
+    ``cnf`` a broker grant gets, so those endpoints can check the caller like
+    the broker does. Expiry and scope are kept. A grant that cannot be re-bound
+    is withheld rather than handed over unbound. Without a binding, or without
+    such entries, the config is returned unchanged.
     """
     if not cnf:
         return agent_config
     servers = agent_config.get("mcp_servers") or []
-    if not any(s.get("name") == BRAIN_MCP_NAME and s.get("api_key") for s in servers):
+    if not any(s.get("name") in _BINDERS and s.get("api_key") for s in servers):
         return agent_config
-    from app.infrastructure.auth.brain_grant import looks_like_brain_grant, mint_brain_grant, verify_brain_grant
-
-    key = settings.resolved_brain_grant_signing_key()
     out = []
     for s in servers:
+        binder = _BINDERS.get(s.get("name"))
         token = s.get("api_key") or ""
-        if s.get("name") == BRAIN_MCP_NAME and looks_like_brain_grant(token):
-            grant = verify_brain_grant(token, key)
-            bound = mint_brain_grant(grant.model_copy(update={"cnf": dict(cnf)}), key) if grant else None
-            if not bound:
-                logger.error("run '%s': could not bind the shared memory grant; shared memory withheld",
-                             grant.run_id if grant else "-")
+        if binder is not None and token:
+            bound, run_id = binder(token, settings, cnf)
+            if bound is None and run_id is not None:
+                logger.error("run '%s': could not bind the %s grant; %s withheld", run_id or "-", s.get("name"), s.get("name"))
                 continue
-            s = {**s, "api_key": bound}
+            if bound is not None:
+                s = {**s, "api_key": bound}
         out.append(s)
     return {**agent_config, "mcp_servers": out}
+
+
+def _bind_brain(token: str, settings: Any, cnf: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(bound token, run id); (None, None) when *token* is not a brain grant."""
+    from app.infrastructure.auth.brain_grant import looks_like_brain_grant, mint_brain_grant, verify_brain_grant
+
+    if not looks_like_brain_grant(token):
+        return None, None
+    key = settings.resolved_brain_grant_signing_key()
+    grant = verify_brain_grant(token, key)
+    if grant is None:
+        return None, ""
+    return mint_brain_grant(grant.model_copy(update={"cnf": dict(cnf)}), key), grant.run_id
+
+
+def _bind_datasources(token: str, settings: Any, cnf: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(bound token, run id); (None, None) when *token* is not a data source grant."""
+    from app.infrastructure.auth.datasource_grant import looks_like_grant, mint_grant, verify_grant
+
+    if not looks_like_grant(token):
+        return None, None
+    key = settings.resolved_datasource_grant_signing_key()
+    grant = verify_grant(token, key)
+    if grant is None:
+        return None, ""
+    return mint_grant(grant.model_copy(update={"cnf": dict(cnf)}), key), grant.run_id
+
+
+_BINDERS = {BRAIN_MCP_NAME: _bind_brain, DATASOURCES_MCP_NAME: _bind_datasources}
+
+# Kept for callers written before data source grants were bound too.
+bind_brain_grant = bind_agent_grants
 
 
 def pod_binding(settings: Any, namespace: str, release: str) -> dict[str, Any]:
