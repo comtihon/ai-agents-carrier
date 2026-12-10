@@ -61,9 +61,11 @@ securityContext:
   capabilities:
     drop: ["ALL"]
 # Agent identity: lets the backend verify that a broker request comes from the
-# agent pod it created (TokenReview + pod lookup). Turn on together with
-# AGENT_IDENTITY_REQUIRED=true; agent charts must mount a projected
-# ServiceAccount token with this audience and send it as X-Carrier-Agent-Token.
+# agent pod it created (TokenReview + pod lookup). Enabling it grants the
+# TokenReview RBAC and sets AGENT_IDENTITY_POD_TOKENS / AGENT_IDENTITY_AUDIENCE,
+# so helm agents are deployed with agentIdentity.enabled=true (their chart
+# mounts a projected ServiceAccount token with this audience and sends it as
+# X-Carrier-Agent-Token). Enforce afterwards with AGENT_IDENTITY_REQUIRED=true.
 agentIdentity:
   enabled: false
   audience: carrier

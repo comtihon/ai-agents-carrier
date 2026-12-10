@@ -300,6 +300,7 @@ async def put_device_key(request: Request, container: ApplicationContainer = Dep
     """Register (or, with a proof signed by the current key, rotate) this
     machine's device key — the key broker grants for its runs are bound to."""
     from app.application.runners import set_device_key
+    from app.infrastructure.auth.agent_identity import request_url
 
     backend = _backend(container)
     authorization = request.headers.get("authorization")
@@ -313,7 +314,7 @@ async def put_device_key(request: Request, container: ApplicationContainer = Dep
     try:
         thumb = await set_device_key(
             backend, runner, (body or {}).get("device_key") if isinstance(body, dict) else None,
-            proof=request.headers.get("x-carrier-proof"), url=str(request.url),
+            proof=request.headers.get("x-carrier-proof"), url=request_url(request.scope),
             runner_token=(authorization or "").split(" ", 1)[-1].strip(),
             max_age=get_settings().runner_proof_max_age_seconds,
         )
