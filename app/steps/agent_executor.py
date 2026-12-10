@@ -223,7 +223,9 @@ def _build_agent_config(
       ``AGENT_TOOLS`` registry.
     - ``tools``: one entry per registry tool the agent's ``tools`` addon
       enables, carrying its resolved ``env`` and optional ``command`` /
-      ``cli_tools``. No addon → no tools.
+      ``cli_tools``. No addon → no tools. ``{"github_app": true}`` env vars
+      are left out and listed under ``_github_app_env`` for
+      ``materialize_github_app_env`` to mint and fill in.
     - ``blocked_commands``: commands of registry tools the agent did not get,
       for the runtime to shadow on PATH — minus any command it does legitimately
       run, either as a granted tool or as the launcher of a granted stdio MCP
@@ -235,6 +237,8 @@ def _build_agent_config(
     that path is an explicit operator override and deliberately bypasses the
     registry above.
     """
+    from app.application.agent_github_env import PENDING_KEY as GITHUB_APP_PENDING_KEY
+    from app.application.agent_github_env import pending_entry
     from app.core.config import BRAIN_MCP_NAME, DATASOURCES_MCP_NAME, McpIntegrationConfig
 
     agent_input: dict[str, Any] = agent_def.agent_input or {}
@@ -471,6 +475,9 @@ def _build_agent_config(
     enabled_tools: set[str] = tools_addon.enabled_tools() if tools_addon is not None else set()
 
     granted_tools: list[dict[str, Any]] = []
+    # {"github_app": true} env vars, minted asynchronously after this returns
+    # (app.application.agent_github_env.materialize_github_app_env).
+    pending_github_app_env: list[dict[str, Any]] = []
     ungranted_commands: list[str] = []
     # Commands this agent legitimately runs, whether they arrived as a tool or as
     # the launcher of a granted stdio MCP server. Shadowing one of these because
@@ -488,6 +495,11 @@ def _build_agent_config(
             continue
         if spec.command:
             granted_commands.add(spec.command)
+        for env_name, env_spec in spec.env.items():
+            if env_spec.github_app:
+                pending_github_app_env.append(
+                    pending_entry(tool_name, env_name, env_spec.permissions)
+                )
         granted_tools.append({
             "name": tool_name,
             "label": spec.label or tool_name,
@@ -556,6 +568,8 @@ def _build_agent_config(
         "env_vars": env_vars,
         "expected_output_fields": list(_protocol_keys),
     }
+    if pending_github_app_env:
+        result[GITHUB_APP_PENDING_KEY] = pending_github_app_env
     if use_broker and (broker_mcp or broker_llm):
         from app.application.agent_broker import BROKER_KEY
 
@@ -977,6 +991,11 @@ async def execute_agent_step(
         agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
+    )
+    from app.application.agent_github_env import materialize_github_app_env
+
+    agent_config_payload = await materialize_github_app_env(
+        agent_config_payload, settings=settings, step=step, agent_id=agent_def.id,
     )
     resolved_env_vars: dict[str, str] = agent_config_payload.get("env_vars") or {}
     if agent_def.protocol != "acp":

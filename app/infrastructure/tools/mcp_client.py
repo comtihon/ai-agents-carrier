@@ -126,11 +126,40 @@ class McpToolsProvider:
                     "transport": integration.transport,
                     "url": integration.url,
                 }
-                api_key = integration.resolved_api_key()
-                if api_key:
-                    cfg["headers"] = {"Authorization": f"Bearer {api_key}"}
+                if integration.auth == "github_app":
+                    auth = self._github_app_auth(integration.name)
+                    if auth is None:
+                        return None
+                    cfg["auth"] = auth
+                else:
+                    api_key = integration.resolved_api_key()
+                    if api_key:
+                        cfg["headers"] = {"Authorization": f"Bearer {api_key}"}
             return cfg
         return None
+
+    def _github_app_auth(self, name: str) -> Any:
+        """Per-request GitHub App installation-token auth, or None (warned).
+
+        The token is minted on the first request and re-minted by the provider
+        before its one-hour expiry, so long-lived connections and every new
+        per-call session carry a current one. Every token is registered with
+        the secret masker by the provider.
+        """
+        if not self._settings.github_app_configured():
+            logger.warning(
+                "MCP server '%s' uses auth 'github_app' but GITHUB_APP_ID, "
+                "GITHUB_APP_INSTALLATION_ID or GITHUB_APP_KMS_KEY_VERSION is not set — skipped",
+                name,
+            )
+            return None
+        from app.infrastructure.integrations.github_app import (
+            GitHubAppAuth,
+            get_github_app_provider,
+        )
+
+        settings = self._settings
+        return GitHubAppAuth(lambda: get_github_app_provider(settings))
 
     def _build_server_configs(self) -> dict[str, dict[str, Any]]:
         configs: dict[str, dict[str, Any]] = {}

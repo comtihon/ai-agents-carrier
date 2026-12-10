@@ -171,7 +171,10 @@ async def list_agent_tools():
             "env_keys": sorted(spec.env),
             # False when a declared env var has no value behind it — the tool
             # is grantable but will arrive incomplete.
-            "configured": all(key in resolved for key in spec.env),
+            "configured": all(
+                key in resolved or (env_spec.github_app and settings.github_app_configured())
+                for key, env_spec in spec.env.items()
+            ),
             "cli_tools": sorted(spec.cli_tools),
         })
     return tools

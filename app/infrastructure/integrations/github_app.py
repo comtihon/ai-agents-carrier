@@ -13,8 +13,16 @@ Replaces a long-lived personal access token for the GitHub MCP server:
 3. caches each distinct (repositories, permissions) token until five minutes
    before it expires.
 
-The token is used only inside the MCP broker (``app.api.broker``), as the
-upstream bearer; no agent ever sees it.
+Where the token goes:
+
+* the MCP broker (``app.api.broker``) uses it as the upstream bearer for a
+  ``github_app`` MCP server; the agent never sees it;
+* the backend's own MCP client (``app.infrastructure.tools.mcp_client``) sends
+  it on every request to a ``github_app`` MCP server through
+  :class:`GitHubAppAuth`, which refreshes it before it expires;
+* an ``AGENT_TOOLS`` env entry ``{"github_app": true}`` hands the agent one,
+  narrowed to the step's repositories (``app.application.agent_github_env``).
+  That token is not refreshed: it is valid for one hour from agent start.
 """
 from __future__ import annotations
 
@@ -151,6 +159,55 @@ class GitHubAppTokenProvider:
                 body.get("repositories") or "all", sorted((permissions or {}).keys()) or "all",
             )
             return token
+
+
+    def invalidate(
+        self,
+        repositories: list[str] | None = None,
+        permissions: dict[str, str] | None = None,
+    ) -> None:
+        """Forget a cached token, e.g. after GitHub rejected it."""
+        self._cache.pop(self._key(repositories, permissions), None)
+
+
+class GitHubAppAuth(httpx.Auth):
+    """httpx auth that sends a current installation token on every request.
+
+    The provider caches the token until five minutes before it expires, so a
+    long-lived client never sends a stale one. A 401 drops the cached token and
+    retries the request once with a freshly minted one.
+    """
+
+    requires_request_body = True
+
+    def __init__(
+        self,
+        provider_factory: Any,
+        *,
+        repositories: list[str] | None = None,
+        permissions: dict[str, str] | None = None,
+    ) -> None:
+        # A factory, not a provider: the provider is a process-wide singleton
+        # that tests (and settings reloads) may replace.
+        self._provider_factory = provider_factory
+        self._repositories = repositories
+        self._permissions = permissions
+
+    async def _token(self) -> str:
+        return await self._provider_factory().installation_token(
+            repositories=self._repositories, permissions=self._permissions,
+        )
+
+    def sync_auth_flow(self, request: httpx.Request):  # pragma: no cover - async clients only
+        raise RuntimeError("GitHubAppAuth supports async clients only")
+
+    async def async_auth_flow(self, request: httpx.Request):
+        request.headers["Authorization"] = f"Bearer {await self._token()}"
+        response = yield request
+        if response.status_code == 401:
+            self._provider_factory().invalidate(self._repositories, self._permissions)
+            request.headers["Authorization"] = f"Bearer {await self._token()}"
+            yield request
 
 
 _provider: GitHubAppTokenProvider | None = None
