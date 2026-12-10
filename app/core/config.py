@@ -1600,7 +1600,8 @@ class Settings(BaseSettings):
         no longer backed by an ``MCP_INTEGRATIONS`` entry.
         """
         declared = {intg.name.upper().replace("-", "_") for intg in self.all_mcp_integrations()}
-        reserved = {"DATASOURCES", "INTEGRATIONS"}
+        # MCP_BROKER_ENABLED switches carrier's own broker on; it is not a server.
+        reserved = {"DATASOURCES", "INTEGRATIONS", "BROKER"}
         legacy: list[str] = []
         for key, value in os.environ.items():
             match = re.fullmatch(r"MCP_(.+)_ENABLED", key)

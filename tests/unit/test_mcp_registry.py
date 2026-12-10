@@ -332,6 +332,7 @@ def test_legacy_enabled_vars_are_reported_so_upgrades_are_not_silent(monkeypatch
     monkeypatch.setenv("MCP_GITHUB_ENABLED", "true")     # declared → already ported
     monkeypatch.setenv("MCP_MIRO_ENABLED", "false")      # was off → nothing lost
     monkeypatch.setenv("MCP_DATASOURCES_ENABLED", "true")  # not an integration var
+    monkeypatch.setenv("MCP_BROKER_ENABLED", "true")     # carrier's broker switch, not a server
     assert _settings().legacy_mcp_env_servers() == ["figma"]
 
 
