@@ -380,8 +380,10 @@ class TestGrantMinting:
         # it must not be relied on to hide anything.
         grant = verify_grant(_ds_entry(cfg)["api_key"], SIGNING_KEY)
         assert set(grant.model_dump()) == {
-            "version", "run_id", "agent_id", "grants", "expires_at",
+            "version", "run_id", "agent_id", "grants", "expires_at", "cnf",
         }
+        # Unbound until it is known where the step runs (bind_agent_grants).
+        assert grant.cnf == {}
 
 
 # ---------------------------------------------------------------------------

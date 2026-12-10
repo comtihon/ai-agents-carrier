@@ -102,6 +102,17 @@ def _is_loopback_client(scope) -> bool:
     return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
 
 
+def _datasource_audit(grant: DatasourceGrant, method: str, *, identity: str, outcome: str) -> None:
+    """One line per agent (grant) request to /mcp/datasources: who called, and whether its identity held."""
+    record = {
+        "run_id": grant.run_id or None, "agent_id": grant.agent_id or None,
+        "sources": sorted(grant.grants),
+        "bound_to": (grant.cnf or {}).get("kind") or None,
+        "identity": identity or None, "method": method, "outcome": outcome,
+    }
+    logger.info("datasource_audit %s", json.dumps(record, sort_keys=True))
+
+
 class _DatasourcesAuthWrapper:
     """Pure-ASGI bearer-auth gate for the mounted ``/mcp/datasources`` app.
 
@@ -139,8 +150,10 @@ class _DatasourcesAuthWrapper:
         oauth_enabled: bool,
         grant_signing_key: str | None = None,
         static_key_loopback_only: bool = False,
+        settings_getter=None,
     ) -> None:
         self._app = app
+        self._settings = settings_getter or get_settings
         self._static_key_loopback_only = static_key_loopback_only
         # Surrounding whitespace is stripped (Secret Manager values often carry a
         # trailing newline, which no HTTP header value can hold — such a key can
@@ -212,6 +225,28 @@ class _DatasourcesAuthWrapper:
             # presents a valid grant is still held to it — arriving through an
             # unauthenticated deployment must not widen an agent's scope.
             grant = self._verify_grant(raw_auth)
+
+        if grant is not None:
+            # An agent's grant: sender binding, as on the credential broker and
+            # /mcp/brain. A pod presents its projected ServiceAccount token, a
+            # runner a proof signed with its device key. Without
+            # AGENT_IDENTITY_REQUIRED a request with neither passes
+            # ("unverified"), but one that is presented must be valid. The
+            # static key above is this backend's own loopback client, never an
+            # agent's credential, so it is not subject to this check.
+            from app.infrastructure.auth.agent_identity import IdentityError, check_sender, request_url
+
+            bearer = raw_auth[len(b"Bearer "):].decode("latin-1").strip()
+            str_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers.items()}
+            method = scope.get("method", "POST")
+            try:
+                identity = await check_sender(grant, bearer, str_headers, method=method,
+                                              url=request_url(scope), settings=self._settings())
+            except IdentityError as exc:
+                _datasource_audit(grant, method, identity="", outcome=f"identity: {exc}")
+                await _send_403(send)
+                return
+            _datasource_audit(grant, method, identity=identity, outcome="ok")
 
         # Always set it, explicitly to None for an unscoped caller: leaving the
         # context variable untouched would let one request's scope be read by

@@ -1693,6 +1693,11 @@ unsetting its flag.
    known, and every request is checked like a broker request (the proof's `ath`
    is over the brain grant). Each request logs a `brain_audit` line with the
    run, agent and `identity` (`pod:…`, `runner:…` or `unverified`).
+   The data sources bridge (`/mcp/datasources`) does the same for data source
+   grants and logs a `datasource_audit` line (run, agent, granted `sources`,
+   `bound_to`, `identity`, `outcome`). The bridge's static key
+   (`MCP_DATASOURCES_API_KEY`) is the backend's own loopback client, not an
+   agent credential, and is not subject to this check.
 6. **GitHub through a GitHub App** (`GITHUB_APP_ID`,
    `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION`; MCP integration
    with `"auth": "github_app"`). The App's private key lives in Cloud KMS
