@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any
 
 import httpx
@@ -32,6 +33,15 @@ class BackendClient:
         Maximum total seconds to wait for an answer before raising.
     api_prefix:
         API prefix used by the backend (default ``/api/v1``).
+    callback_grant:
+        The step's callback grant from ``agent_config.callback_grant``. Sent as
+        ``Authorization: Bearer`` on every callback; older backends ignore it.
+    agent_token_file:
+        Path of the pod's projected identity token (default: the
+        ``CARRIER_AGENT_TOKEN_FILE`` env var). When it exists, its content is
+        sent as ``X-Carrier-Agent-Token`` so the backend can check that the
+        caller is the pod the grant was issued to. Read on every request, since
+        the kubelet rotates it.
     """
 
     def __init__(
@@ -41,12 +51,33 @@ class BackendClient:
         poll_interval: float = _DEFAULT_POLL_INTERVAL,
         max_wait: float = _DEFAULT_MAX_WAIT,
         api_prefix: str = "/api/v1",
+        callback_grant: str | None = None,
+        agent_token_file: str | None = None,
     ) -> None:
         self._callback_url = callback_url.rstrip("/")
         self._run_id = run_id
         self._poll_interval = poll_interval
         self._max_wait = max_wait
         self._base = f"{self._callback_url}{api_prefix}/runs/{run_id}/agent"
+        self._callback_grant = (callback_grant or "").strip() or None
+        self._agent_token_file = agent_token_file if agent_token_file is not None else os.environ.get(
+            "CARRIER_AGENT_TOKEN_FILE"
+        )
+
+    def _headers(self) -> dict[str, str]:
+        """Credentials for one callback: the step's grant and, in a pod, its identity token."""
+        headers: dict[str, str] = {}
+        if self._callback_grant:
+            headers["Authorization"] = f"Bearer {self._callback_grant}"
+            if self._agent_token_file:
+                try:
+                    with open(self._agent_token_file, encoding="utf-8") as fh:
+                        pod_token = fh.read().strip()
+                except OSError:
+                    pod_token = ""
+                if pod_token:
+                    headers["X-Carrier-Agent-Token"] = pod_token
+        return headers
 
     # ------------------------------------------------------------------
     # Public API
@@ -65,6 +96,7 @@ class BackendClient:
             resp = await client.post(
                 f"{self._base}/output",
                 json={"output": output},
+                headers=self._headers(),
                 timeout=30.0,
             )
             resp.raise_for_status()
@@ -102,6 +134,7 @@ class BackendClient:
             resp = await client.post(
                 f"{self._base}/question",
                 json={"question": question, "options": options},
+                headers=self._headers(),
                 timeout=10.0,
             )
             resp.raise_for_status()
@@ -116,6 +149,7 @@ class BackendClient:
                     # then returns 408 if no answer arrived.
                     resp = await client.get(
                         f"{self._base}/input",
+                        headers=self._headers(),
                         timeout=620.0,  # slightly longer than the server's 10 min
                     )
                 if resp.status_code == 200:
@@ -151,6 +185,7 @@ class BackendClient:
                 resp = await client.post(
                     f"{self._base}/progress",
                     json={"message": message},
+                    headers=self._headers(),
                     timeout=5.0,
                 )
                 resp.raise_for_status()

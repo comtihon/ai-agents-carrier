@@ -59,6 +59,7 @@ class AgentConfig(BaseModel):
     tool_access: dict[str, bool] | None = None  # bash-level tool gates; None/absent → all enabled
     extra: dict = {}                        # AgentDefinition.config passthrough
     expected_output_fields: list[str] = [] # keys the agent MUST include in its output dict
+    callback_grant: str | None = None       # bearer for this step's callbacks to the backend
 
 
 class StartRequest(BaseModel):
@@ -128,6 +129,7 @@ def create_app(
         client = BackendClient(
             callback_url=body.callback_url,
             run_id=body.run_id,
+            callback_grant=body.agent_config.callback_grant,
         )
         state["status"] = "running"
         state["run_id"] = body.run_id

@@ -1549,6 +1549,14 @@ for 30 s, and never reveals the URL or key. `/health` is unchanged.
 | `BRAIN_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs `/mcp/brain` grants; secret |
 | `BRAIN_GRANT_TTL_SECONDS` | `86400` | grant lifetime (= revocation window) |
 
+Agent callback grants (see *Agent identity* below):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CALLBACK_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs agent callback grants; secret |
+| `CALLBACK_GRANT_TTL_SECONDS` | `86400` | callback grant lifetime |
+| `AGENT_CALLBACK_GRANT_REQUIRED` | `false` | refuse agent callbacks without a valid grant |
+
 Example (in-cluster gbrain, called directly, so no prefix):
 
 ```bash
@@ -1698,6 +1706,20 @@ unsetting its flag.
    `bound_to`, `identity`, `outcome`). The bridge's static key
    (`MCP_DATASOURCES_API_KEY`) is the backend's own loopback client, not an
    agent credential, and is not subject to this check.
+   The agent callback routes (`/api/v1/runs/{run_id}/agent/{output,question,input,progress}`,
+   used by HTTP-protocol agent servers; ACP agents report over their socket)
+   take a per-step callback grant (`cbg1`, in `agent_config.callback_grant`,
+   sent as `Authorization: Bearer`) bound to the step's pod like the other
+   grants; `client/agent_server` also sends the pod token from
+   `CARRIER_AGENT_TOKEN_FILE` when that file exists. A grant must name the run
+   in the path and allow the callback kind. Each callback logs a
+   `callback_audit` line (`run_id`, `step_id`, `kind`, `auth`: `grant` /
+   `run_id-only` / `none`, `identity`, `outcome`). While
+   `AGENT_CALLBACK_GRANT_REQUIRED` and `AGENT_IDENTITY_REQUIRED` are off, a
+   callback without a grant is still accepted, unless a grant was already
+   presented for that run step (no downgrade). Turn
+   `AGENT_CALLBACK_GRANT_REQUIRED=true` on once no `callback_audit` line shows
+   `run_id-only` any more.
 6. **GitHub through a GitHub App** (`GITHUB_APP_ID`,
    `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION`; MCP integration
    with `"auth": "github_app"`). The App's private key lives in Cloud KMS

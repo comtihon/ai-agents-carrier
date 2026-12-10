@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-agents-carrier-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "Example agents and utilities for the ai-agents-carrier agent runtime."
 readme = "../README.md"
 requires-python = ">=3.12"

@@ -1001,7 +1001,12 @@ async def execute_agent_step(
     if agent_def.protocol != "acp":
         # ACP agents get their grant in acp_executor, once the runner (if any)
         # is known; everything else is bound to the pod/container spawned here.
-        from app.application.agent_broker import bind_agent_grants, materialize_grant, pod_binding
+        from app.application.agent_broker import (
+            attach_callback_grant,
+            bind_agent_grants,
+            materialize_grant,
+            pod_binding,
+        )
 
         _cnf = None
         if runtime_type == "k8s" and hasattr(runtime, "_release_name"):
@@ -1014,6 +1019,10 @@ async def execute_agent_step(
             cnf=_cnf,
         )
         agent_config_payload = bind_agent_grants(agent_config_payload, settings=settings, cnf=_cnf)
+        agent_config_payload = attach_callback_grant(
+            agent_config_payload, settings=settings, run_id=run_id, step_id=step_id,
+            scope=task_key, agent_id=agent_def.id, cnf=_cnf,
+        )
 
     # ACP agents (behind acp-web-proxy) are driven over a WebSocket instead of
     # /start + /poll; everything after the raw output is shared.

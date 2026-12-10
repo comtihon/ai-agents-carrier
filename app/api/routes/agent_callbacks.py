@@ -49,6 +49,93 @@ _questions = agent_inbox.questions
 _LONG_POLL_TIMEOUT = 600.0  # 10 minutes
 
 
+# ---------------------------------------------------------------------------
+# Caller authentication
+# ---------------------------------------------------------------------------
+# These routes are outside user authentication (app.api.middleware.auth): the
+# agent server holds no user credential. Carrier hands each agent step a signed
+# callback grant (app.infrastructure.auth.callback_grant) that it presents as a
+# bearer token. While AGENT_CALLBACK_GRANT_REQUIRED (or AGENT_IDENTITY_REQUIRED)
+# is off, an older agent that sends no grant is still accepted, unless a grant
+# was already presented for the same run step: a step that has proved itself
+# once cannot be impersonated by a caller that merely knows the run id.
+
+_SEEN_PREFIX = "cbseen:"
+
+
+def _seen_key(run_id: str, step_id: str | None) -> str:
+    return f"{_SEEN_PREFIX}{run_id}:{step_id or '_unscoped'}"
+
+
+def _callback_audit(run_id: str, kind: str, *, auth: str, outcome: str, step_id: str | None = None,
+                    identity: str = "", bound_to: str | None = None) -> None:
+    """One line per agent callback: how the caller authenticated and what happened."""
+    import json as _json
+
+    record = {
+        "run_id": run_id, "kind": kind, "step_id": step_id or None, "auth": auth,
+        "identity": identity or None, "bound_to": bound_to, "outcome": outcome,
+    }
+    logger.info("callback_audit %s", _json.dumps(record, sort_keys=True))
+
+
+async def authorize_callback(request: Request, run: Any, kind: str, settings: Any | None = None) -> None:
+    """Check the caller of an agent callback on *run*; raise 401/403 if it may not.
+
+    A presented grant must be valid for this run and this kind of callback, and
+    its sender binding must hold. A request without one passes only in rollout
+    mode, and only if no grant has been seen for the run's current step.
+    """
+    from app.core.config import get_settings
+    from app.infrastructure.auth.agent_grant import get_revocations
+    from app.infrastructure.auth.agent_identity import IdentityError, check_sender, request_url
+    from app.infrastructure.auth.callback_grant import looks_like_callback_grant, verify_callback_grant
+
+    settings = settings or get_settings()
+    run_id = run.id
+    raw = request.headers.get("authorization", "")
+    token = raw[7:].strip() if raw[:7].lower() == "bearer " else ""
+
+    if token and looks_like_callback_grant(token):
+        grant = verify_callback_grant(token, settings.resolved_callback_grant_signing_key())
+        if grant is None or grant.run_id != run_id or kind not in grant.kinds:
+            reason = "invalid grant" if grant is None else (
+                "grant is for another run" if grant.run_id != run_id else f"grant does not allow '{kind}'")
+            _callback_audit(run_id, kind, auth="grant", outcome=f"rejected: {reason}",
+                            step_id=grant.step_id if grant else None)
+            raise HTTPException(status_code=401, detail="Invalid agent callback grant")
+        bound_to = (grant.cnf or {}).get("kind") or None
+        try:
+            identity = await check_sender(
+                grant, token, {k.lower(): v for k, v in request.headers.items()},
+                method=request.method, url=request_url(request.scope), settings=settings,
+            )
+        except IdentityError as exc:
+            _callback_audit(run_id, kind, auth="grant", outcome=f"identity: {exc}",
+                            step_id=grant.step_id, bound_to=bound_to)
+            raise HTTPException(status_code=403, detail="Agent identity not verified") from exc
+        if run.current_step and grant.step_id and grant.step_id != run.current_step:
+            # Parallel branches can run several agent steps at once, and
+            # current_step names only one of them, so this is noted, not refused.
+            logger.info("run %s: callback grant of step '%s' while current step is '%s'",
+                        run_id, grant.step_id, run.current_step)
+        await get_revocations().revoke(_seen_key(run_id, grant.step_id), float(grant.expires_at))
+        _callback_audit(run_id, kind, auth="grant", outcome="ok", step_id=grant.step_id,
+                        identity=identity, bound_to=bound_to)
+        return
+
+    required = bool(getattr(settings, "agent_callback_grant_required", False)
+                    or getattr(settings, "agent_identity_required", False))
+    if required:
+        _callback_audit(run_id, kind, auth="none", outcome="rejected: grant required", step_id=run.current_step)
+        raise HTTPException(status_code=401, detail="Agent callback grant required")
+    if await get_revocations().is_revoked(_seen_key(run_id, run.current_step)):
+        _callback_audit(run_id, kind, auth="none", outcome="rejected: step already used a grant",
+                        step_id=run.current_step)
+        raise HTTPException(status_code=401, detail="Agent callback grant required")
+    _callback_audit(run_id, kind, auth="run_id-only", outcome="ok", step_id=run.current_step)
+
+
 def _get_or_create_event(run_id: str) -> asyncio.Event:
     return agent_inbox.event_for(run_id)
 
@@ -83,6 +170,7 @@ async def agent_output(
     run_id: str,
     body: AgentOutputBody,
     background_tasks: BackgroundTasks,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     # DEPRECATED: primary output delivery now via GET /poll on the agent.
@@ -94,6 +182,7 @@ async def agent_output(
     run = await container.run_repository.get(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    await authorize_callback(request, run, "output")
     if run.status not in ("waiting_agent", "running"):
         raise HTTPException(
             status_code=409,
@@ -173,6 +262,7 @@ async def _resume_with_output(runner, run, container: ApplicationContainer, outp
 async def agent_question(
     run_id: str,
     body: AgentQuestionBody,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     """Called by the agent when it needs to ask a clarifying question.
@@ -184,6 +274,7 @@ async def agent_question(
     run = await container.run_repository.get(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    await authorize_callback(request, run, "question")
 
     _questions[run_id] = {
         "question": body.question,
@@ -240,6 +331,7 @@ async def agent_question(
 @router.get("/{run_id}/agent/input")
 async def agent_input(
     run_id: str,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     """Long-poll endpoint for the agent to receive an answer.
@@ -252,6 +344,7 @@ async def agent_input(
     run = await container.run_repository.get(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    await authorize_callback(request, run, "input")
 
     pending = (run.state or {}).get("_pending_answer")
     if pending is not None:
@@ -301,6 +394,7 @@ async def agent_reply(
 async def agent_progress(
     run_id: str,
     body: AgentProgressBody,
+    request: Request,
     container: ApplicationContainer = Depends(get_container),
 ):
     """Called by the agent to report incremental progress.
@@ -311,6 +405,7 @@ async def agent_progress(
     run = await container.run_repository.get(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    await authorize_callback(request, run, "progress")
 
     import json as _json
 
