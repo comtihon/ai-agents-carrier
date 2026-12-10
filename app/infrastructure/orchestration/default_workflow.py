@@ -580,7 +580,10 @@ def build_default_workflow(
     async def list_runner_versions() -> str:
         """acp-web-proxy versions of the connected machines (runners).
 
-        Returns JSON: the default release, and per runner its version and
+        Returns JSON: the default release, the release watcher (auto_update:
+        enabled, last_check with its result: applied, current, soaking,
+        skipped, no_release or error), and per runner its auto_update flag,
+        its version and
         commit, its target release (its own or the default), whether it is up
         to date, what the machine allows (updates.mode carrier|off, source,
         supervised) and the state of the last update (requested, accepted,
@@ -601,6 +604,18 @@ def build_default_workflow(
         does not connect. Follow progress with list_runner_versions.
         """
         return await core.set_runner_proxy_version(deps, ref, sha, runner_id, clear)
+
+    @tool
+    async def set_runner_auto_update(runner_id: str, enabled: bool = True) -> str:
+        """Turn proxy auto-update on or off for one runner (its owner or an admin).
+
+        On (the default for every runner): the runner follows the default
+        acp-web-proxy release, which carrier moves to each new release it
+        finds on GitHub, and is asked to update now if it is behind. Off: the
+        runner keeps its version unless given a release of its own with
+        set_runner_proxy_version.
+        """
+        return await core.set_runner_auto_update(deps, runner_id, enabled)
 
     @tool
     async def retry_runner_update(runner_id: str) -> str:
@@ -1671,7 +1686,7 @@ def build_default_workflow(
                       create_workflow, update_workflow, delete_workflow,
                       list_agents, get_agent, create_agent, update_agent, delete_agent,
                       list_agent_concurrency, update_runner_concurrency,
-                      list_runner_versions, set_runner_proxy_version, retry_runner_update,
+                      list_runner_versions, set_runner_proxy_version, set_runner_auto_update, retry_runner_update,
                       list_runtime_pools, get_runtime_pool, create_runtime_pool, update_runtime_pool,
                       delete_runtime_pool, join_runtime_pool, leave_runtime_pool,
                       list_datasources, get_datasource, create_datasource, update_datasource,

@@ -548,7 +548,10 @@ def register_management_tools(
     async def list_runner_versions() -> str:
         """acp-web-proxy versions of the connected machines (runners).
 
-        Returns JSON: the default release, and per runner its version and
+        Returns JSON: the default release, the release watcher (auto_update:
+        enabled, last_check with its result: applied, current, soaking,
+        skipped, no_release or error), and per runner its auto_update flag,
+        its version and
         commit, its target release (its own or the default), whether it is up
         to date, what the machine allows (updates.mode carrier|off, source,
         supervised) and the state of the last update (requested, accepted,
@@ -568,6 +571,17 @@ def register_management_tools(
         does not connect. Follow progress with list_runner_versions.
         """
         return await core.set_runner_proxy_version(deps(), ref, sha, runner_id, clear)
+
+    async def set_runner_auto_update(runner_id: str, enabled: bool = True) -> str:
+        """Turn proxy auto-update on or off for one runner (its owner or an admin).
+
+        On (the default for every runner): the runner follows the default
+        acp-web-proxy release, which carrier moves to each new release it
+        finds on GitHub, and is asked to update now if it is behind. Off: the
+        runner keeps its version unless given a release of its own with
+        set_runner_proxy_version.
+        """
+        return await core.set_runner_auto_update(deps(), runner_id, enabled)
 
     async def retry_runner_update(runner_id: str) -> str:
         """Ask a runner again to move to its target acp-web-proxy release (after a failure or refusal)."""
@@ -1721,7 +1735,7 @@ def register_management_tools(
         terminate_run, retry_run, restart_from_step, approve_run, reject_run,
         post_message, read_messages, read_thread, send_direct_message,
         delete_message,
-        list_runner_versions, set_runner_proxy_version, retry_runner_update,
+        list_runner_versions, set_runner_proxy_version, set_runner_auto_update, retry_runner_update,
         who_am_i, list_teams, list_users, create_team, rename_team, delete_team,
         set_team_member, remove_team_member, set_resource_visibility,
         list_resource_grants, grant_resource_access, revoke_resource_access,

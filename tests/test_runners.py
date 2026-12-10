@@ -975,3 +975,36 @@ async def test_resolve_ref_looks_up_the_tag_commit():
             await resolve_ref("v9.9.9", None, repo="o/r", client=client)
     with pytest.raises(UpdateError):
         await resolve_ref("main", SHA_NEW, repo="o/r")
+
+
+async def test_runner_without_auto_update_keeps_its_version_until_turned_back_on(server):
+    _, token = await _runner(server)
+    fake = UpdatingRunner(server, token)
+    await fake.start()
+    try:
+        async with server.client("alice") as alice:
+            r = await alice.patch("/rnr-1", json={"proxy_auto_update": False})
+            assert r.status_code == 200, r.text
+            assert r.json()["proxy_auto_update"] is False and r.json()["proxy"]["auto_update"] is False
+        async with server.client("admin") as admin:
+            r = await admin.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW})
+        assert r.json()["asked"] == {}
+        await asyncio.sleep(0.1)
+        assert fake.requests == []
+        async with server.client("alice") as alice:
+            listing = (await alice.get("/proxy-version")).json()
+            assert listing["runners"][0]["target"] is None
+            assert listing["auto_update"]["enabled"] is True
+            # Turned back on: it catches up with the default at once.
+            await alice.patch("/rnr-1", json={"proxy_auto_update": True})
+        await _until(lambda: _has_requests(fake))
+        assert fake.requests == [{"ref": "v0.6.0", "sha": SHA_NEW}]
+    finally:
+        await fake.stop()
+
+
+async def test_only_the_owner_turns_auto_update_off(server):
+    await _runner(server)
+    await server.runners.update_runner("rnr-1", {"visibility": "public"})
+    async with server.client("bob") as bob:
+        assert (await bob.patch("/rnr-1", json={"proxy_auto_update": False})).status_code == 403

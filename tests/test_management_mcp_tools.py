@@ -27,7 +27,7 @@ _EXPECTED_TOOLS = {
     "create_workflow", "update_workflow", "delete_workflow",
     "list_agents", "get_agent", "create_agent", "update_agent", "delete_agent",
     "list_agent_concurrency", "update_runner_concurrency",
-    "list_runner_versions", "set_runner_proxy_version", "retry_runner_update",
+    "list_runner_versions", "set_runner_proxy_version", "set_runner_auto_update", "retry_runner_update",
     "list_runtime_pools", "get_runtime_pool", "create_runtime_pool", "update_runtime_pool",
     "delete_runtime_pool", "join_runtime_pool", "leave_runtime_pool",
     "list_datasources", "get_datasource", "create_datasource", "update_datasource",
@@ -115,7 +115,7 @@ async def test_registers_the_full_tool_set(mcp):
     _register(mcp, _Container())
     tools = await mcp.list_tools()
     assert {t.name for t in tools} == _EXPECTED_TOOLS
-    assert len(tools) == 86
+    assert len(tools) == 87
 
 
 async def test_ask_user_is_not_exposed_over_mcp(mcp):

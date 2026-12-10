@@ -725,6 +725,17 @@ class Settings(BaseSettings):
     # tag when an operator sets a runner version without one. Runners install
     # from the source in their own config, never from this.
     acp_proxy_repo: str = Field(default="comtihon/acp-web-proxy", alias="ACP_PROXY_REPO")
+    # Release watcher (app.application.proxy_releases): carrier looks for a new
+    # acp-web-proxy release on GitHub every PROXY_RELEASE_CHECK_INTERVAL_S and
+    # makes it the default of runners with auto-update on. Off: nothing is
+    # checked and the default only moves when an operator sets it.
+    proxy_auto_update_enabled: bool = Field(default=True, alias="PROXY_AUTO_UPDATE_ENABLED")
+    proxy_release_check_interval_s: int = Field(default=3600, ge=60, alias="PROXY_RELEASE_CHECK_INTERVAL_S")
+    # A release is taken only once it is this old, so a bad one can be pulled first.
+    proxy_release_soak_s: int = Field(default=3600, ge=0, alias="PROXY_RELEASE_SOAK_S")
+    # Take only releases published by the release workflow's bot (not by hand).
+    proxy_release_require_bot: bool = Field(default=True, alias="PROXY_RELEASE_REQUIRE_BOT")
+    proxy_release_bot_logins: list[str] = Field(default_factory=lambda: ["github-actions[bot]"], alias="PROXY_RELEASE_BOT_LOGINS")
     # Runtime pools: how long a run's member may be offline before the run
     # moves to the next member (an agent may override it with
     # agent_input.pool_grace_s).

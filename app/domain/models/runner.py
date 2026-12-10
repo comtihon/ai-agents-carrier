@@ -73,6 +73,10 @@ class Runner(OwnedResource):
     # acp-web-proxy release this runner should run; None: the global default
     # (app.application.runner_updates).
     desired_proxy: ProxyRef | None = None
+    # Follow the global default release, which carrier's release watcher moves
+    # to each new acp-web-proxy release (app.application.proxy_releases). Off:
+    # the runner stays where it is unless it is given a release of its own.
+    proxy_auto_update: bool = True
     updates: RunnerUpdateSettings | None = None
     update_status: RunnerUpdateStatus | None = None
     # sha256 of the runner credential's secret; never returned by the API.

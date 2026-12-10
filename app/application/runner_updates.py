@@ -8,6 +8,11 @@ carrier cannot change), installs only from its configured source, applies the
 update when idle and rolls back on its own; it reports progress with
 ``_proxy/update_status`` notifications, stored as ``Runner.update_status``.
 
+A runner follows the default only while ``Runner.proxy_auto_update`` is on
+(the default); carrier's release watcher (app.application.proxy_releases) moves
+the default to each new release. A release set on the runner itself always
+wins, whatever the flag says.
+
 A runner is asked when it connects, so an offline runner updates on its next
 connect. A release that failed (or was refused) on a runner's current build is
 not asked for again on reconnect; setting it again, or a retry, asks once more.
@@ -72,7 +77,9 @@ async def resolve_ref(ref: str, sha: str | None, *, repo: str, client: httpx.Asy
 
 
 def target(runner: Runner, default: ProxyRef | None) -> ProxyRef | None:
-    return runner.desired_proxy or default
+    if runner.desired_proxy is not None:
+        return runner.desired_proxy
+    return default if runner.proxy_auto_update else None
 
 
 def summary(runner: Runner, default: ProxyRef | None) -> dict[str, Any]:
@@ -81,6 +88,7 @@ def summary(runner: Runner, default: ProxyRef | None) -> dict[str, Any]:
     return {
         "version": runner.version,
         "commit": runner.commit,
+        "auto_update": runner.proxy_auto_update,
         "target": {"ref": t.ref, "sha": t.sha, "source": "runner" if runner.desired_proxy else "default"} if t else None,
         "up_to_date": None if t is None or not runner.commit else runner.commit == t.sha,
         "updates": runner.updates.model_dump() if runner.updates else None,
@@ -176,7 +184,7 @@ async def set_target(
     """
     if runner_ids is None:
         await backend.set_default_proxy(ref)
-        affected = [r.id for r in await backend.list_runners() if r.desired_proxy is None]
+        affected = [r.id for r in await backend.list_runners() if r.desired_proxy is None and r.proxy_auto_update]
     else:
         for rid in runner_ids:
             await backend.update_runner(rid, {"desired_proxy": ref.model_dump() if ref else None})
