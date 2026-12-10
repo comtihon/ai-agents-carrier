@@ -541,6 +541,8 @@ Spawns a registered agent, sends the task, suspends until the agent calls back w
       from_config: GOOGLE_APPLICATION_CREDENTIALS_JSON   # from backend config
     - name: MY_VAR
       value: custom-value        # literal value
+  github_repositories:           # optional — narrow GitHub App tokens (broker MCP and
+    - my-org/my-repo             #   AGENT_TOOLS {"github_app": true} env) to these repos
   output_mapping:                # map individual agent output keys → state keys (optional)
     result: agent_result
   ignore_errors: true            # optional — on failure store {error, ok: false} under
@@ -1621,7 +1623,32 @@ unsetting its flag.
    with `"auth": "github_app"`). The App's private key lives in Cloud KMS
    (import it as `RSA_SIGN_PKCS1_2048_SHA256`); the backend has KMS sign the App
    JWT and exchanges it for a one-hour installation token, optionally narrowed
-   to the step's `github_repositories`, used only inside the broker.
+   to the step's `github_repositories` (`owner/name` or `name`, within the
+   installation's owner). Three consumers:
+   - agents reach a `github_app` MCP server only through the broker, which
+     holds the token;
+   - the backend's own MCP client (workflow LLM steps) sends a current token on
+     every request and re-mints it before expiry or after a 401;
+   - git / `gh` inside the agent: an `AGENT_TOOLS` env entry
+     `{"github_app": true}` (optionally `"permissions": {"contents": "write",
+     "pull_requests": "write"}`) replaces `{"from_config": "<PAT>"}`. Carrier
+     mints the token when the agent starts, narrowed to the step's
+     `github_repositories` when it lists any (installation-wide otherwise),
+     and registers it with the secret masker:
+
+     ```json
+     {"github": {"bash_match": "^\\s*(git|gh)\\b",
+                 "env": {"GIT_TOKEN_GITHUB_COM": {"github_app": true},
+                         "GITHUB_TOKEN": {"github_app": true}}}}
+     ```
+
+     The token is not refreshed: agent steps have no wall-clock limit, so a
+     step that runs longer than an hour loses git / `gh` access through it
+     and must be split. Without the `GITHUB_APP_*` settings, or if GitHub
+     refuses the mint, the variable is left unset with a warning and the step
+     still runs. Step-level `env_vars` do not accept `github_app` — workflow
+     authors cannot mint App tokens; operators grant them through
+     `AGENT_TOOLS`.
 
 Also: `AGENT_HELM_CHART_ALLOWLIST` limits the charts a helm agent may deploy,
 `AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST` the OCI registries the backend logs helm

@@ -110,8 +110,9 @@ class McpIntegrationConfig(BaseModel):
     # ready when it is really just unconfigured.  Ignored for stdio servers,
     # which authenticate through ``env`` / ``env_from_config`` instead.
     # "github_app" mints a GitHub App installation token per request inside
-    # carrier (app.infrastructure.integrations.github_app); only the MCP
-    # broker uses it, so such a server is always proxied.
+    # carrier (app.infrastructure.integrations.github_app). Agents reach such
+    # a server only through the MCP broker, so it is always proxied; the
+    # backend's own MCP client sends a fresh token on every request.
     auth: Literal["bearer", "none", "github_app"] = "bearer"
     # Bearer token: inlined (local dev) or named (production).
     api_key: str | None = None
@@ -181,13 +182,19 @@ class McpIntegrationConfig(BaseModel):
 class AgentToolEnvSpec(BaseModel):
     """How one env var of a tool is filled.
 
-    Either a literal ``value`` or ``from_config`` naming a backend env var /
-    ``.env`` key whose value is copied.  Nothing here is tool-specific — the
-    operator decides which secret feeds which variable.
+    One of: a literal ``value``; ``from_config`` naming a backend env var /
+    ``.env`` key whose value is copied; or ``github_app: true``, a GitHub App
+    installation token (1 hour) minted by carrier when the agent starts —
+    narrowed to the step's ``github_repositories`` when it lists any, and to
+    ``permissions`` (GitHub permission name → ``read`` / ``write``) when given.
+    Nothing here is tool-specific — the operator decides which secret feeds
+    which variable.
     """
 
     value: str | None = None
     from_config: str | None = None
+    github_app: bool = False
+    permissions: dict[str, str] | None = None
 
 
 class AgentToolCliSpec(BaseModel):
@@ -1406,9 +1413,13 @@ class Settings(BaseSettings):
 
         Unresolvable entries are dropped rather than sent empty, so the agent
         can tell "not configured" from "configured as empty".
+        ``github_app`` entries are not resolved here: minting is async and
+        per step (see ``app.application.agent_github_env``).
         """
         resolved: dict[str, str] = {}
         for env_name, env_spec in spec.env.items():
+            if env_spec.github_app:
+                continue
             if env_spec.value is not None:
                 resolved[env_name] = env_spec.value
                 continue
@@ -1417,6 +1428,12 @@ class Settings(BaseSettings):
                 if val:
                     resolved[env_name] = val
         return resolved
+
+    def github_app_configured(self) -> bool:
+        """Whether the GitHub App token provider has everything it needs."""
+        return bool(
+            self.github_app_id and self.github_app_installation_id and self.github_app_kms_key_version
+        )
 
     def tool_env_keys(self) -> set[str]:
         """Every env var name claimed by some tool in the registry.

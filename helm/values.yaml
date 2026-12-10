@@ -115,6 +115,10 @@ writableDirs:
 #   GITHUB_APP_ID: "<app id>"               # GitHub MCP via a GitHub App whose
 #   GITHUB_APP_INSTALLATION_ID: "<id>"      #   key stays in Cloud KMS
 #   GITHUB_APP_KMS_KEY_VERSION: projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>/cryptoKeyVersions/1
+#   # git / gh inside agents with a 1h App installation token (narrowed to the
+#   # step's github_repositories) instead of a personal access token; optional
+#   # "permissions": {"contents": "write", ...} per entry:
+#   AGENT_TOOLS: '{"github": {"bash_match": "^\\s*(git|gh)\\b", "env": {"GIT_TOKEN_GITHUB_COM": {"github_app": true}, "GITHUB_TOKEN": {"github_app": true}}}}'
 #   AGENT_HELM_CHART_ALLOWLIST: '["oci://<registry>/<path>/*"]'
 #   AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST: '["*-docker.pkg.dev/<project>/*"]'
 #   ACP_RUNNER_ENROLL_ROLES: '["*"]'        # unset: only admins connect machines
