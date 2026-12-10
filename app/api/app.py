@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import app.compat  # noqa: F401 — must be first, patches langgraph.graph.graph
 import asyncio
-
+import json
 import logging
 import secrets
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -223,6 +223,17 @@ class _DatasourcesAuthWrapper:
             reset_current_grant(token)
 
 
+def _brain_audit(grant: BrainGrant, method: str, *, identity: str, outcome: str) -> None:
+    """One line per /mcp/brain request: who called, and whether its identity held."""
+    record = {
+        "run_id": grant.run_id or None, "agent_id": grant.agent_id or None,
+        "workflow_id": grant.workflow_id or None, "access": grant.access,
+        "bound_to": (grant.cnf or {}).get("kind") or None,
+        "identity": identity or None, "method": method, "outcome": outcome,
+    }
+    logger.info("brain_audit %s", json.dumps(record, sort_keys=True))
+
+
 class _BrainAuthWrapper:
     """Pure-ASGI gate for the mounted ``/mcp/brain`` app.
 
@@ -234,9 +245,10 @@ class _BrainAuthWrapper:
     token all get 401. Non-http scopes are refused too.
     """
 
-    def __init__(self, app, grant_signing_key: str | None) -> None:
+    def __init__(self, app, grant_signing_key: str | None, settings_getter=None) -> None:
         self._app = app
         self._grant_signing_key = (grant_signing_key or "").strip() or None
+        self._settings = settings_getter or get_settings
 
     def _verify(self, raw_auth: bytes) -> BrainGrant | None:
         if self._grant_signing_key is None or not raw_auth.startswith(b"Bearer "):
@@ -252,10 +264,28 @@ class _BrainAuthWrapper:
                 await send({"type": "websocket.close", "code": 1008})
             return
         headers = dict(scope.get("headers") or ())
-        grant = self._verify(headers.get(b"authorization", b""))
+        raw_auth = headers.get(b"authorization", b"")
+        grant = self._verify(raw_auth)
         if grant is None:
             await _send_401(send)
             return
+        # Sender binding, as on the credential broker: a pod presents its
+        # projected ServiceAccount token, a runner a proof signed with its
+        # device key. Without AGENT_IDENTITY_REQUIRED a request with neither
+        # passes ("unverified"), but one that is presented must be valid.
+        from app.infrastructure.auth.agent_identity import IdentityError, check_sender, request_url
+
+        bearer = raw_auth[len(b"Bearer "):].decode("latin-1").strip()
+        str_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers.items()}
+        method = scope.get("method", "POST")
+        try:
+            identity = await check_sender(grant, bearer, str_headers, method=method,
+                                          url=request_url(scope), settings=self._settings())
+        except IdentityError as exc:
+            _brain_audit(grant, method, identity="", outcome=f"identity: {exc}")
+            await _send_403(send)
+            return
+        _brain_audit(grant, method, identity=identity, outcome="ok")
         token = set_current_brain_grant(grant)
         try:
             await self._app(scope, receive, send)

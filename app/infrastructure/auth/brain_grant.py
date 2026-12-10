@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -57,6 +57,11 @@ class BrainGrant(BaseModel):
     # ``brain_write_prefixes`` intersected with GBRAIN_WRITE_PREFIXES_ALLOWED at
     # mint time. Absent in tokens minted before the field existed (= none).
     write_prefixes: list[str] = Field(default_factory=list)
+    # The agent identity the grant is bound to, the same ``cnf`` broker grants
+    # carry (app.infrastructure.auth.agent_identity): a pod or a runner's device
+    # key. Empty = unbound. Set by app.application.agent_broker.bind_brain_grant
+    # once it is known where the step runs.
+    cnf: dict[str, Any] = Field(default_factory=dict)
     # Unix seconds; 0 ("no expiry stated") is rejected by verification.
     expires_at: int = 0
 

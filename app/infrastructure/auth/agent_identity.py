@@ -202,7 +202,12 @@ def request_url(scope: dict[str, Any]) -> str:
     headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
     scheme = (headers.get("x-forwarded-proto") or scope.get("scheme", "http")).split(",")[0].strip()
     host = (headers.get("x-forwarded-host") or headers.get("host", "")).split(",")[0].strip()
-    return f"{scheme}://{host}{scope.get('root_path', '')}{scope.get('path', '')}"
+    root, path = scope.get("root_path", "") or "", scope.get("path", "") or ""
+    # Starlette keeps the full path in scope["path"] under a Mount and only
+    # sets root_path; older servers strip it. Prefix it only when missing.
+    if root and not (path == root or path.startswith(f"{root}/")):
+        path = f"{root}{path}"
+    return f"{scheme}://{host}{path}"
 
 
 # ── runners ───────────────────────────────────────────────────────────────
