@@ -318,6 +318,7 @@ _SECRET_FIELDS: dict[str, str] = {
     "datasource_grant_signing_key": "DATASOURCE_GRANT_SIGNING_KEY",
     "gbrain_api_key": "GBRAIN_API_KEY",
     "brain_grant_signing_key": "BRAIN_GRANT_SIGNING_KEY",
+    "callback_grant_signing_key": "CALLBACK_GRANT_SIGNING_KEY",
     "management_mcp_api_key": "MANAGEMENT_MCP_API_KEY",
     "service_auth_client_id": "SERVICE_AUTH_CLIENT_ID",
     "service_auth_key_id": "SERVICE_AUTH_KEY_ID",
@@ -942,6 +943,18 @@ class Settings(BaseSettings):
     brain_grant_signing_key: str | None = Field(default=None, alias="BRAIN_GRANT_SIGNING_KEY")
     brain_grant_ttl_seconds: int = Field(default=86400, alias="BRAIN_GRANT_TTL_SECONDS")
 
+    # --- Agent callback grants (app.infrastructure.auth.callback_grant) ---
+    # Signs the per-step grants HTTP-protocol agents present on
+    # /runs/{run_id}/agent/{output,question,input,progress}. Falls back to the
+    # data source grant key, so a deployment that has one needs no new secret.
+    callback_grant_signing_key: str | None = Field(default=None, alias="CALLBACK_GRANT_SIGNING_KEY")
+    callback_grant_ttl_seconds: int = Field(default=86400, alias="CALLBACK_GRANT_TTL_SECONDS")
+    # Off (rollout): a callback without a grant is still accepted (and logged as
+    # ``auth: run_id-only``) unless a grant was already seen for that run step.
+    # On: every callback must carry a valid grant. A grant that is presented is
+    # always checked, whatever this says. AGENT_IDENTITY_REQUIRED implies it.
+    agent_callback_grant_required: bool = Field(default=False, alias="AGENT_CALLBACK_GRANT_REQUIRED")
+
     # --- Management MCP (served in-process at /mcp/management) ---
     # Exposes the platform's own CRUD + run control tools to external MCP
     # clients. Token-gated and fail-closed (see app.api.app._ManagementAuthWrapper).
@@ -1045,6 +1058,7 @@ class Settings(BaseSettings):
         "datasource_grant_signing_key",
         "gbrain_api_key",
         "brain_grant_signing_key",
+        "callback_grant_signing_key",
     )
     @classmethod
     def _strip_api_key(cls, value: str | None) -> str | None:
@@ -1270,6 +1284,11 @@ class Settings(BaseSettings):
     def gbrain_configured(self) -> bool:
         """Whether the shared memory feature is on (``GBRAIN_URL`` is set)."""
         return bool((self.gbrain_url or "").strip())
+
+    def resolved_callback_grant_signing_key(self) -> str | None:
+        """Key that signs and verifies agent callback grants, or ``None``."""
+        stripped = (self.callback_grant_signing_key or "").strip()
+        return stripped or self.resolved_datasource_grant_signing_key()
 
     def resolved_brain_grant_signing_key(self) -> str | None:
         """Key that signs and verifies ``/mcp/brain`` grants, or ``None``."""

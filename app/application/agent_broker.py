@@ -191,6 +191,34 @@ def _bind_datasources(token: str, settings: Any, cnf: dict[str, Any]) -> tuple[s
 
 _BINDERS = {BRAIN_MCP_NAME: _bind_brain, DATASOURCES_MCP_NAME: _bind_datasources}
 
+
+def attach_callback_grant(
+    agent_config: dict[str, Any], *, settings: Any, run_id: str, step_id: str, scope: str,
+    agent_id: str, cnf: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return *agent_config* with a ``callback_grant`` for this step's callbacks.
+
+    HTTP-protocol agent servers present it on ``/runs/{run_id}/agent/*``
+    (app.infrastructure.auth.callback_grant). It is bound to *cnf* like the
+    other grants, so those routes can check the caller. Without a signing key
+    the config is returned unchanged and the agent calls back as before.
+    """
+    from app.infrastructure.auth.callback_grant import CallbackGrant, mint_callback_grant
+
+    resolve = getattr(settings, "resolved_callback_grant_signing_key", None)
+    key = resolve() if callable(resolve) else None
+    if not isinstance(key, str) or not key.strip():
+        return agent_config
+    ttl = getattr(settings, "callback_grant_ttl_seconds", None)
+    token = mint_callback_grant(
+        CallbackGrant(run_id=run_id, step_id=step_id, scope=scope, agent_id=agent_id, cnf=dict(cnf or {})),
+        key,
+        ttl_seconds=ttl if isinstance(ttl, int) and ttl > 0 else None,
+    )
+    if token is None:
+        return agent_config
+    return {**agent_config, "callback_grant": token}
+
 # Kept for callers written before data source grants were bound too.
 bind_brain_grant = bind_agent_grants
 
