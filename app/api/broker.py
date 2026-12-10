@@ -292,10 +292,9 @@ async def _deny(send, status: int, detail: str) -> None:
 
 
 def _request_url(scope: dict[str, Any]) -> str:
-    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
-    scheme = headers.get("x-forwarded-proto") or scope.get("scheme", "http")
-    host = headers.get("x-forwarded-host") or headers.get("host", "")
-    return f"{scheme}://{host}{scope.get('root_path', '')}{scope.get('path', '')}"
+    from app.infrastructure.auth.agent_identity import request_url
+
+    return request_url(scope)
 
 
 class McpProxyApp:
@@ -395,7 +394,7 @@ async def llm_proxy(request: Request) -> Response:
         return JSONResponse({"error": {"type": "permission_error", "message": "provider not granted"}}, status_code=403)
     try:
         identity = await check_sender(grant, token, headers, method=request.method,
-                                      url=str(request.url), settings=settings)
+                                      url=_request_url(request.scope), settings=settings)
     except IdentityError as exc:
         audit("llm", grant=grant, target=provider, item="-", outcome=f"identity: {exc}", started=started)
         return JSONResponse({"error": {"type": "permission_error", "message": "identity not verified"}}, status_code=403)

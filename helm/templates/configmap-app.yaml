@@ -1,4 +1,4 @@
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sandbox).namespace }}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sandbox).namespace (.Values.agentIdentity).enabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,6 +10,14 @@ data:
 {{- with (.Values.sandbox).namespace }}
 {{- if not (hasKey $.Values.config "AGENT_NAMESPACE") }}
   AGENT_NAMESPACE: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- if (.Values.agentIdentity).enabled }}
+{{- if not (hasKey $.Values.config "AGENT_IDENTITY_POD_TOKENS") }}
+  AGENT_IDENTITY_POD_TOKENS: "true"
+{{- end }}
+{{- if not (hasKey $.Values.config "AGENT_IDENTITY_AUDIENCE") }}
+  AGENT_IDENTITY_AUDIENCE: {{ default "carrier" .Values.agentIdentity.audience | quote }}
 {{- end }}
 {{- end }}
 {{- with .Values.gbrain }}

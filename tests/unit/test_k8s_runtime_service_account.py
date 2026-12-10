@@ -109,3 +109,33 @@ async def test_agent_helm_values_cannot_override_the_service_account():
     pairs = _set_pairs(await _deploy(runtime, agent_def))
 
     assert pairs["serviceAccount.name"] == "langgraph-agent"
+
+
+# ── agent identity (AGENT_IDENTITY_POD_TOKENS / AGENT_IDENTITY_REQUIRED) ──
+
+
+async def _deploy_with(monkeypatch, settings_kwargs: dict, helm_values: dict | None = None) -> list[str]:
+    import app.core.config as cfg
+    from app.core.config import Settings
+
+    s = Settings(**settings_kwargs)
+    monkeypatch.setattr(cfg, "get_settings", lambda: s)
+    agent_def = AgentDefinition(id="researcher", default_runtime="k8s", helm_chart="oci://example/chart",
+                                helm_values=helm_values or {})
+    return await _deploy(K8sRuntime(namespace="carrier-sandbox"), agent_def)
+
+
+@pytest.mark.asyncio
+async def test_identity_values_absent_by_default(monkeypatch):
+    argv = await _deploy_with(monkeypatch, {})
+    assert not any(k.startswith("agentIdentity.") for k in _set_pairs(argv))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["AGENT_IDENTITY_POD_TOKENS", "AGENT_IDENTITY_REQUIRED"])
+async def test_identity_values_injected_and_win_over_agent_values(monkeypatch, flag):
+    argv = await _deploy_with(monkeypatch, {flag: "true", "AGENT_IDENTITY_AUDIENCE": "carrier-prod"},
+                              helm_values={"agentIdentity.enabled": "false"})
+    pairs = _set_pairs(argv)  # later pairs win, as with helm itself
+    assert pairs["agentIdentity.enabled"] == "true"
+    assert pairs["agentIdentity.audience"] == "carrier-prod"

@@ -485,6 +485,13 @@ class Settings(BaseSettings):
     # or a runner's request signed with its enrolled device key.
     agent_identity_required: bool = Field(default=False, alias="AGENT_IDENTITY_REQUIRED")
     agent_identity_audience: str = Field(default="carrier", alias="AGENT_IDENTITY_AUDIENCE")
+    # Ask helm agents for their identity token: the runtime deploys them with
+    # ``agentIdentity.enabled=true`` / ``agentIdentity.audience=<audience>``
+    # (charts that know the value mount a projected ServiceAccount token and
+    # send it as X-Carrier-Agent-Token). Implied by AGENT_IDENTITY_REQUIRED.
+    # Needs the TokenReview RBAC (chart: agentIdentity.enabled), since a token
+    # that is presented is always verified.
+    agent_identity_pod_tokens: bool = Field(default=False, alias="AGENT_IDENTITY_POD_TOKENS")
     # Image digests (sha256:...) an agent pod's containers may run. Empty:
     # the digest is not checked (pod name/UID/namespace still are).
     agent_image_digest_allowlist: list[str] = Field(

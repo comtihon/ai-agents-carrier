@@ -31,6 +31,7 @@ class K8sRuntime(AgentRuntime):
     env.BACKEND_CALLBACK_URL  — backend base URL for agent callbacks
     env.RUN_ID                — workflow run identifier
     serviceAccount.*          — only when the deployment names an existing KSA
+    agentIdentity.*           — with AGENT_IDENTITY_POD_TOKENS / _REQUIRED
 
     Service URL convention
     ----------------------
@@ -129,6 +130,11 @@ class K8sRuntime(AgentRuntime):
         if self._service_account and not any(a.startswith("serviceAccount.") for a in set_args):
             set_args += ["--set", "serviceAccount.create=false"]
             set_args += ["--set", f"serviceAccount.name={self._service_account}"]
+
+        # Agent identity: after the agent's own values, so they cannot turn it off.
+        if getattr(settings, "agent_identity_pod_tokens", False) or getattr(settings, "agent_identity_required", False):
+            set_args += ["--set", "agentIdentity.enabled=true"]
+            set_args += ["--set-string", f"agentIdentity.audience={settings.agent_identity_audience}"]
 
         set_args += ["--set", f"env.AGENT_PORT={_AGENT_PORT}"]
         effective_url = self.rewrite_callback_url(callback_base_url)

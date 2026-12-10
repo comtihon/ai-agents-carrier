@@ -1616,6 +1616,16 @@ unsetting its flag.
    Without the flag, requests without proof are accepted and logged as
    `unverified`, so agents can be migrated one by one. Runners enrolled before
    this need to register a device key (or re-enroll).
+   The client side lives in acp-web-proxy (the agent pod's entrypoint and the
+   runner): it routes broker URLs through a loopback forwarder that adds the
+   token or the proof. `agentIdentity.enabled` also sets
+   `AGENT_IDENTITY_POD_TOKENS=true`, which deploys helm agents with
+   `agentIdentity.enabled=true` and `agentIdentity.audience` (pi-cloud-agent's
+   chart then mounts the token). Order: chart `agentIdentity.enabled: true`
+   (RBAC + tokens) → check the `broker_audit` lines show `pod:`/`runner:`
+   identities instead of `unverified` → set `AGENT_IMAGE_DIGEST_ALLOWLIST` →
+   `AGENT_IDENTITY_REQUIRED=true`. A presented token or proof is always
+   verified, so agents must not send tokens before the RBAC exists.
 6. **GitHub through a GitHub App** (`GITHUB_APP_ID`,
    `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION`; MCP integration
    with `"auth": "github_app"`). The App's private key lives in Cloud KMS

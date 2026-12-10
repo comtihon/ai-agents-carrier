@@ -193,6 +193,18 @@ class PodIdentityVerifier:
         return identity
 
 
+def request_url(scope: dict[str, Any]) -> str:
+    """The URL the client addressed (what a proof's ``htu`` names).
+
+    Behind an ingress the ASGI scope holds the backend's own scheme, so the
+    forwarded scheme/host win when present.
+    """
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
+    scheme = (headers.get("x-forwarded-proto") or scope.get("scheme", "http")).split(",")[0].strip()
+    host = (headers.get("x-forwarded-host") or headers.get("host", "")).split(",")[0].strip()
+    return f"{scheme}://{host}{scope.get('root_path', '')}{scope.get('path', '')}"
+
+
 # ── runners ───────────────────────────────────────────────────────────────
 
 
