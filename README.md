@@ -74,6 +74,11 @@ API at `http://localhost:8000`. Health check: `GET /health`.
 | `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
 | `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](#runners-agents-on-users-machines): machines connected with acp-web-proxy |
 | `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
+| `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the [release watcher](#auto-update-new-releases): new acp-web-proxy releases become the runners' default. `false`: the default moves only when an operator sets it |
+| `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often carrier asks GitHub for the latest acp-web-proxy release (min 60) |
+| `PROXY_RELEASE_SOAK_S` | `3600` | How old a release must be before carrier takes it |
+| `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (the release workflow) |
+| `PROXY_RELEASE_BOT_LOGINS` | `["github-actions[bot]"]` | GitHub logins whose releases count |
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
@@ -891,12 +896,37 @@ explicitly.
 | Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
 | Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |
 | Ask again | `POST /{runner_id}/update` | `retry_runner_update(runner_id)` |
+| Turn auto-update on/off for a runner (owner or admin) | `PATCH /{runner_id} {"proxy_auto_update": false}` | `set_runner_auto_update(runner_id, enabled)` |
+| Look for a new release now (admin) | `POST /proxy-release/check` | — |
 
 `sha` is optional: without it carrier looks up the commit the tag names on
 GitHub (`ACP_PROXY_REPO`, default `comtihon/acp-web-proxy`). Branches are
 refused. Runners on acp-web-proxy < 0.5 report `unsupported`; run
 `acp-web-proxy install` on the machine once to move it to a version that can
 update itself. Details: [acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md#updates).
+
+##### Auto-update (new releases)
+
+Every runner has `proxy_auto_update` (on by default; the "Enable proxy
+autoupdate" checkbox of a runner agent in the UI). Carrier's release watcher
+asks GitHub for the latest release of `ACP_PROXY_REPO` every
+`PROXY_RELEASE_CHECK_INTERVAL_S` (one replica at a time, by a lease in Mongo;
+an unchanged release costs a 304 thanks to its ETag) and takes it only when:
+
+- its tag is a plain `vX.Y.Z`, it is neither a draft nor a pre-release, and it
+  is newer than the current default;
+- it was published by the release workflow (`PROXY_RELEASE_REQUIRE_BOT`);
+- it is at least `PROXY_RELEASE_SOAK_S` old, so a bad release can be pulled
+  first.
+
+The tag is then pinned to its commit, made the default, and runners that follow
+the default are asked to update (offline ones when they connect). Precedence:
+a release set on a runner itself always wins; with auto-update off and no
+release of its own, a runner is never asked to update; each release is applied
+once, so an operator who moves the default back keeps it there until the next
+release. The last check (`result`: `applied`, `current`, `soaking`, `skipped`,
+`no_release`, `error`) is under `auto_update.last_check` in
+`GET /proxy-version` and `list_runner_versions`.
 
 ### Usage limits (ACP agents)
 

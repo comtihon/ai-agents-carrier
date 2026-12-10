@@ -286,6 +286,24 @@ class ApplicationContainer:
                 id="warm_pod_ttl_cleanup",
                 replace_existing=True,
             )
+        # acp-web-proxy release watcher (app.application.proxy_releases).
+        if self.runner_backend is not None and self.settings.acp_runners_enabled and self.settings.proxy_auto_update_enabled:
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+            from apscheduler.triggers.interval import IntervalTrigger as _RIT
+            from app.application import proxy_releases
+
+            async def _proxy_release_job() -> None:
+                await proxy_releases.tick(self.runner_backend, self.settings)
+
+            self.cron_scheduler._scheduler.add_job(
+                _proxy_release_job,
+                _RIT(seconds=self.settings.proxy_release_check_interval_s),
+                id="proxy_release_watch",
+                replace_existing=True,
+                # First look a little after startup, never in front of the port.
+                next_run_time=_dt.now(_tz.utc) + _td(seconds=90),
+            )
         # Register 60-second waiting_agent crash-detection sweeper
         from apscheduler.triggers.interval import IntervalTrigger as _IT
         self.cron_scheduler._scheduler.add_job(

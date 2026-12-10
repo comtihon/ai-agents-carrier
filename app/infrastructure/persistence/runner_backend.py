@@ -39,6 +39,21 @@ class RunnerBackend(ABC):
     async def set_default_proxy(self, ref: ProxyRef | None) -> None: ...
 
     @abstractmethod
+    async def get_setting(self, key: str) -> dict[str, Any] | None:
+        """A small document of runner-wide state (the release watcher's, say)."""
+
+    @abstractmethod
+    async def set_setting(self, key: str, value: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    async def acquire_lease(self, name: str, holder: str, now: datetime, until: datetime) -> bool:
+        """Take (or renew) the lease *name* until *until*; whether *holder* has it.
+
+        It is free when nobody holds it or the holder's lease ran out, so one
+        carrier replica does a periodic job while the others skip it.
+        """
+
+    @abstractmethod
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None: ...
 
     @abstractmethod
@@ -126,6 +141,29 @@ class MongoRunnerBackend(RunnerBackend):
         else:
             await self._settings.replace_one({"_id": "default_proxy"}, {"_id": "default_proxy", "value": ref.model_dump()}, upsert=True)
 
+    async def get_setting(self, key: str) -> dict[str, Any] | None:
+        doc = await self._settings.find_one({"_id": f"setting:{key}"})
+        return doc.get("value") if doc else None
+
+    async def set_setting(self, key: str, value: dict[str, Any]) -> None:
+        await self._settings.replace_one({"_id": f"setting:{key}"}, {"_id": f"setting:{key}", "value": value}, upsert=True)
+
+    async def acquire_lease(self, name: str, holder: str, now: datetime, until: datetime) -> bool:
+        from pymongo import ReturnDocument
+        from pymongo.errors import DuplicateKeyError
+
+        try:
+            doc = await self._settings.find_one_and_update(
+                {"_id": f"lease:{name}", "$or": [{"holder": holder}, {"until": {"$lt": now}}]},
+                {"$set": {"holder": holder, "until": until}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            # Someone else holds it: the filter missed and the upsert collided.
+            return False
+        return bool(doc) and doc.get("holder") == holder
+
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None:
         await self._enrollments.insert_one(_enrollment_doc(enrollment))
 
@@ -155,6 +193,8 @@ class InMemoryRunnerBackend(RunnerBackend):
         self.runners: dict[str, Runner] = {}
         self.enrollments: dict[str, RunnerEnrollment] = {}
         self.default_proxy: ProxyRef | None = None
+        self.settings: dict[str, dict[str, Any]] = {}
+        self.leases: dict[str, tuple[str, datetime]] = {}
 
     async def list_runners(self) -> list[Runner]:
         return [r.model_copy(deep=True) for r in self.runners.values()]
@@ -193,6 +233,20 @@ class InMemoryRunnerBackend(RunnerBackend):
 
     async def set_default_proxy(self, ref: ProxyRef | None) -> None:
         self.default_proxy = ref.model_copy() if ref else None
+
+    async def get_setting(self, key: str) -> dict[str, Any] | None:
+        value = self.settings.get(key)
+        return dict(value) if value is not None else None
+
+    async def set_setting(self, key: str, value: dict[str, Any]) -> None:
+        self.settings[key] = dict(value)
+
+    async def acquire_lease(self, name: str, holder: str, now: datetime, until: datetime) -> bool:
+        current = self.leases.get(name)
+        if current is not None and current[0] != holder and current[1] >= now:
+            return False
+        self.leases[name] = (holder, until)
+        return True
 
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None:
         self.enrollments[enrollment.id] = enrollment.model_copy(deep=True)

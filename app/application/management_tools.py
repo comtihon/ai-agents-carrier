@@ -1598,10 +1598,36 @@ async def list_runner_versions(deps: ManagementDeps) -> str:
     default = await deps.runner_backend.get_default_proxy()
     hub = get_runner_hub()
     runners = sorted((r for r in await deps.runner_backend.list_runners() if can_see(r)), key=lambda r: (r.name or r.id).lower())
+    from app.application import proxy_releases
+    from app.core.config import get_settings
+    settings = get_settings()
     return _json.dumps({
         "default": default.model_dump(mode="json") if default else None,
+        "auto_update": {
+            "enabled": settings.proxy_auto_update_enabled,
+            "last_check": await proxy_releases.status(deps.runner_backend),
+        },
         "runners": [{"id": r.id, "name": r.name, "online": hub.is_online(r.id), **runner_updates.summary(r, default)} for r in runners],
     }, indent=2, default=str)
+
+
+@requires(Permission.WRITE)
+async def set_runner_auto_update(deps: ManagementDeps, runner_id: str, enabled: bool) -> str:
+    """Turn following new acp-web-proxy releases on or off for one runner."""
+    from app.application import runner_updates
+    from app.application.visibility import can_manage, can_see
+    if deps.runner_backend is None:
+        return "Runners are not available."
+    runner = await deps.runner_backend.get_runner(runner_id)
+    if runner is None or not can_see(runner):
+        return f"Runner '{runner_id}' not found."
+    if not can_manage(runner):
+        return f"Only the owner of runner '{runner.name or runner_id}' may change how it updates."
+    await deps.runner_backend.update_runner(runner_id, {"proxy_auto_update": bool(enabled)})
+    name = runner.name or runner_id
+    if not enabled:
+        return f"Runner '{name}': auto-update off; it keeps its version unless given a release of its own."
+    return f"Runner '{name}': auto-update on; " + await runner_updates.request_update(deps.runner_backend, runner_id)
 
 
 @requires(Permission.WRITE)

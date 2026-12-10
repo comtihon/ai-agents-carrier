@@ -114,6 +114,7 @@ EXPECTED_TOOL_PERMISSIONS: dict[str, Permission] = {
     "list_runner_versions": Permission.READ,
     "set_runner_proxy_version": Permission.WRITE,
     "retry_runner_update": Permission.WRITE,
+    "set_runner_auto_update": Permission.WRITE,
     # runtime pools
     "list_runtime_pools": Permission.READ,
     "get_runtime_pool": Permission.READ,

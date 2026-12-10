@@ -16,7 +16,11 @@ Signed-in users:
     POST   /acp/runners/enrollments/{id}/approve  {code, name?, visibility?, team_id?, agents?}
     POST   /acp/runners/enrollments/{id}/deny     {code}
     GET    /acp/runners                           runners the caller can see
-    PATCH  /acp/runners/{id}                      {name?, visibility?, team_id?, agent_concurrency?}
+    PATCH  /acp/runners/{id}                      {name?, visibility?, team_id?, agent_concurrency?, proxy_auto_update?}
+    GET    /acp/runners/proxy-version             default release, release watcher state, per-runner versions
+    PUT    /acp/runners/proxy-version             {ref, sha?, runner_ids?} pin a release
+    POST   /acp/runners/proxy-release/check       look for a new release now (admins)
+    POST   /acp/runners/{id}/update               ask a runner again
     DELETE /acp/runners/{id}                      revoke
     POST   /acp/runners/{id}/agents               {acp_agent, id?, name?} → agent definition
 """
@@ -35,7 +39,7 @@ from pydantic import BaseModel
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.dependencies import get_container
-from app.application import runner_updates
+from app.application import proxy_releases, runner_updates
 from app.application.concurrency import merge_agent_concurrency
 from app.application.runners import (
     EnrollmentError,
@@ -410,12 +414,29 @@ async def get_proxy_versions(container: ApplicationContainer = Depends(get_conta
     default = await backend.get_default_proxy()
     hub = get_runner_hub()
     runners = sorted((r for r in await backend.list_runners() if can_see(r)), key=lambda r: (r.name or r.id).lower())
+    settings = get_settings()
     return {
         "default": default.model_dump(mode="json") if default else None,
+        "auto_update": {
+            "enabled": settings.proxy_auto_update_enabled,
+            "check_interval_s": settings.proxy_release_check_interval_s,
+            "soak_s": settings.proxy_release_soak_s,
+            "last_check": await proxy_releases.status(backend),
+        },
         "runners": [
             {"id": r.id, "name": r.name, "online": hub.is_online(r.id), **runner_updates.summary(r, default)} for r in runners
         ],
     }
+
+
+@router.post("/proxy-release/check")
+async def check_proxy_release(container: ApplicationContainer = Depends(get_container)):
+    """Look for a new acp-web-proxy release now (admins); the outcome, as the watcher stores it."""
+    _require_admin("Checking for a new runner release")
+    settings = get_settings()
+    if not settings.proxy_auto_update_enabled:
+        raise HTTPException(status_code=409, detail="Runner auto-update is turned off (PROXY_AUTO_UPDATE_ENABLED)")
+    return await proxy_releases.check(_backend(container), settings, force=True)
 
 
 class ProxyVersionRequest(BaseModel):
@@ -472,6 +493,9 @@ class RunnerUpdate(BaseModel):
     # Per agent on the machine: most runs at once, across all workflows and
     # users. Merged into the stored map; null (or 0) removes an agent's cap.
     agent_concurrency: dict[str, int | None] | None = None
+    # Follow the default acp-web-proxy release, which carrier moves to each
+    # new release (app.application.proxy_releases).
+    proxy_auto_update: bool | None = None
 
 
 @router.patch("/{runner_id}")
@@ -497,9 +521,16 @@ async def update_runner(runner_id: str, body: RunnerUpdate, container: Applicati
             if not can_edit(runner):
                 raise HTTPException(status_code=403, detail="You may not change this runner's concurrency limits")
             fields["agent_concurrency"] = merged
+    if body.proxy_auto_update is not None and body.proxy_auto_update != runner.proxy_auto_update:
+        if not can_manage(runner):
+            raise HTTPException(status_code=403, detail="Only the runner's owner may change how it updates")
+        fields["proxy_auto_update"] = body.proxy_auto_update
     if fields:
         await backend.update_runner(runner_id, fields)
         runner = await backend.get_runner(runner_id)
+        if fields.get("proxy_auto_update"):
+            # Turned on: catch up with the default now if it is online.
+            _spawn(_ask_to_update(backend, runner_id))
     return await _present(container, runner)
 
 
