@@ -1585,6 +1585,80 @@ async def update_runner_concurrency(
     return f"Runner '{name}': agent '{agent.strip()}' has no concurrency cap."
 
 
+@requires(Permission.READ)
+async def list_runner_versions(deps: ManagementDeps) -> str:
+    """The default acp-web-proxy release and, per visible runner, its version, target and update state."""
+    import json as _json
+
+    from app.application import runner_updates
+    from app.application.runners import get_runner_hub
+    from app.application.visibility import can_see
+    if deps.runner_backend is None:
+        return "Runners are not available."
+    default = await deps.runner_backend.get_default_proxy()
+    hub = get_runner_hub()
+    runners = sorted((r for r in await deps.runner_backend.list_runners() if can_see(r)), key=lambda r: (r.name or r.id).lower())
+    return _json.dumps({
+        "default": default.model_dump(mode="json") if default else None,
+        "runners": [{"id": r.id, "name": r.name, "online": hub.is_online(r.id), **runner_updates.summary(r, default)} for r in runners],
+    }, indent=2, default=str)
+
+
+@requires(Permission.WRITE)
+async def set_runner_proxy_version(
+    deps: ManagementDeps, ref: str = "", sha: str = "", runner_id: str = "", clear: bool = False,
+) -> str:
+    """Set the acp-web-proxy release one runner (or, without runner_id, every runner by default) should run."""
+    import json as _json
+
+    from app.application import runner_updates
+    from app.application.runners import utcnow
+    from app.application.visibility import can_manage, can_see
+    from app.core.config import get_settings
+    from app.infrastructure.auth.authorization import get_current_subject
+    if deps.runner_backend is None:
+        return "Runners are not available."
+    subject = get_current_subject()
+    ids: list[str] | None = None
+    if runner_id:
+        runner = await deps.runner_backend.get_runner(runner_id)
+        if runner is None or not can_see(runner):
+            return f"Runner '{runner_id}' not found."
+        if not can_manage(runner):
+            return f"Only the owner of runner '{runner.name or runner_id}' may update it."
+        ids = [runner_id]
+    elif missing_permission(Permission.ADMIN) is not None and not (subject is not None and subject.is_super_admin):
+        return _refusal(Permission.ADMIN)
+    target = None
+    if not clear:
+        if not ref:
+            return "Give ref (a release tag like v0.5.0), or clear=true to remove the target."
+        try:
+            tag, commit = await runner_updates.resolve_ref(ref, sha or None, repo=get_settings().acp_proxy_repo)
+        except runner_updates.UpdateError as exc:
+            return str(exc)
+        target = runner_updates.ProxyRef(ref=tag, sha=commit, set_by=subject.id if subject else None, set_at=utcnow())
+    asked = await runner_updates.set_target(deps.runner_backend, target, ids)
+    where = f"runner '{runner_id}'" if runner_id else "the default (runners without their own target)"
+    head = f"Target of {where}: {target.ref} ({target.sha})." if target else f"Target of {where} cleared."
+    return head + ("\nAsked: " + _json.dumps(asked) if asked else "")
+
+
+@requires(Permission.WRITE)
+async def retry_runner_update(deps: ManagementDeps, runner_id: str) -> str:
+    """Ask a runner again to move to its target acp-web-proxy release."""
+    from app.application import runner_updates
+    from app.application.visibility import can_manage, can_see
+    if deps.runner_backend is None:
+        return "Runners are not available."
+    runner = await deps.runner_backend.get_runner(runner_id)
+    if runner is None or not can_see(runner):
+        return f"Runner '{runner_id}' not found."
+    if not can_manage(runner):
+        return f"Only the owner of runner '{runner.name or runner_id}' may update it."
+    return f"Runner '{runner.name or runner_id}': " + await runner_updates.request_update(deps.runner_backend, runner_id, force=True)
+
+
 @requires(Permission.DELETE)
 async def delete_agent(deps: ManagementDeps, agent_id: str) -> str:
     if deps.agent_backend is None:

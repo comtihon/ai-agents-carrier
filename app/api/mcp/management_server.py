@@ -545,6 +545,34 @@ def register_management_tools(
         """
         return await core.update_runner_concurrency(deps(), runner_id, agent, max_concurrency)
 
+    async def list_runner_versions() -> str:
+        """acp-web-proxy versions of the connected machines (runners).
+
+        Returns JSON: the default release, and per runner its version and
+        commit, its target release (its own or the default), whether it is up
+        to date, what the machine allows (updates.mode carrier|off, source,
+        supervised) and the state of the last update (requested, accepted,
+        waiting, installing, restarting, done, failed, refused, unsupported).
+        """
+        return await core.list_runner_versions(deps())
+
+    async def set_runner_proxy_version(ref: str = "", sha: str = "", runner_id: str = "", clear: bool = False) -> str:
+        """Set the acp-web-proxy release runners should run; connected ones are asked to update at once.
+
+        ref: a release tag (vX.Y.Z; branches are refused). sha: the commit
+        the tag names (looked up on GitHub when empty). runner_id: only that
+        runner (its owner or an admin); empty: the default for every runner
+        without its own target (admin). clear=true removes the target. Each
+        machine still decides: it updates only if its own config allows it,
+        waits until its agents are idle, and rolls back if the new version
+        does not connect. Follow progress with list_runner_versions.
+        """
+        return await core.set_runner_proxy_version(deps(), ref, sha, runner_id, clear)
+
+    async def retry_runner_update(runner_id: str) -> str:
+        """Ask a runner again to move to its target acp-web-proxy release (after a failure or refusal)."""
+        return await core.retry_runner_update(deps(), runner_id)
+
     async def delete_agent(agent_id: str) -> str:
         """Delete an agent definition by exact id."""
         return await core.delete_agent(deps(), agent_id)
@@ -1693,6 +1721,7 @@ def register_management_tools(
         terminate_run, retry_run, restart_from_step, approve_run, reject_run,
         post_message, read_messages, read_thread, send_direct_message,
         delete_message,
+        list_runner_versions, set_runner_proxy_version, retry_runner_update,
         who_am_i, list_teams, list_users, create_team, rename_team, delete_team,
         set_team_member, remove_team_member, set_resource_visibility,
         list_resource_grants, grant_resource_access, revoke_resource_access,

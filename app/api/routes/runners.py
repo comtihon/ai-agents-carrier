@@ -23,6 +23,7 @@ Signed-in users:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -34,6 +35,7 @@ from pydantic import BaseModel
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.dependencies import get_container
+from app.application import runner_updates
 from app.application.concurrency import merge_agent_concurrency
 from app.application.runners import (
     EnrollmentError,
@@ -168,6 +170,7 @@ async def _present(container: ApplicationContainer, runner: Runner) -> dict[str,
         if limit.until is None or limit.until > now
     }
     data["online"] = hub.is_online(runner.id)
+    data["proxy"] = runner_updates.summary(runner, await _backend(container).get_default_proxy())
     data.update(ownership_fields(runner))
     data["agent_definitions"] = [
         {"id": a.id, "name": a.name, "acp_agent": a.acp_agent} for a in await _runner_agents(container, runner.id)
@@ -389,6 +392,74 @@ async def list_runners(container: ApplicationContainer = Depends(get_container))
     return [await _present(container, r) for r in runners]
 
 
+# ─── acp-web-proxy versions ─────────────────────────────────────────────────
+
+
+def _require_admin(what: str) -> None:
+    from app.infrastructure.auth.authorization import Permission, missing_permission
+
+    subject = get_current_subject()
+    if subject is not None and not subject.is_super_admin and missing_permission(Permission.ADMIN) is not None:
+        raise HTTPException(status_code=403, detail=f"{what} needs admin permission")
+
+
+@router.get("/proxy-version")
+async def get_proxy_versions(container: ApplicationContainer = Depends(get_container)):
+    """The default acp-web-proxy release and, per visible runner, what it runs and its update state."""
+    backend = _backend(container)
+    default = await backend.get_default_proxy()
+    hub = get_runner_hub()
+    runners = sorted((r for r in await backend.list_runners() if can_see(r)), key=lambda r: (r.name or r.id).lower())
+    return {
+        "default": default.model_dump(mode="json") if default else None,
+        "runners": [
+            {"id": r.id, "name": r.name, "online": hub.is_online(r.id), **runner_updates.summary(r, default)} for r in runners
+        ],
+    }
+
+
+class ProxyVersionRequest(BaseModel):
+    # A release tag (vX.Y.Z); null clears the target.
+    ref: str | None = None
+    # The commit the tag names; looked up on GitHub when omitted.
+    sha: str | None = None
+    # These runners; omitted: the default for every runner without its own.
+    runner_ids: list[str] | None = None
+
+
+@router.put("/proxy-version")
+async def set_proxy_version(body: ProxyVersionRequest, container: ApplicationContainer = Depends(get_container)):
+    """Set which acp-web-proxy release runners should run; connected ones are asked at once."""
+    backend = _backend(container)
+    if body.runner_ids is None:
+        _require_admin("Setting the default runner version")
+    else:
+        for rid in body.runner_ids:
+            runner = await _visible_runner(container, rid)
+            if not can_manage(runner):
+                raise HTTPException(status_code=403, detail=f"Only the owner of runner '{runner.name or rid}' may update it")
+    ref = None
+    if body.ref:
+        try:
+            tag, sha = await runner_updates.resolve_ref(body.ref, body.sha, repo=get_settings().acp_proxy_repo)
+        except runner_updates.UpdateError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        subject = get_current_subject()
+        ref = runner_updates.ProxyRef(ref=tag, sha=sha, set_by=subject.id if subject else None, set_at=utcnow())
+    asked = await runner_updates.set_target(backend, ref, body.runner_ids)
+    return {"target": ref.model_dump(mode="json") if ref else None, "scope": "default" if body.runner_ids is None else "runners", "asked": asked}
+
+
+@router.post("/{runner_id}/update")
+async def retry_runner_update(runner_id: str, container: ApplicationContainer = Depends(get_container)):
+    """Ask a runner again to move to its target release (after a failure, say)."""
+    runner = await _visible_runner(container, runner_id)
+    if not can_manage(runner):
+        raise HTTPException(status_code=403, detail="Only the runner's owner may update it")
+    outcome = await runner_updates.request_update(_backend(container), runner_id, force=True)
+    return {"runner_id": runner_id, "outcome": outcome}
+
+
 @router.get("/{runner_id}")
 async def get_runner(runner_id: str, container: ApplicationContainer = Depends(get_container)):
     return await _present(container, await _visible_runner(container, runner_id))
@@ -510,6 +581,12 @@ async def runner_control(ws: WebSocket):
                 await _register(backend, runner, msg.get("params") or {})
                 if msg.get("id") is not None:
                     await session.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"runner_id": runner.id, "name": runner.name}})
+                # After the reply: the runner handles requests only once registered.
+                _spawn(_ask_to_update(backend, runner.id))
+            elif method == "_proxy/update_status":
+                params = msg.get("params")
+                if isinstance(params, dict):
+                    await runner_updates.record_status(backend, runner.id, params)
             elif method is None:
                 session.resolve(msg)
             elif msg.get("id") is not None:
@@ -528,6 +605,24 @@ async def runner_control(ws: WebSocket):
         logger.info("runner %s disconnected", runner.id)
 
 
+_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _ask_to_update(backend: Any, runner_id: str) -> None:
+    try:
+        outcome = await runner_updates.request_update(backend, runner_id)
+        if outcome not in ("no target version", "up to date"):
+            logger.info("runner %s: update %s", runner_id, outcome)
+    except Exception:
+        logger.exception("asking runner %s to update failed", runner_id)
+
+
 async def _register(backend: Any, runner: Runner, params: dict[str, Any]) -> None:
     agents = clean_agents(params.get("agents"))
     labels = params.get("labels") if isinstance(params.get("labels"), dict) else {}
@@ -543,6 +638,18 @@ async def _register(backend: Any, runner: Runner, params: dict[str, Any]) -> Non
             fields[key] = params[key][:limit]
     if isinstance(params.get("workspace"), str):
         fields["labels"]["workspace"] = params["workspace"][:512]
+    commit = params.get("commit")
+    fields["commit"] = commit if isinstance(commit, str) and runner_updates.SHA.match(commit) else ""
+    updates = params.get("updates")
+    if isinstance(updates, dict):
+        fields["updates"] = {
+            "mode": str(updates.get("mode") or "carrier")[:16],
+            "source": str(updates.get("source") or "")[:256],
+            "supervised": updates.get("supervised") is True,
+        }
+    else:
+        # A build without self-update.
+        fields["updates"] = None
     await backend.update_runner(runner.id, fields)
 
 

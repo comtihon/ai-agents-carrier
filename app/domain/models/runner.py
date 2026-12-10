@@ -25,6 +25,38 @@ class AgentLimit(BaseModel):
     updated_at: datetime | None = None
 
 
+class ProxyRef(BaseModel):
+    """A release of acp-web-proxy: its tag, pinned to the commit the tag names."""
+
+    ref: str
+    sha: str
+    set_by: str | None = None
+    set_at: datetime | None = None
+
+
+class RunnerUpdateSettings(BaseModel):
+    """What the machine allows (its own config.yaml; carrier cannot change it)."""
+
+    mode: str = "carrier"
+    source: str = ""
+    # Started by acp-web-proxy's supervisor, which is what applies an update.
+    supervised: bool = False
+
+
+class RunnerUpdateStatus(BaseModel):
+    """Last known state of an update carrier asked a runner for."""
+
+    # requested | accepted | waiting | installing | restarting | done | failed
+    # | refused | unsupported
+    state: str
+    ref: str | None = None
+    sha: str | None = None
+    error: str | None = None
+    updated_at: datetime | None = None
+    # The commit the runner ran when carrier asked.
+    from_commit: str | None = None
+
+
 class Runner(OwnedResource):
     id: str
     name: str = ""
@@ -33,9 +65,16 @@ class Runner(OwnedResource):
     arch: str = ""
     tz: str | None = None
     version: str = ""
+    # Full git commit of the acp-web-proxy build, when it reports one (0.5.0+).
+    commit: str = ""
     agents: list[str] = Field(default_factory=list)
     default_agent: str | None = None
     labels: dict[str, str] = Field(default_factory=dict)
+    # acp-web-proxy release this runner should run; None: the global default
+    # (app.application.runner_updates).
+    desired_proxy: ProxyRef | None = None
+    updates: RunnerUpdateSettings | None = None
+    update_status: RunnerUpdateStatus | None = None
     # sha256 of the runner credential's secret; never returned by the API.
     secret_hash: str = ""
     # Public P-256 JWK the machine signs broker requests with
