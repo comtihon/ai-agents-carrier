@@ -690,29 +690,31 @@ async def run_acp_agent(
                 agent_url = await runtime.spawn(agent_def, step, run_id, callback_base_url, extra_env=env)
             conn = await open_connection()
             from app.application.agent_broker import (
+                bind_brain_grant,
                 materialize_grant,
                 pod_binding,
                 runner_binding,
                 strip_raw_credentials,
             )
 
+            _local_base = (getattr(settings, "agent_callback_url", None) or callback_base_url
+                           or getattr(settings, "base_url", ""))
+            if runner is not None:
+                _cnf = runner_binding(runner)
+                _base = getattr(settings, "base_url", "") or _local_base
+            elif runtime is not None and hasattr(runtime, "_release_name"):
+                _cnf = pod_binding(settings, getattr(runtime, "_namespace", None)
+                                   or getattr(settings, "agent_namespace", ""),
+                                   runtime._release_name(agent_def, run_id))
+                _base = _local_base
+            else:
+                _cnf, _base = None, _local_base
             if agent_config.get("_broker"):
-                _local_base = (getattr(settings, "agent_callback_url", None) or callback_base_url
-                               or getattr(settings, "base_url", ""))
-                if runner is not None:
-                    _cnf = runner_binding(runner)
-                    _base = getattr(settings, "base_url", "") or _local_base
-                elif runtime is not None and hasattr(runtime, "_release_name"):
-                    _cnf = pod_binding(settings, getattr(runtime, "_namespace", None)
-                                       or getattr(settings, "agent_namespace", ""),
-                                       runtime._release_name(agent_def, run_id))
-                    _base = _local_base
-                else:
-                    _cnf, _base = None, _local_base
                 agent_config = await materialize_grant(
                     agent_config, settings=settings, agent_id=agent_def.id, run_id=run_id,
                     scope=task_key, workflow_id=workflow_id, base_url=_base, cnf=_cnf,
                 )
+            agent_config = bind_brain_grant(agent_config, settings=settings, cnf=_cnf)
             carrier_meta = {**agent_config, "run_id": run_id, "task_id": task_key}
             if runner is not None:
                 # A user's machine gets no carrier-side credentials: no step env,

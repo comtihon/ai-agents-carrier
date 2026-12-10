@@ -132,6 +132,38 @@ async def materialize_grant(
     return config
 
 
+def bind_brain_grant(agent_config: dict[str, Any], *, settings: Any, cnf: dict[str, Any] | None) -> dict[str, Any]:
+    """Return *agent_config* with its shared memory grant bound to *cnf*.
+
+    The brain grant is minted while the agent config is built, before it is
+    known which pod or runner will run the step. Once it is, the grant is
+    re-signed with the same ``cnf`` a broker grant gets, so ``/mcp/brain``
+    can check the caller like the broker does. Its expiry is kept. Without a
+    binding, or without a brain entry, the config is returned unchanged.
+    """
+    if not cnf:
+        return agent_config
+    servers = agent_config.get("mcp_servers") or []
+    if not any(s.get("name") == BRAIN_MCP_NAME and s.get("api_key") for s in servers):
+        return agent_config
+    from app.infrastructure.auth.brain_grant import looks_like_brain_grant, mint_brain_grant, verify_brain_grant
+
+    key = settings.resolved_brain_grant_signing_key()
+    out = []
+    for s in servers:
+        token = s.get("api_key") or ""
+        if s.get("name") == BRAIN_MCP_NAME and looks_like_brain_grant(token):
+            grant = verify_brain_grant(token, key)
+            bound = mint_brain_grant(grant.model_copy(update={"cnf": dict(cnf)}), key) if grant else None
+            if not bound:
+                logger.error("run '%s': could not bind the shared memory grant; shared memory withheld",
+                             grant.run_id if grant else "-")
+                continue
+            s = {**s, "api_key": bound}
+        out.append(s)
+    return {**agent_config, "mcp_servers": out}
+
+
 def pod_binding(settings: Any, namespace: str, release: str) -> dict[str, Any]:
     return {"kind": "pod", "namespace": namespace, "release": release}
 
