@@ -765,3 +765,213 @@ async def test_quota_exhausted_fails_and_marks_the_agent(server):
         assert limits["codex"].kind == "quota_exhausted"
     finally:
         await fake.stop()
+
+
+# ─── acp-web-proxy updates ───────────────────────────────────────────────────
+
+SHA_OLD = "a" * 40
+SHA_NEW = "b" * 40
+
+
+class UpdatingRunner:
+    """A control socket that registers like acp-web-proxy 0.5 and scripts its answer to _proxy/update."""
+
+    def __init__(self, s: Server, token: str, *, commit: str = SHA_OLD, answer: dict | None = None,
+                 updates: dict | None = None, supports: bool = True) -> None:
+        self.s, self.token, self.commit = s, token, commit
+        self.answer = answer if answer is not None else {"accepted": True, "state": "accepted"}
+        self.updates = updates if updates is not None else {"mode": "carrier", "source": "github:comtihon/acp-web-proxy", "supervised": True}
+        self.supports = supports
+        self.requests: list[dict] = []
+        self.control = None
+        self.task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        self.control = await websockets.connect(self.s.ws, additional_headers={"Authorization": f"Bearer {self.token}"})
+        params = {"runner_id": "rnr-1", "agents": ["claude"], "version": "0.5.0", "commit": self.commit}
+        if self.supports:
+            params["updates"] = self.updates
+        await self.control.send(json.dumps({"jsonrpc": "2.0", "id": "register", "method": "_proxy/register", "params": params}))
+        assert json.loads(await self.control.recv())["result"]["runner_id"] == "rnr-1"
+        self.task = asyncio.create_task(self._loop())
+
+    async def _loop(self) -> None:
+        async for raw in self.control:
+            msg = json.loads(raw)
+            if msg.get("method") == "_proxy/update":
+                self.requests.append(msg["params"])
+                if self.supports:
+                    await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": self.answer}))
+                else:
+                    await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "unknown method _proxy/update"}}))
+
+    async def notify(self, params: dict) -> None:
+        await self.control.send(json.dumps({"jsonrpc": "2.0", "method": "_proxy/update_status", "params": params}))
+
+    async def stop(self) -> None:
+        if self.task:
+            self.task.cancel()
+        if self.control is not None:
+            await self.control.close()
+
+
+async def _until(pred, timeout: float = 3.0) -> None:
+    end = asyncio.get_running_loop().time() + timeout
+    while not await pred():
+        assert asyncio.get_running_loop().time() < end, "timed out"
+        await asyncio.sleep(0.02)
+
+
+async def _status(s: Server) -> Any:
+    r = await s.runners.get_runner("rnr-1")
+    return r.update_status
+
+
+async def test_runner_reports_commit_and_update_settings(server):
+    _, token = await _runner(server)
+    fake = UpdatingRunner(server, token)
+    await fake.start()
+    try:
+        async with server.client("alice") as alice:
+            data = (await alice.get("/rnr-1")).json()
+        assert data["commit"] == SHA_OLD
+        assert data["proxy"]["updates"] == {"mode": "carrier", "source": "github:comtihon/acp-web-proxy", "supervised": True}
+        assert data["proxy"]["target"] is None and data["proxy"]["up_to_date"] is None
+        assert fake.requests == []
+    finally:
+        await fake.stop()
+
+
+async def test_setting_a_runner_version_asks_the_connected_runner(server):
+    _, token = await _runner(server)
+    fake = UpdatingRunner(server, token)
+    await fake.start()
+    try:
+        async with server.client("alice") as alice:
+            r = await alice.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW, "runner_ids": ["rnr-1"]})
+        assert r.status_code == 200, r.text
+        assert r.json()["asked"] == {"rnr-1": "accepted"}
+        assert fake.requests == [{"ref": "v0.6.0", "sha": SHA_NEW}]
+        assert (await _status(server)).state == "accepted"
+        await fake.notify({"state": "installing", "ref": "v0.6.0", "sha": SHA_NEW})
+        await _until(lambda: _is(server, "installing"))
+        await fake.notify({"state": "failed", "ref": "v0.6.0", "sha": SHA_NEW, "error": "rolled back: did not connect"})
+        await _until(lambda: _is(server, "failed"))
+        assert (await _status(server)).error == "rolled back: did not connect"
+        async with server.client("alice") as alice:
+            listing = (await alice.get("/proxy-version")).json()
+        row = listing["runners"][0]
+        assert row["target"] == {"ref": "v0.6.0", "sha": SHA_NEW, "source": "runner"}
+        assert row["up_to_date"] is False and row["update_status"]["state"] == "failed"
+    finally:
+        await fake.stop()
+
+    # A failed release is not asked for again on reconnect, only on retry.
+    again = UpdatingRunner(server, token)
+    await again.start()
+    try:
+        await asyncio.sleep(0.2)
+        assert again.requests == []
+        async with server.client("alice") as alice:
+            assert (await alice.post("/rnr-1/update")).json()["outcome"] == "accepted"
+        assert again.requests == [{"ref": "v0.6.0", "sha": SHA_NEW}]
+    finally:
+        await again.stop()
+
+
+async def _is(s: Server, state: str) -> bool:
+    st = await _status(s)
+    return st is not None and st.state == state
+
+
+async def test_default_version_reaches_a_runner_when_it_connects_and_done_when_it_runs_it(server):
+    _, token = await _runner(server)
+    async with server.client("admin") as admin:
+        r = await admin.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW})
+    assert r.status_code == 200, r.text
+    assert r.json()["asked"] == {"rnr-1": "offline; asked when it connects"}
+    fake = UpdatingRunner(server, token)
+    await fake.start()
+    try:
+        await _until(lambda: _has_requests(fake))
+        assert fake.requests == [{"ref": "v0.6.0", "sha": SHA_NEW}]
+    finally:
+        await fake.stop()
+    # The new version connects.
+    new = UpdatingRunner(server, token, commit=SHA_NEW)
+    await new.start()
+    try:
+        await _until(lambda: _is(server, "done"))
+        assert new.requests == []
+        async with server.client("alice") as alice:
+            assert (await alice.get("/rnr-1")).json()["proxy"]["up_to_date"] is True
+    finally:
+        await new.stop()
+
+
+async def _has_requests(fake: UpdatingRunner) -> bool:
+    return bool(fake.requests)
+
+
+async def test_only_admins_set_the_default_and_owners_their_runners(server, monkeypatch):
+    import app.infrastructure.auth.authorization as authorization
+
+    from app.infrastructure.auth.authorization import Permission, get_current_subject
+    real = authorization.missing_permission
+    monkeypatch.setattr(
+        authorization, "missing_permission",
+        lambda p: p if p == Permission.ADMIN and getattr(get_current_subject(), "id", None) != "admin" else real(p),
+    )
+    await _runner(server)
+    async with server.client("bob") as bob:
+        assert (await bob.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW})).status_code == 403
+        assert (await bob.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW, "runner_ids": ["rnr-1"]})).status_code == 404
+    async with server.client("alice") as alice:
+        assert (await alice.put("/proxy-version", json={"ref": "main", "sha": SHA_NEW, "runner_ids": ["rnr-1"]})).status_code == 400
+        assert (await alice.put("/proxy-version", json={"ref": "v0.6.0", "sha": "abc", "runner_ids": ["rnr-1"]})).status_code == 400
+
+
+async def test_machines_that_refuse_or_cannot_update(server):
+    _, token = await _runner(server)
+    off = UpdatingRunner(server, token, updates={"mode": "off", "source": "x", "supervised": True})
+    await off.start()
+    try:
+        async with server.client("alice") as alice:
+            r = await alice.put("/proxy-version", json={"ref": "v0.6.0", "sha": SHA_NEW, "runner_ids": ["rnr-1"]})
+        assert r.json()["asked"] == {"rnr-1": "updates off on the machine"}
+        assert off.requests == []
+        assert (await _status(server)).state == "refused"
+    finally:
+        await off.stop()
+    old = UpdatingRunner(server, token, supports=False)
+    await old.start()
+    try:
+        async with server.client("alice") as alice:
+            assert (await alice.post("/rnr-1/update")).json()["outcome"] == "unsupported"
+        assert "install" in (await _status(server)).error
+    finally:
+        await old.stop()
+    busy = UpdatingRunner(server, token, answer={"accepted": False, "state": "refused", "reason": "another update is in progress"})
+    await busy.start()
+    try:
+        async with server.client("alice") as alice:
+            assert (await alice.post("/rnr-1/update")).json()["outcome"] == "refused"
+        assert (await _status(server)).error == "another update is in progress"
+    finally:
+        await busy.stop()
+
+
+async def test_resolve_ref_looks_up_the_tag_commit():
+    from app.application.runner_updates import UpdateError, resolve_ref
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/commits/v0.6.0"):
+            return httpx.Response(200, json={"sha": SHA_NEW})
+        return httpx.Response(404, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await resolve_ref("v0.6.0", None, repo="o/r", client=client) == ("v0.6.0", SHA_NEW)
+        with pytest.raises(UpdateError):
+            await resolve_ref("v9.9.9", None, repo="o/r", client=client)
+    with pytest.raises(UpdateError):
+        await resolve_ref("main", SHA_NEW, repo="o/r")

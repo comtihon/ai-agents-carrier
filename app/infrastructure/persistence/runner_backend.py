@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from app.domain.models.ownership import COMPUTED_FIELDS
-from app.domain.models.runner import AgentLimit, Runner, RunnerEnrollment
+from app.domain.models.runner import AgentLimit, ProxyRef, Runner, RunnerEnrollment
 
 
 class RunnerBackend(ABC):
@@ -30,6 +30,13 @@ class RunnerBackend(ABC):
     @abstractmethod
     async def set_limit(self, runner_id: str, agent: str, limit: AgentLimit | None) -> None:
         """Record (or with None clear) a usage limit of one agent on a runner."""
+
+    @abstractmethod
+    async def get_default_proxy(self) -> ProxyRef | None:
+        """The acp-web-proxy release runners without one of their own should run."""
+
+    @abstractmethod
+    async def set_default_proxy(self, ref: ProxyRef | None) -> None: ...
 
     @abstractmethod
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None: ...
@@ -84,6 +91,7 @@ class MongoRunnerBackend(RunnerBackend):
         db = self._client[database]
         self._runners = db["acp_runners"]
         self._enrollments = db["acp_runner_enrollments"]
+        self._settings = db["acp_runner_settings"]
 
     async def list_runners(self) -> list[Runner]:
         return [_runner_from(d) for d in await self._runners.find({}).to_list(None)]
@@ -107,6 +115,16 @@ class MongoRunnerBackend(RunnerBackend):
             await self._runners.update_one({"_id": runner_id}, {"$unset": {f"limits.{agent}": ""}})
         else:
             await self._runners.update_one({"_id": runner_id}, {"$set": {f"limits.{agent}": limit.model_dump()}})
+
+    async def get_default_proxy(self) -> ProxyRef | None:
+        doc = await self._settings.find_one({"_id": "default_proxy"})
+        return ProxyRef.model_validate(doc["value"]) if doc and doc.get("value") else None
+
+    async def set_default_proxy(self, ref: ProxyRef | None) -> None:
+        if ref is None:
+            await self._settings.delete_one({"_id": "default_proxy"})
+        else:
+            await self._settings.replace_one({"_id": "default_proxy"}, {"_id": "default_proxy", "value": ref.model_dump()}, upsert=True)
 
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None:
         await self._enrollments.insert_one(_enrollment_doc(enrollment))
@@ -136,6 +154,7 @@ class InMemoryRunnerBackend(RunnerBackend):
     def __init__(self) -> None:
         self.runners: dict[str, Runner] = {}
         self.enrollments: dict[str, RunnerEnrollment] = {}
+        self.default_proxy: ProxyRef | None = None
 
     async def list_runners(self) -> list[Runner]:
         return [r.model_copy(deep=True) for r in self.runners.values()]
@@ -152,7 +171,10 @@ class InMemoryRunnerBackend(RunnerBackend):
         r = self.runners.get(runner_id)
         if r is None:
             return
-        self.runners[runner_id] = r.model_copy(update=fields)
+        # Validated like a stored document: nested models arrive as dicts.
+        doc = r.model_dump(mode="python", exclude=set(COMPUTED_FIELDS))
+        doc.update(fields)
+        self.runners[runner_id] = Runner.model_validate(doc)
 
     async def delete_runner(self, runner_id: str) -> None:
         self.runners.pop(runner_id, None)
@@ -165,6 +187,12 @@ class InMemoryRunnerBackend(RunnerBackend):
             r.limits.pop(agent, None)
         else:
             r.limits[agent] = limit.model_copy()
+
+    async def get_default_proxy(self) -> ProxyRef | None:
+        return self.default_proxy.model_copy() if self.default_proxy else None
+
+    async def set_default_proxy(self, ref: ProxyRef | None) -> None:
+        self.default_proxy = ref.model_copy() if ref else None
 
     async def create_enrollment(self, enrollment: RunnerEnrollment) -> None:
         self.enrollments[enrollment.id] = enrollment.model_copy(deep=True)

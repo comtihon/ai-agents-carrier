@@ -721,6 +721,10 @@ class Settings(BaseSettings):
     # How long a step waits for an offline runner before failing (an agent may
     # override it with agent_input.runner_wait_s).
     acp_runner_wait_s: int = Field(default=600, alias="ACP_RUNNER_WAIT_S")
+    # GitHub repository of acp-web-proxy, to look up the commit of a release
+    # tag when an operator sets a runner version without one. Runners install
+    # from the source in their own config, never from this.
+    acp_proxy_repo: str = Field(default="comtihon/acp-web-proxy", alias="ACP_PROXY_REPO")
     # Runtime pools: how long a run's member may be offline before the run
     # moves to the next member (an agent may override it with
     # agent_input.pool_grace_s).

@@ -73,6 +73,7 @@ API at `http://localhost:8000`. Health check: `GET /health`.
 | `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (`anthropic` or `openai`; defaults to `LLM_PROVIDER`) |
 | `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
 | `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](#runners-agents-on-users-machines): machines connected with acp-web-proxy |
+| `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
@@ -867,6 +868,35 @@ Runners need `/mcp/datasources` reachable at `BASE_URL`: its host is accepted
 alongside the callback address, so the static `MCP_DATASOURCES_API_KEY` (all
 sources) is usable wherever `BASE_URL` is — keep it secret accordingly. Protocol and enrollment details:
 [acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md).
+
+#### Runner versions (acp-web-proxy updates)
+
+Carrier decides which acp-web-proxy release each runner runs: a global
+default plus an optional target per runner, each a release tag pinned to its
+commit. A connected runner that runs another commit is asked to update over
+its control socket (`_proxy/update {ref, sha}`) right away, and an offline one
+when it next connects. The machine stays in charge: it updates only when its
+own `config.yaml` allows it (`updates.mode: carrier`, the default; `off`
+refuses), installs only from its configured source, waits until its agents are
+idle, and rolls back on its own if the new version does not connect. Progress
+comes back as `update_status` (`requested`, `accepted`, `waiting`,
+`installing`, `restarting`, `done`, `failed`, `refused`, `unsupported`). A
+release that failed on a runner is not asked for again on reconnect; retry it
+explicitly.
+
+| | REST (`/api/v1/acp/runners`) | Management MCP |
+|---|---|---|
+| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner) | `list_runner_versions` |
+| Set the default (admin) | `PUT /proxy-version {"ref": "v0.5.0"}` | `set_runner_proxy_version(ref="v0.5.0")` |
+| Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
+| Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |
+| Ask again | `POST /{runner_id}/update` | `retry_runner_update(runner_id)` |
+
+`sha` is optional: without it carrier looks up the commit the tag names on
+GitHub (`ACP_PROXY_REPO`, default `comtihon/acp-web-proxy`). Branches are
+refused. Runners on acp-web-proxy < 0.5 report `unsupported`; run
+`acp-web-proxy install` on the machine once to move it to a version that can
+update itself. Details: [acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md#updates).
 
 ### Usage limits (ACP agents)
 

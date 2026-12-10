@@ -111,6 +111,9 @@ EXPECTED_TOOL_PERMISSIONS: dict[str, Permission] = {
     "delete_agent": Permission.DELETE,
     "list_agent_concurrency": Permission.READ,
     "update_runner_concurrency": Permission.WRITE,
+    "list_runner_versions": Permission.READ,
+    "set_runner_proxy_version": Permission.WRITE,
+    "retry_runner_update": Permission.WRITE,
     # runtime pools
     "list_runtime_pools": Permission.READ,
     "get_runtime_pool": Permission.READ,
