@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import keyword
 import logging
 import re
 from collections.abc import Callable
@@ -347,6 +348,33 @@ async def _await_approval(
     }
 
 
+def _python_param_names(names: list[str]) -> dict[str, str]:
+    """Map each declared param name to a name usable as a Python keyword-only
+    parameter and a pydantic field.
+
+    Valid names map to themselves. Anything else -- a keyword (``from``,
+    ``class``, ``import``, ``None``...), a leading underscore (pydantic treats
+    it as private), a leading digit, or characters such as ``-`` or ``.`` --
+    becomes ``p_<sanitized>``, suffixed until it clashes with no other param.
+    """
+    def _valid(name: str) -> bool:
+        return name.isidentifier() and not keyword.iskeyword(name) and not name.startswith("_")
+
+    taken = {n for n in names if _valid(n)}
+    out: dict[str, str] = {}
+    for name in names:
+        if _valid(name):
+            out[name] = name
+            continue
+        base = "p_" + (re.sub(r"\W", "_", name).strip("_") or "param")
+        candidate, i = base, 2
+        while candidate in taken or not candidate.isidentifier():
+            candidate, i = f"{base}_{i}", i + 1
+        taken.add(candidate)
+        out[name] = candidate
+    return out
+
+
 def _make_handler(
     source_id: str,
     operation: str,
@@ -355,7 +383,13 @@ def _make_handler(
 ) -> Callable[..., Any]:
     """Build an async handler whose signature mirrors *params*."""
 
+    original_names: dict[str, str] = {}  # safe Python name -> declared name
+
     async def handler(**kwargs: Any) -> Any:
+        # FastMCP passes aliased params under their declared name already;
+        # map any safe Python name back so the executor always sees the
+        # operation's declared param names.
+        kwargs = {original_names.get(k, k): v for k, v in kwargs.items()}
         container = container_getter()
         backend = getattr(container, "data_source_backend", None)
         executor = getattr(container, "data_source_executor", None)
@@ -406,26 +440,38 @@ def _make_handler(
             )
             return {"error": str(exc)}
 
+    # A param name that cannot be a Python parameter (a keyword such as
+    # ``from``/``class``/``import``, a leading underscore or digit, a dash)
+    # gets a safe Python name and keeps its declared name as the pydantic
+    # alias: the tool's inputSchema and the caller still use the declared
+    # name, and FastMCP hands the handler its arguments keyed by alias.
+    py_names = _python_param_names([spec.name for spec in params])
+
     # A declared description travels as Annotated[..., Field(description=...)]
     # so FastMCP's schema builder puts it in the tool's inputSchema — without
     # it a param is a bare name and the model has to guess what "range" means.
-    annotations = {
-        spec.name: (
-            Annotated[_PY_TYPES.get(spec.type, str), Field(description=spec.description)]
-            if spec.description
-            else _PY_TYPES.get(spec.type, str)
+    annotations: dict[str, Any] = {}
+    for spec in params:
+        py_type = _PY_TYPES.get(spec.type, str)
+        py_name = py_names[spec.name]
+        field_kwargs: dict[str, Any] = {}
+        if spec.description:
+            field_kwargs["description"] = spec.description
+        if py_name != spec.name:
+            field_kwargs["alias"] = spec.name
+        annotations[py_name] = (
+            Annotated[py_type, Field(**field_kwargs)] if field_kwargs else py_type
         )
-        for spec in params
-    }
     signature_params = [
         inspect.Parameter(
-            spec.name,
+            py_names[spec.name],
             inspect.Parameter.KEYWORD_ONLY,
-            annotation=annotations[spec.name],
+            annotation=annotations[py_names[spec.name]],
             default=inspect.Parameter.empty if spec.required else None,
         )
         for spec in params
     ]
+    original_names.update({py: name for name, py in py_names.items() if py != name})
     handler.__signature__ = inspect.Signature(signature_params)  # type: ignore[attr-defined]
     handler.__annotations__ = annotations
     handler.__name__ = tool_name_for(source_id, operation)
