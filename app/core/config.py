@@ -268,6 +268,8 @@ _SYSTEM_ONLY_ALIASES = {
     # /mcp/brain with a scoped grant; forwarding this key would hand them
     # unscoped read/write access to the whole company memory.
     "GBRAIN_API_KEY",
+    # Per-team gbrain settings, API keys included (see Settings.gbrain_teams).
+    "GBRAIN_TEAMS",
     # Sentry integration credentials. Steps reach Sentry only through the
     # built-in `sentry` step / trigger; the token can resolve and reassign
     # every issue of the organisation, the client secret forges webhooks.
@@ -541,6 +543,15 @@ class Settings(BaseSettings):
     oauth_jwks_url: str | None = Field(default=None, alias="OAUTH_JWKS_URL")
     oauth_issuer: str | None = Field(default=None, alias="OAUTH_ISSUER")
     oauth_audience: str | None = Field(default=None, alias="OAUTH_AUDIENCE")
+    # The identity provider's userinfo endpoint. Unset: derived from
+    # OAUTH_ISSUER the Zitadel way (<issuer>/oidc/v1/userinfo). Used for opaque
+    # tokens, and for every token with OAUTH_USERINFO_CLAIMS.
+    oauth_userinfo_url: str | None = Field(default=None, alias="OAUTH_USERINFO_URL")
+    # Add the userinfo response's claims to a validated JWT's (never replacing
+    # one the token carries), for providers whose access tokens hold no
+    # groups or email (Pocket ID). Cached per token for five minutes; a failed
+    # call leaves the token's own claims.
+    oauth_userinfo_claims: bool = Field(default=False, alias="OAUTH_USERINFO_CLAIMS")
     oauth_algorithms: list[str] = Field(default=["RS256"], alias="OAUTH_ALGORITHMS")
 
     # --- Role-based authorization (see app.infrastructure.auth.authorization) ---
@@ -936,6 +947,13 @@ class Settings(BaseSettings):
     # Slug namespace every agent write lands under (`<namespace>/...`).
     gbrain_write_namespace: str = Field(default="carrier", alias="GBRAIN_WRITE_NAMESPACE")
     gbrain_timeout_seconds: float = Field(default=15.0, alias="GBRAIN_TIMEOUT_SECONDS")
+    # Team brains configured by the deployment: a JSON object keyed by team id
+    # or exact team name, each {"url", "api_key", "tool_prefix",
+    # "write_namespace", "timeout_seconds"} like the GBRAIN_* settings above
+    # (url required). A workflow of such a team reaches that brain instead of
+    # the one above; a team's UI override wins over its entry here. Holds
+    # secrets: never forwarded to agents (see _SYSTEM_ONLY_ALIASES).
+    gbrain_teams: Annotated[dict[str, Any], NoDecode] = Field(default_factory=dict, alias="GBRAIN_TEAMS")
     # Operator allowlist of extra slug prefixes a workflow may let its agents
     # write under (besides the namespace above), via the workflow's
     # ``brain_write_prefixes``. Comma-separated, e.g. "kb/initiatives/".
@@ -1142,6 +1160,17 @@ class Settings(BaseSettings):
         if not isinstance(value, dict):
             raise ValueError("SECRET_REFS must be a JSON object of {NAME: secret reference}")
         return {str(k): str(v) for k, v in value.items() if str(v).strip()}
+
+    @field_validator("gbrain_teams", mode="before")
+    @classmethod
+    def _parse_gbrain_teams(cls, value: Any) -> dict[str, Any]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            value = json.loads(value)
+        if not isinstance(value, dict):
+            raise ValueError("GBRAIN_TEAMS must be a JSON object of {team id or name: {url, api_key, ...}}")
+        return {str(k): v for k, v in value.items()}
 
     @field_validator("secret_host_bindings", mode="before")
     @classmethod

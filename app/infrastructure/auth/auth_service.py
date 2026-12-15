@@ -27,6 +27,8 @@ class AuthService:
         issuer: str | None = None,
         algorithms: list[str] | None = None,
         audience: str | list[str] | None = None,
+        userinfo_url: str | None = None,
+        userinfo_claims: bool = False,
     ):
         self.jwks_url = jwks_url
         self.issuer = issuer
@@ -44,10 +46,14 @@ class AuthService:
         # Cache for opaque-token userinfo responses: {token_hash: (claims, expires_at)}
         self._userinfo_cache: dict[str, tuple[dict, datetime]] = {}
 
-        # Derive userinfo URL from issuer (Zitadel: <issuer>/oidc/v1/userinfo)
-        self._userinfo_url: str | None = (
+        # The userinfo URL: configured (OAUTH_USERINFO_URL), else derived from
+        # the issuer the Zitadel way (<issuer>/oidc/v1/userinfo).
+        self._userinfo_url: str | None = (userinfo_url or "").strip() or (
             issuer.rstrip("/") + "/oidc/v1/userinfo" if issuer else None
         )
+        # Add userinfo claims to validated JWTs (OAUTH_USERINFO_CLAIMS).
+        self.userinfo_claims = bool(userinfo_claims)
+        self._enrich_cache: dict[str, tuple[dict, datetime]] = {}
 
     # ── JWKS helpers ─────────────────────────────────────────────────────────
 
@@ -156,8 +162,50 @@ class AuthService:
             decode_kwargs["audience"] = self.audience
 
         try:
-            return jwt.decode(token, public_key, **decode_kwargs)
+            claims = jwt.decode(token, public_key, **decode_kwargs)
         except jwt.ExpiredSignatureError:
             raise AuthError("Token has expired")
         except jwt.InvalidTokenError as e:
             raise AuthError(f"Invalid token: {e}")
+        if self.userinfo_claims:
+            claims = await self._with_userinfo(token, claims)
+        return claims
+
+    # Claims a userinfo response may never set or replace on a validated JWT:
+    # they are what the signature vouches for.
+    _PROTECTED_CLAIMS = frozenset({"iss", "sub", "aud", "azp", "exp", "nbf", "iat", "jti", "client_id", "scope", "scp"})
+
+    async def _with_userinfo(self, token: str, claims: dict) -> dict:
+        """*claims* plus the userinfo claims it lacks (groups, email, name...).
+
+        Only for an already validated token. Never replaces a claim the token
+        carries, and refuses a response for another subject. A failed call is
+        logged and leaves the token's own claims: enrichment can only add
+        information, never authenticate.
+        """
+        if not self._userinfo_url:
+            return claims
+        cache_key = hashlib.sha256(token.encode()).hexdigest()[:24]
+        now = datetime.now(timezone.utc)
+        cached = self._enrich_cache.get(cache_key)
+        if cached is not None and now < cached[1]:
+            extra = cached[0]
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.get(self._userinfo_url, headers={"Authorization": f"Bearer {token}"})
+                if resp.status_code != 200:
+                    logger.warning("userinfo enrichment: status %d; using the token's claims", resp.status_code)
+                    return claims
+                body = resp.json()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("userinfo enrichment failed (%s); using the token's claims", type(exc).__name__)
+                return claims
+            if not isinstance(body, dict) or (body.get("sub") and body.get("sub") != claims.get("sub")):
+                logger.warning("userinfo enrichment: response is not about the token's subject; ignored")
+                return claims
+            extra = {k: v for k, v in body.items() if k not in self._PROTECTED_CLAIMS}
+            if len(self._enrich_cache) > 1024:
+                self._enrich_cache = {k: v for k, v in self._enrich_cache.items() if now < v[1]}
+            self._enrich_cache[cache_key] = (extra, now + _USERINFO_CACHE_TTL)
+        return {**extra, **claims}

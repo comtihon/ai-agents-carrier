@@ -3,6 +3,8 @@
 ``GET    /api/v1/integrations/{sentry|gbrain}``  effective settings and their source (super admin; never a secret value)
 ``PUT    /api/v1/integrations/{sentry|gbrain}``  store a UI override, used instead of the deployment's (super admin)
 ``DELETE /api/v1/integrations/{sentry|gbrain}``  remove the override: the deployment's settings apply again (super admin)
+``GET    /api/v1/integrations/gbrain/brains``    the configured brains the caller can reach, with their status (any user)
+``GET|PUT|DELETE /api/v1/integrations/gbrain/teams/{team_id}``  one team's brain, like the global one (super admin)
 ``POST   /api/v1/sentry/webhook``                Sentry internal integration webhook (HMAC-verified, no user auth)
 """
 from __future__ import annotations
@@ -137,6 +139,63 @@ async def put_gbrain_settings(
 async def delete_gbrain_settings(container: ApplicationContainer = Depends(get_container)) -> Response:
     _require_super_admin()
     await _brain(container).delete()
+    return Response(status_code=204)
+
+
+@router.get("/integrations/gbrain/brains")
+async def list_gbrain_brains(container: ApplicationContainer = Depends(get_container)) -> dict[str, Any]:
+    """The configured brains the caller can reach, each with its live status.
+
+    A super admin sees the global brain and every team's; anyone else the
+    global one and their own team's. A team without a brain of its own uses
+    the global one and is not listed. Never a URL or key.
+    """
+    subject = get_current_subject()
+    if subject is None or subject.is_super_admin:
+        team_ids = None
+    else:
+        team_ids = [subject.team_id] if subject.team_id else []
+    brains = await _brain(container).brains(team_ids=team_ids)
+    return {"brains": brains, "can_configure": subject is None or subject.is_super_admin}
+
+
+async def _team_brain(container: ApplicationContainer, team_id: str):
+    from app.application import teams
+
+    directory = teams.directory_of(container)
+    team = await directory.get_team(team_id) if directory is not None else None
+    if team is None:
+        raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
+    return _brain(container).for_team(team.id, team.name)
+
+
+@router.get("/integrations/gbrain/teams/{team_id}")
+async def get_team_gbrain_settings(
+    team_id: str, container: ApplicationContainer = Depends(get_container),
+) -> dict[str, Any]:
+    _require_super_admin()
+    return await (await _team_brain(container, team_id)).describe()
+
+
+@router.put("/integrations/gbrain/teams/{team_id}")
+async def put_team_gbrain_settings(
+    team_id: str, body: GbrainSettingsRequest, container: ApplicationContainer = Depends(get_container),
+) -> dict[str, Any]:
+    actor = _require_super_admin()
+    brain = await _team_brain(container, team_id)
+    try:
+        await brain.save(body.model_dump(exclude_none=True), actor=actor)
+    except IntegrationConfigError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return await brain.describe()
+
+
+@router.delete("/integrations/gbrain/teams/{team_id}", status_code=204, response_class=Response)
+async def delete_team_gbrain_settings(
+    team_id: str, container: ApplicationContainer = Depends(get_container),
+) -> Response:
+    _require_super_admin()
+    await (await _team_brain(container, team_id)).delete()
     return Response(status_code=204)
 
 

@@ -841,6 +841,8 @@ def create_app() -> FastAPI:
             issuer=settings.oauth_issuer,
             algorithms=settings.oauth_algorithms,
             audience=settings.oauth_audience,
+            userinfo_url=settings.oauth_userinfo_url,
+            userinfo_claims=settings.oauth_userinfo_claims,
         )
         # Fails startup on a configured but unusable script. Without one, the
         # service still runs whatever script a super admin stores at runtime
@@ -970,14 +972,15 @@ def create_app() -> FastAPI:
     async def _brain_configured() -> bool:
         integ = _brain_integration()
         if integ is not None:
-            return await integ.configured()
+            # A team brain alone is enough: /mcp/brain picks one per grant.
+            return await integ.any_configured()
         container = getattr(app.state, "container", None)
         return getattr(container, "brain_client", None) is not None or settings.gbrain_configured()
 
-    async def _brain_namespace() -> str:
+    async def _brain_namespace(team_id: str | None = None) -> str:
         integ = _brain_integration()
         if integ is not None:
-            return await integ.write_namespace()
+            return await (await integ.resolve(team_id)).write_namespace()
         return (settings.gbrain_write_namespace or "carrier").strip("/") or "carrier"
 
     brain_mcp = build_brain_mcp(

@@ -1578,9 +1578,13 @@ def build_container(settings: Settings) -> ApplicationContainer:
     runtime_pool_backend = MongoRuntimePoolBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.concurrency_backend import MongoConcurrencyBackend
     concurrency_backend = MongoConcurrencyBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
+    from app.infrastructure.brain.integration import MongoTeamBrainStores
+
     brain = GbrainIntegration(
         settings,
         MongoIntegrationSettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database, "gbrain"),
+        team_stores=MongoTeamBrainStores(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        team_directory=team_directory,
     )
     set_current(brain)
     # Registry starts empty; populated asynchronously in startup().
