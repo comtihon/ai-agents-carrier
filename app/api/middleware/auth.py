@@ -36,7 +36,14 @@ logger = logging.getLogger(__name__)
 # /health/brain reports only "not_configured" | "unavailable" | "ok" (never a
 # URL or key), so probes and the UI can read it without a token. /mcp/brain is
 # the bare form of the "/mcp/brain/" prefix below.
-_UNPROTECTED_PATHS = {"/health", "/ready", "/health/brain", "/mcp/management", "/mcp/brain"}
+# /health/sentry likewise reports only a status (never URL, org or token).
+# /api/v1/sentry/webhook is called by Sentry, which holds no user token; it is
+# authenticated by the Sentry-Hook-Signature HMAC instead
+# (app.api.routes.integrations.receive_sentry_webhook).
+_UNPROTECTED_PATHS = {
+    "/health", "/ready", "/health/brain", "/health/sentry", "/mcp/management", "/mcp/brain",
+    "/api/v1/sentry/webhook",
+}
 
 # Prefixes exempt for every method, because each already authenticates itself by
 # another mechanism. Nothing belongs here on the grounds that it is "internal":

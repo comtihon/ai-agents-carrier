@@ -69,6 +69,7 @@ from app.api.routes.run_data import router as run_data_router
 from app.api.routes.runners import router as runners_router
 from app.api.routes.runtime_pools import router as runtime_pools_router
 from app.api.routes.webhooks import router as webhooks_router
+from app.api.routes.integrations import router as integrations_router
 from app.api.routes.workflows import router as workflows_router
 from app.core.config import get_settings
 from app.core.container import ApplicationContainer, build_container
@@ -278,12 +279,17 @@ class _BrainAuthWrapper:
     this endpoint, only spawned agents holding a grant — so it always fails
     closed: no signing key, no header, a data source grant, a forged or expired
     token all get 401. Non-http scopes are refused too.
+
+    *configured*: an async check whether shared memory is on right now (it
+    can be switched on and off in the UI at runtime). While it is off every
+    request gets 404, exactly as if nothing were mounted.
     """
 
-    def __init__(self, app, grant_signing_key: str | None, settings_getter=None) -> None:
+    def __init__(self, app, grant_signing_key: str | None, settings_getter=None, configured=None) -> None:
         self._app = app
         self._grant_signing_key = (grant_signing_key or "").strip() or None
         self._settings = settings_getter or get_settings
+        self._configured = configured
 
     def _verify(self, raw_auth: bytes) -> BrainGrant | None:
         if self._grant_signing_key is None or not raw_auth.startswith(b"Bearer "):
@@ -297,6 +303,9 @@ class _BrainAuthWrapper:
         if scope["type"] != "http":
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
+            return
+        if self._configured is not None and not await self._configured():
+            await _send_404(send)
             return
         headers = dict(scope.get("headers") or ())
         raw_auth = headers.get(b"authorization", b"")
@@ -489,6 +498,15 @@ async def _send_401(send) -> None:
         "type": "http.response.body",
         "body": b'{"detail":"Missing or invalid Authorization header"}',
     })
+
+
+async def _send_404(send) -> None:
+    await send({
+        "type": "http.response.start",
+        "status": 404,
+        "headers": [(b"content-type", b"application/json")],
+    })
+    await send({"type": "http.response.body", "body": b'{"detail":"Not Found"}'})
 
 
 async def _send_403(send) -> None:
@@ -777,8 +795,8 @@ async def lifespan(app: FastAPI):
         await stack.enter_async_context(datasources_mcp.session_manager.run())
         if management_mcp is not None:
             await stack.enter_async_context(management_mcp.session_manager.run())
-        # Shared memory MCP: built and mounted by create_app only when gbrain
-        # is configured; absent otherwise.
+        # Shared memory MCP: always mounted (gbrain can be configured at
+        # runtime); its gate answers 404 while it is off.
         brain_mcp = getattr(app.state, "brain_mcp", None)
         if brain_mcp is not None:
             await stack.enter_async_context(brain_mcp.session_manager.run())
@@ -870,6 +888,7 @@ def create_app() -> FastAPI:
     app.include_router(llm_router, prefix=settings.api_prefix)
     app.include_router(chat_router, prefix=settings.api_prefix)
     app.include_router(webhooks_router, prefix=settings.api_prefix)
+    app.include_router(integrations_router, prefix=settings.api_prefix)
     app.include_router(callbacks_router, prefix=settings.api_prefix)
     # Agent callback routes — registered after callbacks but the /runs prefix
     # means they don't conflict with the /{run_id} routes in workflows.
@@ -931,26 +950,47 @@ def create_app() -> FastAPI:
             login_service=login_service,
         )
     # Shared memory (gbrain) MCP — curated, grant-scoped proxy for agents.
-    # GBRAIN_URL unset means the feature is off: nothing mounted (404).
-    app.state.brain_mcp = None
-    if settings.gbrain_configured():
-        if not settings.resolved_brain_grant_signing_key():
-            logger.warning(
-                "GBRAIN_URL is set but no grant signing key resolves "
-                "(BRAIN_GRANT_SIGNING_KEY / DATASOURCE_GRANT_SIGNING_KEY / "
-                "MCP_DATASOURCES_API_KEY) — /mcp/brain will reject every request "
-                "and no agent gets shared memory access."
-            )
-        brain_mcp = build_brain_mcp(
-            lambda: getattr(app.state, "container", None),
-            write_namespace=settings.gbrain_write_namespace,
-            allowed_hosts=settings.brain_mcp_allowed_hosts(),
+    # Always mounted, because gbrain can be configured in the UI at runtime;
+    # while it is not configured (no UI override, no GBRAIN_URL) the gate
+    # answers 404 as if nothing were mounted.
+    if settings.gbrain_configured() and not settings.resolved_brain_grant_signing_key():
+        logger.warning(
+            "GBRAIN_URL is set but no grant signing key resolves "
+            "(BRAIN_GRANT_SIGNING_KEY / DATASOURCE_GRANT_SIGNING_KEY / "
+            "MCP_DATASOURCES_API_KEY) — /mcp/brain will reject every request "
+            "and no agent gets shared memory access."
         )
-        app.state.brain_mcp = brain_mcp
-        mcp_routes["/brain"] = _BrainAuthWrapper(
-            brain_mcp.streamable_http_app(),
-            grant_signing_key=settings.resolved_brain_grant_signing_key(),
-        )
+
+    def _brain_integration():
+        from app.infrastructure.brain.integration import GbrainIntegration
+
+        integ = getattr(getattr(app.state, "container", None), "brain", None)
+        return integ if isinstance(integ, GbrainIntegration) else None
+
+    async def _brain_configured() -> bool:
+        integ = _brain_integration()
+        if integ is not None:
+            return await integ.configured()
+        container = getattr(app.state, "container", None)
+        return getattr(container, "brain_client", None) is not None or settings.gbrain_configured()
+
+    async def _brain_namespace() -> str:
+        integ = _brain_integration()
+        if integ is not None:
+            return await integ.write_namespace()
+        return (settings.gbrain_write_namespace or "carrier").strip("/") or "carrier"
+
+    brain_mcp = build_brain_mcp(
+        lambda: getattr(app.state, "container", None),
+        write_namespace=_brain_namespace,
+        allowed_hosts=settings.brain_mcp_allowed_hosts(),
+    )
+    app.state.brain_mcp = brain_mcp
+    mcp_routes["/brain"] = _BrainAuthWrapper(
+        brain_mcp.streamable_http_app(),
+        grant_signing_key=settings.resolved_brain_grant_signing_key(),
+        configured=_brain_configured,
+    )
     # Credential broker (MCP_BROKER_ENABLED): agents hold a run-bound grant,
     # carrier holds the credentials (app.api.broker).
     app.state.mcp_proxy_manager = None

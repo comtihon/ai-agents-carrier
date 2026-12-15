@@ -268,6 +268,11 @@ _SYSTEM_ONLY_ALIASES = {
     # /mcp/brain with a scoped grant; forwarding this key would hand them
     # unscoped read/write access to the whole company memory.
     "GBRAIN_API_KEY",
+    # Sentry integration credentials. Steps reach Sentry only through the
+    # built-in `sentry` step / trigger; the token can resolve and reassign
+    # every issue of the organisation, the client secret forges webhooks.
+    "SENTRY_AUTH_TOKEN",
+    "SENTRY_CLIENT_SECRET",
     # The backend's own access keys and signing material. Whoever holds one
     # of these controls carrier itself, so no agent, data source or step may
     # ever receive it (Nov 2026 incident hardening).
@@ -317,6 +322,8 @@ _SECRET_FIELDS: dict[str, str] = {
     "mcp_datasources_api_key": "MCP_DATASOURCES_API_KEY",
     "datasource_grant_signing_key": "DATASOURCE_GRANT_SIGNING_KEY",
     "gbrain_api_key": "GBRAIN_API_KEY",
+    "sentry_auth_token": "SENTRY_AUTH_TOKEN",
+    "sentry_client_secret": "SENTRY_CLIENT_SECRET",
     "brain_grant_signing_key": "BRAIN_GRANT_SIGNING_KEY",
     "callback_grant_signing_key": "CALLBACK_GRANT_SIGNING_KEY",
     "management_mcp_api_key": "MANAGEMENT_MCP_API_KEY",
@@ -916,9 +923,10 @@ class Settings(BaseSettings):
     )
 
     # --- Shared company memory: gbrain (proxied in-process at /mcp/brain) ---
-    # gbrain's MCP streamable-http endpoint. Unset / blank turns the whole
-    # feature off: /mcp/brain is not mounted, no agent is offered the tools,
-    # and /health/brain answers "not_configured".
+    # gbrain's MCP streamable-http endpoint. Unset / blank: off unless a super
+    # admin configures gbrain in the UI (a UI override always wins; see
+    # app.infrastructure.brain.integration). Off means /mcp/brain answers 404,
+    # no agent is offered the tools, /health/brain says "not_configured".
     gbrain_url: str | None = Field(default=None, alias="GBRAIN_URL")
     # Bearer for GBRAIN_URL. Never forwarded to agents (see _SYSTEM_ONLY_ALIASES).
     gbrain_api_key: str | None = Field(default=None, alias="GBRAIN_API_KEY")
@@ -942,6 +950,32 @@ class Settings(BaseSettings):
     # needs no new secret.
     brain_grant_signing_key: str | None = Field(default=None, alias="BRAIN_GRANT_SIGNING_KEY")
     brain_grant_ttl_seconds: int = Field(default=86400, alias="BRAIN_GRANT_TTL_SECONDS")
+
+    # --- Sentry integration (app.infrastructure.sentry) ---
+    # Configured either here (env / Helm / Secret Manager through SECRET_REFS)
+    # or in the UI (stored in Mongo with KMS-encrypted secrets). Env wins:
+    # with SENTRY_AUTH_TOKEN set the UI shows the settings read-only.
+    # Base URL of the Sentry instance: https://sentry.io, https://de.sentry.io
+    # (EU region) or a self-hosted host.
+    sentry_url: str = Field(default="https://sentry.io", alias="SENTRY_URL")
+    sentry_org: str | None = Field(default=None, alias="SENTRY_ORG")
+    # Internal integration token (scopes: event:read, event:write,
+    # project:read, org:read). Never forwarded to agents.
+    sentry_auth_token: str | None = Field(default=None, alias="SENTRY_AUTH_TOKEN")
+    # The internal integration's client secret: signs Sentry-Hook-Signature.
+    sentry_client_secret: str | None = Field(default=None, alias="SENTRY_CLIENT_SECRET")
+    # KMS key that encrypts credentials typed into the UI; falls back to
+    # DATASOURCE_SECRET_KMS_KEY. Without either the UI cannot store a typed
+    # secret (only a Secret Manager reference).
+    sentry_secret_kms_key: str | None = Field(default=None, alias="SENTRY_SECRET_KMS_KEY")
+    # Shared KMS key for secrets typed into the UI of any integration
+    # (Sentry, gbrain); per-integration keys win, DATASOURCE_SECRET_KMS_KEY is
+    # the last fallback.
+    integration_secret_kms_key: str | None = Field(default=None, alias="INTEGRATION_SECRET_KMS_KEY")
+    # Default deduplication window of `sentry_trigger` steps: one run per
+    # Sentry issue and workflow within this many seconds. 0 disables it.
+    sentry_dedup_window_seconds: int = Field(default=86400, alias="SENTRY_DEDUP_WINDOW_SECONDS")
+    sentry_timeout_seconds: float = Field(default=15.0, alias="SENTRY_TIMEOUT_SECONDS")
 
     # --- Agent callback grants (app.infrastructure.auth.callback_grant) ---
     # Signs the per-step grants HTTP-protocol agents present on
@@ -1059,6 +1093,8 @@ class Settings(BaseSettings):
         "gbrain_api_key",
         "brain_grant_signing_key",
         "callback_grant_signing_key",
+        "sentry_auth_token",
+        "sentry_client_secret",
     )
     @classmethod
     def _strip_api_key(cls, value: str | None) -> str | None:
@@ -1281,8 +1317,19 @@ class Settings(BaseSettings):
 
     # ── Shared memory (gbrain) ─────────────────────────────────────────────
 
+    def sentry_env_configured(self) -> bool:
+        """Whether the deployment configures Sentry (``SENTRY_AUTH_TOKEN`` set).
+
+        Then the deployment owns the whole integration and the UI cannot
+        change it.
+        """
+        return bool((self.sentry_auth_token or "").strip())
+
     def gbrain_configured(self) -> bool:
-        """Whether the shared memory feature is on (``GBRAIN_URL`` is set)."""
+        """Whether the *deployment* configures gbrain (``GBRAIN_URL`` set).
+
+        The effective state also depends on a UI override: ask the container's
+        ``brain`` integration (:class:`GbrainIntegration`) for that."""
         return bool((self.gbrain_url or "").strip())
 
     def resolved_callback_grant_signing_key(self) -> str | None:

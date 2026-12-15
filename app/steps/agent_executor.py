@@ -179,6 +179,7 @@ def _build_agent_config(
     workflow_id: str | None = None,
     workflow_brain_access: str | None = None,
     workflow_brain_write_prefixes: list[str] | None = None,
+    brain_namespace: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``agent_config`` payload to forward in ``POST /start``.
 
@@ -435,6 +436,7 @@ def _build_agent_config(
         agent_def, settings, run_id=run_id, workflow_id=workflow_id,
         workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
+        brain_namespace=brain_namespace,
     )
     if brain_entry is not None:
         mcp_servers.append(brain_entry)
@@ -577,6 +579,18 @@ def _build_agent_config(
     return result
 
 
+async def _effective_brain_namespace() -> str | None:
+    """The gbrain write namespace in effect (UI override, else GBRAIN_*),
+    ``""`` when shared memory is off, ``None`` without an integration."""
+    from app.infrastructure.brain.integration import get_current
+
+    integ = get_current()
+    if integ is None:
+        return None
+    cfg = await integ.safe_config()
+    return cfg.write_namespace if cfg is not None else ""
+
+
 def _brain_mcp_entry(
     agent_def: "AgentDefinition",
     settings: "Settings",
@@ -585,8 +599,13 @@ def _brain_mcp_entry(
     workflow_id: str | None,
     workflow_brain_access: str | None,
     workflow_brain_write_prefixes: list[str] | None = None,
+    brain_namespace: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """The ``brain`` MCP entry and its prompt section, or ``(None, "")``.
+
+    *brain_namespace*: the effective gbrain write namespace when the caller
+    resolved the gbrain integration (``""``: shared memory is off); ``None``
+    reads the deployment's settings (``GBRAIN_URL`` / ``GBRAIN_WRITE_NAMESPACE``).
 
     Fails closed at every step: no effective access, gbrain unconfigured, or
     no signing key each mean no entry (the first silently, the others with a
@@ -600,10 +619,11 @@ def _brain_mcp_entry(
     )
     if access == "none":
         return None, ""
-    if not settings.gbrain_configured():
+    configured = bool(brain_namespace) if brain_namespace is not None else settings.gbrain_configured()
+    if not configured:
         logger.warning(
             "agent '%s' (run '%s') has shared memory access '%s' but gbrain is "
-            "not configured (GBRAIN_URL) — no shared memory tools offered",
+            "not configured (UI or GBRAIN_URL) — no shared memory tools offered",
             agent_def.id, run_id or "-", access,
         )
         return None, ""
@@ -650,7 +670,7 @@ def _brain_mcp_entry(
         agent_def.id, run_id or "-", workflow_id or "-", access,
         ", ".join(write_prefixes) or "none",
     )
-    namespace = (settings.gbrain_write_namespace or "carrier").strip("/") or "carrier"
+    namespace = (brain_namespace or settings.gbrain_write_namespace or "carrier").strip("/") or "carrier"
     lines = [
         "## Shared company memory",
         "",
@@ -991,6 +1011,7 @@ async def execute_agent_step(
         agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
+        brain_namespace=await _effective_brain_namespace(),
     )
     from app.application.agent_github_env import materialize_github_app_env
 

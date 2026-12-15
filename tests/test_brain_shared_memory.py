@@ -10,7 +10,7 @@
 - ``/health/brain`` reports three states without leaking (:class:`TestHealth`);
 - ``brain_access`` round-trips through the agent and workflow APIs
   (:class:`TestApiRoundTrip`);
-- the app boots without gbrain and does not mount ``/mcp/brain``
+- the app boots without gbrain and ``/mcp/brain`` answers 404
   (:class:`TestAppMount`).
 """
 from __future__ import annotations
@@ -602,7 +602,9 @@ class TestAppMount:
         from tests.test_agents_api import InMemoryAgentBackend, _build_container
 
         app = _app_with_container(_build_container(InMemoryAgentBackend()))
-        assert app.state.brain_mcp is None
+        # Always mounted (gbrain can be configured in the UI at runtime), but
+        # the gate answers 404 while it is off, as if nothing were there.
+        assert app.state.brain_mcp is not None
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
             assert (await c.post("/mcp/brain", json={})).status_code == 404
             assert (await c.get("/health")).json() == {"status": "ok"}

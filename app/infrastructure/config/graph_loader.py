@@ -28,6 +28,8 @@ _STEP_TYPE_MAP: dict[str, str] = {
     "cron": "cron",
     "http": "http",
     "pubsub": "pubsub",
+    "sentry_trigger": "sentry_trigger",
+    "sentry": "sentry",
     "langgraph-agent": "agent",
     "claude-agent": "agent",
 }

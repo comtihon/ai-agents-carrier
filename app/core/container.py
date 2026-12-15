@@ -71,6 +71,8 @@ from app.infrastructure.persistence.approval_backend import (
 )
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 from app.infrastructure.triggers.cron_scheduler import CronScheduler
+from app.infrastructure.sentry.integration import SentryIntegration
+from app.infrastructure.sentry.store import MongoSentryDedupStore, MongoSentrySettingsStore
 from app.infrastructure.triggers.pubsub_subscriber import (
     PubSubSubscriberManager,
     PubSubTriggerSpec,
@@ -170,9 +172,16 @@ class ApplicationContainer:
     # The login script a super admin edits at runtime (app.application.login_admin).
     # None: only a deployment-configured script can be used.
     login_script_store: LoginScriptStore | None = None
-    # Shared company memory (gbrain) client. None when GBRAIN_URL is unset:
-    # the feature is off and /mcp/brain is not mounted.
+    # Shared company memory (gbrain): the integration resolves the effective
+    # configuration (UI override, else GBRAIN_*) and its client at runtime.
+    # brain_client is a static client for embedders and tests without one.
+    brain: Any = None
     brain_client: Any = None
+    # Sentry integration (app.infrastructure.sentry): settings, client and
+    # the dedup claims of `sentry_trigger` steps. Always present; reports
+    # "not_configured" until env or the UI configures it.
+    sentry: Any = None
+    sentry_dedup: Any = None
     # References to background tasks created in startup() — held so they
     # can't be garbage-collected mid-flight, and cancelled on shutdown().
     _recover_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
@@ -229,6 +238,11 @@ class ApplicationContainer:
                 await self.team_directory.ensure_indexes()
             except Exception:
                 logger.exception("failed to ensure users/teams indexes")
+        if self.sentry_dedup is not None:
+            try:
+                await self.sentry_dedup.ensure_indexes()
+            except Exception:
+                logger.exception("failed to ensure sentry_trigger_dedup indexes")
         await self.mcp_tools_provider.start()
         self.cron_scheduler.start()
         if self.settings.pubsub_enabled and self.pubsub_subscriber is None:
@@ -340,6 +354,8 @@ class ApplicationContainer:
         """
         if self.agent_backend is not None:
             runner._agent_backend = self.agent_backend
+        if self.sentry is not None:
+            runner._sentry = self.sentry
         if self.pvc_lease_repository is not None:
             runner._pvc_lease_repository = self.pvc_lease_repository
         if self.agent_task_repository is not None:
@@ -741,6 +757,130 @@ class ApplicationContainer:
             self._start_background_run(runner, run, initial_state)
 
         return job
+
+    # ── Sentry webhook trigger ───────────────────────────────────────────────
+
+    async def dispatch_sentry_webhook(
+        self, resource: str, payload: dict, *, request_id: str | None = None,
+    ) -> dict[str, int]:
+        """Start a run of every enabled workflow whose ``sentry_trigger`` step
+        matches this (already verified) Sentry delivery.
+
+        One run per workflow and delivery: the first matching trigger step of
+        a workflow wins. A step's dedup window suppresses further runs for the
+        same Sentry issue until it expires; a run that could not be saved
+        gives its claim back so the next delivery can try again.
+        """
+        from app.infrastructure.sentry import trigger as st
+
+        counts = {"runs": 0, "duplicates": 0, "unmatched": 0}
+        issue = st.normalize(resource, payload)
+        if issue is None:
+            return counts
+        default_window = int(getattr(self.settings, "sentry_dedup_window_seconds", 86400))
+        for wf_id in self.yaml_graph_registry.list_ids():
+            registered = self.yaml_graph_registry.get(wf_id)
+            if registered is None:
+                continue
+            step = next(
+                (s for s in registered.steps if s.get("type") == st.STEP_TYPE and st.matches(s, issue)),
+                None,
+            )
+            if step is None:
+                counts["unmatched"] += 1
+                continue
+            key = st.dedup_key(wf_id, step["id"], issue)
+            window = st.dedup_window(step, default_window)
+            if window and self.sentry_dedup is not None and not await self.sentry_dedup.claim(key, window):
+                counts["duplicates"] += 1
+                logger.info(
+                    "Sentry trigger: issue %s already started workflow '%s' within %ss; skipped",
+                    issue["issue_id"], wf_id, window,
+                )
+                continue
+            try:
+                run_id = await self._start_sentry_run(wf_id, step, issue, request_id)
+            except Exception:
+                logger.exception("Sentry trigger: starting workflow '%s' failed", wf_id)
+                run_id = None
+            if run_id is None:
+                if window and self.sentry_dedup is not None:
+                    await self.sentry_dedup.release(key)
+                continue
+            if window and self.sentry_dedup is not None:
+                await self.sentry_dedup.attach_run(key, run_id)
+            counts["runs"] += 1
+        return counts
+
+    async def _start_sentry_run(
+        self, workflow_id: str, step: dict, issue: dict, request_id: str | None,
+    ) -> str | None:
+        from app.infrastructure.sentry import trigger as st
+
+        if self.workflow_backend is not None:
+            defn = await self.workflow_backend.get(workflow_id)
+            if defn is None:
+                return None
+            runner = build_runner_from_definition(
+                defn,
+                llm=self.llm,
+                llm_factory=self.llm_factory,
+                mcp_tools_provider=self.mcp_tools_provider,
+                registry=self.yaml_graph_registry,
+                run_repository=self.run_repository,
+                openhands=self.openhands,
+                checkpointer=self.checkpointer,
+            )
+            self._inject_runner_dependencies(runner)
+            runner._callback_base_url = self.settings.agent_callback_url or self.settings.base_url
+            definition_snapshot: dict | None = defn.to_raw_dict()
+        else:
+            runner = self.yaml_graph_registry.get(workflow_id)
+            if runner is None:
+                return None
+            definition_snapshot = None
+        try:
+            ensure_workflow_enabled(runner)
+        except WorkflowDisabledError as exc:
+            logger.info("Sentry trigger skipped: %s", exc.detail)
+            return None
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        request = st.request_text(issue)
+        trigger_info = {
+            "source": "sentry",
+            "resource": issue["resource"],
+            "action": issue["action"],
+            "request_id": request_id,
+            "step_id": step["id"],
+            "triggered_at": now.isoformat(),
+        }
+        thread_id = str(uuid4())
+        run = GraphRun(
+            id=thread_id,
+            graph_id=workflow_id,
+            user_request=request,
+            status="running",
+            workflow_definition=definition_snapshot,
+            state={"trigger_payload": issue, "trigger_info": trigger_info},
+            step_statuses={s["id"]: "pending" for s in runner.steps},
+            # Sentry retries a delivery with the same Request-ID.
+            trigger_message_id=f"sentry/{request_id}" if request_id else None,
+        )
+        try:
+            await self.run_repository.create(run)
+        except DuplicateTriggerError:
+            logger.warning("Sentry delivery %s already started workflow '%s'", request_id, workflow_id)
+            return None
+        self.live_runners[thread_id] = runner
+        logger.info(
+            "Sentry trigger started run %s for workflow '%s' (issue %s, %s.%s)",
+            thread_id, workflow_id, issue["issue_id"], issue["resource"], issue["action"],
+        )
+        self._start_background_run(
+            runner, run, {"request": request, "trigger_payload": issue, "trigger_info": trigger_info},
+        )
+        return thread_id
 
     def _start_background_run(self, runner: YamlGraphRunner, run: GraphRun, initial_state: dict) -> asyncio.Task:
         """Execute a saved run in a background task, kept alive in ``background_runs``."""
@@ -1389,7 +1529,8 @@ def _build_stream_store(settings: Settings) -> DataStreamStore:
 
 
 def build_container(settings: Settings) -> ApplicationContainer:
-    from app.infrastructure.brain.gbrain_client import GbrainClient
+    from app.infrastructure.brain.integration import GbrainIntegration, set_current
+    from app.infrastructure.integration_settings import MongoIntegrationSettingsStore
 
     llm = build_llm(settings)
     llm_factory = _make_llm_factory(settings)
@@ -1437,6 +1578,11 @@ def build_container(settings: Settings) -> ApplicationContainer:
     runtime_pool_backend = MongoRuntimePoolBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.concurrency_backend import MongoConcurrencyBackend
     concurrency_backend = MongoConcurrencyBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
+    brain = GbrainIntegration(
+        settings,
+        MongoIntegrationSettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database, "gbrain"),
+    )
+    set_current(brain)
     # Registry starts empty; populated asynchronously in startup().
     return ApplicationContainer(
         settings=settings,
@@ -1470,5 +1616,9 @@ def build_container(settings: Settings) -> ApplicationContainer:
         concurrency_backend=concurrency_backend,
         team_directory=team_directory,
         login_script_store=MongoLoginScriptStore(team_directory.database),
-        brain_client=GbrainClient.from_settings(settings),
+        brain=brain,
+        sentry=SentryIntegration(
+            settings, MongoSentrySettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database)
+        ),
+        sentry_dedup=MongoSentryDedupStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
     )

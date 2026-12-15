@@ -212,7 +212,8 @@ async def test_create_app_mounts_management_when_enabled(monkeypatch):
     monkeypatch.setattr(settings, "management_mcp_api_key", "k", raising=False)
     fastapi_app = app_module.create_app()
     mount = next(r for r in fastapi_app.routes if getattr(r, "path", None) == "/mcp")
-    assert set(mount.app._routes) == {"/datasources", "/management"}
+    # /brain is always mounted (gbrain can be configured in the UI at runtime).
+    assert set(mount.app._routes) == {"/datasources", "/management", "/brain"}
 
 
 async def test_create_app_omits_management_when_disabled(monkeypatch):
@@ -222,7 +223,7 @@ async def test_create_app_omits_management_when_disabled(monkeypatch):
     monkeypatch.setattr(settings, "management_mcp_enabled", False, raising=False)
     fastapi_app = app_module.create_app()
     mount = next(r for r in fastapi_app.routes if getattr(r, "path", None) == "/mcp")
-    assert set(mount.app._routes) == {"/datasources"}
+    assert set(mount.app._routes) == {"/datasources", "/brain"}
 
 
 # ---------------------------------------------------------------------------

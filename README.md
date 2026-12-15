@@ -1236,6 +1236,15 @@ GET    /api/v1/llm/providers                  list configured LLM providers
 
 # Triggers
 POST   /api/v1/webhooks/{workflow-id}         HTTP webhook trigger
+POST   /api/v1/sentry/webhook             Sentry integration webhook (Sentry-Hook-Signature HMAC)
+
+# Integrations
+GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
+PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
+DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)
+GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
+PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
+DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
 
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve
@@ -1501,9 +1510,21 @@ script.
 ## Shared memory (gbrain)
 
 Optional. Agents can read from, and when allowed write to, the company's shared
-memory — a gbrain MCP server. With `GBRAIN_URL` unset the
-feature is off: nothing is mounted, no agent is offered the tools, and nothing
-errors.
+memory — a gbrain MCP server. It is configured by the deployment
+(`GBRAIN_*` below) and/or in the UI (Administration → gbrain; see *Integration
+settings: deployment vs UI* below). Until either configures it the feature is
+off: `/mcp/brain` answers 404, no agent is offered the tools, and nothing
+errors. Saving or removing a UI override takes effect without a restart.
+
+**UI-entered settings.** URL, tool prefix, write namespace, timeout and the API
+key (KMS ciphertext or a Secret Manager reference; never shown). A URL may use
+`http` only for a host in `EGRESS_ALLOWED_INTERNAL_HOSTS` (typically the
+in-cluster service, `gbrain.gbrain.svc.cluster.local`) and `https` otherwise; it
+may carry no credentials, query or fragment; and every request to it goes
+through the egress guard, so the UI cannot point carrier at an internal host
+the operator did not allow. The stored URL is checked again on every load
+against the current allowlist. `GBRAIN_WRITE_PREFIXES_ALLOWED` and the grant
+signing key stay deployment-only.
 
 **Access.** Every agent and every workflow has a `brain_access` field —
 `"none"` (default), `"read"` or `"write"` — on the REST payloads
@@ -1529,7 +1550,7 @@ curated tools, which call gbrain with the backend's own `GBRAIN_API_KEY`
 | `brain_put_page(slug, content, reason, expected_revision)` | `put_page` | write |
 | `brain_remember(fact, entity, kind)` | `remember` | write |
 
-Writes are forced under `GBRAIN_WRITE_NAMESPACE/` (`..`, absolute slugs and
+Writes are forced under the write namespace (`GBRAIN_WRITE_NAMESPACE/`, or the UI's) (`..`, absolute slugs and
 empty segments are rejected), marked `content_origin: inferred`, and carry
 provenance `carrier run=<run> workflow=<workflow> agent=<agent>`. Every write
 is logged.
@@ -1541,7 +1562,7 @@ for 30 s, and never reveals the URL or key. `/health` is unchanged.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GBRAIN_URL` | unset | gbrain MCP streamable-http endpoint; unset = feature off |
+| `GBRAIN_URL` | unset | gbrain MCP streamable-http endpoint; unset = off unless configured in the UI |
 | `GBRAIN_API_KEY` | unset | gbrain bearer (`gbrain auth create <name> --scopes read,write`); secret |
 | `GBRAIN_TOOL_PREFIX` | `""` | `gbrain_` only when `GBRAIN_URL` is the Airteam MCP gateway |
 | `GBRAIN_WRITE_NAMESPACE` | `carrier` | slug namespace for agent writes |
@@ -1567,6 +1588,150 @@ GBRAIN_API_KEY=<gbrain bearer>
 In Helm: `gbrain.url` / `gbrain.toolPrefix` / `gbrain.writeNamespace`, and
 `GBRAIN_API_KEY` / `BRAIN_GRANT_SIGNING_KEY` under `secrets` with
 `optional: true` (see `helm/values.yaml`).
+
+---
+
+## Sentry integration
+
+Optional. Connects carrier to a Sentry **internal integration** so workflows can
+start on Sentry issues and act on them. Configured, the workflow editor offers
+two more nodes and the dock shows a Sentry icon (green: carrier can read the
+organization; red: configured but unreachable, with the reason).
+
+A DSN is not enough: it can only *send* events. Create the integration in
+Sentry (Settings → Developer Settings → Custom Integrations → Internal
+Integration) with the scopes `event:read`, `event:write`, `project:read`,
+`org:read`, subscribe its webhook to **issue**, and set its Webhook URL to
+`<BASE_URL>/api/v1/sentry/webhook`. Alert rules can also send to it
+(`event_alert`).
+
+**Where the settings live.** Settings saved in the UI override the
+deployment's; without them the deployment's are used (see *Integration
+settings: deployment vs UI* below).
+
+* **Deployment** (Helm / env): put the two secrets in the chart's `secrets`
+  (or in Secret Manager through `SECRET_REFS`) and the rest under `sentry:` in
+  `values.yaml`. The UI shows these settings, the secrets only as "set by the
+  deployment".
+* **UI** (Administration → Sentry, super admins): every secret is stored either
+  as **KMS ciphertext** (`SENTRY_SECRET_KMS_KEY`, else
+  `INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`) or as a **Secret Manager reference** (bound to the
+  Sentry host by `SECRET_HOST_BINDINGS`, like data source references). Nothing
+  is stored in plaintext: without a KMS key a typed secret is refused. The
+  ciphertext's additional authenticated data names the field and the Sentry
+  host, so it can neither be swapped into the other field nor redirected to
+  another host by editing the database; changing the URL's host needs the
+  secrets re-entered. No API response ever carries a secret, decrypted values
+  stay in process memory (60 s cache) and are registered with the secret
+  masker, and `SENTRY_AUTH_TOKEN` / `SENTRY_CLIENT_SECRET` are never forwarded
+  to agents.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SENTRY_URL` | `https://sentry.io` | `https://de.sentry.io` for the EU region, or a self-hosted host (https only; internal hosts need `EGRESS_ALLOWED_INTERNAL_HOSTS`) |
+| `SENTRY_ORG` | — | organization slug |
+| `SENTRY_AUTH_TOKEN` | — | internal integration token; secret. Set = Sentry configured by the deployment |
+| `SENTRY_CLIENT_SECRET` | — | internal integration client secret, verifies `Sentry-Hook-Signature`; secret. Unset = no trigger |
+| `SENTRY_SECRET_KMS_KEY` | `INTEGRATION_SECRET_KMS_KEY` | KMS key for Sentry secrets typed into the UI |
+| `SENTRY_DEDUP_WINDOW_SECONDS` | `86400` | default dedup window of `sentry_trigger` steps |
+| `SENTRY_TIMEOUT_SECONDS` | `15` | per-call timeout |
+
+`GET /health/sentry` (unauthenticated, always 200): `{"status":
+"not_configured" | "unavailable" | "ok", "detail"}`, cached 30 s; never reveals
+the URL, organization or token.
+
+### `sentry_trigger` — Sentry issue trigger
+
+Entry-point step. Sentry sends every webhook of the integration to one URL;
+carrier verifies the HMAC, normalizes the issue, and starts a run of **every
+enabled workflow** whose `sentry_trigger` matches, **at most once per issue
+and workflow within `dedup_window_seconds`** (claims in Mongo,
+`sentry_trigger_dedup`, TTL-indexed; a run that cannot be saved gives its
+claim back). A Sentry retry of the same delivery (`Request-ID`) never starts a
+second run.
+
+```yaml
+- id: trigger
+  type: sentry_trigger
+  actions: [created, unresolved]   # default [created]; also resolved, assigned,
+                                   #   ignored (archived), triggered (alert rule)
+  projects: [backend]              # slugs or numeric ids; empty = all
+  levels: [error, fatal]           # empty = all
+  dedup_window_seconds: 86400      # default SENTRY_DEDUP_WINDOW_SECONDS; 0 = off
+  output_key: sentry_issue         # default
+```
+
+`{sentry_issue}` holds `issue_id`, `short_id`, `title`, `culprit`, `level`,
+`status`, `project`, `project_id`, `permalink`, `action`, `resource`,
+`environment`, `event_id`, `triggered_rule` (the last three from alert rules).
+
+### `sentry` — one operation on one Sentry issue
+
+Uses the integration's credentials, so a workflow needs no `http_call` +
+`python` glue and never holds a Sentry token.
+
+```yaml
+- id: link
+  type: sentry
+  operation: link_pr                 # get_issue | get_latest_event | update_status |
+                                     #   assign | comment | link_pr
+  issue_id: "{sentry_issue.issue_id}"  # default
+  pr_url: "{fix.pr_url}"             # link_pr: comments the PR link on the issue …
+  status: resolvedInNextRelease      # … and optionally sets a status
+  text: "Fix proposed by carrier"    # comment / link_pr
+  # assignee: team:42                # assign ("" unassigns)
+  output_key: sentry_link            # {ok, operation, issue_id, result}
+  ignore_errors: false               # true: store {ok: false, error} instead of failing
+```
+
+Example — Sentry issue to fix PR:
+
+```yaml
+steps:
+  - {id: trigger, type: sentry_trigger, projects: [backend], levels: [error, fatal]}
+  - {id: event, type: sentry, operation: get_latest_event, output_key: sentry_event}
+  - id: fix
+    type: claude-agent
+    agent_id: bugfixer
+    github_repositories: [acme/backend]
+    user_template: |
+      Fix Sentry issue {sentry_issue.short_id}: {sentry_issue.title} ({sentry_issue.permalink}).
+      Latest event: {sentry_event.result}
+      Reproduce it with a test, fix it, open a PR and return {"pr_url": ...}.
+    output_mapping: {pr_url: pr_url}
+  - {id: approve, type: human_approval}
+  - {id: link, type: sentry, operation: link_pr, pr_url: "{pr_url}", status: resolvedInNextRelease}
+```
+
+### Integration settings: deployment vs UI
+
+Sentry and gbrain (*Shared memory* above) are configured the same way:
+
+* The **deployment** (Helm / env / Secret Manager) may configure them. The UI
+  (Administration → Sentry / gbrain, super admins only) shows that
+  configuration with its source; secrets are never shown, only *set by the
+  deployment*.
+* A super admin can **override** it in the UI. The override replaces the
+  deployment's configuration as a whole and is used from then on (at once on
+  the replica that saved it, within a minute on the others). Deployment
+  secrets are never copied into the database, so the first override needs
+  every secret the deployment sets entered again (or cleared explicitly).
+* **Removing** the override (DELETE; *Revert to deployment config* in the UI)
+  makes the deployment's configuration apply again; without one the
+  integration is off.
+* A broken override (a secret KMS refuses, an unreadable reference, a URL no
+  longer allowed) reports `unavailable`; it never silently falls back to the
+  deployment's configuration.
+* Typed-in secrets are stored as KMS ciphertext (`INTEGRATION_SECRET_KMS_KEY`,
+  falling back to `DATASOURCE_SECRET_KMS_KEY`; Sentry also honours
+  `SENTRY_SECRET_KMS_KEY`), bound by its additional authenticated data to the
+  integration, the field and the target host. The alternative is a Secret
+  Manager reference bound to that host in `SECRET_HOST_BINDINGS`. Without a KMS
+  key a typed secret is refused. No API response carries a secret.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INTEGRATION_SECRET_KMS_KEY` | `DATASOURCE_SECRET_KMS_KEY` | KMS key for secrets typed into the integration settings (Helm: `integrations.kmsKey`) |
 
 ---
 
