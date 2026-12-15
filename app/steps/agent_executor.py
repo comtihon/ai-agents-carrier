@@ -180,6 +180,7 @@ def _build_agent_config(
     workflow_brain_access: str | None = None,
     workflow_brain_write_prefixes: list[str] | None = None,
     brain_namespace: str | None = None,
+    workflow_team_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``agent_config`` payload to forward in ``POST /start``.
 
@@ -437,6 +438,7 @@ def _build_agent_config(
         workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
         brain_namespace=brain_namespace,
+        workflow_team_id=workflow_team_id,
     )
     if brain_entry is not None:
         mcp_servers.append(brain_entry)
@@ -579,15 +581,16 @@ def _build_agent_config(
     return result
 
 
-async def _effective_brain_namespace() -> str | None:
-    """The gbrain write namespace in effect (UI override, else GBRAIN_*),
+async def _effective_brain_namespace(team_id: str | None = None) -> str | None:
+    """The gbrain write namespace in effect for a workflow of *team_id* (its
+    team's brain, else the global one; UI override, else deployment),
     ``""`` when shared memory is off, ``None`` without an integration."""
     from app.infrastructure.brain.integration import get_current
 
     integ = get_current()
     if integ is None:
         return None
-    cfg = await integ.safe_config()
+    cfg = await (await integ.resolve(team_id)).safe_config()
     return cfg.write_namespace if cfg is not None else ""
 
 
@@ -600,6 +603,7 @@ def _brain_mcp_entry(
     workflow_brain_access: str | None,
     workflow_brain_write_prefixes: list[str] | None = None,
     brain_namespace: str | None = None,
+    workflow_team_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """The ``brain`` MCP entry and its prompt section, or ``(None, "")``.
 
@@ -656,6 +660,7 @@ def _brain_mcp_entry(
             run_id=run_id or "",
             agent_id=agent_def.id,
             workflow_id=workflow_id or "",
+            team_id=workflow_team_id or "",
             access=access,
             write_prefixes=write_prefixes,
         ),
@@ -885,6 +890,7 @@ async def execute_agent_step(
     workflow_id: str | None = None,
     workflow_brain_access: str | None = None,
     workflow_brain_write_prefixes: list[str] | None = None,
+    workflow_team_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute a ``langgraph-agent`` or ``claude-agent`` step.
 
@@ -928,6 +934,10 @@ async def execute_agent_step(
         The workflow's ``brain_write_prefixes``: extra gbrain slug prefixes its
         agents may write under. Only those in ``GBRAIN_WRITE_PREFIXES_ALLOWED``
         reach a ``write`` grant.
+    workflow_team_id:
+        The workflow's team. Its agents use that team's gbrain when it has one
+        (UI override or ``GBRAIN_TEAMS``), else the global one; the grant
+        carries it so ``/mcp/brain`` calls the same brain.
 
     Returns
     -------
@@ -1011,7 +1021,8 @@ async def execute_agent_step(
         agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
-        brain_namespace=await _effective_brain_namespace(),
+        brain_namespace=await _effective_brain_namespace(workflow_team_id),
+        workflow_team_id=workflow_team_id,
     )
     from app.application.agent_github_env import materialize_github_app_env
 

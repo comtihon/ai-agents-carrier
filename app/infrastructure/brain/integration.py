@@ -17,6 +17,14 @@ A URL entered in the UI may use ``http`` only for a host listed in
 and every request to it goes through the egress guard: the UI can never point
 carrier at an internal host the operator did not allow. The deployment's URL
 is trusted as before.
+
+Team brains. A team may have a gbrain of its own (typically one gbrain source
+per team, through a token whose write source is that team's). The same
+precedence applies per team: the team's UI override, else its entry in
+``GBRAIN_TEAMS`` (keyed by team id or exact team name), else nothing, in which
+case the team uses the brain above. :meth:`GbrainIntegration.resolve` picks the
+brain a workflow's agents talk to; the per-run grant carries the workflow's
+team so ``/mcp/brain`` calls the same one.
 """
 from __future__ import annotations
 
@@ -136,17 +144,30 @@ class GbrainIntegration:
         decrypt: Encryptor | None = None,
         read_ref: RefReader | None = None,
         client_factory: Callable[[GbrainConfig], Any] | None = None,
+        team_stores: TeamBrainStores | None = None,
+        team_directory: Any = None,
+        team_id: str | None = None,
+        team_name: str | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
+        # A team's ciphertext is bound to the team (AAD), so a stored key cannot
+        # be replayed under another team's settings.
         self._codec = SecretCodec(
-            "gbrain", settings, kms_setting=None,
+            f"gbrain:team:{team_id}" if team_id else "gbrain", settings, kms_setting=None,
             encrypt=encrypt, decrypt=decrypt, read_ref=read_ref,
         )
+        self._crypto = (encrypt, decrypt, read_ref)
         self._client_factory = client_factory
         self._config_cache: tuple[float, GbrainConfig | None] | None = None
         self._client: tuple[GbrainConfig, Any] | None = None
         self._lock = asyncio.Lock()
+        # Team brains (only on the root integration).
+        self.team_id = team_id
+        self.team_name = team_name
+        self._team_stores = team_stores
+        self._team_directory = team_directory
+        self._teams: dict[str, GbrainIntegration] = {}
 
     def kms_key(self) -> str:
         return self._codec.kms_key()
@@ -158,8 +179,24 @@ class GbrainIntegration:
         self._config_cache = None
         self._client = None
 
+    def _env_entry(self) -> dict[str, Any] | None:
+        """The deployment's configuration of this brain, ``None`` without one:
+        ``GBRAIN_*`` for the global brain, the ``GBRAIN_TEAMS`` entry for a team."""
+        s = self._settings
+        if self.team_id is not None:
+            return team_env_entry(s, self.team_id, self.team_name)
+        if not s.gbrain_configured():
+            return None
+        return {
+            "url": (s.gbrain_url or "").strip(),
+            "api_key": (s.gbrain_api_key or "").strip(),
+            "tool_prefix": s.gbrain_tool_prefix or "",
+            "write_namespace": (s.gbrain_write_namespace or DEFAULT_NAMESPACE).strip("/") or DEFAULT_NAMESPACE,
+            "timeout_seconds": float(s.gbrain_timeout_seconds),
+        }
+
     def env_configured(self) -> bool:
-        return bool(self._settings.gbrain_configured())
+        return self._env_entry() is not None
 
     # ── effective configuration ───────────────────────────────────────────
 
@@ -196,16 +233,9 @@ class GbrainIntegration:
                 write_namespace=str(doc.get("write_namespace") or DEFAULT_NAMESPACE),
                 timeout_seconds=float(doc.get("timeout_seconds") or 15.0),
             )
-        s = self._settings
-        if s.gbrain_configured():
-            return GbrainConfig(
-                source="env",
-                url=(s.gbrain_url or "").strip(),
-                api_key=(s.gbrain_api_key or "").strip(),
-                tool_prefix=s.gbrain_tool_prefix or "",
-                write_namespace=(s.gbrain_write_namespace or DEFAULT_NAMESPACE).strip("/") or DEFAULT_NAMESPACE,
-                timeout_seconds=float(s.gbrain_timeout_seconds),
-            )
+        entry = self._env_entry()
+        if entry is not None:
+            return GbrainConfig(source="env", **entry)
         return None
 
     async def safe_config(self) -> GbrainConfig | None:
@@ -270,7 +300,8 @@ class GbrainIntegration:
     async def describe(self) -> dict[str, Any]:
         """The effective settings as the UI shows them. Never the API key."""
         s = self._settings
-        env = self.env_configured()
+        entry = self._env_entry()
+        env = entry is not None
         doc = await self._store.load() if self._store is not None else None
         if doc:
             source = "ui"
@@ -281,14 +312,14 @@ class GbrainIntegration:
                 "timeout_seconds": float(doc.get("timeout_seconds") or 15.0),
                 "api_key": secret_kind(doc.get("api_key")),
             }
-        elif env:
+        elif entry is not None:
             source = "env"
             view = {
-                "url": (s.gbrain_url or "").strip(),
-                "tool_prefix": s.gbrain_tool_prefix or "",
-                "write_namespace": s.gbrain_write_namespace or DEFAULT_NAMESPACE,
-                "timeout_seconds": float(s.gbrain_timeout_seconds),
-                "api_key": "deployment" if (s.gbrain_api_key or "").strip() else None,
+                "url": entry["url"],
+                "tool_prefix": entry["tool_prefix"],
+                "write_namespace": entry["write_namespace"],
+                "timeout_seconds": entry["timeout_seconds"],
+                "api_key": "deployment" if entry["api_key"] else None,
             }
         else:
             source = None
@@ -310,8 +341,14 @@ class GbrainIntegration:
             "grant_signing_key_set": bool(s.resolved_brain_grant_signing_key()),
             "updated_by": (doc or {}).get("updated_by"),
             "updated_at": _iso((doc or {}).get("updated_at")),
+            **self._team_view(source),
             **(await self.status()),
         }
+
+    def _team_view(self, source: str | None) -> dict[str, Any]:
+        if self.team_id is None:
+            return {}
+        return {"team_id": self.team_id, "team_name": self.team_name, "inherits_global": source is None}
 
     async def save(self, update: dict[str, Any], *, actor: str | None) -> None:
         """Store (or change) the UI override; takes effect immediately.
@@ -326,15 +363,13 @@ class GbrainIntegration:
         if self._store is None:
             raise GbrainConfigError("no settings store on this carrier", 503)
         s = self._settings
-        env = self.env_configured()
+        entry = self._env_entry()
+        env = entry is not None
         current = await self._store.load() or {}
         if current:
             base = current
-        elif env:
-            base = {
-                "url": s.gbrain_url, "tool_prefix": s.gbrain_tool_prefix,
-                "write_namespace": s.gbrain_write_namespace, "timeout_seconds": s.gbrain_timeout_seconds,
-            }
+        elif entry is not None:
+            base = {k: v for k, v in entry.items() if k != "api_key"}
         else:
             base = {}
 
@@ -352,7 +387,7 @@ class GbrainIntegration:
         host_changed = bool(current) and host_of(url) != host_of(current.get("url"))
         doc.update(keep_or_replace_secrets(
             fields=SECRET_FIELDS, update=update, current=current, host_changed=host_changed,
-            env_secret_set=lambda f: env and bool((s.gbrain_api_key or "").strip()),
+            env_secret_set=lambda f: env and bool((entry or {}).get("api_key")),
         ))
         change = update.get("api_key")
         if change is not None:
@@ -367,13 +402,227 @@ class GbrainIntegration:
         doc["updated_at"] = dt.datetime.now(dt.timezone.utc)
         await self._store.save(doc)
         self.invalidate()
-        logger.info("gbrain settings override stored by %s (host=%s)", actor or "?", host_of(url))
+        logger.info(
+            "gbrain settings override stored by %s (host=%s%s)", actor or "?", host_of(url),
+            f", team={self.team_id}" if self.team_id else "",
+        )
 
     async def delete(self) -> None:
         """Remove the UI override: the deployment's settings (if any) apply again."""
         if self._store is not None:
             await self._store.delete()
         self.invalidate()
+
+    # ── team brains (root integration only) ───────────────────────────────
+
+    async def is_set(self) -> bool:
+        """Whether this brain is configured at all (UI override or deployment),
+        whether or not that configuration is usable."""
+        if self._env_entry() is not None:
+            return True
+        doc = await self._store.load() if self._store is not None else None
+        return bool(doc and doc.get("url"))
+
+    async def _team_record_name(self, team_id: str) -> str | None:
+        directory = self._team_directory
+        if directory is None:
+            return None
+        try:
+            team = await directory.get_team(team_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("gbrain: team %s lookup failed: %s", team_id, type(exc).__name__)
+            return None
+        return getattr(team, "name", None) if team is not None else None
+
+    def for_team(self, team_id: str, team_name: str | None = None) -> "GbrainIntegration":
+        """The brain settings of *team_id* (configured or not). Cached, so its
+        client (and status cache) is reused; rebuilt when the team is renamed,
+        which can change the ``GBRAIN_TEAMS`` entry it matches."""
+        if self.team_id is not None:
+            raise RuntimeError("team brains hang off the global integration")
+        child = self._teams.get(team_id)
+        if child is None or child.team_name != team_name:
+            encrypt, decrypt, read_ref = self._crypto
+            store = self._team_stores.store(team_id) if self._team_stores is not None else None
+            child = GbrainIntegration(
+                self._settings, store, encrypt=encrypt, decrypt=decrypt, read_ref=read_ref,
+                client_factory=self._client_factory, team_id=team_id, team_name=team_name,
+            )
+            self._teams[team_id] = child
+        return child
+
+    async def team(self, team_id: str) -> "GbrainIntegration":
+        """:meth:`for_team` with the team's current name."""
+        return self.for_team(team_id, await self._team_record_name(team_id))
+
+    async def resolve(self, team_id: str | None) -> "GbrainIntegration":
+        """The brain a workflow of *team_id* uses: the team's own when it has
+        a usable one, else this (global) one."""
+        if team_id and self.team_id is None:
+            child = await self.team(team_id)
+            if await child.safe_config() is not None:
+                return child
+        return self
+
+    async def any_configured(self) -> bool:
+        """Whether any brain at all is configured: the global one, a
+        ``GBRAIN_TEAMS`` entry or a team's UI override."""
+        if await self.configured():
+            return True
+        if team_env_entries(self._settings):
+            return True
+        if self._team_stores is not None:
+            try:
+                return bool(await self._team_stores.ids())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("gbrain: listing team brains failed: %s", type(exc).__name__)
+        return False
+
+    async def brains(self, *, team_ids: list[str] | None) -> list[dict[str, Any]]:
+        """The configured brains to show: the global one and those of
+        *team_ids* (``None``: every team). Each with its live status."""
+        directory = self._team_directory
+        teams: list[tuple[str, str | None]] = []
+        if directory is not None:
+            if team_ids is None:
+                try:
+                    teams = [(t.id, t.name) for t in await directory.list_teams()]
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("gbrain: listing teams failed: %s", type(exc).__name__)
+            else:
+                teams = [(tid, await self._team_record_name(tid)) for tid in team_ids if tid]
+        candidates: list[GbrainIntegration] = [self] + [self.for_team(tid, name) for tid, name in teams]
+        configured = [b for b in candidates if await b.is_set()]
+
+        async def one(brain: GbrainIntegration) -> dict[str, Any]:
+            cfg = await brain.safe_config()
+            status = await brain.status()
+            return {
+                "id": brain.team_id or "global",
+                "scope": "team" if brain.team_id else "global",
+                "team_id": brain.team_id,
+                "team_name": brain.team_name,
+                "name": (brain.team_name or brain.team_id) if brain.team_id else "Default",
+                "source": cfg.source if cfg else ("env" if brain.env_configured() else "ui"),
+                "status": status.get("status", "unavailable"),
+                "detail": status.get("detail"),
+                "write_namespace": cfg.write_namespace if cfg else DEFAULT_NAMESPACE,
+            }
+
+        return list(await asyncio.gather(*(one(b) for b in configured)))
+
+
+class TeamBrainStores:
+    """Where team brains' UI overrides are kept: one settings document per team."""
+
+    def store(self, team_id: str) -> IntegrationSettingsStore:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    async def ids(self) -> set[str]:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class InMemoryTeamBrainStores(TeamBrainStores):
+    def __init__(self) -> None:
+        from app.infrastructure.integration_settings import InMemoryIntegrationSettingsStore
+
+        self._factory = InMemoryIntegrationSettingsStore
+        self._stores: dict[str, Any] = {}
+
+    def store(self, team_id: str) -> IntegrationSettingsStore:
+        return self._stores.setdefault(team_id, self._factory())
+
+    async def ids(self) -> set[str]:
+        return {tid for tid, st in self._stores.items() if getattr(st, "doc", None)}
+
+
+class MongoTeamBrainStores(TeamBrainStores):
+    """Documents ``gbrain:team:<team_id>`` of the ``integrations`` collection."""
+
+    PREFIX = "gbrain:team:"
+
+    def __init__(self, uri: str, database: str) -> None:
+        self._uri = uri
+        self._database = database
+        self._ids_cache: tuple[float, set[str]] | None = None
+
+    def store(self, team_id: str) -> IntegrationSettingsStore:
+        from app.infrastructure.integration_settings import MongoIntegrationSettingsStore
+
+        self._ids_cache = None
+        return _InvalidatingStore(
+            MongoIntegrationSettingsStore(self._uri, self._database, self.PREFIX + team_id), self,
+        )
+
+    async def ids(self) -> set[str]:
+        cached = self._ids_cache
+        if cached is not None and time.monotonic() - cached[0] < CONFIG_CACHE_SECONDS:
+            return cached[1]
+        from motor.motor_asyncio import AsyncIOMotorClient
+
+        col = AsyncIOMotorClient(self._uri)[self._database]["integrations"]
+        found = {
+            str(doc["_id"])[len(self.PREFIX):]
+            async for doc in col.find({"_id": {"$regex": f"^{re.escape(self.PREFIX)}"}}, {"_id": 1})
+        }
+        self._ids_cache = (time.monotonic(), found)
+        return found
+
+    def forget_ids(self) -> None:
+        self._ids_cache = None
+
+
+class _InvalidatingStore(IntegrationSettingsStore):
+    """A team's store that drops the stores' id cache on every change."""
+
+    def __init__(self, inner: IntegrationSettingsStore, owner: MongoTeamBrainStores) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    async def load(self) -> dict[str, Any] | None:
+        return await self._inner.load()
+
+    async def save(self, doc: dict[str, Any]) -> None:
+        await self._inner.save(doc)
+        self._owner.forget_ids()
+
+    async def delete(self) -> None:
+        await self._inner.delete()
+        self._owner.forget_ids()
+
+
+# ── deployment configuration of team brains (GBRAIN_TEAMS) ───────────────────
+
+
+def team_env_entries(settings: Any) -> dict[str, Any]:
+    raw = getattr(settings, "gbrain_teams", None) or {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def team_env_entry(settings: Any, team_id: str, team_name: str | None) -> dict[str, Any] | None:
+    """The ``GBRAIN_TEAMS`` entry of a team, matched by id, else by exact name;
+    normalized like the global ``GBRAIN_*`` settings. ``None`` without one,
+    and (logged) when the entry is unusable."""
+    entries = team_env_entries(settings)
+    raw = entries.get(team_id)
+    if raw is None and team_name:
+        raw = entries.get(team_name)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not str(raw.get("url") or "").strip():
+        logger.warning("GBRAIN_TEAMS entry for team %s has no url — ignored", team_id)
+        return None
+    try:
+        return {
+            "url": str(raw["url"]).strip(),
+            "api_key": str(raw.get("api_key") or "").strip(),
+            "tool_prefix": check_tool_prefix(raw.get("tool_prefix", "")),
+            "write_namespace": check_namespace(raw.get("write_namespace", DEFAULT_NAMESPACE)),
+            "timeout_seconds": check_timeout(raw.get("timeout_seconds", 15.0)),
+        }
+    except GbrainConfigError as exc:
+        logger.warning("GBRAIN_TEAMS entry for team %s is invalid (%s) — ignored", team_id, exc)
+        return None
 
 
 # Process-wide handle for code without container access (agent step execution).
@@ -389,12 +638,13 @@ def get_current() -> GbrainIntegration | None:
     return _CURRENT
 
 
-async def resolve_brain_client(container: Any) -> Any:
-    """The gbrain client of *container*: from its integration when it has one,
-    else its static ``brain_client`` (tests, embedders)."""
+async def resolve_brain_client(container: Any, team_id: str | None = None) -> Any:
+    """The gbrain client of *container* for a workflow of *team_id*: from its
+    integration when it has one (the team's brain, else the global one), else
+    its static ``brain_client`` (tests, embedders)."""
     integ = getattr(container, "brain", None)
     if isinstance(integ, GbrainIntegration):
-        return await integ.client()
+        return await (await integ.resolve(team_id)).client()
     return getattr(container, "brain_client", None)
 
 

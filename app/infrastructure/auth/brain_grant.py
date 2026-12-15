@@ -51,6 +51,10 @@ class BrainGrant(BaseModel):
     run_id: str = ""
     agent_id: str = ""
     workflow_id: str = ""
+    # The workflow's team: /mcp/brain uses that team's brain when it has one
+    # (app.infrastructure.brain.integration). Empty, also in grants minted
+    # before the field existed: the global brain.
+    team_id: str = ""
     access: Literal["read", "write"] = "read"
     # Extra slug prefixes (``a/b/`` form) a ``write`` grant may write under
     # verbatim, besides GBRAIN_WRITE_NAMESPACE: the workflow's

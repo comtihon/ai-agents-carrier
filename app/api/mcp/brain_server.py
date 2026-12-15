@@ -178,17 +178,31 @@ def provenance(grant: BrainGrant) -> str:
 # Server
 # ---------------------------------------------------------------------------
 
+def _accepts_argument(fn: Callable[..., Any]) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) for p in params
+    )
+
+
 def build_brain_mcp(
     container_getter: Callable[[], Any],
     *,
-    write_namespace: "str | Callable[[], Awaitable[str]]" = "carrier",
+    write_namespace: "str | Callable[..., Awaitable[str]]" = "carrier",
     allowed_hosts: list[str] | None = None,
 ) -> ScopedBrainMCP:
     """Create the stateless brain MCP server with its seven curated tools.
 
     *write_namespace* is a fixed namespace or an async getter of the current
     one (the app passes the gbrain integration's, which the UI can change at
-    runtime); with a getter the tool descriptions name it generically.
+    runtime); with a getter the tool descriptions name it generically. A getter
+    that takes an argument is passed the grant's team id, whose brain (and so
+    namespace) may differ from the global one.
     """
     if callable(write_namespace):
         ns_label = "the carrier's write namespace (named in your instructions)"
@@ -206,17 +220,24 @@ def build_brain_mcp(
         transport_security=_transport_security(allowed_hosts),
     )
 
+    def _team_id() -> str | None:
+        grant = _GRANT.get()
+        return (grant.team_id or None) if grant is not None else None
+
     async def _client():
         from app.infrastructure.brain.integration import resolve_brain_client
 
-        client = await resolve_brain_client(container_getter())
+        # The brain of the workflow's team (named by the grant), else the global one.
+        client = await resolve_brain_client(container_getter(), _team_id())
         if client is None:
             raise ToolError("Shared memory is not configured on this backend")
         return client
 
+    takes_team = callable(write_namespace) and _accepts_argument(write_namespace)
+
     async def _namespace() -> str:
         if callable(write_namespace):
-            return await write_namespace()
+            return await (write_namespace(_team_id()) if takes_team else write_namespace())
         return write_namespace
 
     def _grant() -> BrainGrant:

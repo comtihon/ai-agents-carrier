@@ -44,6 +44,8 @@ API at `http://localhost:8000`. Health check: `GET /health`.
 | `OAUTH_JWKS_URL` | — | JWKS endpoint for token validation |
 | `OAUTH_ISSUER` | — | Expected token issuer; also where the userinfo endpoint is derived from |
 | `OAUTH_AUDIENCE` | — | Expected audience, or several comma-separated (a token passes with any one); audience is not verified when unset |
+| `OAUTH_USERINFO_URL` | `<OAUTH_ISSUER>/oidc/v1/userinfo` | The identity provider's userinfo endpoint (opaque tokens; `OAUTH_USERINFO_CLAIMS`). Pocket ID: `<issuer>/api/oidc/userinfo` |
+| `OAUTH_USERINFO_CLAIMS` | `false` | Add the userinfo claims a validated JWT lacks (groups, email, name) for providers whose access tokens carry none (Pocket ID). Never replaces a token claim; cached per token for 5 minutes; a failed call leaves the token's own claims |
 | `AUTH_ENFORCE_PERMISSIONS` | `false` | Enforce the role→permission model. Off = every authenticated caller has full access, and denials are only reported (see [Role-based permissions](#role-based-permissions)) |
 | `AUTH_PROJECT_ID` | — | Identity-provider project whose roles claim is read (machine tokens carry `urn:zitadel:iam:org:project:<id>:roles`) |
 | `AUTH_ACCESS_ROLES` | `[]` | Roles allowed to reach the API at all. Allow-list: an unlisted role is denied |
@@ -1243,6 +1245,10 @@ GET    /api/v1/integrations/sentry            effective Sentry settings, their s
 PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
 DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)
 GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
+GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
+GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
+PUT    /api/v1/integrations/gbrain/teams/{id} store a team's UI override (super admin)
+DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS entry, else the global brain, applies (super admin)
 PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
 DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
 
@@ -1569,6 +1575,28 @@ for 30 s, and never reveals the URL or key. `/health` is unchanged.
 | `GBRAIN_TIMEOUT_SECONDS` | `15` | per-call timeout |
 | `BRAIN_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs `/mcp/brain` grants; secret |
 | `BRAIN_GRANT_TTL_SECONDS` | `86400` | grant lifetime (= revocation window) |
+
+**Team brains.** A team can have a gbrain of its own — typically a separate
+gbrain *source* reached with a token whose write source is that team's (a
+gbrain grant reads several sources but writes one). A workflow's agents use
+its team's brain when the team has one, else the brain above: the per-run
+grant carries the workflow's team, so `/mcp/brain` calls the same brain the
+agent was told about. A team's brain is configured like the global one —
+its UI override (Administration → gbrain → team), else its entry in
+`GBRAIN_TEAMS` — and a team with neither uses the global brain.
+`GET /api/v1/integrations/gbrain/brains` lists the configured brains a caller
+can reach (a super admin: all; anyone else: the global one and their team's)
+with their status; carrier-bridge shows them as one brain icon (green: all
+ok, half red: some down, red: all down).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GBRAIN_TEAMS` | `{}` | JSON object keyed by team id or exact team name, each `{"url", "api_key", "tool_prefix", "write_namespace", "timeout_seconds"}` like `GBRAIN_*` (`url` required); secret, never forwarded to agents |
+
+```bash
+GBRAIN_TEAMS='{"Personal": {"url": "http://gbrain:3131/mcp", "api_key": "<token writing source default>"},
+               "SupplyCommander": {"url": "http://gbrain:3131/mcp", "api_key": "<token writing source game>"}}'
+```
 
 Agent callback grants (see *Agent identity* below):
 

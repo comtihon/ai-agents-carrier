@@ -2006,6 +2006,7 @@ class YamlGraphRunner:
                     workflow_id=graph_id,
                     workflow_brain_access=brain_access,
                     workflow_brain_write_prefixes=brain_write_prefixes,
+                    workflow_team_id=self.team_id,
                 )
             except Exception as _step_exc:
                 from app.steps.agent_executor import MetaLLMRejectionError
