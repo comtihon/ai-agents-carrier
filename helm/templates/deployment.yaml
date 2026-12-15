@@ -36,7 +36,7 @@ spec:
           ports:
             - containerPort: 8000
               name: http
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url }}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey }}
           envFrom:
             - configMapRef:
                 name: {{ include "ai-agents-carrier.fullname" . }}-config

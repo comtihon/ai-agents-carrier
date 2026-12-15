@@ -121,8 +121,12 @@ class GbrainClient:
         *,
         tool_prefix: str = "",
         timeout_seconds: float = 15.0,
+        transport: Any = None,
     ) -> None:
         self._url = url.strip()
+        # An httpx transport for every request, e.g. the egress-guarded one a
+        # URL configured in the UI must go through. ``None``: plain httpx.
+        self._http_transport = transport
         self._api_key = (api_key or "").strip() or None
         self._prefix = tool_prefix or ""
         self._timeout = float(timeout_seconds)
@@ -153,6 +157,9 @@ class GbrainClient:
         except ImportError:  # mcp < 1.24
             from mcp.client.streamable_http import streamablehttp_client
 
+            if self._http_transport is not None:
+                raise GbrainError("this gbrain URL needs mcp >= 1.24 (egress-guarded transport)")
+
             return streamablehttp_client(
                 self._url, headers=self._headers(), timeout=self._timeout
             )
@@ -164,6 +171,7 @@ class GbrainClient:
             headers=self._headers(),
             timeout=httpx.Timeout(self._timeout),
             follow_redirects=True,
+            transport=self._http_transport,
         )
         return _closing(streamable_http_client(self._url, http_client=http_client), http_client)
 

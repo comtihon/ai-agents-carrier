@@ -287,6 +287,16 @@ def register_management_tools(
                 pubsub_publish (publish one message: topic, optional project_id,
                 data dict|string, attributes, output_key -> {message_id, topic};
                 topic must match PUBSUB_PUBLISH_ALLOWED_TOPICS),
+                sentry_trigger (Sentry webhook trigger, only when Sentry is
+                configured: actions [created|unresolved|resolved|assigned|
+                ignored|triggered], projects, levels, dedup_window_seconds,
+                output_key default sentry_issue -> {issue_id, short_id, title,
+                culprit, level, project, permalink, action, ...}),
+                sentry (one Sentry operation on issue_id, default
+                {sentry_issue.issue_id}: operation get_issue | get_latest_event
+                | update_status (status resolved|resolvedInNextRelease|
+                unresolved|ignored) | assign (assignee) | comment (text) |
+                link_pr (pr_url, optional text, optional status)),
                 langgraph-agent, claude-agent (optional `runtime` = where this
                 use runs: {kind: default|local|docker|k8s|runner|pool,
                 runner_id, acp_agent, pool_id}; optional `addons` = addons for

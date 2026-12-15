@@ -157,6 +157,11 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
         if step.get("type") == "pubsub":
             fields["trigger_payload"] = Any  # type: ignore[assignment]
             fields["trigger_info"] = Any  # type: ignore[assignment]
+        # sentry trigger: the normalized issue and the delivery metadata
+        if step.get("type") == "sentry_trigger":
+            fields["trigger_payload"] = Any  # type: ignore[assignment]
+            fields["trigger_info"] = Any  # type: ignore[assignment]
+            fields[step.get("output_key") or "sentry_issue"] = Any  # type: ignore[assignment]
         # human_approval with a custom output_key writes the bool result there
         if step.get("type") == "human_approval" and "output_key" in step:
             fields[step["output_key"]] = Any  # type: ignore[assignment]
@@ -1334,6 +1339,9 @@ class YamlGraphRunner:
         # Injected post-construction for `data_source` steps (optional)
         self._data_source_backend: Any = None
         self._data_source_executor: Any = None
+        # Sentry integration (app.infrastructure.sentry.integration), injected
+        # by the container; `sentry` steps fail with a clear error without it.
+        self._sentry: Any = None
         # Injected post-construction: reads back a data source result the
         # executor spilled to disk because it was too large for state (see
         # app.infrastructure.datasources.datastream).  Optional — without it a
@@ -1596,6 +1604,10 @@ class YamlGraphRunner:
             fn = self._http_trigger_node(step)
         elif t == "pubsub":
             fn = self._pubsub_trigger_node(step)
+        elif t == "sentry_trigger":
+            fn = self._sentry_trigger_node(step)
+        elif t == "sentry":
+            fn = self._sentry_node(step)
         elif t == "http_call":
             fn = self._http_call_node(step)
         elif t == "pubsub_publish":
@@ -1629,7 +1641,7 @@ class YamlGraphRunner:
         wrapped = self._wrap_with_when(step, wrapped)
         return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
 
-    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
+    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
     # join handles __failed_step__ itself via failure_policy; all others must abort when
     # a previous step has already written the sentinel into state.
     _NO_FAIL_GUARD_TYPES: frozenset = frozenset({"join", "proceed_or"})
@@ -2494,6 +2506,98 @@ class YamlGraphRunner:
             if payload and not state.get("request"):
                 updates["request"] = json.dumps(payload) if isinstance(payload, dict) else str(payload)
             return updates
+
+        return node
+
+    def _sentry_trigger_node(self, step: dict[str, Any]):
+        """Pass-through node for Sentry-triggered runs.
+
+        ``POST /api/v1/sentry/webhook`` seeds ``trigger_payload`` with the
+        normalized issue (app.infrastructure.sentry.trigger.normalize) and
+        ``trigger_info`` with the delivery metadata; this node republishes the
+        issue under ``output_key`` (default ``sentry_issue``). A run started by
+        hand sees an empty issue, so the workflow stays testable from the UI.
+        """
+        graph_id = self.id
+        output_key = step.get("output_key") or "sentry_issue"
+
+        async def node(state: dict) -> dict:
+            payload = state.get("trigger_payload") or {}
+            logger.info(
+                "[%s] step '%s' running (sentry trigger, issue %s)",
+                graph_id, step["id"], (payload or {}).get("issue_id", "-"),
+            )
+            updates: dict[str, Any] = {output_key: payload}
+            if payload and not state.get("request"):
+                updates["request"] = json.dumps(payload)
+            return updates
+
+        return node
+
+    def _sentry_node(self, step: dict[str, Any]):
+        """One Sentry operation on one issue, with the integration's credentials.
+
+        ``operation``: ``get_issue`` | ``get_latest_event`` | ``update_status``
+        (``status``: resolved | resolvedInNextRelease | unresolved | ignored) |
+        ``assign`` (``assignee``: username/email, ``user:<id>``, ``team:<id>``,
+        empty unassigns) | ``comment`` (``text``) | ``link_pr`` (``pr_url``,
+        optional ``text``; comments the PR link on the issue and, with
+        ``status``, also sets that status).
+
+        ``issue_id`` defaults to ``{sentry_issue.issue_id}``. Every string
+        field is a ``{key}`` template. The result lands under ``output_key``
+        (default the step id) as ``{ok, operation, issue_id, result}``; a
+        Sentry error fails the step unless ``ignore_errors`` is set, which
+        stores ``{ok: false, error}`` instead.
+        """
+        from app.infrastructure.sentry.client import ISSUE_STATUSES, SentryError
+
+        graph_id = self.id
+        operation = str(step.get("operation") or "get_issue")
+        known = ("get_issue", "get_latest_event", "update_status", "assign", "comment", "link_pr")
+        if operation not in known:
+            raise ValueError(
+                f"Step '{step['id']}' in graph '{graph_id}': unknown sentry operation "
+                f"'{operation}' (one of {', '.join(known)})"
+            )
+
+        async def node(state: dict) -> dict:
+            step_id = step["id"]
+            output_key = step.get("output_key") or step_id
+            issue_id = self._render(str(step.get("issue_id") or "{sentry_issue.issue_id}"), state).strip()
+            logger.info("[%s] step '%s' running (sentry %s, issue %s)", graph_id, step_id, operation, issue_id or "-")
+            try:
+                if self._sentry is None:
+                    raise SentryError("Sentry is not configured on this carrier")
+                client = await self._sentry.client()
+                if operation == "get_issue":
+                    result = await client.get_issue(issue_id)
+                elif operation == "get_latest_event":
+                    result = await client.get_latest_event(issue_id)
+                elif operation == "update_status":
+                    status = self._render(str(step.get("status") or ""), state).strip()
+                    result = await client.set_status(issue_id, status)
+                elif operation == "assign":
+                    result = await client.assign(issue_id, self._render(str(step.get("assignee") or ""), state).strip())
+                elif operation == "comment":
+                    result = await client.comment(issue_id, self._render(str(step.get("text") or ""), state))
+                else:  # link_pr
+                    pr_url = self._render(str(step.get("pr_url") or ""), state).strip()
+                    if not pr_url.startswith(("https://", "http://")):
+                        raise SentryError(f"link_pr needs an http(s) pr_url, got {pr_url[:80]!r}")
+                    text = self._render(str(step.get("text") or ""), state).strip()
+                    body = f"{text}\n\n{pr_url}" if text else f"Fix proposed in {pr_url}"
+                    result = {"comment": await client.comment(issue_id, body)}
+                    status = self._render(str(step.get("status") or ""), state).strip()
+                    if status:
+                        if status not in ISSUE_STATUSES:
+                            raise SentryError(f"unknown Sentry issue status {status!r}")
+                        result["issue"] = await client.set_status(issue_id, status)
+            except SentryError as exc:
+                if step.get("ignore_errors"):
+                    return {output_key: {"ok": False, "operation": operation, "issue_id": issue_id, "error": str(exc)}}
+                raise ValueError(f"sentry {operation} failed: {exc}") from exc
+            return {output_key: {"ok": True, "operation": operation, "issue_id": issue_id, "result": result}}
 
         return node
 

@@ -36,7 +36,7 @@ caller — nothing inside the backend uses this endpoint — so *no grant* means
 # to evaluate — stringified annotations would reference a closure variable.
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar, Token
 from typing import Annotated, Any
 
@@ -181,27 +181,43 @@ def provenance(grant: BrainGrant) -> str:
 def build_brain_mcp(
     container_getter: Callable[[], Any],
     *,
-    write_namespace: str = "carrier",
+    write_namespace: "str | Callable[[], Awaitable[str]]" = "carrier",
     allowed_hosts: list[str] | None = None,
 ) -> ScopedBrainMCP:
-    """Create the stateless brain MCP server with its seven curated tools."""
+    """Create the stateless brain MCP server with its seven curated tools.
+
+    *write_namespace* is a fixed namespace or an async getter of the current
+    one (the app passes the gbrain integration's, which the UI can change at
+    runtime); with a getter the tool descriptions name it generically.
+    """
+    if callable(write_namespace):
+        ns_label = "the carrier's write namespace (named in your instructions)"
+    else:
+        ns_label = f"the '{write_namespace}/' namespace"
     mcp = ScopedBrainMCP(
         "brain",
         instructions=(
             "Shared company memory (gbrain). Search and read what the company "
-            "knows; when granted write access, record new knowledge under the "
-            f"'{write_namespace}/' namespace."
+            "knows; when granted write access, record new knowledge under "
+            f"{ns_label}."
         ),
         stateless_http=True,
         streamable_http_path=STREAMABLE_HTTP_PATH,
         transport_security=_transport_security(allowed_hosts),
     )
 
-    def _client():
-        client = getattr(container_getter(), "brain_client", None)
+    async def _client():
+        from app.infrastructure.brain.integration import resolve_brain_client
+
+        client = await resolve_brain_client(container_getter())
         if client is None:
             raise ToolError("Shared memory is not configured on this backend")
         return client
+
+    async def _namespace() -> str:
+        if callable(write_namespace):
+            return await write_namespace()
+        return write_namespace
 
     def _grant() -> BrainGrant:
         # ScopedBrainMCP.call_tool already refused a missing grant; this is
@@ -215,7 +231,8 @@ def build_brain_mcp(
         from app.infrastructure.brain.gbrain_client import GbrainError
 
         try:
-            return await _client().call_tool(name, args)
+            client = await _client()
+            return await client.call_tool(name, args)
         except GbrainError as exc:
             raise ToolError(str(exc)) from None
 
@@ -277,7 +294,7 @@ def build_brain_mcp(
     @mcp.tool(name="brain_put_page")
     async def brain_put_page(
         slug: Annotated[str, Field(description=(
-            f"Page slug; it is stored under '{write_namespace}/' (prefixed when "
+            f"Page slug; it is stored under {ns_label} (prefixed when "
             "missing), unless it starts with one of the extra write prefixes "
             "this run was granted (see your instructions): then it is stored "
             "at exactly this slug"
@@ -303,7 +320,7 @@ def build_brain_mcp(
         else:
             allowed_now = []
         final_slug, matched = resolve_write_slug(
-            slug, write_namespace, grant.write_prefixes, allowed_now,
+            slug, await _namespace(), grant.write_prefixes, allowed_now,
         )
         if grant.write_prefixes and matched is None:
             stale = [

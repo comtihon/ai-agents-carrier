@@ -1,4 +1,4 @@
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sandbox).namespace (.Values.agentIdentity).enabled }}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey (.Values.sandbox).namespace (.Values.agentIdentity).enabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -29,6 +29,21 @@ data:
   GBRAIN_TIMEOUT_SECONDS: {{ .timeoutSeconds | quote }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- with .Values.sentry }}
+{{- if .org }}
+  SENTRY_URL: {{ default "https://sentry.io" .url | quote }}
+  SENTRY_ORG: {{ .org | quote }}
+{{- if .dedupWindowSeconds }}
+  SENTRY_DEDUP_WINDOW_SECONDS: {{ .dedupWindowSeconds | quote }}
+{{- end }}
+{{- end }}
+{{- if .kmsKey }}
+  SENTRY_SECRET_KMS_KEY: {{ .kmsKey | quote }}
+{{- end }}
+{{- end }}
+{{- with (.Values.integrations).kmsKey }}
+  INTEGRATION_SECRET_KMS_KEY: {{ . | quote }}
 {{- end }}
 {{- if .Values.llmIntegrations }}
   LLM_INTEGRATIONS: |

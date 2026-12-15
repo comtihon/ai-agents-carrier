@@ -166,11 +166,24 @@ auth:
 #     name: langgraph-backend-secrets
 #     key: BRAIN_GRANT_SIGNING_KEY
 #     optional: true
+#   SENTRY_AUTH_TOKEN:              # see `sentry` below
+#     name: langgraph-backend-secrets
+#     key: SENTRY_AUTH_TOKEN
+#     optional: true
+#   SENTRY_CLIENT_SECRET:
+#     name: langgraph-backend-secrets
+#     key: SENTRY_CLIENT_SECRET
+#     optional: true
 secrets: {}
 
 # Shared company memory (gbrain, README "Shared memory (gbrain)"). An empty
-# `url` turns the feature off entirely: nothing is rendered, /mcp/brain is not
-# mounted, agents get no brain tools, /health/brain says "not_configured".
+# `url` leaves it to the UI: until a super admin configures it there
+# (Administration → gbrain), /mcp/brain answers 404, agents get no brain tools
+# and /health/brain says "not_configured". Settings saved in the UI override
+# these (the UI shows them, never the API key); removing them there reverts to
+# these. An http URL entered in the UI must be in EGRESS_ALLOWED_INTERNAL_HOSTS
+# (e.g. gbrain.gbrain.svc.cluster.local); any other must be https. The grant
+# signing key and GBRAIN_WRITE_PREFIXES_ALLOWED stay deployment-only.
 # Rendered into the app ConfigMap as GBRAIN_URL / GBRAIN_TOOL_PREFIX /
 # GBRAIN_WRITE_NAMESPACE (/ GBRAIN_TIMEOUT_SECONDS). The credentials go in
 # `secrets` above: GBRAIN_API_KEY (a gbrain bearer, minted with
@@ -194,6 +207,41 @@ gbrain:
   toolPrefix: ""
   writeNamespace: carrier
   timeoutSeconds: ""
+
+# Sentry integration (README "Sentry integration"): the `sentry_trigger` and
+# `sentry` workflow steps. Configure it here and/or in carrier-bridge
+# (Administration → Sentry): the UI shows these settings (never the secrets);
+# settings saved there override them, and removing those reverts to these.
+# Overriding needs the secrets entered again: deployment secrets are never
+# copied into the database. `org` empty renders nothing.
+# The credentials come from a Sentry *internal integration* (Settings →
+# Developer Settings → Custom Integrations → Internal Integration), not from a
+# DSN — a DSN can only send events:
+#   SENTRY_AUTH_TOKEN     its token (scopes event:read, event:write, project:read, org:read)
+#   SENTRY_CLIENT_SECRET  its client secret (verifies Sentry-Hook-Signature)
+# and its webhook URL is <BASE_URL>/api/v1/sentry/webhook (subscribe to "issue";
+# alert rules may also send to it as "event_alert").
+# `kmsKey` (projects/*/locations/*/keyRings/*/cryptoKeys/*) lets the UI store
+# typed-in Sentry credentials KMS-encrypted (falls back to
+# `integrations.kmsKey`, then DATASOURCE_SECRET_KMS_KEY); without any the UI
+# accepts only Secret Manager references.
+# Example:
+#   sentry:
+#     url: https://de.sentry.io
+#     org: acme
+sentry:
+  url: ""
+  org: ""
+  dedupWindowSeconds: ""
+  kmsKey: ""
+
+# Integrations configurable in the UI (Sentry, gbrain): `kmsKey` is the Cloud
+# KMS key (projects/*/locations/*/keyRings/*/cryptoKeys/*) a secret typed into
+# the UI is encrypted with (INTEGRATION_SECRET_KMS_KEY; falls back to
+# DATASOURCE_SECRET_KMS_KEY). The backend's service account needs
+# roles/cloudkms.cryptoKeyEncrypterDecrypter on it.
+integrations:
+  kmsKey: ""
 
 # LLM provider integrations. Free-form list — any entry that exposes an
 # OpenAI / LiteLLM-compatible HTTP endpoint can be added without code changes.
