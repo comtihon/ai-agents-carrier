@@ -9,7 +9,7 @@ event does: start a carrier workflow, or the built-in **auto-merge**.
 
 It is the same App carrier may already use for the GitHub MCP server and
 `{"github_app": true}` agent tokens (`GITHUB_APP_ID`,
-`GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* below):
+`GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* in [MCP integrations](mcp-integrations.md)):
 `app.infrastructure.integrations.github_app` mints the tokens for both.
 
 ## Create the GitHub App (once, by a GitHub org owner)
@@ -143,7 +143,7 @@ steps:
 ## Settings
 
 Settings saved in the UI override the deployment's, exactly as for Sentry
-(*Integration settings: deployment vs UI* above): secrets are KMS ciphertext
+(*Integration settings: deployment vs UI* in [Configuration](configuration.md)): secrets are KMS ciphertext
 (`GITHUB_SECRET_KMS_KEY`, else `INTEGRATION_SECRET_KMS_KEY`, else
 `DATASOURCE_SECRET_KMS_KEY`) bound to the field and the API host, or Secret
 Manager references bound to that host; no API response carries one; decrypted
@@ -165,6 +165,6 @@ when the credentials override is removed.
 | `GITHUB_DELIVERY_DEDUP_SECONDS` | `259200` | how long a delivery GUID is remembered |
 | `GITHUB_DEDUP_WINDOW_SECONDS` | `3600` | default per-rule run dedup window; 0 = off |
 | `GITHUB_TIMEOUT_SECONDS` | `15` | per-call timeout |
-| `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup&status=…`) |
+| `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup-installed`, `-updated`, `-requested` or `-error`; a refusal's reason is logged) |
 
 ---

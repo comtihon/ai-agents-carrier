@@ -15,8 +15,6 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
-from urllib.parse import urlencode
-
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
@@ -114,10 +112,13 @@ async def github_install_url(container: ApplicationContainer = Depends(get_conta
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-def _ui_redirect(container: ApplicationContainer, **params: str) -> RedirectResponse:
+def _ui_redirect(container: ApplicationContainer, status: str) -> RedirectResponse:
+    """Back to the UI at ``#github-setup-<status>``: a plain fragment, which
+    the UI keeps across a login round trip (no query, no details: the UI
+    reloads the installations, the refusal reason is in carrier's log)."""
     s = container.settings
     ui = (s.ui_base_url or s.base_url or "").rstrip("/")
-    return RedirectResponse(f"{ui}/#{SETUP_HASH}&{urlencode(params)}", status_code=302)
+    return RedirectResponse(f"{ui}/#{SETUP_HASH}-{status}", status_code=302)
 
 
 @router.get(SETUP_PATH)
@@ -139,9 +140,8 @@ async def github_setup_callback(
         )
     except (IntegrationConfigError, GitHubApiError) as exc:
         logger.warning("GitHub setup callback refused: %s", exc)
-        return _ui_redirect(container, status="error", error=str(exc)[:200])
-    inst = result.get("installation")
-    return _ui_redirect(container, status=result["status"], account=inst.account if inst else "")
+        return _ui_redirect(container, "error")
+    return _ui_redirect(container, result["status"])
 
 
 @router.get(f"{BASE_PATH}/installations")

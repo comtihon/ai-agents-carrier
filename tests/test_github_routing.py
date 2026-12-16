@@ -396,8 +396,9 @@ async def test_setup_callback_route_redirects_to_the_ui():
         state = url.split("state=", 1)[1]
         ok = await c.get(f"/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state={state}")
         bad = await c.get("/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state=forged.sig")
-    assert ok.status_code == 302 and ok.headers["location"] == "https://ui.example.com/#github-setup&status=updated&account=acme"  # 42 was connected already
-    assert bad.status_code == 302 and "status=error" in bad.headers["location"]
+    # 42 was connected already, so "updated".
+    assert ok.status_code == 302 and ok.headers["location"] == "https://ui.example.com/#github-setup-updated"
+    assert bad.status_code == 302 and bad.headers["location"] == "https://ui.example.com/#github-setup-error"
 
 
 async def test_settings_routes_never_return_secrets():
