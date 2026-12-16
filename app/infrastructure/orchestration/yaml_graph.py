@@ -162,6 +162,11 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
             fields["trigger_payload"] = Any  # type: ignore[assignment]
             fields["trigger_info"] = Any  # type: ignore[assignment]
             fields[step.get("output_key") or "sentry_issue"] = Any  # type: ignore[assignment]
+        # github trigger: the routed event subject and the delivery metadata
+        if step.get("type") == "github_trigger":
+            fields["trigger_payload"] = Any  # type: ignore[assignment]
+            fields["trigger_info"] = Any  # type: ignore[assignment]
+            fields[step.get("output_key") or "github_event"] = Any  # type: ignore[assignment]
         # human_approval with a custom output_key writes the bool result there
         if step.get("type") == "human_approval" and "output_key" in step:
             fields[step["output_key"]] = Any  # type: ignore[assignment]
@@ -1606,6 +1611,8 @@ class YamlGraphRunner:
             fn = self._pubsub_trigger_node(step)
         elif t == "sentry_trigger":
             fn = self._sentry_trigger_node(step)
+        elif t == "github_trigger":
+            fn = self._github_trigger_node(step)
         elif t == "sentry":
             fn = self._sentry_node(step)
         elif t == "http_call":
@@ -1641,7 +1648,7 @@ class YamlGraphRunner:
         wrapped = self._wrap_with_when(step, wrapped)
         return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
 
-    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
+    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "github_trigger", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
     # join handles __failed_step__ itself via failure_policy; all others must abort when
     # a previous step has already written the sentinel into state.
     _NO_FAIL_GUARD_TYPES: frozenset = frozenset({"join", "proceed_or"})
@@ -2519,14 +2526,27 @@ class YamlGraphRunner:
         issue under ``output_key`` (default ``sentry_issue``). A run started by
         hand sees an empty issue, so the workflow stays testable from the UI.
         """
+        return self._event_trigger_node(step, "sentry_issue", "sentry", "issue_id")
+
+    def _github_trigger_node(self, step: dict[str, Any]):
+        """Pass-through node for runs a GitHub routing rule started.
+
+        The rule (app.application.github_events) seeds ``trigger_payload``
+        with the event subject (app.infrastructure.github.events) and
+        ``trigger_info`` with the delivery and rule; this node republishes the
+        subject under ``output_key`` (default ``github_event``).
+        """
+        return self._event_trigger_node(step, "github_event", "github", "repo")
+
+    def _event_trigger_node(self, step: dict[str, Any], default_key: str, source: str, ident: str):
         graph_id = self.id
-        output_key = step.get("output_key") or "sentry_issue"
+        output_key = step.get("output_key") or default_key
 
         async def node(state: dict) -> dict:
             payload = state.get("trigger_payload") or {}
             logger.info(
-                "[%s] step '%s' running (sentry trigger, issue %s)",
-                graph_id, step["id"], (payload or {}).get("issue_id", "-"),
+                "[%s] step '%s' running (%s trigger, %s %s)",
+                graph_id, step["id"], source, ident, (payload or {}).get(ident, "-"),
             )
             updates: dict[str, Any] = {output_key: payload}
             if payload and not state.get("request"):

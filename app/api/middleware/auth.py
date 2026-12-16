@@ -40,9 +40,16 @@ logger = logging.getLogger(__name__)
 # /api/v1/sentry/webhook is called by Sentry, which holds no user token; it is
 # authenticated by the Sentry-Hook-Signature HMAC instead
 # (app.api.routes.integrations.receive_sentry_webhook).
+# /api/v1/integrations/github/events is called by GitHub, authenticated by the
+# X-Hub-Signature-256 HMAC (app.api.routes.github.receive_github_event).
+# /api/v1/integrations/github/setup is GitHub's browser redirect after an
+# install, which carries no bearer token: the signed single-use state it
+# echoes back authenticates it (app.api.routes.github.github_setup_callback).
 _UNPROTECTED_PATHS = {
     "/health", "/ready", "/health/brain", "/health/sentry", "/mcp/management", "/mcp/brain",
     "/api/v1/sentry/webhook",
+    "/api/v1/integrations/github/events",
+    "/api/v1/integrations/github/setup",
 }
 
 # Prefixes exempt for every method, because each already authenticates itself by

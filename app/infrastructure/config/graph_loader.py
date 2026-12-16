@@ -29,6 +29,7 @@ _STEP_TYPE_MAP: dict[str, str] = {
     "http": "http",
     "pubsub": "pubsub",
     "sentry_trigger": "sentry_trigger",
+    "github_trigger": "github_trigger",
     "sentry": "sentry",
     "langgraph-agent": "agent",
     "claude-agent": "agent",

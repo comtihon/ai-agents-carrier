@@ -70,6 +70,7 @@ from app.api.routes.runners import router as runners_router
 from app.api.routes.runtime_pools import router as runtime_pools_router
 from app.api.routes.webhooks import router as webhooks_router
 from app.api.routes.integrations import router as integrations_router
+from app.api.routes.github import router as github_router
 from app.api.routes.workflows import router as workflows_router
 from app.core.config import get_settings
 from app.core.container import ApplicationContainer, build_container
@@ -891,6 +892,7 @@ def create_app() -> FastAPI:
     app.include_router(chat_router, prefix=settings.api_prefix)
     app.include_router(webhooks_router, prefix=settings.api_prefix)
     app.include_router(integrations_router, prefix=settings.api_prefix)
+    app.include_router(github_router, prefix=settings.api_prefix)
     app.include_router(callbacks_router, prefix=settings.api_prefix)
     # Agent callback routes — registered after callbacks but the /runs prefix
     # means they don't conflict with the /{run_id} routes in workflows.

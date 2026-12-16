@@ -275,6 +275,12 @@ _SYSTEM_ONLY_ALIASES = {
     # every issue of the organisation, the client secret forges webhooks.
     "SENTRY_AUTH_TOKEN",
     "SENTRY_CLIENT_SECRET",
+    # GitHub integration credentials (app.infrastructure.github). The private
+    # key mints tokens for every installation of the App, the webhook secret
+    # forges GitHub events, the client secret impersonates the App in OAuth.
+    "GITHUB_APP_PRIVATE_KEY",
+    "GITHUB_APP_WEBHOOK_SECRET",
+    "GITHUB_APP_CLIENT_SECRET",
     # The backend's own access keys and signing material. Whoever holds one
     # of these controls carrier itself, so no agent, data source or step may
     # ever receive it (Nov 2026 incident hardening).
@@ -326,6 +332,9 @@ _SECRET_FIELDS: dict[str, str] = {
     "gbrain_api_key": "GBRAIN_API_KEY",
     "sentry_auth_token": "SENTRY_AUTH_TOKEN",
     "sentry_client_secret": "SENTRY_CLIENT_SECRET",
+    "github_app_private_key": "GITHUB_APP_PRIVATE_KEY",
+    "github_app_webhook_secret": "GITHUB_APP_WEBHOOK_SECRET",
+    "github_app_client_secret": "GITHUB_APP_CLIENT_SECRET",
     "brain_grant_signing_key": "BRAIN_GRANT_SIGNING_KEY",
     "callback_grant_signing_key": "CALLBACK_GRANT_SIGNING_KEY",
     "management_mcp_api_key": "MANAGEMENT_MCP_API_KEY",
@@ -524,6 +533,32 @@ class Settings(BaseSettings):
     github_app_installation_id: str | None = Field(default=None, alias="GITHUB_APP_INSTALLATION_ID")
     github_app_kms_key_version: str | None = Field(default=None, alias="GITHUB_APP_KMS_KEY_VERSION")
     github_api_url: str = Field(default="https://api.github.com", alias="GITHUB_API_URL")
+    # --- GitHub integration (app.infrastructure.github) ---
+    # The same App, connected to any number of installations through the UI
+    # (Administration -> GitHub -> Install on GitHub). Settings saved in the UI
+    # override these, like Sentry's. GITHUB_APP_ID and GITHUB_APP_KMS_KEY_VERSION
+    # above are shared; GITHUB_APP_INSTALLATION_ID stays the MCP default.
+    github_app_slug: str | None = Field(default=None, alias="GITHUB_APP_SLUG")
+    # PEM private key, when the App key is not held in KMS. Secret.
+    github_app_private_key: str | None = Field(default=None, alias="GITHUB_APP_PRIVATE_KEY")
+    # Verifies X-Hub-Signature-256 on every GitHub event. Secret. Unset: the
+    # event endpoint refuses everything.
+    github_app_webhook_secret: str | None = Field(default=None, alias="GITHUB_APP_WEBHOOK_SECRET")
+    # Optional OAuth credentials of the App: with them, the setup callback also
+    # checks that the installing user can see the installation.
+    github_app_client_id: str | None = Field(default=None, alias="GITHUB_APP_CLIENT_ID")
+    github_app_client_secret: str | None = Field(default=None, alias="GITHUB_APP_CLIENT_SECRET")
+    # Where the App's install page lives (GitHub Enterprise: https://ghe.example.com).
+    github_web_url: str = Field(default="https://github.com", alias="GITHUB_WEB_URL")
+    # KMS key for GitHub secrets typed into the UI; falls back to
+    # INTEGRATION_SECRET_KMS_KEY, then DATASOURCE_SECRET_KMS_KEY.
+    github_secret_kms_key: str | None = Field(default=None, alias="GITHUB_SECRET_KMS_KEY")
+    # A redelivered X-GitHub-Delivery within this window is acknowledged, not processed again.
+    github_delivery_dedup_seconds: int = Field(default=259200, alias="GITHUB_DELIVERY_DEDUP_SECONDS")
+    # Default window in which one routing rule starts at most one workflow run
+    # per repository, pull request (or branch) and commit. 0 disables it.
+    github_dedup_window_seconds: int = Field(default=3600, alias="GITHUB_DEDUP_WINDOW_SECONDS")
+    github_timeout_seconds: float = Field(default=15.0, alias="GITHUB_TIMEOUT_SECONDS")
 
     # --- Helm agent runtime hardening (app.runtime.k8s) ---
     # Charts (fnmatch globs over the chart reference) an agent definition may
@@ -1113,6 +1148,8 @@ class Settings(BaseSettings):
         "callback_grant_signing_key",
         "sentry_auth_token",
         "sentry_client_secret",
+        "github_app_webhook_secret",
+        "github_app_client_secret",
     )
     @classmethod
     def _strip_api_key(cls, value: str | None) -> str | None:
@@ -1545,6 +1582,14 @@ class Settings(BaseSettings):
                 if val:
                     resolved[env_name] = val
         return resolved
+
+    def github_env_configured(self) -> bool:
+        """Whether the deployment configures the GitHub integration: an App id
+        and a way to sign its JWT (KMS key version or PEM private key)."""
+        return bool(
+            (self.github_app_id or "").strip()
+            and ((self.github_app_kms_key_version or "").strip() or (self.github_app_private_key or "").strip())
+        )
 
     def github_app_configured(self) -> bool:
         """Whether the GitHub App token provider has everything it needs."""
