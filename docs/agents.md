@@ -16,7 +16,8 @@ Agents are registered persistent definitions that `langgraph-agent` / `claude-ag
 
 A **runner** is [acp-web-proxy](https://github.com/comtihon/acp-web-proxy) on a
 machine carrier cannot reach (a laptop, a VM behind NAT), offering the coding
-agents installed there (Claude Code, Codex, Gemini CLI) to carrier. Ask Claude
+agents installed there (Claude Code, Codex, Gemini CLI) to carrier, or running
+in one of its container images (below). Ask Claude
 Code *"install acp-web-proxy and connect it to https://carrier.example.com"*, or
 run:
 
@@ -38,6 +39,35 @@ step running on it survives socket drops (replay) and carrier restarts
 (re-attach). Each step runs in `<runner workspace>/<run_id>` unless the agent
 sets `agent_input.acp_cwd`. Live runner sockets are held in memory: serve
 runners from a single replica.
+
+### Claude Code and Codex in a container
+
+acp-web-proxy ships two agent images, documented in
+[acp-web-proxy docs/images.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/images.md):
+
+| Image | Dockerfile | Agent (`acp_agent`) |
+|---|---|---|
+| Claude Code via `claude-agent-acp` | [`images/claude/Dockerfile`](https://github.com/comtihon/acp-web-proxy/blob/main/images/claude/Dockerfile) | `claude` |
+| Codex via `codex-acp` | [`images/codex/Dockerfile`](https://github.com/comtihon/acp-web-proxy/blob/main/images/codex/Dockerfile) | `codex` |
+
+Use them in either of two ways:
+
+- **As a runner** (dial-out; Cloud Run, a VM, any host carrier cannot reach):
+  enroll once with `install <carrier url> --no-service --updates off`, approve
+  the number as above, then start the container with `run`. The runner's home
+  (`/var/lib/acp-web-proxy`: config, credential, device key) must survive
+  restarts — a volume, or the three files mounted as secrets.
+- **As the image of a `protocol: "acp"` agent** on the `docker` or `k8s`
+  runtime: the image's default command serves the agent at `/acp` behind the
+  `ACP_PROXY_TOKEN` carrier sets when it spawns the container.
+
+Logins are passed as environment at run time, never baked in: for Claude Code
+`CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription, from `claude setup-token`,
+valid about a year) or `ANTHROPIC_API_KEY`; for Codex `CODEX_API_KEY` /
+`OPENAI_API_KEY`, or a ChatGPT login kept in a persistent `CODEX_HOME`. A
+subscription that runs out of quota parks the step (`waiting_for_quota`) until
+the reset. A container loses its files on restart, so give such an agent the
+**s3** addon below to keep the step workspace between turns.
 
 Addons on a runner agent:
 
