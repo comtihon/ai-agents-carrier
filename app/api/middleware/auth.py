@@ -45,11 +45,15 @@ logger = logging.getLogger(__name__)
 # /api/v1/integrations/github/setup is GitHub's browser redirect after an
 # install, which carries no bearer token: the signed single-use state it
 # echoes back authenticates it (app.api.routes.github.github_setup_callback).
+# /api/v1/integrations/github/manifest/callback is GitHub's browser redirect
+# after creating the App from carrier's manifest; likewise authenticated by its
+# KMS-sealed single-use state (app.api.routes.github.github_manifest_callback).
 _UNPROTECTED_PATHS = {
     "/health", "/ready", "/health/brain", "/health/sentry", "/mcp/management", "/mcp/brain",
     "/api/v1/sentry/webhook",
     "/api/v1/integrations/github/events",
     "/api/v1/integrations/github/setup",
+    "/api/v1/integrations/github/manifest/callback",
 }
 
 # Prefixes exempt for every method, because each already authenticates itself by

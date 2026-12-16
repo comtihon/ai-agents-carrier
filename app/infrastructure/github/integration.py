@@ -15,6 +15,13 @@ Connecting an installation needs no copied token: the UI asks for
 single-use ``state``), GitHub sends the browser back to the setup URL, and
 :meth:`GitHubIntegration.complete_setup` checks the state, confirms with the
 App JWT that the installation belongs to this App, and stores it.
+
+Nor does creating the App: :meth:`GitHubIntegration.start_manifest` builds a
+GitHub App manifest (:mod:`.manifest`) from ``BASE_URL``, GitHub creates the
+App and redirects back with a code, and
+:meth:`GitHubIntegration.complete_manifest` exchanges it for the App's ID,
+slug, private key, webhook secret and OAuth credentials and stores them as
+the UI settings, secrets KMS-encrypted.
 """
 from __future__ import annotations
 
@@ -34,16 +41,20 @@ from urllib.parse import urlencode, urlparse
 from pydantic import ValidationError
 
 from app.infrastructure.github import events as ev
+from app.infrastructure.github import manifest as mf
 from app.infrastructure.github.client import (
     GitHubApiError,
     GitHubAppApi,
     GitHubAppRestApi,
     GitHubClient,
+    GitHubManifestApi,
+    GitHubManifestRestApi,
     GitHubRestClient,
 )
 from app.domain.models.github_installation import GitHubInstallation
 from app.infrastructure.github.policy import GitHubPolicy
 from app.infrastructure.integration_settings import (
+    ENC_PREFIX,
     Encryptor,
     IntegrationConfigError,
     IntegrationSecretError,
@@ -53,6 +64,7 @@ from app.infrastructure.integration_settings import (
     check_ref_binding,
     host_of,
     keep_or_replace_secrets,
+    mask,
     secret_kind,
     secret_ref_of,
 )
@@ -147,6 +159,7 @@ class GitHubIntegration:
         read_ref: RefReader | None = None,
         app_api_factory: Callable[[GitHubConfig, GitHubAppTokenProvider], GitHubAppApi] | None = None,
         client_factory: Callable[[GitHubConfig, int], GitHubClient] | None = None,
+        manifest_api_factory: Callable[[str], GitHubManifestApi] | None = None,
         oauth_checker: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -161,6 +174,7 @@ class GitHubIntegration:
         )
         self._app_api_factory = app_api_factory
         self._client_factory = client_factory
+        self._manifest_api_factory = manifest_api_factory
         self._oauth_checker = oauth_checker
         self._clock = clock
         self._config_cache: tuple[float, GitHubConfig | None] | None = None
@@ -368,6 +382,9 @@ class GitHubIntegration:
             "webhook_url": webhook_url,
             "setup_url": setup_url,
             "can_install": bool(source and plain["app_slug"] and kinds["webhook_secret"]),
+            # "Create GitHub App" (manifest flow): GitHub hands over a private
+            # key, which only a KMS key can protect at rest.
+            "can_create_app": self._store is not None and bool(self.kms_key()),
             "updated_by": (doc or {}).get("updated_by"),
             "updated_at": _iso((doc or {}).get("updated_at")),
             **(await self.status()),
@@ -477,9 +494,7 @@ class GitHubIntegration:
             raise IntegrationConfigError("set the App slug first")
         if not cfg.webhook_secret:
             raise IntegrationConfigError("set the webhook secret first: it signs the install state and every event")
-        payload = _b64u(json.dumps({
-            "n": pysecrets.token_urlsafe(16), "a": actor or "", "e": int(self._clock()) + STATE_TTL_SECONDS,
-        }, separators=(",", ":")).encode())
+        payload = _b64u(json.dumps(self._new_state(actor), separators=(",", ":")).encode())
         sig = _b64u(hmac.new(self._state_key(cfg), payload.encode("ascii"), hashlib.sha256).digest())
         return f"{cfg.web_url}/apps/{cfg.app_slug}/installations/new?{urlencode({'state': f'{payload}.{sig}'})}"
 
@@ -495,12 +510,29 @@ class GitHubIntegration:
             claims = json.loads(_unb64u(payload))
         except ValueError:
             return None
-        remaining = int(claims.get("e") or 0) - int(self._clock())
+        return claims if await self._use_state(claims) else None
+
+    def _new_state(self, actor: str | None, **extra: Any) -> dict[str, Any]:
+        """The claims of a fresh state: a nonce, the initiating admin and the
+        expiry (:data:`STATE_TTL_SECONDS`)."""
+        return {
+            "n": pysecrets.token_urlsafe(16), "a": actor or "", "e": int(self._clock()) + STATE_TTL_SECONDS, **extra,
+        }
+
+    async def _use_state(self, claims: Any) -> bool:
+        """``True`` once for an authenticated state's claims that are unexpired;
+        the nonce is claimed until it would expire anyway, so a replay fails."""
+        if not isinstance(claims, dict) or not claims.get("n"):
+            return False
+        try:
+            remaining = int(claims.get("e") or 0) - int(self._clock())
+        except (TypeError, ValueError):
+            return False
         if remaining <= 0:
-            return None
-        if self.claims is not None and not await self.claims.claim(f"state:{claims.get('n')}", remaining):
-            return None
-        return claims
+            return False
+        if self.claims is not None and not await self.claims.claim(f"state:{claims['n']}", remaining):
+            return False
+        return True
 
     async def complete_setup(
         self,
@@ -567,6 +599,143 @@ class GitHubIntegration:
         if removed:
             logger.info("GitHub installation %s removed from carrier", installation_id)
         return removed
+
+    # ── creating the App from a manifest ──────────────────────────────────
+
+    async def _app_configured(self) -> bool:
+        """Whether an App is set up, in the UI or by the deployment. Reads no
+        secret, so a broken override still counts as configured."""
+        doc = await self._store.load() if self._store is not None else None
+        return bool(doc) or self._env_configured()
+
+    async def _seal_state(self, claims: dict[str, Any], base_url: str) -> str:
+        """A manifest state: the claims KMS-encrypted (authenticated, bound to
+        this carrier's host), URL-safe. There is no App secret yet to sign
+        with, as the install state is."""
+        sealed = await self._codec.protect(
+            mf.STATE_FIELD, {"value": json.dumps(claims, separators=(",", ":"))}, base_url,
+        )
+        return _b64u(base64.b64decode(sealed["secret_enc"].removeprefix(ENC_PREFIX)))
+
+    async def _open_state(self, state: str | None, base_url: str) -> dict[str, Any] | None:
+        """The manifest state's claims if this carrier issued it, it is
+        unexpired and unused; else ``None``."""
+        if not state or len(state) > 4096:
+            return None
+        try:
+            blob = ENC_PREFIX + base64.b64encode(_unb64u(state)).decode("ascii")
+            claims = json.loads(await self._codec.reveal(mf.STATE_FIELD, {"secret_enc": blob}, base_url))
+        except (IntegrationSecretError, ValueError):
+            return None
+        if not isinstance(claims, dict) or claims.get("k") != mf.STATE_KIND:
+            return None
+        return claims if await self._use_state(claims) else None
+
+    async def start_manifest(
+        self,
+        *,
+        base_url: str,
+        events_url: str,
+        setup_url: str,
+        redirect_url: str,
+        actor: str | None,
+        org: str | None = None,
+        name: str | None = None,
+        public: bool = False,
+        replace: bool = False,
+        web_url: str | None = None,
+        api_url: str | None = None,
+    ) -> dict[str, Any]:
+        """The manifest and the GitHub page to POST it to, with a sealed,
+        single-use state bound to *actor*. Returns ``{post_url, manifest}``.
+
+        Refused when an App is configured already (unless *replace*), and
+        when no KMS key could protect the private key GitHub will hand over:
+        both are checked before the App exists on GitHub.
+        """
+        if self._store is None:
+            raise IntegrationConfigError("no settings store on this carrier", 503)
+        if not replace and await self._app_configured():
+            raise IntegrationConfigError(
+                "a GitHub App is already configured; remove it first or replace it explicitly", 409,
+            )
+        if not self.kms_key():
+            raise IntegrationConfigError(
+                "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the "
+                "App's private key could not be stored; set one, or create the App by hand"
+            )
+        if not str(base_url or "").strip():
+            raise IntegrationConfigError("BASE_URL is not set: GitHub needs carrier's public URL")
+        # GitHub Enterprise Server: the hosts the request names, else the
+        # deployment's (GITHUB_WEB_URL / GITHUB_API_URL), else github.com.
+        web = normalize_url(web_url or self._env("web_url"), DEFAULT_WEB_URL)
+        if api_url:
+            api = normalize_url(api_url, DEFAULT_API_URL)
+        elif not web_url and self._env("api_url"):
+            api = normalize_url(self._env("api_url"), DEFAULT_API_URL)
+        else:
+            api = DEFAULT_API_URL if host_of(web) == host_of(DEFAULT_WEB_URL) else f"{web}/api/v3"
+        org_login = mf.check_org(org)
+        manifest = mf.build_manifest(
+            name=mf.check_app_name(name, base_url), base_url=base_url, events_url=events_url,
+            setup_url=setup_url, redirect_url=redirect_url, public=public,
+        )
+        state = await self._seal_state(
+            self._new_state(actor, k=mf.STATE_KIND, o=org_login, r=bool(replace), w=web, u=api), base_url,
+        )
+        logger.info(
+            "GitHub App manifest flow started by %s (owner=%s, public=%s, replace=%s, host=%s)",
+            actor or "?", org_login or "personal account", bool(public), bool(replace), host_of(web),
+        )
+        return {"post_url": mf.new_app_url(web, org_login, state), "manifest": manifest}
+
+    async def complete_manifest(self, *, code: str | None, state: str | None, base_url: str) -> dict[str, Any]:
+        """Handle GitHub's redirect after it created the App from the manifest.
+
+        Checks the state, exchanges *code* (valid one hour, once) for the
+        App's credentials and stores them as the UI settings (private key,
+        webhook secret and client secret KMS-encrypted). Returns
+        ``{status: "created", app_id, app_slug}``; never a secret.
+        """
+        claims = await self._open_state(state, base_url)
+        if claims is None:
+            raise IntegrationConfigError(
+                "the Create GitHub App link expired or was not issued by this carrier; start again from carrier", 400,
+            )
+        if not claims.get("r") and await self._app_configured():
+            raise IntegrationConfigError(
+                "a GitHub App was configured meanwhile; the new App was not stored (delete it on GitHub)", 409,
+            )
+        if not code:
+            raise IntegrationConfigError("GitHub sent no manifest code", 400)
+        api_url = normalize_url(claims.get("u"), DEFAULT_API_URL)
+        web_url = normalize_url(claims.get("w"), DEFAULT_WEB_URL)
+        api = (
+            self._manifest_api_factory(api_url) if self._manifest_api_factory is not None
+            else GitHubManifestRestApi(api_url, float(getattr(self._settings, "github_timeout_seconds", 15.0)))
+        )
+        try:
+            app = await api.convert_manifest(code)
+        except GitHubApiError as exc:
+            raise IntegrationConfigError(str(exc), 502) from exc
+        secrets = {"private_key": app.get("pem"), "webhook_secret": app.get("webhook_secret"),
+                   "client_secret": app.get("client_secret")}
+        for value in secrets.values():
+            mask(str(value or ""))
+        if not (app.get("id") and app.get("slug") and secrets["private_key"] and secrets["webhook_secret"]):
+            raise IntegrationConfigError("GitHub's answer lacks the App's ID, slug, key or webhook secret", 502)
+        actor = str(claims.get("a") or "") or None
+        await self.save({
+            "app_id": str(app["id"]), "app_slug": str(app["slug"]), "client_id": str(app.get("client_id") or ""),
+            "api_url": api_url, "web_url": web_url, "kms_key_version": "",
+            **{f: {"value": str(v)} for f, v in secrets.items() if v},
+        }, actor=actor)
+        owner = (app.get("owner") or {}).get("login") if isinstance(app.get("owner"), dict) else None
+        logger.info(
+            "GitHub App %s (id %s, owner %s) created from the manifest by %s",
+            app["slug"], app["id"], owner or "?", actor or "?",
+        )
+        return {"status": "created", "app_id": str(app["id"]), "app_slug": str(app["slug"])}
 
     # ── keeping installations in sync with webhooks ───────────────────────
 
