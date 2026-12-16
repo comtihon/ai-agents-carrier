@@ -343,12 +343,25 @@ def test_a_get_of_run_data_requires_the_same_permission_as_reading_a_run():
     assert permission_for_method("GET") is Permission.READ
 
 
-def test_the_router_is_mounted_under_the_api_prefix():
-    """Mounted at the bare root the frontend would 404 on every download."""
-    app = create_app()
-    paths = {r.path for r in app.routes}
-    assert "/api/v1/runs/{run_id}/data" in paths
-    assert "/api/v1/runs/{run_id}/data/{artifact_id}" in paths
+async def test_the_router_is_mounted_under_the_api_prefix(client):
+    """Mounted at the bare root the frontend would 404 on every download.
+
+    Asserted through requests, not by walking ``app.routes``: since FastAPI
+    0.137 included routers stay nested there, so that list is an internal tree.
+    """
+    c, container = client
+    artifact = await _record(container)
+
+    manifest = await c.get(f"{_RUNS}/run_abc/data")
+    download = await c.get(f"{_RUNS}/run_abc/data/{artifact.id}")
+    assert manifest.status_code == 200, manifest.text
+    assert download.status_code == 200, download.text
+
+    # Nothing answers at the bare root: Starlette's own 404, not the
+    # endpoint's "no such run / download" one.
+    bare = await c.get("/v1/runs/run_abc/data")
+    assert bare.status_code == 404
+    assert bare.json() == {"detail": "Not Found"}
 
 
 # ---------------------------------------------------------------------------
