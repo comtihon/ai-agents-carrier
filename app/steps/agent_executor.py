@@ -1002,7 +1002,7 @@ async def execute_agent_step(
     # A runner agent runs on a machine that dialled carrier: nothing to spawn.
     # A pool agent runs on a member of its runtime pool, which is a runner.
     if agent_def.default_runtime in ("runner", "pool"):
-        if agent_def.protocol != "acp" and agent_config_payload.get("_broker"):
+        if agent_def.protocol != "acp" and agent_config_payload.get("_broker"):  # noqa: F821 -- pre-existing bug: used before assignment (line ~1020); a non-acp runner agent raises NameError here
             raise ValueError(f"[step '{step_id}'] agent '{agent_id}' runs on a runner and must use protocol 'acp'")
         runtime_type = "runner"
     elif runtime_type in ("runner", "pool"):

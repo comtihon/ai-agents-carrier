@@ -330,7 +330,7 @@ async def test_meta_llm_evaluate_usage_none_on_error():
     assert result["usage"] is None
 
 
-async def _run_unstructured_output_scenario(result_text: str) -> "MetaLLMRejectionError":
+async def _run_unstructured_output_scenario(result_text: str) -> "MetaLLMRejectionError":  # noqa: F821 -- string annotation, imported locally
     """Drive execute_agent_step through the unstructured-output rejection path
     (output_mapping set, agent returned only 'result', no matching fields) and
     return the raised MetaLLMRejectionError so callers can inspect its message.

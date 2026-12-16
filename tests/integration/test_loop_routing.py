@@ -237,7 +237,7 @@ async def test_single_output_step_multi_route_raises() -> None:
         YamlGraphRunner(bad_graph, llm=llm, mcp_tools_provider=mcp)
 
 
-def _make_agent_route_runner(verdict: str) -> YamlGraphRunner:
+def _make_agent_route_runner(verdict: str) -> YamlGraphRunner:  # noqa: F821 -- string annotation, imported locally
     """Build a runner with a langgraph-agent step that branches on `verdict`.
 
     execute_agent_step is mocked to return {"verdict": verdict} directly

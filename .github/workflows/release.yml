@@ -1,0 +1,138 @@
+# Release: tag vX.Y.Z from VERSION, package the Helm chart, build and push the
+# GHCR images (slim + full), then bump the patch version on main.
+#
+# Called by ci.yml only:
+#   - `release`          push to main, after `full-suite` passed on that commit;
+#                        publish: true.
+#   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;
+#                        publish: false: builds everything, pushes nothing, no
+#                        tag, no bump.
+# It has no trigger of its own on purpose: publishing must go through the full
+# tier. Jobs declare no permissions; they inherit the caller job's.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Tag, push images and bump the version. false = dry run.
+        type: boolean
+        required: true
+
+jobs:
+  package:
+    name: tag, Helm chart, bump
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::VERSION '$VERSION' is not X.Y.Z"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release ${VERSION} (publish=${{ inputs.publish }})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create and push tag
+        if: inputs.publish
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists, skipping"
+            exit 0
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"
+
+      - uses: azure/setup-helm@v4
+
+      - name: Build Helm package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          helm lint helm/
+          helm package helm/ --version "$VERSION" --app-version "$VERSION" --destination dist/
+
+      - name: Upload Helm chart artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: helm-chart-${{ steps.version.outputs.version }}${{ inputs.publish && '' || '-dry-run' }}
+          path: dist/*.tgz
+          retention-days: ${{ inputs.publish && 90 || 3 }}
+
+      - name: Bump patch version
+        id: bump
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          MAJOR=$(echo "$VERSION" | cut -d. -f1)
+          MINOR=$(echo "$VERSION" | cut -d. -f2)
+          PATCH=$(echo "$VERSION" | cut -d. -f3)
+          NEW_VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
+          echo "$NEW_VERSION" > VERSION
+          sed -i "s/^version = \".*\"/version = \"$NEW_VERSION\"/" pyproject.toml
+          sed -i "s/^  tag: .*/  tag: v$VERSION/" helm/values.yaml
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          git diff --stat
+
+      - name: Commit bumped version
+        if: inputs.publish
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add VERSION pyproject.toml helm/values.yaml
+          git commit -m "chore: bump version to $NEW_VERSION [skip ci]"
+          git push origin HEAD:main
+
+  images:
+    name: Docker images (${{ matrix.target }})
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # slim: the backend alone, unsuffixed tags (what every deployment uses).
+          - target: slim
+            suffix: ""
+          # full: backend + baked pi-cloud-agent for the `local` runtime.
+          - target: full
+            suffix: "-full"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Also needed for a dry run: the `full` target pulls
+      # ghcr.io/comtihon/pi-cloud-agent.
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build${{ inputs.publish && ' and push' || ' (dry run, no push)' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: ${{ inputs.publish }}
+          tags: |
+            ghcr.io/comtihon/ai-agents-carrier:latest${{ matrix.suffix }}
+            ghcr.io/comtihon/ai-agents-carrier:v${{ needs.package.outputs.version }}${{ matrix.suffix }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
