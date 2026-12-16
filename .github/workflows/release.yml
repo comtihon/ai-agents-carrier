@@ -87,6 +87,14 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Nothing new since the last release (e.g. two dispatches after one
+          # merge, or a dispatch with only bump commits since): skip.
+          last=$(git describe --tags --abbrev=0 --match 'v*' "$tip" 2>/dev/null || true)
+          if [ -n "$last" ] && [ -z "$(git log --format='%H %s' "$last..$tip" | grep -vE '^[0-9a-f]{40} chore: bump version to [0-9]+\.[0-9]+\.[0-9]+ \[skip ci\]$' || true)" ]; then
+            echo "::notice::nothing new on main since $last"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git checkout -q --detach "$tip"
           echo "Releasing $tip (tested: $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
