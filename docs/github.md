@@ -9,7 +9,7 @@ event does: start a carrier workflow, or the built-in **auto-merge**.
 
 It is the same App carrier may already use for the GitHub MCP server and
 `{"github_app": true}` agent tokens (`GITHUB_APP_ID`,
-`GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* in [MCP integrations](mcp-integrations.md)):
+`GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* in [Deployment](deployment.md)):
 `app.infrastructure.integrations.github_app` mints the tokens for both.
 
 ## Create the GitHub App (once, by a GitHub org owner)
