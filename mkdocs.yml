@@ -33,6 +33,7 @@ nav:
   - Integrations:
       - MCP integrations: mcp-integrations.md
       - Sentry: sentry.md
+      - GitHub: github.md
       - Shared memory (gbrain): gbrain.md
       - Add-ons: add-ons.md
   - Access control: access-control.md

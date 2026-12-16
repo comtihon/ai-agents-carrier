@@ -67,11 +67,23 @@ GET    /api/v1/llm/providers                  list configured LLM providers
 # Triggers
 POST   /api/v1/webhooks/{workflow-id}         HTTP webhook trigger
 POST   /api/v1/sentry/webhook             Sentry integration webhook (Sentry-Hook-Signature HMAC)
+POST   /api/v1/integrations/github/events GitHub App webhook (X-Hub-Signature-256 HMAC, deduped by X-GitHub-Delivery)
+GET    /api/v1/integrations/github/setup  GitHub App setup URL: GitHub's redirect after an install (signed state)
 
 # Integrations
 GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
 PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
 DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)
+GET    /api/v1/integrations/github            effective GitHub App settings, source and status (super admin; no secret values)
+PUT    /api/v1/integrations/github            store a UI override (super admin)
+DELETE /api/v1/integrations/github            remove the override (super admin)
+POST   /api/v1/integrations/github/test       connection test: GET /app with the App JWT, list installations (super admin)
+GET    /api/v1/integrations/github/install-url  GitHub's install page with a signed single-use state (super admin)
+GET    /api/v1/integrations/github/installations             connected installations (super admin)
+POST   /api/v1/integrations/github/installations/{id}/refresh  re-read one from GitHub (super admin)
+DELETE /api/v1/integrations/github/installations/{id}        stop acting on one (super admin)
+GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards (super admin)
+PUT    /api/v1/integrations/github/policy     store them (super admin)
 GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
 GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
 GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)

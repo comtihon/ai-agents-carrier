@@ -71,6 +71,10 @@ from app.infrastructure.persistence.approval_backend import (
 )
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 from app.infrastructure.triggers.cron_scheduler import CronScheduler
+from app.infrastructure.github.client import user_sees_installation
+from app.infrastructure.github.integration import GitHubIntegration
+from app.infrastructure.github import store as github_store
+from app.infrastructure.persistence.github_installation_backend import MongoInstallationStore
 from app.infrastructure.sentry.integration import SentryIntegration
 from app.infrastructure.sentry.store import MongoSentryDedupStore, MongoSentrySettingsStore
 from app.infrastructure.triggers.pubsub_subscriber import (
@@ -182,6 +186,10 @@ class ApplicationContainer:
     # "not_configured" until env or the UI configures it.
     sentry: Any = None
     sentry_dedup: Any = None
+    # GitHub integration (app.infrastructure.github): App settings,
+    # installations, routing policy and the delivery / rule claims. Always
+    # present in production; None in legacy test setups (routes answer 503).
+    github: Any = None
     # References to background tasks created in startup() — held so they
     # can't be garbage-collected mid-flight, and cancelled on shutdown().
     _recover_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
@@ -243,6 +251,11 @@ class ApplicationContainer:
                 await self.sentry_dedup.ensure_indexes()
             except Exception:
                 logger.exception("failed to ensure sentry_trigger_dedup indexes")
+        if self.github is not None and self.github.claims is not None:
+            try:
+                await self.github.claims.ensure_indexes()
+            except Exception:
+                logger.exception("failed to ensure github_claims indexes")
         await self.mcp_tools_provider.start()
         self.cron_scheduler.start()
         if self.settings.pubsub_enabled and self.pubsub_subscriber is None:
@@ -817,9 +830,44 @@ class ApplicationContainer:
     ) -> str | None:
         from app.infrastructure.sentry import trigger as st
 
+        trigger_info = {
+            "source": "sentry",
+            "resource": issue["resource"],
+            "action": issue["action"],
+            "request_id": request_id,
+            "step_id": step["id"],
+        }
+        run_id = await self.start_triggered_run(
+            workflow_id, st.request_text(issue), issue, trigger_info,
+            # Sentry retries a delivery with the same Request-ID.
+            f"sentry/{request_id}" if request_id else None,
+        )
+        if run_id is not None:
+            logger.info(
+                "Sentry trigger started run %s for workflow '%s' (issue %s, %s.%s)",
+                run_id, workflow_id, issue["issue_id"], issue["resource"], issue["action"],
+            )
+        return run_id
+
+    async def start_triggered_run(
+        self,
+        workflow_id: str,
+        request: str,
+        payload: dict,
+        trigger_info: dict,
+        trigger_message_id: str | None,
+    ) -> str | None:
+        """Start a run of *workflow_id* for an external event (Sentry, GitHub).
+
+        Seeds ``trigger_payload`` / ``trigger_info``, which the workflow's
+        trigger step republishes. ``None``: the workflow is unknown or
+        disabled, or *trigger_message_id* already started a run of it.
+        """
+        source = trigger_info.get("source") or "event"
         if self.workflow_backend is not None:
             defn = await self.workflow_backend.get(workflow_id)
             if defn is None:
+                logger.warning("%s trigger: workflow '%s' not found", source, workflow_id)
                 return None
             runner = build_runner_from_definition(
                 defn,
@@ -842,19 +890,11 @@ class ApplicationContainer:
         try:
             ensure_workflow_enabled(runner)
         except WorkflowDisabledError as exc:
-            logger.info("Sentry trigger skipped: %s", exc.detail)
+            logger.info("%s trigger skipped: %s", source, exc.detail)
             return None
 
         now = datetime.datetime.now(datetime.timezone.utc)
-        request = st.request_text(issue)
-        trigger_info = {
-            "source": "sentry",
-            "resource": issue["resource"],
-            "action": issue["action"],
-            "request_id": request_id,
-            "step_id": step["id"],
-            "triggered_at": now.isoformat(),
-        }
+        trigger_info = {**trigger_info, "triggered_at": now.isoformat()}
         thread_id = str(uuid4())
         run = GraphRun(
             id=thread_id,
@@ -862,25 +902,44 @@ class ApplicationContainer:
             user_request=request,
             status="running",
             workflow_definition=definition_snapshot,
-            state={"trigger_payload": issue, "trigger_info": trigger_info},
+            state={"trigger_payload": payload, "trigger_info": trigger_info},
             step_statuses={s["id"]: "pending" for s in runner.steps},
-            # Sentry retries a delivery with the same Request-ID.
-            trigger_message_id=f"sentry/{request_id}" if request_id else None,
+            trigger_message_id=trigger_message_id,
         )
         try:
             await self.run_repository.create(run)
         except DuplicateTriggerError:
-            logger.warning("Sentry delivery %s already started workflow '%s'", request_id, workflow_id)
+            logger.warning("%s delivery %s already started workflow '%s'", source, trigger_message_id, workflow_id)
             return None
         self.live_runners[thread_id] = runner
-        logger.info(
-            "Sentry trigger started run %s for workflow '%s' (issue %s, %s.%s)",
-            thread_id, workflow_id, issue["issue_id"], issue["resource"], issue["action"],
-        )
         self._start_background_run(
-            runner, run, {"request": request, "trigger_payload": issue, "trigger_info": trigger_info},
+            runner, run, {"request": request, "trigger_payload": payload, "trigger_info": trigger_info},
         )
         return thread_id
+
+    # ── GitHub events ────────────────────────────────────────────────────────
+
+    def github_router(self):
+        """The GitHub event use case, bound to this container's run starter."""
+        from app.application.github_events import GitHubEventRouter
+
+        router = self.__dict__.get("_github_router")
+        if router is None or router._github is not self.github:
+            router = GitHubEventRouter(
+                self.github,
+                start_workflow=self.start_triggered_run,
+                spawn=self._spawn_background,
+                delivery_window_seconds=int(getattr(self.settings, "github_delivery_dedup_seconds", 259200)),
+                default_dedup_seconds=int(getattr(self.settings, "github_dedup_window_seconds", 3600)),
+            )
+            object.__setattr__(self, "_github_router", router)
+        return router
+
+    def _spawn_background(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self.background_runs.add(task)
+        task.add_done_callback(self.background_runs.discard)
+        return task
 
     def _start_background_run(self, runner: YamlGraphRunner, run: GraphRun, initial_state: dict) -> asyncio.Task:
         """Execute a saved run in a background task, kept alive in ``background_runs``."""
@@ -1625,4 +1684,12 @@ def build_container(settings: Settings) -> ApplicationContainer:
             settings, MongoSentrySettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database)
         ),
         sentry_dedup=MongoSentryDedupStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        github=GitHubIntegration(
+            settings,
+            github_store.mongo_settings_store(settings.resolved_mongodb_uri(), settings.mongodb_database),
+            installations=MongoInstallationStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+            policy_store=github_store.mongo_policy_store(settings.resolved_mongodb_uri(), settings.mongodb_database),
+            claims=github_store.mongo_claim_store(settings.resolved_mongodb_uri(), settings.mongodb_database),
+            oauth_checker=user_sees_installation,
+        ),
     )

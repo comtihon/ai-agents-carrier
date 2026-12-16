@@ -1,0 +1,429 @@
+"""GitHub events: normalisation, update-type detection, rule matching, the
+auto-merge guards, the event router and the webhook route (real HMAC)."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+from pydantic import ValidationError
+
+import app.core.container as container_module
+from app.api.app import create_app
+from app.application.github_events import GitHubEventRouter, auto_merge
+from app.core.container import ApplicationContainer
+from app.domain.models.workflow_definition import WorkflowDefinition
+from app.infrastructure.config.graph_loader import YamlGraphRegistry
+from app.infrastructure.github import events as ev
+from app.infrastructure.github import update_type as ut
+from app.infrastructure.github.policy import AutoMergePolicy, GitHubPolicy, Rule, first_match, matches, merge_refusal
+from app.infrastructure.integrations.openhands import OpenHandsAdapter
+from app.infrastructure.persistence.mongo import MongoGraphRunRepository
+from app.infrastructure.tools.mcp_client import McpToolsProvider
+from tests.github_fakes import GREEN, NO_STATUS, WEBHOOK_SECRET, FakeClient, configured, pull, settings
+
+DEPENDABOT_PATCH_MSG = """Bump httpx from 0.28.0 to 0.28.1
+
+---
+updated-dependencies:
+- dependency-name: httpx
+  dependency-version: 0.28.1
+  dependency-type: direct:production
+  update-type: version-update:semver-patch
+...
+"""
+
+
+def _check_run(conclusion="success", prs=(7,), branch="dependabot/uv/httpx-0.28.1", sha="abc123", inst=42):
+    return {
+        "action": "completed",
+        "installation": {"id": inst},
+        "repository": {"full_name": "acme/api"},
+        "sender": {"login": "cloud-build[bot]"},
+        "check_run": {
+            "name": "cloud-build", "head_sha": sha, "status": "completed", "conclusion": conclusion,
+            "details_url": "https://console.cloud.google.com/cloud-build/builds/1",
+            "app": {"slug": "google-cloud-build"},
+            "check_suite": {"head_branch": branch},
+            "pull_requests": [{"number": n, "base": {"ref": "staging"}, "head": {"ref": branch}} for n in prs],
+        },
+    }
+
+
+# ── normalisation ────────────────────────────────────────────────────────────
+
+def test_check_run_becomes_one_subject_per_pull_request_or_the_branch():
+    subjects = ev.subjects("check_run", _check_run(prs=(7, 8)), "d-1")
+    assert [s["pr_number"] for s in subjects] == [7, 8]
+    assert subjects[0]["base_branch"] == "staging" and subjects[0]["conclusion"] == "success"
+    assert subjects[0]["installation_id"] == "42" and subjects[0]["delivery_id"] == "d-1"
+    branch = ev.subjects("check_run", _check_run(conclusion="failure", prs=(), branch="staging"))
+    assert len(branch) == 1 and branch[0]["pr_number"] is None and branch[0]["branch"] == "staging"
+    assert ev.subjects("check_run", {**_check_run(), "action": "created"}) == []
+
+
+def test_push_pull_request_and_dependabot_alert_subjects():
+    base = {"installation": {"id": 42}, "repository": {"full_name": "acme/api"}}
+    push = ev.subjects("push", {**base, "ref": "refs/heads/staging", "after": "f00"})
+    assert push[0]["branch"] == "staging" and push[0]["sha"] == "f00"
+    assert ev.subjects("push", {**base, "ref": "refs/tags/v1"}) == []
+    pr = ev.subjects("pull_request", {**base, "action": "opened", "pull_request": pull()})
+    assert pr[0]["pr_author"] == "dependabot[bot]" and pr[0]["base_branch"] == "staging"
+    alert = ev.subjects("dependabot_alert", {**base, "action": "created", "alert": {
+        "number": 3, "state": "open", "html_url": "u", "dependency": {"package": {"name": "jinja2"}},
+        "security_advisory": {"severity": "high"}}})
+    assert (alert[0]["alert_number"], alert[0]["alert_package"], alert[0]["alert_severity"]) == (3, "jinja2", "high")
+
+
+# ── update type ──────────────────────────────────────────────────────────────
+
+def test_update_type_from_dependabot_commit_metadata_takes_the_largest():
+    assert ut.detect(title="x", branch="b", commit_message=DEPENDABOT_PATCH_MSG) == ut.UpdateType("patch", "metadata")
+    grouped = DEPENDABOT_PATCH_MSG + "- dependency-name: ruff\n  update-type: version-update:semver-minor\n"
+    assert ut.detect(title="x", branch="b", commit_message=grouped).value == "minor"
+    with_major = grouped + "- dependency-name: pydantic\n  update-type: version-update:semver-major\n"
+    assert ut.detect(title="x", branch="b", commit_message=with_major).value == "major"
+
+
+def test_update_type_from_group_name_needs_a_configured_group():
+    groups = {"minor-and-patch": "minor"}
+    by_title = ut.detect(title="Bump the minor-and-patch group across 1 directory with 3 updates", branch="x", groups=groups)
+    assert by_title == ut.UpdateType("minor", "group")
+    by_branch = ut.detect(title="Bump deps", branch="dependabot/uv/minor-and-patch-1a2b3c4d5e", groups=groups)
+    assert by_branch.value == "minor"
+    # Not configured: unknown, so major.
+    assert ut.detect(title="Bump the everything group", branch="x", groups=groups) == ut.UpdateType("major", "fallback")
+
+
+@pytest.mark.parametrize("title,expected", [
+    ("Bump httpx from 0.28.0 to 0.28.1", "minor"),    # 0.x: second component is "major"
+    ("Bump requests from 2.31.0 to 2.31.1", "patch"),
+    ("Bump requests from 2.31.0 to 2.32.0", "minor"),
+    ("Bump requests from 2.31.0 to 3.0.0", "major"),
+    ("Bump lodash from 4.17.20 to 4.17.21 in /web", "patch"),
+    ("Bump websockets from 13.1 to 16.0", "major"),
+    ("Bump foo from 0.4.0 to 0.5.0", "major"),
+    ("chore(deps): bump actions/checkout from v4 to v5", "major"),
+    ("Update rails requirement from ~> 6.0 to ~> 7.0", "major"),
+    ("Some random title", "major"),
+])
+def test_update_type_from_title_is_conservative(title, expected):
+    assert ut.detect(title=title, branch="dependabot/x").value == expected
+
+
+def test_unparseable_versions_fall_back_to_major():
+    result = ut.detect(title="Bump foo from abc to def", branch="dependabot/x")
+    assert result == ut.UpdateType("major", "fallback")
+
+
+# ── rules ────────────────────────────────────────────────────────────────────
+
+MERGE_RULE = Rule(name="merge", events=["check_run"], conclusions=["success"], branches=["staging"],
+                  authors=["dependabot[bot]", "carrier-bot[bot]"], update_types=["patch", "minor"], action="auto_merge")
+FIX_RULE = Rule(name="fix", events=["check_run"], conclusions=["failure"], pull_request=True, action="workflow",
+                workflow_id="fix-pr")
+STAGING_RULE = Rule(name="staging", events=["check_run"], conclusions=["failure"], pull_request=False,
+                    branches=["staging"], action="workflow", workflow_id="fix-staging")
+MAJOR_RULE = Rule(name="major", events=["check_run"], conclusions=["success"], update_types=["major"],
+                  authors=["dependabot[bot]"], action="workflow", workflow_id="review-major")
+
+
+def _subject(**kw):
+    s = ev.subjects("check_run", _check_run())[0]
+    s.update(pr_author="dependabot[bot]", update_type="patch")
+    s.update(kw)
+    return s
+
+
+def test_rule_matching_filters():
+    assert matches(MERGE_RULE, _subject())
+    assert not matches(MERGE_RULE, _subject(conclusion="failure"))
+    assert not matches(MERGE_RULE, _subject(base_branch="main"))
+    assert not matches(MERGE_RULE, _subject(pr_author="mallory"))
+    assert not matches(MERGE_RULE, _subject(update_type="major"))
+    assert not matches(MERGE_RULE.model_copy(update={"enabled": False}), _subject())
+    assert matches(Rule(name="r", repos=["acme/*"], action="auto_merge"), _subject())
+    assert not matches(Rule(name="r", repos=["other/*"], action="auto_merge"), _subject())
+    # Rules on a pull request's branch look at its base; otherwise at the branch.
+    branch = ev.subjects("check_run", _check_run(conclusion="failure", prs=(), branch="staging"))[0]
+    assert matches(STAGING_RULE, branch) and not matches(FIX_RULE, branch)
+    assert matches(FIX_RULE, _subject(conclusion="failure")) and not matches(STAGING_RULE, _subject(conclusion="failure"))
+
+
+def test_first_matching_rule_wins():
+    policy = GitHubPolicy(rules=[MERGE_RULE, FIX_RULE, MAJOR_RULE, STAGING_RULE])
+    assert first_match(policy, _subject()).name == "merge"
+    assert first_match(policy, _subject(update_type="major")).name == "major"
+    assert first_match(policy, _subject(conclusion="failure")).name == "fix"
+    assert first_match(policy, _subject(conclusion="cancelled")) is None
+
+
+def test_policy_refuses_unsafe_or_incomplete_configuration():
+    with pytest.raises(ValidationError, match="never allowed"):
+        AutoMergePolicy(base_branches=["staging", "main"])
+    with pytest.raises(ValidationError, match="only"):
+        AutoMergePolicy(base_branches=["staging"], update_types=["patch", "major"])
+    with pytest.raises(ValidationError, match="exact names"):
+        AutoMergePolicy(base_branches=["*"])
+    with pytest.raises(ValidationError, match="workflow_id"):
+        Rule(name="x", action="workflow")
+    with pytest.raises(ValidationError, match="unknown events"):
+        Rule(name="x", events=["issues"], action="auto_merge")
+    with pytest.raises(ValidationError, match="unique"):
+        GitHubPolicy(rules=[MERGE_RULE, MERGE_RULE])
+
+
+# ── auto-merge guards ────────────────────────────────────────────────────────
+
+AM = AutoMergePolicy(base_branches=["staging"], authors=["dependabot[bot]", "carrier-bot[bot]"])
+
+
+def test_merge_allowed_only_when_every_guard_holds():
+    assert merge_refusal(AM, pull(), "patch", GREEN, NO_STATUS) is None
+    assert merge_refusal(AM, pull(author="carrier-bot[bot]"), "minor", GREEN, {"state": "success", "total_count": 1}) is None
+
+
+@pytest.mark.parametrize("pr,update,checks,status,reason", [
+    (pull(base="develop"), "patch", GREEN, NO_STATUS, "not in the auto-merge allowlist"),
+    (pull(author="octocat"), "patch", GREEN, NO_STATUS, "author 'octocat'"),
+    (pull(), "major", GREEN, NO_STATUS, "major update"),
+    (pull(), "", GREEN, NO_STATUS, "unknown update"),
+    (pull(), "patch", [{"name": "cloud-build", "status": "completed", "conclusion": "failure"}], NO_STATUS, "concluded failure"),
+    (pull(), "patch", [{"name": "cloud-build", "status": "in_progress"}], NO_STATUS, "still in_progress"),
+    (pull(), "patch", GREEN + [{"name": "lint", "status": "completed", "conclusion": "timed_out"}], NO_STATUS, "timed_out"),
+    (pull(), "patch", [], NO_STATUS, "no checks"),
+    (pull(), "patch", GREEN, {"state": "failure", "total_count": 1}, "commit status is failure"),
+    (pull(), "patch", GREEN, {"state": "pending", "total_count": 2}, "commit status is pending"),
+    (pull(draft=True), "patch", GREEN, NO_STATUS, "draft"),
+    (pull(state="closed"), "patch", GREEN, NO_STATUS, "not open"),
+    (pull(mergeable=False), "patch", GREEN, NO_STATUS, "not mergeable"),
+])
+def test_merge_refused(pr, update, checks, status, reason):
+    assert reason in (merge_refusal(AM, pr, update, checks, status) or "")
+
+
+def test_main_is_refused_even_if_the_policy_was_tampered_with():
+    tampered = AutoMergePolicy.model_construct(base_branches=["main", "master"], authors=["dependabot[bot]"],
+                                               update_types=["patch"], merge_method="squash")
+    for base in ("main", "Master"):
+        assert "never allowed" in merge_refusal(tampered, pull(base=base), "patch", GREEN, NO_STATUS)
+
+
+async def test_auto_merge_reads_github_fresh_and_pins_the_head_sha():
+    client = FakeClient(commits={"abc123": DEPENDABOT_PATCH_MSG})
+    out = await auto_merge(client, "acme/api", 7, GitHubPolicy(auto_merge=AM))
+    assert out["merged"] and out["update_type"] == "patch" and out["update_type_source"] == "metadata"
+    assert client.merged == [("acme/api", 7, "abc123", "squash")]
+
+
+async def test_auto_merge_refuses_major_from_metadata_although_the_title_says_patch():
+    msg = DEPENDABOT_PATCH_MSG.replace("semver-patch", "semver-major")
+    client = FakeClient(commits={"abc123": msg})
+    out = await auto_merge(client, "acme/api", 7, GitHubPolicy(auto_merge=AM))
+    assert not out["merged"] and "major" in out["reason"] and client.merged == []
+
+
+# ── router ───────────────────────────────────────────────────────────────────
+
+async def _router(rules, client=None, start=None):
+    integ, _, client = await configured(client=client)
+    await integ.save_policy({"rules": [r.model_dump() for r in rules], "auto_merge": AM.model_dump()}, actor=None)
+    started = []
+
+    async def start_workflow(workflow_id, request, subject, info, message_id):
+        started.append((workflow_id, request, subject, info, message_id))
+        return f"run-{len(started)}"
+
+    return GitHubEventRouter(integ, start_workflow=start or start_workflow), integ, client, started
+
+
+async def test_green_dependabot_patch_is_auto_merged():
+    router, _, client, started = await _router([MERGE_RULE, FIX_RULE], FakeClient(commits={"abc123": DEPENDABOT_PATCH_MSG}))
+    result = await router.accept("check_run", "d-1", _check_run())
+    assert result["status"] == "processed"
+    assert result["outcomes"][0]["rule"] == "merge" and result["outcomes"][0]["merged"]
+    assert client.merged == [("acme/api", 7, "abc123", "squash")] and started == []
+
+
+async def test_red_check_on_pr_starts_the_fix_workflow_with_the_subject():
+    router, _, client, started = await _router([MERGE_RULE, FIX_RULE])
+    result = await router.accept("check_run", "d-2", _check_run(conclusion="failure"))
+    assert result["outcomes"][0] == {"rule": "fix", "action": "workflow", "workflow_id": "fix-pr", "run_id": "run-1", "reason": None}
+    wf, request, subject, info, message_id = started[0]
+    assert wf == "fix-pr" and subject["pr_author"] == "dependabot[bot]" and subject["pr_number"] == 7
+    assert info["source"] == "github" and info["rule"] == "fix" and message_id == "github/d-2/fix/7"
+    assert "acme/api#7" in request and client.merged == []
+
+
+async def test_major_update_is_escalated_not_merged():
+    msg = DEPENDABOT_PATCH_MSG.replace("semver-patch", "semver-major")
+    router, _, client, started = await _router([MERGE_RULE, MAJOR_RULE], FakeClient(commits={"abc123": msg}))
+    result = await router.accept("check_run", "d-3", _check_run())
+    assert result["outcomes"][0]["rule"] == "major" and started[0][0] == "review-major"
+    assert client.merged == []
+
+
+async def test_red_build_on_staging_starts_a_workflow():
+    router, _, _, started = await _router([FIX_RULE, STAGING_RULE])
+    await router.accept("check_run", "d-4", _check_run(conclusion="failure", prs=(), branch="staging"))
+    assert [s[0] for s in started] == ["fix-staging"]
+
+
+async def test_redelivered_delivery_is_processed_once():
+    router, _, client, _ = await _router([MERGE_RULE], FakeClient(commits={"abc123": DEPENDABOT_PATCH_MSG}))
+    assert (await router.accept("check_run", "same-guid", _check_run()))["status"] == "processed"
+    assert await router.accept("check_run", "same-guid", _check_run()) == {"status": "duplicate"}
+    assert len(client.merged) == 1
+
+
+async def test_a_rule_starts_one_run_per_pr_and_commit_and_gives_the_claim_back_on_failure():
+    router, _, _, started = await _router([FIX_RULE])
+    await router.accept("check_run", "d-a", _check_run(conclusion="failure"))
+    second = await router.accept("check_run", "d-b", _check_run(conclusion="failure"))
+    assert second["outcomes"][0]["reason"] == "duplicate" and len(started) == 1
+    await router.accept("check_run", "d-c", _check_run(conclusion="failure", sha="new-sha"))
+    assert len(started) == 2
+
+    failing = AsyncMock(side_effect=[None, "run-x"])
+    router2, _, _, _ = await _router([FIX_RULE], start=failing)
+    assert (await router2.accept("check_run", "d-1", _check_run(conclusion="failure")))["outcomes"][0]["reason"] == "not started"
+    assert (await router2.accept("check_run", "d-2", _check_run(conclusion="failure")))["outcomes"][0]["run_id"] == "run-x"
+
+
+async def test_events_of_unknown_or_suspended_installations_are_ignored():
+    router, integ, client, started = await _router([FIX_RULE])
+    result = await router.accept("check_run", "d-1", _check_run(conclusion="failure", inst=999))
+    assert result["status"] == "ignored" and started == []
+    await integ.installations.upsert(42, {"suspended": True})
+    assert (await router.accept("check_run", "d-2", _check_run(conclusion="failure")))["status"] == "ignored"
+
+
+async def test_installation_events_sync_through_the_router():
+    router, integ, _, _ = await _router([])
+    result = await router.accept("installation_repositories", "d-1", {
+        "action": "added", "installation": {"id": 42}, "repositories_added": [{"full_name": "acme/web"}],
+    })
+    assert result == {"status": "synced", "result": "repositories_added"}
+    assert (await integ.installations.get(42)).repositories == ["acme/api", "acme/web"]
+
+
+# ── webhook route (real HMAC) ────────────────────────────────────────────────
+
+def _container(integ) -> ApplicationContainer:
+    repo = AsyncMock(spec=MongoGraphRunRepository)
+    backend = MagicMock()
+    backend.get = AsyncMock(return_value=WorkflowDefinition(id="fix-pr", name="fix-pr", steps=[
+        {"id": "trigger", "type": "github_trigger"},
+        {"id": "fix", "type": "llm", "output_key": "answer", "user_template": "{github_event.pr_title}"},
+    ]))
+    mcp = MagicMock(spec=McpToolsProvider)
+    mcp.get_tool = MagicMock(return_value=None)
+    return ApplicationContainer(
+        settings=settings(BASE_URL="https://carrier.example.com", UI_BASE_URL="https://ui.example.com"),
+        llm=FakeMessagesListChatModel(responses=[AIMessage(content="x")]),
+        mcp_tools_provider=mcp,
+        yaml_graph_registry=YamlGraphRegistry({}),
+        mongo_provider=MagicMock(),
+        run_repository=repo,
+        openhands=MagicMock(spec=OpenHandsAdapter),
+        workflow_backend=backend,
+        github=integ,
+    )
+
+
+async def _post(container, payload, *, event="check_run", delivery="d-1", secret=WEBHOOK_SECRET):
+    body = json.dumps(payload).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": event,
+        "X-GitHub-Delivery": delivery,
+        "X-Hub-Signature-256": "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(),
+    }
+    app = create_app()
+    app.state.container = container
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        return await c.post("/api/v1/integrations/github/events", content=body, headers=headers)
+
+
+@pytest.fixture
+def no_execution(monkeypatch):
+    started = []
+
+    async def fake_stream(runner, run, repo, initial_state, base_url=None):
+        started.append((run, initial_state))
+        run.status = "completed"
+
+    monkeypatch.setattr(container_module, "stream_graph_to_pause", fake_stream)
+    return started
+
+
+async def test_webhook_route_verifies_hmac_dedupes_and_starts_the_workflow(no_execution):
+    integ, _, _ = await configured()
+    await integ.save_policy({"rules": [FIX_RULE.model_dump()]}, actor=None)
+    container = _container(integ)
+
+    bad = await _post(container, _check_run(conclusion="failure"), secret="wrong")
+    assert bad.status_code == 401
+
+    resp = await _post(container, _check_run(conclusion="failure"), delivery="guid-1")
+    assert resp.status_code == 202 and resp.json() == {"status": "accepted", "subjects": 1}
+    await asyncio.gather(*list(container.background_runs))
+    await asyncio.gather(*list(container.background_runs))
+    assert len(no_execution) == 1
+    run, initial = no_execution[0]
+    assert run.graph_id == "fix-pr" and initial["trigger_payload"]["pr_number"] == 7
+    assert initial["trigger_info"]["source"] == "github" and run.trigger_message_id == "github/guid-1/fix/7"
+
+    again = await _post(container, _check_run(conclusion="failure"), delivery="guid-1")
+    assert again.status_code == 202 and again.json() == {"status": "duplicate"}
+    pong = await _post(container, {"zen": "hi", "hook_id": 1}, event="ping", delivery="guid-2")
+    assert pong.json() == {"status": "pong"}
+
+
+async def test_setup_callback_route_redirects_to_the_ui():
+    integ, _, _ = await configured()
+    container = _container(integ)
+    app = create_app()
+    app.state.container = container
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        url = (await c.get("/api/v1/integrations/github/install-url")).json()["url"]
+        state = url.split("state=", 1)[1]
+        ok = await c.get(f"/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state={state}")
+        bad = await c.get("/api/v1/integrations/github/setup?installation_id=42&setup_action=install&state=forged.sig")
+    assert ok.status_code == 302 and ok.headers["location"] == "https://ui.example.com/#github-setup&status=updated&account=acme"  # 42 was connected already
+    assert bad.status_code == 302 and "status=error" in bad.headers["location"]
+
+
+async def test_settings_routes_never_return_secrets():
+    integ, _, _ = await configured()
+    app = create_app()
+    app.state.container = _container(integ)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        view = (await c.get("/api/v1/integrations/github")).json()
+        policy = await c.put("/api/v1/integrations/github/policy", json={"auto_merge": {"base_branches": ["main"]}})
+    assert WEBHOOK_SECRET not in json.dumps(view)
+    assert view["webhook_url"] == "https://carrier.example.com/api/v1/integrations/github/events"
+    assert view["setup_url"] == "https://carrier.example.com/api/v1/integrations/github/setup"
+    assert policy.status_code == 422 and "never allowed" in policy.json()["detail"]
+
+
+async def test_github_trigger_step_republishes_the_subject():
+    from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner
+
+    step = {"id": "trigger", "type": "github_trigger"}
+    runner = YamlGraphRunner(
+        {"id": "wf", "steps": [step, {"id": "x", "type": "llm", "output_key": "a", "user_template": "{github_event.repo}"}]},
+        llm=FakeMessagesListChatModel(responses=[AIMessage(content="x")]),
+        mcp_tools_provider=MagicMock(spec=McpToolsProvider),
+    )
+    subject = _subject()
+    out = await runner._github_trigger_node(step)({"trigger_payload": subject})
+    assert out["github_event"] == subject and json.loads(out["request"])["pr_number"] == 7
+    custom = await runner._github_trigger_node({**step, "output_key": "gh"})({"trigger_payload": subject, "request": "r"})
+    assert custom == {"gh": subject}
