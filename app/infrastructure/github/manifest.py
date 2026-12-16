@@ -25,7 +25,7 @@ APP_PERMISSIONS: dict[str, str] = {
     "checks": "read",               # check runs of a commit (auto-merge, check_run events)
     "statuses": "read",             # the commit's combined status (auto-merge)
     "metadata": "read",             # mandatory for every App
-    "dependabot_alerts": "read",    # dependabot_alert events
+    "vulnerability_alerts": "read", # Dependabot alerts: dependabot_alert events (GitHub's manifest name)
 }
 
 # Webhook events the App subscribes to. ``installation`` and
