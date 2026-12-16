@@ -187,6 +187,8 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       publish: true
+    secrets:
+      RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
   # The same release workflow with publishing off, on a `full-ci` PR or a
   # manual dispatch: catches a broken Dockerfile, Helm chart or version file
