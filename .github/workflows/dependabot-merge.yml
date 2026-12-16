@@ -18,11 +18,10 @@ on:
 
 permissions: {}
 
-# One merge at a time, never cancelled: a cancelled run would leave a PR
-# merged but unreleased.
-concurrency:
-  group: dependabot-merge
-  cancel-in-progress: false
+# No concurrency group: GitHub keeps only one pending run per group, so a
+# burst of green PRs would lose merges. Runs are independent (one PR each);
+# releases are serialized by ci.yml's release concurrency group, and a release
+# with nothing new since the last tag is skipped.
 
 jobs:
   merge:
@@ -61,7 +60,12 @@ jobs:
             *,dependabot-automerge,*) ;;
             *) echo "not labelled dependabot-automerge: left open"; exit 0 ;;
           esac
-          gh pr merge "$number" --merge --match-head-commit "$HEAD_SHA"
+          if ! gh pr merge "$number" --merge --match-head-commit "$HEAD_SHA"; then
+            # Another run (a CI re-run) may have merged it already.
+            state=$(gh pr view "$number" --json state --jq .state)
+            if [ "$state" = MERGED ]; then echo "already merged"; exit 0; fi
+            exit 1
+          fi
           echo "merged=true" >> "$GITHUB_OUTPUT"
           echo "Merged #$number" >> "$GITHUB_STEP_SUMMARY"
 
