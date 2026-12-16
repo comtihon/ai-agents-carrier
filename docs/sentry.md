@@ -48,6 +48,8 @@ the URL, organization or token.
 
 ## `sentry_trigger` — Sentry issue trigger
 
+These two nodes are listed with all the others in the [node reference](nodes.md#sentry_trigger).
+
 Entry-point step. Sentry sends every webhook of the integration to one URL;
 carrier verifies the HMAC, normalizes the issue, and starts a run of **every
 enabled workflow** whose `sentry_trigger` matches, **at most once per issue
@@ -106,15 +108,20 @@ Example — Sentry issue to fix PR:
 steps:
   - {id: trigger, type: sentry_trigger, projects: [backend], levels: [error, fatal]}
   - {id: event, type: sentry, operation: get_latest_event, output_key: sentry_event}
+  - id: brief
+    type: llm
+    user_template: |
+      Write a short task for an engineer: reproduce Sentry issue
+      {sentry_issue.short_id} ({sentry_issue.title}, {sentry_issue.permalink})
+      with a test, fix it and open a pull request. Latest event:
+      {sentry_event.result}
+    output_key: task
   - id: fix
     type: claude-agent
-    agent_id: bugfixer
+    agent_id: bugfixer               # its system prompt says how to work
     github_repositories: [acme/backend]
-    user_template: |
-      Fix Sentry issue {sentry_issue.short_id}: {sentry_issue.title} ({sentry_issue.permalink}).
-      Latest event: {sentry_event.result}
-      Reproduce it with a test, fix it, open a PR and return {"pr_url": ...}.
+    input_mapping: {task: task, sentry_issue: issue}
     output_mapping: {pr_url: pr_url}
   - {id: approve, type: human_approval}
-  - {id: link, type: sentry, operation: link_pr, pr_url: "{pr_url}", status: resolvedInNextRelease}
+  - {id: link, type: sentry, when: approved, operation: link_pr, pr_url: "{pr_url}", status: resolvedInNextRelease}
 ```

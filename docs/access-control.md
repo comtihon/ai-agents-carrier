@@ -14,7 +14,7 @@ entirely configuration, so no deployment's role names live in this repository:
 | READ | read workflows, runs, definitions, data sources, traces |
 | WRITE | create, edit and run workflows; control runs |
 | DELETE | delete workflows, runs, agents, data sources |
-| ADMIN | `python` steps with `sandbox: false`, which execute inside the backend process (see [`python`](workflows.md#python-python-script)). Sandboxed steps, `local` included, need only WRITE |
+| ADMIN | `python` steps with `sandbox: false`, which execute inside the backend process (see [`python`](nodes.md#python)). Sandboxed steps, `local` included, need only WRITE |
 
 ADMIN is not "WRITE plus a bit": its blast radius is the backend process and
 every credential it holds, not the data.

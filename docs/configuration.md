@@ -63,9 +63,9 @@
 | `LOCAL_AGENT_COMMAND` | `node src/server.js` | Command that starts the local agent's HTTP server, run with `LOCAL_AGENT_DIR` as cwd |
 | `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (an `LLM_INTEGRATIONS` name, or `anthropic` / `openai` / `google`; defaults to `LLM_PROVIDER`) |
 | `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
-| `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](agents.md#runners-agents-on-users-machines): machines connected with acp-web-proxy |
-| `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](agents.md#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
-| `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the [release watcher](agents.md#auto-update-new-releases): new acp-web-proxy releases become the runners' default. `false`: the default moves only when an operator sets it |
+| `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](acp-agents.md#runners-agents-on-users-machines): machines connected with acp-web-proxy |
+| `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](acp-agents.md#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
+| `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the [release watcher](acp-agents.md#auto-update-new-releases): new acp-web-proxy releases become the runners' default. `false`: the default moves only when an operator sets it |
 | `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often carrier asks GitHub for the latest acp-web-proxy release (min 60) |
 | `DEFINITION_REPOS_ENABLED` | `true` | Git repositories of agents/workflows/pools/runners ([definition repositories](definition-repos.md)) |
 | `DEFINITION_REPO_PRIVATE_HOSTS` | `[]` | Git hosts allowed to resolve to private addresses (a company git server) |
