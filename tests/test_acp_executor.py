@@ -363,6 +363,24 @@ async def test_execute_agent_step_routes_acp_agents(monkeypatch):
     assert captured["run_id"] == "run-9" and captured["agent_config"]["mcp_servers"] is not None
 
 
+@pytest.mark.parametrize("runtime", ["runner", "pool"])
+async def test_execute_agent_step_refuses_non_acp_agents_on_runners(runtime):
+    # A runner or pool agent has no runtime to spawn into, so only ACP can drive it. This used to crash
+    # with a NameError (the check read the agent config before it was built) instead of saying why.
+    from app.steps import agent_executor
+
+    class Backend:
+        async def get(self, _id):
+            return AgentDefinition(id="laptop-http", default_runtime=runtime, runner_id="rnr-1", protocol="http-poll")
+
+    with pytest.raises(ValueError, match="runs on a runner and must use protocol 'acp'"):
+        await agent_executor.execute_agent_step(
+            {"id": "code", "agent_id": "laptop-http"},
+            {"request": "go"}, Backend(), "run-9", "http://carrier",
+            settings=agent_executor.get_settings(), use_meta_llm=False,
+        )
+
+
 # ─── messages from the orchestrator ──────────────────────────────────────────
 
 
