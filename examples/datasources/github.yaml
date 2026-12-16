@@ -1,0 +1,52 @@
+# GitHub REST API as a carrier data source, used by the failed-build-fix and
+# daily-digest example workflows.
+#
+# Register it with POST /api/v1/datasources (JSON body with the same fields) or
+# from the data source editor. The token never appears here: `from_config`
+# names a backend env var that is resolved when the source is saved.
+#
+# Configure on the carrier:
+#   GITHUB_READ_TOKEN      fine-grained PAT (or GitHub App token) with
+#                          read access to Actions and Pull requests
+#   SECRET_HOST_BINDINGS   {"GITHUB_READ_TOKEN": ["api.github.com"]}
+#                          (a backend secret is only sent to its bound hosts)
+id: github
+name: GitHub
+kind: http
+base_url: https://api.github.com
+auth:
+  type: bearer
+  from_config: GITHUB_READ_TOKEN
+default_headers:
+  Accept: application/vnd.github+json
+  X-GitHub-Api-Version: "2022-11-28"
+timeout_seconds: 30
+retries:
+  attempts: 3
+  backoff: 0.5
+operations:
+  # The jobs of one Actions run that failed, with the names of their failed
+  # steps. The agent fetches the full logs itself with its GitHub tools.
+  - name: list_failed_jobs
+    method: GET
+    path: /repos/{params.owner}/{params.repo}/actions/runs/{params.run_id}/jobs
+    params:
+      - {name: owner, type: string}
+      - {name: repo, type: string}
+      - {name: run_id, type: string}
+    query_params:
+      filter: latest
+      per_page: "100"
+    mapping: "jobs[?conclusion=='failure'].{name: name, url: html_url, failed_steps: steps[?conclusion=='failure'].name}"
+
+  # Pull requests matching a GitHub search query, e.g.
+  # "repo:acme/backend is:pr is:merged merged:>=2026-12-15".
+  - name: search_pull_requests
+    method: GET
+    path: /search/issues
+    params:
+      - {name: query, type: string}
+    query_params:
+      q: "{params.query}"
+      per_page: "100"
+    mapping: "items[].{number: number, title: title, url: html_url, author: user.login, labels: labels[].name}"

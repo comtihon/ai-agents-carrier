@@ -1,0 +1,152 @@
+# Jira ticket marked "Ready for AI" -> agent implements it -> PR linked on the ticket
+#
+# What it does
+#   Every 15 minutes on working days carrier asks Jira for the oldest ticket in
+#   status "Ready for AI". If there is one, it moves the ticket to
+#   "In Progress" (so the next poll does not take it again), the `implementer`
+#   agent implements it and opens a pull request, and carrier comments the PR
+#   link on the ticket and moves it to "In Review". When the agent cannot do
+#   it, carrier says why on the ticket and moves it back to "To Do".
+#   One ticket per run keeps the work reviewable; raise the schedule if you
+#   want more.
+#
+# What you must configure
+#   - A Jira MCP server registered on the carrier (docs/mcp-integrations.md),
+#     e.g. mcp-atlassian, exposing the tools jira_search, jira_add_comment and
+#     jira_transition_issue. Its Jira credentials live in that server, not here.
+#   - The transition ids of your Jira workflow (jira_get_transitions on any
+#     ticket lists them). Replace 21 / 31 / 11 below.
+#   - The JQL: project key and the status name you use for agent-ready work.
+#   - Agent `implementer` with the GitHub App tool (AGENT_TOOLS
+#     {"github_app": true}), allowed on the repositories below. It receives
+#     `task` and `ticket`, returns {"pr_url", "summary"}.
+#   - Optional: `brain_access: read` lets the agent read team conventions and
+#     earlier decisions from gbrain (docs/gbrain.md).
+#
+# External systems touched: Jira (search, comment, transition through MCP),
+#   GitHub (branch + PR through the agent), the agent's LLM.
+id: jira-ticket-to-pr
+name: Jira ticket to pull request
+description: >
+  Polls Jira for tickets marked "Ready for AI", has an agent implement the
+  oldest one and open a PR, then comments the PR on the ticket and moves it
+  to review.
+brain_access: read
+
+steps:
+  - id: schedule
+    type: cron
+    schedule: "*/15 7-18 * * 1-5"
+    timezone: Europe/Berlin
+    request_template: "Jira poll at {now}"
+
+  - id: search
+    type: mcp
+    tool: jira_search
+    tool_input:
+      jql: 'project = APP AND status = "Ready for AI" ORDER BY created ASC'
+      fields: "summary,description,priority,labels"
+    output_key: search_result
+
+  # The MCP tool answers with JSON text; take the oldest ticket out of it.
+  - id: pick
+    type: python
+    code: |
+      import json
+      raw = state.get("search_result") or ""
+      try:
+          data = json.loads(raw)
+      except ValueError:
+          data = {}
+      issues = (data.get("issues") or []) if isinstance(data, dict) else []
+      if not issues:
+          output = {"found": False}
+      else:
+          issue = issues[0]
+          fields = issue.get("fields") or issue
+          output = {
+              "found": True,
+              "key": issue.get("key"),
+              "summary": fields.get("summary") or "",
+              "description": fields.get("description") or "",
+              "labels": fields.get("labels") or [],
+          }
+    output_key: ticket
+
+  - id: anything_to_do
+    type: switch
+    routes:
+      - {when: "ticket.get('found') is True", next: claim}
+      - {next: END}
+
+  - id: claim
+    type: mcp
+    tool: jira_transition_issue
+    tool_input:
+      issue_key: "{ticket.key}"
+      transition_id: "21"              # -> In Progress
+      comment: "Carrier picked this up."
+    output_key: claimed
+
+  - id: task
+    type: python
+    code: |
+      t = state["ticket"]
+      output = (
+          "Implement Jira ticket %s: %s\n\n%s\n\n"
+          "Work on a branch named after the ticket key, add or update tests, "
+          "and open a pull request whose title starts with the ticket key. "
+          "If the ticket is unclear or too large for one PR, open no PR and "
+          "say what is missing in summary."
+      ) % (t["key"], t["summary"], t["description"])
+    output_key: task
+
+  - id: implement
+    type: claude-agent
+    agent_id: implementer
+    github_repositories: [acme/backend, acme/frontend]
+    input_mapping:
+      task: task
+      ticket: ticket
+    output_mapping:
+      pr_url: pr_url
+      summary: summary
+    success_criteria: "A pull request URL is returned and it implements the ticket."
+    ignore_errors: true
+    routes:
+      - {when: pr_url, next: comment_pr}
+      - {next: comment_blocked}
+
+  - id: comment_pr
+    type: mcp
+    tool: jira_add_comment
+    tool_input:
+      issue_key: "{ticket.key}"
+      comment: "Carrier opened {pr_url}\n\n{summary}"
+    output_key: commented
+
+  - id: to_review
+    type: mcp
+    tool: jira_transition_issue
+    tool_input:
+      issue_key: "{ticket.key}"
+      transition_id: "31"              # -> In Review
+    output_key: transitioned
+    next: END
+
+  - id: comment_blocked
+    type: mcp
+    tool: jira_add_comment
+    tool_input:
+      issue_key: "{ticket.key}"
+      comment: "Carrier could not implement this ticket. {summary}{implement.error}"
+    output_key: commented
+
+  - id: back_to_todo
+    type: mcp
+    tool: jira_transition_issue
+    tool_input:
+      issue_key: "{ticket.key}"
+      transition_id: "11"              # -> To Do
+    output_key: transitioned
+    next: END
