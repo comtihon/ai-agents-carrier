@@ -1,0 +1,204 @@
+# Deployment (Helm)
+
+The chart in `helm/` renders the deployment, service, ingress, config/secret env wiring and a namespaced RBAC Role that lets the backend manage agent pods.
+
+## ServiceAccount and cloud identity
+
+By default the chart creates a ServiceAccount named after the release and runs the pod as it. That account carries no cloud identity, so anything reaching a cloud API from inside the pod (`gcloud`, Cloud Logging, Pub/Sub) has none either. Two ways to give it one:
+
+```yaml
+# Annotate the chart's own account — GKE Workload Identity needs a matching
+# workloadIdentityUser binding for serviceAccount:<project>.svc.id.goog[<ns>/<name>]
+serviceAccount:
+  annotations:
+    iam.gke.io/gcp-service-account: my-gsa@my-project.iam.gserviceaccount.com
+```
+
+```yaml
+# Or run under an account managed elsewhere (terraform, for instance). The
+# chart then creates no ServiceAccount, and both the deployment and the
+# RoleBinding for the agent-manager Role point at this name.
+serviceAccount:
+  create: false
+  name: langgraph-backend
+```
+
+Either way the chart's Role and RoleBinding keep their release-derived names, so the agent-manager permissions follow whichever account the pod actually uses.
+
+## Zero-secret deployment
+
+Every step below is behind a flag whose default keeps the previous behaviour.
+Recommended order: 1 → 2 → 3 → 4 → 5 → 6; each step can be rolled back by
+unsetting its flag.
+
+1. **Secrets at time of use** (`SECRETS_SOURCE=gsm`). The backend reads each
+   secret from Google Secret Manager with its Workload Identity when it is
+   needed and keeps it in memory for `SECRETS_CACHE_TTL_SECONDS` (default 300).
+   `SECRET_REFS` maps the env name the code uses to a Secret Manager secret:
+   `{"ANTHROPIC_API_KEY": "anthropic-api-key", "SERVICE_AUTH_PRIVATE_KEY":
+   "service-auth#key", "X": "projects/p/secrets/x/versions/3"}` (`#prop` reads
+   one JSON property, `@version` pins a version). Managed names are never read
+   from the environment, so they can be removed from the Kubernetes Secret. The
+   service account needs `roles/secretmanager.secretAccessor` on each secret.
+   Values are registered with the secret masker.
+2. **Data source credentials as references**
+   (`DATASOURCE_SECRET_STORAGE=protected`). `auth.from_config` (a config / env
+   name) or `auth.secret_ref` (a Secret Manager secret) is stored instead of the
+   value and resolved per request, subject to `SECRET_HOST_BINDINGS`. A value
+   typed into the UI is encrypted with Cloud KMS (`DATASOURCE_SECRET_KMS_KEY`,
+   additional data = the bound host) and stored as `secret_enc`. Existing
+   documents: `scripts/migrations/2026-12-10_datasource_secrets_to_references.py`
+   (dry run by default; `--map <ds>=<CONFIG_NAME>`, `--map-ref
+   <ds>=<secret>`, `--encrypt-unmapped`, `--verify`, `--apply`). Rotate the
+   migrated credentials afterwards — their old plaintext copies may persist in
+   backups.
+3. **MongoDB without a password** (`MONGODB_AUTH=gcp-oidc`,
+   `MONGODB_OIDC_AUDIENCE=<audience>`): MONGODB-OIDC with the pod's Workload
+   Identity (`ENVIRONMENT:gcp`). `MONGODB_URI` then carries only the host. In
+   Atlas: add a Workload Identity Federation provider (issuer
+   `https://accounts.google.com`, audience as configured, user claim `sub`),
+   connect it to the organisation/project, and create a database user of type
+   *Federated (workload)* whose name is the Google service account's unique ID
+   (`<provider-id>/<numeric-sa-id>`), with the same roles as the password user.
+   Verify, then disable the password user.
+4. **Credential broker** (`MCP_BROKER_ENABLED=true` plus
+   `AGENT_GRANT_KMS_KEY_VERSION` — an `EC_SIGN_P256_SHA256` key the backend may
+   `signerVerifier` — or `AGENT_GRANT_SIGNING_KEY`). Agents get one grant per
+   step, bound to the run, the agent and (step 5) its identity, listing the MCP
+   servers + tools and LLM providers + models it may use, valid until the step
+   ends (at most `AGENT_GRANT_MAX_TTL_SECONDS`, 12h). MCP servers that carry a
+   credential are reached at `/mcp/proxy/<name>` (stdio servers run inside the
+   backend; `broker: direct` opts a server out, `allowed_tools` caps its
+   tools); LLM SDKs get `ANTHROPIC_BASE_URL` / `<NAME>_BASE_URL` pointing at
+   `/llm-proxy/<provider>` and the grant as API key (`allowed_models` caps the
+   models). Each proxied call logs one `broker_audit` line (run, agent,
+   server/provider, tool/model, outcome; no arguments or bodies). Runners never
+   receive raw MCP tokens, with or without the broker.
+5. **Agent identity** (`agentIdentity.enabled: true` in the chart,
+   `AGENT_IDENTITY_REQUIRED=true`). Cluster agents send a projected
+   ServiceAccount token (audience `AGENT_IDENTITY_AUDIENCE`, default `carrier`,
+   short expiry) as `X-Carrier-Agent-Token`; the backend checks it with a
+   TokenReview and accepts it only from the pod of the helm release it created
+   for that run (UID-matched), running an image in
+   `AGENT_IMAGE_DIGEST_ALLOWLIST`. Runners register a P-256 device key
+   (`device_key` JWK when enrolling, or `PUT /api/runners/self/device-key`;
+   rotating needs a proof from the old key) and sign every broker request with
+   a DPoP-style `X-Carrier-Proof` JWS (`htm`, `htu`, `iat`, `jti`, `ath`).
+   Without the flag, requests without proof are accepted and logged as
+   `unverified`, so agents can be migrated one by one. Runners enrolled before
+   this need to register a device key (or re-enroll).
+   The client side lives in acp-web-proxy (the agent pod's entrypoint and the
+   runner): it routes broker URLs through a loopback forwarder that adds the
+   token or the proof. `agentIdentity.enabled` also sets
+   `AGENT_IDENTITY_POD_TOKENS=true`, which deploys helm agents with
+   `agentIdentity.enabled=true` and `agentIdentity.audience` (pi-cloud-agent's
+   chart then mounts the token). Order: chart `agentIdentity.enabled: true`
+   (RBAC + tokens) → check the `broker_audit` lines show `pod:`/`runner:`
+   identities instead of `unverified` → set `AGENT_IMAGE_DIGEST_ALLOWLIST` →
+   `AGENT_IDENTITY_REQUIRED=true`. A presented token or proof is always
+   verified, so agents must not send tokens before the RBAC exists.
+   The shared memory bridge (`/mcp/brain`) applies the same rule: a brain
+   grant is re-signed with the step's binding (`cnf`) once its pod or runner is
+   known, and every request is checked like a broker request (the proof's `ath`
+   is over the brain grant). Each request logs a `brain_audit` line with the
+   run, agent and `identity` (`pod:…`, `runner:…` or `unverified`).
+   The data sources bridge (`/mcp/datasources`) does the same for data source
+   grants and logs a `datasource_audit` line (run, agent, granted `sources`,
+   `bound_to`, `identity`, `outcome`). The bridge's static key
+   (`MCP_DATASOURCES_API_KEY`) is the backend's own loopback client, not an
+   agent credential, and is not subject to this check.
+   The agent callback routes (`/api/v1/runs/{run_id}/agent/{output,question,input,progress}`,
+   used by HTTP-protocol agent servers; ACP agents report over their socket)
+   take a per-step callback grant (`cbg1`, in `agent_config.callback_grant`,
+   sent as `Authorization: Bearer`) bound to the step's pod like the other
+   grants; `client/agent_server` also sends the pod token from
+   `CARRIER_AGENT_TOKEN_FILE` when that file exists. A grant must name the run
+   in the path and allow the callback kind. Each callback logs a
+   `callback_audit` line (`run_id`, `step_id`, `kind`, `auth`: `grant` /
+   `run_id-only` / `none`, `identity`, `outcome`). While
+   `AGENT_CALLBACK_GRANT_REQUIRED` and `AGENT_IDENTITY_REQUIRED` are off, a
+   callback without a grant is still accepted, unless a grant was already
+   presented for that run step (no downgrade). Turn
+   `AGENT_CALLBACK_GRANT_REQUIRED=true` on once no `callback_audit` line shows
+   `run_id-only` any more.
+6. **GitHub through a GitHub App** (`GITHUB_APP_ID`,
+   `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION`; MCP integration
+   with `"auth": "github_app"`). The App's private key lives in Cloud KMS
+   (import it as `RSA_SIGN_PKCS1_2048_SHA256`); the backend has KMS sign the App
+   JWT and exchanges it for a one-hour installation token, optionally narrowed
+   to the step's `github_repositories` (`owner/name` or `name`, within the
+   installation's owner). Three consumers:
+   - agents reach a `github_app` MCP server only through the broker, which
+     holds the token;
+   - the backend's own MCP client (workflow LLM steps) sends a current token on
+     every request and re-mints it before expiry or after a 401;
+   - git / `gh` inside the agent: an `AGENT_TOOLS` env entry
+     `{"github_app": true}` (optionally `"permissions": {"contents": "write",
+     "pull_requests": "write"}`) replaces `{"from_config": "<PAT>"}`. Carrier
+     mints the token when the agent starts, narrowed to the step's
+     `github_repositories` when it lists any (installation-wide otherwise),
+     and registers it with the secret masker:
+
+     ```json
+     {"github": {"bash_match": "^\\s*(git|gh)\\b",
+                 "env": {"GIT_TOKEN_GITHUB_COM": {"github_app": true},
+                         "GITHUB_TOKEN": {"github_app": true}}}}
+     ```
+
+     The token is not refreshed: agent steps have no wall-clock limit, so a
+     step that runs longer than an hour loses git / `gh` access through it
+     and must be split. Without the `GITHUB_APP_*` settings, or if GitHub
+     refuses the mint, the variable is left unset with a warning and the step
+     still runs. Step-level `env_vars` do not accept `github_app` — workflow
+     authors cannot mint App tokens; operators grant them through
+     `AGENT_TOOLS`.
+
+Also: `AGENT_HELM_CHART_ALLOWLIST` limits the charts a helm agent may deploy,
+`AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST` the OCI registries the backend logs helm
+in to with its own token (default: none); agent `helm_values` that set
+identity, mounts, env, privileges or placement are ignored, and setting a
+chart or its values needs ADMIN. Connecting a runner needs ADMIN unless
+`ACP_RUNNER_ENROLL_ROLES` says otherwise (`["*"]`: anyone with WRITE).
+
+## Login script in Helm
+
+Set `auth.loginScript` to the script's source. The chart renders it into a
+ConfigMap, mounts it read-only at `/etc/carrier/auth/login.js`, points
+`AUTH_LOGIN_SCRIPT_PATH` at it, and rolls the pods when it changes (the script
+is loaded at startup). Empty (the default) renders nothing.
+
+```yaml
+auth:
+  loginScript: |
+    function onLogin(ctx) {
+      return { roles: ctx.claims.groups || [] };
+    }
+config:
+  AUTH_LOGIN_SCRIPT_TIMEOUT_MS: "500"   # optional
+```
+
+## Step outputs in object storage
+
+Every step's output is written to the data stream store (GCS when
+`STREAM_BACKEND=gcs`) under the run's folder, `runs/<run_id>/<step_id>[-<n>].md`:
+a short markdown header (step, type, run, iteration, timestamp) followed by the
+values in one fenced ```` ```json ```` block that parses back exactly. Workflow
+state, the LangGraph checkpoint, `run.state` and `run.step_outputs` keep a
+reference instead of the value:
+
+```json
+{"__ref__": true, "uri": "gs://bucket/runs/r1/plan.md", "key": "runs/r1/plan.md",
+ "field": "plan", "bytes": 48213, "sha256": "…", "kind": "dict", "items": 12, "preview": "…"}
+```
+
+Steps never fetch anything themselves: before a node runs, the engine resolves
+the references the step needs (keys named in its templates, `when`, params,
+route conditions; python / agent steps get every reference, up to
+`STEP_INPUT_HYDRATE_MAX_BYTES`) and passes the hydrated state in. `run.step_inputs`
+records only the keys a step referenced, compacted — never a full state
+snapshot. Old runs with inline values load and resume unchanged.
+
+`GET /api/v1/workflows/runs/{id}` resolves small references inline for display;
+`GET /api/v1/runs/{id}/outputs` lists the files and
+`GET /api/v1/runs/{id}/outputs/{file}.md[?field=<key>]` downloads one. Deleting
+a run deletes its folder.

@@ -1,0 +1,105 @@
+# API
+
+```
+# Workflows
+GET    /api/v1/workflows                      list workflows
+POST   /api/v1/workflows                      create workflow
+GET    /api/v1/workflows/{id}                 get workflow
+PUT    /api/v1/workflows/{id}                 update workflow
+DELETE /api/v1/workflows/{id}                 delete workflow
+
+# Runs
+POST   /api/v1/workflows/runs                 start a run
+GET    /api/v1/workflows/runs/{id}            get run status
+GET    /api/v1/workflows/runs/{id}/trace      get LangSmith / token trace
+POST   /api/v1/workflows/runs/{id}/approve    approve a paused run
+POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
+
+# Agents
+GET    /api/v1/agents                         list registered agents
+POST   /api/v1/agents                         register an agent
+GET    /api/v1/agents/{id}                    get agent definition
+PUT    /api/v1/agents/{id}                    update agent definition
+DELETE /api/v1/agents/{id}                    delete agent definition
+GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+
+# Scripts (Python script library)
+GET    /api/v1/scripts                        list scripts
+POST   /api/v1/scripts                        create script (409 on name clash; `overwrite: true` to replace)
+GET    /api/v1/scripts/{id}                   get script
+PUT    /api/v1/scripts/{id}                   update script
+DELETE /api/v1/scripts/{id}                   delete script
+
+# Data sources
+GET    /api/v1/datasources                    list data sources
+POST   /api/v1/datasources                    create data source
+GET    /api/v1/datasources/{id}               get data source definition
+PUT    /api/v1/datasources/{id}               update data source definition
+DELETE /api/v1/datasources/{id}               delete data source definition
+GET    /api/v1/events                         list events
+POST   /api/v1/events                         create event (409 on a duplicate name)
+GET    /api/v1/events/{id}                    get event definition
+PUT    /api/v1/events/{id}                    update event definition
+DELETE /api/v1/events/{id}                    delete event definition
+ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
+
+# Data-source deletion approvals
+GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
+GET    /api/v1/approvals/pending/count        badge count for the dock rail
+GET    /api/v1/approvals/history              past decisions on one workflow+source+operation, plus the streak
+GET    /api/v1/approvals/{id}                 one case
+POST   /api/v1/approvals/{id}/decide          approve or reject; resumes the run waiting on it
+POST   /api/v1/approvals/{id}/veto            cancel an autonomous decision inside its veto window
+POST   /api/v1/datasources/try-operation      dry-run one operation; a destructive one previews and refuses
+                                              until the retry carries confirm_destructive
+
+# Agent callbacks (called by running agent containers)
+POST   /api/v1/runs/{id}/agent/output         deliver result, resume run
+POST   /api/v1/runs/{id}/agent/progress       send progress / token update
+POST   /api/v1/runs/{id}/agent/question       ask a clarifying question
+GET    /api/v1/runs/{id}/agent/input          long-poll for answer to question
+POST   /api/v1/runs/{id}/agent/reply          submit answer (from UI)
+
+# Config
+GET    /api/v1/llm/config/keys                list forwardable credential key names
+GET    /api/v1/llm/providers                  list configured LLM providers
+
+# Triggers
+POST   /api/v1/webhooks/{workflow-id}         HTTP webhook trigger
+POST   /api/v1/sentry/webhook             Sentry integration webhook (Sentry-Hook-Signature HMAC)
+
+# Integrations
+GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
+PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
+DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)
+GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
+GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
+GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
+PUT    /api/v1/integrations/gbrain/teams/{id} store a team's UI override (super admin)
+DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS entry, else the global brain, applies (super admin)
+PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
+DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
+
+# Approval callbacks (no auth)
+POST   /api/v1/callbacks/{run-id}/approve
+POST   /api/v1/callbacks/{run-id}/reject
+
+# Caller
+GET    /api/v1/me                             {sub, name, is_admin, is_super_admin, auth_enabled,
+                                               team: {id, name, role} | null}
+
+# Teams and users (see "Teams" below for who may call what)
+GET    /api/v1/teams                          super admin: all; others: own team or []
+POST   /api/v1/teams                          {name}                      super admin
+PUT    /api/v1/teams/{id}                     {name}                      super admin
+DELETE /api/v1/teams/{id}                     409 while resources are shared with it
+PUT    /api/v1/teams/{id}/members/{sub}       optional {role: member|admin}
+DELETE /api/v1/teams/{id}/members/{sub}
+GET    /api/v1/users                          super admin: all; team admin: own team + users in no team
+
+# Grants on datasources, agents, workflows (owner, team admin of its team, or super admin)
+GET    /api/v1/{datasources|agents|workflows}/{id}/grants
+GET    /api/v1/{datasources|agents|workflows}/{id}/grants/candidates   {users: [...], workflows: [...]}
+POST   /api/v1/{datasources|agents|workflows}/{id}/grants   {grantee_type: user|workflow, grantee_id, access: read|read_write}
+DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
+```

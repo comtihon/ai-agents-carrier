@@ -1,0 +1,148 @@
+# Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `LLM_PROVIDER` | — | `anthropic` or `openai` |
+| `LLM_MODEL` | provider default | Model name override |
+| `ANTHROPIC_API_KEY` | — | Required when `LLM_PROVIDER=anthropic` |
+| `OPENAI_API_KEY` | — | Required when `LLM_PROVIDER=openai` |
+| `GOOGLE_API_KEY` | — | Required when `LLM_PROVIDER=google` |
+| `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection string |
+| `MONGODB_DATABASE` | `langgraph_backend` | Database name |
+| `WORKFLOW_BACKEND` | `localfiles` | `localfiles` or `mongodb` |
+| `GRAPH_DEFINITIONS_PATH` | `graphs` | Directory of YAML workflow files (localfiles backend) |
+| `BASE_URL` | `http://localhost:8000` | Public URL — used to build approval callback links |
+| `WEBHOOK_SECRET` | — | HMAC-SHA256 secret for incoming webhook signatures |
+| `PUBSUB_ENABLED` | `false` | Subscribe to the topics of `pubsub` trigger steps |
+| `PUBSUB_PROJECT_ID` | — | GCP project short topic / subscription names resolve against |
+| `PUBSUB_SUBSCRIPTION_PREFIX` | `aac-` | Prefix for subscriptions the backend creates itself |
+| `PUBSUB_ACK_DEADLINE_SECONDS` | `60` | Ack deadline for created subscriptions |
+| `PUBSUB_MAX_MESSAGES` | `10` | Messages pulled concurrently per subscription |
+| `PUBSUB_DROP_INVALID_MESSAGES` | `true` | Ack (drop) events failing schema validation instead of nacking them |
+| `PUBSUB_DELETE_ORPHANED_SUBSCRIPTIONS` | `true` | Delete a backend-created subscription once its last trigger step is gone |
+| `PUBSUB_PUBLISH_ALLOWED_TOPICS` | — | Comma-separated `fnmatch` globs of topics `pubsub_publish` steps may publish to, matched against the full path and the short name. Empty disables publishing |
+| `OAUTH_ENABLED` | `false` | Enable JWT Bearer auth on all endpoints |
+| `OAUTH_JWKS_URL` | — | JWKS endpoint for token validation |
+| `OAUTH_ISSUER` | — | Expected token issuer; also where the userinfo endpoint is derived from |
+| `OAUTH_AUDIENCE` | — | Expected audience, or several comma-separated (a token passes with any one); audience is not verified when unset |
+| `OAUTH_USERINFO_URL` | `<OAUTH_ISSUER>/oidc/v1/userinfo` | The identity provider's userinfo endpoint (opaque tokens; `OAUTH_USERINFO_CLAIMS`). Pocket ID: `<issuer>/api/oidc/userinfo` |
+| `OAUTH_USERINFO_CLAIMS` | `false` | Add the userinfo claims a validated JWT lacks (groups, email, name) for providers whose access tokens carry none (Pocket ID). Never replaces a token claim; cached per token for 5 minutes; a failed call leaves the token's own claims |
+| `AUTH_ENFORCE_PERMISSIONS` | `false` | Enforce the role→permission model. Off = every authenticated caller has full access, and denials are only reported (see [Role-based permissions](access-control.md#role-based-permissions)) |
+| `AUTH_PROJECT_ID` | — | Identity-provider project whose roles claim is read (machine tokens carry `urn:zitadel:iam:org:project:<id>:roles`) |
+| `AUTH_ACCESS_ROLES` | `[]` | Roles allowed to reach the API at all. Allow-list: an unlisted role is denied |
+| `AUTH_READ_ROLES` | `[]` | Roles granted READ (`GET`/`HEAD`/`OPTIONS`, and the `list_*` / `get_*` tools) |
+| `AUTH_WRITE_ROLES` | `[]` | Roles granted WRITE (`POST`/`PUT`/`PATCH`, creates, updates, run control) |
+| `AUTH_DELETE_ROLES` | `[]` | Roles granted DELETE (`DELETE`, and the `delete_*` tools) |
+| `AUTH_ADMIN_ROLES` | `[]` | Roles granted ADMIN — `python` steps with `sandbox: false`, which run inside the backend process. Keep this narrowest |
+| `AUTH_SUPER_ADMIN_ROLES` | `[]` → `AUTH_ADMIN_ROLES` | Roles granted SUPER_ADMIN — system-wide visibility (every private and team resource, every run) and team management. Empty falls back to `AUTH_ADMIN_ROLES`; set it when ADMIN is a broad operations role |
+| `AUTH_DENY_ROLES` | `["CLIENT", "CLIENT_ADMIN", "CLIENT_PROJECT_MANAGER", "CLIENT_VIEWER", "ORG_USER_MANAGER"]` | Roles that deny everything, even alongside an allowed role — the customer roles of an identity provider shared with staff. Checked before the lists above, and against the token's roles even when a login script replaces them. `[]` disables it |
+| `AUTH_LOGIN_SCRIPT` | — | JavaScript run when a user logs in, to derive their roles, profile and team from the token (see [Login script](access-control.md#login-script)) |
+| `AUTH_LOGIN_SCRIPT_PATH` | — | Path to a file holding the login script, e.g. a mounted ConfigMap. Set this or `AUTH_LOGIN_SCRIPT`, not both: startup fails if both are set |
+| `AUTH_LOGIN_SCRIPT_TIMEOUT_MS` | `1000` | Wall-clock budget for one run of the login script |
+| `MANAGEMENT_MCP_API_KEY` | — | Static key for `/mcp/management`. Capped below ADMIN: a shared secret cannot be attributed to a person, so it can never create or change a data source (`base_url`, credentials) or submit an `http_call` step — both need ADMIN, i.e. a user token |
+| `MCP_DATASOURCES_API_KEY_LOOPBACK_ONLY` | `true` | Accept the unscoped static `MCP_DATASOURCES_API_KEY` only from loopback (the backend's own MCP client). Agents use per-run grants and are unaffected; an off-pod caller presenting the static key gets 401. Set `false` only if `MCP_DATASOURCES_URL` points the backend at itself by a non-loopback address |
+| `OPENHANDS_BASE_URL` | `http://openhands:3000` | OpenHands service URL |
+| `OPENHANDS_API_KEY` | — | OpenHands auth token |
+| `OPENHANDS_MOCK_MODE` | `true` | Return stub results instead of calling OpenHands |
+| `STEP_OUTPUT_OFFLOAD` | `true` | Write every step output to the stream store as `runs/<run_id>/<step_id>[-<n>].md` and keep only references in state, the checkpoint and the run document (see [Step outputs](deployment.md#step-outputs-in-object-storage)) |
+| `STEP_OUTPUT_INLINE_MAX_BYTES` | `256` | Outputs whose JSON is at most this size also stay inline (they are no bigger than their reference) |
+| `STEP_INPUT_HYDRATE_MAX_BYTES` | `33554432` | Cap on stored outputs resolved into memory for one step before it runs |
+| `STEP_OUTPUT_DISPLAY_MAX_BYTES` | `2097152` | Stored outputs a run API response resolves inline for display; the rest stay references with a `download_url` |
+| `STATE_DIVERGENCE_PROBE` | `false` | Log every key where the runner's hand-merged run state disagrees with the LangGraph checkpoint. Diagnostic only — never writes — and costs one extra checkpoint read per node |
+| `DOCKER_REGISTRY_USERNAME` | — | Registry username for pulling private images (DockerRuntime) |
+| `DOCKER_REGISTRY_PASSWORD` | — | Registry password / token for pulling private images |
+| `LOCAL_AGENT_DIR` | — (`/opt/pi-cloud-agent` in the `-full` image) | Path to a [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent) checkout. Required for the `local` agent runtime |
+| `LOCAL_AGENT_COMMAND` | `node src/server.js` | Command that starts the local agent's HTTP server, run with `LOCAL_AGENT_DIR` as cwd |
+| `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (`anthropic` or `openai`; defaults to `LLM_PROVIDER`) |
+| `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
+| `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](agents.md#runners-agents-on-users-machines): machines connected with acp-web-proxy |
+| `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](agents.md#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
+| `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the [release watcher](agents.md#auto-update-new-releases): new acp-web-proxy releases become the runners' default. `false`: the default moves only when an operator sets it |
+| `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often carrier asks GitHub for the latest acp-web-proxy release (min 60) |
+| `PROXY_RELEASE_SOAK_S` | `3600` | How old a release must be before carrier takes it |
+| `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (the release workflow) |
+| `PROXY_RELEASE_BOT_LOGINS` | `["github-actions[bot]"]` | GitHub logins whose releases count |
+| `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
+| `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
+| `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
+| `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
+| `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |
+| `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest a step stays parked on an agent's usage limit (`agent_input.quota_max_wait_s` per agent) |
+| `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when an agent's limit gives no reset time |
+
+## Docker runtime — private registry auth
+
+When a workflow step uses `runtime: docker`, the backend pulls the agent image via the Docker daemon. For private registries, set credentials via env vars:
+
+| Registry | `DOCKER_REGISTRY_USERNAME` | `DOCKER_REGISTRY_PASSWORD` |
+|---|---|---|
+| Google Artifact Registry | `oauth2accesstoken` | `$(gcloud auth print-access-token)` |
+| AWS ECR | `AWS` | `$(aws ecr get-login-password --region <region>)` |
+| Docker Hub / other | your username | password or personal access token |
+
+No credentials set → pull proceeds without auth (public images, or if the Docker daemon already has credentials configured via `docker login`).
+
+**Local `.env`:**
+```bash
+DOCKER_REGISTRY_USERNAME=oauth2accesstoken
+DOCKER_REGISTRY_PASSWORD=ya29.your-token-here
+```
+
+**Kubernetes secret:**
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: registry-credentials
+stringData:
+  DOCKER_REGISTRY_USERNAME: oauth2accesstoken
+  DOCKER_REGISTRY_PASSWORD: <token>
+```
+Then reference with `envFrom: - secretRef: name: registry-credentials` in the deployment.
+
+## Agent meta-analysis
+
+After each `langgraph-agent` or `claude-agent` step completes, the backend runs a lightweight internal LLM call to decide how to proceed:
+
+- **PROCEED** — agent answered the request; workflow continues normally
+- **ASK_CLARIFICATION** — agent was blocked or needs more info; the UI shows a question form before the workflow continues
+- **ASK_APPROVAL** — output should be reviewed by a human (falls through to the next `human_approval` step)
+
+Configure with a fast, cheap model to minimise cost:
+
+```env
+META_LLM_PROVIDER=anthropic
+META_LLM_MODEL=claude-haiku-4-5-20251001
+```
+
+When `META_LLM_PROVIDER` is not set, the main `LLM_PROVIDER` value is used.
+
+## Integration settings: deployment vs UI
+
+Sentry and gbrain ([Shared memory](gbrain.md)) are configured the same way:
+
+* The **deployment** (Helm / env / Secret Manager) may configure them. The UI
+  (Administration → Sentry / gbrain, super admins only) shows that
+  configuration with its source; secrets are never shown, only *set by the
+  deployment*.
+* A super admin can **override** it in the UI. The override replaces the
+  deployment's configuration as a whole and is used from then on (at once on
+  the replica that saved it, within a minute on the others). Deployment
+  secrets are never copied into the database, so the first override needs
+  every secret the deployment sets entered again (or cleared explicitly).
+* **Removing** the override (DELETE; *Revert to deployment config* in the UI)
+  makes the deployment's configuration apply again; without one the
+  integration is off.
+* A broken override (a secret KMS refuses, an unreadable reference, a URL no
+  longer allowed) reports `unavailable`; it never silently falls back to the
+  deployment's configuration.
+* Typed-in secrets are stored as KMS ciphertext (`INTEGRATION_SECRET_KMS_KEY`,
+  falling back to `DATASOURCE_SECRET_KMS_KEY`; Sentry also honours
+  `SENTRY_SECRET_KMS_KEY`), bound by its additional authenticated data to the
+  integration, the field and the target host. The alternative is a Secret
+  Manager reference bound to that host in `SECRET_HOST_BINDINGS`. Without a KMS
+  key a typed secret is refused. No API response carries a secret.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INTEGRATION_SECRET_KMS_KEY` | `DATASOURCE_SECRET_KMS_KEY` | KMS key for secrets typed into the integration settings (Helm: `integrations.kmsKey`) |
