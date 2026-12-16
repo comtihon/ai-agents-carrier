@@ -2,13 +2,26 @@
 # GHCR images (slim + full), then bump the patch version on main.
 #
 # Called by ci.yml only:
-#   - `release`          push to main, after `full-suite` passed on that commit;
-#                        publish: true.
+#   - `release`          push to main, or a CI workflow_dispatch on main with
+#                        release=true (how a Dependabot merge, made with
+#                        GITHUB_TOKEN and so without a push run, gets
+#                        released), after `full-suite` passed on that commit;
+#                        publish: true. One release at a time (concurrency
+#                        group in ci.yml).
 #   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;
 #                        publish: false: builds everything, pushes nothing, no
 #                        tag, no bump.
 # It has no trigger of its own on purpose: publishing must go through the full
 # tier. Jobs declare no permissions; they inherit the caller job's.
+#
+# Which commit is released: the tested commit, or main's tip when everything
+# after the tested commit is release-bot bump commits (version files only).
+# That happens when two merges land close together: the first release bumps
+# VERSION on top of the second merge, and the second release then tags that
+# bump commit, so the tag still matches VERSION. If main has moved past the
+# tested commit with anything else, this run steps aside: the newer commit's
+# own run (queued behind this one) releases it. A version is never released
+# twice: an existing tag fails the release.
 name: Release
 
 on:
@@ -32,6 +45,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      skip: ${{ steps.pick.outputs.skip }}
     steps:
       # The tag and the bump commit are pushed over SSH with a write deploy key:
       # the main ruleset exempts only that key, because a personal repo's
@@ -54,32 +69,62 @@ jobs:
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
           persist-credentials: true
 
+      - name: Pick the commit to release
+        id: pick
+        if: inputs.publish
+        run: |
+          git fetch --no-tags origin main
+          tip=$(git rev-parse origin/main)
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$tip"; then
+            echo "::error::$GITHUB_SHA is not on main"; exit 1
+          fi
+          others=$(git log --format='%H %s' "$GITHUB_SHA..$tip" \
+            | grep -vE '^[0-9a-f]{40} chore: bump version to [0-9]+\.[0-9]+\.[0-9]+ \[skip ci\]$' || true)
+          files=$(git diff --name-only "$GITHUB_SHA" "$tip" \
+            | grep -vxE 'VERSION|pyproject\.toml|helm/values\.yaml' || true)
+          if [ -n "$others" ] || [ -n "$files" ]; then
+            echo "::notice::main moved past $GITHUB_SHA with other changes; the newer commit's run releases them"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -q --detach "$tip"
+          echo "Releasing $tip (tested: $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Read version
         id: version
+        if: steps.pick.outputs.skip != 'true'
         run: |
           VERSION=$(tr -d '[:space:]' < VERSION)
           if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "::error::VERSION '$VERSION' is not X.Y.Z"; exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$VERSION"
+            echo "tag=v$VERSION"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
           echo "Release ${VERSION} (publish=${{ inputs.publish }})" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create and push tag
-        if: inputs.publish
+        if: inputs.publish && steps.pick.outputs.skip != 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          COMMIT: ${{ steps.version.outputs.commit }}
         run: |
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists, skipping"
-            exit 0
+          # Never re-publish a version: images and chart would be overwritten
+          # with different code under the same tag.
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::$TAG already exists at $(git rev-list -n1 "$TAG"); tags are never moved. Set VERSION to the next version."
+            exit 1
           fi
-          git tag "$TAG"
-          git push origin "$TAG"
+          git tag "$TAG" "$COMMIT"
+          git push origin "refs/tags/$TAG"
 
       - uses: azure/setup-helm@v4
+        if: steps.pick.outputs.skip != 'true'
 
       - name: Build Helm package
+        if: steps.pick.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -87,6 +132,7 @@ jobs:
           helm package helm/ --version "$VERSION" --app-version "$VERSION" --destination dist/
 
       - name: Upload Helm chart artifact
+        if: steps.pick.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: helm-chart-${{ steps.version.outputs.version }}${{ inputs.publish && '' || '-dry-run' }}
@@ -95,6 +141,7 @@ jobs:
 
       - name: Bump patch version
         id: bump
+        if: steps.pick.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -109,7 +156,7 @@ jobs:
           git diff --stat
 
       - name: Commit bumped version
-        if: inputs.publish
+        if: inputs.publish && steps.pick.outputs.skip != 'true'
         env:
           NEW_VERSION: ${{ steps.bump.outputs.new_version }}
         run: |
@@ -117,11 +164,21 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add VERSION pyproject.toml helm/values.yaml
           git commit -m "chore: bump version to $NEW_VERSION [skip ci]"
-          git push origin HEAD:main
+          # A merge can land while this job runs: rebase the bump (version
+          # files only) onto the new main and retry rather than fail.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            echo "push refused (attempt $attempt): rebasing onto main"
+            sleep $((attempt * 3))
+            git fetch --no-tags origin main
+            git rebase origin/main
+          done
+          echo "::error::could not push the version bump to main"; exit 1
 
   images:
     name: Docker images (${{ matrix.target }})
     needs: package
+    if: needs.package.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -135,7 +192,11 @@ jobs:
           - target: full
             suffix: "-full"
     steps:
+      # The commit the package job tagged (main's tip when only bump commits
+      # followed the tested one).
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.package.outputs.commit }}
 
       # Also needed for a dry run: the `full` target pulls
       # ghcr.io/comtihon/pi-cloud-agent.

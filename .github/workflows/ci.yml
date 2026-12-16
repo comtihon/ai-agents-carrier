@@ -5,9 +5,12 @@
 #   full tier   push to main, PR labelled `full-ci`, workflow_dispatch, weekly
 #               schedule: the whole pytest suite (unit + integration) against a
 #               real MongoDB, with coverage. Aggregated by `full-suite`.
-#   release     push to main only, after `pr-gate` and `full-suite` passed on
-#               the same commit: tag vX.Y.Z, Helm chart, GHCR images, bump.
-#               A PR labelled `full-ci` runs the same workflow as a dry run.
+#   release     push to main, or a dispatch on main with release=true (sent
+#               by the Dependabot merge workflow), after `pr-gate` and
+#               `full-suite` passed on the same commit: tag vX.Y.Z, Helm
+#               chart, GHCR images, bump. One release at a time. A PR
+#               labelled `full-ci` or a plain dispatch runs the same workflow
+#               as a dry run.
 #
 # Event parity: every job that does not run on a plain PR says which run covers
 # it, so a red on main is never something a PR could not have seen.
@@ -20,6 +23,14 @@ on:
   push:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      release:
+        description: >-
+          On main: publish a release, as a push to main would (the Dependabot
+          merge workflow dispatches this, since its GITHUB_TOKEN merge starts no
+          push run). Off: release dry run.
+        type: boolean
+        default: false
   schedule:
     # Weekly, Monday 05:17 UTC. Adds signal a PR cannot give: dependencies are
     # installed unpinned (pyproject ranges, like the Docker image), so a new
@@ -175,12 +186,17 @@ jobs:
           for r in $RESULTS; do [ "$r" = success ] || exit 1; done
 
   # ------------------------------------------------------------------- release
-  # Push to main only, gated on `full-suite` of this very commit. The version
-  # bump commit carries [skip ci]; GITHUB_TOKEN pushes trigger no runs anyway.
+  # Push to main (or a release=true dispatch on main), gated on `full-suite`
+  # of this very commit. The version bump commit carries [skip ci]. Releases
+  # never overlap: a second one waits for the first, and if several queue up,
+  # GitHub keeps only the newest, which releases everything before it.
   release:
     name: release
     needs: [full-suite]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+    if: github.ref == 'refs/heads/main' && ((github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip ci]')) || (github.event_name == 'workflow_dispatch' && inputs.release))
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -196,7 +212,7 @@ jobs:
   release-dry-run:
     name: release (dry run)
     needs: [full-suite]
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name == 'workflow_dispatch' && !(inputs.release && github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
     permissions:
       contents: read
       packages: read
