@@ -76,11 +76,11 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install dependencies
-        run: uv pip install --system -e . pytest pytest-asyncio asgi-lifespan
+        run: uv pip install --system -e . pytest pytest-asyncio asgi-lifespan pytest-xdist
       # No MongoDB here: tests/integration and the Mongo-backed tests elsewhere
       # skip. They run in `test-full` (push to main, `full-ci` label, weekly).
       - name: pytest (without tests/integration)
-        run: pytest -q --ignore=tests/integration
+        run: pytest -q -n auto --durations=10 --ignore=tests/integration
 
   security:
     name: security (gitleaks, OSV)
