@@ -18,6 +18,12 @@ on:
         description: Tag, push images and bump the version. false = dry run.
         type: boolean
         required: true
+    secrets:
+      RELEASE_DEPLOY_KEY:
+        description: >-
+          Private half of the write deploy key that pushes the tag and the bump
+          commit. Required when publish is true; the dry run gets none.
+        required: false
 
 jobs:
   package:
@@ -27,9 +33,26 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # The tag and the bump commit are pushed over SSH with a write deploy key:
+      # the main ruleset exempts only that key, because a personal repo's
+      # ruleset cannot exempt GitHub Actions. Unlike GITHUB_TOKEN pushes, these
+      # trigger workflows: the bump commit carries [skip ci], and ci.yml's push
+      # trigger is limited to the main branch, so the tag push starts nothing.
+      - name: Require the deploy key when publishing
+        if: inputs.publish
+        env:
+          HAS_KEY: ${{ secrets.RELEASE_DEPLOY_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::secret RELEASE_DEPLOY_KEY is not set: the tag and bump pushes would be refused"; exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Empty on a dry run: checkout then uses GITHUB_TOKEN as before.
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          persist-credentials: true
 
       - name: Read version
         id: version
