@@ -1,0 +1,74 @@
+# Dependabot triage: sort every Dependabot PR by update type, nothing else.
+#
+#   semver-patch / semver-minor  label `dependabot-automerge`: the Dependabot
+#                                merge workflow merges it once CI is green.
+#   semver-major                 label `dependabot-major`, comment, leave open:
+#                                a major update waits for the major-update
+#                                agent and is never merged automatically.
+#   anything else                no label, comment: a human decides.
+#
+# Security updates are sorted the same way: a security fix that is a patch or
+# minor bump is merged, a major one waits. (Telling a security update apart
+# needs fetch-metadata's alert lookup, which needs a token that can read
+# Dependabot alerts; GITHUB_TOKEN cannot.)
+#
+# Labels added with GITHUB_TOKEN start no workflow runs, so labelling does not
+# re-run CI on the PR.
+name: Dependabot triage
+
+on:
+  pull_request:
+    branches: ["main"]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  triage:
+    name: dependabot triage
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Label by update type
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+        run: |
+          echo "PR #$PR: $DEPS ($UPDATE_TYPE)" >> "$GITHUB_STEP_SUMMARY"
+          label() { gh api -X POST "repos/$GH_REPO/issues/$PR/labels" -f "labels[]=$1" --silent; }
+          unlabel() { gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$1" --silent 2>/dev/null || true; }
+          comment_once() {
+            # One comment per PR and marker, however often Dependabot rebases.
+            marker="<!-- dependabot-triage:$1 -->"
+            if ! gh api "repos/$GH_REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -qF "$marker"; then
+              gh pr comment "$PR" --body "$2
+
+          $marker"
+            fi
+          }
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch|version-update:semver-minor)
+              unlabel dependabot-major
+              label dependabot-automerge
+              ;;
+            version-update:semver-major)
+              unlabel dependabot-automerge
+              label dependabot-major
+              comment_once major "Major update ($DEPS): not merged automatically. It waits for the major-update agent."
+              ;;
+            *)
+              unlabel dependabot-automerge
+              comment_once unknown "Update type '${UPDATE_TYPE:-unknown}' for $DEPS: not merged automatically; needs a human."
+              ;;
+          esac

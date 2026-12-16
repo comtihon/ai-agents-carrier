@@ -1,0 +1,84 @@
+# Dependabot version updates, weekly. Minor and patch updates are grouped into
+# one PR per ecosystem; each major update gets its own PR. Security updates
+# (enabled in the repo settings) come as their own PRs.
+#
+# What happens next (.github/workflows/dependabot-*.yml): patch/minor PRs are
+# merged once CI is green and then released; majors are labelled
+# `dependabot-major` and wait for the major-update agent.
+version: 2
+
+updates:
+  # The app: pyproject.toml + uv.lock.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      uv-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # The example agent client (client/pyproject.toml, ranges, no lockfile).
+  - package-ecosystem: pip
+    directory: /client
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      client-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # Base images (python:3.12-slim) of the app and the example client.
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /client/examples
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      # A Python minor (3.12 -> 3.13) is a runtime upgrade, not a patch: CI
+      # tests on PYTHON_VERSION 3.12, so the image must move together with it.
+      # Only patch-level image updates are proposed.
+      - dependency-name: python
+        update-types: ["version-update:semver-minor"]
+    groups:
+      docker-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
