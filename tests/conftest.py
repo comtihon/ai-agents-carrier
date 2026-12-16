@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
@@ -68,3 +70,21 @@ def _secret_host_bindings(monkeypatch):
 
     monkeypatch.setenv("SECRET_HOST_BINDINGS", _json.dumps(_TEST_SECRET_HOST_BINDINGS))
     monkeypatch.setattr(get_settings(), "secret_host_bindings", dict(_TEST_SECRET_HOST_BINDINGS))
+
+
+# The MongoDB-backed tests skip themselves when no server is reachable, so a
+# laptop without Mongo still runs the suite. CI's full tier sets
+# CARRIER_REQUIRE_MONGO=1 and starts a Mongo service container: there a
+# Mongo-related skip means the container is broken, and silently skipping the
+# integration tests would report a green run that tested nothing.
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if (
+        report.skipped
+        and os.environ.get("CARRIER_REQUIRE_MONGO") == "1"
+        and "mongo" in str(report.longrepr).lower()
+    ):
+        report.outcome = "failed"
+        report.longrepr = f"CARRIER_REQUIRE_MONGO=1 but test skipped: {report.longrepr}"
