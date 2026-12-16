@@ -1,7 +1,8 @@
 # AGENTS.md: how to work in ai-agents-carrier
 
 Rules for coding agents (Claude Code, Codex) and humans. Short and binding.
-Background: `README.md` (features, config, API), `docs/architecture.md`
+Background: `README.md` (what carrier is, for newcomers), `docs/` (the
+reference: config, workflows, API; published on Read the Docs), `docs/architecture.md`
 (the original MVP spec, partly historical).
 
 ## Stack
@@ -47,7 +48,9 @@ uvicorn app.main:app --reload                   # run locally
    - Add the `full-ci` label to any PR that touches Mongo code, the Dockerfile,
      `helm/`, dependencies or the workflows. Main runs the full tier before it
      releases, so a red there blocks the release.
-5. README updated when you change config variables, API routes or behaviour users see.
+5. `docs/` updated when you change config variables, API routes or behaviour users see.
+   Keep `README.md` short: what carrier is, ecosystem, use cases, capabilities.
+   Reference material goes in `docs/` (pages listed in `mkdocs.yml` `nav`).
 
 ## Python rules
 
@@ -74,7 +77,7 @@ uvicorn app.main:app --reload                   # run locally
 - Request/response bodies and domain objects are Pydantic v2 `BaseModel`s
   (`Field(...)`, `model_dump()`, `model_validate()`); no v1 APIs.
 - New settings go in `app/core/config.py` `Settings` with an env alias, a
-  default and a docstring/comment, and a row in the README config table.
+  default and a docstring/comment, and a row in the config table in `docs/configuration.md`.
 
 **Async and Mongo**
 - Request paths are async. Never block the event loop: no `requests`, no
