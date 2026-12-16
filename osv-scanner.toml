@@ -1,0 +1,31 @@
+# osv-scanner baseline: advisories that were already open when the security
+# gate was introduced (2026-12-16). Each entry pins an exact package VERSION,
+# so upgrading the package drops it out of the baseline and the new version is
+# scanned normally; a vulnerable package or version not listed here fails CI.
+# Every entry expires on 2027-03-31: after that the gate goes red until the
+# package is upgraded or the entry is renewed with a reason.
+# Regenerate: osv-scanner scan source -r --format json . (see CI security job).
+
+[[PackageOverrides]]
+name = "orjson"
+version = "3.13.0"
+ecosystem = "PyPI"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction: PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406"
+
+[[PackageOverrides]]
+name = "pymongo"
+version = "4.15.5"
+ecosystem = "PyPI"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction: GHSA-8fvv-fgr5-f8ch, GHSA-98qm-wvgf-w4cf, GHSA-qx36-8mw2-4r3x, GHSA-v4x9-3549-crwv, GHSA-vp6j-j7w5-5xjj, PYSEC-2026-4294, PYSEC-2026-4295, PYSEC-2026-4296, PYSEC-2026-4297"
+
+[[PackageOverrides]]
+name = "starlette"
+version = "0.46.2"
+ecosystem = "PyPI"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction: GHSA-2c2j-9gv5-cj73, GHSA-7f5h-v6xp-fcq8, GHSA-82w8-qh3p-5jfq, GHSA-86qp-5c8j-p5mr, GHSA-jp82-jpqv-5vv3, GHSA-wqp7-x3pw-xc5r, GHSA-x746-7m8f-x49c, PYSEC-2026-161, PYSEC-2026-1941, PYSEC-2026-1942, PYSEC-2026-2280, PYSEC-2026-2281, PYSEC-2026-248, PYSEC-2026-249"

@@ -47,7 +47,7 @@ wheels = [
 
 [[package]]
 name = "ai-agents-carrier"
-version = "1.2.240"
+version = "1.2.246"
 source = { editable = "." }
 dependencies = [
     { name = "aiodocker" },

@@ -14,9 +14,12 @@ spec:
       labels:
         app.kubernetes.io/name: {{ include "ai-agents-carrier.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
-{{- if $loginScript }}
       annotations:
-        # The login script is read once at startup; roll the pods when it changes.
+        # The backend reads its ConfigMap (envFrom) and the login script once at
+        # startup; roll the pods when either changes, so a values-only change
+        # (e.g. a new integration) takes effect without a manual restart.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-app.yaml") . | sha256sum }}
+{{- if $loginScript }}
         checksum/login-script: {{ $loginScript | sha256sum }}
 {{- end }}
     spec:
