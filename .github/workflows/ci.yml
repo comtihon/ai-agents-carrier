@@ -102,7 +102,7 @@ jobs:
 
   pr-gate:
     name: pr-gate
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [actionlint, lint, unit, security]
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -162,7 +162,7 @@ jobs:
 
   full-suite:
     name: full-suite
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     needs: [pr-gate, test-full]
     runs-on: ubuntu-latest
     timeout-minutes: 2
