@@ -1,6 +1,7 @@
 # CI/CD for ai-agents-carrier, in tiers:
 #
-#   cheap tier  every PR and push: actionlint, ruff, unit tests, gitleaks, OSV.
+#   cheap tier  every PR and push: actionlint, ruff, unit tests, gitleaks, OSV,
+#               docs build (mkdocs --strict).
 #               Aggregated by `pr-gate`: the branch-protection check.
 #   full tier   push to main, PR labelled `full-ci`, workflow_dispatch, weekly
 #               schedule: the whole pytest suite (unit + integration) against a
@@ -116,10 +117,29 @@ jobs:
           chmod +x osv-scanner
           ./osv-scanner scan source -r .
 
+  docs:
+    name: docs build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      # Same build Read the Docs runs (.readthedocs.yaml); --strict fails on a
+      # broken link, a missing nav page or an unknown anchor, so a red docs
+      # site never reaches main. Read the Docs publishes it on push to main.
+      - name: mkdocs build --strict
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          pip install -r docs/requirements.txt
+          mkdocs build --strict
+
   pr-gate:
     name: pr-gate
     if: ${{ !cancelled() }}
-    needs: [actionlint, lint, unit, security]
+    needs: [actionlint, lint, unit, security, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
