@@ -12,22 +12,67 @@ It is the same App carrier may already use for the GitHub MCP server and
 `GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* in [Deployment](deployment.md)):
 `app.infrastructure.integrations.github_app` mints the tokens for both.
 
-## Create the GitHub App (once, by a GitHub org owner)
+## Create the GitHub App: one click (default)
 
-GitHub → *Settings → Developer settings → GitHub Apps → New GitHub App*
-(an organization's: *Organization settings → Developer settings*):
+Every carrier deployment has its own GitHub App. A carrier super admin creates
+it from **Administration → GitHub → Create GitHub App**, using GitHub's
+[App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest):
+
+1. Optionally enter the **organization** to create the App in (blank: your
+   personal account; creating it in an organization needs its owner, or an
+   App manager), the **App name** (default `carrier (<host>)`; App names are
+   unique across GitHub, at most 34 characters) and whether the App is
+   **installable on any account** (default off: only on the owner account).
+2. Click **Create GitHub App**. carrier builds the manifest from `BASE_URL`
+   (webhook `<BASE_URL>/api/v1/integrations/github/events`, setup URL
+   `<BASE_URL>/api/v1/integrations/github/setup` with *Redirect on update*,
+   the permissions and events listed below) and your browser posts it to
+   GitHub's *New GitHub App* page, where you confirm the name and create it.
+3. GitHub sends you back to carrier, which exchanges GitHub's one-time code
+   (valid one hour) for the App's ID, slug, private key, webhook secret and
+   OAuth client ID and secret, and stores them as the UI settings: the key and
+   both secrets KMS-encrypted, never returned by the API or logged. The page
+   then shows **Install on GitHub** (see *Connect GitHub* below, step 2).
+
+The flow needs a KMS key for typed-in secrets (`GITHUB_SECRET_KMS_KEY`, else
+`INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`); without one
+the button is disabled, because the private key would have nowhere safe to
+go. `BASE_URL` must be the URL GitHub reaches carrier at.
+
+The link to GitHub carries a `state`: its claims (initiating admin, owner,
+hosts, expiry) are encrypted with that KMS key, bound to carrier's host; it
+expires after an hour and works once. The callback
+(`/api/v1/integrations/github/manifest/callback`) has no carrier login, so
+this state is what authenticates it. carrier refuses to create an App while
+one is configured (in the UI or by the deployment) unless the admin ticks
+**Replace the configured App**; installations of the old App are not moved
+(remove them, and uninstall the old App on GitHub). A refused callback
+returns to the UI at `#github-app-error` (the reason is in carrier's log); a
+GitHub App created by a refused callback stays on GitHub, delete it there.
+
+GitHub Enterprise Server: the flow uses `GITHUB_WEB_URL` / `GITHUB_API_URL`
+(or the hosts the request names), so the App is created on that server.
+
+## Create the GitHub App by hand (fallback)
+
+When the one-click flow does not fit (no KMS key for typed-in secrets, the
+App key held in Cloud KMS, or an App that already exists), create it on GitHub
+→ *Settings → Developer settings → GitHub Apps → New GitHub App* (an
+organization's: *Organization settings → Developer settings*):
 
 | Field | Value |
 |---|---|
-| Homepage URL | carrier's UI |
+| Homepage URL | carrier's URL |
 | Setup URL | `<BASE_URL>/api/v1/integrations/github/setup`; tick **Redirect on update** |
 | Request user authorization (OAuth) during installation | optional. With it (and the client ID and secret in carrier), the setup callback also checks that the installing user can see the installation |
 | Webhook | **Active**. URL `<BASE_URL>/api/v1/integrations/github/events`; secret: a long random string (`openssl rand -hex 32`), also entered in carrier |
-| Repository permissions | **Contents** read & write, **Pull requests** read & write, **Checks** read-only, **Metadata** read-only (mandatory), **Dependabot alerts** read-only |
+| Repository permissions | **Contents** read & write, **Pull requests** read & write, **Checks** read-only, **Commit statuses** read-only, **Metadata** read-only (mandatory), **Dependabot alerts** read-only |
 | Subscribe to events | **Check run**, **Check suite**, **Pull request**, **Push**, **Dependabot alert** (`installation` and `installation_repositories` are always sent) |
 | Where can this GitHub App be installed? | *Only on this account* unless other organizations should install it |
 
-Then *Generate a private key*. Either import it into Cloud KMS as an
+The permissions and events are the ones the one-click manifest asks for
+(`app.infrastructure.github.manifest`, `APP_PERMISSIONS` / `APP_EVENTS`; a
+test keeps this table in step). Then *Generate a private key*. Either import it into Cloud KMS as an
 asymmetric signing key (`RSA_SIGN_PKCS1_2048_SHA256`) and give carrier the key
 version, so the key never reaches carrier, or paste the PEM into carrier's UI,
 where it is stored KMS-encrypted. Both the App ID and the slug (the last part
@@ -36,9 +81,10 @@ ready to copy, on carrier's GitHub page.
 
 ## Connect GitHub (a carrier super admin, three steps)
 
-1. **Administration → GitHub**: enter the App ID, slug, KMS key version (or the
-   private key) and webhook secret, *Save*, then *Test connection* (carrier
-   reads `GET /app` with the App JWT and lists the App's installations).
+1. **Administration → GitHub**: *Create GitHub App* (above) fills in the
+   settings. With an App made by hand, enter its App ID, slug, KMS key version
+   (or the private key) and webhook secret and *Save*. Then *Test connection*
+   (carrier reads `GET /app` with the App JWT and lists the App's installations).
 2. Click **Install on GitHub**. GitHub's install page opens; pick the
    organization and the repositories.
 3. GitHub sends you back to carrier, which stores the installation (account,
@@ -165,6 +211,6 @@ when the credentials override is removed.
 | `GITHUB_DELIVERY_DEDUP_SECONDS` | `259200` | how long a delivery GUID is remembered |
 | `GITHUB_DEDUP_WINDOW_SECONDS` | `3600` | default per-rule run dedup window; 0 = off |
 | `GITHUB_TIMEOUT_SECONDS` | `15` | per-call timeout |
-| `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup-installed`, `-updated`, `-requested` or `-error`; a refusal's reason is logged) |
+| `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup-installed`, `-updated`, `-requested` or `-error`), and the *Create GitHub App* callback (`/#github-app-created` or `-error`); a refusal's reason is logged |
 
 ---

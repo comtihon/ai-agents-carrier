@@ -1,8 +1,10 @@
-"""GitHub REST calls of the GitHub integration, behind two protocols.
+"""GitHub REST calls of the GitHub integration, behind three protocols.
 
 * :class:`GitHubAppApi` — the App itself, authenticated with the App JWT:
   ``GET /app``, its installations and their repositories. Used by the
   connection test and the installation flow.
+* :class:`GitHubManifestApi` — the one unauthenticated call of the App
+  manifest flow: exchange its ``code`` for the new App's credentials.
 * :class:`GitHubClient` — what carrier does *in* one installation, with a
   short-lived installation token: read pull requests, commits and checks;
   merge, comment, label, create a branch and a pull request.
@@ -38,6 +40,13 @@ class GitHubAppApi(Protocol):
     async def get_installation(self, installation_id: int | str) -> dict[str, Any]: ...
 
     async def list_installation_repositories(self, installation_id: int | str) -> list[str]: ...
+
+
+class GitHubManifestApi(Protocol):
+    """Turns a manifest flow's temporary ``code`` into the new App's
+    credentials. No authentication: the code (one hour, single use) is it."""
+
+    async def convert_manifest(self, code: str) -> dict[str, Any]: ...
 
 
 class GitHubClient(Protocol):
@@ -230,6 +239,40 @@ class GitHubRestClient(_Rest):
             "POST", f"/repos/{_check_repo(repo)}/pulls", "creating the pull request",
             body={"title": title, "head": head, "base": base, "body": body, "draft": draft}, ok=(201,),
         )
+
+
+class GitHubManifestRestApi:
+    """:class:`GitHubManifestApi` over REST: ``POST /app-manifests/{code}/conversions``.
+
+    The answer holds the App's private key, webhook secret and client
+    secret; nothing of it is logged, and a refusal reports only GitHub's
+    short ``message``.
+    """
+
+    def __init__(self, api_url: str, timeout_seconds: float = 15.0, http: httpx.AsyncClient | None = None) -> None:
+        self._api_url = api_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self._http = http
+
+    async def convert_manifest(self, code: str) -> dict[str, Any]:
+        code = (code or "").strip()
+        if not code or len(code) > 200 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in code):
+            raise GitHubApiError("not a GitHub manifest code")
+        client = self._http or httpx.AsyncClient(timeout=self._timeout)
+        try:
+            resp = await client.post(
+                f"{self._api_url}/app-manifests/{code}/conversions",
+                headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION},
+            )
+        finally:
+            if self._http is None:
+                await client.aclose()
+        if resp.status_code != 201:
+            raise _error(resp, "converting the App manifest code")
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise GitHubApiError("GitHub converting the App manifest code: unexpected answer")
+        return data
 
 
 async def user_sees_installation(cfg: Any, code: str, installation_id: int, http: httpx.AsyncClient | None = None) -> bool:

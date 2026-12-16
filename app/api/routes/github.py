@@ -2,6 +2,8 @@
 
 ``GET|PUT|DELETE /api/v1/integrations/github``     App settings, like Sentry's (super admin; never a secret value)
 ``POST   /api/v1/integrations/github/test``         connection test: GET /app with the App JWT, then its installations
+``POST   /api/v1/integrations/github/manifest``     "Create GitHub App": the App manifest and GitHub's page to POST it to (super admin)
+``GET    /api/v1/integrations/github/manifest/callback``  GitHub's redirect after creating the App (no user auth: the state authenticates)
 ``GET    /api/v1/integrations/github/install-url``  GitHub's install page with a signed single-use state (super admin)
 ``GET    /api/v1/integrations/github/setup``        GitHub's redirect after installing (no user auth: the state authenticates)
 ``GET    /api/v1/integrations/github/installations``                    connected installations (super admin)
@@ -33,6 +35,9 @@ BASE_PATH = "/integrations/github"
 EVENTS_PATH = f"{BASE_PATH}/events"
 SETUP_PATH = f"{BASE_PATH}/setup"
 SETUP_HASH = "github-setup"
+MANIFEST_PATH = f"{BASE_PATH}/manifest"
+MANIFEST_CALLBACK_PATH = f"{MANIFEST_PATH}/callback"
+MANIFEST_HASH = "github-app"
 
 
 class GitHubSettingsRequest(BaseModel):
@@ -46,6 +51,20 @@ class GitHubSettingsRequest(BaseModel):
     private_key: SecretInput | None = None
     webhook_secret: SecretInput | None = None
     client_secret: SecretInput | None = None
+
+
+class GitHubManifestRequest(BaseModel):
+    # Organization login to create the App in; blank: the admin's personal account.
+    org: str | None = None
+    # Blank: "carrier (<host>)".
+    name: str | None = None
+    # True: any account may install the App; False: only its owner.
+    public: bool = False
+    # Required to create a new App while one is configured already.
+    replace: bool = False
+    # GitHub Enterprise Server hosts; blank: the deployment's, else github.com.
+    web_url: str | None = None
+    api_url: str | None = None
 
 
 def _github(container: ApplicationContainer):
@@ -112,13 +131,14 @@ async def github_install_url(container: ApplicationContainer = Depends(get_conta
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-def _ui_redirect(container: ApplicationContainer, status: str) -> RedirectResponse:
-    """Back to the UI at ``#github-setup-<status>``: a plain fragment, which
-    the UI keeps across a login round trip (no query, no details: the UI
-    reloads the installations, the refusal reason is in carrier's log)."""
+def _ui_redirect(container: ApplicationContainer, status: str, hash_prefix: str = SETUP_HASH) -> RedirectResponse:
+    """Back to the UI at ``#github-setup-<status>`` (or ``#github-app-<status>``):
+    a plain fragment, which the UI keeps across a login round trip (no query,
+    no details: the UI reloads the settings, the refusal reason is in
+    carrier's log)."""
     s = container.settings
     ui = (s.ui_base_url or s.base_url or "").rstrip("/")
-    return RedirectResponse(f"{ui}/#{SETUP_HASH}-{status}", status_code=302)
+    return RedirectResponse(f"{ui}/#{hash_prefix}-{status}", status_code=302)
 
 
 @router.get(SETUP_PATH)
@@ -142,6 +162,49 @@ async def github_setup_callback(
         logger.warning("GitHub setup callback refused: %s", exc)
         return _ui_redirect(container, "error")
     return _ui_redirect(container, result["status"])
+
+
+@router.post(MANIFEST_PATH)
+async def start_github_manifest(
+    body: GitHubManifestRequest, container: ApplicationContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Step one of "Create GitHub App": the browser POSTs ``manifest`` (as a
+    JSON string in a form field named ``manifest``) to ``post_url``."""
+    actor = _require_super_admin()
+    s = container.settings
+    try:
+        return await _github(container).start_manifest(
+            base_url=(s.base_url or "").rstrip("/"),
+            events_url=_url(container, EVENTS_PATH), setup_url=_url(container, SETUP_PATH),
+            redirect_url=_url(container, MANIFEST_CALLBACK_PATH), actor=actor,
+            org=body.org, name=body.name, public=body.public, replace=body.replace,
+            web_url=body.web_url, api_url=body.api_url,
+        )
+    except IntegrationConfigError as exc:
+        raise _config_error(exc) from exc
+
+
+@router.get(MANIFEST_CALLBACK_PATH)
+async def github_manifest_callback(
+    request: Request, container: ApplicationContainer = Depends(get_container),
+) -> RedirectResponse:
+    """Where GitHub sends the browser after creating the App from the manifest.
+
+    Not behind user auth (a browser redirect without carrier's bearer token):
+    the KMS-sealed, single-use ``state`` from ``POST manifest`` proves that a
+    carrier super admin started it. Redirects to the UI at
+    ``#github-app-created`` or ``#github-app-error`` (the reason is logged).
+    """
+    q = request.query_params
+    s = container.settings
+    try:
+        result = await _github(container).complete_manifest(
+            code=q.get("code"), state=q.get("state"), base_url=(s.base_url or "").rstrip("/"),
+        )
+    except (IntegrationConfigError, GitHubApiError) as exc:
+        logger.warning("GitHub App manifest callback refused: %s", exc)
+        return _ui_redirect(container, "error", MANIFEST_HASH)
+    return _ui_redirect(container, result["status"], MANIFEST_HASH)
 
 
 @router.get(f"{BASE_PATH}/installations")
