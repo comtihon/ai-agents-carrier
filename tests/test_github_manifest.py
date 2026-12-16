@@ -88,7 +88,7 @@ async def test_manifest_is_built_from_base_url_and_the_permission_constants():
     assert m["default_permissions"] == APP_PERMISSIONS
     assert m["default_events"] == list(APP_EVENTS)
     assert APP_PERMISSIONS["contents"] == APP_PERMISSIONS["pull_requests"] == "write"
-    assert {"checks", "metadata", "dependabot_alerts"} <= set(APP_PERMISSIONS)
+    assert {"checks", "metadata", "vulnerability_alerts"} <= set(APP_PERMISSIONS)
     assert set(APP_EVENTS) == {"check_run", "check_suite", "pull_request", "push", "dependabot_alert"}
     # No secret travels in the manifest: GitHub generates them.
     assert "secret" not in json.dumps(m).lower()
@@ -123,7 +123,7 @@ async def test_enterprise_server_hosts_come_from_the_request_or_the_deployment()
 def test_docs_list_the_same_permissions_and_events_as_the_manifest():
     doc = (Path(__file__).resolve().parents[1] / "docs" / "github.md").read_text(encoding="utf-8")
     labels = {"contents": "Contents", "pull_requests": "Pull requests", "checks": "Checks",
-              "statuses": "Commit statuses", "metadata": "Metadata", "dependabot_alerts": "Dependabot alerts"}
+              "statuses": "Commit statuses", "metadata": "Metadata", "vulnerability_alerts": "Dependabot alerts"}
     events = {"check_run": "Check run", "check_suite": "Check suite", "pull_request": "Pull request",
               "push": "Push", "dependabot_alert": "Dependabot alert"}
     assert set(labels) == set(APP_PERMISSIONS) and set(events) == set(APP_EVENTS)
