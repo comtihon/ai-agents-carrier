@@ -82,6 +82,13 @@ _UNPROTECTED_PREFIXES = (
     # grant; app.api.app._BrainAuthWrapper verifies it and fails closed on
     # anything else. "/"-terminated for the same reason as above.
     "/mcp/brain/",
+    # Credential broker (app.api.broker): agents hold no user JWT, only a
+    # run-bound agent grant. McpProxyApp and llm_proxy verify it (signature,
+    # expiry, granted server/provider, sender binding) and fail closed on
+    # anything else; with the broker off, /mcp/proxy/ refuses every request.
+    # "/"-terminated for the same reason as above.
+    "/mcp/proxy/",
+    "/llm-proxy/",
 )
 
 # (method, prefix) pairs exempt only for that HTTP method.
