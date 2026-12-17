@@ -64,6 +64,16 @@
 | `PROXY_RELEASE_BOT_LOGINS` | `["github-actions[bot]"]` | GitHub logins whose releases count |
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
+| `RUN_RECOVERY_MAX_ATTEMPTS` | `3` | A run taken over (or resumed at startup) this many times in a row without finishing a step is failed instead, and its workflow disabled. `0` turns the guard off |
+| `RUN_OWNERSHIP_ENABLED` | `true` | [Distributed run ownership](deployment.md#several-replicas-run-ownership-and-schedules): the replica executing a run holds a lease on it, run writes are fenced on the run's epoch, and a peer takes over a run whose lease ran out. `false`: no leases; each process resumes every run left running when it starts (one replica only) |
+| `RUN_LEASE_TTL_S` | `60` | How long a run's lease lasts without a heartbeat; a replica that died mid-run is taken over this long (plus one sweep) after its last heartbeat |
+| `RUN_HEARTBEAT_S` | `15` | How often the executing replica renews its run leases (keep well under the TTL) |
+| `RUN_ACQUIRE_WAIT_S` | `15` | Longest a resume waits for another replica to let go of a run it is just pausing |
+| `RUN_TAKEOVER_INTERVAL_S` | `15` | How often every replica looks for runs to take over |
+| `RUN_UNOWNED_GRACE_S` | `60` | A running run with no lease at all (written before ownership existed, or left `running` by a resume that never claimed it) is taken over once it has not been written for this long |
+| `SCHEDULE_POLL_S` | `5` | How often each replica polls the `schedules` collection for due cron fires and periodic jobs (also the worst-case delay of a fire) |
+| `SCHEDULE_CLAIM_TTL_S` | `120` | A claimed fire whose replica stopped renewing the claim for this long is re-run by another replica, with the same fire key |
+| `CRON_MISFIRE_GRACE_S` | `300` | A cron fire found later than this after its time is a misfire (`misfire: skip` drops it, `catch_up_once` runs it once); a step's `misfire_grace_s` overrides it |
 | `INSTANCE_TAKEOVER_ENABLED` | unset: on on Cloud Run (`K_SERVICE` set) with `WORKFLOW_BACKEND=mongodb`, off elsewhere | The newest process claims a generation in MongoDB and older ones hand over (close runner sockets, exit), so one process serves runners and runs (see [Deployment](deployment.md#one-serving-instance-instance-takeover)). Keep it off on Kubernetes |
 | `INSTANCE_TAKEOVER_POLL_S` | `5` | How often each process reads the generation document |
 | `INSTANCE_TAKEOVER_HEARTBEAT_S` | `15` | How often the serving process refreshes its entry. An entry with no refresh for 2× this plus one poll counts as dead |

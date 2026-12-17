@@ -470,14 +470,32 @@ stays on the step as the body the node shows when the library is unreachable;
 
 ### `cron` — scheduled trigger
 
-Entry-point step. Registers a cron job; each firing creates a new run.
+Entry-point step. Each firing creates a new run.
 
 ```yaml
 - id: trigger
   type: cron
-  schedule: "0 9 * * 1-5"             # 5-field UTC cron
+  schedule: "0 9 * * 1-5"             # 5-field cron
+  timezone: Europe/Berlin             # optional, default UTC
   request_template: "Daily run on {date}"
+  misfire: skip                       # optional: skip (default) | catch_up_once
+  misfire_grace_s: 300                # optional, default CRON_MISFIRE_GRACE_S
+  max_pending: 1                      # optional: 0 = no limit
 ```
+
+The schedule is stored in MongoDB (`schedules`) and shared by every carrier
+replica: each fire starts exactly one run, whichever replicas are up. Saving
+the workflow reschedules it, disabling it stops the fires, and switching it
+back on starts from the next fire time (no catch-up of the time it was off).
+
+- **Missed fires.** Fires missed while carrier was down collapse into the
+  latest one. If even that one is more than `misfire_grace_s` late, `skip`
+  drops it and `catch_up_once` runs it once.
+- **`max_pending`.** A fire is skipped while this many runs started by this
+  step are still running or waiting (default 1: one at a time).
+- Each run carries `trigger_message_id` `cron:<workflow>:<step>:<fire time>`
+  and `trigger_info.scheduled_at`; a fire re-run after a replica died mid-fire
+  starts no second run.
 
 ### `http` — webhook trigger
 

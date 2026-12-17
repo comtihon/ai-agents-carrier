@@ -1,3 +1,8 @@
+# More than one replica is supported: runs are leased per replica and taken
+# over when a replica dies, and cron fires are claimed by one replica in
+# MongoDB (docs/deployment.md, "Several replicas"). Keep 1 when workflows use
+# runner (acp-web-proxy) steps, whose sockets are held by one replica, or when
+# STREAM_BACKEND is local.
 replicaCount: 1
 
 image:
