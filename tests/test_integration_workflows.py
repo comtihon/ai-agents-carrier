@@ -143,7 +143,7 @@ def test_every_pack_workflow_builds():
     assert pack is not None
     keys = {w.default_key for w in pack.workflows}
     assert keys == {
-        "sync-on-change", "embed-backfill", "extract-facts", "lint-integrity", "daily-maintenance",
+        "sync-on-change", "ingest-on-receive", "embed-backfill", "extract-facts", "lint-integrity", "daily-maintenance",
         "dream-synthesize", "dream-patterns", "dream-drift", "dream-enrich-thin",
     }
     assert [a["id"] for a in pack.agents] == ["gbrain-maintainer"]
@@ -162,11 +162,11 @@ async def test_pack_is_seeded_once_disabled_and_recreate_resets_it(tmp_path, as_
     container = _Container(tmp_path)
     packs = IntegrationPacks(container)
     created = await packs.seed("gbrain", "global")
-    assert len(created) == 9 and await packs.seed("gbrain", "global") == []
+    assert len(created) == 10 and await packs.seed("gbrain", "global") == []
     inner = container.workflow_backend.inner
     sync = await inner.get(workflow_id_for("gbrain", "sync-on-change", "global"))
     assert sync.enabled is False and sync.managed_by == "integration:gbrain" and sync.integration == "gbrain"
-    assert sync.default_key == "sync-on-change" and sync.pack_version == "1"
+    assert sync.default_key == "sync-on-change" and sync.pack_version == "2"
 
     as_subject(ADMIN)
     rows = {r["default_key"]: r for r in await int_routes.list_default_workflows("gbrain", None, container)}
@@ -280,6 +280,11 @@ GBRAIN_CYCLE_PHASES = [
     "learning_derive", "purge", "bookkeeping_gc",
 ]
 GBRAIN_AGENTIC_PHASES = {"synthesize", "patterns", "drift", "enrich_thin"}
+# Phases outside the cycle that drain work items gbrain keeps in external mode
+# (src/core/executor/external/maintenance.ts).
+GBRAIN_DRAIN_PHASES = {"ingest"}
+# src/core/executor/types.ts WORK_SIGNAL_TYPES: every outbox event needs a workflow.
+GBRAIN_WORK_SIGNAL_TYPES = {"source_changed", "ingest_received", "github_webhook", "facts_pending", "embed_backlog"}
 
 
 def _pack_steps() -> dict[str, list[dict]]:
@@ -299,10 +304,19 @@ def test_gbrain_pack_runs_every_cycle_phase():
             elif step.get("type") == "gbrain_call" and step.get("operation") == "plan_maintenance":
                 agentic.add(step["arguments"]["phase"])
     assert agentic == GBRAIN_AGENTIC_PHASES
-    assert inline == set(GBRAIN_CYCLE_PHASES) - GBRAIN_AGENTIC_PHASES, (
-        f"missing: {sorted(set(GBRAIN_CYCLE_PHASES) - GBRAIN_AGENTIC_PHASES - inline)}, "
-        f"unknown: {sorted(inline - set(GBRAIN_CYCLE_PHASES))}"
+    expected = set(GBRAIN_CYCLE_PHASES) - GBRAIN_AGENTIC_PHASES | GBRAIN_DRAIN_PHASES
+    assert inline == expected, (
+        f"missing: {sorted(expected - inline)}, unknown: {sorted(inline - expected)}"
     )
+
+
+def test_gbrain_pack_handles_every_work_signal():
+    handled: set[str] = set()
+    for steps in _pack_steps().values():
+        for step in steps:
+            if step.get("type") == "gbrain_events":
+                handled.update(step["types"])
+    assert handled == GBRAIN_WORK_SIGNAL_TYPES
 
 
 def test_gbrain_daily_pass_keeps_cycle_order_and_continues_on_errors():

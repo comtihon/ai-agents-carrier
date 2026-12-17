@@ -11,7 +11,8 @@ executor setup.
 
 | default_key | trigger | what it runs | kind |
 |---|---|---|---|
-| `sync-on-change` | `gbrain_events` `source_changed` | sync → extract → extract_facts → embed of that source | static |
+| `sync-on-change` | `gbrain_events` `source_changed`, `github_webhook` | sync → extract → extract_facts → embed of that source | static |
+| `ingest-on-receive` | `gbrain_events` `ingest_received` + cron hourly | ingest (POST /ingest captures) → embed | static |
 | `embed-backfill` | cron every 30 min + `embed_backlog` event | embed | static |
 | `extract-facts` | cron every 2 h + `facts_pending` event | facts_drain (gbrain's facts-absorb jobs) → extract_facts → consolidate | static |
 | `lint-integrity` | cron 03:00 UTC | lint → backlinks → orphans | static |
@@ -77,8 +78,9 @@ previous run is still going, so a slow pass never stacks up. `misfire`:
 `gbrain_events` (sync-on-change) is an interval schedule of its own
 (`poll_interval_s`), brought forward by gbrain's wake push.
 
-Together the pack runs **every phase of gbrain's cycle** (`ALL_PHASES`);
-`tests/test_integration_workflows.py` fails when a phase has no workflow.
+Together the pack runs **every phase of gbrain's cycle** (`ALL_PHASES`) plus
+the `ingest` drain, and listens to every outbox event type;
+`tests/test_integration_workflows.py` fails when one has no workflow.
 
 ## Phase names
 
