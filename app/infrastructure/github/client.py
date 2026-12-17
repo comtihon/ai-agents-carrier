@@ -62,6 +62,8 @@ class GitHubClient(Protocol):
 
     async def merge_pull(self, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]: ...
 
+    async def get_issue(self, repo: str, number: int) -> dict[str, Any]: ...
+
     async def comment(self, repo: str, number: int, body: str) -> dict[str, Any]: ...
 
     async def add_labels(self, repo: str, number: int, labels: list[str]) -> list[dict[str, Any]]: ...
@@ -209,6 +211,9 @@ class GitHubRestClient(_Rest):
             "PUT", f"/repos/{_check_repo(repo)}/pulls/{int(number)}/merge", "merging the pull request",
             body={"sha": sha, "merge_method": method},
         )
+
+    async def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        return await self._call("GET", f"/repos/{_check_repo(repo)}/issues/{int(number)}", "reading the issue")
 
     async def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return await self._call(

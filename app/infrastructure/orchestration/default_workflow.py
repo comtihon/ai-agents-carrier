@@ -347,6 +347,12 @@ def build_default_workflow(
                 | update_status (status resolved|resolvedInNextRelease|
                 unresolved|ignored) | assign (assignee) | comment (text) |
                 link_pr (pr_url, optional text, optional status)),
+                github_trigger (first step of a workflow a GitHub routing rule
+                starts; output_key default github_event -> the event subject:
+                repo, pr_*, issue_number, issue_title, issue_body, comment_body, ...),
+                github (one GitHub App operation on an issue or PR, repo/number
+                default from github_event: operation get_issue | comment (text)
+                | add_labels (labels)),
                 langgraph-agent, claude-agent (optional `runtime` = where this
                 use runs: {kind: default|local|docker|k8s|runner|pool,
                 runner_id, acp_agent, pool_id}; optional `addons` = addons for

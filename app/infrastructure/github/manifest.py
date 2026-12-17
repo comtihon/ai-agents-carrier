@@ -22,6 +22,7 @@ from app.infrastructure.integration_settings import IntegrationConfigError, host
 APP_PERMISSIONS: dict[str, str] = {
     "contents": "write",            # create branches; merge
     "pull_requests": "write",       # read, open, merge, comment on and label pull requests
+    "issues": "write",              # read, comment on and label issues (issues / issue_comment events)
     "checks": "read",               # check runs of a commit (auto-merge, check_run events)
     "statuses": "read",             # the commit's combined status (auto-merge)
     "metadata": "read",             # mandatory for every App
@@ -30,7 +31,9 @@ APP_PERMISSIONS: dict[str, str] = {
 
 # Webhook events the App subscribes to. ``installation`` and
 # ``installation_repositories`` are always sent and cannot be listed.
-APP_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "pull_request", "push", "dependabot_alert")
+APP_EVENTS: tuple[str, ...] = (
+    "check_run", "check_suite", "pull_request", "push", "dependabot_alert", "issues", "issue_comment",
+)
 
 # The manifest flow's state: KMS-sealed under this field name, marked with this kind.
 STATE_FIELD = "manifest_state"

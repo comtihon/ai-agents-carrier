@@ -26,6 +26,8 @@ Example, the CI/CD loop of one product::
          update_types: [major], authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major}
       - {name: red staging, events: [check_run], conclusions: [failure], pull_request: false,
          branches: [staging], action: workflow, workflow_id: fix-staging}
+      - {name: issue to agent, events: [issues], actions: [opened, labeled], labels: [carrier],
+         repos: [acme/*], action: workflow, workflow_id: issue-to-pr}
     auto_merge: {base_branches: [staging], authors: ["dependabot[bot]", "carrier-bot[bot]"],
                  update_types: [patch, minor], merge_method: squash}
 """
@@ -36,7 +38,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.infrastructure.github.events import GREEN_CONCLUSIONS, ROUTED_EVENTS
+from app.infrastructure.github.events import GREEN_CONCLUSIONS, ISSUE_EVENTS, ROUTED_EVENTS
 from app.infrastructure.github.update_type import MAJOR, UPDATE_TYPES
 
 # Never merged into, whatever the policy says.
@@ -57,14 +59,18 @@ class Rule(BaseModel):
     repos: list[str] = Field(default_factory=list)         # owner/name, globs allowed (acme/*)
     branches: list[str] = Field(default_factory=list)      # PR: its base branch; else the branch; globs allowed
     conclusions: list[str] = Field(default_factory=list)   # success, failure, timed_out, cancelled, ...
-    authors: list[str] = Field(default_factory=list)       # PR author login, e.g. dependabot[bot]
+    authors: list[str] = Field(default_factory=list)       # see subject_author, e.g. dependabot[bot]
+    labels: list[str] = Field(default_factory=list)        # any of these labels on the PR / issue
     update_types: list[str] = Field(default_factory=list)  # patch, minor, major
     pull_request: bool | None = None                       # True: PR subjects only; False: none
+    # issues / issue_comment events about a pull request (GitHub sends PR
+    # conversations as issues): skipped unless the rule asks for them.
+    on_pull_requests: bool = False
     action: Literal["workflow", "auto_merge"]
     workflow_id: str = ""
     dedup_window_seconds: int | None = None
 
-    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "update_types")
+    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types")
     @classmethod
     def _strip(cls, value: list[str]) -> list[str]:
         return _clean(value)
@@ -152,17 +158,32 @@ def subject_branch(subject: dict[str, Any]) -> str:
     return subject.get("branch") or ""
 
 
+def subject_author(subject: dict[str, Any]) -> str:
+    """Whom ``authors`` is about: the comment's author for ``issue_comment``,
+    the issue's for ``issues``, else the pull request's."""
+    if subject.get("event") == "issue_comment":
+        return subject.get("comment_author") or ""
+    if subject.get("event") == "issues":
+        return subject.get("issue_author") or ""
+    return subject.get("pr_author") or ""
+
+
 def matches(rule: Rule, subject: dict[str, Any]) -> bool:
     if not rule.enabled:
         return False
+    if subject.get("issue_is_pr") and not rule.on_pull_requests:
+        return False
     is_pr = bool(subject.get("pr_number"))
+    is_issue = subject.get("event") in ISSUE_EVENTS
+    labels = {str(x).lower() for x in subject.get("labels") or []}
     checks = (
         (rule.events, lambda: _in(subject["event"], rule.events)),
         (rule.actions, lambda: _in(subject.get("action") or "", rule.actions)),
         (rule.repos, lambda: _glob_any(subject.get("repo") or "", rule.repos)),
         (rule.branches, lambda: _glob_any(subject_branch(subject), rule.branches)),
         (rule.conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
-        (rule.authors, lambda: is_pr and _in(subject.get("pr_author") or "", rule.authors)),
+        (rule.authors, lambda: (is_pr or is_issue) and _in(subject_author(subject), rule.authors)),
+        (rule.labels, lambda: any(x.lower() in labels for x in rule.labels)),
         (rule.update_types, lambda: is_pr and _in(subject.get("update_type") or MAJOR, rule.update_types)),
     )
     if rule.pull_request is not None and rule.pull_request != is_pr:
@@ -175,9 +196,12 @@ def first_match(policy: GitHubPolicy, subject: dict[str, Any]) -> Rule | None:
 
 
 def needs_pull_request(policy: GitHubPolicy) -> bool:
-    """Whether any rule looks at pull request details (author, update type,
-    title) that a check event does not carry, so they must be fetched."""
-    return any(r.enabled and (r.authors or r.update_types or r.action == "auto_merge") for r in policy.rules)
+    """Whether any rule looks at pull request details (author, labels,
+    update type, title) that a check event does not carry, so they must be
+    fetched."""
+    return any(
+        r.enabled and (r.authors or r.labels or r.update_types or r.action == "auto_merge") for r in policy.rules
+    )
 
 
 # ── auto-merge guards ────────────────────────────────────────────────────────

@@ -481,6 +481,8 @@ class ApplicationContainer:
             runner._agent_backend = self.agent_backend
         if self.sentry is not None:
             runner._sentry = self.sentry
+        if self.github is not None:
+            runner._github = self.github
         if self.pvc_lease_repository is not None:
             runner._pvc_lease_repository = self.pvc_lease_repository
         if self.agent_task_repository is not None:

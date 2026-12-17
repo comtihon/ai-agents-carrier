@@ -1396,6 +1396,9 @@ class YamlGraphRunner:
         # Sentry integration (app.infrastructure.sentry.integration), injected
         # by the container; `sentry` steps fail with a clear error without it.
         self._sentry: Any = None
+        # GitHub integration (app.infrastructure.github.integration), injected
+        # by the container; `github` steps fail with a clear error without it.
+        self._github: Any = None
         # Injected post-construction: reads back a data source result the
         # executor spilled to disk because it was too large for state (see
         # app.infrastructure.datasources.datastream).  Optional — without it a
@@ -1664,6 +1667,8 @@ class YamlGraphRunner:
             fn = self._github_trigger_node(step)
         elif t == "sentry":
             fn = self._sentry_node(step)
+        elif t == "github":
+            fn = self._github_node(step)
         elif t == "http_call":
             fn = self._http_call_node(step)
         elif t == "pubsub_publish":
@@ -2624,6 +2629,97 @@ class YamlGraphRunner:
             if payload and not state.get("request"):
                 updates["request"] = json.dumps(payload)
             return updates
+
+        return node
+
+    def _github_node(self, step: dict[str, Any]):
+        """One GitHub operation on one issue or pull request, with the GitHub
+        App integration's installation token.
+
+        ``operation``: ``get_issue`` | ``comment`` (``text``) | ``add_labels``
+        (``labels``: a list or a comma-separated string). Pull requests are
+        issues to GitHub, so all three work on them too.
+
+        ``repo`` defaults to ``{<trigger output_key>.repo}`` (the workflow's
+        ``github_trigger``, ``github_event`` by default) and ``number`` to that
+        event's ``issue_number``, else its ``pr_number``; ``installation_id``
+        to the event's, else the installation connected for the repository.
+        Every string field is a ``{key}`` template. The result lands under
+        ``output_key`` (default the step id) as ``{ok, operation, repo,
+        number, result}``; a GitHub error fails the step unless
+        ``ignore_errors`` is set, which stores ``{ok: false, error}`` instead.
+
+        Comments this step writes come from carrier's App, so they never
+        start a routing rule again (loop protection in the event router).
+        """
+        from app.infrastructure.github.client import GitHubApiError
+
+        graph_id = self.id
+        operation = str(step.get("operation") or "get_issue")
+        known = ("get_issue", "comment", "add_labels")
+        if operation not in known:
+            raise ValueError(
+                f"Step '{step['id']}' in graph '{graph_id}': unknown github operation "
+                f"'{operation}' (one of {', '.join(known)})"
+            )
+        trigger_key = next(
+            (s.get("output_key") or "github_event" for s in self._steps if s.get("type") == "github_trigger"),
+            "github_event",
+        )
+
+        async def node(state: dict) -> dict:
+            step_id = step["id"]
+            output_key = step.get("output_key") or step_id
+            event = state.get(trigger_key) or state.get("trigger_payload") or {}
+            if not isinstance(event, dict):
+                event = {}
+            repo = (self._render(str(step["repo"]), state) if step.get("repo") else str(event.get("repo") or "")).strip()
+            if step.get("number"):
+                number_text = self._render(str(step["number"]), state).strip()
+            else:
+                number_text = str(event.get("issue_number") or event.get("pr_number") or "").strip()
+            if step.get("installation_id"):
+                installation = self._render(str(step["installation_id"]), state).strip()
+            else:
+                installation = str(event.get("installation_id") or "").strip()
+            logger.info("[%s] step '%s' running (github %s, %s#%s)", graph_id, step_id, operation, repo or "-", number_text or "-")
+            number: int | None = None
+            try:
+                if self._github is None:
+                    raise GitHubApiError("the GitHub App integration is not configured on this carrier")
+                if not repo or not number_text:
+                    raise GitHubApiError(
+                        "no repository or issue number: the run was not started by a GitHub routing rule "
+                        "(a run started by hand has no event); set repo and number on the step"
+                    )
+                try:
+                    number = int(number_text)
+                except ValueError:
+                    raise GitHubApiError(f"not an issue number: {number_text[:40]!r}") from None
+                client = await self._github.client_for(installation or None, [repo])
+                if operation == "get_issue":
+                    result = await client.get_issue(repo, number)
+                elif operation == "comment":
+                    text = self._render(str(step.get("text") or ""), state).strip()
+                    if not text:
+                        raise GitHubApiError("comment needs a non-empty text")
+                    result = await client.comment(repo, number, text)
+                else:  # add_labels
+                    raw = step.get("labels") or []
+                    items = raw if isinstance(raw, list) else str(raw).split(",")
+                    labels = [x for x in (self._render(str(i), state).strip() for i in items) if x]
+                    if not labels:
+                        raise GitHubApiError("add_labels needs at least one label")
+                    result = await client.add_labels(repo, number, labels)
+            except (GitHubApiError, ValueError) as exc:
+                if step.get("ignore_errors"):
+                    return {
+                        output_key: {"ok": False, "operation": operation, "repo": repo, "number": number,
+                                     "error": str(exc)},
+                        **soft_failure(step_id, f"github {operation} failed: {exc}"),
+                    }
+                raise ValueError(f"github {operation} failed: {exc}") from exc
+            return {output_key: {"ok": True, "operation": operation, "repo": repo, "number": number, "result": result}}
 
         return node
 
