@@ -68,10 +68,6 @@ class GcpRestClient:
             raise GcpError(f"{what}: HTTP {resp.status_code}")
         return resp.json()
 
-    def get_json(self, url: str, what: str) -> dict[str, Any]:
-        """A plain authorized GET (e.g. the Cloud Run Admin API); GcpError on failure."""
-        return self._call("GET", url, what)
-
     # ── Secret Manager ────────────────────────────────────────────────────
 
     def access_secret(self, version_name: str) -> str:

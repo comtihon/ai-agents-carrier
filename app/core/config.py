@@ -419,21 +419,21 @@ class Settings(BaseSettings):
     # Longest a new process waits for the old one to hand over before it
     # runs startup recovery and its schedulers anyway.
     instance_takeover_handover_timeout_s: float = Field(default=60.0, alias="INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S")
-    # On Cloud Run, claim only once this revision (K_REVISION) serves 100% of
-    # the service's traffic (Cloud Run Admin API; needs roles/run.viewer on
-    # the service). Off: claim after the delay, whatever the traffic split.
+    # While an older process is alive, claim only once a real request reached
+    # this process (traffic is routed here). Probes on these path prefixes and
+    # loopback self-calls do not count. Off: claim after the delay.
     instance_takeover_traffic_gate: bool = Field(default=True, alias="INSTANCE_TAKEOVER_TRAFFIC_GATE")
-    # How long a new process waits for all traffic before it gives up and
-    # stays passive (ERROR log); it then claims only once no older process
-    # is alive.
-    instance_takeover_traffic_timeout_s: float = Field(default=1800.0, alias="INSTANCE_TAKEOVER_TRAFFIC_TIMEOUT_S")
+    instance_takeover_probe_paths: list[str] = Field(
+        default_factory=lambda: ["/health", "/ready"], alias="INSTANCE_TAKEOVER_PROBE_PATHS",
+    )
     # Churn breaker: more than this many claims within the window means
     # instances keep displacing each other; processes then stop claiming
     # and yielding (ERROR log). 0 turns the breaker off.
     instance_takeover_churn_max_claims: int = Field(default=4, alias="INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS")
     instance_takeover_churn_window_s: float = Field(default=900.0, alias="INSTANCE_TAKEOVER_CHURN_WINDOW_S")
-    # Key of the generation document; unset: K_SERVICE, else "carrier". Two
-    # carrier services sharing a database need different keys.
+    # Key of the generation document; unset: K_SERVICE (Cloud Run), else
+    # "carrier". Two carrier services sharing a database need different keys
+    # (set this outside Cloud Run).
     instance_takeover_key: str | None = Field(default=None, alias="INSTANCE_TAKEOVER_KEY")
     # Set by Cloud Run: the service and revision of this instance.
     cloud_run_service: str | None = Field(default=None, alias="K_SERVICE")

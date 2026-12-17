@@ -15,7 +15,8 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
-from app.application.instance_takeover import InstanceTakeover
+from app.application import instance_takeover as takeover_module
+from app.application.instance_takeover import InstanceTakeover, TrafficSignal, get_traffic_signal
 from app.application.runners import CLOSE_SUPERSEDED, RunnerHub, RunnerOffline, RunnerSession
 from app.core.config import Settings
 from app.core.container import ApplicationContainer
@@ -25,6 +26,12 @@ from app.infrastructure.persistence.instance_generation_backend import InMemoryI
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 
 T0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_traffic_signal(monkeypatch):
+    """The traffic signal is process-wide: each test starts without traffic."""
+    monkeypatch.setattr(takeover_module, "_traffic_signal", TrafficSignal())
 
 
 class Clock:
@@ -277,24 +284,24 @@ async def test_no_claim_while_the_revision_does_not_serve_all_traffic():
     beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
     serving = {"value": False}
     check = AsyncMock(side_effect=lambda: serving["value"])
-    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=3600)
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check)
     task = asyncio.create_task(new.run())
     await _until(lambda: check.await_count >= 10)
     assert (await backend.read()).generation == 1 and new.generation is None and new.state == "starting"
 
-    serving["value"] = True  # traffic moved to rev-2
+    serving["value"] = True  # the first request reached rev-2
     await _until(lambda: new.state == "waiting")
     assert new.generation == 2
     await _cancel(task, beat)
 
 
 async def test_no_claim_when_the_traffic_check_fails(caplog):
-    caplog.set_level(logging.WARNING, logger="app.application.instance_takeover")
+    caplog.set_level(logging.INFO, logger="app.application.instance_takeover")
     backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
     await backend.claim(_identity("old", "rev-1"), T0)
     beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
-    check = AsyncMock(side_effect=RuntimeError("HTTP 403"))
-    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=3600)
+    check = AsyncMock(side_effect=RuntimeError("boom"))
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check)
     task = asyncio.create_task(new.run())
     await _until(lambda: check.await_count >= 10)
     assert (await backend.read()).generation == 1 and new.generation is None
@@ -320,35 +327,11 @@ async def test_claims_when_the_revision_serves_all_traffic():
 async def test_claims_without_asking_when_no_older_instance_is_alive():
     backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
     await backend.claim(_identity("crashed"), T0 - timedelta(minutes=10))
-    check = AsyncMock(side_effect=RuntimeError("no IAM"))
+    check = AsyncMock(return_value=False)
     a = _takeover(backend, clock, events, "a", serving_check=check)
     task = asyncio.create_task(a.run())
     await _until(lambda: a.state == "active")
     check.assert_not_awaited()
-    await _cancel(task)
-
-
-async def test_stays_passive_after_the_traffic_timeout_until_the_old_instance_is_gone(caplog):
-    caplog.set_level(logging.ERROR, logger="app.application.instance_takeover")
-    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
-    await backend.claim(_identity("old", "rev-1"), T0)
-    beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
-    check = AsyncMock(return_value=False)
-    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=600)
-    task = asyncio.create_task(new.run())
-    await _until(lambda: new.state == "passive")
-    assert clock.now - T0 >= timedelta(seconds=600)
-    assert any("did not get all traffic" in r.getMessage() for r in caplog.records)
-    asked = check.await_count
-    for _ in range(50):
-        await asyncio.sleep(0)
-    assert check.await_count == asked  # no more API calls once passive
-    assert (await backend.read()).generation == 1
-
-    await _cancel(beat)
-    await backend.release([1])  # the old instance went away
-    await _until(lambda: new.state == "active")
-    assert new.generation == 2
     await _cancel(task)
 
 
@@ -412,54 +395,6 @@ async def test_churn_breaker_off_with_zero():
     await _until(lambda: a.state == "active")
     assert not a.churn_tripped
     await _cancel(task)
-
-
-# ── Cloud Run traffic check ─────────────────────────────────────────────────
-
-
-def _service(state="CONDITION_SUCCEEDED", statuses=(), latest="projects/p/locations/r/services/carrier/revisions/rev-2"):
-    return {"terminalCondition": {"state": state}, "latestReadyRevision": latest, "trafficStatuses": list(statuses)}
-
-
-def test_revision_serves_all_traffic():
-    from app.infrastructure.gcp.cloud_run import revision_serves_all_traffic as serves
-
-    latest = {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}
-    pinned = {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "rev-2", "percent": 100}
-    assert serves(_service(statuses=[latest]), "rev-2")
-    assert not serves(_service(statuses=[latest]), "rev-1")
-    assert serves(_service(statuses=[pinned]), "rev-2")
-    assert serves(_service(statuses=[{**latest, "revision": "rev-2"}]), "rev-2")
-    # Rollout in progress, or the latest revision got no traffic.
-    assert not serves(_service(state="CONDITION_RECONCILING", statuses=[pinned]), "rev-2")
-    assert not serves(_service(statuses=[{**pinned, "revision": "rev-1"}]), "rev-2")
-    # Split traffic, or only a tag (0%).
-    split = [{**pinned, "percent": 90}, {**pinned, "revision": "rev-1", "percent": 10}]
-    assert not serves(_service(statuses=split), "rev-2")
-    tagged = [{**pinned, "revision": "rev-1"}, {**pinned, "percent": 0, "tag": "preview"}]
-    assert not serves(_service(statuses=tagged), "rev-2")
-    assert not serves({}, "rev-2")
-
-
-async def test_cloud_run_traffic_check_asks_the_admin_api(monkeypatch):
-    from app.infrastructure.gcp import cloud_run
-    from app.infrastructure.gcp.rest import GcpError
-
-    metadata = {"project/project-id": "proj", "instance/region": "projects/123/regions/europe-west3"}
-    monkeypatch.setattr(cloud_run, "_metadata", lambda path: metadata[path])
-    client = MagicMock()
-    client.get_json.return_value = _service(
-        statuses=[{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
-    )
-    check = cloud_run.CloudRunTrafficCheck("carrier", "rev-2", client=client)
-    assert await check()
-    url = client.get_json.call_args.args[0]
-    assert url == "https://run.googleapis.com/v2/projects/proj/locations/europe-west3/services/carrier"
-    assert not await cloud_run.CloudRunTrafficCheck("carrier", "rev-1", client=client)()
-
-    client.get_json.side_effect = GcpError("get …: HTTP 403")
-    with pytest.raises(GcpError):
-        await check()
 
 
 # ── runner hub ──────────────────────────────────────────────────────────────
@@ -526,8 +461,8 @@ def test_generation_document_is_keyed_by_service():
     assert Settings(K_SERVICE="carrier-staging", INSTANCE_TAKEOVER_KEY="x").instance_takeover_doc_key() == "x"
 
 
-async def test_container_keys_the_mongo_backend_and_gates_on_traffic_on_cloud_run(monkeypatch):
-    from app.infrastructure.gcp.cloud_run import CloudRunTrafficCheck
+async def test_container_keys_the_mongo_backend_and_gates_on_traffic(monkeypatch):
+    from app.application.instance_takeover import get_traffic_signal
 
     built = {}
 
@@ -541,18 +476,92 @@ async def test_container_keys_the_mongo_backend_and_gates_on_traffic_on_cloud_ru
         FakeMongoBackend,
     )
     container = _container(
-        INSTANCE_TAKEOVER_ENABLED=True, K_SERVICE="carrier-staging", K_REVISION="carrier-staging-00042-abc",
-        INSTANCE_TAKEOVER_CLAIM_DELAY_S=3600,
+        INSTANCE_TAKEOVER_ENABLED=True, K_SERVICE="carrier-staging", INSTANCE_TAKEOVER_CLAIM_DELAY_S=3600,
     )
     container._start_takeover()
     try:
         assert built["doc_id"] == "carrier-staging"
-        check = container.instance_takeover._serving_check
-        assert isinstance(check, CloudRunTrafficCheck)
-        assert (check.service, check.revision) == ("carrier-staging", "carrier-staging-00042-abc")
+        assert container.instance_takeover._serving_check is get_traffic_signal()
     finally:
         container._takeover_task.cancel()
         await asyncio.gather(container._takeover_task, return_exceptions=True)
+    off = _container(INSTANCE_TAKEOVER_ENABLED=True, INSTANCE_TAKEOVER_TRAFFIC_GATE=False)
+    off.instance_generation_backend = InMemoryInstanceGenerationBackend()
+    off._start_takeover()
+    try:
+        assert off.instance_takeover._serving_check is None
+    finally:
+        off._takeover_task.cancel()
+        await asyncio.gather(off._takeover_task, return_exceptions=True)
+
+
+# ── traffic signal middleware ───────────────────────────────────────────────
+
+
+async def _send_through(mw, scope: dict) -> None:
+    await mw(scope, AsyncMock(), AsyncMock())
+
+
+async def test_probes_and_loopback_calls_do_not_count_as_traffic():
+    from app.application.instance_takeover import TrafficSignal
+    from app.api.middleware.traffic_seen import TrafficSeenMiddleware
+
+    signal = TrafficSignal()
+    inner = AsyncMock()
+    mw = TrafficSeenMiddleware(inner, probe_paths=["/health", "/ready"], signal=signal)
+    remote = ("169.254.1.1", 4711)
+    for scope in (
+        {"type": "http", "method": "GET", "path": "/health", "client": remote},
+        {"type": "http", "method": "GET", "path": "/ready", "client": remote},
+        {"type": "http", "method": "GET", "path": "/health/brain", "client": remote},
+        {"type": "http", "method": "POST", "path": "/mcp/datasources/", "client": ("127.0.0.1", 1)},
+        {"type": "http", "method": "GET", "path": "/api/v1/runs", "client": ("::1", 1)},
+        {"type": "lifespan"},
+    ):
+        await _send_through(mw, scope)
+    assert not signal.seen and not await signal()
+    assert inner.await_count == 6  # always passed through
+
+    await _send_through(mw, {"type": "http", "method": "GET", "path": "/healthy-looking", "client": remote})
+    assert signal.seen and await signal() and signal.first == "http GET /healthy-looking"
+
+
+async def test_a_runner_websocket_counts_as_traffic():
+    from app.application.instance_takeover import TrafficSignal
+    from app.api.middleware.traffic_seen import TrafficSeenMiddleware
+
+    signal = TrafficSignal()
+    mw = TrafficSeenMiddleware(AsyncMock(), signal=signal)
+    await _send_through(mw, {"type": "websocket", "path": "/api/v1/runners/connect", "client": ("10.0.0.5", 1)})
+    assert signal.first == "websocket WS /api/v1/runners/connect"
+
+
+async def test_the_app_marks_traffic_on_a_real_request(monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from app.application.instance_takeover import TrafficSignal
+    from app.api.middleware import traffic_seen
+    from fastapi import FastAPI
+
+    signal = TrafficSignal()
+    monkeypatch.setattr(traffic_seen, "get_traffic_signal", lambda: signal)
+    app = FastAPI()
+    app.add_middleware(traffic_seen.TrafficSeenMiddleware)
+
+    @app.get("/health")
+    async def health():
+        return {}
+
+    @app.get("/x")
+    async def x():
+        return {}
+
+    transport = ASGITransport(app=app, client=("203.0.113.9", 1234))
+    async with AsyncClient(transport=transport, base_url="http://t") as client:
+        assert (await client.get("/health")).status_code == 200
+        assert not signal.seen
+        assert (await client.get("/nope")).status_code == 404  # refused requests count too
+    assert signal.seen
 
 
 # ── container ───────────────────────────────────────────────────────────────
@@ -592,6 +601,14 @@ async def test_container_defers_schedulers_and_recovery_until_it_holds_the_gener
     await container.startup()
     try:
         await asyncio.sleep(0.05)
+        # No request has reached it yet: it does not even claim.
+        assert container.instance_takeover.state == "starting"
+        assert (await backend.read()).generation == 1
+        get_traffic_signal().mark("http GET /api/v1/runs")
+        for _ in range(40):
+            if container.instance_takeover.state != "starting":
+                break
+            await asyncio.sleep(0.1)
         assert container.instance_takeover.state == "waiting"
         assert not container.cron_scheduler._scheduler.running
         assert container._recover_task is None

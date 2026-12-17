@@ -32,6 +32,7 @@ from app.api.mcp.brain_server import (
 from app.api.mcp.management_server import get_management_mcp, register_management_tools
 from app.api.middleware.auth import OAuthMiddleware
 from app.api.middleware.secret_mask import SecretMaskingMiddleware
+from app.api.middleware.traffic_seen import TrafficSeenMiddleware
 from app.infrastructure.auth.authorization import (
     AuthorizationPolicy,
     Permission,
@@ -882,6 +883,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Observes only: the first real request tells the instance takeover that
+    # traffic is routed here (app.api.middleware.traffic_seen). Outermost, so
+    # requests the auth layer refuses count too.
+    app.add_middleware(TrafficSeenMiddleware, probe_paths=settings.instance_takeover_probe_paths)
     app.include_router(health_router)
     app.include_router(me_router, prefix=settings.api_prefix)
     app.include_router(teams_router, prefix=settings.api_prefix)

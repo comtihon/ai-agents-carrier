@@ -12,15 +12,15 @@ Sequence (``INSTANCE_TAKEOVER_*`` settings):
 1. **Claim.** ``claim_delay_s`` after startup it takes the next generation
    (an atomic ``$inc``). Generations only grow, so of two processes starting
    at once the later claim wins. While an older generation is still alive,
-   it claims only once its own revision serves all of the service's traffic
-   (``serving_check``: the Cloud Run Admin API). A revision without traffic
-   (``--no-traffic``, a tagged preview, a rolled-back one) never displaces
-   the instance that serves; if Cloud Run then started a fresh instance of
-   the serving revision, that one would claim back, and the two would kill
-   each other in turn. When the check fails (API error, missing IAM) the
-   process does not claim and asks again: the old instance keeps serving,
-   which is the safe side. After ``serving_timeout_s`` it logs an ERROR and
-   stays passive, claiming only when no older generation is alive any more.
+   it claims only once traffic is routed to it (``serving_check``; in the
+   app: the :class:`TrafficSignal` that the ``TrafficSeenMiddleware`` sets on
+   the first real request, i.e. not a health/readiness probe and not a
+   loopback self-call). A process that gets no traffic (a revision deployed
+   without traffic, a new revision before traffic moves to it, a rolled-back
+   one) never displaces the one that serves; if the platform then started a
+   fresh instance of the serving version, that one would claim back, and the
+   two would kill each other in turn. It waits for traffic indefinitely,
+   cheaply. Nothing here is platform-specific: the evidence is a request.
 2. **Hand-over wait.** Before it runs startup recovery and its schedulers, it
    waits until every older live generation has acknowledged the hand-over,
    looks dead (no heartbeat for ``2 * heartbeat_s + poll_s``), or
@@ -36,7 +36,7 @@ Sequence (``INSTANCE_TAKEOVER_*`` settings):
    process's restart recovery resumes them (runner steps re-attach by their
    stored connection id). A process never claims again after yielding.
 
-The newest process whose revision serves all traffic wins, also when that
+The newest process that gets traffic wins, also when that
 is an older revision (a rollback). This assumes the platform does not
 restart a process that exited on its own: true for Cloud Run (an instance of
 a revision without traffic is not replaced), not for a Kubernetes container
@@ -66,13 +66,42 @@ from app.infrastructure.persistence.instance_generation_backend import InstanceG
 
 logger = logging.getLogger(__name__)
 
-# starting: before the claim; passive: will not claim (no traffic in time, or
-# the churn breaker tripped) unless the older generations die.
+# starting: before the claim (also while waiting for traffic); passive: the
+# churn breaker tripped, it will not claim unless the older generations die.
 TakeoverState = Literal["starting", "passive", "waiting", "active", "yielded", "stopped"]
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class TrafficSignal:
+    """Whether a real request reached this process, i.e. traffic is routed here.
+
+    Set by ``app.api.middleware.traffic_seen.TrafficSeenMiddleware``; the
+    instance takeover claims only once it is set (while an older instance is
+    alive). Probes and loopback self-calls do not set it.
+    """
+
+    def __init__(self) -> None:
+        self.seen = False
+        self.first: str | None = None
+
+    def mark(self, what: str) -> None:
+        if not self.seen:
+            self.seen = True
+            self.first = what
+            logger.info("instance takeover: first request routed to this instance: %s", what)
+
+    async def __call__(self) -> bool:
+        return self.seen
+
+
+_traffic_signal = TrafficSignal()
+
+
+def get_traffic_signal() -> TrafficSignal:
+    return _traffic_signal
 
 
 def make_identity(revision: str | None = None) -> InstanceIdentity:
@@ -121,7 +150,6 @@ class InstanceTakeover:
         claim_delay_s: float = 10.0,
         handover_timeout_s: float = 60.0,
         serving_check: Callable[[], Awaitable[bool]] | None = None,
-        serving_timeout_s: float = 1800.0,
         churn_max_claims: int = 4,
         churn_window_s: float = 900.0,
         exit: Callable[[], None] = exit_process,
@@ -137,7 +165,6 @@ class InstanceTakeover:
         self.claim_delay_s = max(0.0, float(claim_delay_s))
         self.handover_timeout_s = max(0.0, float(handover_timeout_s))
         self._serving_check = serving_check
-        self.serving_timeout_s = max(0.0, float(serving_timeout_s))
         self.churn_max_claims = max(0, int(churn_max_claims))
         self.churn_window = timedelta(seconds=max(0.0, float(churn_window_s)))
         self.churn_tripped = False
@@ -214,7 +241,6 @@ class InstanceTakeover:
 
     async def _await_claim_allowed(self) -> None:
         """Return once this process may claim (see the module docstring)."""
-        deadline = self._clock() + timedelta(seconds=self.serving_timeout_s)
         last_reason = ""
         while True:
             state = await self._read()
@@ -225,23 +251,16 @@ class InstanceTakeover:
                 self.state = "passive"
             elif self._serving_check is None:
                 return
-            elif self.state != "passive":
+            else:
                 try:
                     if await self._serving_check():
                         return
-                    reason = "this revision does not serve all traffic yet"
+                    reason = "no request has reached this instance yet (traffic not routed here)"
                 except Exception as exc:  # noqa: BLE001 - never claim on an unknown answer
                     reason = f"the traffic check failed ({type(exc).__name__}: {exc})"
                 if reason != last_reason:
-                    logger.warning("instance takeover: not claiming yet, %s; the old instance keeps serving", reason)
+                    logger.info("instance takeover: not claiming yet, %s; the old instance keeps serving", reason)
                     last_reason = reason
-                if self._clock() >= deadline:
-                    self.state = "passive"
-                    logger.error(
-                        "instance takeover: revision %s did not get all traffic within %d s (%s); staying "
-                        "passive, claiming only once no older instance is alive",
-                        self.identity.revision or "-", int(self.serving_timeout_s), reason,
-                    )
             await self._sleep(self.poll_s)
 
     async def _claim(self) -> None:

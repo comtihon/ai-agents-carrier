@@ -215,9 +215,8 @@ database never displace each other):
 
 1. `INSTANCE_TAKEOVER_CLAIM_DELAY_S` after startup the new process claims the
    next generation (atomic `$inc`, logged at INFO: `claimed generation N`).
-   While an older process is still alive, it first waits until its own
-   revision (`K_REVISION`) serves 100% of the service's traffic, asking the
-   Cloud Run Admin API every `INSTANCE_TAKEOVER_POLL_S` (see the traffic gate
+   While an older process is still alive, it first waits until a real
+   request has reached it, i.e. traffic is routed to it (see the traffic gate
    below).
 2. It runs nothing in the background yet. Startup recovery and the schedulers
    (cron triggers, the waiting-agent watcher, the sweepers) wait until every
@@ -261,50 +260,42 @@ per `INSTANCE_TAKEOVER_POLL_S` per process, plus one write per
 
 ### Traffic gate
 
-A new process claims only when its revision serves all traffic
-(`trafficStatuses` of `projects/*/locations/*/services/$K_SERVICE` in the Cloud
-Run Admin API v2, with `terminalCondition` succeeded). Without it, a revision
-deployed with `--no-traffic`, a tagged preview, a rolled-back revision, or a
-new revision whose traffic moves late would make the serving instance exit;
-Cloud Run would start a new instance of the serving revision (min instances),
-which claims back, and the two would keep killing each other, abandoning
-their in-process runs every time.
+While an older process is alive, a new process claims only after it has
+served at least one real request: any HTTP request or websocket handshake
+(UI polling, API calls, webhooks, a runner reconnecting) except health and
+readiness probes (`INSTANCE_TAKEOVER_PROBE_PATHS`, prefix match, default
+`/health` and `/ready`) and calls from a loopback address (carrier calling
+itself). The platform routes such requests to an instance only once traffic
+goes there, so this works the same on Cloud Run, Kubernetes and Docker, with
+no platform API and no extra IAM.
 
-- Not serving yet: no claim, logged once at WARNING (`not claiming yet, this
-  revision does not serve all traffic yet`); asked again every poll.
-- The API call fails (network, missing IAM): no claim either (WARNING `the
-  traffic check failed …`). The old instance keeps serving meanwhile, which
-  is the safe side; fix the IAM and it claims on the next poll.
-- No traffic within `INSTANCE_TAKEOVER_TRAFFIC_TIMEOUT_S` (30 min): ERROR
-  (`did not get all traffic within …; staying passive`). The process stops
-  asking and claims only once no older process is alive any more.
-- No older process alive (first deploy, the old one crashed): it claims at
-  once, without asking.
+Without the gate, a process that gets no traffic (a revision deployed with
+`--no-traffic`, a new revision before traffic moves to it, a rolled-back
+one) would make the serving instance exit; the platform would start a fresh
+instance of the serving version (min instances), which claims back, and the
+two would keep killing each other, abandoning their in-process runs every
+time.
 
-**IAM.** The service account the carrier Cloud Run service runs as needs
-`run.services.get` on the carrier service itself, i.e. `roles/run.viewer` on
-that service (not the project):
+- Until the first request it logs once at INFO (`not claiming yet, no
+  request has reached this instance yet`) and checks every poll, without a
+  deadline. The old instance keeps serving meanwhile, which is the safe side.
+- No older process alive (first deploy, the old one crashed or shut down):
+  it claims at once, without waiting for a request.
+- `INSTANCE_TAKEOVER_TRAFFIC_GATE=false` turns the gate off (claim after the
+  delay).
 
-```bash
-gcloud run services add-iam-policy-binding "$K_SERVICE" --region "$REGION" \
-  --member "serviceAccount:$CARRIER_SA" --role roles/run.viewer
-```
+Limits of the gate:
 
-```hcl
-resource "google_cloud_run_v2_service_iam_member" "carrier_self_view" {
-  project  = var.project
-  location = var.region
-  name     = google_cloud_run_v2_service.carrier.name
-  role     = "roles/run.viewer"
-  member   = "serviceAccount:${google_service_account.carrier.email}"
-}
-```
-
-The project and region come from the metadata server. Without this role
-every check fails with HTTP 403 and a new revision never displaces a live
-old instance; it takes over only once the old one is gone.
-`INSTANCE_TAKEOVER_TRAFFIC_GATE=false` turns the gate off (claim after the
-delay, as before).
+- A quiet service hands over only with the first request after the
+  traffic switch. Until then the old instance keeps the runners and runs
+  cron; that is harmless, as the work that needs the new instance (a
+  webhook, a run started from the UI) is itself such a request.
+- A request that reaches a process without traffic counts as traffic: a
+  Cloud Run tag URL (preview), port-forwarding to a pod, a direct container
+  port. Opening a tagged preview of carrier therefore makes it take over
+  (the churn breaker below bounds the back-and-forth this can cause).
+- Runner sockets alone do not move: runners stay on the old instance until
+  it closes them, so they are not the first request on the new one.
 
 ### Churn breaker
 
@@ -325,8 +316,8 @@ service is never left without them.
 Limits:
 
 - Cloud Run must send all traffic to one revision, with `max-instances=1`. If
-  traffic is split, no new instance claims while an old one is alive (the
-  traffic gate), so the old one keeps the runners.
+  traffic is split, instances of both revisions get requests and keep
+  displacing each other until the churn breaker stops them.
 - Between the claim and the hand-over (a few seconds, at most the claim delay
   plus one poll) both processes are up. Pub/Sub streams already run on both,
   but each message is still taken once.

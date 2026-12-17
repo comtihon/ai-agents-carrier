@@ -356,7 +356,7 @@ class ApplicationContainer:
         )
 
     def _start_takeover(self) -> None:
-        from app.application.instance_takeover import InstanceTakeover, make_identity
+        from app.application.instance_takeover import InstanceTakeover, get_traffic_signal, make_identity
 
         if self.instance_generation_backend is None:
             from app.infrastructure.persistence.instance_generation_backend import (
@@ -368,11 +368,9 @@ class ApplicationContainer:
                 doc_id=self.settings.instance_takeover_doc_key(),
             )
         s = self.settings
-        serving_check = None
-        if s.instance_takeover_traffic_gate and s.cloud_run_service and s.cloud_run_revision:
-            from app.infrastructure.gcp.cloud_run import CloudRunTrafficCheck
-
-            serving_check = CloudRunTrafficCheck(s.cloud_run_service, s.cloud_run_revision)
+        # Traffic gate: the TrafficSeenMiddleware (app.api.app) sets this on
+        # the first real request.
+        serving_check = get_traffic_signal() if s.instance_takeover_traffic_gate else None
         self.instance_takeover = InstanceTakeover(
             self.instance_generation_backend,
             make_identity(s.cloud_run_revision),
@@ -383,7 +381,6 @@ class ApplicationContainer:
             claim_delay_s=s.instance_takeover_claim_delay_s,
             handover_timeout_s=s.instance_takeover_handover_timeout_s,
             serving_check=serving_check,
-            serving_timeout_s=s.instance_takeover_traffic_timeout_s,
             churn_max_claims=s.instance_takeover_churn_max_claims,
             churn_window_s=s.instance_takeover_churn_window_s,
         )
