@@ -209,10 +209,16 @@ the old instance, and runs that start on the new one wait `ACP_RUNNER_WAIT_S`
 for a runner that never comes.
 
 The instance takeover fixes this through a generation counter in MongoDB
-(collection `carrier_instances`, one document):
+(collection `carrier_instances`, one document per carrier service, keyed by
+`K_SERVICE` or `INSTANCE_TAKEOVER_KEY`, so two carrier services sharing a
+database never displace each other):
 
 1. `INSTANCE_TAKEOVER_CLAIM_DELAY_S` after startup the new process claims the
    next generation (atomic `$inc`, logged at INFO: `claimed generation N`).
+   While an older process is still alive, it first waits until its own
+   revision (`K_REVISION`) serves 100% of the service's traffic, asking the
+   Cloud Run Admin API every `INSTANCE_TAKEOVER_POLL_S` (see the traffic gate
+   below).
 2. It runs nothing in the background yet. Startup recovery and the schedulers
    (cron triggers, the waiting-agent watcher, the sweepers) wait until every
    older generation has handed over, has stopped sending heartbeats
@@ -253,10 +259,74 @@ claim again and take the service back. Cost: one read of a single document
 per `INSTANCE_TAKEOVER_POLL_S` per process, plus one write per
 `INSTANCE_TAKEOVER_HEARTBEAT_S`.
 
+### Traffic gate
+
+A new process claims only when its revision serves all traffic
+(`trafficStatuses` of `projects/*/locations/*/services/$K_SERVICE` in the Cloud
+Run Admin API v2, with `terminalCondition` succeeded). Without it, a revision
+deployed with `--no-traffic`, a tagged preview, a rolled-back revision, or a
+new revision whose traffic moves late would make the serving instance exit;
+Cloud Run would start a new instance of the serving revision (min instances),
+which claims back, and the two would keep killing each other, abandoning
+their in-process runs every time.
+
+- Not serving yet: no claim, logged once at WARNING (`not claiming yet, this
+  revision does not serve all traffic yet`); asked again every poll.
+- The API call fails (network, missing IAM): no claim either (WARNING `the
+  traffic check failed …`). The old instance keeps serving meanwhile, which
+  is the safe side; fix the IAM and it claims on the next poll.
+- No traffic within `INSTANCE_TAKEOVER_TRAFFIC_TIMEOUT_S` (30 min): ERROR
+  (`did not get all traffic within …; staying passive`). The process stops
+  asking and claims only once no older process is alive any more.
+- No older process alive (first deploy, the old one crashed): it claims at
+  once, without asking.
+
+**IAM.** The service account the carrier Cloud Run service runs as needs
+`run.services.get` on the carrier service itself, i.e. `roles/run.viewer` on
+that service (not the project):
+
+```bash
+gcloud run services add-iam-policy-binding "$K_SERVICE" --region "$REGION" \
+  --member "serviceAccount:$CARRIER_SA" --role roles/run.viewer
+```
+
+```hcl
+resource "google_cloud_run_v2_service_iam_member" "carrier_self_view" {
+  project  = var.project
+  location = var.region
+  name     = google_cloud_run_v2_service.carrier.name
+  role     = "roles/run.viewer"
+  member   = "serviceAccount:${google_service_account.carrier.email}"
+}
+```
+
+The project and region come from the metadata server. Without this role
+every check fails with HTTP 403 and a new revision never displaces a live
+old instance; it takes over only once the old one is gone.
+`INSTANCE_TAKEOVER_TRAFFIC_GATE=false` turns the gate off (claim after the
+delay, as before).
+
+### Churn breaker
+
+If the generation advanced more than `INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS` (4)
+times within `INSTANCE_TAKEOVER_CHURN_WINDOW_S` (15 min), instances are
+displacing each other. A process that sees this logs an ERROR (`Churn breaker
+tripped`) and from then on neither claims (unless no older process is alive)
+nor yields, until it restarts. Check the traffic split and the instances.
+`0` turns the breaker off.
+
+### Task failure
+
+If the takeover task itself dies (a bug), the process logs an ERROR (`instance
+takeover task ended unexpectedly`). If it had not gone active yet, it then
+starts the schedulers and startup recovery as without the takeover, so the
+service is never left without them.
+
 Limits:
 
 - Cloud Run must send all traffic to one revision, with `max-instances=1`. If
-  traffic is split, instances of both revisions keep displacing each other.
+  traffic is split, no new instance claims while an old one is alive (the
+  traffic gate), so the old one keeps the runners.
 - Between the claim and the hand-over (a few seconds, at most the claim delay
   plus one poll) both processes are up. Pub/Sub streams already run on both,
   but each message is still taken once.

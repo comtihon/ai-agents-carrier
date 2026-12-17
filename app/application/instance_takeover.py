@@ -9,9 +9,18 @@ old instance, and runs that start on the new one wait for them in vain.
 
 Sequence (``INSTANCE_TAKEOVER_*`` settings):
 
-1. **Claim.** ``claim_delay_s`` after startup, when the process can serve,
-   it takes the next generation (an atomic ``$inc``). Generations only grow,
-   so of two processes starting at once the later claim wins.
+1. **Claim.** ``claim_delay_s`` after startup it takes the next generation
+   (an atomic ``$inc``). Generations only grow, so of two processes starting
+   at once the later claim wins. While an older generation is still alive,
+   it claims only once its own revision serves all of the service's traffic
+   (``serving_check``: the Cloud Run Admin API). A revision without traffic
+   (``--no-traffic``, a tagged preview, a rolled-back one) never displaces
+   the instance that serves; if Cloud Run then started a fresh instance of
+   the serving revision, that one would claim back, and the two would kill
+   each other in turn. When the check fails (API error, missing IAM) the
+   process does not claim and asks again: the old instance keeps serving,
+   which is the safe side. After ``serving_timeout_s`` it logs an ERROR and
+   stays passive, claiming only when no older generation is alive any more.
 2. **Hand-over wait.** Before it runs startup recovery and its schedulers, it
    waits until every older live generation has acknowledged the hand-over,
    looks dead (no heartbeat for ``2 * heartbeat_s + poll_s``), or
@@ -27,12 +36,18 @@ Sequence (``INSTANCE_TAKEOVER_*`` settings):
    process's restart recovery resumes them (runner steps re-attach by their
    stored connection id). A process never claims again after yielding.
 
-The newest *started* process always wins, also when it runs an older
-revision (a rollback). This assumes the platform sends all traffic to one
-revision and does not restart a process that exited on its own: true for
-Cloud Run (an instance of a revision without traffic is not replaced), not
-for a Kubernetes container (restartPolicy: Always), which is why the
-setting is on by default only on Cloud Run.
+The newest process whose revision serves all traffic wins, also when that
+is an older revision (a rollback). This assumes the platform does not
+restart a process that exited on its own: true for Cloud Run (an instance of
+a revision without traffic is not replaced), not for a Kubernetes container
+(restartPolicy: Always), which is why the setting is on by default only on
+Cloud Run.
+
+**Churn breaker.** If the generation advanced more than ``churn_max_claims``
+times within ``churn_window_s`` anyway, instances are displacing each other
+and abandoning their in-process runs each time. A process that sees this
+logs an ERROR and from then on neither claims (unless no older generation is
+alive) nor yields; an operator has to look.
 """
 
 from __future__ import annotations
@@ -51,7 +66,9 @@ from app.infrastructure.persistence.instance_generation_backend import InstanceG
 
 logger = logging.getLogger(__name__)
 
-TakeoverState = Literal["starting", "waiting", "active", "yielded", "stopped"]
+# starting: before the claim; passive: will not claim (no traffic in time, or
+# the churn breaker tripped) unless the older generations die.
+TakeoverState = Literal["starting", "passive", "waiting", "active", "yielded", "stopped"]
 
 
 def _utcnow() -> datetime:
@@ -103,6 +120,10 @@ class InstanceTakeover:
         heartbeat_s: float = 15.0,
         claim_delay_s: float = 10.0,
         handover_timeout_s: float = 60.0,
+        serving_check: Callable[[], Awaitable[bool]] | None = None,
+        serving_timeout_s: float = 1800.0,
+        churn_max_claims: int = 4,
+        churn_window_s: float = 900.0,
         exit: Callable[[], None] = exit_process,
         clock: Callable[[], datetime] = _utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -115,6 +136,11 @@ class InstanceTakeover:
         self.heartbeat_s = max(self.poll_s, float(heartbeat_s))
         self.claim_delay_s = max(0.0, float(claim_delay_s))
         self.handover_timeout_s = max(0.0, float(handover_timeout_s))
+        self._serving_check = serving_check
+        self.serving_timeout_s = max(0.0, float(serving_timeout_s))
+        self.churn_max_claims = max(0, int(churn_max_claims))
+        self.churn_window = timedelta(seconds=max(0.0, float(churn_window_s)))
+        self.churn_tripped = False
         self._exit = exit
         self._clock = clock
         self._sleep = sleep
@@ -129,6 +155,7 @@ class InstanceTakeover:
     async def run(self) -> None:
         """The whole lifecycle; returns once yielded (after ``exit``) or cancelled."""
         await self._sleep(self.claim_delay_s)
+        await self._await_claim_allowed()
         await self._claim()
         if not await self._await_handover():
             return
@@ -157,6 +184,66 @@ class InstanceTakeover:
             logger.warning("instance takeover: reading the generation document failed", exc_info=True)
             return None
 
+    def _alive(self, state: GenerationState, below: int | None = None) -> list:
+        """Live generations (below *below*, if given) with a recent heartbeat."""
+        now = self._clock()
+        return [
+            g for g in state.live
+            if (below is None or g.generation < below) and now - g.heartbeat_at < self.stale_after
+        ]
+
+    def _churning(self, state: GenerationState, limit: int) -> bool:
+        """Whether more than *limit* claims happened within the churn window (trips the breaker)."""
+        if self.churn_tripped:
+            return True
+        if not self.churn_max_claims:
+            return False
+        now = self._clock()
+        recent = [t for t in state.claims if now - t <= self.churn_window]
+        if len(recent) <= limit:
+            return False
+        self.churn_tripped = True
+        logger.error(
+            "instance takeover: the generation advanced %d times within %d min (now %d): instances are "
+            "displacing each other. Churn breaker tripped: this process (instance %s, revision %s) "
+            "no longer claims or yields; check the service's traffic split and instances",
+            len(recent), int(self.churn_window.total_seconds() // 60), state.generation,
+            self.identity.instance_id, self.identity.revision or "-",
+        )
+        return True
+
+    async def _await_claim_allowed(self) -> None:
+        """Return once this process may claim (see the module docstring)."""
+        deadline = self._clock() + timedelta(seconds=self.serving_timeout_s)
+        last_reason = ""
+        while True:
+            state = await self._read()
+            if state is not None and not self._alive(state):
+                return  # nobody serves: claiming displaces no one
+            # Our claim would be one more: it must keep the count at the limit.
+            if state is not None and self._churning(state, self.churn_max_claims - 1):
+                self.state = "passive"
+            elif self._serving_check is None:
+                return
+            elif self.state != "passive":
+                try:
+                    if await self._serving_check():
+                        return
+                    reason = "this revision does not serve all traffic yet"
+                except Exception as exc:  # noqa: BLE001 - never claim on an unknown answer
+                    reason = f"the traffic check failed ({type(exc).__name__}: {exc})"
+                if reason != last_reason:
+                    logger.warning("instance takeover: not claiming yet, %s; the old instance keeps serving", reason)
+                    last_reason = reason
+                if self._clock() >= deadline:
+                    self.state = "passive"
+                    logger.error(
+                        "instance takeover: revision %s did not get all traffic within %d s (%s); staying "
+                        "passive, claiming only once no older instance is alive",
+                        self.identity.revision or "-", int(self.serving_timeout_s), reason,
+                    )
+            await self._sleep(self.poll_s)
+
     async def _claim(self) -> None:
         while True:
             try:
@@ -182,12 +269,12 @@ class InstanceTakeover:
         while True:
             state = await self._read()
             if state is not None:
-                if state.generation > self.generation:
+                if self._superseded(state):
                     await self._yield(state)
                     return False
                 now = self._clock()
                 older = [g for g in state.live if g.generation < self.generation]
-                alive = [g for g in older if now - g.heartbeat_at < self.stale_after]
+                alive = self._alive(state, below=self.generation)
                 if not alive or now >= deadline:
                     if alive:
                         logger.warning(
@@ -217,7 +304,7 @@ class InstanceTakeover:
             if self.state != "active":
                 return
             state = await self._read()
-            if state is not None and state.generation > self.generation:
+            if state is not None and self._superseded(state):
                 await self._yield(state)
                 return
             now = self._clock()
@@ -227,6 +314,13 @@ class InstanceTakeover:
                     last_heartbeat = now
                 except Exception:
                     logger.warning("instance takeover: heartbeat failed", exc_info=True)
+
+    def _superseded(self, state: GenerationState) -> bool:
+        """A newer generation exists and the churn breaker allows yielding to it."""
+        assert self.generation is not None
+        if state.generation <= self.generation:
+            return False
+        return not self._churning(state, self.churn_max_claims)
 
     async def _yield(self, state: GenerationState) -> None:
         assert self.generation is not None

@@ -188,6 +188,280 @@ async def test_stop_releases_the_generation_for_a_successor():
     assert ("a", "exit") not in events
 
 
+# ── MongoDB failures ────────────────────────────────────────────────────────
+
+
+class FlakyBackend(InMemoryInstanceGenerationBackend):
+    """Raises on the named operations while ``failing`` holds them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing: set[str] = set()
+        self.calls: dict[str, int] = {}
+
+    def _maybe_fail(self, op: str) -> None:
+        self.calls[op] = self.calls.get(op, 0) + 1
+        if op in self.failing:
+            raise ConnectionError(f"mongo down ({op})")
+
+    async def read(self):
+        self._maybe_fail("read")
+        return await super().read()
+
+    async def claim(self, identity, now):
+        self._maybe_fail("claim")
+        return await super().claim(identity, now)
+
+    async def heartbeat(self, generation, identity, now):
+        self._maybe_fail("heartbeat")
+        return await super().heartbeat(generation, identity, now)
+
+
+async def test_claim_is_retried_while_mongo_fails():
+    backend, clock, events = FlakyBackend(), Clock(), []
+    backend.failing = {"claim"}
+    a = _takeover(backend, clock, events, "a")
+    task = asyncio.create_task(a.run())
+    await _until(lambda: backend.calls.get("claim", 0) >= 3)
+    assert a.state == "starting" and a.generation is None
+    backend.failing = set()
+    await _until(lambda: a.state == "active")
+    assert a.generation == 1
+    await _cancel(task)
+
+
+async def test_handover_wait_with_mongo_down_proceeds_after_the_timeout_and_never_yields():
+    backend, clock, events = FlakyBackend(), Clock(), []
+    await backend.claim(_identity("old"), T0)  # alive predecessor
+    a = _takeover(backend, clock, events, "a", handover_timeout_s=60)
+    task = asyncio.create_task(a.run())
+    await _until(lambda: a.state == "waiting")
+    backend.failing = {"read"}
+    await backend.claim(_identity("newer"), clock.now)  # a newer generation it cannot see
+    started = clock.now
+    await _until(lambda: a.state == "active")
+    assert clock.now - started >= timedelta(seconds=55)
+    assert events == [("a", "active")]
+    await _cancel(task)
+
+
+async def test_watch_survives_read_and_heartbeat_failures_without_yielding():
+    backend, clock, events = FlakyBackend(), Clock(), []
+    a = _takeover(backend, clock, events, "a", poll_s=5, heartbeat_s=15)
+    task = asyncio.create_task(a.run())
+    await _until(lambda: a.state == "active")
+    backend.failing = {"read", "heartbeat"}
+    await backend.claim(_identity("newer"), clock.now)
+    reads = backend.calls["read"]
+    await _until(lambda: backend.calls["read"] >= reads + 20 and backend.calls.get("heartbeat", 0) >= 3)
+    assert a.state == "active" and ("a", "exit") not in events
+    # Once Mongo answers again, the newer generation is seen and honoured.
+    backend.failing = set()
+    await _until(lambda: a.state == "yielded")
+    assert events[-2:] == [("a", "yield"), ("a", "exit")]
+    await _cancel(task)
+
+
+# ── traffic gate ────────────────────────────────────────────────────────────
+
+
+async def _keep_alive(backend, clock: Clock, generation: int, name: str) -> None:
+    while True:
+        await backend.heartbeat(generation, _identity(name), clock.now)
+        await asyncio.sleep(0)
+
+
+async def test_no_claim_while_the_revision_does_not_serve_all_traffic():
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    await backend.claim(_identity("old", "rev-1"), T0)
+    beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
+    serving = {"value": False}
+    check = AsyncMock(side_effect=lambda: serving["value"])
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=3600)
+    task = asyncio.create_task(new.run())
+    await _until(lambda: check.await_count >= 10)
+    assert (await backend.read()).generation == 1 and new.generation is None and new.state == "starting"
+
+    serving["value"] = True  # traffic moved to rev-2
+    await _until(lambda: new.state == "waiting")
+    assert new.generation == 2
+    await _cancel(task, beat)
+
+
+async def test_no_claim_when_the_traffic_check_fails(caplog):
+    caplog.set_level(logging.WARNING, logger="app.application.instance_takeover")
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    await backend.claim(_identity("old", "rev-1"), T0)
+    beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
+    check = AsyncMock(side_effect=RuntimeError("HTTP 403"))
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=3600)
+    task = asyncio.create_task(new.run())
+    await _until(lambda: check.await_count >= 10)
+    assert (await backend.read()).generation == 1 and new.generation is None
+    warnings = [r for r in caplog.records if "traffic check failed" in r.getMessage()]
+    assert len(warnings) == 1  # logged once, not every poll
+    await _cancel(task, beat)
+
+
+async def test_claims_when_the_revision_serves_all_traffic():
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    old = _takeover(backend, clock, events, "old", "rev-1")
+    old_task = asyncio.create_task(old.run())
+    await _until(lambda: old.state == "active")
+    check = AsyncMock(return_value=True)
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check)
+    new_task = asyncio.create_task(new.run())
+    await _until(lambda: new.state == "active")
+    check.assert_awaited()
+    assert ("old", "exit") in events and new.generation == 2
+    await _cancel(old_task, new_task)
+
+
+async def test_claims_without_asking_when_no_older_instance_is_alive():
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    await backend.claim(_identity("crashed"), T0 - timedelta(minutes=10))
+    check = AsyncMock(side_effect=RuntimeError("no IAM"))
+    a = _takeover(backend, clock, events, "a", serving_check=check)
+    task = asyncio.create_task(a.run())
+    await _until(lambda: a.state == "active")
+    check.assert_not_awaited()
+    await _cancel(task)
+
+
+async def test_stays_passive_after_the_traffic_timeout_until_the_old_instance_is_gone(caplog):
+    caplog.set_level(logging.ERROR, logger="app.application.instance_takeover")
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    await backend.claim(_identity("old", "rev-1"), T0)
+    beat = asyncio.create_task(_keep_alive(backend, clock, 1, "old"))
+    check = AsyncMock(return_value=False)
+    new = _takeover(backend, clock, events, "new", "rev-2", serving_check=check, serving_timeout_s=600)
+    task = asyncio.create_task(new.run())
+    await _until(lambda: new.state == "passive")
+    assert clock.now - T0 >= timedelta(seconds=600)
+    assert any("did not get all traffic" in r.getMessage() for r in caplog.records)
+    asked = check.await_count
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert check.await_count == asked  # no more API calls once passive
+    assert (await backend.read()).generation == 1
+
+    await _cancel(beat)
+    await backend.release([1])  # the old instance went away
+    await _until(lambda: new.state == "active")
+    assert new.generation == 2
+    await _cancel(task)
+
+
+# ── churn breaker ───────────────────────────────────────────────────────────
+
+
+async def test_churn_breaker_stops_claiming(caplog):
+    caplog.set_level(logging.ERROR, logger="app.application.instance_takeover")
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    for i in range(4):  # four claims in the last minutes
+        await backend.claim(_identity(f"p{i}"), T0 - timedelta(minutes=4 - i))
+    beat = asyncio.create_task(_keep_alive(backend, clock, 4, "p3"))
+    check = AsyncMock(return_value=True)
+    new = _takeover(backend, clock, events, "new", serving_check=check, churn_max_claims=4, churn_window_s=900)
+    task = asyncio.create_task(new.run())
+    await _until(lambda: new.state == "passive")
+    assert new.churn_tripped and new.generation is None
+    assert any("Churn breaker tripped" in r.getMessage() for r in caplog.records)
+    for _ in range(50):
+        await clock.sleep(60)  # even once the window has passed: tripped stays tripped
+    assert (await backend.read()).generation == 4
+    check.assert_not_awaited()
+    await _cancel(task, beat)
+
+
+async def test_churn_below_the_limit_still_claims():
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    for i in range(3):
+        await backend.claim(_identity(f"p{i}"), T0 - timedelta(minutes=3 - i))
+    beat = asyncio.create_task(_keep_alive(backend, clock, 3, "p2"))
+    new = _takeover(backend, clock, events, "new", serving_check=AsyncMock(return_value=True), churn_max_claims=4)
+    task = asyncio.create_task(new.run())
+    await _until(lambda: new.state == "waiting")
+    assert new.generation == 4 and not new.churn_tripped
+    await _cancel(task, beat)
+
+
+async def test_churn_breaker_stops_yielding(caplog):
+    caplog.set_level(logging.ERROR, logger="app.application.instance_takeover")
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    a = _takeover(backend, clock, events, "a", churn_max_claims=4, churn_window_s=900)
+    task = asyncio.create_task(a.run())
+    await _until(lambda: a.state == "active")
+    for i in range(4):  # 5 claims within the window: more than 4
+        await backend.claim(_identity(f"x{i}"), clock.now)
+    await _until(lambda: a.churn_tripped)
+    for _ in range(20):
+        await clock.sleep(5)
+    assert a.state == "active" and ("a", "exit") not in events
+    assert any("Churn breaker tripped" in r.getMessage() for r in caplog.records)
+    await _cancel(task)
+
+
+async def test_churn_breaker_off_with_zero():
+    backend, clock, events = InMemoryInstanceGenerationBackend(), Clock(), []
+    for i in range(10):
+        await backend.claim(_identity(f"p{i}"), T0)
+    await backend.release(list(range(1, 11)))
+    a = _takeover(backend, clock, events, "a", churn_max_claims=0)
+    task = asyncio.create_task(a.run())
+    await _until(lambda: a.state == "active")
+    assert not a.churn_tripped
+    await _cancel(task)
+
+
+# ── Cloud Run traffic check ─────────────────────────────────────────────────
+
+
+def _service(state="CONDITION_SUCCEEDED", statuses=(), latest="projects/p/locations/r/services/carrier/revisions/rev-2"):
+    return {"terminalCondition": {"state": state}, "latestReadyRevision": latest, "trafficStatuses": list(statuses)}
+
+
+def test_revision_serves_all_traffic():
+    from app.infrastructure.gcp.cloud_run import revision_serves_all_traffic as serves
+
+    latest = {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}
+    pinned = {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": "rev-2", "percent": 100}
+    assert serves(_service(statuses=[latest]), "rev-2")
+    assert not serves(_service(statuses=[latest]), "rev-1")
+    assert serves(_service(statuses=[pinned]), "rev-2")
+    assert serves(_service(statuses=[{**latest, "revision": "rev-2"}]), "rev-2")
+    # Rollout in progress, or the latest revision got no traffic.
+    assert not serves(_service(state="CONDITION_RECONCILING", statuses=[pinned]), "rev-2")
+    assert not serves(_service(statuses=[{**pinned, "revision": "rev-1"}]), "rev-2")
+    # Split traffic, or only a tag (0%).
+    split = [{**pinned, "percent": 90}, {**pinned, "revision": "rev-1", "percent": 10}]
+    assert not serves(_service(statuses=split), "rev-2")
+    tagged = [{**pinned, "revision": "rev-1"}, {**pinned, "percent": 0, "tag": "preview"}]
+    assert not serves(_service(statuses=tagged), "rev-2")
+    assert not serves({}, "rev-2")
+
+
+async def test_cloud_run_traffic_check_asks_the_admin_api(monkeypatch):
+    from app.infrastructure.gcp import cloud_run
+    from app.infrastructure.gcp.rest import GcpError
+
+    metadata = {"project/project-id": "proj", "instance/region": "projects/123/regions/europe-west3"}
+    monkeypatch.setattr(cloud_run, "_metadata", lambda path: metadata[path])
+    client = MagicMock()
+    client.get_json.return_value = _service(
+        statuses=[{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
+    )
+    check = cloud_run.CloudRunTrafficCheck("carrier", "rev-2", client=client)
+    assert await check()
+    url = client.get_json.call_args.args[0]
+    assert url == "https://run.googleapis.com/v2/projects/proj/locations/europe-west3/services/carrier"
+    assert not await cloud_run.CloudRunTrafficCheck("carrier", "rev-1", client=client)()
+
+    client.get_json.side_effect = GcpError("get …: HTTP 403")
+    with pytest.raises(GcpError):
+        await check()
+
+
 # ── runner hub ──────────────────────────────────────────────────────────────
 
 
@@ -246,6 +520,41 @@ def test_takeover_is_on_by_default_only_on_cloud_run_with_mongo():
     assert Settings(INSTANCE_TAKEOVER_ENABLED=True).instance_takeover_active()
 
 
+def test_generation_document_is_keyed_by_service():
+    assert Settings().instance_takeover_doc_key() == "carrier"
+    assert Settings(K_SERVICE="carrier-staging").instance_takeover_doc_key() == "carrier-staging"
+    assert Settings(K_SERVICE="carrier-staging", INSTANCE_TAKEOVER_KEY="x").instance_takeover_doc_key() == "x"
+
+
+async def test_container_keys_the_mongo_backend_and_gates_on_traffic_on_cloud_run(monkeypatch):
+    from app.infrastructure.gcp.cloud_run import CloudRunTrafficCheck
+
+    built = {}
+
+    class FakeMongoBackend(InMemoryInstanceGenerationBackend):
+        def __init__(self, uri, database, doc_id):
+            super().__init__(doc_id)
+            built["doc_id"] = doc_id
+
+    monkeypatch.setattr(
+        "app.infrastructure.persistence.instance_generation_backend.MongoInstanceGenerationBackend",
+        FakeMongoBackend,
+    )
+    container = _container(
+        INSTANCE_TAKEOVER_ENABLED=True, K_SERVICE="carrier-staging", K_REVISION="carrier-staging-00042-abc",
+        INSTANCE_TAKEOVER_CLAIM_DELAY_S=3600,
+    )
+    container._start_takeover()
+    try:
+        assert built["doc_id"] == "carrier-staging"
+        check = container.instance_takeover._serving_check
+        assert isinstance(check, CloudRunTrafficCheck)
+        assert (check.service, check.revision) == ("carrier-staging", "carrier-staging-00042-abc")
+    finally:
+        container._takeover_task.cancel()
+        await asyncio.gather(container._takeover_task, return_exceptions=True)
+
+
 # ── container ───────────────────────────────────────────────────────────────
 
 
@@ -300,6 +609,48 @@ async def test_container_defers_schedulers_and_recovery_until_it_holds_the_gener
     finally:
         await container.shutdown()
     assert (await backend.read()).live == []
+
+
+async def test_container_falls_back_when_the_takeover_task_dies(monkeypatch, caplog):
+    from app.application.instance_takeover import InstanceTakeover
+
+    caplog.set_level(logging.ERROR, logger="app.core.container")
+
+    async def boom(self) -> None:
+        raise RuntimeError("takeover bug")
+
+    monkeypatch.setattr(InstanceTakeover, "run", boom)
+    container = _container(INSTANCE_TAKEOVER_ENABLED=True)
+    container.instance_generation_backend = InMemoryInstanceGenerationBackend()
+    await container.startup()
+    try:
+        for _ in range(20):
+            if container._recover_task is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert container.cron_scheduler._scheduler.running
+        assert container._recover_task is not None
+        await container._recover_task
+        container.run_repository.list_recovery_candidates.assert_awaited_once()
+        died = [r for r in caplog.records if "takeover task ended unexpectedly" in r.getMessage()]
+        assert died and died[0].exc_info and "takeover bug" in str(died[0].exc_info[1])
+    finally:
+        await container.shutdown()
+
+
+async def test_container_does_not_fall_back_after_a_yield(caplog):
+    caplog.set_level(logging.ERROR, logger="app.core.container")
+    container = _container()
+    container.instance_takeover = MagicMock(state="yielded")
+
+    async def done() -> None:
+        return None
+
+    task = asyncio.create_task(done())
+    await task
+    container._on_takeover_task_done(task)
+    assert container._recover_task is None and not container.cron_scheduler._scheduler.running
+    assert not caplog.records
 
 
 async def test_container_yield_stops_work_and_hands_runs_over(monkeypatch):

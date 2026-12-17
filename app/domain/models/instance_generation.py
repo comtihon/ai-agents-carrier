@@ -39,6 +39,9 @@ class GenerationState(BaseModel):
     holder: InstanceIdentity | None = None
     # Generations that claimed and have not acknowledged a hand-over yet.
     live: list[LiveGeneration] = Field(default_factory=list)
+    # When the last claims happened, oldest first (bounded): the churn breaker
+    # counts how often the generation advanced recently.
+    claims: list[datetime] = Field(default_factory=list)
 
 
 class ClaimResult(BaseModel):

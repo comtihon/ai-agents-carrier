@@ -67,3 +67,23 @@ async def test_heartbeat_and_release(processes):
     assert await b.heartbeat(2, _identity("b"), later)
     [live] = (await a.read()).live
     assert live.generation == 2 and live.heartbeat_at == later
+
+
+async def test_services_sharing_a_database_have_separate_documents(processes):
+    other = MongoInstanceGenerationBackend(_URI, _DB, collection="test_carrier_instances", doc_id="carrier-staging")
+    try:
+        await processes[0].claim(_identity("a"), T0)
+        await processes[0].claim(_identity("b"), T0)
+        claimed = await other.claim(_identity("s"), T0)
+        assert claimed.generation == 1 and claimed.previous.holder is None
+        assert (await processes[1].read()).generation == 2
+    finally:
+        await other.close()
+
+
+async def test_claims_are_recorded_for_the_churn_breaker(processes):
+    a = processes[0]
+    for i in range(25):
+        await a.claim(_identity(f"p{i}"), T0 + timedelta(seconds=i))
+    claims = (await a.read()).claims
+    assert len(claims) == 20 and claims[-1] == T0 + timedelta(seconds=24)

@@ -68,6 +68,11 @@
 | `INSTANCE_TAKEOVER_POLL_S` | `5` | How often each process reads the generation document |
 | `INSTANCE_TAKEOVER_HEARTBEAT_S` | `15` | How often the serving process refreshes its entry. An entry with no refresh for 2× this plus one poll counts as dead |
 | `INSTANCE_TAKEOVER_CLAIM_DELAY_S` | `10` | Delay after startup before a process claims, so it already serves when the old one lets go |
+| `INSTANCE_TAKEOVER_TRAFFIC_GATE` | `true` | On Cloud Run, claim only once this revision serves 100% of the service's traffic (Cloud Run Admin API; the service account needs `roles/run.viewer` on the service). While an older process is alive and the check fails, the process does not claim |
+| `INSTANCE_TAKEOVER_TRAFFIC_TIMEOUT_S` | `1800` | How long a new process waits for all traffic before it logs an ERROR and stays passive (claims only once no older process is alive) |
+| `INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS` | `4` | Churn breaker: more claims than this within the window and processes stop claiming and yielding (ERROR). `0` turns it off |
+| `INSTANCE_TAKEOVER_CHURN_WINDOW_S` | `900` | Window of the churn breaker |
+| `INSTANCE_TAKEOVER_KEY` | unset: `K_SERVICE`, else `carrier` | Key of the generation document; carrier services sharing a database need different keys |
 | `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` | `60` | Longest a new process waits for the old one to hand over before it runs startup recovery and its schedulers anyway |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |

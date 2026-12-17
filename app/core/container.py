@@ -365,8 +365,14 @@ class ApplicationContainer:
 
             self.instance_generation_backend = MongoInstanceGenerationBackend(
                 self.settings.resolved_mongodb_uri(), self.settings.mongodb_database,
+                doc_id=self.settings.instance_takeover_doc_key(),
             )
         s = self.settings
+        serving_check = None
+        if s.instance_takeover_traffic_gate and s.cloud_run_service and s.cloud_run_revision:
+            from app.infrastructure.gcp.cloud_run import CloudRunTrafficCheck
+
+            serving_check = CloudRunTrafficCheck(s.cloud_run_service, s.cloud_run_revision)
         self.instance_takeover = InstanceTakeover(
             self.instance_generation_backend,
             make_identity(s.cloud_run_revision),
@@ -376,8 +382,41 @@ class ApplicationContainer:
             heartbeat_s=s.instance_takeover_heartbeat_s,
             claim_delay_s=s.instance_takeover_claim_delay_s,
             handover_timeout_s=s.instance_takeover_handover_timeout_s,
+            serving_check=serving_check,
+            serving_timeout_s=s.instance_takeover_traffic_timeout_s,
+            churn_max_claims=s.instance_takeover_churn_max_claims,
+            churn_window_s=s.instance_takeover_churn_window_s,
         )
         self._takeover_task = asyncio.create_task(self.instance_takeover.run())
+        self._takeover_task.add_done_callback(self._on_takeover_task_done)
+
+    def _on_takeover_task_done(self, task: asyncio.Task) -> None:
+        """The takeover task ended: fine after a yield or on shutdown, a bug otherwise.
+
+        ERROR (Sentry) when it died. If it died before this process went
+        active, the schedulers and startup recovery never started: start them
+        now, as without the takeover, so the service is not left without them.
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        state = getattr(self.instance_takeover, "state", None)
+        if exc is None and state in ("yielded", "stopped"):
+            return
+        logger.error(
+            "instance takeover task ended unexpectedly in state %s", state,
+            exc_info=(type(exc), exc, exc.__traceback__) if exc is not None else None,
+        )
+        if state in ("active", "yielded", "stopped"):
+            return
+        logger.error("instance takeover: starting schedulers and startup recovery without the takeover")
+        try:
+            if not self.cron_scheduler._scheduler.running:
+                self.cron_scheduler.start()
+        except Exception:
+            logger.exception("starting the schedulers after the takeover task died failed")
+        if self._recover_task is None:
+            self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
 
     async def _on_takeover_active(self) -> None:
         """This process serves now: start what a restart starts."""

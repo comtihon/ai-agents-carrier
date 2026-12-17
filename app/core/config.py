@@ -419,9 +419,29 @@ class Settings(BaseSettings):
     # Longest a new process waits for the old one to hand over before it
     # runs startup recovery and its schedulers anyway.
     instance_takeover_handover_timeout_s: float = Field(default=60.0, alias="INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S")
+    # On Cloud Run, claim only once this revision (K_REVISION) serves 100% of
+    # the service's traffic (Cloud Run Admin API; needs roles/run.viewer on
+    # the service). Off: claim after the delay, whatever the traffic split.
+    instance_takeover_traffic_gate: bool = Field(default=True, alias="INSTANCE_TAKEOVER_TRAFFIC_GATE")
+    # How long a new process waits for all traffic before it gives up and
+    # stays passive (ERROR log); it then claims only once no older process
+    # is alive.
+    instance_takeover_traffic_timeout_s: float = Field(default=1800.0, alias="INSTANCE_TAKEOVER_TRAFFIC_TIMEOUT_S")
+    # Churn breaker: more than this many claims within the window means
+    # instances keep displacing each other; processes then stop claiming
+    # and yielding (ERROR log). 0 turns the breaker off.
+    instance_takeover_churn_max_claims: int = Field(default=4, alias="INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS")
+    instance_takeover_churn_window_s: float = Field(default=900.0, alias="INSTANCE_TAKEOVER_CHURN_WINDOW_S")
+    # Key of the generation document; unset: K_SERVICE, else "carrier". Two
+    # carrier services sharing a database need different keys.
+    instance_takeover_key: str | None = Field(default=None, alias="INSTANCE_TAKEOVER_KEY")
     # Set by Cloud Run: the service and revision of this instance.
     cloud_run_service: str | None = Field(default=None, alias="K_SERVICE")
     cloud_run_revision: str | None = Field(default=None, alias="K_REVISION")
+
+    def instance_takeover_doc_key(self) -> str:
+        """The generation document's ``_id``: one per carrier service."""
+        return self.instance_takeover_key or self.cloud_run_service or "carrier"
 
     def instance_takeover_active(self) -> bool:
         """Whether this process takes part in the instance takeover."""
