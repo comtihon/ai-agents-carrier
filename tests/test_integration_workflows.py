@@ -267,14 +267,14 @@ async def test_duplicate_an_ordinary_workflow(tmp_path, as_subject):
 
 
 # Every phase of gbrain's maintenance cycle (src/core/cycle.ts ALL_PHASES in
-# the airteam gbrain fork). In external mode nothing in gbrain runs them, so
+# the airteam gbrain fork; run_maintenance accepts exactly these). In external mode nothing in gbrain runs them, so
 # the pack must: inline phases through gbrain_maintenance, the agentic ones
 # through plan_maintenance in the dream workflows. Update both lists when
 # gbrain adds a phase.
 GBRAIN_CYCLE_PHASES = [
     "lint", "backlinks", "sync", "fence_repair", "content_repair", "unindexed_files", "synthesize",
     "extract", "extract_facts", "extract_atoms", "resolve_symbol_edges", "patterns", "synthesize_concepts",
-    "recompute_emotional_weight", "fact", "consolidate", "propose_takes", "grade_takes", "calibration_profile",
+    "recompute_emotional_weight", "consolidate", "propose_takes", "grade_takes", "calibration_profile",
     "edge_contradictions", "claim_conflicts", "synthesize_people", "drift", "standing_questions", "ideas",
     "chronicle", "facts_drain", "conversation_facts_backfill", "enrich_thin", "skillopt", "embed", "orphans",
     "learning_derive", "purge", "bookkeeping_gc",

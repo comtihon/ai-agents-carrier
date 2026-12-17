@@ -1,6 +1,6 @@
 # gbrain default workflow (integration pack). Seeded disabled.
 default_key: daily-maintenance
-pack_version: "2"
+pack_version: "3"
 name: "gbrain: daily maintenance pass"
 description: >-
   The nightly pass gbrain's dream/autopilot cycle ran: every inline phase of
@@ -79,12 +79,6 @@ steps:
   - id: recompute_emotional_weight
     type: gbrain_maintenance
     phase: recompute_emotional_weight
-    max_batches: 20
-    ignore_errors: true
-    next: fact
-  - id: fact
-    type: gbrain_maintenance
-    phase: fact
     max_batches: 20
     ignore_errors: true
     next: consolidate

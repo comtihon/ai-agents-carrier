@@ -57,6 +57,7 @@ for 30 s, and never reveals the URL or key. `/health` is unchanged.
 | `GBRAIN_TOOL_PREFIX` | `""` | `gbrain_` only when `GBRAIN_URL` is the Airteam MCP gateway |
 | `GBRAIN_WRITE_NAMESPACE` | `carrier` | slug namespace for agent writes |
 | `GBRAIN_TIMEOUT_SECONDS` | `15` | per-call timeout |
+| `GBRAIN_MAINTENANCE_TIMEOUT_SECONDS` | `90` | per-call timeout of the gbrain workflow steps; gbrain works on one maintenance slice for up to ~60 s |
 | `BRAIN_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs `/mcp/brain` grants; secret |
 | `BRAIN_GRANT_TTL_SECONDS` | `86400` | grant lifetime (= revocation window) |
 
