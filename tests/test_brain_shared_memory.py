@@ -381,7 +381,7 @@ class TestGbrainClient:
                 seen.update(name=name, args=args)
                 return MagicMock(isError=False, content=[MagicMock(type="text", text='{"a": 1}')])
 
-        async def _with_session(fn):
+        async def _with_session(fn, timeout=None):
             return await fn(_Session())
 
         monkeypatch.setattr(client, "_with_session", _with_session)
@@ -396,7 +396,7 @@ class TestGbrainClient:
             async def call_tool(self, name, args):
                 return MagicMock(isError=True, content=[MagicMock(type="text", text="conflict")])
 
-        async def _with_session(fn):
+        async def _with_session(fn, timeout=None):
             return await fn(_Session())
 
         monkeypatch.setattr(client, "_with_session", _with_session)

@@ -32,6 +32,7 @@ Every step stores ``{ok: false, error}`` and carries on with
 """
 from __future__ import annotations
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -80,6 +81,13 @@ def _number(runner: "YamlGraphRunner", step: dict[str, Any], key: str, state: di
         return kind(raw)
     except (TypeError, ValueError):
         raise GbrainStepError(f"[step '{step['id']}'] {key} must be a number, got {raw!r}") from None
+
+
+def _step_timeout() -> float:
+    """gbrain steps wait out a whole maintenance slice (GBRAIN_MAINTENANCE_TIMEOUT_SECONDS)."""
+    from app.core.config import get_settings
+
+    return float(get_settings().gbrain_maintenance_timeout_seconds)
 
 
 def _text(runner: "YamlGraphRunner", step: dict[str, Any], key: str, state: dict) -> str | None:
@@ -165,7 +173,7 @@ def _maintenance_node(runner: "YamlGraphRunner", step: dict[str, Any]) -> Callab
             logger.info("[%s] step '%s' running (gbrain_maintenance %s, brain %s)", runner.id, step_id, phase, brain_id)
             with carrier_run(run_id):
                 outcome = await run_maintenance_until_done(
-                    client.call_tool,
+                    functools.partial(client.call_tool, timeout=_step_timeout()),
                     phase=phase,
                     key_prefix=f"{run_id}:{step_id}",
                     source_id=_text(runner, step, "source_id", state),
@@ -212,7 +220,7 @@ def _call_node(runner: "YamlGraphRunner", step: dict[str, Any]) -> Callable:
             logger.info("[%s] step '%s' running (gbrain_call %s, brain %s)", runner.id, step_id, operation, brain_id)
             client = await brain.client()
             with carrier_run(run_id):
-                result = await client.call_tool(operation, arguments)
+                result = await client.call_tool(operation, arguments, timeout=_step_timeout())
         except (GbrainError, GbrainStepError) as exc:
             return _failure(runner, step, output_key, exc, {"operation": operation, "brain": brain_id})
         return {output_key: {"ok": True, "operation": operation, "result": result, "brain": brain_id}}

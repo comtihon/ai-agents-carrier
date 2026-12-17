@@ -1088,6 +1088,10 @@ class Settings(BaseSettings):
     # Slug namespace every agent write lands under (`<namespace>/...`).
     gbrain_write_namespace: str = Field(default="carrier", alias="GBRAIN_WRITE_NAMESPACE")
     gbrain_timeout_seconds: float = Field(default=15.0, alias="GBRAIN_TIMEOUT_SECONDS")
+    # Per-call timeout of the gbrain workflow steps (gbrain_maintenance,
+    # gbrain_call, gbrain_next_item): gbrain works on one maintenance slice for
+    # up to ~60 s (55 s slice + grace), far past GBRAIN_TIMEOUT_SECONDS.
+    gbrain_maintenance_timeout_seconds: float = Field(default=90.0, alias="GBRAIN_MAINTENANCE_TIMEOUT_SECONDS")
     # Team brains configured by the deployment: a JSON object keyed by team id
     # or exact team name, each {"url", "api_key", "tool_prefix",
     # "write_namespace", "timeout_seconds"} like the GBRAIN_* settings above

@@ -49,3 +49,17 @@ async def test_read_error_is_not_retried(monkeypatch):
     assert len(calls) == 1
     assert "connection failed: ReadError" in str(info.value)
     assert "brain.example.test" not in str(info.value)
+
+
+async def test_call_tool_timeout_overrides_the_default(monkeypatch):
+    client = GbrainClient("https://brain.example.test/mcp", "sk-unit-test-key", timeout_seconds=15)
+    seen: list[float] = []
+
+    async def _once(fn, timeout):
+        seen.append(timeout)
+        return "ok"
+
+    monkeypatch.setattr(client, "_with_session_once", _once)
+    assert await client.call_tool("run_maintenance", {"phase": "chronicle"}, timeout=90) == "ok"
+    assert await client.call_tool("search", {"query": "x"}) == "ok"
+    assert seen == [90.0, 15.0]

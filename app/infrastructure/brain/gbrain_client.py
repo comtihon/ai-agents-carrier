@@ -225,7 +225,7 @@ class GbrainClient:
     def upstream_name(self, name: str) -> str:
         return f"{self._prefix}{name}"
 
-    def _transport(self, headers: dict[str, str]):
+    def _transport(self, headers: dict[str, str], timeout: float):
         """The SDK's streamable-http client context, newest API first."""
         try:
             from mcp.client.streamable_http import streamable_http_client
@@ -236,7 +236,7 @@ class GbrainClient:
                 raise GbrainError("this gbrain URL needs mcp >= 1.24 (egress-guarded transport)")
 
             return streamablehttp_client(
-                self._url, headers=headers, timeout=self._timeout
+                self._url, headers=headers, timeout=timeout
             )
         import httpx
 
@@ -244,39 +244,40 @@ class GbrainClient:
         # session because terminate/close happen inside the same context.
         http_client = httpx.AsyncClient(
             headers=headers,
-            timeout=httpx.Timeout(self._timeout),
+            timeout=httpx.Timeout(timeout),
             follow_redirects=True,
             transport=self._http_transport,
         )
         return _closing(streamable_http_client(self._url, http_client=http_client), http_client)
 
-    async def _with_session(self, fn):
+    async def _with_session(self, fn, timeout: float | None = None):
         """Open one MCP session, run ``fn(session)``, close it, under the timeout.
 
         With OAuth, a refused token (HTTP 401) is dropped and the call tried
         once more with a fresh one: gbrain may have revoked it early.
         """
+        limit = self._timeout if timeout is None else float(timeout)
         try:
-            return await self._with_session_once(fn)
+            return await self._with_session_once(fn, limit)
         except GbrainAuthError:
             if self._token_source is None:
                 raise
             self._token_source.invalidate()
-            return await self._with_session_once(fn)
+            return await self._with_session_once(fn, limit)
         except GbrainConnectError:
             # Nothing reached gbrain, so one more attempt cannot run a call twice.
             await asyncio.sleep(_CONNECT_RETRY_DELAY_S)
-            return await self._with_session_once(fn)
+            return await self._with_session_once(fn, limit)
 
-    async def _with_session_once(self, fn):
+    async def _with_session_once(self, fn, timeout: float):
         import anyio
         import httpx
         from mcp import ClientSession
 
         headers = await self._headers()
         try:
-            with anyio.fail_after(self._timeout):
-                async with self._transport(headers) as (read, write, _):
+            with anyio.fail_after(timeout):
+                async with self._transport(headers, timeout) as (read, write, _):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         return await fn(session)
@@ -295,12 +296,18 @@ class GbrainClient:
                 raise GbrainConnectError(f"gbrain is unreachable ({_safe_reason(exc)})") from None
             if isinstance(leaf, TimeoutError):
                 raise GbrainTimeout(
-                    f"gbrain did not answer within {self._timeout:g}s"
+                    f"gbrain did not answer within {timeout:g}s"
                 ) from None
             raise GbrainError(f"gbrain is unreachable ({_safe_reason(exc)})") from None
 
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        """Call gbrain tool *name* (unprefixed) and return its parsed content."""
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None, *, timeout: float | None = None,
+    ) -> Any:
+        """Call gbrain tool *name* (unprefixed) and return its parsed content.
+
+        *timeout* (seconds) overrides the client's default for this call, e.g.
+        for maintenance slices, which gbrain may work on for about a minute.
+        """
         upstream = self.upstream_name(name)
         args = {k: v for k, v in (arguments or {}).items() if v is not None}
 
@@ -317,7 +324,7 @@ class GbrainClient:
                 raise GbrainError(text)
             return _parse_result(result)
 
-        return await self._with_session(_call)
+        return await self._with_session(_call, timeout)
 
     async def list_tool_names(self) -> list[str]:
         async def _list(session):
