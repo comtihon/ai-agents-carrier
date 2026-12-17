@@ -401,6 +401,54 @@ class Settings(BaseSettings):
     # marked failed and its workflow disabled. 0 turns the guard off.
     run_recovery_max_attempts: int = Field(default=3, alias="RUN_RECOVERY_MAX_ATTEMPTS")
 
+    # --- Instance takeover (app.application.instance_takeover) ---
+    # The newest process claims a generation in MongoDB and older ones hand
+    # over (close runner sockets, exit) so only one serves runners and runs.
+    # Unset: on when running on Cloud Run (K_SERVICE set) with the MongoDB
+    # backend, off elsewhere (local, tests, Kubernetes, whose rollout already
+    # stops the old pod). True needs MongoDB.
+    instance_takeover_enabled: bool | None = Field(default=None, alias="INSTANCE_TAKEOVER_ENABLED")
+    # How often every process reads the generation document.
+    instance_takeover_poll_s: float = Field(default=5.0, alias="INSTANCE_TAKEOVER_POLL_S")
+    # How often the serving process refreshes its live entry; one without a
+    # refresh for 2x this plus a poll counts as dead.
+    instance_takeover_heartbeat_s: float = Field(default=15.0, alias="INSTANCE_TAKEOVER_HEARTBEAT_S")
+    # Delay after startup before claiming, so the process can already serve
+    # (and the platform routes traffic to it) when the old one lets go.
+    instance_takeover_claim_delay_s: float = Field(default=10.0, alias="INSTANCE_TAKEOVER_CLAIM_DELAY_S")
+    # Longest a new process waits for the old one to hand over before it
+    # runs startup recovery and its schedulers anyway.
+    instance_takeover_handover_timeout_s: float = Field(default=60.0, alias="INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S")
+    # While an older process is alive, claim only once a real request reached
+    # this process (traffic is routed here). Probes on these path prefixes and
+    # loopback self-calls do not count. Off: claim after the delay.
+    instance_takeover_traffic_gate: bool = Field(default=True, alias="INSTANCE_TAKEOVER_TRAFFIC_GATE")
+    instance_takeover_probe_paths: list[str] = Field(
+        default_factory=lambda: ["/health", "/ready"], alias="INSTANCE_TAKEOVER_PROBE_PATHS",
+    )
+    # Churn breaker: more than this many claims within the window means
+    # instances keep displacing each other; processes then stop claiming
+    # and yielding (ERROR log). 0 turns the breaker off.
+    instance_takeover_churn_max_claims: int = Field(default=4, alias="INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS")
+    instance_takeover_churn_window_s: float = Field(default=900.0, alias="INSTANCE_TAKEOVER_CHURN_WINDOW_S")
+    # Key of the generation document; unset: K_SERVICE (Cloud Run), else
+    # "carrier". Two carrier services sharing a database need different keys
+    # (set this outside Cloud Run).
+    instance_takeover_key: str | None = Field(default=None, alias="INSTANCE_TAKEOVER_KEY")
+    # Set by Cloud Run: the service and revision of this instance.
+    cloud_run_service: str | None = Field(default=None, alias="K_SERVICE")
+    cloud_run_revision: str | None = Field(default=None, alias="K_REVISION")
+
+    def instance_takeover_doc_key(self) -> str:
+        """The generation document's ``_id``: one per carrier service."""
+        return self.instance_takeover_key or self.cloud_run_service or "carrier"
+
+    def instance_takeover_active(self) -> bool:
+        """Whether this process takes part in the instance takeover."""
+        if self.instance_takeover_enabled is not None:
+            return self.instance_takeover_enabled
+        return bool(self.cloud_run_service) and self.workflow_backend_type == "mongodb"
+
     # --- Webhook / HTTP trigger ---
     webhook_secret: str | None = Field(default=None, alias="WEBHOOK_SECRET")
 

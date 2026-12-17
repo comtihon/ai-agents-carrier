@@ -190,6 +190,12 @@ class ApplicationContainer:
     # installations, routing policy and the delivery / rule claims. Always
     # present in production; None in legacy test setups (routes answer 503).
     github: Any = None
+    # Instance takeover (app.application.instance_takeover): built in
+    # startup() when settings.instance_takeover_active(). The backend may be
+    # injected (tests); otherwise MongoDB.
+    instance_generation_backend: Any = None
+    instance_takeover: Any = None
+    _takeover_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
     # References to background tasks created in startup() — held so they
     # can't be garbage-collected mid-flight, and cancelled on shutdown().
     _recover_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
@@ -257,7 +263,13 @@ class ApplicationContainer:
             except Exception:
                 logger.exception("failed to ensure github_claims indexes")
         await self.mcp_tools_provider.start()
-        self.cron_scheduler.start()
+        # With the instance takeover, the schedulers and startup recovery wait
+        # until this process holds the newest generation and the previous one
+        # handed over (see _start_takeover); they are what an old process
+        # would otherwise run twice.
+        takeover = self.settings.instance_takeover_active()
+        if not takeover:
+            self.cron_scheduler.start()
         if self.settings.pubsub_enabled and self.pubsub_subscriber is None:
             self.pubsub_subscriber = PubSubSubscriberManager(
                 subscription_prefix=self.settings.pubsub_subscription_prefix,
@@ -284,7 +296,10 @@ class ApplicationContainer:
         self._stream_housekeeping_task = asyncio.create_task(
             self._stream_store_housekeeping()
         )
-        self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+        if takeover:
+            self._start_takeover()
+        else:
+            self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
         # Data source MCP tools are loaded detached: the /mcp/datasources
         # endpoint only answers once uvicorn is serving, so this must never be
         # awaited inline during startup.
@@ -338,6 +353,103 @@ class ApplicationContainer:
             _IT(seconds=60),
             id="waiting_agent_watcher",
             replace_existing=True,
+        )
+
+    def _start_takeover(self) -> None:
+        from app.application.instance_takeover import InstanceTakeover, get_traffic_signal, make_identity
+
+        if self.instance_generation_backend is None:
+            from app.infrastructure.persistence.instance_generation_backend import (
+                MongoInstanceGenerationBackend,
+            )
+
+            self.instance_generation_backend = MongoInstanceGenerationBackend(
+                self.settings.resolved_mongodb_uri(), self.settings.mongodb_database,
+                doc_id=self.settings.instance_takeover_doc_key(),
+            )
+        s = self.settings
+        # Traffic gate: the TrafficSeenMiddleware (app.api.app) sets this on
+        # the first real request.
+        serving_check = get_traffic_signal() if s.instance_takeover_traffic_gate else None
+        self.instance_takeover = InstanceTakeover(
+            self.instance_generation_backend,
+            make_identity(s.cloud_run_revision),
+            on_active=self._on_takeover_active,
+            on_yield=self._on_takeover_yield,
+            poll_s=s.instance_takeover_poll_s,
+            heartbeat_s=s.instance_takeover_heartbeat_s,
+            claim_delay_s=s.instance_takeover_claim_delay_s,
+            handover_timeout_s=s.instance_takeover_handover_timeout_s,
+            serving_check=serving_check,
+            churn_max_claims=s.instance_takeover_churn_max_claims,
+            churn_window_s=s.instance_takeover_churn_window_s,
+        )
+        self._takeover_task = asyncio.create_task(self.instance_takeover.run())
+        self._takeover_task.add_done_callback(self._on_takeover_task_done)
+
+    def _on_takeover_task_done(self, task: asyncio.Task) -> None:
+        """The takeover task ended: fine after a yield or on shutdown, a bug otherwise.
+
+        ERROR (Sentry) when it died. If it died before this process went
+        active, the schedulers and startup recovery never started: start them
+        now, as without the takeover, so the service is not left without them.
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        state = getattr(self.instance_takeover, "state", None)
+        if exc is None and state in ("yielded", "stopped"):
+            return
+        logger.error(
+            "instance takeover task ended unexpectedly in state %s", state,
+            exc_info=(type(exc), exc, exc.__traceback__) if exc is not None else None,
+        )
+        if state in ("active", "yielded", "stopped"):
+            return
+        logger.error("instance takeover: starting schedulers and startup recovery without the takeover")
+        try:
+            if not self.cron_scheduler._scheduler.running:
+                self.cron_scheduler.start()
+        except Exception:
+            logger.exception("starting the schedulers after the takeover task died failed")
+        if self._recover_task is None:
+            self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+
+    async def _on_takeover_active(self) -> None:
+        """This process serves now: start what a restart starts."""
+        if not self.cron_scheduler._scheduler.running:
+            self.cron_scheduler.start()
+        self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+
+    async def _on_takeover_yield(self) -> None:
+        """A newer process took over: stop starting work, send runners there.
+
+        The runs executing here are left as a crash leaves them (the process
+        exits right after); the new process's startup recovery resumes them.
+        Their crash-loop counters are zeroed first, as this is a hand-over,
+        not a crash, so repeated deploys never quarantine a long run.
+        """
+        from app.application.runners import get_runner_hub
+
+        self.cron_scheduler.stop()
+        if self.pubsub_subscriber is not None:
+            try:
+                self.pubsub_subscriber.stop()
+            except Exception:
+                logger.exception("stopping the Pub/Sub subscriber on hand-over failed")
+        if self._recover_task is not None and not self._recover_task.done():
+            self._recover_task.cancel()
+        await get_runner_hub().retire()
+        reset = getattr(self.run_repository, "reset_recovery_attempts", None)
+        if reset is not None:
+            for run_id in list(self.live_runners):
+                try:
+                    await reset(run_id)
+                except Exception:
+                    logger.warning("run %s: resetting recovery attempts on hand-over failed", run_id, exc_info=True)
+        logger.warning(
+            "handed over to a newer instance; %d run(s) in this process are left for its recovery",
+            len(self.live_runners),
         )
 
     @property
@@ -1089,6 +1201,9 @@ class ApplicationContainer:
         except Exception:
             logger.exception("Failed to query incomplete runs for recovery")
             return
+        # Runs this process already executes (started while it waited for the
+        # hand-over) are not recovered a second time.
+        candidates = [c for c in candidates if c.id not in self.live_runners]
         if not candidates:
             return
         logger.info("Recovering %d incomplete run(s) after restart", len(candidates))
@@ -1420,9 +1535,16 @@ class ApplicationContainer:
         self.cron_scheduler.stop()
         if self.pubsub_subscriber is not None:
             self.pubsub_subscriber.stop()
-        for task in (self._recover_task, self._datasources_mcp_task):
+        for task in (self._recover_task, self._datasources_mcp_task, self._takeover_task):
             if task is not None and not task.done():
                 task.cancel()
+        if self.instance_takeover is not None:
+            await self.instance_takeover.stop()
+        if self.instance_generation_backend is not None:
+            try:
+                await self.instance_generation_backend.close()
+            except Exception:
+                logger.debug("closing the instance generation backend failed", exc_info=True)
         await self.mcp_tools_provider.stop()
         await self.mongo_provider.close()
         if self.checkpointer is not None:
