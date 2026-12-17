@@ -33,6 +33,11 @@ from app.api.middleware.auth import _is_unprotected
         ("POST", "/mcp/datasources"),
         ("POST", "/mcp/management"),
         ("POST", "/mcp/management/"),
+        # Credential broker — agents present a run-bound grant, verified by
+        # app.api.broker (McpProxyApp / llm_proxy), not a user JWT.
+        ("POST", "/mcp/proxy/github"),
+        ("GET", "/mcp/proxy/github"),
+        ("POST", "/llm-proxy/anthropic/v1/messages"),
         # Slack button URLs opened in a browser: a click sends no Authorization
         # header, so the GET forms must stay open.
         ("GET", "/api/v1/callbacks/abc-123/approve"),
@@ -105,6 +110,8 @@ def test_sibling_prefixes_are_not_exempted() -> None:
     assert _is_unprotected("POST", "/mcp/managementfoo") is False
     assert _is_unprotected("POST", "/api/v1/webhooksfoo") is False
     assert _is_unprotected("POST", "/api/v1/callbacks/slackfoo/x") is False
+    assert _is_unprotected("POST", "/mcp/proxyfoo") is False
+    assert _is_unprotected("POST", "/llm-proxyfoo/x") is False
 
 
 def test_method_exemption_does_not_leak_to_other_methods() -> None:
