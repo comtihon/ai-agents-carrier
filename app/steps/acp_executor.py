@@ -110,6 +110,9 @@ def has_expected_fields(text: str, fields: list[str]) -> bool:
     """Whether *text* carries at least one of the output-protocol fields as JSON/YAML."""
     if not fields:
         return True
+    from app.steps.agent_outcome import strip_status_lines
+
+    text = strip_status_lines(text)
     candidates = [text]
     fence = re.search(r"```(?:yaml|json)?\s*\n?(.*)\n?\s*```", text, re.DOTALL | re.IGNORECASE)
     if fence:
@@ -123,6 +126,14 @@ def has_expected_fields(text: str, fields: list[str]) -> bool:
             if isinstance(parsed, dict) and any(f in parsed for f in fields):
                 return True
     return False
+
+
+def reports_failure(text: str) -> bool:
+    """Whether the agent's reply carries a ``STEP_STATUS: failed`` line."""
+    from app.steps.agent_outcome import FAILED_STATUSES, extract_status
+
+    _, status, _ = extract_status({"result": text})
+    return status in FAILED_STATUSES
 
 
 def _yaml_load(text: str) -> Any:
@@ -808,15 +819,20 @@ async def run_acp_agent(
             meta_out = _merge_meta(meta_out, follow_meta)
 
         # The output protocol was not met: ask once more in the same session.
+        # An agent that already reported failure is not asked again: the nudge's
+        # answer would replace the reply that says why.
         expected = list((step.get("output_mapping") or {}).keys())
-        if expected and final_text and not has_expected_fields(final_text, expected) and (result or {}).get("stopReason") == "end_turn":
+        if (expected and final_text and not has_expected_fields(final_text, expected)
+                and (result or {}).get("stopReason") == "end_turn"
+                and not reports_failure(final_text)):
             sink.add("asking the agent for the structured output fields")
             turn_text.clear()
             nudge = await conn.request("session/prompt", {
                 "sessionId": session_id,
                 "prompt": [{"type": "text", "text": (
                     "Your answer did not include the required output. Reply with ONLY a JSON object "
-                    f"with these fields: {', '.join(expected)}. No prose."
+                    f"with these fields: {', '.join(expected)}, step_status (\"ok\" or \"failed\") "
+                    "and, when failed, step_error. No prose."
                 )}],
             })
             nudge_text, nudge_meta = _turn_result(nudge, turn_text, chunks)

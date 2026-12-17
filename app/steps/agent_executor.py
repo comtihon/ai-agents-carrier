@@ -51,6 +51,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app.steps.agent_outcome import AgentStepFailed
+
 
 class AgentNeedsInput(RuntimeError):
     """The agent ended asking questions and the step asked for them back
@@ -61,16 +63,14 @@ class AgentNeedsInput(RuntimeError):
         self.questions = questions
 
 
-class MetaLLMRejectionError(RuntimeError):
+class MetaLLMRejectionError(AgentStepFailed):
     """Raised when meta-LLM quality gate rejects a step's output.
 
     Carries the already-mapped workflow state so callers can surface the
     agent's actual output alongside the rejection reason instead of discarding it.
     """
     def __init__(self, message: str, mapped_result: dict[str, Any], reason: str) -> None:
-        super().__init__(message)
-        self.mapped_result = mapped_result
-        self.reason = reason
+        super().__init__(message, reason=reason, mapped_result=mapped_result)
 from langgraph.types import interrupt
 
 from app.core.config import get_settings
@@ -290,6 +290,13 @@ def _build_agent_config(
             f"{field_list}"
         )
         system_prompt = f"{system_prompt}{protocol}" if system_prompt else protocol.lstrip()
+    if step is not None:
+        # How the agent says it could not do the task: carrier decides the
+        # step's outcome from it without an LLM (app.steps.agent_outcome).
+        from app.steps.agent_outcome import result_protocol
+
+        _result_protocol = result_protocol(structured=bool(_protocol_keys))
+        system_prompt = f"{system_prompt}{_result_protocol}" if system_prompt else _result_protocol.lstrip()
 
     # --- MCP servers ---
     raw_integrations: list[McpIntegrationConfig] = settings.get_mcp_integrations()
@@ -900,6 +907,7 @@ async def execute_agent_step(
     workflow_brain_access: str | None = None,
     workflow_brain_write_prefixes: list[str] | None = None,
     workflow_team_id: str | None = None,
+    task_text: str | None = None,
 ) -> dict[str, Any]:
     """Execute a ``langgraph-agent`` or ``claude-agent`` step.
 
@@ -947,6 +955,10 @@ async def execute_agent_step(
         The workflow's team. Its agents use that team's gbrain when it has one
         (UI override or ``GBRAIN_TEAMS``), else the global one; the grant
         carries it so ``/mcp/brain`` calls the same brain.
+    task_text:
+        The step's ``user_template`` rendered against state. When given it is
+        the agent's task (``request``) instead of the run's request, and only
+        the keys ``input_mapping`` names travel with it.
 
     Returns
     -------
@@ -994,6 +1006,10 @@ async def execute_agent_step(
     # --- 4. Build input from state via input_mapping ---
     input_mapping: dict[str, str] | None = step.get("input_mapping")
     input_data: dict[str, Any] = _apply_mapping(state, input_mapping)
+    if task_text is not None:
+        # The step's rendered user_template IS the task: it replaces the run's
+        # request, and the rest of state only travels when input_mapping names it.
+        input_data = {**(input_data if input_mapping else {}), "request": task_text}
     # If a previous ask_context interrupt was answered, fold those answers into
     # the input so the agent can use them as clarifying context.
     if state.get("_clarification_answers"):
@@ -1563,6 +1579,17 @@ async def _clear_pending_question(run_repository: Any, run_id: str) -> None:
         logger.debug("clearing the pending question of run %s failed", run_id, exc_info=True)
 
 
+def _partial_mapping(step: dict[str, Any], raw_output: dict[str, Any]) -> dict[str, Any]:
+    """What of a failed agent's output still maps to workflow state (shown in the UI)."""
+    mapping: dict[str, str] | None = step.get("output_mapping")
+    output_key: str | None = step.get("output_key")
+    if mapping:
+        return {wk: raw_output[ak] for ak, wk in mapping.items() if ak in raw_output}
+    if output_key and "result" in raw_output:
+        return {output_key: raw_output["result"]}
+    return {}
+
+
 async def _finalize_agent_output(
     step: dict[str, Any],
     raw_output: dict[str, Any],
@@ -1580,6 +1607,11 @@ async def _finalize_agent_output(
     do not depend on how the agent was driven.
     """
     step_id: str = step["id"]
+    from app.steps import agent_outcome as _outcome
+
+    # The agent's own verdict (a STEP_STATUS line), stripped from the text so
+    # the structured extraction below still parses what is left.
+    raw_output, _agent_status, _agent_reason = _outcome.extract_status(raw_output)
     # --- 5d-pre. Extract structured output from free-form "result" text ---
     # Agent pod frameworks wrap Claude's response in {"result": "...", "token_usage": {...}}
     # even when the Output Protocol or system prompt instructed Claude to return structured
@@ -1643,6 +1675,10 @@ async def _finalize_agent_output(
                 **_parsed_out,
                 **{k: v for k, v in raw_output.items() if k not in _parsed_out and k != "result"},
             }
+            # A step_status inside the structured answer counts too.
+            raw_output, _parsed_status, _parsed_reason = _outcome.extract_status(raw_output)
+            if _parsed_status is not None:
+                _agent_status, _agent_reason = _parsed_status, _parsed_reason
 
     # --- 5d. Surface unanswered clarify-tool question, then meta-LLM ---
     # If the agent called the clarify tool but nobody answered (timeout or skip),
@@ -1702,6 +1738,15 @@ async def _finalize_agent_output(
                 pass
             _surfaced_pending = True
 
+    # --- 5a. Deterministic outcome (no LLM): refused/truncated turn, the
+    # agent's own failure report, no output, structured success_criteria.
+    if not _surfaced_pending:
+        _why = _outcome.deterministic_failure(step, raw_output, _agent_status, _agent_reason)
+        if _why:
+            _failed_mapped = _partial_mapping(step, raw_output)
+            _apply_usage_keys(_failed_mapped, step_id, raw_output, None)
+            raise AgentStepFailed(f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped)
+
     # --- 5b. Meta-LLM step evaluation ---
     # Run BEFORE output_mapping validation so the quality gate fires even when
     # the agent returned plain text instead of structured fields.  This produces
@@ -1711,7 +1756,7 @@ async def _finalize_agent_output(
     _meta_llm_verdict: dict[str, Any] | None = None
     _meta_llm_usage: dict[str, int] | None = None
     if use_meta_llm and not _surfaced_pending:
-        _sc = step.get("success_criteria") if isinstance(step, dict) else None
+        _sc = _outcome.criteria_text(step.get("success_criteria")) if isinstance(step, dict) else None
         _fc = step.get("fail_criteria") if isinstance(step, dict) else None
         logger.info(
             "[step '%s'] running meta-LLM evaluation (success_criteria=%r, fail_criteria=%r)",
@@ -1792,6 +1837,16 @@ async def _finalize_agent_output(
             mapped_result=_raw_mapped,
             reason=f"Agent returned plain text instead of structured output. Agent said: {_raw_snippet}",
         )
+
+    # Every field the output protocol asked for (or success_criteria.required)
+    # must be there: a missing one renders downstream templates empty.
+    if not _surfaced_pending and raw_output.get("context_sufficient", True) is not False:
+        _missing = [k for k in _outcome.required_output_keys(step) if k not in raw_output]
+        if _missing:
+            _why = f"the agent's output is missing required field(s) {_missing}"
+            _failed_mapped = _partial_mapping(step, raw_output)
+            _apply_usage_keys(_failed_mapped, step_id, raw_output, _meta_llm_usage)
+            raise AgentStepFailed(f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped)
 
     # Fail fast when the agent returned {"error": "...", "token_usage": {...}} with no
     # "result" key — this is the framework's error format (max iterations, API error, etc.).

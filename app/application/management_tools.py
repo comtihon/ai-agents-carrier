@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from app.domain.models.graph_run import GraphRun
+from app.domain.models.graph_run import GraphRun, run_outcome
 from app.application.visibility import (
     VisibilityError,
     approval_case_visible,
@@ -501,6 +501,9 @@ async def get_run(deps: ManagementDeps, run_id: str) -> str:
         f"Workflow: {run.graph_id}",
         f"Status: {run.status}",
     ]
+    outcome = run_outcome(run)
+    if outcome and outcome != run.status:
+        parts.append(f"Outcome: {outcome}")
     if run.step_statuses:
         parts.append("Steps:")
         for step_id, status in run.step_statuses.items():

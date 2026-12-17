@@ -118,6 +118,10 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
         # handlers to mark step_statuses["that_step"] = "failed" rather than
         # the default "finished" inferred from a non-empty output dict.
         "__failed_step__":            Annotated[Any, _last_wins],    # type: ignore[assignment]
+        # {"step": id, "error": msg} of the most recent step that failed but
+        # was told to carry on (ignore_errors). Marks that step "failed" in
+        # step_statuses without the fail-fast guard stopping the run.
+        "__step_error__":             Annotated[Any, _last_wins],    # type: ignore[assignment]
         # Quality-gate rejection fields — written by _agent_node when meta-LLM
         # or output-mapping validation fails.  Must be in the schema or LangGraph
         # silently drops them from the update stream before step_outputs is written.
@@ -224,6 +228,13 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
             # step finished, which is exactly what was observed in the UI.
             fields[f"_agent_progress_{step['id']}"] = Any  # type: ignore[assignment]
             fields[f"_live_token_usage_{step['id']}"] = Any  # type: ignore[assignment]
+    # Steps without output_key store their result under the step id
+    # (sentry, http_call, pubsub_publish, slack, ignore_errors captures, ...).
+    # Undeclared, LangGraph drops that update: the step showed "finished" with
+    # a null output and later steps could not read it.
+    for step in steps:
+        if "output_key" not in step and step.get("id"):
+            fields.setdefault(step["id"], Any)  # type: ignore[arg-type]
     # Internal field: agent_url stored while a run is in waiting_agent state
     fields["_agent_url"] = Any  # type: ignore[assignment]
     # Internal field: clarification answers from ask_context interrupt, forwarded to agent re-run
@@ -314,7 +325,43 @@ def step_status_from_output(
         return "skipped"
     if isinstance(output, dict) and output.get("__failed_step__") == node_name:
         return "failed"
+    if soft_failure_of(output, node_name) is not None:
+        return "failed"
     return "finished"
+
+
+def fail_run_ending_on_failed_step(run: Any) -> None:
+    """A run whose graph ended right after a step failed has failed.
+
+    The fail-fast guard stops a run in the step *after* a failure; when the
+    failed step is the last one there is no next step, the graph simply ends
+    and the run used to read ``completed`` with its only work failed.
+    """
+    state = run.state if isinstance(run.state, dict) else {}
+    failed = state.get("__failed_step__")
+    if not failed:
+        return
+    run.status = "failed"
+    run.current_step = None
+    if isinstance(run.step_statuses, dict) and failed in run.step_statuses:
+        run.step_statuses[failed] = "failed"
+    if not state.get("error"):
+        run.state = {**state, "error": f"step '{failed}' failed"}
+
+
+def soft_failure(step_id: str, error: str) -> dict[str, Any]:
+    """State update marking *step_id* failed while the run goes on (``ignore_errors``)."""
+    return {"__step_error__": {"step": step_id, "error": error}}
+
+
+def soft_failure_of(output: Any, node_name: str) -> str | None:
+    """The error of a soft failure *node_name* recorded in *output*, or None."""
+    if not isinstance(output, dict):
+        return None
+    marker = output.get("__step_error__")
+    if isinstance(marker, dict) and marker.get("step") == node_name:
+        return str(marker.get("error") or "failed")
+    return None
 
 
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
@@ -344,7 +391,7 @@ def _parse_questions_string(raw: str) -> list[str]:
     return lines
 
 
-_PROBE_IGNORED_KEYS = frozenset({"__failed_step__"})
+_PROBE_IGNORED_KEYS = frozenset({"__failed_step__", "__step_error__"})
 
 
 def _probe_repr(value: Any) -> str:
@@ -662,9 +709,11 @@ async def stream_graph_to_pause(
         run.status = "completed"
     run.current_step = _effective_next
     run.state = await merge_out_of_band_state(run_repository, run.id, dict(snap.values))
+    if run.status == "completed":
+        fail_run_ending_on_failed_step(run)
     run.touch()
     await run_repository.update(run)
-    if run.status == "completed":
+    if run.status in ("completed", "failed"):
         await _close_openhands_conversations(runner, snap.values)
         if runner._pvc_lease_repository is not None:
             from app.core.config import get_settings as _get_settings
@@ -1977,6 +2026,11 @@ class YamlGraphRunner:
         use_meta_llm = self._use_meta_llm
         brain_access = self._brain_access
         brain_write_prefixes = self._brain_write_prefixes
+        from app.steps.agent_outcome import validate_criteria_definition
+
+        criteria_error = validate_criteria_definition(step.get("success_criteria"))
+        if criteria_error:
+            raise ValueError(f"Step '{step['id']}' in graph '{graph_id}': {criteria_error}")
 
         async def node(state: dict) -> dict:
             step_id = step["id"]
@@ -1987,7 +2041,10 @@ class YamlGraphRunner:
                     "ensure the ApplicationContainer has an agent_backend configured",
                     graph_id, step_id,
                 )
-                return {step.get("output_key", step_id): {"error": "agent backend not configured"}}
+                _msg = f"[step '{step_id}'] agent backend not configured"
+                if step.get("ignore_errors"):
+                    return {step.get("output_key") or step_id: {"error": _msg, "ok": False}, **soft_failure(step_id, _msg)}
+                return {"__failed_step__": step_id, "error": _msg}
 
             run_id: str = self._current_run.id if self._current_run else "unknown"
             callback_base_url: str = self._callback_base_url or ""
@@ -2001,6 +2058,12 @@ class YamlGraphRunner:
             on_start_token = None
             if isinstance(step.get("on_start_publish"), dict):
                 on_start_token = self._arm_on_start_publish(step, state)
+            # user_template is the agent's task, as for an llm step. Without
+            # this the agent got the run's request and never saw the template.
+            task_text = (
+                self._render(str(step["user_template"]), state)
+                if step.get("user_template") else None
+            )
             try:
                 return await execute_agent_step(
                     step, state, agent_backend, run_id, callback_base_url,
@@ -2014,9 +2077,11 @@ class YamlGraphRunner:
                     workflow_brain_access=brain_access,
                     workflow_brain_write_prefixes=brain_write_prefixes,
                     workflow_team_id=self.team_id,
+                    task_text=task_text,
                 )
             except Exception as _step_exc:
                 from app.steps.agent_executor import MetaLLMRejectionError
+                from app.steps.agent_outcome import AgentStepFailed
                 if step.get("ignore_errors"):
                     # Same contract as slack / pubsub_publish: the failure is
                     # data for the next step, not the end of the run. Covers
@@ -2031,8 +2096,8 @@ class YamlGraphRunner:
                         "[%s] step '%s' failed, continuing (ignore_errors): %s",
                         graph_id, step_id, _step_exc,
                     )
-                    _update: dict[str, Any] = {_err_key: _err}
-                    if isinstance(_step_exc, MetaLLMRejectionError):
+                    _update: dict[str, Any] = {_err_key: _err, **soft_failure(step_id, _err["error"])}
+                    if isinstance(_step_exc, AgentStepFailed):
                         # What the agent did produce stays visible, as without
                         # ignore_errors -- minus the failure sentinel.
                         _update = {**_step_exc.mapped_result, **_update}
@@ -2049,6 +2114,13 @@ class YamlGraphRunner:
                         "__failed_step__": step_id,
                         "error": str(_step_exc),
                         "_meta_llm_rejection": _step_exc.reason,
+                        **_step_exc.mapped_result,
+                    }
+                if isinstance(_step_exc, AgentStepFailed):
+                    logger.error("[%s] step '%s' failed: %s", graph_id, step_id, _step_exc.reason)
+                    return {
+                        "__failed_step__": step_id,
+                        "error": str(_step_exc),
                         **_step_exc.mapped_result,
                     }
                 logger.error("[%s] step '%s' raised: %s", graph_id, step_id, _step_exc)
@@ -2565,7 +2637,10 @@ class YamlGraphRunner:
         optional ``text``; comments the PR link on the issue and, with
         ``status``, also sets that status).
 
-        ``issue_id`` defaults to ``{sentry_issue.issue_id}``. Every string
+        ``issue_id`` defaults to ``{<trigger output_key>.issue_id}`` (the
+        workflow's ``sentry_trigger``, ``sentry_issue`` by default), then to
+        ``trigger_payload.issue_id``; an empty id fails with a message saying
+        so. Every string
         field is a ``{key}`` template. The result lands under ``output_key``
         (default the step id) as ``{ok, operation, issue_id, result}``; a
         Sentry error fails the step unless ``ignore_errors`` is set, which
@@ -2582,14 +2657,32 @@ class YamlGraphRunner:
                 f"'{operation}' (one of {', '.join(known)})"
             )
 
+        # The documented default reads the issue the workflow's sentry_trigger
+        # published -- under that trigger's output_key, not a fixed name.
+        trigger_key = next(
+            (s.get("output_key") or "sentry_issue" for s in self._steps if s.get("type") == "sentry_trigger"),
+            "sentry_issue",
+        )
+        issue_template = str(step.get("issue_id") or f"{{{trigger_key}.issue_id}}")
+
         async def node(state: dict) -> dict:
             step_id = step["id"]
             output_key = step.get("output_key") or step_id
-            issue_id = self._render(str(step.get("issue_id") or "{sentry_issue.issue_id}"), state).strip()
+            issue_id = self._render(issue_template, state).strip()
+            if not issue_id and not step.get("issue_id"):
+                # Same event, read straight from the trigger payload (a run
+                # restarted before its trigger step republished it).
+                issue_id = str((state.get("trigger_payload") or {}).get("issue_id") or "").strip()
             logger.info("[%s] step '%s' running (sentry %s, issue %s)", graph_id, step_id, operation, issue_id or "-")
             try:
                 if self._sentry is None:
                     raise SentryError("Sentry is not configured on this carrier")
+                if not issue_id:
+                    raise SentryError(
+                        f"no Sentry issue id: {issue_template!r} rendered empty. The run was not "
+                        "started by a Sentry webhook (a run started by hand has no issue); "
+                        "set issue_id on the step or start the run from Sentry"
+                    )
                 client = await self._sentry.client()
                 if operation == "get_issue":
                     result = await client.get_issue(issue_id)
@@ -2616,7 +2709,10 @@ class YamlGraphRunner:
                         result["issue"] = await client.set_status(issue_id, status)
             except SentryError as exc:
                 if step.get("ignore_errors"):
-                    return {output_key: {"ok": False, "operation": operation, "issue_id": issue_id, "error": str(exc)}}
+                    return {
+                        output_key: {"ok": False, "operation": operation, "issue_id": issue_id, "error": str(exc)},
+                        **soft_failure(step_id, f"sentry {operation} failed: {exc}"),
+                    }
                 raise ValueError(f"sentry {operation} failed: {exc}") from exc
             return {output_key: {"ok": True, "operation": operation, "issue_id": issue_id, "result": result}}
 
@@ -2675,7 +2771,9 @@ class YamlGraphRunner:
                 raise
             except Exception as exc:
                 logger.exception("[%s] step '%s' http_call failed", graph_id, step_id)
-                return {output_key: {"error": str(exc)}}
+                # The request never got an answer: the step failed, though the
+                # run goes on as it always has (the error is data for later steps).
+                return {output_key: {"error": str(exc)}, **soft_failure(step_id, f"{type(exc).__name__}: {exc}")}
 
         return node
 
@@ -2739,7 +2837,7 @@ class YamlGraphRunner:
             except Exception as exc:
                 logger.exception("[%s] step '%s' pubsub_publish failed", graph_id, step_id)
                 if step.get("ignore_errors"):
-                    return {output_key: {"error": str(exc)}}
+                    return {output_key: {"error": str(exc)}, **soft_failure(step_id, str(exc))}
                 return {output_key: {"error": str(exc)}, "__failed_step__": step_id}
 
         return node
@@ -3792,7 +3890,7 @@ class YamlGraphRunner:
                     # reads its override channel this way, because refusing to
                     # compute deadlines because Slack is down would trade a real
                     # alarm for a missing one.
-                    return {output_key: [] if list_action else {"error": str(exc)}}
+                    return {output_key: [] if list_action else {"error": str(exc)}, **soft_failure(step_id, str(exc))}
                 return {output_key: {"error": str(exc)}, "__failed_step__": step_id}
 
         return node

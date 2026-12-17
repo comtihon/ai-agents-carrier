@@ -20,6 +20,34 @@ steps:
 
 Steps run sequentially. Each step can be skipped with `when: <state-key>` — the step is skipped if `state[key]` is falsy.
 
+### Run status and outcome
+
+`GET /api/v1/workflows/runs/{id}` (and the run list) answers per run:
+
+| field | values |
+|---|---|
+| `status` | `running`, `waiting_approval`, `waiting_agent`, `completed`, `failed`, `cancelled`, `rejected` |
+| `outcome` | `succeeded` (completed, no failed step), `completed_with_errors` (completed, but at least one step failed and was carried past with `ignore_errors`), `failed`, `cancelled`, `rejected`; `null` while the run is not finished |
+| `failed_steps` | ids of the steps whose status is `failed` |
+
+`status` keeps its meaning (`completed` = the graph ran to its end), so
+clients that poll for a terminal status are unaffected; read `outcome` to tell
+a clean success from a run that carried failures.
+
+Each entry of `steps` has `status`: `pending` (never reached), `running`,
+`waiting_clarification`, `waiting_approval`, `finished`, `skipped`, `failed`,
+plus `error` (failed steps) and `status_reason`: why a step failed (its
+error) or was skipped (`skipped: when 'x' was falsy`); `null` for a clean
+finish. A step that ran but stored nothing is never `finished` with a hidden
+failure: a captured error (`ignore_errors` on agent, `sentry`, `slack`,
+`pubsub_publish` steps, and an `http_call` that got no answer) marks it
+`failed`.
+
+A step without `output_key` stores its result under its step id (as `sentry`,
+`http_call`, `pubsub_publish` and `slack` document); that key is now always
+declared in the run state, so the step's output is kept and later steps can
+read `{step_id.…}` (it used to be dropped, leaving a `null` output).
+
 ## Step types
 
 > **Removed: `llm_structured`.** It ran a whole tool-calling loop inside one
@@ -205,23 +233,73 @@ Spawns a registered agent, sends the task, suspends until the agent calls back w
       value: custom-value        # literal value
   github_repositories:           # optional — narrow GitHub App tokens (broker MCP and
     - my-org/my-repo             #   AGENT_TOOLS {"github_app": true} env) to these repos
-  output_mapping:                # map individual agent output keys → state keys (optional)
-    result: agent_result
+  user_template: |                # optional — the agent's task, {key}-templated from state;
+    Fix {sentry_issue.short_id}   #   replaces the run's request (default: the request
+                                 #   plus every state key as a section)
+  output_mapping:                # map individual agent output keys → state keys (optional);
+    result: agent_result         #   every key here is required (see success_criteria)
+  success_criteria:              # optional — checked without an LLM (see below)
+    required: [result]
   ignore_errors: true            # optional — on failure store {error, ok: false} under
                                  #   output_key (default: the step id) and continue
 ```
 
+With `user_template` the rendered text is the agent's whole task: the run's
+`request` and the rest of state stay out of the prompt unless `input_mapping`
+names them.
+
+**Step outcome.** Carrier decides whether an agent step succeeded without any
+LLM first; the meta-LLM (below) only adds its verdict when it is enabled and
+configured. The step **fails** when:
+
+- the agent could not be spawned, its runner stayed offline, the ACP turn
+  errored, was cancelled, ran out of quota, or ended with stop reason
+  `refusal`, `max_tokens` or `max_turn_requests`;
+- the agent produced no output (an empty reply or `(no output)`);
+- the agent reported failure itself. Every agent step's system prompt ends
+  with a short *Step result* protocol: the agent finishes its reply with
+  `STEP_STATUS: ok` or `STEP_STATUS: failed: <reason>`, or, with
+  `output_mapping`, puts `step_status: ok|failed` and `step_error` in its
+  JSON. The line is stripped from the stored result;
+- a field `output_mapping` asks for is missing from the output (all of them
+  are required, as the output protocol tells the agent;
+  `success_criteria.required` replaces that list when given);
+- `success_criteria` given as a mapping does not hold:
+
+```yaml
+  success_criteria:
+    required: [pr_url, summary]      # present and non-empty
+    equals: {state: open}            # strings compare case-insensitively
+    matches: {pr_url: "/pull/\\d+$"}  # regex searched in the value's text
+    llm: "a PR that fixes the bug"   # optional, given to the meta-LLM only
+```
+
+Keys name fields of the agent's output, the same names `output_mapping` maps
+from; `result` is the reply text of an agent without structured output. A
+plain string `success_criteria` (and `fail_criteria`) is, as before, text for
+the meta-LLM only. Unknown keys or a bad regex fail the workflow at load.
+
+A failed step shows `status: failed` with `error` and `status_reason` in
+`GET /api/v1/workflows/runs/{id}`; what of the agent's output still maps to
+state is kept and shown next to it.
+
 **Failures.** By default a failed agent step fails the run: every later step is
-skipped. With `ignore_errors: true` the failure — the agent could not be spawned,
-the runner stayed offline, the ACP turn errored or ran out of quota, the
-concurrency queue could not be joined, the output missed `output_mapping`, the
-meta-LLM rejected it — lands as `{"error": "...", "ok": false}` under
-`output_key` (the step id when unset) and the next step runs, so a later step can
-route on it or report it. Cancelling or terminating the run still stops it.
+skipped, and a run whose *last* step failed ends `failed` too (it used to read
+`completed`).
+
+With `ignore_errors: true` the failure — any of the above, the concurrency
+queue could not be joined, the meta-LLM rejected it — lands as
+`{"error": "...", "ok": false}` under `output_key` (the step id when unset) and
+the next step runs, so a later step can route on it or report it. The step is
+still marked `failed`, and the run ends `completed` with
+`outcome: completed_with_errors` (see [Run status](#run-status-and-outcome)). Cancelling or terminating the run still stops it.
 There is no per-step wall-clock limit for agent steps; bound long work inside
 the agent's own task.
 
-**After the agent completes**, a meta-LLM call analyzes the output and decides:
+**After the agent completes** (and passed the checks above), a meta-LLM call
+analyzes the output when the workflow has `use_meta_llm: true` and a provider
+is configured — without one it passes everything, so the outcome rests on the
+deterministic checks alone. It decides:
 - **PROCEED** — result is good, workflow continues
 - **ASK_CLARIFICATION** — agent was blocked; UI shows a question form before proceeding
 - **ASK_APPROVAL** — output needs human sign-off (falls through to the next `human_approval` step)

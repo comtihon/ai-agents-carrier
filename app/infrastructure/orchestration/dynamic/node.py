@@ -143,6 +143,7 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
         from app.domain.models.graph_run import GraphRun
         from app.services.agent_cleanup import cleanup_run_agents
         from app.steps.agent_executor import AgentNeedsInput, MetaLLMRejectionError, execute_agent_step
+        from app.steps.agent_outcome import AgentStepFailed
 
         settings = get_settings()
         repo = runner._current_run_repository
@@ -227,6 +228,8 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
             outcome = JobOutcome(status="needs_input", questions=_questions_from_interrupt(exc))
         except MetaLLMRejectionError as exc:
             outcome = JobOutcome(status="failed", error=f"quality gate rejected the output: {exc.reason}", output=exc.mapped_result or None)
+        except AgentStepFailed as exc:
+            outcome = JobOutcome(status="failed", error=exc.reason, output=exc.mapped_result or None)
         except asyncio.CancelledError:
             outcome = JobOutcome(status="failed", error="cancelled")
             await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))

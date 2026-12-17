@@ -418,7 +418,9 @@ async def test_ignore_errors_keeps_a_read_leg_from_taking_the_run_down(provider)
 
     out = await node({})
 
-    assert out == {"slack_messages": []}  # a list, so the parser still iterates
+    assert out["slack_messages"] == []  # a list, so the parser still iterates
+    # ... and the step shows failed while the run goes on
+    assert out["__step_error__"] == {"step": "read", "error": "not_in_channel"}
     assert "__failed_step__" not in out
 
 

@@ -72,3 +72,19 @@ class GraphRun(BaseModel):
 
     def touch(self) -> None:
         self.updated_at = datetime.now(timezone.utc)
+
+
+def run_outcome(run: GraphRun) -> str | None:
+    """How a finished run went, beyond its status.
+
+    ``succeeded``: completed with no failed step. ``completed_with_errors``:
+    the run went to its end, but at least one step failed and was carried
+    past (``ignore_errors``). ``failed`` / ``cancelled`` / ``rejected``: as the
+    status says. ``None`` while the run is not finished.
+    """
+    if run.status == "completed":
+        failed = [sid for sid, st in (run.step_statuses or {}).items() if st == "failed"]
+        return "completed_with_errors" if failed else "succeeded"
+    if run.status in ("failed", "cancelled", "rejected"):
+        return run.status
+    return None
