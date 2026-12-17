@@ -70,7 +70,9 @@ from app.infrastructure.persistence.approval_backend import (
     MongoApprovalBackend,
 )
 from app.infrastructure.tools.mcp_client import McpToolsProvider
-from app.infrastructure.triggers.cron_scheduler import CronScheduler
+from app.application.run_ownership import RunOwnershipService, TakeoverSweeper, make_owner_id, set_run_ownership
+from app.application.schedules import CRON_HANDLER, ScheduleFire, ScheduleService, ScheduleSkip, ScheduleSpec
+from app.infrastructure.persistence.schedule_backend import InMemoryScheduleBackend, ScheduleBackend
 from app.infrastructure.github.client import user_sees_installation
 from app.infrastructure.github.integration import GitHubIntegration
 from app.infrastructure.github import store as github_store
@@ -154,7 +156,15 @@ class ApplicationContainer:
     # Event-triggered runs executing in the background. Held so the tasks are
     # not garbage-collected mid-run; each removes itself when done.
     background_runs: set[asyncio.Task] = field(default_factory=set)
-    cron_scheduler: CronScheduler = field(default_factory=CronScheduler)
+    # Distributed schedules (app.application.schedules): cron triggers and
+    # the periodic sweepers, claimed per fire by one replica. The backend is
+    # MongoDB in production (build_container); None: a process-local one.
+    schedule_backend: ScheduleBackend | None = None
+    schedules: ScheduleService | None = None
+    # Distributed run ownership (app.application.run_ownership). Built by
+    # build_container when RUN_OWNERSHIP_ENABLED; None: no leases, and every
+    # incomplete run is resumed at startup (one replica only).
+    run_ownership: RunOwnershipService | None = None
     # Built in startup() when PUBSUB_ENABLED — None means pubsub triggers are
     # parsed and stored but nothing subscribes to them.
     pubsub_subscriber: PubSubSubscriberManager | None = None
@@ -199,6 +209,7 @@ class ApplicationContainer:
     # References to background tasks created in startup() — held so they
     # can't be garbage-collected mid-flight, and cancelled on shutdown().
     _recover_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
+    _takeover_sweeper_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
     _datasources_mcp_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
     _stream_housekeeping_task: asyncio.Task | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -263,13 +274,22 @@ class ApplicationContainer:
             except Exception:
                 logger.exception("failed to ensure github_claims indexes")
         await self.mcp_tools_provider.start()
+        self._build_schedules()
+        if self.schedules is not None:
+            try:
+                await self.schedules.backend.ensure_indexes()
+            except Exception:
+                logger.exception("failed to ensure schedules indexes")
+        if self.run_ownership is not None:
+            set_run_ownership(self.run_ownership)
+            # Heartbeats from the start: runs this process starts before it
+            # takes part in sweeps (instance takeover) must not look abandoned.
+            self.run_ownership.start()
         # With the instance takeover, the schedulers and startup recovery wait
         # until this process holds the newest generation and the previous one
         # handed over (see _start_takeover); they are what an old process
         # would otherwise run twice.
         takeover = self.settings.instance_takeover_active()
-        if not takeover:
-            self.cron_scheduler.start()
         if self.settings.pubsub_enabled and self.pubsub_subscriber is None:
             self.pubsub_subscriber = PubSubSubscriberManager(
                 subscription_prefix=self.settings.pubsub_subscription_prefix,
@@ -299,61 +319,140 @@ class ApplicationContainer:
         if takeover:
             self._start_takeover()
         else:
-            self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+            self._start_execution_services()
         # Data source MCP tools are loaded detached: the /mcp/datasources
         # endpoint only answers once uvicorn is serving, so this must never be
         # awaited inline during startup.
         if self.settings.mcp_datasources_enabled and self.data_source_backend is not None:
             self._datasources_mcp_task = asyncio.create_task(self._load_datasources_mcp())
-        # Register 5-minute PVC lease cleanup sweeper
-        if self.pvc_lease_repository is not None:
-            from apscheduler.triggers.interval import IntervalTrigger
-            from app.infrastructure.pvc_cleanup import cleanup_expired_pvcs
-            _lease_repo = self.pvc_lease_repository
-            _namespace = self.settings.agent_namespace
-            async def _pvc_cleanup_job() -> None:
-                await cleanup_expired_pvcs(_lease_repo, _namespace)
-            self.cron_scheduler._scheduler.add_job(
-                _pvc_cleanup_job,
-                IntervalTrigger(minutes=5),
-                id="pvc_lease_cleanup",
-                replace_existing=True,
-            )
-        # Register 10-minute warm pod TTL cleanup sweeper
-        if self.warm_pod_repository is not None:
-            from apscheduler.triggers.interval import IntervalTrigger as _WIT
-            self.cron_scheduler._scheduler.add_job(
-                self._cleanup_expired_warm_pods,
-                _WIT(minutes=10),
-                id="warm_pod_ttl_cleanup",
-                replace_existing=True,
-            )
-        # acp-web-proxy release watcher (app.application.proxy_releases).
-        if self.runner_backend is not None and self.settings.acp_runners_enabled and self.settings.proxy_auto_update_enabled:
-            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        await self._ensure_system_schedules()
 
-            from apscheduler.triggers.interval import IntervalTrigger as _RIT
+    # ── schedules, ownership, takeover ───────────────────────────────────────
+
+    def _build_schedules(self) -> None:
+        if self.schedules is not None:
+            return
+        backend = self.schedule_backend or InMemoryScheduleBackend()
+        self.schedule_backend = backend
+        s = self.settings
+        self.schedules = ScheduleService(
+            backend,
+            owner_id=self.run_ownership.owner_id if self.run_ownership is not None else make_owner_id(),
+            poll_s=s.schedule_poll_s,
+            claim_ttl_s=s.schedule_claim_ttl_s,
+        )
+        self.schedules.register_handler(CRON_HANDLER, self._fire_cron)
+        self.schedules.register_handler("sys.waiting_agent_watcher", self._sys_tick(self._watch_waiting_agents))
+        if self.pvc_lease_repository is not None:
+            from app.infrastructure.pvc_cleanup import cleanup_expired_pvcs
+
+            lease_repo, namespace = self.pvc_lease_repository, s.agent_namespace
+
+            async def _pvc_cleanup() -> None:
+                await cleanup_expired_pvcs(lease_repo, namespace)
+
+            self.schedules.register_handler("sys.pvc_lease_cleanup", self._sys_tick(_pvc_cleanup))
+        if self.warm_pod_repository is not None:
+            self.schedules.register_handler("sys.warm_pod_ttl_cleanup", self._sys_tick(self._cleanup_expired_warm_pods))
+        if self.runner_backend is not None and s.acp_runners_enabled and s.proxy_auto_update_enabled:
             from app.application import proxy_releases
 
-            async def _proxy_release_job() -> None:
+            async def _proxy_release() -> None:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
-            self.cron_scheduler._scheduler.add_job(
-                _proxy_release_job,
-                _RIT(seconds=self.settings.proxy_release_check_interval_s),
-                id="proxy_release_watch",
-                replace_existing=True,
-                # First look a little after startup, never in front of the port.
-                next_run_time=_dt.now(_tz.utc) + _td(seconds=90),
+            self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+
+    @staticmethod
+    def _sys_tick(job: Callable[[], Any]) -> Callable[[ScheduleFire], Any]:
+        async def handler(fire: ScheduleFire) -> None:
+            await job()
+
+        return handler
+
+    async def _ensure_system_schedules(self) -> None:
+        """Carrier's own periodic jobs: each tick runs on one replica."""
+        if self.schedules is None:
+            return
+        intervals = {
+            "sys.waiting_agent_watcher": 60.0,
+            "sys.pvc_lease_cleanup": 300.0,
+            "sys.warm_pod_ttl_cleanup": 600.0,
+            "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
+        }
+        for handler in self.schedules.handlers():
+            interval = intervals.get(handler)
+            if interval is None:
+                continue
+            spec = ScheduleSpec(
+                id=handler, kind="interval", handler=handler, interval_s=interval,
+                source="system", misfire="catch_up_once", max_pending=0,
             )
-        # Register 60-second waiting_agent crash-detection sweeper
-        from apscheduler.triggers.interval import IntervalTrigger as _IT
-        self.cron_scheduler._scheduler.add_job(
-            self._watch_waiting_agents,
-            _IT(seconds=60),
-            id="waiting_agent_watcher",
-            replace_existing=True,
+            try:
+                await self.schedules.ensure(spec)
+            except Exception:
+                logger.exception("failed to ensure system schedule '%s'", handler)
+
+    def _start_execution_services(self) -> None:
+        """Start firing schedules and executing/taking over runs."""
+        if self.schedules is not None:
+            self.schedules.start()
+        if self.run_ownership is None:
+            # No ownership: the legacy single-replica startup recovery.
+            if self._recover_task is None:
+                self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+            return
+        if self._recover_task is None:
+            # Paused runs need no owner; re-arm them once on this process.
+            self._recover_task = asyncio.create_task(
+                self._recover_incomplete_runs(statuses=("waiting_approval", "waiting_agent")),
+            )
+        if self._takeover_sweeper_task is None or self._takeover_sweeper_task.done():
+            self._takeover_sweeper_task = asyncio.create_task(self._takeover_sweeper().run(), name="run-takeover")
+
+    def _takeover_sweeper(self) -> TakeoverSweeper:
+        assert self.run_ownership is not None
+        s = self.settings
+        return TakeoverSweeper(
+            self.run_repository,
+            self.run_ownership,
+            recover=self._recover_run,
+            quarantine=lambda c: self._quarantine_crash_looping_run(c.id, c.graph_id, c.recovery_attempts),
+            close_job=self._close_job_run,
+            interval_s=s.run_takeover_interval_s,
+            unowned_grace_s=s.run_unowned_grace_s,
+            max_attempts=s.run_recovery_max_attempts,
         )
+
+    async def _close_job_run(self, candidate: Any, reason: str) -> None:
+        from app.services.agent_cleanup import cleanup_run_agents
+
+        try:
+            await cleanup_run_agents(candidate.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+        except Exception:
+            logger.debug("job run %s: agent cleanup failed", candidate.id, exc_info=True)
+        await self.run_repository.close_job_run(candidate.id, reason)
+
+    async def _stop_execution_services(self) -> None:
+        if self.schedules is not None:
+            await self.schedules.stop()
+        for task in (self._takeover_sweeper_task, self._recover_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._takeover_sweeper_task = None
+
+    def runner_for_run(self, run: GraphRun) -> YamlGraphRunner | None:
+        """The runner to resume *run* with, on whichever replica got the call.
+
+        The live runner when this process executed the run, else one built
+        from the run's definition snapshot (what a restart or a peer replica
+        uses), else the registry's current one.
+        """
+        runner = self.live_runners.get(run.id)
+        if runner is None:
+            runner = self._build_runner_for_recovery(run)
+            if runner is not None:
+                self.live_runners[run.id] = runner
+        return runner
 
     def _start_takeover(self) -> None:
         from app.application.instance_takeover import InstanceTakeover, get_traffic_signal, make_identity
@@ -408,37 +507,32 @@ class ApplicationContainer:
             return
         logger.error("instance takeover: starting schedulers and startup recovery without the takeover")
         try:
-            if not self.cron_scheduler._scheduler.running:
-                self.cron_scheduler.start()
+            self._start_execution_services()
         except Exception:
             logger.exception("starting the schedulers after the takeover task died failed")
-        if self._recover_task is None:
-            self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
 
     async def _on_takeover_active(self) -> None:
         """This process serves now: start what a restart starts."""
-        if not self.cron_scheduler._scheduler.running:
-            self.cron_scheduler.start()
-        self._recover_task = asyncio.create_task(self._recover_incomplete_runs())
+        self._start_execution_services()
 
     async def _on_takeover_yield(self) -> None:
         """A newer process took over: stop starting work, send runners there.
 
-        The runs executing here are left as a crash leaves them (the process
-        exits right after); the new process's startup recovery resumes them.
-        Their crash-loop counters are zeroed first, as this is a hand-over,
-        not a crash, so repeated deploys never quarantine a long run.
+        The runs executing here stop and their leases end now, so the new
+        process's takeover sweeper resumes them on its next pass (without
+        run ownership: they are left as a crash leaves them and its startup
+        recovery resumes them). Their crash-loop counters are zeroed first, as
+        this is a hand-over, not a crash, so repeated deploys never quarantine
+        a long run.
         """
         from app.application.runners import get_runner_hub
 
-        self.cron_scheduler.stop()
+        await self._stop_execution_services()
         if self.pubsub_subscriber is not None:
             try:
                 self.pubsub_subscriber.stop()
             except Exception:
                 logger.exception("stopping the Pub/Sub subscriber on hand-over failed")
-        if self._recover_task is not None and not self._recover_task.done():
-            self._recover_task.cancel()
         await get_runner_hub().retire()
         reset = getattr(self.run_repository, "reset_recovery_attempts", None)
         if reset is not None:
@@ -447,6 +541,8 @@ class ApplicationContainer:
                     await reset(run_id)
                 except Exception:
                     logger.warning("run %s: resetting recovery attempts on hand-over failed", run_id, exc_info=True)
+        if self.run_ownership is not None:
+            await self.run_ownership.stop()
         logger.warning(
             "handed over to a newer instance; %d run(s) in this process are left for its recovery",
             len(self.live_runners),
@@ -507,6 +603,8 @@ class ApplicationContainer:
             runner._service_token_provider = self.service_token_provider
         if self.workflow_storage is not None:
             runner._storage_backend = self.workflow_storage
+        if self.run_ownership is not None:
+            runner._run_ownership = self.run_ownership
 
     async def _stream_store_housekeeping(self) -> None:
         """Check the stream store and sweep it, after the server is serving.
@@ -603,33 +701,35 @@ class ApplicationContainer:
                 self._inject_runner_dependencies(runner)
                 runner._callback_base_url = self.settings.agent_callback_url or self.settings.base_url
         logger.info("Loaded %d workflow definition(s) from backend", len(definitions))
-        self._setup_all_cron_triggers()
+        await self._setup_all_schedules()
         await self._setup_all_pubsub_triggers()
 
-    def _setup_all_cron_triggers(self) -> None:
-        for wf_id in self.yaml_graph_registry.list_ids():
+    async def _setup_all_schedules(self) -> None:
+        """Bring the stored schedules in line with every workflow (and migrate
+        cron steps that never had a schedule document)."""
+        if self.schedules is None:
+            return
+        ids = set(self.yaml_graph_registry.list_ids())
+        for wf_id in sorted(ids):
             runner = self.yaml_graph_registry.get(wf_id)
-            if runner:
-                self._register_cron_steps(runner)
+            if runner is not None:
+                await self._sync_workflow_schedules(wf_id, runner)
+        try:
+            await self.schedules.prune_workflows(ids)
+        except Exception:
+            logger.exception("pruning schedules of deleted workflows failed")
 
-    def _register_cron_steps(self, runner: YamlGraphRunner) -> None:
-        for step in runner.steps:
-            if step.get("type") == "cron":
-                schedule = step.get("schedule", "")
-                if not schedule:
-                    logger.warning(
-                        "Cron step '%s' in workflow '%s' has no schedule — skipping",
-                        step["id"], runner.id,
-                    )
-                    continue
-                request_template = step.get("request_template", f"Scheduled run of {runner.id}")
-                self.cron_scheduler.register(
-                    runner.id,
-                    step["id"],
-                    schedule,
-                    self._make_cron_job(runner.id, request_template),
-                    timezone=str(step.get("timezone") or "UTC"),
-                )
+    async def _sync_workflow_schedules(self, workflow_id: str, runner: YamlGraphRunner | None) -> None:
+        if self.schedules is None:
+            return
+        try:
+            await self.schedules.sync_workflow(
+                workflow_id,
+                list(runner.steps) if runner is not None else None,
+                enabled=bool(getattr(runner, "enabled", True)) if runner is not None else False,
+            )
+        except Exception:
+            logger.exception("syncing the schedules of workflow '%s' failed", workflow_id)
 
     # ── Pub/Sub triggers ─────────────────────────────────────────────────────
 
@@ -1074,74 +1174,85 @@ class ApplicationContainer:
         task.add_done_callback(self.background_runs.discard)
         return task
 
-    def _make_cron_job(self, workflow_id: str, request_template: str):
-        async def job() -> None:
-            now = datetime.datetime.now(datetime.timezone.utc)
-            request = (
-                request_template
-                .replace("{now}", now.isoformat())
-                .replace("{date}", now.strftime("%Y-%m-%d"))
+    async def _fire_cron(self, fire: ScheduleFire) -> str:
+        """Start the run of one cron fire.
+
+        Idempotent per fire: the run carries ``trigger_message_id``
+        ``cron:<workflow>:<step>:<fire time>``, unique per workflow, so a fire
+        re-run by another replica (the first died mid-fire) starts nothing.
+        ``max_pending`` > 0 skips the fire while that many runs of this step
+        are still incomplete (default 1: one at a time).
+        """
+        workflow_id = fire.workflow_id or ""
+        step_id = fire.step_id or ""
+        fire_iso = fire.fire_at.isoformat()
+        trigger_id = f"cron:{workflow_id}:{step_id}:{fire_iso}"
+        if fire.max_pending > 0:
+            count = getattr(self.run_repository, "count_incomplete_by_trigger_prefix", None)
+            if count is not None:
+                pending = await count(workflow_id, f"cron:{workflow_id}:{step_id}:")
+                if pending >= fire.max_pending:
+                    raise ScheduleSkip(f"{pending} run(s) of this schedule still incomplete (max_pending={fire.max_pending})")
+        if self.workflow_backend is not None:
+            defn = await self.workflow_backend.get(workflow_id)
+            if defn is None:
+                raise ScheduleSkip(f"workflow '{workflow_id}' not found")
+            runner = build_runner_from_definition(
+                defn,
+                llm=self.llm,
+                llm_factory=self.llm_factory,
+                mcp_tools_provider=self.mcp_tools_provider,
+                registry=self.yaml_graph_registry,
+                run_repository=self.run_repository,
+                openhands=self.openhands,
+                checkpointer=self.checkpointer,
             )
-            try:
-                if self.workflow_backend is not None:
-                    defn = await self.workflow_backend.get(workflow_id)
-                    if defn is None:
-                        logger.warning("Cron job: workflow '%s' not found", workflow_id)
-                        return
-                    runner = build_runner_from_definition(
-                        defn,
-                        llm=self.llm,
-                        llm_factory=self.llm_factory,
-                        mcp_tools_provider=self.mcp_tools_provider,
-                        registry=self.yaml_graph_registry,
-                        run_repository=self.run_repository,
-                        openhands=self.openhands,
-                        checkpointer=self.checkpointer,
-                    )
-                    self._inject_runner_dependencies(runner)
-                    definition_snapshot: dict | None = defn.to_raw_dict()
-                else:
-                    runner = self.yaml_graph_registry.get(workflow_id)
-                    if runner is None:
-                        logger.warning("Cron job: workflow '%s' not found in registry", workflow_id)
-                        return
-                    definition_snapshot = None
+            self._inject_runner_dependencies(runner)
+            runner._callback_base_url = self.settings.agent_callback_url or self.settings.base_url
+            definition_snapshot: dict | None = defn.to_raw_dict()
+        else:
+            registered = self.yaml_graph_registry.get(workflow_id)
+            if registered is None:
+                raise ScheduleSkip(f"workflow '{workflow_id}' not in registry")
+            runner = registered
+            definition_snapshot = None
+        # A disabled workflow fires no triggers (its schedule is off too; this
+        # covers a fire claimed just before the switch).
+        try:
+            ensure_workflow_enabled(runner)
+        except WorkflowDisabledError as exc:
+            raise ScheduleSkip(exc.detail) from exc
 
-                # A disabled workflow fires no triggers. The job stays registered
-                # so re-enabling needs no restart; it just declines to run.
-                try:
-                    ensure_workflow_enabled(runner)
-                except WorkflowDisabledError as exc:
-                    logger.info("Cron trigger skipped: %s", exc.detail)
-                    return
-
-                thread_id = str(uuid4())
-                self.live_runners[thread_id] = runner
-
-                run = GraphRun(
-                    id=thread_id,
-                    graph_id=workflow_id,
-                    user_request=request,
-                    status="running",
-                    workflow_definition=definition_snapshot,
-                )
-                await self.run_repository.create(run)
-                run.step_statuses = {s["id"]: "pending" for s in runner.steps}
-
-                trigger_info = {
-                    "triggered_at": now.isoformat(),
-                    "type": "cron",
-                }
-                initial_state = {"request": request, "trigger_info": trigger_info}
-                await stream_graph_to_pause(runner, run, self.run_repository, initial_state, base_url=self.settings.base_url)
-
-                if run.status in ("completed", "failed", "cancelled", "rejected"):
-                    self.live_runners.pop(thread_id, None)
-
-            except Exception:
-                logger.exception("Cron job execution failed for workflow '%s'", workflow_id)
-
-        return job
+        now = datetime.datetime.now(datetime.timezone.utc)
+        template = str(fire.payload.get("request_template") or f"Scheduled run of {workflow_id}")
+        request = template.replace("{now}", now.isoformat()).replace("{date}", now.strftime("%Y-%m-%d"))
+        trigger_info = {
+            "triggered_at": now.isoformat(),
+            "type": "cron",
+            "scheduled_at": fire_iso,
+            "step_id": step_id,
+        }
+        thread_id = str(uuid4())
+        run = GraphRun(
+            id=thread_id,
+            graph_id=workflow_id,
+            user_request=request,
+            status="running",
+            workflow_definition=definition_snapshot,
+            # Saved with the run so a takeover can restart it from the first step.
+            state={"trigger_info": trigger_info},
+            step_statuses={s["id"]: "pending" for s in runner.steps},
+            trigger_message_id=trigger_id,
+        )
+        try:
+            await self.run_repository.create(run)
+        except DuplicateTriggerError:
+            logger.info("cron fire %s already started a run of workflow '%s'", fire_iso, workflow_id)
+            return "duplicate: run already started"
+        self.live_runners[thread_id] = runner
+        logger.info("cron fire %s started run %s of workflow '%s'", fire_iso, thread_id, workflow_id)
+        self._start_background_run(runner, run, {"request": request, "trigger_info": trigger_info})
+        return f"started run {thread_id}"
 
     async def refresh_runner(self, workflow_id: str) -> None:
         """Rebuild the registry runner for *workflow_id* after a definition change.
@@ -1151,12 +1262,12 @@ class ApplicationContainer:
         """
         if self.workflow_backend is None:
             return
-        # Always clear stale cron jobs for this workflow first. Pub/Sub
-        # registrations are *not* cleared here: dropping them before re-reading
-        # the definition would cancel (and delete) a subscription the saved
-        # definition still wants. _register_pubsub_steps syncs instead, and the
-        # deleted-workflow branch below unregisters explicitly.
-        self.cron_scheduler.unregister_workflow(workflow_id)
+        # Pub/Sub registrations are not cleared up front: dropping them before
+        # re-reading the definition would cancel (and delete) a subscription
+        # the saved definition still wants. _register_pubsub_steps syncs
+        # instead, and the deleted-workflow branch below unregisters
+        # explicitly. Schedules are shared by every replica and rewritten from
+        # the saved definition (on, off, retimed, removed).
         # The registry is global: rebuilt from the stored definition whoever's
         # request triggered the refresh, never from what that caller can see.
         defn = await unwrap(self.workflow_backend).get(workflow_id)
@@ -1174,17 +1285,23 @@ class ApplicationContainer:
             self._inject_runner_dependencies(runner)
             runner._callback_base_url = self.settings.agent_callback_url or self.settings.base_url
             self.yaml_graph_registry._runners[workflow_id] = runner
-            self._register_cron_steps(runner)
+            await self._sync_workflow_schedules(workflow_id, runner)
             await self._register_pubsub_steps(runner)
             logger.info("Registry runner refreshed for workflow '%s'", workflow_id)
         else:
             if self.pubsub_subscriber is not None:
                 self.pubsub_subscriber.unregister_workflow(workflow_id)
             self.yaml_graph_registry._runners.pop(workflow_id, None)
+            await self._sync_workflow_schedules(workflow_id, None)
             logger.info("Registry runner removed for workflow '%s'", workflow_id)
 
-    async def _recover_incomplete_runs(self) -> None:
+    async def _recover_incomplete_runs(self, statuses: tuple[str, ...] | None = None) -> None:
         """On startup, find runs still marked running/waiting_* and restore them.
+
+        With run ownership, only paused runs (*statuses* = the waiting ones)
+        are restored here; running runs are taken over by the takeover
+        sweeper once their lease runs out, on whichever replica gets there
+        first.
 
         Crash-loop guard: each resume is counted on the run document
         (``recovery_attempts``, atomic ``$inc``) *before* it starts, so the
@@ -1199,13 +1316,20 @@ class ApplicationContainer:
         One run failing to recover never stops the others.
         """
         try:
-            candidates = await self.run_repository.list_recovery_candidates()
+            candidates = (
+                await self.run_repository.list_recovery_candidates(statuses)
+                if statuses is not None
+                else await self.run_repository.list_recovery_candidates()
+            )
         except Exception:
             logger.exception("Failed to query incomplete runs for recovery")
             return
         # Runs this process already executes (started while it waited for the
         # hand-over) are not recovered a second time.
         candidates = [c for c in candidates if c.id not in self.live_runners]
+        if statuses is not None:
+            # Job attempts belong to their parent's execution (closed with it).
+            candidates = [c for c in candidates if c.kind != "job"]
         if not candidates:
             return
         logger.info("Recovering %d incomplete run(s) after restart", len(candidates))
@@ -1534,7 +1658,17 @@ class ApplicationContainer:
             logger.exception("_watch_waiting_agents sweep failed")
 
     async def shutdown(self) -> None:
-        self.cron_scheduler.stop()
+        await self._stop_execution_services()
+        if self.run_ownership is not None:
+            # Graceful stop is a hand-over, not a crash: no quarantine count,
+            # and the leases end now so a peer resumes the runs right away.
+            for run_id in self.run_ownership.held_run_ids():
+                try:
+                    await self.run_repository.reset_recovery_attempts(run_id)
+                except Exception:
+                    logger.debug("run %s: resetting recovery attempts on shutdown failed", run_id, exc_info=True)
+            await self.run_ownership.stop()
+            set_run_ownership(None)
         if self.pubsub_subscriber is not None:
             self.pubsub_subscriber.stop()
         for task in (self._recover_task, self._datasources_mcp_task, self._takeover_task):
@@ -1548,6 +1682,11 @@ class ApplicationContainer:
             except Exception:
                 logger.debug("closing the instance generation backend failed", exc_info=True)
         await self.mcp_tools_provider.stop()
+        if self.schedule_backend is not None:
+            try:
+                await self.schedule_backend.close()
+            except Exception:
+                logger.debug("closing the schedule backend failed", exc_info=True)
         await self.mongo_provider.close()
         if self.checkpointer is not None:
             self.checkpointer.close()
@@ -1786,6 +1925,19 @@ def build_container(settings: Settings) -> ApplicationContainer:
         team_directory=team_directory,
     )
     set_current(brain)
+    from app.infrastructure.persistence.schedule_backend import MongoScheduleBackend
+
+    schedule_backend = MongoScheduleBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
+    run_ownership = (
+        RunOwnershipService(
+            run_repository,
+            lease_ttl_s=settings.run_lease_ttl_s,
+            heartbeat_s=settings.run_heartbeat_s,
+            acquire_wait_s=settings.run_acquire_wait_s,
+        )
+        if settings.run_ownership_enabled
+        else None
+    )
     # Registry starts empty; populated asynchronously in startup().
     return ApplicationContainer(
         settings=settings,
@@ -1817,6 +1969,8 @@ def build_container(settings: Settings) -> ApplicationContainer:
         runner_backend=runner_backend,
         runtime_pool_backend=runtime_pool_backend,
         concurrency_backend=concurrency_backend,
+        schedule_backend=schedule_backend,
+        run_ownership=run_ownership,
         team_directory=team_directory,
         login_script_store=MongoLoginScriptStore(team_directory.database),
         brain=brain,

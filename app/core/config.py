@@ -401,6 +401,39 @@ class Settings(BaseSettings):
     # marked failed and its workflow disabled. 0 turns the guard off.
     run_recovery_max_attempts: int = Field(default=3, alias="RUN_RECOVERY_MAX_ATTEMPTS")
 
+    # --- Distributed run ownership (app.application.run_ownership) ---
+    # The replica executing a run holds a lease on it in MongoDB; run writes
+    # are fenced on the run's epoch, and a peer takes over a run whose lease
+    # ran out. Off: no leases or fencing; this process resumes the runs left
+    # running when it starts (one replica only).
+    run_ownership_enabled: bool = Field(default=True, alias="RUN_OWNERSHIP_ENABLED")
+    # How long a run's lease lasts without a heartbeat. A replica that died
+    # mid-run is taken over this long (plus a sweep) after its last heartbeat.
+    run_lease_ttl_s: float = Field(default=60.0, gt=0, alias="RUN_LEASE_TTL_S")
+    # How often the executing replica renews its leases (well under the TTL).
+    run_heartbeat_s: float = Field(default=15.0, gt=0, alias="RUN_HEARTBEAT_S")
+    # Longest a resume waits for another replica to let go of a run it is
+    # just pausing (an approval clicked while the pause is still being written).
+    run_acquire_wait_s: float = Field(default=15.0, ge=0, alias="RUN_ACQUIRE_WAIT_S")
+    # How often every replica looks for runs to take over.
+    run_takeover_interval_s: float = Field(default=15.0, gt=0, alias="RUN_TAKEOVER_INTERVAL_S")
+    # A running run with no lease at all (written before ownership existed, or
+    # set running by a resume that never claimed it) is taken over once it
+    # has not been written for this long.
+    run_unowned_grace_s: float = Field(default=60.0, ge=0, alias="RUN_UNOWNED_GRACE_S")
+
+    # --- Distributed schedules (app.application.schedules) ---
+    # Cron triggers and carrier's periodic sweepers live in the MongoDB
+    # `schedules` collection; every replica polls it this often and a fire is
+    # claimed by exactly one. Also the worst-case delay of a cron fire.
+    schedule_poll_s: float = Field(default=5.0, gt=0, alias="SCHEDULE_POLL_S")
+    # A claimed fire whose replica stopped renewing the claim for this long
+    # is re-run by another replica (with the same fire key).
+    schedule_claim_ttl_s: float = Field(default=120.0, gt=0, alias="SCHEDULE_CLAIM_TTL_S")
+    # A cron fire found later than this after its time is a misfire: dropped
+    # (misfire: skip, the default) or run once (misfire: catch_up_once).
+    cron_misfire_grace_s: float = Field(default=300.0, ge=0, alias="CRON_MISFIRE_GRACE_S")
+
     # --- Instance takeover (app.application.instance_takeover) ---
     # The newest process claims a generation in MongoDB and older ones hand
     # over (close runner sockets, exit) so only one serves runners and runs.

@@ -189,11 +189,9 @@ async def agent_output(
             detail=f"Run is not in a state to receive agent output (status={run.status})",
         )
 
-    runner = container.live_runners.get(run_id)
-    if runner is None:
-        # Fall back to the workflow registry — covers runs triggered outside this
-        # process (e.g. server restart, multi-replica, or direct DB injection).
-        runner = container.yaml_graph_registry.get(run.graph_id)
+    # The live runner, else one from the run's definition snapshot, else the
+    # registry's — covers runs paused by another replica or before a restart.
+    runner = container.runner_for_run(run)
     if runner is None:
         raise HTTPException(
             status_code=404,

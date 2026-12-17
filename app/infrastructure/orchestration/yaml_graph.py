@@ -32,6 +32,7 @@ from langgraph.types import interrupt
 from app.application import data_artifacts
 from app.infrastructure.orchestration import step_outputs as _step_outputs
 from app.application.step_normalization import normalize_edges
+from app.domain.exceptions import RunBusyError, RunOwnershipLostError
 from app.domain.models.graph_run import GraphRun
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 
@@ -471,7 +472,35 @@ async def stream_graph_to_pause(
     approval (the callbacks, the UI, a Slack button) can pause again — a
     dynamic step does at every gate — and that pause must notify as the first
     one did.
+
+    With run ownership on (app.application.run_ownership), the run is executed
+    only while this replica holds its lease. When another replica executes it,
+    or the run changes hands while it executes here (taken over, terminated),
+    this returns without touching the run further; the caller sees the run as
+    it was last written by this replica.
     """
+    from app.application.run_ownership import resolve_ownership
+
+    ownership = resolve_ownership(runner)
+    if ownership is None:
+        await _stream_graph_to_pause(runner, run, run_repository, input_value, base_url)
+        return
+    try:
+        async with ownership.hold(run):
+            await _stream_graph_to_pause(runner, run, run_repository, input_value, base_url)
+    except RunBusyError as exc:
+        logger.warning("%s", exc)
+    except RunOwnershipLostError as exc:
+        logger.warning("%s", exc)
+
+
+async def _stream_graph_to_pause(
+    runner: YamlGraphRunner,
+    run: GraphRun,
+    run_repository: Any,
+    input_value: Any,
+    base_url: str | None = None,
+) -> None:
     if base_url is None:
         try:
             from app.core.config import get_settings as _gs
@@ -571,6 +600,10 @@ async def stream_graph_to_pause(
                     await _probe_state_divergence(
                         runner, run.id, node_name, current_state, config,
                     )
+    except RunOwnershipLostError:
+        # Another replica owns the run now (or it was terminated): nothing
+        # of what this replica holds may be written any more.
+        raise
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
         # Attribute the failure to a specific step only when we can identify
@@ -1752,6 +1785,8 @@ class YamlGraphRunner:
                 run.touch()
                 try:
                     await repo.update(run)
+                except RunOwnershipLostError:
+                    raise
                 except Exception:
                     logger.exception(
                         "[%s] failed to persist 'running' status for step '%s'",
@@ -2013,6 +2048,8 @@ class YamlGraphRunner:
                     _run.routing_log.append(_event)
                     _run.touch()
                     await _repo.update(_run)
+                except RunOwnershipLostError:
+                    raise
                 except Exception as _re:
                     logger.debug("routing_log update failed (non-critical): %s", _re)
             return chosen["next"]

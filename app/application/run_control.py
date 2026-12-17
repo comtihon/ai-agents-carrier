@@ -159,7 +159,14 @@ def _runner_for_run(
     run: "GraphRun", container: "ApplicationContainer"
 ) -> "YamlGraphRunner | None":
     from app.api.routes.workflows import _get_runner_for_run
-    return _get_runner_for_run(run, container)
+    runner = _get_runner_for_run(run, container)
+    if runner is None and run.workflow_definition is not None:
+        # Not executed by this replica (a peer paused it, or this process
+        # restarted): resume from the run's own definition snapshot.
+        build = getattr(container, "runner_for_run", None)
+        if callable(build):
+            runner = build(run)
+    return runner
 
 
 def _require_runner(
@@ -190,6 +197,18 @@ async def terminate_run(
     await _require_run_visible(container, run)
     if run.status not in ("running", "waiting_agent"):
         raise RunControlError(409, f"Run is not active (status: {run.status})")
+    # Take the run from whichever replica executes it, first: that fences its
+    # executor out (its next heartbeat or write fails and its task stops; a
+    # local one is cancelled now), so it cannot write the run back to
+    # "running" after it is marked failed below.
+    ownership = getattr(container, "run_ownership", None)
+    token = None
+    if ownership is not None:
+        token = await ownership.force_claim(run_id, "terminated by user")
+        if token is None:
+            current = await container.run_repository.get(run_id)
+            raise RunControlError(409, f"Run is not active (status: {current.status if current else 'gone'})")
+        run = await container.run_repository.get(run_id) or run
     from app.services.agent_cleanup import cleanup_run_agents
     await cleanup_run_agents(run_id, container.settings)
     # Dynamic job attempts run in the background of their step: stop them.
@@ -213,6 +232,8 @@ async def terminate_run(
     run.state = {**(run.state or {}), "error": "Terminated by user"}
     run.touch()
     await container.run_repository.update(run)
+    if ownership is not None and token is not None:
+        await ownership.release(run_id, token.epoch)
     container.live_runners.pop(run_id, None)
     # A run parked on an approval gate takes its case down with it. Left open,
     # the case sits in the queue forever offering two buttons that both answer

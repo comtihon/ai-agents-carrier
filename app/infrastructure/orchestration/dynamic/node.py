@@ -23,6 +23,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from app.domain.exceptions import RunOwnershipLostError
 from app.domain.models.dynamic import DynamicConfig, DynamicRunState, Job, JobAttempt
 from app.infrastructure.orchestration.dynamic.dispatcher import build_llm_call, build_roster, validate_jobs
 from app.infrastructure.orchestration.dynamic.engine import OUTPUT_FIELDS, AttemptResult, JobOutcome, result_of
@@ -116,10 +117,13 @@ class _RunStore:
         try:
             set_dynamic = getattr(self.repo, "set_dynamic", None)
             if set_dynamic is not None:
-                await set_dynamic(self.run.id, self.step_id, data)
+                await set_dynamic(self.run.id, self.step_id, data, epoch=self.run.epoch)
             else:
                 self.run.touch()
                 await self.repo.update(self.run)
+        except RunOwnershipLostError:
+            # Another replica runs this now: stop, do not log it as a failure.
+            raise
         except Exception:
             logger.exception("dynamic step '%s': failed to persist DAG", self.step_id)
 

@@ -197,6 +197,68 @@ identity, mounts, env, privileges or placement are ignored, and setting a
 chart or its values needs ADMIN. Connecting a runner needs ADMIN unless
 `ACP_RUNNER_ENROLL_ROLES` says otherwise (`["*"]`: anyone with WRITE).
 
+## Several replicas: run ownership and schedules
+
+Every carrier replica serves the API, starts runs and takes part in
+executing them. MongoDB decides who does what:
+
+- **Run ownership.** The replica executing a run holds a lease on it
+  (`owner_id`, `lease_expires_at` on the run, renewed every
+  `RUN_HEARTBEAT_S`). Each change of hands raises the run's `epoch`, and every
+  run write is conditional on the epoch the writer loaded, so a replica that
+  lost a run can no longer write to it. A paused run (waiting for an approval
+  or an agent) has no owner: the replica that receives the approval or the
+  agent's callback claims it and resumes it, from the run's own definition
+  snapshot and the MongoDB checkpoint.
+- **Takeover.** Every replica sweeps for running runs whose lease ran out
+  (`RUN_TAKEOVER_INTERVAL_S`) and claims them one at a time; the claim is a
+  compare-and-set, so one replica gets each. The previous owner, if it is
+  only slow and not dead, notices at its next heartbeat or write and stops. A
+  run taken over `RUN_RECOVERY_MAX_ATTEMPTS` times without finishing a step is
+  failed and its workflow disabled. This replaces "resume every incomplete run
+  at startup": a restarted single replica finds its own runs the same way.
+- **Shutdown.** On SIGTERM a replica stops its runs and ends their leases at
+  once, so a peer (or the next pod) resumes them on its next sweep; the
+  crash-loop counter is not raised for a hand-over.
+- **Terminate** takes the run from whichever replica executes it, which stops
+  that execution.
+- **Schedules.** Cron triggers and carrier's periodic jobs (the waiting-agent
+  watcher, PVC and warm-pod cleanup, the runner release watcher) are documents
+  in the `schedules` collection. Each replica polls it every
+  `SCHEDULE_POLL_S`; a fire is claimed by exactly one, and a cron run carries
+  `trigger_message_id` `cron:<workflow>:<step>:<fire time>`, unique per
+  workflow, so a fire re-run after a replica died mid-fire starts no second
+  run. Saving, disabling or deleting a workflow rewrites its schedules for
+  every replica. Existing cron workflows get their schedule documents at the
+  first startup of this version; no migration step is needed.
+
+`replicaCount` in the Helm chart may be raised above 1 with these limits,
+which still need one replica (or are not guaranteed with more):
+
+- **Runner (acp-web-proxy) steps.** A runner's control socket is held by the
+  replica it connected to. A run executing on another replica sees the runner
+  as offline and its step fails (or waits for the runner to reconnect to that
+  replica). Use one replica when workflows run on runners, until sockets are
+  routed between replicas.
+- **Dynamic job attempts and live agent questions** are driven by in-process
+  hubs of the replica executing the parent run; they move with the run on a
+  takeover (the attempts are closed and dispatched again), but a callback for
+  them that lands on another replica is not routed to the owner.
+- **Workflow registry.** Each replica keeps its own in-memory registry of
+  workflow definitions, refreshed when that replica handles the save. Triggers
+  read the stored definition, so they are not affected, but webhook and
+  Pub/Sub entry points on other replicas may use the previous definition
+  until they restart.
+- **Pub/Sub subscriptions** are opened by every replica; Pub/Sub spreads the
+  messages and the per-message `trigger_message_id` keeps one run per message.
+- **Local stream store.** With `STREAM_BACKEND=local`, step outputs on disk are
+  per pod; use `gcs` with several replicas.
+- **In-memory checkpointer.** Without MongoDB checkpoints a paused run cannot
+  move between replicas.
+
+`RUN_OWNERSHIP_ENABLED=false` restores the single-replica behaviour (no
+leases; every incomplete run is resumed at startup).
+
 ## One serving instance (instance takeover)
 
 Carrier keeps the runners' sockets and the runs it executes in its own
@@ -237,8 +299,10 @@ database never displace each other):
      the new process waits for;
    - exits the process at once (`os._exit`). Cloud Run reaps the instance and
      does not start another, since the revision has no traffic.
-4. The new process then runs the normal restart recovery. The runs the old
-   process was executing are resumed as after a crash: from the last finished
+4. The old process stops the runs it was executing and ends their leases
+   (see [Several replicas](#several-replicas-run-ownership-and-schedules)), so
+   the new process's takeover sweeper resumes them on its next pass, as after
+   a crash: from the last finished
    step, and a runner step re-attaches to its ACP connection by its stored
    connection id and frame count (acp-web-proxy keeps the agent running and
    replays what was missed). Runs waiting for approval come back from their

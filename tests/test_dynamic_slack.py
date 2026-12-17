@@ -108,5 +108,7 @@ async def test_without_slack_addon_or_other_interrupts_nothing_happens(monkeypat
 async def test_resumed_runs_notify_again_by_default(monkeypatch):
     """stream_graph_to_pause falls back to BASE_URL so a pause after a resume notifies."""
     import inspect
-    src = inspect.getsource(yaml_graph.stream_graph_to_pause)
+    # The body lives in _stream_graph_to_pause (stream_graph_to_pause wraps
+    # it in the run-ownership hold).
+    src = inspect.getsource(yaml_graph._stream_graph_to_pause)
     assert "if base_url is None" in src
