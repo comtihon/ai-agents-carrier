@@ -1475,6 +1475,22 @@ def build_llm_for(provider: str | None, model: str | None, settings: Settings) -
             f"LLM integration '{provider}' is not defined in LLM_INTEGRATIONS."
         )
     from langchain_openai import ChatOpenAI
+    if integration.uses_google_adc():
+        # The Bearer is a ~1h ADC access token, so it must not be captured
+        # here: the httpx auth hook sets a current one on every request and
+        # overrides the SDK's placeholder key.
+        import httpx
+
+        from app.infrastructure.auth.google_adc_token import GoogleAdcAuth
+
+        return ChatOpenAI(
+            model=model or integration.default_model,
+            api_key="google-adc",  # type: ignore[arg-type]  # placeholder, replaced per request
+            base_url=integration.base_url,
+            max_tokens=16000,
+            http_client=httpx.Client(auth=GoogleAdcAuth(), timeout=httpx.Timeout(600, connect=15)),
+            http_async_client=httpx.AsyncClient(auth=GoogleAdcAuth(), timeout=httpx.Timeout(600, connect=15)),
+        )
     return ChatOpenAI(
         model=model or integration.default_model,
         api_key=integration.resolved_api_key(),  # type: ignore[arg-type]

@@ -448,6 +448,15 @@ def _build_agent_config(
     credentials: dict[str, str] = {}
     broker_llm: dict[str, list[str]] = {}
     for llm_intg in settings.get_llm_integrations():
+        if llm_intg.uses_google_adc():
+            # No key exists to forward: the access token is carrier's own
+            # identity and expires within the hour, so an agent reaches this
+            # provider only through the broker's LLM proxy.
+            if use_broker:
+                for env_name, env_value in llm_broker_env(llm_intg).items():
+                    credentials.setdefault(env_name, env_value)
+                broker_llm[llm_intg.name] = list(llm_intg.allowed_models or ["*"])
+            continue
         key = llm_intg.resolved_api_key()
         if key and use_broker:
             # The agent's SDK talks to carrier's LLM proxy with the grant as key.

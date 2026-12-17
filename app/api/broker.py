@@ -418,7 +418,15 @@ async def llm_proxy(request: Request) -> Response:
         audit("llm", grant=grant, target=provider, item="-", outcome="no model", started=started, identity=identity)
         return JSONResponse({"error": {"type": "invalid_request_error", "message": "request names no model"}},
                             status_code=400)
-    key = intg.resolved_api_key()
+    if intg.uses_google_adc():
+        from app.infrastructure.auth.google_adc_token import GoogleAdcError, get_google_adc_token_source
+
+        try:
+            key: str | None = await get_google_adc_token_source().atoken()
+        except GoogleAdcError:
+            key = None
+    else:
+        key = intg.resolved_api_key()
     if not key:
         audit("llm", grant=grant, target=provider, item=model, outcome="no upstream key", started=started,
               identity=identity)

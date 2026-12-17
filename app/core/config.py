@@ -31,6 +31,19 @@ class LLMIntegrationConfig(BaseModel):
     # Wire format of the upstream, for the LLM proxy: "anthropic" (Messages
     # API, x-api-key) or "openai" (Bearer). "auto" infers it from the URL.
     api_style: Literal["auto", "anthropic", "openai"] = "auto"
+    # How carrier authenticates upstream. "api_key": the key named by
+    # api_key_env. "google_adc": a short-lived OAuth2 access token from the
+    # service's own Google identity (Application Default Credentials /
+    # Workload Identity), minted per request; no key is stored. For Vertex AI's
+    # OpenAI-compatible endpoint.
+    auth: Literal["api_key", "google_adc"] = "api_key"
+
+    def uses_google_adc(self) -> bool:
+        return self.auth == "google_adc"
+
+    def is_configured(self) -> bool:
+        """Usable without further setup: ADC needs no key, otherwise one must resolve."""
+        return self.uses_google_adc() or bool(self.resolved_api_key())
 
     def resolved_api_style(self) -> str:
         if self.api_style != "auto":
