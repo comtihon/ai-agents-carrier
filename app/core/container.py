@@ -196,6 +196,16 @@ class ApplicationContainer:
     # "not_configured" until env or the UI configures it.
     sentry: Any = None
     sentry_dedup: Any = None
+    # carrier as gbrain's executor (app.application.gbrain_events): where
+    # gbrain_events triggers keep their cursors, the wake push's used nonces,
+    # and the one-replica poller. None in legacy test setups: no polling.
+    gbrain_trigger_state: Any = None
+    gbrain_wake_nonces: Any = None
+    gbrain_events_tick: Any = None
+    # Seed markers of integration workflow packs
+    # (app.application.integration_workflows). None: packs are never seeded
+    # automatically ("recreate" still works).
+    integration_pack_markers: Any = None
     # GitHub integration (app.infrastructure.github): App settings,
     # installations, routing policy and the delivery / rule claims. Always
     # present in production; None in legacy test setups (routes answer 503).
@@ -273,6 +283,16 @@ class ApplicationContainer:
                 await self.github.claims.ensure_indexes()
             except Exception:
                 logger.exception("failed to ensure github_claims indexes")
+        for store, label in (
+            (self.gbrain_trigger_state, "gbrain_event_cursors"),
+            (self.gbrain_wake_nonces, "gbrain_wake_nonces"),
+            (self.integration_pack_markers, "integration_pack_markers"),
+        ):
+            if store is not None and hasattr(store, "ensure_indexes"):
+                try:
+                    await store.ensure_indexes()
+                except Exception:
+                    logger.exception("failed to ensure %s indexes", label)
         await self.mcp_tools_provider.start()
         self._build_schedules()
         if self.schedules is not None:
@@ -301,6 +321,8 @@ class ApplicationContainer:
             self.pubsub_subscriber.start()
         if self.workflow_backend is not None:
             await self._load_registry()
+            if self.integration_pack_markers is not None:
+                self._spawn_background(self._seed_integration_packs())
         # The stream store's two housekeeping calls -- a readiness probe and
         # the TTL sweep -- are deliberately NOT awaited here.
         #
@@ -454,6 +476,16 @@ class ApplicationContainer:
                 self.live_runners[run.id] = runner
         return runner
 
+    async def _seed_integration_packs(self) -> None:
+        """Create integration packs' default workflows where an integration is
+        active but was never seeded (e.g. configured through the deployment)."""
+        from app.application.integration_workflows import IntegrationPacks
+
+        try:
+            await IntegrationPacks(self).seed_active()
+        except Exception:
+            logger.exception("seeding integration default workflows failed")
+
     def _start_takeover(self) -> None:
         from app.application.instance_takeover import InstanceTakeover, get_traffic_signal, make_identity
 
@@ -579,6 +611,8 @@ class ApplicationContainer:
             runner._sentry = self.sentry
         if self.github is not None:
             runner._github = self.github
+        if self.brain is not None:
+            runner._brain = self.brain
         if self.pvc_lease_repository is not None:
             runner._pvc_lease_repository = self.pvc_lease_repository
         if self.agent_task_repository is not None:
@@ -1867,6 +1901,9 @@ def _build_stream_store(settings: Settings) -> DataStreamStore:
 
 
 def build_container(settings: Settings) -> ApplicationContainer:
+    from app.infrastructure.persistence.claims import MongoClaimStore
+    from app.infrastructure.persistence.gbrain_events_backend import MongoGbrainTriggerStateStore
+    from app.infrastructure.persistence.integration_pack_backend import MongoIntegrationPackMarkerStore
     from app.infrastructure.brain.integration import GbrainIntegration, set_current
     from app.infrastructure.integration_settings import MongoIntegrationSettingsStore
 
@@ -1978,6 +2015,9 @@ def build_container(settings: Settings) -> ApplicationContainer:
             settings, MongoSentrySettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database)
         ),
         sentry_dedup=MongoSentryDedupStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        gbrain_trigger_state=MongoGbrainTriggerStateStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        gbrain_wake_nonces=MongoClaimStore(settings.resolved_mongodb_uri(), settings.mongodb_database, "gbrain_wake_nonces"),
+        integration_pack_markers=MongoIntegrationPackMarkerStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
         github=GitHubIntegration(
             settings,
             github_store.mongo_settings_store(settings.resolved_mongodb_uri(), settings.mongodb_database),

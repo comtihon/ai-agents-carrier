@@ -16,11 +16,13 @@ Two promises:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,51 @@ class GbrainError(RuntimeError):
 
 class GbrainTimeout(GbrainError):
     """A gbrain call did not finish within ``GBRAIN_TIMEOUT_SECONDS``."""
+
+
+class GbrainAuthError(GbrainError):
+    """gbrain refused the credential (HTTP 401)."""
+
+
+class GbrainToolError(GbrainError):
+    """A gbrain tool answered with a structured error (``{code, ...}``).
+
+    *code* is gbrain's error code (``maintenance_busy``, ``executor_external``
+    …) and *data* the whole error object, e.g. ``retry_after_ms``.
+    """
+
+    def __init__(self, message: str, code: str | None = None, data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data or {}
+
+
+# The carrier run a gbrain call is made for, sent as ``X-Carrier-Run-Id`` so
+# gbrain's audit log names it. Set around calls made inside a run (gbrain
+# steps, the per-run /mcp/brain bridge); unset elsewhere.
+_RUN_ID: ContextVar[str | None] = ContextVar("gbrain_carrier_run_id", default=None)
+RUN_ID_HEADER = "X-Carrier-Run-Id"
+
+
+@contextlib.contextmanager
+def carrier_run(run_id: str | None) -> Iterator[None]:
+    """Make gbrain calls in this context carry ``X-Carrier-Run-Id: run_id``."""
+    token = _RUN_ID.set((run_id or "").strip() or None)
+    try:
+        yield
+    finally:
+        _RUN_ID.reset(token)
+
+
+def _tool_error_object(message: Any) -> dict[str, Any] | None:
+    """gbrain's structured error, from ``{code}`` or ``{error: {code}}``."""
+    if isinstance(message, dict):
+        if isinstance(message.get("code"), str):
+            return message
+        inner = message.get("error")
+        if isinstance(inner, dict) and isinstance(inner.get("code"), str):
+            return inner
+    return None
 
 
 @dataclass(frozen=True)
@@ -68,6 +115,8 @@ def _safe_reason(exc: BaseException) -> str:
         return "timed out"
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
+    if type(exc).__name__ == "TokenError":
+        return str(exc)
     if isinstance(exc, httpx.TimeoutException):
         return "timed out"
     if isinstance(exc, httpx.HTTPError):
@@ -122,8 +171,12 @@ class GbrainClient:
         tool_prefix: str = "",
         timeout_seconds: float = 15.0,
         transport: Any = None,
+        token_source: Any = None,
     ) -> None:
         self._url = url.strip()
+        # OAuth client_credentials (app.infrastructure.brain.oauth): when set,
+        # every call carries a short-lived token from it instead of api_key.
+        self._token_source = token_source
         # An httpx transport for every request, e.g. the egress-guarded one a
         # URL configured in the UI must go through. ``None``: plain httpx.
         self._http_transport = transport
@@ -144,13 +197,26 @@ class GbrainClient:
             timeout_seconds=settings.gbrain_timeout_seconds,
         )
 
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+    async def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self._token_source is not None:
+            from app.infrastructure.brain.oauth import TokenError
+
+            try:
+                headers["Authorization"] = f"Bearer {await self._token_source.token()}"
+            except TokenError as exc:
+                raise GbrainAuthError(str(exc)) from None
+        elif self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        run_id = _RUN_ID.get()
+        if run_id:
+            headers[RUN_ID_HEADER] = run_id
+        return headers
 
     def upstream_name(self, name: str) -> str:
         return f"{self._prefix}{name}"
 
-    def _transport(self):
+    def _transport(self, headers: dict[str, str]):
         """The SDK's streamable-http client context, newest API first."""
         try:
             from mcp.client.streamable_http import streamable_http_client
@@ -161,14 +227,14 @@ class GbrainClient:
                 raise GbrainError("this gbrain URL needs mcp >= 1.24 (egress-guarded transport)")
 
             return streamablehttp_client(
-                self._url, headers=self._headers(), timeout=self._timeout
+                self._url, headers=headers, timeout=self._timeout
             )
         import httpx
 
         # The SDK leaves an injected client open; it is closed with the
         # session because terminate/close happen inside the same context.
         http_client = httpx.AsyncClient(
-            headers=self._headers(),
+            headers=headers,
             timeout=httpx.Timeout(self._timeout),
             follow_redirects=True,
             transport=self._http_transport,
@@ -176,13 +242,28 @@ class GbrainClient:
         return _closing(streamable_http_client(self._url, http_client=http_client), http_client)
 
     async def _with_session(self, fn):
-        """Open one MCP session, run ``fn(session)``, close it, under the timeout."""
+        """Open one MCP session, run ``fn(session)``, close it, under the timeout.
+
+        With OAuth, a refused token (HTTP 401) is dropped and the call tried
+        once more with a fresh one: gbrain may have revoked it early.
+        """
+        try:
+            return await self._with_session_once(fn)
+        except GbrainAuthError:
+            if self._token_source is None:
+                raise
+            self._token_source.invalidate()
+            return await self._with_session_once(fn)
+
+    async def _with_session_once(self, fn):
         import anyio
+        import httpx
         from mcp import ClientSession
 
+        headers = await self._headers()
         try:
             with anyio.fail_after(self._timeout):
-                async with self._transport() as (read, write, _):
+                async with self._transport(headers) as (read, write, _):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         return await fn(session)
@@ -195,6 +276,8 @@ class GbrainClient:
             leaf = _leaf(exc)
             if isinstance(leaf, GbrainError):
                 raise leaf from None
+            if isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == 401:
+                raise GbrainAuthError("gbrain refused the credential (HTTP 401)") from None
             if isinstance(leaf, TimeoutError):
                 raise GbrainTimeout(
                     f"gbrain did not answer within {self._timeout:g}s"
@@ -210,11 +293,13 @@ class GbrainClient:
             result = await session.call_tool(upstream, args)
             if getattr(result, "isError", False):
                 message = _parse_result(result)
+                error = _tool_error_object(message)
                 if not isinstance(message, str):
                     message = json.dumps(message, default=str)
-                raise GbrainError(
-                    f"gbrain tool '{name}' failed: {message[:2000] or 'no detail'}"
-                )
+                text = f"gbrain tool '{name}' failed: {message[:2000] or 'no detail'}"
+                if error is not None:
+                    raise GbrainToolError(text, code=str(error["code"]), data=error)
+                raise GbrainError(text)
             return _parse_result(result)
 
         return await self._with_session(_call)

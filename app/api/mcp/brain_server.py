@@ -152,17 +152,19 @@ def resolve_write_slug(
     """Where a ``brain_put_page`` lands: ``(final_slug, matched_prefix)``.
 
     The slug is validated exactly like :func:`namespaced_slug`. If it then
-    starts with one of *grant_prefixes* that is **also** still in
+    starts with one of *grant_prefixes* that is **also** still in (or inside a prefix of)
     *allowed_prefixes* (the current operator allowlist — defense in depth
     against a grant minted under an older, wider allowlist), it is kept
     verbatim and the matched prefix is returned. Otherwise it is namespaced
     and the prefix is ``None``. A slug equal to a bare prefix (no page name
     below it) is not a match.
     """
+    from app.core.config import prefix_allowed
+
     raw, _parts = _validated_slug(slug)
-    allowed = set(allowed_prefixes or [])
+    allowed = list(allowed_prefixes or [])
     for prefix in grant_prefixes or []:
-        if prefix in allowed and raw.startswith(prefix) and len(raw) > len(prefix):
+        if prefix_allowed(prefix, allowed) and raw.startswith(prefix) and len(raw) > len(prefix):
             return raw, prefix
     return namespaced_slug(raw, namespace), None
 
@@ -249,11 +251,14 @@ def build_brain_mcp(
         return grant
 
     async def _call(name: str, args: dict[str, Any]) -> Any:
-        from app.infrastructure.brain.gbrain_client import GbrainError
+        from app.infrastructure.brain.gbrain_client import GbrainError, carrier_run
 
+        grant = _GRANT.get()
         try:
             client = await _client()
-            return await client.call_tool(name, args)
+            # gbrain's audit log names the carrier run behind the call.
+            with carrier_run(grant.run_id if grant is not None else None):
+                return await client.call_tool(name, args)
         except GbrainError as exc:
             raise ToolError(str(exc)) from None
 
@@ -332,7 +337,7 @@ def build_brain_mcp(
         granted). Never put secrets, credentials or customer personal data in
         it."""
         grant = _grant()
-        from app.core.config import get_settings
+        from app.core.config import get_settings, prefix_allowed
 
         if grant.write_prefixes:
             # Re-read the allowlist now: a prefix removed by the operator after
@@ -346,7 +351,7 @@ def build_brain_mcp(
         if grant.write_prefixes and matched is None:
             stale = [
                 p for p in grant.write_prefixes
-                if p not in allowed_now and (slug or "").strip().startswith(p)
+                if not prefix_allowed(p, allowed_now) and (slug or "").strip().startswith(p)
             ]
             if stale:
                 # Refuse rather than silently namespacing: the agent was told

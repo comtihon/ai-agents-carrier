@@ -6,12 +6,16 @@
 ``GET    /api/v1/integrations/gbrain/brains``    the configured brains the caller can reach, with their status (any user)
 ``GET|PUT|DELETE /api/v1/integrations/gbrain/teams/{team_id}``  one team's brain, like the global one (super admin)
 ``POST   /api/v1/sentry/webhook``                Sentry internal integration webhook (HMAC-verified, no user auth)
+``GET    /api/v1/step-types``                    the workflow step types the caller may use (any user)
+``GET    /api/v1/integrations/{integration}/default-workflows``           the integration's default workflows and their state (integration admin)
+``POST   /api/v1/integrations/{integration}/default-workflows/recreate``  reset them to the pack, keeping on/off (integration admin)
+``POST   /api/v1/integrations/gbrain/wake``      gbrain's signed wake push: poll its outbox now (HMAC-verified, no user auth)
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
@@ -41,6 +45,24 @@ class SentrySettingsRequest(BaseModel):
     client_secret: SecretInput | None = None
 
 
+class RecreateDefaultsRequest(BaseModel):
+    # The team brain whose default workflows to recreate; omitted: the global one.
+    team_id: str | None = None
+
+
+class GbrainAuthInput(BaseModel):
+    """How carrier authenticates to gbrain: a static key, or OAuth
+    client_credentials (carrier as gbrain's executor)."""
+
+    type: Literal["api_key", "client_credentials"] = "api_key"
+    token_url: str | None = None
+    client_id: str | None = None
+    scope: str | None = None
+    auth_method: Literal["client_secret_basic", "client_secret_post"] | None = None
+    # Omitted: keep the stored one (refused when the token host changed).
+    client_secret: SecretInput | None = None
+
+
 class GbrainSettingsRequest(BaseModel):
     url: str | None = None
     tool_prefix: str | None = None
@@ -48,6 +70,10 @@ class GbrainSettingsRequest(BaseModel):
     timeout_seconds: float | None = None
     # Omitted: keep what is stored. {"value": ""} clears it.
     api_key: SecretInput | None = None
+    # Omitted: keep the stored auth block.
+    auth: GbrainAuthInput | None = None
+    # Shared secret of gbrain's signed wake push. Omitted: keep; {"value": ""} clears.
+    wake_secret: SecretInput | None = None
 
 
 def _sentry(container: ApplicationContainer):
@@ -132,6 +158,7 @@ async def put_gbrain_settings(
         await brain.save(update, actor=actor)
     except IntegrationConfigError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await _seed_pack(container, brain)
     return await brain.describe()
 
 
@@ -187,6 +214,7 @@ async def put_team_gbrain_settings(
         await brain.save(body.model_dump(exclude_none=True), actor=actor)
     except IntegrationConfigError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await _seed_pack(container, brain)
     return await brain.describe()
 
 
@@ -197,6 +225,116 @@ async def delete_team_gbrain_settings(
     _require_super_admin()
     await (await _team_brain(container, team_id)).delete()
     return Response(status_code=204)
+
+
+async def _seed_pack(container: ApplicationContainer, brain: Any) -> None:
+    """The brain just became (or stayed) usable: create gbrain's default
+    workflows for it, once (disabled). Never fails the settings save."""
+    if getattr(container, "integration_pack_markers", None) is None:
+        return
+    from app.application.integration_workflows import IntegrationPacks
+
+    try:
+        if await brain.safe_config() is not None:
+            await IntegrationPacks(container).seed("gbrain", brain.brain_id)
+    except Exception:  # noqa: BLE001 - seeding is best effort; recreate repairs it
+        logger.exception("seeding gbrain default workflows for %s failed", brain.brain_id)
+
+
+# ── step types, default workflows, gbrain wake ──────────────────────────────
+
+
+def _workflow_error(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=getattr(exc, "status_code", 422), detail=getattr(exc, "detail", str(exc)))
+
+
+def _require_integration_admin(integration: str) -> None:
+    from app.application.visibility import can_manage_integration
+
+    if not can_manage_integration(integration):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Default workflows of the {integration} integration need a user who may modify it (super admin)",
+        )
+
+
+@router.get("/step-types")
+async def list_step_types(container: ApplicationContainer = Depends(get_container)) -> dict[str, Any]:
+    """The step types the caller may put in a workflow.
+
+    Built-in types always; an integration's (``integration`` set, e.g. the
+    gbrain nodes) only while it is active for the caller's team and the
+    caller may modify that integration.
+    """
+    from app.application.integration_workflows import step_catalogue
+
+    return {"step_types": await step_catalogue(container)}
+
+
+@router.get("/integrations/{integration}/default-workflows")
+async def list_default_workflows(
+    integration: str, team_id: str | None = None, container: ApplicationContainer = Depends(get_container),
+) -> list[dict[str, Any]]:
+    """The integration's default workflows for the global brain (or *team_id*'s):
+    ``[{default_key, workflow_id, state: default|modified|missing, enabled, name, ...}]``."""
+    from app.application.integration_workflows import IntegrationPacks, IntegrationWorkflowError
+
+    _require_integration_admin(integration)
+    try:
+        return await IntegrationPacks(container).default_workflows(integration, team_id)
+    except IntegrationWorkflowError as exc:
+        raise _workflow_error(exc) from exc
+
+
+@router.post("/integrations/{integration}/default-workflows/recreate")
+async def recreate_default_workflows(
+    integration: str,
+    body: RecreateDefaultsRequest | None = None,
+    container: ApplicationContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Reset every default workflow to the pack and create missing ones.
+    Each keeps its on/off state; copies (duplicates) are never touched."""
+    from app.application.integration_workflows import IntegrationPacks, IntegrationWorkflowError
+
+    _require_integration_admin(integration)
+    try:
+        return await IntegrationPacks(container).recreate(integration, (body or RecreateDefaultsRequest()).team_id)
+    except IntegrationWorkflowError as exc:
+        raise _workflow_error(exc) from exc
+
+
+@router.post("/integrations/gbrain/wake", status_code=202)
+async def receive_gbrain_wake(
+    request: Request, container: ApplicationContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """gbrain's wake push: makes the brain's ``gbrain_events`` triggers due now.
+
+    No user token: authenticated by ``X-Gbrain-Signature`` (hex HMAC-SHA256
+    over ``ts.nonce.body`` with the brain's wake secret), a timestamp within
+    300 s and a single-use nonce. It carries no work.
+    """
+    from app.application.gbrain_events import WakeHeaders, WakeRejected, accept_wake
+
+    body = await request.body()
+    try:
+        result = await accept_wake(
+            integration=_brain(container),
+            state_store=getattr(container, "gbrain_trigger_state", None),
+            nonce_store=getattr(container, "gbrain_wake_nonces", None),
+            headers=WakeHeaders(
+                timestamp=request.headers.get("X-Gbrain-Timestamp"),
+                nonce=request.headers.get("X-Gbrain-Nonce"),
+                signature=request.headers.get("X-Gbrain-Signature"),
+            ),
+            body=body,
+        )
+    except WakeRejected as exc:
+        logger.warning("gbrain wake refused: %s", exc.detail)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    tick = getattr(container, "gbrain_events_tick", None)
+    if tick is not None:
+        tick.poke()
+    return result
 
 
 @router.post(WEBHOOK_PATH, status_code=202)

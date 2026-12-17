@@ -43,6 +43,10 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 # Copy application source (graphs are mounted via ConfigMap at runtime)
 COPY app/ ./app/
+# Integration workflow packs ship with the image, outside /app/graphs (which a
+# ConfigMap may replace); see docs/integration-packs.md.
+COPY graphs/integrations/ /opt/carrier/integration-packs/
+ENV INTEGRATION_PACKS_PATH=/opt/carrier/integration-packs
 
 # Run as an unprivileged user. The root filesystem can then be mounted
 # read-only (helm chart: securityContext.readOnlyRootFilesystem); everything

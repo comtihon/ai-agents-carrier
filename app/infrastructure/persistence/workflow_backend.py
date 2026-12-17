@@ -82,6 +82,10 @@ class LocalFilesWorkflowBackend(WorkflowDefinitionBackend):
                 owner_name=raw.get("owner_name"),
                 team_id=raw.get("team_id"),
                 grants=raw.get("grants") or [],
+                integration=raw.get("integration"),
+                managed_by=raw.get("managed_by"),
+                default_key=raw.get("default_key"),
+                pack_version=raw.get("pack_version"),
                 created_at=datetime.fromtimestamp(stat.st_ctime, tz=timezone.utc),
                 updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
             )
@@ -144,6 +148,10 @@ class LocalFilesWorkflowBackend(WorkflowDefinitionBackend):
             data["team_id"] = definition.team_id
         if definition.grants:
             data["grants"] = [g.model_dump(mode="json") for g in definition.grants]
+        for key in ("integration", "managed_by", "default_key", "pack_version"):
+            value = getattr(definition, key)
+            if value:
+                data[key] = value
         self._file_path(definition.id).write_text(
             yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
         )

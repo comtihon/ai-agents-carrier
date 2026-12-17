@@ -167,6 +167,14 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
             fields["trigger_payload"] = Any  # type: ignore[assignment]
             fields["trigger_info"] = Any  # type: ignore[assignment]
             fields[step.get("output_key") or "sentry_issue"] = Any  # type: ignore[assignment]
+        # gbrain_events trigger: the gbrain event and the poll metadata;
+        # gbrain_next_item: its progress through the item list
+        if step.get("type") == "gbrain_events":
+            fields["trigger_payload"] = Any  # type: ignore[assignment]
+            fields["trigger_info"] = Any  # type: ignore[assignment]
+            fields[step.get("output_key") or "gbrain_event"] = Any  # type: ignore[assignment]
+        if step.get("type") == "gbrain_next_item" and step.get("id"):
+            fields[f"_gbrain_items_{step['id']}"] = Any  # type: ignore[assignment]
         # github trigger: the routed event subject and the delivery metadata
         if step.get("type") == "github_trigger":
             fields["trigger_payload"] = Any  # type: ignore[assignment]
@@ -1432,6 +1440,14 @@ class YamlGraphRunner:
         # GitHub integration (app.infrastructure.github.integration), injected
         # by the container; `github` steps fail with a clear error without it.
         self._github: Any = None
+        # gbrain integration (app.infrastructure.brain.integration), injected
+        # by the container for the gbrain_* steps; without it they fall back
+        # to the process-wide one, and fail clearly when there is none.
+        self._brain: Any = None
+        # The integration whose pack (or copy) this workflow is, e.g. "gbrain".
+        self.integration: str | None = definition.get("integration")
+        self.managed_by: str | None = definition.get("managed_by")
+        self.default_key: str | None = definition.get("default_key")
         # Injected post-construction: reads back a data source result the
         # executor spilled to disk because it was too large for state (see
         # app.infrastructure.datasources.datastream).  Optional — without it a
@@ -1702,6 +1718,11 @@ class YamlGraphRunner:
             fn = self._sentry_node(step)
         elif t == "github":
             fn = self._github_node(step)
+        elif t == "gbrain_events":
+            fn = self._event_trigger_node(step, "gbrain_event", "gbrain", "type")
+        elif t in ("gbrain_maintenance", "gbrain_call", "gbrain_next_item"):
+            from app.steps.gbrain_steps import make_gbrain_node
+            fn = make_gbrain_node(self, step)
         elif t == "http_call":
             fn = self._http_call_node(step)
         elif t == "pubsub_publish":
@@ -1735,7 +1756,7 @@ class YamlGraphRunner:
         wrapped = self._wrap_with_when(step, wrapped)
         return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
 
-    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "github_trigger", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
+    _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "github_trigger", "gbrain_events", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
     # join handles __failed_step__ itself via failure_policy; all others must abort when
     # a previous step has already written the sentinel into state.
     _NO_FAIL_GUARD_TYPES: frozenset = frozenset({"join", "proceed_or"})
@@ -2055,6 +2076,18 @@ class YamlGraphRunner:
             return chosen["next"]
         return router
 
+    def _step_brain_write_prefixes(self, step: dict[str, Any], state: dict) -> list[str]:
+        """A step's own ``brain_write_prefixes``: a list, or one ``{placeholder}``
+        naming a list (or a single prefix) in state. Anything else: none."""
+        raw = step.get("brain_write_prefixes")
+        if isinstance(raw, str):
+            raw = self._render_whole(raw, state) if self._WHOLE_PLACEHOLDER.match(raw.strip()) else raw
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return []
+        return [str(p) for p in raw if isinstance(p, str) and p.strip()]
+
     def _agent_node(self, step: dict[str, Any]):
         """Node factory for ``langgraph-agent`` and ``claude-agent`` step types.
 
@@ -2106,6 +2139,13 @@ class YamlGraphRunner:
                 self._render(str(step["user_template"]), state)
                 if step.get("user_template") else None
             )
+            # A step may narrow the brain write prefixes to what one work item
+            # needs (e.g. "{item.slug_prefixes}" of a gbrain maintenance item);
+            # they replace the workflow's and stay bounded by the operator
+            # allowlist, exactly like the workflow's own.
+            step_prefixes = brain_write_prefixes
+            if step.get("brain_write_prefixes") is not None:
+                step_prefixes = self._step_brain_write_prefixes(step, state)
             try:
                 return await execute_agent_step(
                     step, state, agent_backend, run_id, callback_base_url,
@@ -2117,7 +2157,7 @@ class YamlGraphRunner:
                     use_meta_llm=use_meta_llm,
                     workflow_id=graph_id,
                     workflow_brain_access=brain_access,
-                    workflow_brain_write_prefixes=brain_write_prefixes,
+                    workflow_brain_write_prefixes=step_prefixes,
                     workflow_team_id=self.team_id,
                     task_text=task_text,
                 )

@@ -48,12 +48,16 @@ logger = logging.getLogger(__name__)
 # /api/v1/integrations/github/manifest/callback is GitHub's browser redirect
 # after creating the App from carrier's manifest; likewise authenticated by its
 # KMS-sealed single-use state (app.api.routes.github.github_manifest_callback).
+# /api/v1/integrations/gbrain/wake is gbrain's wake push, authenticated by the
+# X-Gbrain-Signature HMAC, timestamp window and single-use nonce
+# (app.api.routes.integrations.receive_gbrain_wake); it only shortens a poll.
 _UNPROTECTED_PATHS = {
     "/health", "/ready", "/health/brain", "/health/sentry", "/mcp/management", "/mcp/brain",
     "/api/v1/sentry/webhook",
     "/api/v1/integrations/github/events",
     "/api/v1/integrations/github/setup",
     "/api/v1/integrations/github/manifest/callback",
+    "/api/v1/integrations/gbrain/wake",
 }
 
 # Prefixes exempt for every method, because each already authenticates itself by

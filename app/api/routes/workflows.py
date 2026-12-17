@@ -697,7 +697,8 @@ async def list_workflows(
     granted: set[str] = set()
     if workflow_id and workflow_id in by_id and can_see(by_id[workflow_id]):
         granted = {
-            e["id"] for e in entries if not can_see(e) and workflow_grant(e, workflow_id)
+            e["id"] for e in entries
+            if not can_see(e) and workflow_grant(e, workflow_id) and not e.get("integration")
         }
     return [
         present_sharing(
@@ -762,6 +763,33 @@ async def _guard_combined(
         raise HTTPException(status_code=422, detail="; ".join(errors))
 
 
+async def _guard_integration(
+    container: ApplicationContainer, steps: object, visibility: str | None, team_id: str | None,
+    *, require_active: bool = True,
+) -> str | None:
+    """Integration-only steps (gbrain_*): the integration must be active for
+    the workflow's team and the caller allowed to modify it. Returns the
+    integration the workflow belongs to (None without such steps)."""
+    from app.application.integration_workflows import (
+        IntegrationWorkflowError,
+        guard_integration_steps,
+        workflow_team,
+    )
+
+    try:
+        return await guard_integration_steps(
+            container, steps if isinstance(steps, list) else [], workflow_team(visibility, team_id),
+            require_active=require_active,
+        )
+    except IntegrationWorkflowError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+class DuplicateWorkflowRequest(BaseModel):
+    # Name of the copy; omitted: "<name> (copy)".
+    name: str | None = None
+
+
 def _guard_dynamic(steps: object) -> None:
     """Reject a dynamic step whose config would only fail at run time."""
     from app.infrastructure.orchestration.dynamic.node import validate_dynamic_steps
@@ -785,6 +813,7 @@ async def create_workflow(
     _guard_sandbox(request, body.steps)
     _guard_dynamic(body.steps)
     await _guard_combined(container, body.steps, body.id)
+    integration = await _guard_integration(container, body.steps, body.visibility, body.team_id)
 
     existing = await container.workflow_backend.get(body.id)
     if existing is not None:
@@ -803,6 +832,7 @@ async def create_workflow(
         brain_access=body.brain_access,
         brain_write_prefixes=_validated_brain_write_prefixes(body.brain_write_prefixes),
         enabled=body.enabled,
+        integration=integration,
         **visibility_kwargs(body.visibility, body.team_id),
     )
     saved = await container.workflow_backend.create(defn)
@@ -1208,6 +1238,12 @@ async def update_workflow(
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
     if existing.readonly:
         raise HTTPException(status_code=403, detail=f"Workflow '{workflow_id}' is read-only")
+    integration = await _guard_integration(
+        container, body.steps,
+        body.visibility or existing.visibility,
+        body.team_id or (existing.team_id if (body.visibility or existing.visibility) == "team" else None),
+        require_active=normalize_edges(body.steps) != normalize_edges(existing.steps or []),
+    )
 
     await capture_inline_scripts(workflow_id, body.steps, container.script_backend)
 
@@ -1233,10 +1269,39 @@ async def update_workflow(
         ),
         enabled=existing.enabled if body.enabled is None else body.enabled,
         created_at=existing.created_at,
+        # An integration workflow stays one (and stays admin-only) even when
+        # its integration steps are edited out; the pack markers are the
+        # server's, never the client's.
+        integration=existing.integration or integration,
+        managed_by=existing.managed_by,
+        default_key=existing.default_key,
+        pack_version=existing.pack_version,
         **visibility_kwargs(body.visibility, body.team_id),
     )
     saved = await container.workflow_backend.update(workflow_id, defn)
     await container.refresh_runner(workflow_id)
+    return present_sharing(saved.model_dump(mode="json"), saved)
+
+
+@router.post("/{workflow_id}/duplicate", status_code=201)
+async def duplicate_workflow(
+    workflow_id: str,
+    body: DuplicateWorkflowRequest | None = None,
+    container: ApplicationContainer = Depends(get_container),
+):
+    """Copy a workflow: new id, ``enabled: false``, same steps and scope.
+
+    The copy keeps ``integration`` (an integration workflow's copy stays
+    admin-only) but drops ``managed_by`` / ``default_key``, so "recreate
+    default workflows" never overwrites it.
+    """
+    from app.application.integration_workflows import IntegrationWorkflowError, duplicate_workflow as _duplicate
+
+    _require_backend(container)
+    try:
+        saved = await _duplicate(container, workflow_id, (body or DuplicateWorkflowRequest()).name)
+    except IntegrationWorkflowError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     return present_sharing(saved.model_dump(mode="json"), saved)
 
 

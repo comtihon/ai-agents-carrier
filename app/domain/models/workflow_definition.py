@@ -37,6 +37,17 @@ class WorkflowDefinition(GrantableResource):
     # the operator allowlist GBRAIN_WRITE_PREFIXES_ALLOWED take effect, and only
     # for agents with effective brain_access "write".
     brain_write_prefixes: list[str] = Field(default_factory=list)
+    # Integration workflows (docs/integration-packs.md). ``integration``: the
+    # integration this workflow belongs to ("gbrain"); such a workflow, and
+    # every copy of it, is visible only to users who may modify that
+    # integration. ``managed_by`` ("integration:gbrain"), ``default_key`` and
+    # ``pack_version`` mark a default workflow seeded from the integration's
+    # pack: "recreate default workflows" resets exactly those. A duplicate
+    # drops them, so recreate never touches a copy.
+    integration: str | None = None
+    managed_by: str | None = None
+    default_key: str | None = None
+    pack_version: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -58,4 +69,10 @@ class WorkflowDefinition(GrantableResource):
         d["brain_access"] = self.brain_access
         d["brain_write_prefixes"] = list(self.brain_write_prefixes)
         d["enabled"] = self.enabled
+        if self.integration:
+            d["integration"] = self.integration
+        if self.managed_by:
+            d["managed_by"] = self.managed_by
+            d["default_key"] = self.default_key
+            d["pack_version"] = self.pack_version
         return d
