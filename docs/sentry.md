@@ -81,14 +81,24 @@ Uses the integration's credentials, so a workflow needs no `http_call` +
   type: sentry
   operation: link_pr                 # get_issue | get_latest_event | update_status |
                                      #   assign | comment | link_pr
-  issue_id: "{sentry_issue.issue_id}"  # default
+  issue_id: "{sentry_issue.issue_id}"  # default: <the sentry_trigger's output_key>.issue_id,
+                                     #   then trigger_payload.issue_id
   pr_url: "{fix.pr_url}"             # link_pr: comments the PR link on the issue …
   status: resolvedInNextRelease      # … and optionally sets a status
   text: "Fix proposed by carrier"    # comment / link_pr
   # assignee: team:42                # assign ("" unassigns)
-  output_key: sentry_link            # {ok, operation, issue_id, result}
+  output_key: sentry_link            # {ok, operation, issue_id, result}; default the step id
   ignore_errors: false               # true: store {ok: false, error} instead of failing
 ```
+
+The default `issue_id` follows the workflow's `sentry_trigger` step, under
+whatever `output_key` it uses. A run started by hand has no Sentry issue: the
+step then fails with `no Sentry issue id: … rendered empty` instead of calling
+Sentry with an empty id; set `issue_id` to test such a workflow manually. With
+`ignore_errors: true` that failure, like any Sentry error, is stored as
+`{ok: false, error}`, the step shows `failed` and the run ends
+`completed_with_errors`. Every operation's result, `comment` included, is kept
+under `output_key` (the step id when unset).
 
 Example — Sentry issue to fix PR:
 

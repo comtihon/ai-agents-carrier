@@ -33,11 +33,16 @@ from app.application.run_control import (
     ensure_workflow_enabled,
 )
 from app.core.container import ApplicationContainer
-from app.domain.models.graph_run import GraphRun
+from app.domain.models.graph_run import GraphRun, run_outcome
 from app.domain.models.brain_access import BrainAccess
 from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import build_runner_from_definition
-from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner, merge_out_of_band_state
+from app.infrastructure.orchestration.yaml_graph import (
+    YamlGraphRunner,
+    fail_run_ending_on_failed_step,
+    merge_out_of_band_state,
+    soft_failure_of,
+)
 from app.infrastructure.orchestration import step_outputs as _step_outputs
 from app.infrastructure.orchestration.step_outputs import (
     resolve_for_display,
@@ -169,6 +174,21 @@ def _require_backend(container: ApplicationContainer) -> None:
         raise HTTPException(status_code=501, detail="Workflow backend not configured")
 
 
+_PASS_THROUGH_TYPES = frozenset({"parallel", "join", "switch", "proceed_or"})
+
+
+def _status_reason(step: dict, status: str, error: Any) -> str | None:
+    if status == "failed":
+        return str(error) if error else "failed (no error was recorded)"
+    if status == "skipped":
+        if step.get("type") in _PASS_THROUGH_TYPES:
+            return None
+        if step.get("when"):
+            return f"skipped: when '{step['when']}' was falsy"
+        return "skipped: the step returned nothing"
+    return None
+
+
 def _build_steps(raw_steps: list, run: GraphRun) -> list[dict]:
     run_error = (run.state or {}).get("error") if run.status == "failed" else None
     result = []
@@ -181,8 +201,10 @@ def _build_steps(raw_steps: list, run: GraphRun) -> list[dict]:
         # so run_error would be None even though step_out["error"] has the message.
         # Also use _meta_llm_rejection as error when present — it's a cleaner
         # human-readable string without the [step '...'] prefix noise.
-        _raw_err = step_out.get("_meta_llm_rejection") or step_out.get("error") or run_error
+        _soft = soft_failure_of(step_out, sid)
+        _raw_err = step_out.get("_meta_llm_rejection") or step_out.get("error") or _soft or run_error
         step_error = _raw_err if is_failed else None
+        status = run.step_statuses.get(sid, "pending")
         # Strip internal sentinel keys from the output exposed to the UI.
         display_out = (
             {k: v for k, v in step_out.items()
@@ -193,11 +215,14 @@ def _build_steps(raw_steps: list, run: GraphRun) -> list[dict]:
             "id": sid,
             "type": _STEP_TYPE_MAP.get(s.get("type", "llm"), s.get("type", "llm")),
             "name": s.get("name", sid),
-            "status": run.step_statuses.get(sid, "pending"),
+            "status": status,
             "input": run.step_inputs.get(sid),
             "output": display_out,
             "summary": step_out.get("summary"),
             "error": step_error,
+            # Why the step ended as it did, for any status but a clean finish:
+            # the error of a failed step, the falsy guard of a skipped one.
+            "status_reason": _status_reason(s, status, step_error),
         }
         # combined_datasource: the per-part trace (status, timing, records).
         combined = step_out.get(f"_combined_{sid}") if isinstance(step_out, dict) else None
@@ -337,6 +362,10 @@ async def _run_response(
         "workflow_name": workflow_name,
         "user_request": run.user_request,
         "status": run.status,
+        # A completed run whose steps failed (ignore_errors) is not a clean
+        # success: outcome says which, failed_steps says where.
+        "outcome": run_outcome(run),
+        "failed_steps": [sid for sid, st in (run.step_statuses or {}).items() if st == "failed"],
         "current_step": run.current_step,
         "steps": steps,
         "approval_status": "pending" if run.status == "waiting_approval" else "not_required",
@@ -536,6 +565,8 @@ async def _stream_graph(
     run.state = await merge_out_of_band_state(
         container.run_repository, run.id, {**_fresh_state, **dict(snap.values)}
     )
+    if run.status == "completed":
+        fail_run_ending_on_failed_step(run)
 
     active_interrupt_type: str | None = None
     for task in snap.tasks:

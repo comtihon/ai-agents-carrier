@@ -200,7 +200,9 @@ async def test_slack_being_unreachable_does_not_stop_the_deadline_check(provider
 
     out = await node({})
 
-    assert out == {"slack_messages": []}
+    assert out["slack_messages"] == []
+    # ... and the step shows failed while the run goes on
+    assert out["__step_error__"] == {"step": "read_deadline_commands", "error": "not_in_channel"}
     assert "__failed_step__" not in out
 
 
