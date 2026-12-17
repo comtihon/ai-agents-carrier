@@ -95,6 +95,7 @@ class FakeClient:
         self.statuses: dict[str, dict] = statuses or {}
         self.merged: list[tuple] = []
         self.comments: list[tuple] = []
+        self.labelled: list[tuple] = []
 
     async def get_pull(self, repo, number):
         try:
@@ -115,12 +116,17 @@ class FakeClient:
         self.merged.append((repo, number, sha, method))
         return {"merged": True}
 
+    async def get_issue(self, repo, number):
+        return {"number": int(number), "title": "An issue", "state": "open", "labels": [],
+                "html_url": f"https://github.com/{repo}/issues/{number}"}
+
     async def comment(self, repo, number, body):
         self.comments.append((repo, number, body))
-        return {}
+        return {"id": len(self.comments), "html_url": f"https://github.com/{repo}/issues/{number}#c"}
 
     async def add_labels(self, repo, number, labels):
-        return []
+        self.labelled.append((repo, number, list(labels)))
+        return [{"name": n} for n in labels]
 
     async def branch_sha(self, repo, branch):
         return "base-sha"

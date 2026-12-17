@@ -174,7 +174,7 @@ def test_policy_refuses_unsafe_or_incomplete_configuration():
     with pytest.raises(ValidationError, match="workflow_id"):
         Rule(name="x", action="workflow")
     with pytest.raises(ValidationError, match="unknown events"):
-        Rule(name="x", events=["issues"], action="auto_merge")
+        Rule(name="x", events=["release"], action="auto_merge")
     with pytest.raises(ValidationError, match="unique"):
         GitHubPolicy(rules=[MERGE_RULE, MERGE_RULE])
 

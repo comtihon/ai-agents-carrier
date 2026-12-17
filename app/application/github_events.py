@@ -121,12 +121,26 @@ class GitHubEventRouter:
         if inst is None or inst.suspended:
             return {"status": "ignored", "reason": "installation not connected to carrier"}
         subjects = ev.subjects(event, payload, delivery_id)
+        if subjects and event in ev.ISSUE_EVENTS:
+            subjects = await self._drop_own(subjects)
+            if not subjects:
+                return {"status": "ignored", "reason": "caused by carrier's own GitHub App"}
         if not subjects:
             return {"status": "ignored", "reason": "nothing to route"}
         if self._spawn is None:
             return {"status": "processed", "outcomes": await self.process(int(inst_id), subjects)}
         self._spawn(self._process_logged(int(inst_id), subjects))
         return {"status": "accepted", "subjects": len(subjects)}
+
+    async def _drop_own(self, subjects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Loop protection: an issue or comment carrier's own App wrote (a
+        ``github`` step, an agent with an App token) never starts anything."""
+        cfg = await self._github.config()
+        app_id, slug = (cfg.app_id, cfg.app_slug) if cfg is not None else ("", "")
+        kept = [s for s in subjects if not ev.is_own(s, app_id, slug)]
+        if len(kept) < len(subjects):
+            logger.info("GitHub %s on %s by carrier's own App; ignored", subjects[0]["event"], subjects[0]["repo"])
+        return kept
 
     async def _process_logged(self, installation_id: int, subjects: list[dict[str, Any]]) -> None:
         try:
@@ -178,8 +192,15 @@ class GitHubEventRouter:
         subject.update((await detect_update_type(client, subject["repo"], pr, policy.dependabot_groups)).to_dict())
 
     async def _run_workflow(self, rule: Rule, subject: dict[str, Any]) -> dict[str, Any]:
-        target = subject.get("pr_number") or subject.get("branch") or subject.get("alert_number") or "-"
-        key = f"rule:{rule.name}:{subject['repo']}:{target}:{subject.get('sha') or ''}"
+        target = (
+            subject.get("pr_number") or subject.get("issue_number") or subject.get("branch")
+            or subject.get("alert_number") or "-"
+        )
+        # Per pull request and commit; per issue (``opened`` and ``labeled``
+        # of one new issue start one run); per comment, so each new comment
+        # on an issue can start one.
+        version = subject.get("sha") or (f"c{subject['comment_id']}" if subject.get("comment_id") else "")
+        key = f"rule:{rule.name}:{subject['repo']}:{target}:{version}"
         window = self._default_dedup if rule.dedup_window_seconds is None else max(0, rule.dedup_window_seconds)
         outcome = {"action": "workflow", "workflow_id": rule.workflow_id}
         if window and self._claims is not None and not await self._claims.claim(key, window):

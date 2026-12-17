@@ -8,7 +8,14 @@ rule can act on:
   (e.g. a red build on ``staging``);
 * ``pull_request``: the pull request;
 * ``push``: the branch (tags are ignored);
-* ``dependabot_alert``: the alert.
+* ``dependabot_alert``: the alert;
+* ``issues`` (any action) and ``issue_comment`` (``created`` only): the
+  issue. GitHub sends pull request conversations as issues too; such a
+  subject has ``issue_is_pr`` set and ``pr_number`` filled in, and rules
+  skip it unless they ask for it (``Rule.on_pull_requests``).
+
+Issue titles, bodies and comments are written by whoever may open an issue:
+untrusted input. Bodies are cut to :data:`MAX_TEXT` characters.
 
 Every subject carries the same keys (empty when they do not apply), so rules
 and workflow templates can name them without checking the event type first::
@@ -19,7 +26,11 @@ and workflow templates can name them without checking the event type first::
     pr_number, pr_title, pr_url, pr_author, base_branch, head_branch,
     pr_state, pr_draft, pr_merged, labels,         # when about a pull request
     update_type, update_type_source,               # filled in by enrichment
-    alert_number, alert_severity, alert_package, alert_url, alert_state
+    alert_number, alert_severity, alert_package, alert_url, alert_state,
+    issue_number, issue_title, issue_body, issue_url, issue_author,
+    issue_labels, issue_state, issue_is_pr, label,  # issues / issue_comment
+    comment_id, comment_body, comment_author, comment_url,  # issue_comment
+    via_app, via_app_id                            # the GitHub App that acted, if any
 
 ``installation`` and ``installation_repositories`` deliveries yield no
 subjects: they only keep the stored installations in sync.
@@ -28,13 +39,23 @@ from __future__ import annotations
 
 from typing import Any
 
-ROUTED_EVENTS = ("check_run", "check_suite", "pull_request", "push", "dependabot_alert")
+ROUTED_EVENTS = (
+    "check_run", "check_suite", "pull_request", "push", "dependabot_alert", "issues", "issue_comment",
+)
+ISSUE_EVENTS = ("issues", "issue_comment")
 SYNC_EVENTS = ("installation", "installation_repositories")
 GREEN_CONCLUSIONS = ("success", "neutral", "skipped")
+# Issue and comment bodies are cut to this many characters.
+MAX_TEXT = 8000
 
 
 def _s(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _text(value: Any, limit: int = MAX_TEXT) -> str:
+    text = _s(value)
+    return text if len(text) <= limit else text[:limit] + "\n[... cut by carrier]"
 
 
 def _blank(event: str, action: str, payload: dict[str, Any], delivery_id: str | None) -> dict[str, Any]:
@@ -53,7 +74,74 @@ def _blank(event: str, action: str, payload: dict[str, Any], delivery_id: str | 
         "labels": [],
         "update_type": "", "update_type_source": "",
         "alert_number": None, "alert_severity": "", "alert_package": "", "alert_url": "", "alert_state": "",
+        "issue_number": None, "issue_title": "", "issue_body": "", "issue_url": "", "issue_author": "",
+        "issue_labels": [], "issue_state": "", "issue_is_pr": False, "label": "",
+        "comment_id": None, "comment_body": "", "comment_author": "", "comment_url": "",
+        "via_app": "", "via_app_id": "",
     }
+
+
+def _labels(obj: dict[str, Any]) -> list[str]:
+    return [_s(lbl.get("name")) for lbl in obj.get("labels") or [] if isinstance(lbl, dict)]
+
+
+def _issue(event: str, base: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
+    issue = payload.get("issue") or {}
+    if not issue.get("number"):
+        return []
+    comment = payload.get("comment") or {}
+    if event == "issue_comment" and (base["action"] != "created" or not comment):
+        return []
+    is_pr = bool(issue.get("pull_request"))
+    labels = _labels(issue)
+    # The App that wrote the comment, or the issue when it was just opened
+    # (later ``issues`` actions are someone else acting on it: ``sender``).
+    if event == "issue_comment":
+        via = comment.get("performed_via_github_app") or {}
+    else:
+        via = (issue.get("performed_via_github_app") or {}) if base["action"] == "opened" else {}
+    subject = {
+        **base,
+        "issue_number": issue.get("number"),
+        "issue_title": _text(issue.get("title"), 512),
+        "issue_body": _text(issue.get("body")),
+        "issue_url": _s(issue.get("html_url")),
+        "issue_author": _s((issue.get("user") or {}).get("login")),
+        "issue_labels": labels,
+        "issue_state": _s(issue.get("state")),
+        "issue_is_pr": is_pr,
+        "labels": list(labels),
+        "label": _s((payload.get("label") or {}).get("name")),
+        "via_app": _s(via.get("slug")),
+        "via_app_id": _s(via.get("id")),
+    }
+    if is_pr:
+        subject.update(pr_number=issue.get("number"), pr_title=subject["issue_title"],
+                       pr_url=subject["issue_url"], pr_author=subject["issue_author"], pr_state=subject["issue_state"])
+    if event == "issue_comment":
+        subject.update(
+            comment_id=comment.get("id"),
+            comment_body=_text(comment.get("body")),
+            comment_author=_s((comment.get("user") or {}).get("login")),
+            comment_url=_s(comment.get("html_url")),
+        )
+    return [subject]
+
+
+def is_own(subject: dict[str, Any], app_id: str, app_slug: str) -> bool:
+    """Whether carrier's own GitHub App caused this event (a comment or an
+    issue it wrote, through a workflow step or an agent's App token): such
+    events must never start anything again."""
+    slug = (app_slug or "").strip().lower()
+    app_id = str(app_id or "").strip()
+    if app_id and subject.get("via_app_id") == app_id:
+        return True
+    if not slug:
+        return False
+    if (subject.get("via_app") or "").lower() == slug:
+        return True
+    bot = f"{slug}[bot]"
+    return bot in {(subject.get(k) or "").lower() for k in ("sender", "comment_author")}
 
 
 def pr_fields(pr: dict[str, Any]) -> dict[str, Any]:
@@ -107,6 +195,8 @@ def subjects(event: str, payload: dict[str, Any], delivery_id: str | None = None
         return []
     if event in ("check_run", "check_suite"):
         return _checks(event, base, payload)
+    if event in ISSUE_EVENTS:
+        return _issue(event, base, payload)
     if event == "pull_request":
         pr = payload.get("pull_request") or {}
         if not pr.get("number"):
@@ -150,10 +240,12 @@ def request_text(subject: dict[str, Any]) -> str:
     """One line describing a subject: a started run's request."""
     what = subject["event"].replace("_", " ")
     where = subject["repo"]
-    if subject.get("pr_number"):
-        where += f"#{subject['pr_number']}"
-        if subject.get("pr_title"):
-            where += f" ({subject['pr_title']})"
+    number = subject.get("pr_number") or subject.get("issue_number")
+    if number:
+        where += f"#{number}"
+        title = subject.get("pr_title") or subject.get("issue_title")
+        if title:
+            where += f" ({title})"
     elif subject.get("branch"):
         where += f"@{subject['branch']}"
     detail = subject.get("conclusion") or subject.get("action") or ""

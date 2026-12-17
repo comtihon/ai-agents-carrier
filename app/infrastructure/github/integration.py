@@ -293,6 +293,17 @@ class GitHubIntegration:
             float(getattr(self._settings, "github_timeout_seconds", 15.0)),
         )
 
+    async def client_for(self, installation_id: int | str | None, repositories: list[str]) -> GitHubClient:
+        """A client for a workflow step: the given installation (an event's),
+        else the one :meth:`select_installation` picks for *repositories*."""
+        if not str(installation_id or "").strip():
+            cfg = await self._require()
+            try:
+                installation_id = await self.select_installation(cfg, repositories)
+            except GitHubAppError as exc:
+                raise GitHubApiError(str(exc)) from exc
+        return await self.client(int(str(installation_id).strip()))
+
     # ── installation tokens for the broker, agent env and MCP client ──────
     #
     # :class:`~app.infrastructure.integrations.github_app.GitHubAppTokens`:
@@ -569,6 +580,7 @@ class GitHubIntegration:
         doc = await self._policy_store.load() if self._policy_store is not None else None
         return {
             **(await self.policy()).model_dump(),
+            "known_events": list(ev.ROUTED_EVENTS),   # what a rule's ``events`` may name
             "editable": self._policy_store is not None,
             "updated_by": (doc or {}).get("updated_by"),
             "updated_at": _iso((doc or {}).get("updated_at")),
