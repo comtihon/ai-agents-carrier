@@ -293,6 +293,110 @@ class GitHubIntegration:
             float(getattr(self._settings, "github_timeout_seconds", 15.0)),
         )
 
+    # ── installation tokens for the broker, agent env and MCP client ──────
+    #
+    # :class:`~app.infrastructure.integrations.github_app.GitHubAppTokens`:
+    # registered at startup with ``set_github_app_source``, so the credential
+    # broker, ``{"github_app": true}`` tool env and the backend's MCP client
+    # mint with the same effective App as the integration itself.
+
+    def _default_installation(self, cfg: GitHubConfig) -> str:
+        """``GITHUB_APP_INSTALLATION_ID``, for the deployment's App only: it
+        names an installation of that App, not of one saved in the UI."""
+        if cfg.source != "env":
+            return ""
+        return str(getattr(self._settings, "github_app_installation_id", None) or "").strip()
+
+    async def select_installation(self, cfg: GitHubConfig, repositories: list[str] | None) -> str:
+        """The installation a token for *repositories* is minted in.
+
+        * ``owner/name`` repositories (all one owner) pick the connected
+          installation on that account;
+        * else the deployment's default installation (env App only);
+        * else, with no repositories, the only connected installation.
+
+        Only installations carrier connected (and not suspended) are picked;
+        the deployment's default is trusted as configured, as before.
+        """
+        owners = sorted({r.split("/", 1)[0].strip().lower() for r in repositories or [] if "/" in r})
+        if len(owners) > 1:
+            raise GitHubAppError(
+                f"the repositories belong to several owners ({', '.join(owners)}); "
+                "one installation token covers one owner"
+            )
+        connected = await self.installations.list_all()
+        default = self._default_installation(cfg)
+
+        def checked(inst: GitHubInstallation) -> str:
+            if inst.suspended:
+                raise GitHubAppError(f"the GitHub App installation on '{inst.account}' is suspended")
+            return str(inst.installation_id)
+
+        def default_or_none() -> str | None:
+            if not default:
+                return None
+            known = next((i for i in connected if str(i.installation_id) == default), None)
+            return checked(known) if known is not None else default
+
+        if owners:
+            match = next((i for i in connected if i.account.lower() == owners[0]), None)
+            if match is not None:
+                return checked(match)
+            chosen = default_or_none()
+            if chosen:
+                return chosen
+            raise GitHubAppError(f"no GitHub App installation on '{owners[0]}' is connected to carrier")
+        chosen = default_or_none()
+        if chosen:
+            return chosen
+        active = [i for i in connected if not i.suspended]
+        if len(active) == 1:
+            return str(active[0].installation_id)
+        if not active:
+            raise GitHubAppError("no GitHub App installation is connected to carrier")
+        raise GitHubAppError(
+            f"{len(active)} GitHub App installations are connected; name the repositories "
+            "(owner/name) to choose one"
+        )
+
+    async def tokens_configured(self) -> bool:
+        """Whether an installation token could be minted: an App with a key
+        and a default or connected installation. Never raises."""
+        try:
+            cfg = await self.config()
+            if cfg is None or not (cfg.kms_key_version or cfg.private_key):
+                return False
+            if self._default_installation(cfg):
+                return True
+            return any(not i.suspended for i in await self.installations.list_all())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GitHub App token check failed: %s", type(exc).__name__)
+            return False
+
+    async def installation_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> str:
+        """An installation token of the effective App, in the installation
+        :meth:`select_installation` picks, narrowed to *repositories* /
+        *permissions*. Cached by the provider, registered with the masker."""
+        try:
+            cfg = await self._require()
+            provider = self._provider_for(cfg)
+        except GitHubApiError as exc:
+            raise GitHubAppError(str(exc)) from exc
+        inst = await self.select_installation(cfg, repositories)
+        return await provider.installation_token(repositories, permissions, installation_id=inst)
+
+    async def invalidate_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            cfg = await self._require()
+            inst = await self.select_installation(cfg, repositories)
+            self._provider_for(cfg).invalidate(repositories, permissions, installation_id=inst)
+        except (GitHubApiError, GitHubAppError):
+            pass
+
     # ── webhook signature ─────────────────────────────────────────────────
 
     async def verify_signature(self, body: bytes, signature: str | None) -> bool:

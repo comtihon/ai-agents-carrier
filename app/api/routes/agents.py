@@ -160,8 +160,14 @@ async def list_agent_tools():
     them currently resolves.
     """
     settings = get_settings()
+    registry = settings.get_agent_tools()
+    github_app_ready = False
+    if any(e.github_app for spec in registry.values() for e in spec.env.values()):
+        from app.infrastructure.integrations.github_app import github_app_tokens
+
+        github_app_ready = await github_app_tokens(settings).tokens_configured()
     tools = []
-    for name, spec in settings.get_agent_tools().items():
+    for name, spec in registry.items():
         resolved = settings.resolve_tool_env(spec)
         tools.append({
             "name": name,
@@ -172,7 +178,7 @@ async def list_agent_tools():
             # False when a declared env var has no value behind it — the tool
             # is grantable but will arrive incomplete.
             "configured": all(
-                key in resolved or (env_spec.github_app and settings.github_app_configured())
+                key in resolved or (env_spec.github_app and github_app_ready)
                 for key, env_spec in spec.env.items()
             ),
             "cli_tools": sorted(spec.cli_tools),

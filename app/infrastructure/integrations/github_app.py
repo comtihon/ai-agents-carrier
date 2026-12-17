@@ -19,6 +19,17 @@ stored KMS-encrypted, when no KMS signing key exists. One provider serves
 every installation of the App: :meth:`GitHubAppTokenProvider.installation_token`
 takes the installation, defaulting to ``GITHUB_APP_INSTALLATION_ID``.
 
+Which App and installation: the GitHub integration
+(:class:`app.infrastructure.github.integration.GitHubIntegration`) is the one
+source of truth. At startup carrier registers it here
+(:func:`set_github_app_source`), so every consumer below mints with the
+*effective* App — the one saved in the UI (e.g. created with the one-click
+manifest flow, PEM key KMS-encrypted) or else the deployment's
+``GITHUB_APP_*`` — and with the connected installation that owns the
+requested repositories (see ``GitHubIntegration.select_installation``).
+Without a registered integration (scripts, unit tests) the deployment-only
+provider of :func:`get_github_app_provider` is used, as before.
+
 Where the token goes:
 
 * the MCP broker (``app.api.broker``) uses it as the upstream bearer for a
@@ -34,12 +45,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import hashlib
 import json
 import logging
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -224,10 +236,27 @@ class GitHubAppTokenProvider:
         self._cache.pop(self._key(repositories, permissions, installation_id), None)
 
 
+class GitHubAppTokens(Protocol):
+    """What the broker, the agent tool env and the backend MCP client need."""
+
+    async def tokens_configured(self) -> bool:
+        """Whether a token could be minted at all (App, key and an installation)."""
+
+    async def installation_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> str:
+        """A (cached) installation token, optionally narrowed for one run."""
+
+    async def invalidate_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> None:
+        """Forget a cached token, e.g. after GitHub rejected it."""
+
+
 class GitHubAppAuth(httpx.Auth):
     """httpx auth that sends a current installation token on every request.
 
-    The provider caches the token until five minutes before it expires, so a
+    The source caches the token until five minutes before it expires, so a
     long-lived client never sends a stale one. A 401 drops the cached token and
     retries the request once with a freshly minted one.
     """
@@ -236,21 +265,29 @@ class GitHubAppAuth(httpx.Auth):
 
     def __init__(
         self,
-        provider_factory: Any,
+        tokens_factory: Any,
         *,
         repositories: list[str] | None = None,
         permissions: dict[str, str] | None = None,
     ) -> None:
-        # A factory, not a provider: the provider is a process-wide singleton
-        # that tests (and settings reloads) may replace.
-        self._provider_factory = provider_factory
+        # A factory, not a source: the effective source is process-wide and
+        # may be replaced (startup, settings reloads, tests). It returns a
+        # :class:`GitHubAppTokens` or a bare :class:`GitHubAppTokenProvider`.
+        self._tokens_factory = tokens_factory
         self._repositories = repositories
         self._permissions = permissions
 
     async def _token(self) -> str:
-        return await self._provider_factory().installation_token(
+        return await self._tokens_factory().installation_token(
             repositories=self._repositories, permissions=self._permissions,
         )
+
+    async def _invalidate(self) -> None:
+        source = self._tokens_factory()
+        drop = getattr(source, "invalidate_token", None) or source.invalidate
+        result = drop(self._repositories, self._permissions)
+        if inspect.isawaitable(result):
+            await result
 
     def sync_auth_flow(self, request: httpx.Request):  # pragma: no cover - async clients only
         raise RuntimeError("GitHubAppAuth supports async clients only")
@@ -259,15 +296,19 @@ class GitHubAppAuth(httpx.Auth):
         request.headers["Authorization"] = f"Bearer {await self._token()}"
         response = yield request
         if response.status_code == 401:
-            self._provider_factory().invalidate(self._repositories, self._permissions)
+            await self._invalidate()
             request.headers["Authorization"] = f"Bearer {await self._token()}"
             yield request
 
 
 _provider: GitHubAppTokenProvider | None = None
+_source: GitHubAppTokens | None = None
 
 
 def get_github_app_provider(settings: Any) -> GitHubAppTokenProvider:
+    """The deployment-only provider (``GITHUB_APP_ID`` /
+    ``GITHUB_APP_INSTALLATION_ID`` / ``GITHUB_APP_KMS_KEY_VERSION``), used
+    when no GitHub integration is registered. Prefer :func:`github_app_tokens`."""
     global _provider
     if _provider is None:
         _provider = GitHubAppTokenProvider(
@@ -282,3 +323,42 @@ def get_github_app_provider(settings: Any) -> GitHubAppTokenProvider:
 def set_github_app_provider(provider: GitHubAppTokenProvider | None) -> None:
     global _provider
     _provider = provider
+
+
+class _DeploymentAppTokens:
+    """The deployment's ``GITHUB_APP_*`` App and its one installation."""
+
+    def __init__(self, settings: Any) -> None:
+        self._settings = settings
+
+    async def tokens_configured(self) -> bool:
+        return bool(self._settings.github_app_configured())
+
+    async def installation_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> str:
+        return await get_github_app_provider(self._settings).installation_token(
+            repositories=repositories, permissions=permissions,
+        )
+
+    async def invalidate_token(
+        self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
+    ) -> None:
+        get_github_app_provider(self._settings).invalidate(repositories, permissions)
+
+
+def set_github_app_source(source: GitHubAppTokens | None) -> None:
+    """Register the GitHub integration as the source of App tokens (``None``
+    unregisters it). Called by the app at startup and shutdown."""
+    global _source
+    _source = source
+
+
+def has_github_app_source() -> bool:
+    return _source is not None
+
+
+def github_app_tokens(settings: Any) -> GitHubAppTokens:
+    """The effective App token source: the registered GitHub integration (UI
+    settings over deployment env), else the deployment-only provider."""
+    return _source if _source is not None else _DeploymentAppTokens(settings)

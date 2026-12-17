@@ -237,3 +237,124 @@ async def test_provider_refreshes_before_expiry_and_invalidate():
     assert await p.installation_token() == "ghs_t2"
     p.invalidate()
     assert await p.installation_token() == "ghs_t3"
+
+
+# ── the GitHub integration as the token source (UI / manifest App) ────────
+
+
+class FakeSource:
+    """A registered GitHub integration, as far as the token consumers look."""
+
+    def __init__(self, ready: bool = True) -> None:
+        self.ready = ready
+        self.calls: list[tuple] = []
+        self.invalidated: list[tuple] = []
+
+    async def tokens_configured(self) -> bool:
+        return self.ready
+
+    async def installation_token(self, repositories=None, permissions=None) -> str:
+        self.calls.append((repositories, permissions))
+        return f"ghs_source_token_{len(self.calls)}"
+
+    async def invalidate_token(self, repositories=None, permissions=None) -> None:
+        self.invalidated.append((repositories, permissions))
+
+
+@pytest.fixture
+def source(provider):
+    s = FakeSource()
+    gha.set_github_app_source(s)  # type: ignore[arg-type]
+    yield s
+    gha.set_github_app_source(None)
+
+
+async def test_materialize_uses_registered_integration_without_env(monkeypatch, source, provider):
+    s = _settings()  # no GITHUB_APP_* at all
+    monkeypatch.setattr(cfg, "get_settings", lambda: s)
+    conf = _build_agent_config(_agent(), s, run_id="run-1")
+    out = await materialize_github_app_env(conf, settings=s, step={"github_repositories": ["acme/a"]}, agent_id="dev")
+    assert _tool(out, "github")["env"]["GITHUB_TOKEN"] == "ghs_source_token_1"
+    assert source.calls[0] == (["acme/a"], None) and provider.calls == []
+    assert "ghs_source_token_1" not in get_secret_masker().mask_text("ghs_source_token_1")
+
+
+async def test_materialize_skips_when_integration_has_no_usable_app(monkeypatch, source, caplog):
+    source.ready = False
+    s = _settings(**APP)  # env alone does not win over the registered integration
+    monkeypatch.setattr(cfg, "get_settings", lambda: s)
+    conf = _build_agent_config(_agent(), s, run_id="run-1")
+    with caplog.at_level(logging.WARNING):
+        out = await materialize_github_app_env(conf, settings=s, step=None, agent_id="dev")
+    assert source.calls == [] and "GITHUB_TOKEN" not in _tool(out, "github")["env"]
+    assert "no GitHub App is usable" in caplog.text
+
+
+async def test_tools_route_asks_the_integration(monkeypatch, source):
+    from app.api.routes import agents as agents_route
+
+    for ready in (True, False):
+        source.ready = ready
+        monkeypatch.setattr(agents_route, "get_settings", lambda: _settings())
+        tools = await agents_route.list_agent_tools()
+        assert next(t for t in tools if t["name"] == "github")["configured"] is ready
+
+
+async def test_mcp_client_and_broker_use_the_integration(source):
+    from types import SimpleNamespace
+
+    from app.api.broker import UpstreamPool
+
+    s = _settings(MCP_INTEGRATIONS=GH_MCP)  # no GITHUB_APP_*: not skipped any more
+    gh = McpToolsProvider(s)._config_for("github")
+    assert isinstance(gh["auth"], GitHubAppAuth)
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["authorization"])
+        return httpx.Response(401 if len(seen) == 1 else 200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), auth=gh["auth"]) as client:
+        assert (await client.post("https://gh.example/mcp/", json={})).status_code == 200
+    assert seen == ["Bearer ghs_source_token_1", "Bearer ghs_source_token_2"]
+    assert source.invalidated == [(None, None)]
+
+    intg = next(i for i in s.get_mcp_integrations() if i.name == "github")
+    grant = SimpleNamespace(mcp_opts={"github": {"repositories": ["acme/api"], "permissions": {"issues": "read"}}})
+    headers = await UpstreamPool()._http_headers(intg, grant, s)  # type: ignore[arg-type]
+    assert headers == {"Authorization": "Bearer ghs_source_token_3"}
+    assert source.calls[-1] == (["acme/api"], {"issues": "read"})
+
+
+async def test_real_integration_as_source_mints_for_the_manifest_app(monkeypatch, source):
+    """End to end over GitHubIntegration: a PEM App saved in the UI (as the
+    one-click manifest flow stores it), one connected installation."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from tests.github_fakes import WEBHOOK_SECRET, integration
+
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode()
+    minted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        minted.append(request.url.path)
+        return httpx.Response(201, json={"token": "ghs_from_manifest_app", "expires_at": "2099-01-01T00:00:00Z"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(GitHubAppTokenProvider, "http_client", lambda self: (http, False))
+    integ, _, _ = integration()
+    await integ.save({"app_id": "1234", "app_slug": "carrier-test", "private_key": {"value": pem},
+                      "webhook_secret": {"value": WEBHOOK_SECRET}}, actor=None)
+    await integ.installations.upsert(42, {"account": "acme", "suspended": False})
+    gha.set_github_app_source(integ)
+
+    s = _settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: s)
+    conf = _build_agent_config(_agent(), s, run_id="run-1")
+    out = await materialize_github_app_env(conf, settings=s, step={"github_repositories": ["acme/api"]}, agent_id="dev")
+    assert _tool(out, "github")["env"]["GITHUB_TOKEN"] == "ghs_from_manifest_app"
+    assert set(minted) == {"/app/installations/42/access_tokens"}

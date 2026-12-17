@@ -694,6 +694,12 @@ async def lifespan(app: FastAPI):
             f"; unreadable: {', '.join(missing)}" if missing else "",
         )
     container = build_container(settings)
+    # Broker, agent tool env and the backend MCP client mint GitHub App tokens
+    # with the integration's effective App (UI settings over GITHUB_APP_*).
+    from app.infrastructure.integrations.github_app import set_github_app_source
+
+    if getattr(container, "github", None) is not None:
+        set_github_app_source(container.github)
     await container.startup()
     app.state.container = container
     # Loading the data sources registers their stored credentials with the
@@ -817,6 +823,7 @@ async def lifespan(app: FastAPI):
             if proxy_pool is not None:
                 stack.push_async_callback(proxy_pool.close)
         yield
+    set_github_app_source(None)
     await container.shutdown()
 
 

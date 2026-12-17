@@ -174,10 +174,10 @@ class UpstreamPool:
 
     async def _http_headers(self, intg: McpIntegrationConfig, grant: AgentGrant, settings: Any) -> dict[str, str]:
         if intg.auth == "github_app":
-            from app.infrastructure.integrations.github_app import get_github_app_provider
+            from app.infrastructure.integrations.github_app import github_app_tokens
 
             opts = grant.mcp_opts.get(intg.name) or {}
-            token = await get_github_app_provider(settings).installation_token(
+            token = await github_app_tokens(settings).installation_token(
                 repositories=opts.get("repositories") or None,
                 permissions=opts.get("permissions") or None,
             )
