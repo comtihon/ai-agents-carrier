@@ -208,6 +208,10 @@ secrets: {}
 # `gbrain auth create <name> --scopes read,write`) and optionally
 # BRAIN_GRANT_SIGNING_KEY (signs agents' per-run brain grants; falls back to
 # DATASOURCE_GRANT_SIGNING_KEY, then MCP_DATASOURCES_API_KEY).
+# Executor mode (carrier runs gbrain's maintenance, docs/gbrain.md): instead of
+# GBRAIN_API_KEY use gbrain's `executor` OAuth client — GBRAIN_TOKEN_URL and
+# GBRAIN_CLIENT_ID (+ GBRAIN_TOKEN_SCOPE) in `config`, GBRAIN_CLIENT_SECRET in
+# `secrets`; GBRAIN_WAKE_SECRET in `secrets` lets gbrain's signed wake push in.
 # Example (prod, gbrain called directly in-cluster, tools unprefixed):
 #   gbrain:
 #     url: http://gbrain.gbrain.svc.cluster.local:3131/mcp
