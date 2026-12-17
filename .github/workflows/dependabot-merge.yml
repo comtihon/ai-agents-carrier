@@ -9,12 +9,21 @@
 # a run): full tier on main, then the same release job a push would run. The
 # merge still goes through main's ruleset (PR, `pr-gate` green), and only the
 # exact commit CI passed on is merged.
+#
+# Sweep (hourly, or by hand): a merge run can still be lost (cancelled,
+# GitHub outage, a PR labelled after its CI finished), and nothing would ever
+# re-trigger it, leaving a green patch/minor PR open for good. The sweep merges
+# every open `dependabot-automerge` PR whose required checks are green at its
+# current head, then dispatches one release for all of them.
 name: Dependabot merge
 
 on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -71,6 +80,53 @@ jobs:
 
       - name: Release the merge (full tier + release on main)
         if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run ci.yml --ref main -f release=true
+          echo "Dispatched ci.yml on main with release=true" >> "$GITHUB_STEP_SUMMARY"
+
+  sweep:
+    name: sweep green automerge PRs
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # dispatch ci.yml
+    steps:
+      - name: Merge every green patch/minor Dependabot PR
+        id: sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          merged=0
+          # Labels are only trusted on PRs by Dependabot; majors are never swept.
+          prs=$(gh pr list --base main --state open --author app/dependabot \
+            --label dependabot-automerge --json number,headRefOid,labels,mergeStateStatus \
+            --jq '.[] | select([.labels[].name] | index("dependabot-major") | not)
+                      | "\(.number) \(.headRefOid) \(.mergeStateStatus)"')
+          while read -r number head state; do
+            [ -n "$number" ] || continue
+            # CLEAN: mergeable and every required check (pr-gate) green at head.
+            if [ "$state" != CLEAN ]; then
+              echo "#$number: $state, left open" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if gh pr merge "$number" --merge --match-head-commit "$head"; then
+              echo "#$number: merged" >> "$GITHUB_STEP_SUMMARY"
+              merged=$((merged + 1))
+            else
+              echo "#$number: merge refused, left open" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done <<< "$prs"
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+
+      - name: Release the merges (full tier + release on main)
+        if: steps.sweep.outputs.merged != '0'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
