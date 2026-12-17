@@ -284,6 +284,15 @@ class ScheduleService:
     async def remove(self, schedule_id: str) -> None:
         await self.backend.delete(schedule_id)
 
+    async def fire_soon(self, handler: str, *, state_match: dict[str, Any] | None = None, now: datetime | None = None) -> int:
+        """Make *handler*'s schedules due now (e.g. an integration's wake push).
+
+        Only moves fires forward: a schedule already due or in flight is left
+        alone, and the next fire after this one keeps its usual spacing.
+        Still claimed per fire, so it runs on one replica.
+        """
+        return await self.backend.fire_soon(handler, _second(now or _utcnow()), state_match)
+
     async def sync_workflow(self, workflow_id: str, steps: list[dict[str, Any]] | None, enabled: bool = True) -> None:
         """Make the stored schedules of *workflow_id* match its steps (None: deleted)."""
         specs = workflow_schedule_specs(workflow_id, steps or [], enabled) if steps is not None else []

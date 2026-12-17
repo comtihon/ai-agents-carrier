@@ -12,6 +12,8 @@ steps:
     type: cron
     schedule: "15 */2 * * *"
     timezone: UTC
+    misfire: skip
+    max_pending: 1
     next: facts_pending
   - id: facts_pending
     type: gbrain_events

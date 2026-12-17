@@ -62,6 +62,21 @@ Defaults are conservative and are plain step fields, editable in each workflow:
   `gbrain_next_item`'s `max_usd: 2.0` stops taking items once the sum of
   their `max_usd` would exceed it. gbrain meters spend per client as well.
 
+## Scheduling
+
+Cron steps run on carrier's distributed schedules (one replica per fire).
+Every cron workflow has `max_pending: 1`: a fire is skipped while the
+previous run is still going, so a slow pass never stacks up. `misfire`:
+
+- `catch_up_once` for the daily pass and lint/integrity: a missed night
+  (carrier was down) runs once when carrier is back.
+- `skip` for the dream phases, embedding backfill and facts: a late dream
+  run would land in working hours and spend budget twice in one day; the
+  frequent ones simply run at their next time.
+
+`gbrain_events` (sync-on-change) is an interval schedule of its own
+(`poll_interval_s`), brought forward by gbrain's wake push.
+
 ## Phase names
 
 The `phase` values are gbrain's (`list_maintenance_phases`). A brain that

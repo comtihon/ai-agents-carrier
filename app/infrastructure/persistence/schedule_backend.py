@@ -115,6 +115,14 @@ class ScheduleBackend(ABC):
     async def save_state(self, schedule_id: str, owner_id: str, fire_at: datetime, state: dict[str, Any]) -> bool:
         """Store handler state, only while *owner_id* holds the fire at *fire_at*."""
 
+    @abstractmethod
+    async def fire_soon(self, handler: str, now: datetime, state_match: dict[str, Any] | None = None) -> int:
+        """Bring the next fire of *handler*'s idle, enabled schedules forward to *now*.
+
+        Only schedules whose ``state`` holds every key/value of *state_match*;
+        a fire in flight or already due is left alone. How many moved.
+        """
+
     async def close(self) -> None:
         return None
 
@@ -275,6 +283,13 @@ class MongoScheduleBackend(ScheduleBackend):
         )
         return res.matched_count == 1
 
+    async def fire_soon(self, handler: str, now: datetime, state_match: dict[str, Any] | None = None) -> int:
+        query: dict[str, Any] = {"handler": handler, "enabled": True, "inflight": None, "next_fire_at": {"$gt": now}}
+        for key, value in (state_match or {}).items():
+            query[f"state.{key}"] = value
+        res = await self._col.update_many(query, {"$set": {"next_fire_at": now, "updated_at": now}})
+        return res.modified_count
+
     async def close(self) -> None:
         self._client.close()
 
@@ -409,3 +424,17 @@ class InMemoryScheduleBackend(ScheduleBackend):
             return False
         doc.state = copy.deepcopy(state)
         return True
+
+    async def fire_soon(self, handler: str, now: datetime, state_match: dict[str, Any] | None = None) -> int:
+        moved = 0
+        async with self._lock:
+            for doc in self._docs.values():
+                if (
+                    doc.handler == handler and doc.enabled and doc.inflight is None
+                    and doc.next_fire_at is not None and doc.next_fire_at > now
+                    and all(doc.state.get(k) == v for k, v in (state_match or {}).items())
+                ):
+                    doc.next_fire_at = now
+                    doc.updated_at = now
+                    moved += 1
+        return moved

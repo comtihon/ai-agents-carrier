@@ -11,6 +11,8 @@ steps:
     type: cron
     schedule: "0 3 * * *"
     timezone: UTC
+    misfire: catch_up_once
+    max_pending: 1
     next: lint
   - id: lint
     type: gbrain_maintenance

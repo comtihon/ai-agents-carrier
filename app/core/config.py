@@ -1132,11 +1132,6 @@ class Settings(BaseSettings):
     gbrain_call_operations: Annotated[list[str], NoDecode] = Field(
         default_factory=list, alias="GBRAIN_CALL_OPERATIONS"
     )
-    # How often the gbrain_events poller wakes up to see which triggers are
-    # due (each trigger has its own poll_interval_s); and how long one
-    # replica's poller lease lasts (renewed every tick).
-    gbrain_events_tick_seconds: float = Field(default=5.0, alias="GBRAIN_EVENTS_TICK_SECONDS")
-    gbrain_events_lease_seconds: float = Field(default=30.0, alias="GBRAIN_EVENTS_LEASE_SECONDS")
     # Integration workflow packs (docs/integration-packs.md): one folder per
     # integration with its default workflows. The image ships them outside
     # GRAPH_DEFINITIONS_PATH, which a ConfigMap may replace.

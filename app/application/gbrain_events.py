@@ -2,17 +2,19 @@
 
 gbrain (executor mode ``external``) writes its internal work signals —
 source changed, ingest received, facts pending, embedding backlog … — to an
-outbox it serves through ``list_events``. Each enabled workflow with a
-``gbrain_events`` step polls it with its own cursor (persisted per workflow
-and trigger) and starts one run per event, with
-``trigger_message_id = "gbrain:" + idempotency_key`` so an event never starts
-the same workflow twice, whichever replica sees it.
+outbox it serves through ``list_events``. Each ``gbrain_events`` step owns an
+``interval`` schedule (app.application.schedules, handler ``gbrain_events``),
+created, retimed, switched on/off and removed with its workflow. Each tick is
+claimed by one replica; the step's cursor lives in the schedule's ``state``
+and every event starts one run with
+``trigger_message_id = "gbrain:" + idempotency_key``, so an event never starts
+the same workflow twice, even when a fire is re-run after a replica died.
 
-Polling runs on one replica at a time behind a :class:`PeriodicTick`. gbrain
-may also push a signed *wake* (``POST /api/v1/integrations/gbrain/wake``):
-it only makes the brain's triggers due now. It never carries work, so a
-forged or replayed one could at most cause an early poll — and it is refused
-anyway (HMAC over ``ts.nonce.body``, 300 s window, single-use nonce).
+gbrain may also push a signed *wake* (``POST /api/v1/integrations/gbrain/wake``):
+it only brings the brain's trigger schedules forward to now
+(``ScheduleService.fire_soon``). It never carries work, so a forged or
+replayed one could at most cause an early poll — and it is refused anyway
+(HMAC over ``ts.nonce.body``, 300 s window, single-use nonce).
 
 A trigger with no saved cursor starts from the outbox's end
 (``start_from: latest``, the default): enabling a workflow does not replay a
@@ -20,7 +22,6 @@ week of events. ``start_from: earliest`` replays what gbrain still keeps.
 """
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import hmac
 import json
@@ -28,14 +29,17 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from app.application.schedules import ScheduleFire, ScheduleSkip, register_step_schedule
+from app.domain.models.schedule import ScheduleSpec
 from app.infrastructure.brain.executor import TRIGGER_TYPE, GbrainStepError, resolve_brain
 from app.infrastructure.brain.gbrain_client import GbrainError
 
 logger = logging.getLogger(__name__)
 
+HANDLER = "gbrain_events"
 PAGE_LIMIT = 100
-# Pages read per trigger and tick; the rest waits for the next tick.
-MAX_PAGES_PER_TICK = 10
+# Pages read per trigger and fire; the rest waits for the next fire.
+MAX_PAGES_PER_FIRE = 10
 DEFAULT_POLL_INTERVAL_S = 60.0
 MIN_POLL_INTERVAL_S = 5.0
 WAKE_WINDOW_SECONDS = 300
@@ -43,16 +47,10 @@ WAKE_WINDOW_SECONDS = 300
 NONCE_TTL_SECONDS = 2 * WAKE_WINDOW_SECONDS
 
 StartRun = Callable[[str, str, dict, dict, str | None], Awaitable[str | None]]
-
-
-def _now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
-
-
-def _aware(value: Any) -> dt.datetime | None:
-    if not isinstance(value, dt.datetime):
-        return None
-    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+# The workflow a fire belongs to (id, team_id, enabled, steps), or None.
+LoadWorkflow = Callable[[str], Awaitable[Any]]
+# Bring the trigger schedules of one brain forward: how many moved.
+WakeBrain = Callable[[str], Awaitable[int]]
 
 
 def poll_interval(step: dict[str, Any]) -> float:
@@ -62,76 +60,91 @@ def poll_interval(step: dict[str, Any]) -> float:
         return DEFAULT_POLL_INTERVAL_S
 
 
+def gbrain_events_schedule(workflow_id: str, step: dict[str, Any]) -> ScheduleSpec:
+    """The schedule of a ``gbrain_events`` step: poll every ``poll_interval_s``.
+
+    ``max_pending=0``: the poller is not capped by the runs it starts (they
+    are deduped per event). A missed tick is simply the next poll, so
+    ``catch_up_once`` with no grace: polling late beats skipping.
+    """
+    return ScheduleSpec(
+        id=f"{HANDLER}:{workflow_id}:{step['id']}",
+        kind="interval",
+        handler=HANDLER,
+        interval_s=poll_interval(step),
+        workflow_id=workflow_id,
+        step_id=str(step["id"]),
+        payload={"start_from": str(step.get("start_from") or "latest")},
+        misfire="catch_up_once",
+        misfire_grace_s=0.0,
+        max_pending=0,
+    )
+
+
+register_step_schedule(TRIGGER_TYPE, gbrain_events_schedule)
+
+
 def request_text(event: dict[str, Any]) -> str:
     source = event.get("source_id")
     return f"gbrain event {event.get('type') or '?'}" + (f" (source {source})" if source else "")
 
 
 class GbrainEventsPoller:
-    """Polls gbrain's outbox for every enabled workflow with a ``gbrain_events`` step."""
+    """The ``gbrain_events`` schedule handler: one poll of one trigger per fire."""
 
-    def __init__(
-        self,
-        *,
-        runners: Callable[[], list[Any]],
-        integration: Any,
-        state_store: Any,
-        start_run: StartRun,
-        clock: Callable[[], dt.datetime] = _now,
-    ) -> None:
-        self._runners = runners
+    def __init__(self, *, load_workflow: LoadWorkflow, integration: Any, start_run: StartRun) -> None:
+        self._load = load_workflow
         self._integration = integration
-        self._store = state_store
         self._start_run = start_run
-        self._clock = clock
 
-    async def tick(self) -> int:
-        """Poll every due trigger once. How many runs were started."""
+    async def __call__(self, fire: ScheduleFire) -> str:
         if self._integration is None:
-            return 0
-        started = 0
-        for runner in self._runners():
-            if not getattr(runner, "enabled", True):
-                continue
-            for step in runner.steps:
-                if step.get("type") != TRIGGER_TYPE:
-                    continue
-                try:
-                    started += await self.poll(runner, step)
-                except Exception:  # noqa: BLE001 - one trigger must not stop the others
-                    logger.exception("gbrain_events: polling workflow '%s' step '%s' failed", runner.id, step.get("id"))
-        return started
-
-    async def poll(self, runner: Any, step: dict[str, Any], *, force: bool = False) -> int:
-        workflow_id, step_id = runner.id, step["id"]
-        now = self._clock()
-        state = await self._store.get(workflow_id, step_id) or {}
-        last = _aware(state.get("last_polled_at"))
-        wake = _aware(state.get("wake_requested_at"))
-        due = force or last is None or (now - last).total_seconds() >= poll_interval(step) or (
-            wake is not None and wake > last
+            raise ScheduleSkip("the gbrain integration is not available")
+        workflow_id, step_id = fire.workflow_id or "", fire.step_id or ""
+        workflow = await self._load(workflow_id)
+        if workflow is None:
+            raise ScheduleSkip(f"workflow '{workflow_id}' not found")
+        if not getattr(workflow, "enabled", True):
+            raise ScheduleSkip(f"workflow '{workflow_id}' is disabled")
+        step = next(
+            (s for s in (getattr(workflow, "steps", None) or []) if s.get("id") == step_id and s.get("type") == TRIGGER_TYPE),
+            None,
         )
-        if not due:
-            return 0
+        if step is None:
+            raise ScheduleSkip(f"workflow '{workflow_id}' has no gbrain_events step '{step_id}'")
+        started = await self.poll(workflow, step, fire.state, fire.save_state)
+        return f"{started} run(s) started"
+
+    async def poll(
+        self,
+        workflow: Any,
+        step: dict[str, Any],
+        state: dict[str, Any],
+        save: Callable[[dict[str, Any]], Awaitable[bool]],
+    ) -> int:
+        """Read new events after the saved cursor and start a run per event.
+
+        The cursor is saved after every event, so a fire re-run by another
+        replica resumes where this one stopped (and dedup covers the rest).
+        """
+        workflow_id, step_id = workflow.id, step["id"]
         try:
-            brain = await resolve_brain(self._integration, getattr(runner, "team_id", None), step.get("brain"))
+            brain = await resolve_brain(self._integration, getattr(workflow, "team_id", None), step.get("brain"))
         except GbrainStepError as exc:
-            logger.warning("gbrain_events: workflow '%s' step '%s': %s", workflow_id, step_id, exc)
-            await self._store.save(
-                workflow_id, step_id, brain_id=state.get("brain_id") or "global",
-                cursor=state.get("cursor"), polled_at=now, initialized=bool(state.get("initialized", False)),
-            )
-            return 0
+            raise ScheduleSkip(str(exc)) from exc
         client = await brain.client()
         cursor: str | None = state.get("cursor")
         initialized = bool(state.get("initialized", False))
-        start_from = str(step.get("start_from") or "latest")
-        if not state and start_from == "earliest":
+        if not state and str(step.get("start_from") or "latest") == "earliest":
             initialized = True
         types = [str(t) for t in (step.get("types") or []) if t]
+
+        async def persist() -> bool:
+            return await save({"cursor": cursor, "initialized": initialized, "brain_id": brain.brain_id})
+
         started = 0
         try:
-            for _ in range(MAX_PAGES_PER_TICK):
+            for _ in range(MAX_PAGES_PER_FIRE):
                 page = await client.call_tool("list_events", {
                     "after": cursor, "limit": PAGE_LIMIT, "types": types or None,
                 })
@@ -149,18 +162,19 @@ class GbrainEventsPoller:
                     if not types or event.get("type") in types:
                         started += await self._start(workflow_id, step, brain.brain_id, event)
                     cursor = event.get("cursor") or cursor
-                    await self._store.save(
-                        workflow_id, step_id, brain_id=brain.brain_id, cursor=cursor, polled_at=now,
-                    )
+                    if not await persist():
+                        # The claim on this fire is gone: another replica has it.
+                        logger.warning("gbrain_events: workflow '%s' step '%s': fire lost, stopping", workflow_id, step_id)
+                        return started
                 if next_cursor:
                     cursor = next_cursor
                 if not events or not next_cursor or len(events) < PAGE_LIMIT:
                     break
         except GbrainError as exc:
             logger.warning("gbrain_events: workflow '%s' step '%s': list_events failed: %s", workflow_id, step_id, exc)
-        await self._store.save(
-            workflow_id, step_id, brain_id=brain.brain_id, cursor=cursor, polled_at=now, initialized=initialized,
-        )
+            await persist()
+            raise
+        await persist()
         return started
 
     async def _start(self, workflow_id: str, step: dict[str, Any], brain_id: str, event: dict[str, Any]) -> int:
@@ -213,7 +227,7 @@ def sign_wake(secret: str, timestamp: str, nonce: str, body: bytes) -> str:
 async def accept_wake(
     *,
     integration: Any,
-    state_store: Any,
+    wake: WakeBrain | None,
     nonce_store: Any,
     headers: WakeHeaders,
     body: bytes,
@@ -256,6 +270,6 @@ async def accept_wake(
         raise WakeRejected("invalid wake signature")
     if nonce_store is not None and not await nonce_store.claim(f"wake:{brain_id}:{nonce}", NONCE_TTL_SECONDS):
         raise WakeRejected("X-Gbrain-Nonce was already used")
-    due = await state_store.request_wake(brain_id) if state_store is not None else 0
+    due = await wake(brain_id) if wake is not None else 0
     logger.info("gbrain wake for brain %s: %d trigger(s) due now", brain_id, due)
     return {"accepted": True, "brain_id": brain_id, "triggers": due}

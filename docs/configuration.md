@@ -19,8 +19,6 @@
 | `GBRAIN_TOKEN_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
 | `GBRAIN_WAKE_SECRET` | unset | Shared secret of gbrain's signed wake push (`POST /api/v1/integrations/gbrain/wake`); unset refuses wake pushes; never forwarded to agents |
 | `GBRAIN_CALL_OPERATIONS` | the executor contract's operations + read operations | Comma-separated allowlist of gbrain operations `gbrain_call` steps may call |
-| `GBRAIN_EVENTS_TICK_SECONDS` | `5` | How often the `gbrain_events` poller checks which triggers are due |
-| `GBRAIN_EVENTS_LEASE_SECONDS` | `30` | Lease of the replica that polls (others take over after it lapses) |
 | `BASE_URL` | `http://localhost:8000` | Public URL — used to build approval callback links |
 | `WEBHOOK_SECRET` | — | HMAC-SHA256 secret for incoming webhook signatures |
 | `PUBSUB_ENABLED` | `false` | Subscribe to the topics of `pubsub` trigger steps |

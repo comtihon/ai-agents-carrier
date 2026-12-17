@@ -319,7 +319,7 @@ async def receive_gbrain_wake(
     try:
         result = await accept_wake(
             integration=_brain(container),
-            state_store=getattr(container, "gbrain_trigger_state", None),
+            wake=container.wake_gbrain_triggers,
             nonce_store=getattr(container, "gbrain_wake_nonces", None),
             headers=WakeHeaders(
                 timestamp=request.headers.get("X-Gbrain-Timestamp"),
@@ -331,9 +331,6 @@ async def receive_gbrain_wake(
     except WakeRejected as exc:
         logger.warning("gbrain wake refused: %s", exc.detail)
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    tick = getattr(container, "gbrain_events_tick", None)
-    if tick is not None:
-        tick.poke()
     return result
 
 

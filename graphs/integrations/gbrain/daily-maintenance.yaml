@@ -12,6 +12,8 @@ steps:
     type: cron
     schedule: "0 4 * * *"
     timezone: UTC
+    misfire: catch_up_once
+    max_pending: 1
     next: sync
   - id: sync
     type: gbrain_maintenance

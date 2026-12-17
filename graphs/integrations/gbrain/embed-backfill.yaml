@@ -11,6 +11,8 @@ steps:
     type: cron
     schedule: "*/30 * * * *"
     timezone: UTC
+    misfire: skip
+    max_pending: 1
     next: embed_backlog
   - id: embed_backlog
     type: gbrain_events

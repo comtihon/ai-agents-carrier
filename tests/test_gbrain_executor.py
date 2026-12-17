@@ -13,6 +13,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
+from app.application.gbrain_events import HANDLER as GBRAIN_HANDLER
 from app.application.gbrain_events import (
     GbrainEventsPoller,
     WakeHeaders,
@@ -20,6 +21,7 @@ from app.application.gbrain_events import (
     accept_wake,
     sign_wake,
 )
+from app.application.schedules import ScheduleService, workflow_schedule_specs
 from app.core.config import Settings
 from app.infrastructure.brain.executor import run_maintenance_until_done
 from app.infrastructure.brain.gbrain_client import GbrainClient, GbrainToolError, carrier_run
@@ -28,10 +30,8 @@ from app.infrastructure.brain.oauth import ClientCredentialsTokenSource, TokenEr
 from app.infrastructure.integration_settings import InMemoryIntegrationSettingsStore, IntegrationConfigError
 from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner
 from app.infrastructure.persistence.claims import InMemoryClaimStore
-from app.infrastructure.persistence.gbrain_events_backend import InMemoryGbrainTriggerStateStore
-from app.infrastructure.persistence.runner_backend import InMemoryRunnerBackend
+from app.infrastructure.persistence.schedule_backend import InMemoryScheduleBackend
 from app.infrastructure.tools.mcp_client import McpToolsProvider
-from app.infrastructure.triggers.periodic import LeasedPeriodicTick
 from tests.gbrain_fakes import URL, FakeGbrain
 
 KMS = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
@@ -379,66 +379,104 @@ class _Starter:
         return f"run-{len(self.runs)}"
 
 
-def _poller(fake_transport, store, starter, step, clock=None):
-    runner = _runner([step])
-    integ = _integration_on(fake_transport)
-    return GbrainEventsPoller(
-        runners=lambda: [runner], integration=integ, state_store=store, start_run=starter,
-        **({"clock": clock} if clock else {}),
-    ), runner
+T0 = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)
+
+
+async def _scheduled(transport, starter, step, *, enabled: bool = True, replicas: int = 1):
+    """Workflow *step* on carrier's schedules, polled by *replicas* services sharing one backend."""
+    from app.domain.models.workflow_definition import WorkflowDefinition
+
+    workflow = WorkflowDefinition(id="wf", steps=[step], enabled=enabled)
+
+    async def load(workflow_id: str):
+        return workflow if workflow_id == "wf" else None
+
+    backend = InMemoryScheduleBackend()
+    services = []
+    for n in range(replicas):
+        svc = ScheduleService(backend, owner_id=f"replica-{n}")
+        svc.register_handler(GBRAIN_HANDLER, GbrainEventsPoller(
+            load_workflow=load, integration=_integration_on(transport), start_run=starter,
+        ))
+        services.append(svc)
+    for spec in workflow_schedule_specs("wf", [step], True):
+        await services[0].ensure(spec, now=T0)
+    return workflow, backend, services
+
+
+async def test_a_gbrain_events_step_owns_an_interval_schedule():
+    specs = workflow_schedule_specs("wf", [{"id": "t", "type": "gbrain_events", "poll_interval_s": 1}], True)
+    assert len(specs) == 1
+    spec = specs[0]
+    assert (spec.id, spec.kind, spec.handler, spec.interval_s) == ("gbrain_events:wf:t", "interval", "gbrain_events", 5.0)
+    assert spec.max_pending == 0 and spec.misfire == "catch_up_once"
 
 
 async def test_poller_starts_one_run_per_new_event_and_keeps_its_cursor():
     fake = FakeGbrain()
     fake.add_event("source_changed")  # before the trigger existed
-    store = InMemoryGbrainTriggerStateStore()
     starter = _Starter()
-    now = [dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)]
     step = {"id": "on_change", "type": "gbrain_events", "types": ["source_changed"], "poll_interval_s": 60}
     async with fake.serve() as transport:
-        poller, _ = _poller(transport, store, starter, step, clock=lambda: now[0])
-        assert await poller.tick() == 0  # start_from latest: the old event is skipped
+        _, backend, (svc,) = await _scheduled(transport, starter, step)
+        assert await svc.tick(T0, wait=True) == []  # not due yet
+        await svc.tick(T0 + dt.timedelta(seconds=60), wait=True)  # start_from latest: old event skipped
+        assert starter.runs == []
         fake.add_event("source_changed", source_id="s2")
         fake.add_event("embed_backlog")
         fake.add_event("source_changed", source_id="s3")
-        assert await poller.tick() == 0  # not due yet
-        now[0] += dt.timedelta(seconds=61)
-        assert await poller.tick() == 2
-        now[0] += dt.timedelta(seconds=61)
-        assert await poller.tick() == 0
+        await svc.tick(T0 + dt.timedelta(seconds=120), wait=True)
+        await svc.tick(T0 + dt.timedelta(seconds=180), wait=True)
     assert [r[2] for r in starter.runs] == ["gbrain:key-2", "gbrain:key-4"]
     assert starter.runs[0][3]["source"] == "gbrain" and starter.runs[0][3]["brain"] == "global"
-    assert (await store.get("wf", "on_change"))["cursor"] == "c0004"
+    stored = await backend.get("gbrain_events:wf:on_change")
+    assert stored.state == {"cursor": "c0004", "initialized": True, "brain_id": "global"}
+    assert stored.last_result == "0 run(s) started"
 
 
-async def test_poller_earliest_replays_and_wake_makes_it_due():
+async def test_poller_earliest_replays_and_wake_brings_it_forward():
     fake = FakeGbrain()
     fake.add_event("facts_pending")
-    store = InMemoryGbrainTriggerStateStore()
     starter = _Starter()
-    now = [dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)]
     step = {"id": "t", "type": "gbrain_events", "start_from": "earliest", "poll_interval_s": 600}
     async with fake.serve() as transport:
-        poller, _ = _poller(transport, store, starter, step, clock=lambda: now[0])
-        assert await poller.tick() == 1
+        _, backend, (svc,) = await _scheduled(transport, starter, step)
+        await svc.tick(T0 + dt.timedelta(seconds=600), wait=True)
+        assert len(starter.runs) == 1
         fake.add_event("facts_pending")
-        now[0] += dt.timedelta(seconds=5)
-        assert await poller.tick() == 0
-        assert await store.request_wake("global", now[0] + dt.timedelta(seconds=1)) == 1
-        now[0] += dt.timedelta(seconds=5)
-        assert await poller.tick() == 1
+        later = T0 + dt.timedelta(seconds=605)
+        assert await svc.tick(later, wait=True) == []
+        assert await svc.fire_soon(GBRAIN_HANDLER, state_match={"brain_id": "team-x"}, now=later) == 0
+        assert await svc.fire_soon(GBRAIN_HANDLER, state_match={"brain_id": "global"}, now=later) == 1
+        await svc.tick(later, wait=True)
+        assert len(starter.runs) == 2
+        # The fire after a wake keeps its usual spacing.
+        assert (await backend.get("gbrain_events:wf:t")).next_fire_at == later + dt.timedelta(seconds=600)
 
 
 async def test_disabled_workflows_are_not_polled():
     fake = FakeGbrain()
     starter = _Starter()
+    step = {"id": "t", "type": "gbrain_events", "start_from": "earliest"}
     async with fake.serve() as transport:
-        poller, runner = _poller(transport, InMemoryGbrainTriggerStateStore(), starter,
-                                 {"id": "t", "type": "gbrain_events", "start_from": "earliest"})
-        runner.enabled = False
+        _, backend, (svc,) = await _scheduled(transport, starter, step, enabled=False)
         fake.add_event("source_changed")
-        assert await poller.tick() == 0
+        await svc.tick(T0 + dt.timedelta(seconds=60), wait=True)
+    assert (await backend.get("gbrain_events:wf:t")).last_result.startswith("skipped: workflow 'wf' is disabled")
     assert not any(n == "list_events" for n, _ in fake.calls)
+
+
+async def test_each_poll_runs_on_one_replica():
+    fake = FakeGbrain()
+    fake.add_event("source_changed")
+    starter = _Starter()
+    step = {"id": "t", "type": "gbrain_events", "start_from": "earliest"}
+    async with fake.serve() as transport:
+        _, _, (a, b) = await _scheduled(transport, starter, step, replicas=2)
+        due = T0 + dt.timedelta(seconds=60)
+        fired = await a.tick(due, wait=True) + await b.tick(due, wait=True)
+    assert len(fired) == 1 and len(starter.runs) == 1
+    assert sum(1 for n, _ in fake.calls if n == "list_events") == 1
 
 
 # ── wake ─────────────────────────────────────────────────────────────────────
@@ -453,18 +491,27 @@ def _headers(body: bytes, *, ts: float | None = None, nonce: str = "n-1", secret
     return WakeHeaders(stamp, nonce, sign_wake(secret, stamp, nonce, body))
 
 
+class _Wake:
+    def __init__(self) -> None:
+        self.brains: list[str] = []
+
+    async def __call__(self, brain_id: str) -> int:
+        self.brains.append(brain_id)
+        return 1
+
+
 async def test_wake_accepts_a_signed_push_once():
-    store = InMemoryGbrainTriggerStateStore()
-    await store.save("wf", "t", brain_id="global", cursor=None, polled_at=dt.datetime.now(dt.timezone.utc))
+    wake = _Wake()
     nonces = InMemoryClaimStore()
     body = json.dumps({"brain_id": "global", "cursor_hint": "c9"}).encode()
-    out = await accept_wake(integration=_wake_integration(), state_store=store, nonce_store=nonces,
+    out = await accept_wake(integration=_wake_integration(), wake=wake, nonce_store=nonces,
                             headers=_headers(body), body=body)
     assert out == {"accepted": True, "brain_id": "global", "triggers": 1}
-    assert (await store.get("wf", "t"))["wake_requested_at"] is not None
+    assert wake.brains == ["global"]
     with pytest.raises(WakeRejected, match="already used"):
-        await accept_wake(integration=_wake_integration(), state_store=store, nonce_store=nonces,
+        await accept_wake(integration=_wake_integration(), wake=wake, nonce_store=nonces,
                           headers=_headers(body), body=body)
+    assert wake.brains == ["global"]
 
 
 @pytest.mark.parametrize("change", ["stale", "signature", "body", "missing"])
@@ -479,7 +526,7 @@ async def test_wake_refuses_forged_or_stale_pushes(change):
         headers = WakeHeaders(headers.timestamp, None, headers.signature)
     sent = b'{"brain_id": "global", "x": 1}' if change == "body" else body
     with pytest.raises(WakeRejected):
-        await accept_wake(integration=_wake_integration(), state_store=InMemoryGbrainTriggerStateStore(),
+        await accept_wake(integration=_wake_integration(), wake=_Wake(),
                           nonce_store=InMemoryClaimStore(), headers=headers, body=sent)
 
 
@@ -487,7 +534,7 @@ async def test_wake_without_a_secret_is_refused():
     body = b'{"brain_id": "global"}'
     with pytest.raises(WakeRejected, match="invalid wake signature"):
         await accept_wake(integration=GbrainIntegration(_settings(GBRAIN_URL=URL), None),
-                          state_store=None, nonce_store=None, headers=_headers(body), body=body)
+                          wake=None, nonce_store=None, headers=_headers(body), body=body)
 
 
 async def test_wake_route_is_unauthenticated_but_signed(monkeypatch):
@@ -500,10 +547,10 @@ async def test_wake_route_is_unauthenticated_but_signed(monkeypatch):
 
     get_settings.cache_clear()
     app = create_app()
-    store = InMemoryGbrainTriggerStateStore()
+    wake = _Wake()
     app.state.container = SimpleNamespace(
-        brain=_wake_integration(), settings=get_settings(), gbrain_trigger_state=store,
-        gbrain_wake_nonces=InMemoryClaimStore(), gbrain_events_tick=None,
+        brain=_wake_integration(), settings=get_settings(), wake_gbrain_triggers=wake,
+        gbrain_wake_nonces=InMemoryClaimStore(),
     )
     body = b'{"brain_id": "global"}'
     h = _headers(body)
@@ -512,29 +559,9 @@ async def test_wake_route_is_unauthenticated_but_signed(monkeypatch):
             "X-Gbrain-Timestamp": h.timestamp, "X-Gbrain-Nonce": h.nonce, "X-Gbrain-Signature": h.signature,
         })
         assert r.status_code == 202, r.text
+        assert wake.brains == ["global"]
         bad = await c.post("/api/v1/integrations/gbrain/wake", content=body)
         assert bad.status_code == 401
     from app.api.middleware.auth import _UNPROTECTED_PATHS
 
     assert "/api/v1/integrations/gbrain/wake" in _UNPROTECTED_PATHS
-
-
-# ── one replica polls ───────────────────────────────────────────────────────
-
-
-async def test_leased_tick_runs_on_one_replica_only():
-    backend = InMemoryRunnerBackend()
-    ran: list[str] = []
-    a = LeasedPeriodicTick("gbrain_events_poller", backend, interval_s=1, lease_s=30, holder="a")
-    b = LeasedPeriodicTick("gbrain_events_poller", backend, interval_s=1, lease_s=30, holder="b")
-
-    async def tick_a() -> None:
-        ran.append("a")
-
-    async def tick_b() -> None:
-        ran.append("b")
-
-    assert await a.run_once(tick_a) and not await b.run_once(tick_b) and await a.run_once(tick_a)
-    assert ran == ["a", "a"]
-    idle = LeasedPeriodicTick("x", backend, interval_s=1, lease_s=30, when=lambda: False)
-    assert not await idle.run_once(tick_a)
