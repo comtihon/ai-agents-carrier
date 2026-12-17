@@ -1,0 +1,27 @@
+# gbrain default workflow (integration pack). Seeded disabled.
+default_key: embed-backfill
+pack_version: "1"
+name: "gbrain: embedding backfill"
+description: >-
+  Embeds chunks that have no embedding yet: every 30 minutes, and as soon as
+  gbrain reports an embedding backlog.
+use_meta_llm: false
+steps:
+  - id: every_30_min
+    type: cron
+    schedule: "*/30 * * * *"
+    timezone: UTC
+    next: embed_backlog
+  - id: embed_backlog
+    type: gbrain_events
+    types: [embed_backlog]
+    poll_interval_s: 120
+    output_key: gbrain_event
+    next: embed
+  - id: embed
+    type: gbrain_maintenance
+    phase: embed
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    next: END

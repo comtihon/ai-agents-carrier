@@ -1,0 +1,72 @@
+# gbrain default workflow (integration pack). Seeded disabled.
+# Agentic: gbrain plans the items, one agent step works each item with brain
+# write access limited to that item's slug_prefixes, gbrain validates and
+# writes the submitted result (its own derived-write trust caps apply).
+default_key: dream-drift
+pack_version: "1"
+name: "gbrain: dream — drift"
+description: >-
+  Checks pages whose facts drifted from their sources and proposes corrections. Runs gbrain's agentic "drift" phase with carrier's agents.
+# Ceiling for the agent step; each item narrows the write prefixes further.
+brain_access: write
+use_meta_llm: false
+steps:
+  - id: schedule
+    type: cron
+    schedule: "0 5 * * 1"
+    timezone: UTC
+    next: plan
+  - id: plan
+    type: gbrain_call
+    operation: plan_maintenance
+    arguments:
+      phase: drift
+      max_items: 10
+    output_key: plan
+    next: next_item
+  - id: next_item
+    type: gbrain_next_item
+    items: "{plan.result.items}"
+    # Cost cap of the whole run: items are taken while the sum of their
+    # max_usd stays within it.
+    max_usd: 2.0
+    output_key: item
+    max_loops: 25
+    next: has_item
+  - id: has_item
+    type: switch
+    routes:
+      - when: item
+        next: work
+      - next: END
+  - id: work
+    type: langgraph-agent
+    agent_id: gbrain-maintainer
+    user_template: |
+      gbrain maintenance phase "drift", item {item.item_id}.
+      Spend at most {item.max_usd} USD on it.
+
+      Instructions from gbrain:
+      {item.instructions}
+
+      Context:
+      {item.context}
+
+      Reply with the result object these instructions ask for, as JSON.
+    # Only this item's corner of the brain (inside GBRAIN_WRITE_PREFIXES_ALLOWED).
+    brain_write_prefixes: "{item.slug_prefixes}"
+    output_key: item_result
+    ignore_errors: true
+    max_loops: 25
+    next: submit
+  - id: submit
+    type: gbrain_call
+    operation: submit_maintenance_result
+    arguments:
+      phase: drift
+      item_id: "{item.item_id}"
+      result: "{item_result}"
+    output_key: submitted
+    ignore_errors: true
+    max_loops: 25
+    next: next_item
