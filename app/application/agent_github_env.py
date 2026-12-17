@@ -13,8 +13,13 @@ personal access token:
 
 Tokens are valid for one hour from agent start and are not refreshed: a step
 that runs longer loses GitHub access through this variable after an hour.
-Failures never fail the step: missing ``GITHUB_APP_*`` settings or a refused
-mint log a warning and leave the variable unset.
+Failures never fail the step: no usable GitHub App or a refused mint log a
+warning and leave the variable unset.
+
+The App is the GitHub integration's effective one (UI settings, e.g. from the
+one-click manifest flow, over ``GITHUB_APP_*``); the installation is the
+connected one that owns the step's ``owner/name`` repositories
+(``GitHubIntegration.select_installation``).
 """
 from __future__ import annotations
 
@@ -63,19 +68,20 @@ async def materialize_github_app_env(
     if not pending:
         return config
 
+    from app.infrastructure.integrations.github_app import github_app_tokens
+
     names = ", ".join(sorted({f"{p['tool']}.{p['env']}" for p in pending}))
-    if not settings.github_app_configured():
+    provider = github_app_tokens(settings)
+    if not await provider.tokens_configured():
         logger.warning(
-            "agent '%s': tool env %s uses github_app but GITHUB_APP_ID, "
-            "GITHUB_APP_INSTALLATION_ID or GITHUB_APP_KMS_KEY_VERSION is not set — skipped",
+            "agent '%s': tool env %s uses github_app but no GitHub App is usable (configure the "
+            "GitHub integration and connect an installation, or set GITHUB_APP_ID, "
+            "GITHUB_APP_INSTALLATION_ID and GITHUB_APP_KMS_KEY_VERSION) — skipped",
             agent_id, names,
         )
         return config
 
-    from app.infrastructure.integrations.github_app import get_github_app_provider
-
     repositories = step_repositories(step)
-    provider = get_github_app_provider(settings)
     tokens: dict[str, str | None] = {}
     tools = [dict(t) for t in config.get("tools") or []]
     by_name = {t.get("name"): t for t in tools}

@@ -16,7 +16,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.infrastructure.github.client import GitHubRestClient
 from app.infrastructure.integration_settings import IntegrationConfigError
-from app.infrastructure.integrations.github_app import GitHubAppTokenProvider, pem_signer
+from app.infrastructure.integrations.github_app import GitHubAppError, GitHubAppTokenProvider, pem_signer
+from app.infrastructure.net.secret_mask import get_secret_masker
 from tests.github_fakes import (
     CLIENT_SECRET, KMS, KMS_VERSION, WEBHOOK_SECRET, FakeAppApi, configured, integration, settings,
 )
@@ -315,3 +316,113 @@ async def test_pem_signer_produces_a_jwt_github_can_verify():
     token = await provider.app_jwt()
     claims = jwt.decode(token, _RSA.public_key(), algorithms=["RS256"])
     assert claims["iss"] == "1234" and claims["exp"] - claims["iat"] <= 600
+
+
+# ── tokens for the broker, agent env and MCP client (effective App) ──────────
+
+
+@pytest.fixture
+def mint(monkeypatch):
+    """GitHub's access_tokens endpoint and a signer that needs no KMS: the
+    installation each token was minted in, and the body sent."""
+    minted: list[tuple[str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        inst = request.url.path.split("/")[-2]
+        minted.append((inst, json.loads(request.content) if request.content else None))
+        return httpx.Response(201, json={"token": f"ghs_inst{inst}_{len(minted)}", "expires_at": "2099-01-01T00:00:00Z"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def kms_sign(self, digest):
+        return b"sig"
+
+    monkeypatch.setattr(GitHubAppTokenProvider, "http_client", lambda self: (http, False))
+    monkeypatch.setattr(GitHubAppTokenProvider, "_sign", kms_sign)
+    return minted
+
+
+async def _two_installations():
+    integ, _, _ = await configured()
+    await integ.installations.upsert(43, {"account": "Other-Org", "repositories": ["other-org/x"], "suspended": False})
+    return integ
+
+
+async def test_token_from_ui_manifest_app_without_env(mint):
+    """The one-click App (PEM key stored KMS-encrypted, no GITHUB_APP_* env)
+    mints for the only connected installation."""
+    integ, _, _ = integration()
+    await integ.save({"app_id": "1234", "app_slug": "carrier-test", "private_key": {"value": PEM},
+                      "webhook_secret": {"value": WEBHOOK_SECRET}}, actor=None)
+    assert not await integ.tokens_configured()  # no installation connected yet
+    await integ.installations.upsert(42, {"account": "acme", "suspended": False})
+    assert await integ.tokens_configured()
+    token = await integ.installation_token(["acme/api"], {"contents": "write"})
+    assert token == "ghs_inst42_1"
+    assert mint == [("42", {"repositories": ["api"], "permissions": {"contents": "write"}})]
+    assert "ghs_inst42_1" not in get_secret_masker().mask_text("x ghs_inst42_1 y")
+    # Cached: a second call mints nothing.
+    assert await integ.installation_token(["acme/api"], {"contents": "write"}) == token and len(mint) == 1
+
+
+async def test_installation_is_chosen_by_repository_owner(mint):
+    integ = await _two_installations()
+    assert await integ.installation_token(["other-org/x"]) == "ghs_inst43_1"
+    assert await integ.installation_token(["ACME/api", "web"]) == "ghs_inst42_2"
+    with pytest.raises(GitHubAppError, match="several owners"):
+        await integ.installation_token(["acme/api", "other-org/x"])
+    with pytest.raises(GitHubAppError, match="'stranger' is connected"):
+        await integ.installation_token(["stranger/repo"])
+    # No repositories and two installations: ambiguous, never a guess.
+    with pytest.raises(GitHubAppError, match="2 GitHub App installations"):
+        await integ.installation_token()
+    assert [m[0] for m in mint] == ["43", "42"]
+
+
+async def test_suspended_or_removed_installation_gets_no_token(mint):
+    integ = await _two_installations()
+    await integ.installations.upsert(43, {"suspended": True})
+    with pytest.raises(GitHubAppError, match="suspended"):
+        await integ.installation_token(["other-org/x"])
+    # Only one active installation left: the default without repositories.
+    assert await integ.installation_token() == "ghs_inst42_1"
+    await integ.remove_installation(42)
+    with pytest.raises(GitHubAppError, match="no GitHub App installation is connected"):
+        await integ.installation_token()
+    assert not await integ.tokens_configured()
+    assert [m[0] for m in mint] == ["42"]
+
+
+async def test_env_app_keeps_its_default_installation(mint):
+    """A deployment-only App (GITHUB_APP_*) works as before: the configured
+    installation, connected in carrier or not."""
+    integ, _, _ = integration(_env_settings().model_copy(update={"github_app_installation_id": "456"}))
+    assert await integ.tokens_configured()
+    assert await integ.installation_token() == "ghs_inst456_1"
+    assert await integ.installation_token(["acme/api"]) == "ghs_inst456_2"
+    # A connected installation on the repositories' owner wins.
+    await integ.installations.upsert(42, {"account": "acme", "suspended": False})
+    assert await integ.installation_token(["acme/api"]) == "ghs_inst42_3"
+    # The env default does not carry over to an App saved in the UI.
+    await integ.save({"app_id": "888", "webhook_secret": {"value": "ui-secret"}}, actor=None)
+    assert await integ.installation_token() == "ghs_inst42_4"
+
+
+async def test_ui_settings_change_switches_the_token_source(mint):
+    integ, _, _ = await configured()
+    assert await integ.installation_token() == "ghs_inst42_1"
+    await integ.save({"kms_key_version": KMS_VERSION + "0"}, actor=None)
+    # New key: new provider, so the old cached token is not reused.
+    assert await integ.installation_token() == "ghs_inst42_2"
+    await integ.delete()
+    assert not await integ.tokens_configured()
+    with pytest.raises(GitHubAppError, match="not configured"):
+        await integ.installation_token()
+
+
+async def test_invalidate_token_drops_the_cached_one(mint):
+    integ, _, _ = await configured()
+    assert await integ.installation_token(["acme/api"]) == "ghs_inst42_1"
+    await integ.invalidate_token(["acme/api"])
+    assert await integ.installation_token(["acme/api"]) == "ghs_inst42_2"
+    await integ.invalidate_token(["a/b", "c/d"])  # unresolvable: ignored

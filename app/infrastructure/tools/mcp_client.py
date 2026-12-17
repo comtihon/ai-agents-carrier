@@ -145,21 +145,29 @@ class McpToolsProvider:
         before its one-hour expiry, so long-lived connections and every new
         per-call session carry a current one. Every token is registered with
         the secret masker by the provider.
+
+        With the GitHub integration registered (the running app) the App is
+        resolved per request from its effective settings, which can change in
+        the UI at any time, so the server is never skipped here: a missing App
+        shows as a failed request. Without it, the deployment's
+        ``GITHUB_APP_*`` must be complete.
         """
-        if not self._settings.github_app_configured():
+        from app.infrastructure.integrations.github_app import (
+            GitHubAppAuth,
+            github_app_tokens,
+            has_github_app_source,
+        )
+
+        if not has_github_app_source() and not self._settings.github_app_configured():
             logger.warning(
-                "MCP server '%s' uses auth 'github_app' but GITHUB_APP_ID, "
-                "GITHUB_APP_INSTALLATION_ID or GITHUB_APP_KMS_KEY_VERSION is not set — skipped",
+                "MCP server '%s' uses auth 'github_app' but no GitHub App is configured "
+                "(GitHub integration, or GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and "
+                "GITHUB_APP_KMS_KEY_VERSION) — skipped",
                 name,
             )
             return None
-        from app.infrastructure.integrations.github_app import (
-            GitHubAppAuth,
-            get_github_app_provider,
-        )
-
         settings = self._settings
-        return GitHubAppAuth(lambda: get_github_app_provider(settings))
+        return GitHubAppAuth(lambda: github_app_tokens(settings))
 
     def _build_server_configs(self) -> dict[str, dict[str, Any]]:
         configs: dict[str, dict[str, Any]] = {}

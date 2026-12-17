@@ -1592,7 +1592,10 @@ class Settings(BaseSettings):
         )
 
     def github_app_configured(self) -> bool:
-        """Whether the GitHub App token provider has everything it needs."""
+        """Whether the deployment-only App (``GITHUB_APP_*``, KMS-signed, one
+        installation) is complete. The running app asks the GitHub integration
+        instead (``github_app.github_app_tokens(settings).tokens_configured()``),
+        which also covers an App saved in the UI."""
         return bool(
             self.github_app_id and self.github_app_installation_id and self.github_app_kms_key_version
         )

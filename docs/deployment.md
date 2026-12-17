@@ -121,13 +121,18 @@ unsetting its flag.
    presented for that run step (no downgrade). Turn
    `AGENT_CALLBACK_GRANT_REQUIRED=true` on once no `callback_audit` line shows
    `run_id-only` any more.
-6. **GitHub through a GitHub App** (`GITHUB_APP_ID`,
-   `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION`; MCP integration
-   with `"auth": "github_app"`). The App's private key lives in Cloud KMS
-   (import it as `RSA_SIGN_PKCS1_2048_SHA256`); the backend has KMS sign the App
-   JWT and exchanges it for a one-hour installation token, optionally narrowed
-   to the step's `github_repositories` (`owner/name` or `name`, within the
-   installation's owner). Three consumers:
+6. **GitHub through a GitHub App** (MCP integration with
+   `"auth": "github_app"`). The App is the [GitHub integration](github.md)'s
+   effective one: created in the UI (one-click manifest flow; private key
+   stored KMS-encrypted) or set by the deployment (`GITHUB_APP_ID`,
+   `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_KMS_KEY_VERSION` with the key in
+   Cloud KMS, imported as `RSA_SIGN_PKCS1_2048_SHA256`); UI settings win. The
+   backend signs the App JWT (KMS, or the stored key) and exchanges it for a
+   one-hour installation token, optionally narrowed to the step's
+   `github_repositories` (`owner/name` or `name`). The installation is the
+   connected one on the repositories' owner, else `GITHUB_APP_INSTALLATION_ID`
+   (deployment App only), else the only connected one (see
+   [GitHub](github.md)). Three consumers:
    - agents reach a `github_app` MCP server only through the broker, which
      holds the token;
    - the backend's own MCP client (workflow LLM steps) sends a current token on
@@ -147,8 +152,8 @@ unsetting its flag.
 
      The token is not refreshed: agent steps have no wall-clock limit, so a
      step that runs longer than an hour loses git / `gh` access through it
-     and must be split. Without the `GITHUB_APP_*` settings, or if GitHub
-     refuses the mint, the variable is left unset with a warning and the step
+     and must be split. Without a usable App (none configured, or no
+     installation to mint in), or if GitHub refuses the mint, the variable is left unset with a warning and the step
      still runs. Step-level `env_vars` do not accept `github_app` — workflow
      authors cannot mint App tokens; operators grant them through
      `AGENT_TOOLS`.

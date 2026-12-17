@@ -7,10 +7,24 @@ organizations can install the App; nobody copies a token or sets up a webhook
 by hand. Routing rules (Administration → GitHub → Routing rules) decide what an
 event does: start a carrier workflow, or the built-in **auto-merge**.
 
-It is the same App carrier may already use for the GitHub MCP server and
-`{"github_app": true}` agent tokens (`GITHUB_APP_ID`,
-`GITHUB_APP_KMS_KEY_VERSION`; *GitHub through a GitHub App* in [Deployment](deployment.md)):
-`app.infrastructure.integrations.github_app` mints the tokens for both.
+It is also the App behind the GitHub MCP server (`"auth": "github_app"`, via
+the credential broker and the backend's MCP client) and `{"github_app": true}`
+agent tokens (*GitHub through a GitHub App* in [Deployment](deployment.md)).
+All of them use the integration's **effective** App: the one saved here (also
+when created with the one-click flow below, key KMS-encrypted) or else the
+deployment's `GITHUB_APP_*`. No `GITHUB_APP_*` env is needed for them. The
+installation a token is minted in:
+
+- the connected installation on the account that owns the step's
+  `github_repositories` (`owner/name`; all must have one owner, else the mint
+  fails with a clear error);
+- else `GITHUB_APP_INSTALLATION_ID`, for a deployment-configured App only;
+- else, when the step names no repositories, the only connected installation
+  (with several connected, name the repositories).
+
+Tokens are minted only for installations connected here and not suspended
+(the deployment's `GITHUB_APP_INSTALLATION_ID` is trusted as configured).
+Saving or removing the App here takes effect within a minute.
 
 ## Create the GitHub App: one click (default)
 
