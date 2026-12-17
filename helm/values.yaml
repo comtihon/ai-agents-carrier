@@ -2,7 +2,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/comtihon/ai-agents-carrier
-  tag: v1.2.261
+  tag: v1.2.262
   pullPolicy: IfNotPresent
 
 serviceAccount:
