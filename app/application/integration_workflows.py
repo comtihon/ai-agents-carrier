@@ -225,6 +225,7 @@ _BUILTIN_STEP_TYPES: tuple[tuple[str, str, bool], ...] = (
     ("execute", "Execute", False),
     ("workflow", "Sub-workflow", False),
     ("sentry", "Sentry", False),
+    ("github", "GitHub", False),
     ("http_call", "HTTP call", False),
     ("pubsub_publish", "Pub/Sub publish", False),
     ("data_source", "Data source", False),
@@ -238,7 +239,7 @@ _BUILTIN_STEP_TYPES: tuple[tuple[str, str, bool], ...] = (
     ("slack", "Slack", False),
     ("switch", "Switch", False),
 )
-_BUILTIN_INTEGRATION = {"sentry_trigger": "sentry", "sentry": "sentry", "github_trigger": "github"}
+_BUILTIN_INTEGRATION = {"sentry_trigger": "sentry", "sentry": "sentry", "github_trigger": "github", "github": "github"}
 
 
 async def step_catalogue(container: Any) -> list[dict[str, Any]]:
