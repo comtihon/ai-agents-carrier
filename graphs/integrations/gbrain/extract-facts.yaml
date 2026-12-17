@@ -1,9 +1,10 @@
 # gbrain default workflow (integration pack). Seeded disabled.
 default_key: extract-facts
-pack_version: "1"
+pack_version: "2"
 name: "gbrain: extract and absorb facts"
 description: >-
-  Reconciles the facts index from the pages' Facts fences and consolidates
+  Absorbs queued facts work (what gbrain's facts-absorb minion jobs did),
+  reconciles the facts index from the pages' Facts fences and consolidates
   clustered facts into takes, when gbrain reports pending facts and every two
   hours.
 use_meta_llm: false
@@ -20,6 +21,13 @@ steps:
     types: [facts_pending]
     poll_interval_s: 300
     output_key: gbrain_event
+    next: facts_drain
+  - id: facts_drain
+    type: gbrain_maintenance
+    phase: facts_drain
+    max_usd_per_batch: 0.25
+    max_usd: 1.0
+    max_batches: 20
     next: extract_facts
   - id: extract_facts
     type: gbrain_maintenance

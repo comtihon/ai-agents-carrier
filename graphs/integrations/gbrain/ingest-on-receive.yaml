@@ -1,0 +1,37 @@
+# gbrain default workflow (integration pack). Seeded disabled; edit freely —
+# "Recreate default workflows" resets it to this file, a duplicate is yours.
+default_key: ingest-on-receive
+pack_version: "2"
+name: "gbrain: write received ingest captures"
+description: >-
+  Writes the bodies gbrain received on POST /ingest as pages (gbrain's
+  ingest_capture minion jobs), as soon as gbrain reports them and hourly as a
+  fallback, then embeds the new pages.
+use_meta_llm: false
+steps:
+  - id: hourly
+    type: cron
+    schedule: "40 * * * *"
+    timezone: UTC
+    misfire: skip
+    max_pending: 1
+    next: ingest_received
+  - id: ingest_received
+    type: gbrain_events
+    types: [ingest_received]
+    poll_interval_s: 60
+    output_key: gbrain_event
+    next: ingest
+  - id: ingest
+    type: gbrain_maintenance
+    phase: ingest
+    max_items: 50
+    max_batches: 20
+    next: embed
+  - id: embed
+    type: gbrain_maintenance
+    phase: embed
+    max_usd_per_batch: 0.25
+    max_usd: 1.0
+    max_batches: 20
+    next: END
