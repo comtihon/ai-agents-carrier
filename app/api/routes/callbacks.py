@@ -94,7 +94,7 @@ async def _do_approve(
             raise HTTPException(status_code=404, detail="Run not found")
         raise HTTPException(status_code=409, detail=f"Run is not awaiting approval (status: {existing.status})")
 
-    runner = container.live_runners.get(run_id) or container.yaml_graph_registry.get(run.graph_id)
+    runner = container.runner_for_run(run)
     if runner is None:
         raise HTTPException(status_code=404, detail=f"Runner for workflow '{run.graph_id}' not found")
 
@@ -141,7 +141,7 @@ async def _do_reject(
             raise HTTPException(status_code=404, detail="Run not found")
         raise HTTPException(status_code=409, detail=f"Run is not awaiting approval (status: {existing.status})")
 
-    runner = container.live_runners.get(run_id) or container.yaml_graph_registry.get(run.graph_id)
+    runner = container.runner_for_run(run)
     if runner is None:
         raise HTTPException(status_code=404, detail=f"Runner for workflow '{run.graph_id}' not found")
 
@@ -516,7 +516,7 @@ async def slack_events(
         return JSONResponse({})
 
     # Get question count from the interrupt payload
-    runner = container.live_runners.get(run.id) or container.yaml_graph_registry.get(run.graph_id)
+    runner = container.runner_for_run(run)
     n_questions = 1
     if runner:
         try:

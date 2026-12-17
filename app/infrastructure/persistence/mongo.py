@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
@@ -9,6 +9,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.core.config import Settings
+from app.domain.exceptions import StaleRunWriteError
 from app.domain.models.graph_run import GraphRun
 from app.infrastructure.net.secret_mask import mask_secrets
 
@@ -38,6 +39,37 @@ _LIST_PROJECTION = {
 
 INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent")
 
+# Changed only by the ownership operations below. A full-run write leaves
+# them as they are in Mongo, so a heartbeat is never undone by a writer
+# holding an older copy of the run.
+OWNERSHIP_FIELDS = ("owner_id", "epoch", "lease_expires_at", "heartbeat_at")
+
+
+def _epoch_filter(epoch: int) -> Any:
+    """Match *epoch*; 0 also matches runs written before epochs existed."""
+    return epoch if epoch else {"$in": [0, None]}
+
+
+@dataclass(frozen=True)
+class OwnershipToken:
+    """Who holds a run and at which epoch, as an ownership operation left it."""
+
+    run_id: str
+    owner_id: str | None
+    epoch: int
+    lease_expires_at: datetime | None
+
+
+@dataclass(frozen=True)
+class OwnershipState:
+    """The ownership fields and status of a run, read without the run itself."""
+
+    run_id: str
+    status: str
+    owner_id: str | None
+    epoch: int
+    lease_expires_at: datetime | None
+
 
 @dataclass(frozen=True)
 class RecoveryCandidate:
@@ -48,6 +80,27 @@ class RecoveryCandidate:
     status: str
     kind: str = "workflow"
     recovery_attempts: int = 0
+    parent_run_id: str | None = None
+
+
+def _candidate(d: dict[str, Any]) -> RecoveryCandidate:
+    return RecoveryCandidate(
+        id=d["_id"],
+        graph_id=d.get("graph_id", ""),
+        status=d.get("status", ""),
+        kind=d.get("kind", "workflow"),
+        recovery_attempts=int(d.get("recovery_attempts") or 0),
+        parent_run_id=d.get("parent_run_id"),
+    )
+
+
+_CANDIDATE_PROJECTION = {
+    "_id": 1, "graph_id": 1, "status": 1, "kind": 1, "recovery_attempts": 1, "parent_run_id": 1,
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class MongoGraphRunRepository:
@@ -73,6 +126,15 @@ class MongoGraphRunRepository:
             unique=True,
             partialFilterExpression={"trigger_message_id": {"$type": "string"}},
         )
+        # The takeover sweeper looks for running runs whose lease ran out.
+        await self._collection.create_index(
+            [("status", 1), ("lease_expires_at", 1)], name="status_lease",
+        )
+        # Dynamic job attempts are closed with their parent.
+        await self._collection.create_index(
+            [("parent_run_id", 1)], name="parent_run",
+            partialFilterExpression={"parent_run_id": {"$type": "string"}},
+        )
 
     async def create(self, run: GraphRun) -> None:
         """Insert a new run.
@@ -89,8 +151,202 @@ class MongoGraphRunRepository:
             raise
 
     async def update(self, run: GraphRun) -> None:
+        """Write the whole run, fenced on the epoch it was loaded at.
+
+        Raises ``StaleRunWriteError`` when the run changed hands since (taken
+        over by another replica, or terminated): the caller holds an outdated
+        copy and, if it was executing the run, must stop. The ownership fields
+        are not written (see ``OWNERSHIP_FIELDS``). A run that is not stored
+        yet is inserted, as the unconditional upsert used to.
+        """
         run.touch()
-        await self._collection.replace_one({"_id": run.id}, self._to_doc(run), upsert=True)
+        doc = self._to_doc(run)
+        doc.pop("_id")
+        for name in OWNERSHIP_FIELDS:
+            doc.pop(name, None)
+        result = await self._collection.update_one(
+            {"_id": run.id, "epoch": _epoch_filter(run.epoch)}, {"$set": doc},
+        )
+        if result.matched_count:
+            return
+        current = await self._collection.find_one({"_id": run.id}, {"epoch": 1})
+        if current is None:
+            try:
+                await self._collection.insert_one(self._to_doc(run))
+                return
+            except DuplicateKeyError:
+                current = await self._collection.find_one({"_id": run.id}, {"epoch": 1}) or {}
+        raise StaleRunWriteError(run.id, run.epoch, (current or {}).get("epoch"))
+
+    # ── ownership (app.application.run_ownership) ───────────────────────────
+
+    async def acquire_ownership(
+        self, run_id: str, owner_id: str, epoch: int, ttl_s: float, *, force: bool = False,
+    ) -> OwnershipToken | None:
+        """Become the run's owner, bumping its epoch; None when that is not possible.
+
+        Possible when the run is still incomplete, still at *epoch* (the copy
+        the caller holds is current), and nobody else holds a live lease on it.
+        *force* (terminate) skips the epoch and lease checks: whoever held the
+        run loses it, and its next write or heartbeat fails.
+        """
+        now = _utcnow()
+        query: dict[str, Any] = {"_id": run_id, "status": {"$in": list(INCOMPLETE_STATUSES)}}
+        if not force:
+            query["epoch"] = _epoch_filter(epoch)
+            query["$or"] = [
+                {"owner_id": None},
+                {"owner_id": owner_id},
+                {"lease_expires_at": {"$lt": now}},
+            ]
+        doc = await self._collection.find_one_and_update(
+            query,
+            {
+                "$inc": {"epoch": 1},
+                "$set": {
+                    "owner_id": owner_id,
+                    "lease_expires_at": now + timedelta(seconds=ttl_s),
+                    "heartbeat_at": now,
+                },
+            },
+            projection={"owner_id": 1, "epoch": 1, "lease_expires_at": 1},
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc is None:
+            return None
+        return OwnershipToken(run_id, doc.get("owner_id"), int(doc.get("epoch") or 0), doc.get("lease_expires_at"))
+
+    async def renew_ownership(self, run_id: str, owner_id: str, epoch: int, ttl_s: float) -> bool:
+        """Heartbeat: push the lease forward; False when the run is no longer ours."""
+        now = _utcnow()
+        result = await self._collection.update_one(
+            {"_id": run_id, "owner_id": owner_id, "epoch": epoch},
+            {"$set": {"lease_expires_at": now + timedelta(seconds=ttl_s), "heartbeat_at": now}},
+        )
+        return result.matched_count == 1
+
+    async def release_ownership(self, run_id: str, owner_id: str, epoch: int, *, expire_only: bool = False) -> bool:
+        """Let go of the run.
+
+        Normally the owner is cleared: the run paused or finished, and the next
+        resume (on any replica) claims it afresh. *expire_only* keeps the owner
+        but ends the lease now, so a peer's takeover sweeper claims the run on
+        its next pass (shutdown, hand-over).
+        """
+        if expire_only:
+            update: dict[str, Any] = {"$set": {"lease_expires_at": _utcnow() - timedelta(seconds=1)}}
+        else:
+            update = {"$set": {"owner_id": None, "lease_expires_at": None}}
+        result = await self._collection.update_one(
+            {"_id": run_id, "owner_id": owner_id, "epoch": epoch}, update,
+        )
+        return result.matched_count == 1
+
+    async def get_ownership(self, run_id: str) -> OwnershipState | None:
+        doc = await self._collection.find_one(
+            {"_id": run_id}, {"status": 1, "owner_id": 1, "epoch": 1, "lease_expires_at": 1},
+        )
+        if doc is None:
+            return None
+        return OwnershipState(
+            run_id, doc.get("status", ""), doc.get("owner_id"), int(doc.get("epoch") or 0),
+            doc.get("lease_expires_at"),
+        )
+
+    @staticmethod
+    def _takeover_query(now: datetime, unowned_grace_s: float) -> dict[str, Any]:
+        """Running workflow runs nobody executes any more.
+
+        A lease that ran out, or (runs written before ownership existed, and a
+        resume that set ``running`` but never got to claim the run) no lease
+        at all and no write for *unowned_grace_s*. Job attempts are closed
+        with their parent, never taken over on their own.
+        """
+        return {
+            "status": "running",
+            "kind": {"$ne": "job"},
+            "$or": [
+                {"lease_expires_at": {"$lt": now}},
+                {
+                    "lease_expires_at": None,
+                    "updated_at": {"$lt": now - timedelta(seconds=unowned_grace_s)},
+                },
+            ],
+        }
+
+    async def list_takeover_candidates(self, unowned_grace_s: float, limit: int = 20) -> list[RecoveryCandidate]:
+        cursor = self._collection.find(
+            self._takeover_query(_utcnow(), unowned_grace_s), _CANDIDATE_PROJECTION,
+        ).sort("updated_at", 1).limit(limit)
+        return [_candidate(d) for d in await cursor.to_list(length=None)]
+
+    async def claim_for_takeover(
+        self, run_id: str, owner_id: str, ttl_s: float, unowned_grace_s: float,
+    ) -> GraphRun | None:
+        """Take over an abandoned running run, and count the recovery.
+
+        One atomic step: the run must still be abandoned (see
+        ``_takeover_query``), its epoch goes up (fencing out the previous
+        owner should it still be alive), this process becomes the owner, and
+        ``recovery_attempts`` goes up for the crash-loop guard. Returns the
+        run in full, None when another replica got there first.
+        """
+        now = _utcnow()
+        query = {"_id": run_id, **self._takeover_query(now, unowned_grace_s)}
+        doc = await self._collection.find_one_and_update(
+            query,
+            {
+                "$inc": {"epoch": 1, "recovery_attempts": 1},
+                "$set": {
+                    "owner_id": owner_id,
+                    "lease_expires_at": now + timedelta(seconds=ttl_s),
+                    "heartbeat_at": now,
+                    "last_recovery_at": now,
+                },
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._from_doc(doc) if doc else None
+
+    async def list_open_job_runs(self, parent_run_id: str | None = None, limit: int = 200) -> list[RecoveryCandidate]:
+        """Incomplete dynamic job attempts (of one parent, or all)."""
+        query: dict[str, Any] = {"kind": "job", "status": {"$in": list(INCOMPLETE_STATUSES)}}
+        if parent_run_id is not None:
+            query["parent_run_id"] = parent_run_id
+        cursor = self._collection.find(query, _CANDIDATE_PROJECTION).limit(limit)
+        return [_candidate(d) for d in await cursor.to_list(length=None)]
+
+    async def get_status(self, run_id: str) -> str | None:
+        doc = await self._collection.find_one({"_id": run_id}, {"status": 1})
+        return doc.get("status") if doc else None
+
+    async def close_job_run(self, run_id: str, error: str) -> bool:
+        """Cancel an incomplete job attempt and fence out whoever ran it."""
+        result = await self._collection.update_one(
+            {"_id": run_id, "status": {"$in": list(INCOMPLETE_STATUSES)}},
+            {
+                "$inc": {"epoch": 1},
+                "$set": {
+                    "status": "cancelled",
+                    "state.error": mask_secrets(error),
+                    "owner_id": None,
+                    "lease_expires_at": None,
+                    "agent_url": None,
+                    "updated_at": _utcnow(),
+                },
+            },
+        )
+        return result.modified_count == 1
+
+    async def count_incomplete_by_trigger_prefix(self, graph_id: str, prefix: str) -> int:
+        """Incomplete runs of *graph_id* whose trigger_message_id starts with *prefix*."""
+        import re
+
+        return await self._collection.count_documents({
+            "graph_id": graph_id,
+            "trigger_message_id": {"$regex": "^" + re.escape(prefix)},
+            "status": {"$in": list(INCOMPLETE_STATUSES)},
+        })
 
     async def get(self, run_id: str) -> GraphRun | None:
         doc = await self._collection.find_one({"_id": run_id})
@@ -126,7 +382,7 @@ class MongoGraphRunRepository:
         docs = await cursor.to_list(length=None)
         return [self._from_doc(doc) for doc in docs]
 
-    async def list_recovery_candidates(self) -> list[RecoveryCandidate]:
+    async def list_recovery_candidates(self, statuses: tuple[str, ...] = INCOMPLETE_STATUSES) -> list[RecoveryCandidate]:
         """Incomplete runs, projected down to what startup recovery decides on.
 
         Startup used to load every incomplete run in full at once; one of them
@@ -134,20 +390,10 @@ class MongoGraphRunRepository:
         list, decides per run, and loads a single full document at a time.
         """
         cursor = self._collection.find(
-            {"status": {"$in": list(INCOMPLETE_STATUSES)}},
-            {"_id": 1, "graph_id": 1, "status": 1, "kind": 1, "recovery_attempts": 1},
+            {"status": {"$in": list(statuses)}}, _CANDIDATE_PROJECTION,
         ).sort("created_at", 1)
         docs = await cursor.to_list(length=None)
-        return [
-            RecoveryCandidate(
-                id=d["_id"],
-                graph_id=d.get("graph_id", ""),
-                status=d.get("status", ""),
-                kind=d.get("kind", "workflow"),
-                recovery_attempts=int(d.get("recovery_attempts") or 0),
-            )
-            for d in docs
-        ]
+        return [_candidate(d) for d in docs]
 
     async def begin_recovery(self, run_id: str) -> GraphRun | None:
         """Record a startup recovery attempt, then return the run in full.
@@ -175,16 +421,23 @@ class MongoGraphRunRepository:
         """Mark an incomplete run failed without loading or rewriting it.
 
         Used for runs too dangerous to load and resume. Returns True when the
-        run was still incomplete and is now failed.
+        run was still incomplete and is now failed. The epoch goes up and the
+        owner is cleared, so a replica still executing the run stops at its
+        next write.
         """
         result = await self._collection.update_one(
             {"_id": run_id, "status": {"$in": list(INCOMPLETE_STATUSES)}},
-            {"$set": {
-                "status": "failed",
-                "state.error": mask_secrets(error),
-                "agent_url": None,
-                "updated_at": datetime.now(timezone.utc),
-            }},
+            {
+                "$inc": {"epoch": 1},
+                "$set": {
+                    "status": "failed",
+                    "state.error": mask_secrets(error),
+                    "agent_url": None,
+                    "owner_id": None,
+                    "lease_expires_at": None,
+                    "updated_at": datetime.now(timezone.utc),
+                },
+            },
         )
         return result.modified_count == 1
 
@@ -272,11 +525,24 @@ class MongoGraphRunRepository:
     async def delete(self, run_id: str) -> None:
         await self._collection.delete_one({"_id": run_id})
 
-    async def set_dynamic(self, run_id: str, step_id: str, data: dict[str, Any]) -> None:
-        """Write one dynamic step's DAG without touching the rest of the run."""
-        await self._collection.update_one(
-            {"_id": run_id}, {"$set": {f"dynamic.{step_id}": mask_secrets(data)}}
+    async def set_dynamic(
+        self, run_id: str, step_id: str, data: dict[str, Any], epoch: int | None = None,
+    ) -> None:
+        """Write one dynamic step's DAG without touching the rest of the run.
+
+        With *epoch*, fenced like ``update``: ``StaleRunWriteError`` when the
+        run changed hands since.
+        """
+        query: dict[str, Any] = {"_id": run_id}
+        if epoch is not None:
+            query["epoch"] = _epoch_filter(epoch)
+        result = await self._collection.update_one(
+            query, {"$set": {f"dynamic.{step_id}": mask_secrets(data)}}
         )
+        if epoch is not None and not result.matched_count:
+            current = await self._collection.find_one({"_id": run_id}, {"epoch": 1})
+            if current is not None:
+                raise StaleRunWriteError(run_id, epoch, current.get("epoch"))
 
     async def list_children(self, parent_run_id: str) -> list[GraphRun]:
         """Dynamic job attempts spawned by *parent_run_id* (summary projection)."""

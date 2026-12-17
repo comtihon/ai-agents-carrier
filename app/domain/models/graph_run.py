@@ -67,6 +67,18 @@ class GraphRun(BaseModel):
     # start the same run twice.
     trigger_message_id: str | None = None
     last_recovery_at: datetime | None = None
+    # Distributed run ownership (app.application.run_ownership). The replica
+    # executing the run holds a lease on it: owner_id names that process,
+    # lease_expires_at is pushed forward by its heartbeat. epoch goes up on
+    # every change of hands (claim, takeover, terminate) and is the fencing
+    # token: run writes match the owner_id/epoch the writer loaded, so a
+    # replica that lost the run cannot write over its new owner. A paused or
+    # finished run has no owner. Only ownership operations change these four
+    # fields; a full-run write leaves them as they are in Mongo.
+    owner_id: str | None = None
+    epoch: int = 0
+    lease_expires_at: datetime | None = None
+    heartbeat_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

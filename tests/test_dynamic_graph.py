@@ -34,7 +34,7 @@ class _Repo:
         r = self.runs.get(run_id)
         return r.model_copy(deep=True) if r else None
 
-    async def set_dynamic(self, run_id: str, step_id: str, data: dict) -> None:
+    async def set_dynamic(self, run_id: str, step_id: str, data: dict, epoch: int | None = None) -> None:
         r = self.runs[run_id]
         r.dynamic = {**r.dynamic, step_id: data}
 

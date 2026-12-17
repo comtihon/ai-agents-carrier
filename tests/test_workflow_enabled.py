@@ -309,8 +309,17 @@ class TestTriggerDispatchIsRefused:
     async def test_cron_trigger_starts_no_run(self) -> None:
         defn = _defn(enabled=False)
         container = _container(YamlGraphRegistry({}), workflow_backend=_backend_stub(defn))
-        job = container._make_cron_job("wf-off", "scheduled at {now}")
-        await job()
+        from datetime import datetime, timezone
+
+        from app.application.schedules import ScheduleFire, ScheduleSkip
+
+        fire = ScheduleFire(
+            schedule_id="cron:wf-off:trigger", fire_at=datetime(2026, 1, 1, 9, tzinfo=timezone.utc),
+            attempt=1, workflow_id="wf-off", step_id="trigger",
+            payload={"request_template": "scheduled at {now}"}, max_pending=0,
+        )
+        with pytest.raises(ScheduleSkip, match="disabled"):
+            await container._fire_cron(fire)
         container.run_repository.create.assert_not_awaited()
 
 

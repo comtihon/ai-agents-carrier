@@ -590,6 +590,10 @@ def _container(**settings_kw) -> ApplicationContainer:
     )
 
 
+def _schedules_running(container: ApplicationContainer) -> bool:
+    return container.schedules is not None and container.schedules.running
+
+
 async def test_container_defers_schedulers_and_recovery_until_it_holds_the_generation():
     container = _container(
         INSTANCE_TAKEOVER_ENABLED=True, INSTANCE_TAKEOVER_CLAIM_DELAY_S=0, INSTANCE_TAKEOVER_POLL_S=0.5,
@@ -610,7 +614,7 @@ async def test_container_defers_schedulers_and_recovery_until_it_holds_the_gener
                 break
             await asyncio.sleep(0.1)
         assert container.instance_takeover.state == "waiting"
-        assert not container.cron_scheduler._scheduler.running
+        assert not _schedules_running(container)
         assert container._recover_task is None
         container.run_repository.list_recovery_candidates.assert_not_awaited()
 
@@ -620,7 +624,7 @@ async def test_container_defers_schedulers_and_recovery_until_it_holds_the_gener
                 break
             await asyncio.sleep(0.1)
         assert container.instance_takeover.state == "active"
-        assert container.cron_scheduler._scheduler.running
+        assert _schedules_running(container)
         await container._recover_task
         container.run_repository.list_recovery_candidates.assert_awaited_once()
     finally:
@@ -645,7 +649,7 @@ async def test_container_falls_back_when_the_takeover_task_dies(monkeypatch, cap
             if container._recover_task is not None:
                 break
             await asyncio.sleep(0.01)
-        assert container.cron_scheduler._scheduler.running
+        assert _schedules_running(container)
         assert container._recover_task is not None
         await container._recover_task
         container.run_repository.list_recovery_candidates.assert_awaited_once()
@@ -666,7 +670,7 @@ async def test_container_does_not_fall_back_after_a_yield(caplog):
     task = asyncio.create_task(done())
     await task
     container._on_takeover_task_done(task)
-    assert container._recover_task is None and not container.cron_scheduler._scheduler.running
+    assert container._recover_task is None and not _schedules_running(container)
     assert not caplog.records
 
 
@@ -676,14 +680,13 @@ async def test_container_yield_stops_work_and_hands_runs_over(monkeypatch):
     monkeypatch.setattr("app.application.runners._hub", hub)
     ws = _FakeWs()
     await hub.attach(RunnerSession("r1", ws))
-    container.cron_scheduler.start()
+    container._build_schedules()
+    container.schedules.start()
     container.live_runners["run-1"] = MagicMock()
     container.run_repository.reset_recovery_attempts = AsyncMock()
 
     await container._on_takeover_yield()
-    await asyncio.sleep(0)  # AsyncIOScheduler stops on the next loop turn
-
-    assert not container.cron_scheduler._scheduler.running
+    assert not _schedules_running(container)
     assert hub.retired and ws.closed_with == CLOSE_SUPERSEDED
     container.run_repository.reset_recovery_attempts.assert_awaited_once_with("run-1")
 
