@@ -283,6 +283,11 @@ _SYSTEM_ONLY_ALIASES = {
     "GBRAIN_API_KEY",
     # Per-team gbrain settings, API keys included (see Settings.gbrain_teams).
     "GBRAIN_TEAMS",
+    # carrier's executor client at gbrain (client_credentials) and the secret
+    # gbrain signs its wake pushes with: either one lets its holder run gbrain
+    # maintenance or forge wake-ups.
+    "GBRAIN_CLIENT_SECRET",
+    "GBRAIN_WAKE_SECRET",
     # Sentry integration credentials. Steps reach Sentry only through the
     # built-in `sentry` step / trigger; the token can resolve and reassign
     # every issue of the organisation, the client secret forges webhooks.
@@ -343,6 +348,8 @@ _SECRET_FIELDS: dict[str, str] = {
     "mcp_datasources_api_key": "MCP_DATASOURCES_API_KEY",
     "datasource_grant_signing_key": "DATASOURCE_GRANT_SIGNING_KEY",
     "gbrain_api_key": "GBRAIN_API_KEY",
+    "gbrain_client_secret": "GBRAIN_CLIENT_SECRET",
+    "gbrain_wake_secret": "GBRAIN_WAKE_SECRET",
     "sentry_auth_token": "SENTRY_AUTH_TOKEN",
     "sentry_client_secret": "SENTRY_CLIENT_SECRET",
     "github_app_private_key": "GITHUB_APP_PRIVATE_KEY",
@@ -377,6 +384,11 @@ def normalize_brain_write_prefix(prefix: Any) -> str | None:
     if len(parts) < 2:
         return None
     return "/".join(parts) + "/"
+
+
+def prefix_allowed(prefix: str, allowed: Any) -> bool:
+    """Whether normalized *prefix* is, or lies inside, an allowlisted prefix."""
+    return any(prefix.startswith(a) for a in (allowed or []) if isinstance(a, str) and a)
 
 
 class Settings(BaseSettings):
@@ -1097,6 +1109,33 @@ class Settings(BaseSettings):
     # needs no new secret.
     brain_grant_signing_key: str | None = Field(default=None, alias="BRAIN_GRANT_SIGNING_KEY")
     brain_grant_ttl_seconds: int = Field(default=86400, alias="BRAIN_GRANT_TTL_SECONDS")
+    # carrier as gbrain's executor (docs/gbrain.md "Executor mode").
+    # OAuth client_credentials for the brain above, instead of GBRAIN_API_KEY:
+    # active when GBRAIN_TOKEN_URL and GBRAIN_CLIENT_ID are set. The client is
+    # created in gbrain with grant profile "executor". Tokens are cached until
+    # shortly before they expire.
+    gbrain_token_url: str | None = Field(default=None, alias="GBRAIN_TOKEN_URL")
+    gbrain_client_id: str | None = Field(default=None, alias="GBRAIN_CLIENT_ID")
+    # Never forwarded to agents (see _SYSTEM_ONLY_ALIASES).
+    gbrain_client_secret: str | None = Field(default=None, alias="GBRAIN_CLIENT_SECRET")
+    # Space-separated scopes asked for; "" lets the token endpoint decide.
+    gbrain_token_scope: str = Field(default="", alias="GBRAIN_TOKEN_SCOPE")
+    # "client_secret_basic" (HTTP Basic) or "client_secret_post".
+    gbrain_token_auth_method: str = Field(default="client_secret_basic", alias="GBRAIN_TOKEN_AUTH_METHOD")
+    # Shared secret of gbrain's wake push (POST /api/v1/integrations/gbrain/wake,
+    # HMAC-SHA256 over "ts.nonce.body"). Unset: wake pushes are refused and
+    # gbrain_events triggers only poll.
+    gbrain_wake_secret: str | None = Field(default=None, alias="GBRAIN_WAKE_SECRET")
+    # Operations a `gbrain_call` step may call. Comma-separated; empty = the
+    # default list (app.infrastructure.brain.executor.DEFAULT_CALL_OPERATIONS:
+    # the executor contract's operations plus read-only ones).
+    gbrain_call_operations: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="GBRAIN_CALL_OPERATIONS"
+    )
+    # Integration workflow packs (docs/integration-packs.md): one folder per
+    # integration with its default workflows. The image ships them outside
+    # GRAPH_DEFINITIONS_PATH, which a ConfigMap may replace.
+    integration_packs_path: str = Field(default="graphs/integrations", alias="INTEGRATION_PACKS_PATH")
 
     # --- Sentry integration (app.infrastructure.sentry) ---
     # Configured either here (env / Helm / Secret Manager through SECRET_REFS)
@@ -1238,6 +1277,8 @@ class Settings(BaseSettings):
         "management_mcp_api_key",
         "datasource_grant_signing_key",
         "gbrain_api_key",
+        "gbrain_client_secret",
+        "gbrain_wake_secret",
         "brain_grant_signing_key",
         "callback_grant_signing_key",
         "sentry_auth_token",
@@ -1317,6 +1358,14 @@ class Settings(BaseSettings):
             str(k): ([v] if isinstance(v, str) else [str(h) for h in v])
             for k, v in value.items()
         }
+
+    @field_validator("gbrain_call_operations", mode="before")
+    @classmethod
+    def _parse_call_operations(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        items = value.split(",") if isinstance(value, str) else list(value)
+        return [str(i).strip() for i in items if str(i).strip()]
 
     @field_validator("gbrain_write_prefixes_allowed", mode="before")
     @classmethod

@@ -64,6 +64,11 @@ class YamlGraphRegistry:
                 "owner_id": getattr(runner, "owner_id", None),
                 "owner_name": getattr(runner, "owner_name", None),
                 "team_id": getattr(runner, "team_id", None),
+                # Integration workflows are listed only to integration admins
+                # (app.application.visibility).
+                "integration": getattr(runner, "integration", None),
+                "managed_by": getattr(runner, "managed_by", None),
+                "default_key": getattr(runner, "default_key", None),
                 "grants": [g.model_dump(mode="json") for g in getattr(runner, "grants", None) or []],
                 "steps": [
                     {
@@ -84,6 +89,9 @@ def _copy_ownership(runner: YamlGraphRunner, definition: WorkflowDefinition) -> 
     runner.owner_name = definition.owner_name
     runner.team_id = definition.team_id
     runner.grants = list(definition.grants)
+    runner.integration = definition.integration
+    runner.managed_by = definition.managed_by
+    runner.default_key = definition.default_key
 
 
 def build_registry_from_definitions(

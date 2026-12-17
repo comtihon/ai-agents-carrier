@@ -1,0 +1,46 @@
+# gbrain default workflow (integration pack). Seeded disabled; edit freely —
+# "Recreate default workflows" resets it to this file, a duplicate is yours.
+default_key: sync-on-change
+pack_version: "1"
+name: "gbrain: sync on change"
+description: >-
+  When gbrain reports a changed source, sync it, then extract links/timeline,
+  absorb facts and embed the new chunks. Replaces the per-source autopilot
+  freshness cycle.
+use_meta_llm: false
+steps:
+  - id: source_changed
+    type: gbrain_events
+    types: [source_changed]
+    poll_interval_s: 60
+    output_key: gbrain_event
+    next: sync
+  - id: sync
+    type: gbrain_maintenance
+    phase: sync
+    source_id: "{gbrain_event.source_id}"
+    max_batches: 50
+    next: extract
+  - id: extract
+    type: gbrain_maintenance
+    phase: extract
+    source_id: "{gbrain_event.source_id}"
+    max_batches: 50
+    next: extract_facts
+  - id: extract_facts
+    type: gbrain_maintenance
+    phase: extract_facts
+    source_id: "{gbrain_event.source_id}"
+    # Facts extraction spends LLM tokens: conservative caps.
+    max_usd_per_batch: 0.25
+    max_usd: 1.0
+    max_batches: 20
+    next: embed
+  - id: embed
+    type: gbrain_maintenance
+    phase: embed
+    source_id: "{gbrain_event.source_id}"
+    max_usd_per_batch: 0.25
+    max_usd: 1.0
+    max_batches: 20
+    next: END

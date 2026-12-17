@@ -56,7 +56,9 @@ from app.infrastructure.integration_settings import (
 logger = logging.getLogger(__name__)
 
 CONFIG_CACHE_SECONDS = 60
-SECRET_FIELDS = ("api_key",)
+SECRET_FIELDS = ("api_key", "wake_secret")
+AUTH_TYPES = ("api_key", "client_credentials")
+TOKEN_AUTH_METHODS = ("client_secret_basic", "client_secret_post")
 DEFAULT_NAMESPACE = "carrier"
 _TOOL_PREFIX = re.compile(r"^[A-Za-z0-9_.-]{0,32}$")
 _NAMESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$")
@@ -74,6 +76,16 @@ class GbrainConfig:
     tool_prefix: str
     write_namespace: str
     timeout_seconds: float
+    # "api_key" (static bearer) or "client_credentials" (OAuth, carrier as
+    # gbrain's executor: see app.infrastructure.brain.oauth).
+    auth_type: str = "api_key"
+    token_url: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    token_scope: str = ""
+    token_auth_method: str = "client_secret_basic"
+    # Shared secret gbrain signs its wake pushes with; "" = wake refused.
+    wake_secret: str = ""
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -119,6 +131,57 @@ def check_namespace(value: Any) -> str:
     if not _NAMESPACE.match(ns):
         raise GbrainConfigError("write namespace: one to four path segments of letters, digits, '_' or '-'")
     return ns
+
+
+def check_auth(raw: Any, allowed_internal: list[str], *, trusted: bool = False) -> dict[str, str]:
+    """The non-secret part of a brain's ``auth`` block, validated.
+
+    ``{type: "api_key"}`` (the default) or ``{type: "client_credentials",
+    token_url, client_id, scope?, auth_method?}``. A UI-entered token URL
+    obeys the same egress rules as the gbrain URL; a deployment's
+    (*trusted*) is taken as given.
+    """
+    if raw is None:
+        return {"type": "api_key"}
+    if not isinstance(raw, dict):
+        raise GbrainConfigError("auth: an object with a type")
+    kind = str(raw.get("type") or "api_key").strip()
+    if kind not in AUTH_TYPES:
+        raise GbrainConfigError(f"auth type: one of {', '.join(AUTH_TYPES)}")
+    if kind == "api_key":
+        return {"type": "api_key"}
+    client_id = str(raw.get("client_id") or "").strip()
+    if not client_id or len(client_id) > 256:
+        raise GbrainConfigError("auth: client_credentials needs a client_id")
+    token_url = str(raw.get("token_url") or "").strip()
+    if trusted:
+        if not token_url.startswith(("https://", "http://")):
+            raise GbrainConfigError("auth: client_credentials needs an http(s) token_url")
+    else:
+        try:
+            token_url = check_gbrain_url(token_url, allowed_internal)
+        except GbrainConfigError as exc:
+            raise GbrainConfigError(f"auth token_url: {exc}") from exc
+    method = str(raw.get("auth_method") or "client_secret_basic").strip()
+    if method not in TOKEN_AUTH_METHODS:
+        raise GbrainConfigError(f"auth method: one of {', '.join(TOKEN_AUTH_METHODS)}")
+    scope = " ".join(str(raw.get("scope") or "").split())
+    if len(scope) > 512:
+        raise GbrainConfigError("auth scope: at most 512 characters")
+    return {"type": kind, "token_url": token_url, "client_id": client_id, "scope": scope, "auth_method": method}
+
+
+def _auth_fields(auth: dict[str, str]) -> dict[str, str]:
+    """:class:`GbrainConfig` keyword arguments of a validated auth block."""
+    if auth.get("type") != "client_credentials":
+        return {"auth_type": "api_key"}
+    return {
+        "auth_type": "client_credentials",
+        "token_url": auth["token_url"],
+        "client_id": auth["client_id"],
+        "token_scope": auth.get("scope", ""),
+        "token_auth_method": auth.get("auth_method", "client_secret_basic"),
+    }
 
 
 def check_timeout(value: Any) -> float:
@@ -187,13 +250,24 @@ class GbrainIntegration:
             return team_env_entry(s, self.team_id, self.team_name)
         if not s.gbrain_configured():
             return None
-        return {
+        entry: dict[str, Any] = {
             "url": (s.gbrain_url or "").strip(),
             "api_key": (s.gbrain_api_key or "").strip(),
             "tool_prefix": s.gbrain_tool_prefix or "",
             "write_namespace": (s.gbrain_write_namespace or DEFAULT_NAMESPACE).strip("/") or DEFAULT_NAMESPACE,
             "timeout_seconds": float(s.gbrain_timeout_seconds),
+            "wake_secret": (getattr(s, "gbrain_wake_secret", None) or "").strip(),
         }
+        token_url = (getattr(s, "gbrain_token_url", None) or "").strip()
+        client_id = (getattr(s, "gbrain_client_id", None) or "").strip()
+        if token_url and client_id:
+            entry.update(_auth_fields(check_auth({
+                "type": "client_credentials", "token_url": token_url, "client_id": client_id,
+                "scope": getattr(s, "gbrain_token_scope", "") or "",
+                "auth_method": getattr(s, "gbrain_token_auth_method", None) or "client_secret_basic",
+            }, [], trusted=True)))
+            entry["client_secret"] = (getattr(s, "gbrain_client_secret", None) or "").strip()
+        return entry
 
     def env_configured(self) -> bool:
         return self._env_entry() is not None
@@ -227,11 +301,23 @@ class GbrainIntegration:
             except GbrainConfigError as exc:
                 raise IntegrationSecretError(f"gbrain: stored URL refused ({exc})") from exc
             api_key = await self._codec.reveal("api_key", doc.get("api_key"), url)
+            try:
+                auth = check_auth(doc.get("auth"), self._allowed_internal())
+            except GbrainConfigError as exc:
+                raise IntegrationSecretError(f"gbrain: stored auth refused ({exc})") from exc
+            extra: dict[str, Any] = _auth_fields(auth)
+            if auth["type"] == "client_credentials":
+                # Bound to the token endpoint: that is where it is sent.
+                extra["client_secret"] = await self._codec.reveal(
+                    "client_secret", doc.get("client_secret"), auth["token_url"],
+                )
             return GbrainConfig(
                 source="ui", url=url, api_key=api_key,
                 tool_prefix=str(doc.get("tool_prefix") or ""),
                 write_namespace=str(doc.get("write_namespace") or DEFAULT_NAMESPACE),
                 timeout_seconds=float(doc.get("timeout_seconds") or 15.0),
+                wake_secret=await self._codec.reveal("wake_secret", doc.get("wake_secret"), url),
+                **extra,
             )
         entry = self._env_entry()
         if entry is not None:
@@ -248,6 +334,16 @@ class GbrainIntegration:
 
     async def configured(self) -> bool:
         return await self.safe_config() is not None
+
+    async def wake_secret(self) -> str:
+        """The shared secret of this brain's wake push, ``""`` when unset."""
+        cfg = await self.safe_config()
+        return cfg.wake_secret if cfg else ""
+
+    @property
+    def brain_id(self) -> str:
+        """``"global"`` or the team id: how gbrain_events and wake name a brain."""
+        return self.team_id or "global"
 
     async def write_namespace(self) -> str:
         cfg = await self.safe_config()
@@ -270,13 +366,24 @@ class GbrainIntegration:
         if self._client_factory is not None:
             return self._client_factory(cfg)
         transport = None
+        token_transport = None
         if cfg.source == "ui":
             from app.infrastructure.net.egress import GuardedTransport
 
             transport = GuardedTransport(self._allowed_internal())
+            token_transport = GuardedTransport(self._allowed_internal())
+        token_source = None
+        if cfg.auth_type == "client_credentials":
+            from app.infrastructure.brain.oauth import ClientCredentialsTokenSource
+
+            token_source = ClientCredentialsTokenSource(
+                cfg.token_url, cfg.client_id, cfg.client_secret, scope=cfg.token_scope,
+                auth_method=cfg.token_auth_method, timeout_seconds=cfg.timeout_seconds,
+                transport=token_transport,
+            )
         return GbrainClient(
-            cfg.url, cfg.api_key or None, tool_prefix=cfg.tool_prefix,
-            timeout_seconds=cfg.timeout_seconds, transport=transport,
+            cfg.url, None if token_source else (cfg.api_key or None), tool_prefix=cfg.tool_prefix,
+            timeout_seconds=cfg.timeout_seconds, transport=transport, token_source=token_source,
         )
 
     async def status(self) -> dict[str, Any]:
@@ -305,12 +412,15 @@ class GbrainIntegration:
         doc = await self._store.load() if self._store is not None else None
         if doc:
             source = "ui"
+            auth_doc = doc.get("auth") if isinstance(doc.get("auth"), dict) else {"type": "api_key"}
             view = {
                 "url": doc.get("url") or "",
                 "tool_prefix": doc.get("tool_prefix") or "",
                 "write_namespace": doc.get("write_namespace") or DEFAULT_NAMESPACE,
                 "timeout_seconds": float(doc.get("timeout_seconds") or 15.0),
                 "api_key": secret_kind(doc.get("api_key")),
+                "auth": _auth_view(auth_doc, secret_kind(doc.get("client_secret"))),
+                "wake_secret": secret_kind(doc.get("wake_secret")),
             }
         elif entry is not None:
             source = "env"
@@ -320,12 +430,22 @@ class GbrainIntegration:
                 "write_namespace": entry["write_namespace"],
                 "timeout_seconds": entry["timeout_seconds"],
                 "api_key": "deployment" if entry["api_key"] else None,
+                "auth": _auth_view(
+                    {
+                        "type": entry.get("auth_type", "api_key"), "token_url": entry.get("token_url", ""),
+                        "client_id": entry.get("client_id", ""), "scope": entry.get("token_scope", ""),
+                        "auth_method": entry.get("token_auth_method", "client_secret_basic"),
+                    },
+                    "deployment" if entry.get("client_secret") else None,
+                ),
+                "wake_secret": "deployment" if entry.get("wake_secret") else None,
             }
         else:
             source = None
             view = {
                 "url": "", "tool_prefix": "", "write_namespace": DEFAULT_NAMESPACE,
                 "timeout_seconds": 15.0, "api_key": None,
+                "auth": _auth_view({"type": "api_key"}, None), "wake_secret": None,
             }
         return {
             "configured": source is not None,
@@ -334,6 +454,9 @@ class GbrainIntegration:
             "editable": self._store is not None,
             **view,
             "api_key_ref": secret_ref_of(doc, "api_key"),
+            "client_secret_ref": secret_ref_of(doc, "client_secret"),
+            "wake_secret_ref": secret_ref_of(doc, "wake_secret"),
+            "brain_id": self.brain_id,
             "kms_available": bool(self.kms_key()),
             "allowed_internal_hosts": self._allowed_internal(),
             # Deployment-only, shown for context.
@@ -387,17 +510,19 @@ class GbrainIntegration:
         host_changed = bool(current) and host_of(url) != host_of(current.get("url"))
         doc.update(keep_or_replace_secrets(
             fields=SECRET_FIELDS, update=update, current=current, host_changed=host_changed,
-            env_secret_set=lambda f: env and bool((entry or {}).get("api_key")),
+            env_secret_set=lambda f: env and bool((entry or {}).get(f)),
         ))
-        change = update.get("api_key")
-        if change is not None:
-            protected = await self._codec.protect("api_key", change, url)
-            if protected:
-                doc["api_key"] = protected
-            else:
-                doc.pop("api_key", None)
-        elif (doc.get("api_key") or {}).get("secret_ref"):
-            check_ref_binding(doc["api_key"]["secret_ref"], url, s)
+        for field in SECRET_FIELDS:
+            change = update.get(field)
+            if change is not None:
+                protected = await self._codec.protect(field, change, url)
+                if protected:
+                    doc[field] = protected
+                else:
+                    doc.pop(field, None)
+            elif (doc.get(field) or {}).get("secret_ref"):
+                check_ref_binding(doc[field]["secret_ref"], url, s)
+        await self._save_auth(doc, update, current, entry)
         doc["updated_by"] = actor
         doc["updated_at"] = dt.datetime.now(dt.timezone.utc)
         await self._store.save(doc)
@@ -406,6 +531,58 @@ class GbrainIntegration:
             "gbrain settings override stored by %s (host=%s%s)", actor or "?", host_of(url),
             f", team={self.team_id}" if self.team_id else "",
         )
+
+    async def _save_auth(
+        self, doc: dict[str, Any], update: dict[str, Any], current: dict[str, Any], entry: dict[str, Any] | None,
+    ) -> None:
+        """Put the validated ``auth`` block and its client secret into *doc*.
+
+        ``update["auth"]``: ``{type, token_url, client_id, scope?, auth_method?,
+        client_secret?: {value}|{secret_ref}}``; left out keeps the stored
+        block. The client secret is bound to the token endpoint's host: a
+        stored ciphertext does not survive a host change, and a first
+        override of a deployment's client_credentials needs it entered again.
+        """
+        raw = update.get("auth")
+        if raw is None:
+            stored = current.get("auth")
+            if stored is None and entry is not None and entry.get("auth_type") == "client_credentials" and not current:
+                raise GbrainConfigError(
+                    "overriding the deployment configuration: enter the auth block too "
+                    "(its client secret is never copied into the stored settings)"
+                )
+            auth = check_auth(stored, self._allowed_internal())
+            if auth["type"] == "client_credentials":
+                doc["auth"] = auth
+                doc["client_secret"] = current.get("client_secret") or {}
+            else:
+                doc["auth"] = {"type": "api_key"}
+            return
+        raw = dict(raw)
+        change = raw.pop("client_secret", None)
+        auth = check_auth(raw, self._allowed_internal())
+        doc["auth"] = auth
+        if auth["type"] != "client_credentials":
+            doc.pop("client_secret", None)
+            return
+        stored_auth = current.get("auth") if isinstance(current.get("auth"), dict) else {}
+        if change is not None:
+            protected = await self._codec.protect("client_secret", change, auth["token_url"])
+            if not protected:
+                raise GbrainConfigError("auth: client_credentials needs a client_secret")
+            doc["client_secret"] = protected
+            return
+        kept = current.get("client_secret") or {}
+        if not kept:
+            raise GbrainConfigError("auth: client_credentials needs a client_secret")
+        if kept.get("secret_enc") and host_of(auth["token_url"]) != host_of(stored_auth.get("token_url")):
+            raise GbrainConfigError(
+                "the token endpoint's host changed: re-enter the client secret "
+                "(its stored ciphertext is bound to the old host)"
+            )
+        if kept.get("secret_ref"):
+            check_ref_binding(kept["secret_ref"], auth["token_url"], self._settings)
+        doc["client_secret"] = kept
 
     async def delete(self) -> None:
         """Remove the UI override: the deployment's settings (if any) apply again."""
@@ -613,13 +790,19 @@ def team_env_entry(settings: Any, team_id: str, team_name: str | None) -> dict[s
         logger.warning("GBRAIN_TEAMS entry for team %s has no url — ignored", team_id)
         return None
     try:
-        return {
+        out: dict[str, Any] = {
             "url": str(raw["url"]).strip(),
             "api_key": str(raw.get("api_key") or "").strip(),
             "tool_prefix": check_tool_prefix(raw.get("tool_prefix", "")),
             "write_namespace": check_namespace(raw.get("write_namespace", DEFAULT_NAMESPACE)),
             "timeout_seconds": check_timeout(raw.get("timeout_seconds", 15.0)),
+            "wake_secret": str(raw.get("wake_secret") or "").strip(),
         }
+        auth = raw.get("auth")
+        if isinstance(auth, dict) and auth.get("type") == "client_credentials":
+            out.update(_auth_fields(check_auth(auth, [], trusted=True)))
+            out["client_secret"] = str(auth.get("client_secret") or "").strip()
+        return out
     except GbrainConfigError as exc:
         logger.warning("GBRAIN_TEAMS entry for team %s is invalid (%s) — ignored", team_id, exc)
         return None
@@ -646,6 +829,20 @@ async def resolve_brain_client(container: Any, team_id: str | None = None) -> An
     if isinstance(integ, GbrainIntegration):
         return await (await integ.resolve(team_id)).client()
     return getattr(container, "brain_client", None)
+
+
+def _auth_view(auth: dict[str, Any], client_secret: str | None) -> dict[str, Any]:
+    """The auth block as the UI shows it: never the client secret itself."""
+    if auth.get("type") != "client_credentials":
+        return {"type": "api_key"}
+    return {
+        "type": "client_credentials",
+        "token_url": auth.get("token_url") or "",
+        "client_id": auth.get("client_id") or "",
+        "scope": auth.get("scope") or "",
+        "auth_method": auth.get("auth_method") or "client_secret_basic",
+        "client_secret": client_secret,
+    }
 
 
 def _iso(value: Any) -> str | None:

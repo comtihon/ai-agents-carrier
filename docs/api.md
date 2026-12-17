@@ -7,6 +7,8 @@ POST   /api/v1/workflows                      create workflow
 GET    /api/v1/workflows/{id}                 get workflow
 PUT    /api/v1/workflows/{id}                 update workflow
 DELETE /api/v1/workflows/{id}                 delete workflow
+POST   /api/v1/workflows/{id}/duplicate       copy it: body {name?} or {}; new id, enabled false, no pack marker (201)
+GET    /api/v1/step-types                     step types the caller may use: {step_types: [{type, label, integration, trigger, ...}]}
 
 # Runs
 POST   /api/v1/workflows/runs                 start a run
@@ -93,6 +95,9 @@ PUT    /api/v1/integrations/gbrain/teams/{id} store a team's UI override (super 
 DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS entry, else the global brain, applies (super admin)
 PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
 DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
+POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
+GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
+POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
 
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve

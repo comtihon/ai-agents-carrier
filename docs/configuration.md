@@ -11,6 +11,14 @@
 | `MONGODB_DATABASE` | `langgraph_backend` | Database name |
 | `WORKFLOW_BACKEND` | `localfiles` | `localfiles` or `mongodb` |
 | `GRAPH_DEFINITIONS_PATH` | `graphs` | Directory of YAML workflow files (localfiles backend) |
+| `INTEGRATION_PACKS_PATH` | `graphs/integrations` (image: `/opt/carrier/integration-packs`) | Integration workflow packs, one folder per integration (see [Integration packs](integration-packs.md)) |
+| `GBRAIN_TOKEN_URL` | unset | OAuth token endpoint of carrier's gbrain executor client; with `GBRAIN_CLIENT_ID` switches the global brain from `GBRAIN_API_KEY` to `client_credentials` (see [gbrain executor mode](gbrain.md#executor-mode-carrier-runs-gbrains-maintenance)) |
+| `GBRAIN_CLIENT_ID` | unset | Client id of that OAuth client (gbrain grant profile `executor`) |
+| `GBRAIN_CLIENT_SECRET` | unset | Its secret; never forwarded to agents |
+| `GBRAIN_TOKEN_SCOPE` | `""` | Scopes asked for, space-separated (e.g. `read executor`); empty lets the endpoint decide |
+| `GBRAIN_TOKEN_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
+| `GBRAIN_WAKE_SECRET` | unset | Shared secret of gbrain's signed wake push (`POST /api/v1/integrations/gbrain/wake`); unset refuses wake pushes; never forwarded to agents |
+| `GBRAIN_CALL_OPERATIONS` | the executor contract's operations + read operations | Comma-separated allowlist of gbrain operations `gbrain_call` steps may call |
 | `BASE_URL` | `http://localhost:8000` | Public URL — used to build approval callback links |
 | `WEBHOOK_SECRET` | — | HMAC-SHA256 secret for incoming webhook signatures |
 | `PUBSUB_ENABLED` | `false` | Subscribe to the topics of `pubsub` trigger steps |

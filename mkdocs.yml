@@ -35,6 +35,7 @@ nav:
       - Sentry: sentry.md
       - GitHub: github.md
       - Shared memory (gbrain): gbrain.md
+      - Integration workflow packs: integration-packs.md
       - Add-ons: add-ons.md
   - Access control: access-control.md
   - Deployment (Helm): deployment.md

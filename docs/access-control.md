@@ -138,6 +138,11 @@ kept.
   of this is a no-op. The platform itself — cron, Pub/Sub, webhooks, agent
   callbacks, the data sources MCP — likewise sees everything, so a triggered run
   of a private or team workflow resolves the resources it was saved with.
+- **Integration workflows** (`integration` set: an integration's default
+  workflows, any workflow using its step types such as `gbrain_*`, and every
+  copy of them) are visible and editable only by users who may modify that
+  integration, i.e. super admins — whatever their visibility or grants. Saving
+  integration step types needs the same. See [Integration packs](integration-packs.md).
 - **Script names** are unique within what one caller can see; ids stay global,
   so saving a name whose id belongs to a script you cannot see answers `409`
   ("id already taken") without saying whose.

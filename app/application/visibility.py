@@ -56,6 +56,12 @@ re-share the source. Grants are checked where scope is — on save, as part of
 the reference rules, and at run time (:func:`workflow_grant_access`) — so
 revoking one stops the next run that relied on it.
 
+Integration workflows (``integration`` set: an integration's default
+workflows and every copy of them) are an exception to all of the above: only
+users who may modify that integration (super admins) see them, whatever their
+scope or grants, because their steps drive the integration with carrier's own
+credentials.
+
 Legacy documents, stored before these fields existed, load as public with no
 owner. An ownerless resource stays editable by any caller with WRITE, as it
 always was; narrowing one makes the caller its owner, since a private resource
@@ -250,10 +256,27 @@ def operation_denied(source: Any, operation: str, access: str | None) -> str | N
     )
 
 
+def can_manage_integration(integration: str | None = None) -> bool:
+    """Whether the caller may modify an integration's settings — and so see
+    and edit its workflows: super admins (the integration settings routes'
+    own check). No bound subject: authentication is off, everyone may."""
+    subject = get_current_subject()
+    return subject is None or bool(subject.is_super_admin)
+
+
+def _integration_hidden(resource: Any) -> bool:
+    """An integration workflow (or a copy of one) the caller may not modify
+    the integration of: it does not exist for them, whatever its scope."""
+    integration = _field(resource, "integration")
+    return bool(integration) and not can_manage_integration(str(integration))
+
+
 def can_see(resource: Any) -> bool:
     subject = get_current_subject()
     if subject is None:
         return True
+    if _integration_hidden(resource):
+        return False
     if _visibility(resource) == "public" or subject.is_super_admin:
         return True
     if subject.id is not None and _owner(resource) == subject.id:
@@ -268,6 +291,8 @@ def can_see_natively(resource: Any) -> bool:
     subject = get_current_subject()
     if subject is None or not subject.id or not user_grant(resource, subject.id):
         return can_see(resource)
+    if _integration_hidden(resource):
+        return False
     if _visibility(resource) == "public" or subject.is_super_admin:
         return True
     return _owner(resource) == subject.id or _in_team(subject, resource)

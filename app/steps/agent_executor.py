@@ -648,7 +648,7 @@ def _brain_mcp_entry(
         )
         return None, ""
 
-    from app.core.config import normalize_brain_write_prefix
+    from app.core.config import normalize_brain_write_prefix, prefix_allowed
     from app.infrastructure.auth.brain_grant import BrainGrant, mint_brain_grant
 
     # Extra write prefixes: what the workflow asks for, bounded by the
@@ -659,7 +659,9 @@ def _brain_mcp_entry(
         dropped: list[str] = []
         for requested in workflow_brain_write_prefixes:
             normalized = normalize_brain_write_prefix(requested)
-            if normalized is not None and normalized in allowed:
+            # A prefix inside an allowlisted one is allowed too: a step may
+            # narrow to one work item's corner (gbrain maintenance items).
+            if normalized is not None and prefix_allowed(normalized, allowed):
                 if normalized not in write_prefixes:
                     write_prefixes.append(normalized)
             else:

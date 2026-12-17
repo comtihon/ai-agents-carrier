@@ -468,6 +468,16 @@ with a `transform` step never fight over the same document. The inline `code`
 stays on the step as the body the node shows when the library is unreachable;
 `script_id` is what runs.
 
+### `gbrain_*` — gbrain maintenance (integration steps)
+
+`gbrain_events` (trigger), `gbrain_maintenance`, `gbrain_call` and
+`gbrain_next_item` drive a gbrain brain running with carrier as its executor.
+They are offered only while the workflow's team has an active gbrain brain and
+only to integration admins; see [gbrain executor mode](gbrain.md#executor-mode-carrier-runs-gbrains-maintenance).
+`GET /api/v1/step-types` lists the step types the caller may use. An agent
+step may set `brain_write_prefixes` (a list, or one placeholder such as
+`"{item.slug_prefixes}"`) to narrow its brain grant to those prefixes.
+
 ### `cron` — scheduled trigger
 
 Entry-point step. Each firing creates a new run.

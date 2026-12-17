@@ -1,0 +1,31 @@
+# gbrain default workflow (integration pack). Seeded disabled.
+default_key: lint-integrity
+pack_version: "1"
+name: "gbrain: lint and integrity"
+description: >-
+  Nightly structural checks: lint the pages, rebuild backlinks and look for
+  orphans. No LLM spend.
+use_meta_llm: false
+steps:
+  - id: nightly
+    type: cron
+    schedule: "0 3 * * *"
+    timezone: UTC
+    misfire: catch_up_once
+    max_pending: 1
+    next: lint
+  - id: lint
+    type: gbrain_maintenance
+    phase: lint
+    max_batches: 50
+    next: backlinks
+  - id: backlinks
+    type: gbrain_maintenance
+    phase: backlinks
+    max_batches: 50
+    next: orphans
+  - id: orphans
+    type: gbrain_maintenance
+    phase: orphans
+    max_batches: 50
+    next: END
