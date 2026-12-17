@@ -19,7 +19,8 @@ the poll token, which never leaves the machine. Codes and secrets are stored
 hashed.
 
 Live sockets are held in this process, so carrier serves runners from a single
-replica.
+replica; when a newer process takes over, ``RunnerHub.retire`` sends the
+runners to it (app.application.instance_takeover).
 """
 
 from __future__ import annotations
@@ -405,6 +406,11 @@ class RunnerHub:
         self.sessions: dict[str, RunnerSession] = {}
         self._online: dict[str, asyncio.Event] = defaultdict(asyncio.Event)
         self._data: dict[tuple[str, str], asyncio.Future] = {}
+        # Data sockets handed to a step, so a hand-over can close them.
+        self._sockets: set[InboundSocket] = set()
+        # Set once this process hands the runners over to a newer one
+        # (app.application.instance_takeover): no control socket is kept.
+        self.retired = False
         # Set by the container: where runners and their limits are stored.
         self.backend: Any = None
         # Set by the container: runtime pools and their run assignments (unscoped).
@@ -414,7 +420,15 @@ class RunnerHub:
         s = self.sessions.get(runner_id)
         return s is not None and not s.closed
 
-    async def attach(self, session: RunnerSession) -> None:
+    async def attach(self, session: RunnerSession) -> bool:
+        """Make *session* the runner's control socket; False (closed) once retired."""
+        if self.retired:
+            session.closed = True
+            try:
+                await session.ws.close(code=CLOSE_SUPERSEDED)
+            except Exception:
+                pass
+            return False
         old = self.sessions.get(session.runner_id)
         self.sessions[session.runner_id] = session
         if old is not None and old is not session:
@@ -424,8 +438,15 @@ class RunnerHub:
             except Exception:
                 pass
         self._online[session.runner_id].set()
+        return True
 
     def detach(self, session: RunnerSession) -> None:
+        if self.retired:
+            # Handing over: steps waiting on this runner must not fail and
+            # record it; the new process resumes them, this one exits.
+            session.closed = True
+            self.sessions.pop(session.runner_id, None)
+            return
         session.fail_all()
         if self.sessions.get(session.runner_id) is session:
             del self.sessions[session.runner_id]
@@ -478,7 +499,40 @@ class RunnerHub:
         if fut is None or fut.done():
             return False
         fut.set_result(sock)
+        self._sockets.add(sock)
         return True
+
+    def forget_data_socket(self, sock: InboundSocket) -> None:
+        self._sockets.discard(sock)
+
+    async def retire(self) -> None:
+        """Hand every runner over to a newer carrier process.
+
+        Closes control and data sockets with 4000 (acp-web-proxy reconnects,
+        and so reaches the new process) and refuses new control sockets from
+        here on. Pending control requests are left hanging rather than
+        failed: the process exits right after, and the new one re-attaches.
+        """
+        self.retired = True
+        sessions = list(self.sessions.values())
+        self.sessions.clear()
+        for event in self._online.values():
+            event.clear()
+        for session in sessions:
+            session.closed = True
+            try:
+                await session.ws.close(code=CLOSE_SUPERSEDED)
+            except Exception:
+                pass
+        sockets = list(self._sockets)
+        self._sockets.clear()
+        for sock in sockets:
+            try:
+                await sock.ws.close(code=CLOSE_SUPERSEDED)
+            except Exception:
+                pass
+        if sessions or sockets:
+            logger.info("runners handed over: %d control and %d data socket(s) closed", len(sessions), len(sockets))
 
     async def close_connection(self, runner_id: str, connection_id: str) -> None:
         session = self.sessions.get(runner_id)

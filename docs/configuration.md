@@ -64,6 +64,11 @@
 | `PROXY_RELEASE_BOT_LOGINS` | `["github-actions[bot]"]` | GitHub logins whose releases count |
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
+| `INSTANCE_TAKEOVER_ENABLED` | unset: on on Cloud Run (`K_SERVICE` set) with `WORKFLOW_BACKEND=mongodb`, off elsewhere | The newest process claims a generation in MongoDB and older ones hand over (close runner sockets, exit), so one process serves runners and runs (see [Deployment](deployment.md#one-serving-instance-instance-takeover)). Keep it off on Kubernetes |
+| `INSTANCE_TAKEOVER_POLL_S` | `5` | How often each process reads the generation document |
+| `INSTANCE_TAKEOVER_HEARTBEAT_S` | `15` | How often the serving process refreshes its entry. An entry with no refresh for 2× this plus one poll counts as dead |
+| `INSTANCE_TAKEOVER_CLAIM_DELAY_S` | `10` | Delay after startup before a process claims, so it already serves when the old one lets go |
+| `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` | `60` | Longest a new process waits for the old one to hand over before it runs startup recovery and its schedulers anyway |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |

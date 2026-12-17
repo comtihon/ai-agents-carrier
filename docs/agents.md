@@ -38,7 +38,11 @@ backoff; a step waits up to `ACP_RUNNER_WAIT_S` for it to come online, and a
 step running on it survives socket drops (replay) and carrier restarts
 (re-attach). Each step runs in `<runner workspace>/<run_id>` unless the agent
 sets `agent_input.acp_cwd`. Live runner sockets are held in memory: serve
-runners from a single replica.
+runners from a single replica. On Cloud Run, an old instance stays up after a
+deploy for as long as a runner's websocket is open. The *instance takeover*
+sends the runners to the new instance: the old one closes their sockets with
+4000 (acp-web-proxy reconnects) and exits, and the new one re-attaches its
+runner steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
 
 ### Claude Code and Codex in a container
 

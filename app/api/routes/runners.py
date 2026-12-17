@@ -593,7 +593,8 @@ async def runner_control(ws: WebSocket):
     hub = get_runner_hub()
     await ws.accept()
     session = RunnerSession(runner.id, ws)
-    await hub.attach(session)
+    if not await hub.attach(session):
+        return  # this process handed the runners over to a newer one
     now = utcnow()
     await backend.update_runner(runner.id, {"connected_at": now, "last_seen": now})
     logger.info("runner %s (%s) connected", runner.id, runner.name)
@@ -691,7 +692,11 @@ async def runner_data(ws: WebSocket, connection_id: str):
         return
     await ws.accept()
     sock = InboundSocket(ws, connection_id)
-    if not get_runner_hub().offer_data_socket(runner.id, connection_id, sock):
+    hub = get_runner_hub()
+    if not hub.offer_data_socket(runner.id, connection_id, sock):
         await ws.close(code=4404)
         return
-    await sock.done.wait()
+    try:
+        await sock.done.wait()
+    finally:
+        hub.forget_data_socket(sock)

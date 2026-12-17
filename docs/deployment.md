@@ -197,6 +197,77 @@ identity, mounts, env, privileges or placement are ignored, and setting a
 chart or its values needs ADMIN. Connecting a runner needs ADMIN unless
 `ACP_RUNNER_ENROLL_ROLES` says otherwise (`["*"]`: anyone with WRITE).
 
+## One serving instance (instance takeover)
+
+Carrier keeps the runners' sockets and the runs it executes in its own
+process, so one process serves at a time (`replicaCount: 1`). On Kubernetes the
+rollout stops the old pod. Cloud Run does not do this reliably: it counts an
+open websocket as an in-flight request, so after a deploy the old instance
+stays up, answering pings, until the runners' sockets close or the request
+timeout ends (deleting the old revision does not stop it). The runners stay on
+the old instance, and runs that start on the new one wait `ACP_RUNNER_WAIT_S`
+for a runner that never comes.
+
+The instance takeover fixes this through a generation counter in MongoDB
+(collection `carrier_instances`, one document):
+
+1. `INSTANCE_TAKEOVER_CLAIM_DELAY_S` after startup the new process claims the
+   next generation (atomic `$inc`, logged at INFO: `claimed generation N`).
+2. It runs nothing in the background yet. Startup recovery and the schedulers
+   (cron triggers, the waiting-agent watcher, the sweepers) wait until every
+   older generation has handed over, has stopped sending heartbeats
+   (`2 × INSTANCE_TAKEOVER_HEARTBEAT_S + INSTANCE_TAKEOVER_POLL_S`), or
+   `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` has passed.
+3. The old process reads the document every `INSTANCE_TAKEOVER_POLL_S`. When
+   it sees the newer generation, it logs a WARNING (`generation N (revision …)
+   superseded by generation N+1 …`) and then:
+   - stops its schedulers and its Pub/Sub streams (the messages are not lost:
+     unacked messages are redelivered);
+   - closes runner control and data sockets with code 4000. acp-web-proxy
+     reconnects and reaches the new process. New runner sockets are refused
+     from then on;
+   - resets the crash-loop counter of the runs it was executing: a hand-over
+     is not a crash, so repeated deploys never quarantine a long run;
+   - removes its generation from the live list. That is the acknowledgement
+     the new process waits for;
+   - exits the process at once (`os._exit`). Cloud Run reaps the instance and
+     does not start another, since the revision has no traffic.
+4. The new process then runs the normal restart recovery. The runs the old
+   process was executing are resumed as after a crash: from the last finished
+   step, and a runner step re-attaches to its ACP connection by its stored
+   connection id and frame count (acp-web-proxy keeps the agent running and
+   replays what was missed). Runs waiting for approval come back from their
+   checkpoint, and pod agents that are still alive get reconnected.
+
+The newest process always wins, a rollback to an older revision included. A
+process never claims again after it has yielded. Two processes that start
+together get different generations, and the higher one wins. On a graceful
+shutdown (SIGTERM) a process also drops its generation, so its successor does
+not wait.
+
+`INSTANCE_TAKEOVER_ENABLED` unset turns the takeover on when `K_SERVICE` is
+set (Cloud Run) and `WORKFLOW_BACKEND=mongodb`, and off everywhere else:
+local runs, tests, Kubernetes. Leave it off on Kubernetes. A container that
+exits there is restarted in the same pod, and that restarted process would
+claim again and take the service back. Cost: one read of a single document
+per `INSTANCE_TAKEOVER_POLL_S` per process, plus one write per
+`INSTANCE_TAKEOVER_HEARTBEAT_S`.
+
+Limits:
+
+- Cloud Run must send all traffic to one revision, with `max-instances=1`. If
+  traffic is split, instances of both revisions keep displacing each other.
+- Between the claim and the hand-over (a few seconds, at most the claim delay
+  plus one poll) both processes are up. Pub/Sub streams already run on both,
+  but each message is still taken once.
+- A step that ends during the old process's final seconds may still write
+  its result after the acknowledgement. The new process reads the
+  acknowledgement only on its next poll, so this window is normally closed
+  by then. If it is not, the step is resumed again: steps must already
+  tolerate that after a crash.
+- A run whose old process died without handing over (killed, OOM) is
+  resumed after the heartbeat timeout, exactly as before.
+
 ## Login script in Helm
 
 Set `auth.loginScript` to the script's source. The chart renders it into a
