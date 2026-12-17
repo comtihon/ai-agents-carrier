@@ -264,3 +264,56 @@ async def test_duplicate_an_ordinary_workflow(tmp_path, as_subject):
     copy = await wf_routes.duplicate_workflow("plain", None, container)
     assert copy["name"] == "Plain (copy)" and copy["enabled"] is False and copy["integration"] is None
     assert copy["owner_id"] == "u1"
+
+
+# Every phase of gbrain's maintenance cycle (src/core/cycle.ts ALL_PHASES in
+# the airteam gbrain fork). In external mode nothing in gbrain runs them, so
+# the pack must: inline phases through gbrain_maintenance, the agentic ones
+# through plan_maintenance in the dream workflows. Update both lists when
+# gbrain adds a phase.
+GBRAIN_CYCLE_PHASES = [
+    "lint", "backlinks", "sync", "fence_repair", "content_repair", "unindexed_files", "synthesize",
+    "extract", "extract_facts", "extract_atoms", "resolve_symbol_edges", "patterns", "synthesize_concepts",
+    "recompute_emotional_weight", "fact", "consolidate", "propose_takes", "grade_takes", "calibration_profile",
+    "edge_contradictions", "claim_conflicts", "synthesize_people", "drift", "standing_questions", "ideas",
+    "chronicle", "facts_drain", "conversation_facts_backfill", "enrich_thin", "skillopt", "embed", "orphans",
+    "learning_derive", "purge", "bookkeeping_gc",
+]
+GBRAIN_AGENTIC_PHASES = {"synthesize", "patterns", "drift", "enrich_thin"}
+
+
+def _pack_steps() -> dict[str, list[dict]]:
+    import yaml
+
+    base = Path(__file__).resolve().parents[1] / "graphs" / "integrations" / "gbrain"
+    return {p.stem: yaml.safe_load(p.read_text(encoding="utf-8"))["steps"] for p in sorted(base.glob("*.yaml"))}
+
+
+def test_gbrain_pack_runs_every_cycle_phase():
+    inline: set[str] = set()
+    agentic: set[str] = set()
+    for steps in _pack_steps().values():
+        for step in steps:
+            if step.get("type") == "gbrain_maintenance":
+                inline.add(step["phase"])
+            elif step.get("type") == "gbrain_call" and step.get("operation") == "plan_maintenance":
+                agentic.add(step["arguments"]["phase"])
+    assert agentic == GBRAIN_AGENTIC_PHASES
+    assert inline == set(GBRAIN_CYCLE_PHASES) - GBRAIN_AGENTIC_PHASES, (
+        f"missing: {sorted(set(GBRAIN_CYCLE_PHASES) - GBRAIN_AGENTIC_PHASES - inline)}, "
+        f"unknown: {sorted(inline - set(GBRAIN_CYCLE_PHASES))}"
+    )
+
+
+def test_gbrain_daily_pass_keeps_cycle_order_and_continues_on_errors():
+    steps = [s for s in _pack_steps()["daily-maintenance"] if s.get("type") == "gbrain_maintenance"]
+    phases = [s["phase"] for s in steps]
+    assert phases == [p for p in GBRAIN_CYCLE_PHASES if p in phases]
+    assert all(s.get("ignore_errors") is True for s in steps)
+    # The chain is linear and ends the run.
+    by_id = {s["id"]: s for s in _pack_steps()["daily-maintenance"]}
+    seen, cur = [], by_id["daily"]["next"]
+    while cur != "END":
+        seen.append(cur)
+        cur = by_id[cur]["next"]
+    assert seen == [s["id"] for s in steps]

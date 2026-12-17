@@ -1,11 +1,14 @@
 # gbrain default workflow (integration pack). Seeded disabled.
 default_key: daily-maintenance
-pack_version: "1"
+pack_version: "2"
 name: "gbrain: daily maintenance pass"
 description: >-
-  The daily global pass over every source (what autopilot's full cycle did,
-  minus the agentic dream phases, which have workflows of their own): sync,
-  extract, facts, consolidate, embed, then purge and bookkeeping GC.
+  The nightly pass gbrain's dream/autopilot cycle ran: every inline phase of
+  gbrain's cycle, in gbrain's order (lint, backlinks and orphans run in
+  "lint and integrity"; the four agentic dream phases have workflows of their
+  own). Each phase is bounded; a failing phase is recorded and the pass goes
+  on, as gbrain's own cycle did. Phases a brain does not use (pack-gated or
+  switched off in gbrain) come back "skipped".
 use_meta_llm: false
 steps:
   - id: daily
@@ -19,18 +22,71 @@ steps:
     type: gbrain_maintenance
     phase: sync
     max_batches: 100
+    ignore_errors: true
+    next: fence_repair
+  - id: fence_repair
+    type: gbrain_maintenance
+    phase: fence_repair
+    max_batches: 20
+    ignore_errors: true
+    next: content_repair
+  - id: content_repair
+    type: gbrain_maintenance
+    phase: content_repair
+    max_batches: 20
+    ignore_errors: true
+    next: unindexed_files
+  - id: unindexed_files
+    type: gbrain_maintenance
+    phase: unindexed_files
+    max_batches: 20
+    ignore_errors: true
     next: extract
   - id: extract
     type: gbrain_maintenance
     phase: extract
     max_batches: 100
+    ignore_errors: true
     next: extract_facts
   - id: extract_facts
     type: gbrain_maintenance
     phase: extract_facts
+    max_batches: 20
+    ignore_errors: true
+    next: extract_atoms
+  - id: extract_atoms
+    type: gbrain_maintenance
+    phase: extract_atoms
     max_usd_per_batch: 0.25
     max_usd: 2.0
     max_batches: 40
+    ignore_errors: true
+    next: resolve_symbol_edges
+  - id: resolve_symbol_edges
+    type: gbrain_maintenance
+    phase: resolve_symbol_edges
+    max_batches: 20
+    ignore_errors: true
+    next: synthesize_concepts
+  - id: synthesize_concepts
+    type: gbrain_maintenance
+    phase: synthesize_concepts
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: recompute_emotional_weight
+  - id: recompute_emotional_weight
+    type: gbrain_maintenance
+    phase: recompute_emotional_weight
+    max_batches: 20
+    ignore_errors: true
+    next: fact
+  - id: fact
+    type: gbrain_maintenance
+    phase: fact
+    max_batches: 20
+    ignore_errors: true
     next: consolidate
   - id: consolidate
     type: gbrain_maintenance
@@ -38,6 +94,99 @@ steps:
     max_usd_per_batch: 0.25
     max_usd: 2.0
     max_batches: 40
+    ignore_errors: true
+    next: propose_takes
+  - id: propose_takes
+    type: gbrain_maintenance
+    phase: propose_takes
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: grade_takes
+  - id: grade_takes
+    type: gbrain_maintenance
+    phase: grade_takes
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: calibration_profile
+  - id: calibration_profile
+    type: gbrain_maintenance
+    phase: calibration_profile
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: edge_contradictions
+  - id: edge_contradictions
+    type: gbrain_maintenance
+    phase: edge_contradictions
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: claim_conflicts
+  - id: claim_conflicts
+    type: gbrain_maintenance
+    phase: claim_conflicts
+    max_batches: 20
+    ignore_errors: true
+    next: synthesize_people
+  - id: synthesize_people
+    type: gbrain_maintenance
+    phase: synthesize_people
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: standing_questions
+  - id: standing_questions
+    type: gbrain_maintenance
+    phase: standing_questions
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: ideas
+  - id: ideas
+    type: gbrain_maintenance
+    phase: ideas
+    max_batches: 20
+    ignore_errors: true
+    next: chronicle
+  - id: chronicle
+    type: gbrain_maintenance
+    phase: chronicle
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: facts_drain
+  - id: facts_drain
+    type: gbrain_maintenance
+    phase: facts_drain
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: conversation_facts_backfill
+  - id: conversation_facts_backfill
+    type: gbrain_maintenance
+    phase: conversation_facts_backfill
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
+    next: skillopt
+  - id: skillopt
+    type: gbrain_maintenance
+    phase: skillopt
+    max_usd_per_batch: 0.25
+    max_usd: 2.0
+    max_batches: 40
+    ignore_errors: true
     next: embed
   - id: embed
     type: gbrain_maintenance
@@ -45,14 +194,23 @@ steps:
     max_usd_per_batch: 0.25
     max_usd: 2.0
     max_batches: 40
+    ignore_errors: true
+    next: learning_derive
+  - id: learning_derive
+    type: gbrain_maintenance
+    phase: learning_derive
+    max_batches: 20
+    ignore_errors: true
     next: purge
   - id: purge
     type: gbrain_maintenance
     phase: purge
     max_batches: 20
+    ignore_errors: true
     next: bookkeeping_gc
   - id: bookkeeping_gc
     type: gbrain_maintenance
     phase: bookkeeping_gc
     max_batches: 20
+    ignore_errors: true
     next: END

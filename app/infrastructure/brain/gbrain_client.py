@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 STATUS_CACHE_SECONDS = 30.0
 
 
+_CONNECT_RETRY_DELAY_S = 1.0
+
+
 class GbrainError(RuntimeError):
     """A gbrain call failed. The message is safe to show to an agent."""
 
@@ -41,6 +44,10 @@ class GbrainTimeout(GbrainError):
 
 class GbrainAuthError(GbrainError):
     """gbrain refused the credential (HTTP 401)."""
+
+
+class GbrainConnectError(GbrainError):
+    """The connection failed before a request reached gbrain (safe to retry)."""
 
 
 class GbrainToolError(GbrainError):
@@ -120,7 +127,9 @@ def _safe_reason(exc: BaseException) -> str:
     if isinstance(exc, httpx.TimeoutException):
         return "timed out"
     if isinstance(exc, httpx.HTTPError):
-        return "connection failed"
+        # The class name (ConnectError, ReadError, RemoteProtocolError, ...)
+        # carries no URL or credential and tells transient from broken.
+        return f"connection failed: {type(exc).__name__}"
     return type(exc).__name__
 
 
@@ -254,6 +263,10 @@ class GbrainClient:
                 raise
             self._token_source.invalidate()
             return await self._with_session_once(fn)
+        except GbrainConnectError:
+            # Nothing reached gbrain, so one more attempt cannot run a call twice.
+            await asyncio.sleep(_CONNECT_RETRY_DELAY_S)
+            return await self._with_session_once(fn)
 
     async def _with_session_once(self, fn):
         import anyio
@@ -278,6 +291,8 @@ class GbrainClient:
                 raise leaf from None
             if isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code == 401:
                 raise GbrainAuthError("gbrain refused the credential (HTTP 401)") from None
+            if isinstance(leaf, (httpx.ConnectError, httpx.ConnectTimeout)):
+                raise GbrainConnectError(f"gbrain is unreachable ({_safe_reason(exc)})") from None
             if isinstance(leaf, TimeoutError):
                 raise GbrainTimeout(
                     f"gbrain did not answer within {self._timeout:g}s"
