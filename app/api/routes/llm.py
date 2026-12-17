@@ -11,6 +11,9 @@ router = APIRouter(prefix="/llm", tags=["llm"])
 class LLMProviderInfo(BaseModel):
     name: str
     default_model: str
+    # Usable as configured: a key resolves, or auth is google_adc (no key).
+    configured: bool = True
+    auth: str = "api_key"
 
 
 class LLMProvidersResponse(BaseModel):
@@ -24,7 +27,10 @@ async def list_providers(settings: Settings = Depends(get_settings)) -> LLMProvi
     integrations = settings.get_llm_integrations()
     return LLMProvidersResponse(
         providers=[
-            LLMProviderInfo(name=i.name, default_model=i.default_model)
+            LLMProviderInfo(
+                name=i.name, default_model=i.default_model,
+                configured=i.is_configured(), auth=i.auth,
+            )
             for i in integrations
         ],
         default_provider=settings.llm_provider,

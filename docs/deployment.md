@@ -25,6 +25,38 @@ serviceAccount:
 
 Either way the chart's Role and RoleBinding keep their release-derived names, so the agent-manager permissions follow whichever account the pod actually uses.
 
+## Gemini on Vertex AI without a key
+
+An LLM integration with `auth: google_adc` authenticates to Vertex AI with the
+pod's (or Cloud Run service's) own service account; no API key is created,
+stored or mounted. Grant that account `roles/aiplatform.user` on the project
+that hosts the endpoint, e.g. in Terraform:
+
+```hcl
+resource "google_project_iam_member" "carrier_vertex" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.carrier.email}"
+}
+```
+
+and enable `aiplatform.googleapis.com` in that project. Helm:
+
+```yaml
+llmIntegrations:
+  - name: vertex
+    baseUrl: https://aiplatform.eu.rep.googleapis.com/v1/projects/MY_PROJECT/locations/eu/endpoints/openapi
+    defaultModel: google/gemini-4-neon
+    auth: google_adc        # no apiKeySecret
+config:
+  META_LLM_PROVIDER: vertex
+  META_LLM_MODEL: google/gemini-4-neon
+```
+
+Outside GCP (local development) `gcloud auth application-default login`
+provides the credential. Field reference and endpoint hosts per location:
+[Configuration → LLM integrations](configuration.md#llm-integrations).
+
 ## Zero-secret deployment
 
 Every step below is behind a flag whose default keeps the previous behaviour.

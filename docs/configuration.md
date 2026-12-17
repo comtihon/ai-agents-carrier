@@ -2,7 +2,7 @@
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_PROVIDER` | — | `anthropic` or `openai` |
+| `LLM_PROVIDER` | — | An `LLM_INTEGRATIONS` name (see [LLM integrations](#llm-integrations)), or `anthropic` / `openai` / `google` |
 | `LLM_MODEL` | provider default | Model name override |
 | `ANTHROPIC_API_KEY` | — | Required when `LLM_PROVIDER=anthropic` |
 | `OPENAI_API_KEY` | — | Required when `LLM_PROVIDER=openai` |
@@ -53,7 +53,7 @@
 | `DOCKER_REGISTRY_PASSWORD` | — | Registry password / token for pulling private images |
 | `LOCAL_AGENT_DIR` | — (`/opt/pi-cloud-agent` in the `-full` image) | Path to a [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent) checkout. Required for the `local` agent runtime |
 | `LOCAL_AGENT_COMMAND` | `node src/server.js` | Command that starts the local agent's HTTP server, run with `LOCAL_AGENT_DIR` as cwd |
-| `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (`anthropic` or `openai`; defaults to `LLM_PROVIDER`) |
+| `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (an `LLM_INTEGRATIONS` name, or `anthropic` / `openai` / `google`; defaults to `LLM_PROVIDER`) |
 | `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
 | `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](agents.md#runners-agents-on-users-machines): machines connected with acp-web-proxy |
 | `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](agents.md#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
@@ -99,6 +99,60 @@ stringData:
   DOCKER_REGISTRY_PASSWORD: <token>
 ```
 Then reference with `envFrom: - secretRef: name: registry-credentials` in the deployment.
+
+## LLM integrations
+
+`LLM_INTEGRATIONS` is a JSON array of OpenAI-compatible (or Anthropic) endpoints;
+`LLM_PROVIDER`, `META_LLM_PROVIDER` and a step's `llm_provider` name one of them.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | — | Provider name used everywhere else |
+| `base_url` | — | Endpoint root (the client appends `/chat/completions`) |
+| `default_model` | — | Model when the caller names none |
+| `api_key_env` | `<NAME>_API_KEY` | Env / `SECRET_REFS` name of the key (`auth: api_key` only) |
+| `allowed_models` | `["*"]` | fnmatch globs an agent may request through `/llm-proxy/<name>` |
+| `api_style` | `auto` | `anthropic` or `openai` wire format for the proxy; `auto` infers it from the URL |
+| `auth` | `api_key` | `api_key`: send the key above. `google_adc`: send a short-lived Google access token of the service's own identity — no key exists |
+
+### Gemini on Vertex AI without a key (`auth: google_adc`)
+
+Vertex AI serves an OpenAI-compatible Chat Completions endpoint. With
+`auth: google_adc` the backend obtains an OAuth2 access token
+(scope `https://www.googleapis.com/auth/cloud-platform`) from Application
+Default Credentials — on Cloud Run / GKE that is the service's own service
+account via the metadata server / Workload Identity. Tokens live about an hour;
+they are cached in memory and refreshed five minutes before expiry, set on
+every outbound request (never captured when a client is built), never logged,
+and registered with the secret masker. Nothing is stored in Secret Manager or
+the environment.
+
+```bash
+LLM_INTEGRATIONS='[{"name":"vertex","auth":"google_adc",
+  "base_url":"https://aiplatform.eu.rep.googleapis.com/v1/projects/MY_PROJECT/locations/eu/endpoints/openapi",
+  "default_model":"google/gemini-4-neon","allowed_models":["google/gemini-*"]}]'
+META_LLM_PROVIDER=vertex
+META_LLM_MODEL=google/gemini-4-neon
+```
+
+`base_url` is `https://<host>/v1/projects/<project>/locations/<location>/endpoints/openapi`,
+with the host depending on the location:
+
+| Location | Host |
+|---|---|
+| `global` | `aiplatform.googleapis.com` |
+| multi-region `eu` / `us` | `aiplatform.eu.rep.googleapis.com` / `aiplatform.us.rep.googleapis.com` |
+| a region, e.g. `europe-west4` | `europe-west4-aiplatform.googleapis.com` |
+
+Model ids carry the publisher prefix (`google/gemini-...`). Check that the model
+is offered in the chosen location. The service account needs
+`roles/aiplatform.user` on the project (see [Deployment](deployment.md)).
+
+Agents never receive the token: with `MCP_BROKER_ENABLED` they reach the
+provider through `/llm-proxy/<name>` with their grant and carrier adds a
+current Bearer; without the broker a `google_adc` provider is not handed to
+agents at all. `GET /api/v1/llm/providers` reports `configured: true` for such an
+integration without any key.
 
 ## Agent meta-analysis
 

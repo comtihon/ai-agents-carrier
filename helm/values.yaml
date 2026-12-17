@@ -284,6 +284,10 @@ integrations:
 #       apiKeySecret:
 #         name: my-proxy-secret
 #         key: API_KEY
+#     - name: vertex                   # Gemini on Vertex AI, no key at all:
+#       baseUrl: https://aiplatform.eu.rep.googleapis.com/v1/projects/MY_PROJECT/locations/eu/endpoints/openapi
+#       defaultModel: google/gemini-4-neon
+#       auth: google_adc               # pod's Workload Identity; needs roles/aiplatform.user
 llmIntegrations: []
 
 # MCP servers agents may be granted. Free-form list — any MCP server reachable
