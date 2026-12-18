@@ -62,7 +62,7 @@ jobs:
             echo "::error::secret RELEASE_DEPLOY_KEY is not set: the tag and bump pushes would be refused"; exit 1
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           # Empty on a dry run: checkout then uses GITHUB_TOKEN as before.
@@ -202,7 +202,7 @@ jobs:
     steps:
       # The commit the package job tagged (main's tip when only bump commits
       # followed the tested one).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.package.outputs.commit }}
 
