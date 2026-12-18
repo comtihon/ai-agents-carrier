@@ -40,8 +40,13 @@ on:
 
 # Supersede older runs of the same PR. Pushes to main are never cancelled: a
 # cancelled main run would skip a release halfway.
+# One PR run at a time: a new push cancels the previous one. A run started by
+# adding a label gets its own group (per label): opening a PR and labelling it
+# (e.g. full-ci) fire two events at once, and in a shared group the second
+# cancelled the first; the cancelled run then stood as the PR's required
+# pr-gate check and blocked the merge.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && (github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'pr') || github.run_id }}
   cancel-in-progress: true
 
 permissions:
