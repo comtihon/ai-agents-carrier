@@ -128,7 +128,22 @@ async def put_sentry_settings(
         await sentry.save(update, actor=actor)
     except IntegrationConfigError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await _seed_sentry_pack(container)
     return await sentry.describe(webhook_url=_webhook_url(container))
+
+
+async def _seed_sentry_pack(container: ApplicationContainer) -> None:
+    """Sentry just became (or stayed) configured: create its default
+    workflows, once (disabled). Never fails the settings save."""
+    if getattr(container, "integration_pack_markers", None) is None:
+        return
+    from app.application.integration_workflows import IntegrationPacks, INTEGRATIONS
+
+    try:
+        if await INTEGRATIONS["sentry"].configured_scope(container, None) is not None:
+            await IntegrationPacks(container).seed("sentry", "global")
+    except Exception:  # noqa: BLE001 - seeding is best effort; recreate repairs it
+        logger.exception("seeding Sentry default workflows failed")
 
 
 @router.delete("/integrations/sentry", status_code=204, response_class=Response)

@@ -1,10 +1,11 @@
 """Integration workflows: integration-only step types and default workflow packs.
 
-Generic over integrations; gbrain is the first (Sentry and GitHub can follow).
+Generic over integrations: gbrain and Sentry (GitHub can follow).
 What each integration contributes is an :class:`IntegrationSpec`:
 
 * the step types only that integration provides (gbrain: ``gbrain_events``,
-  ``gbrain_maintenance``, ``gbrain_call``, ``gbrain_next_item``). They are in
+  ``gbrain_maintenance``, ``gbrain_call``, ``gbrain_next_item``; Sentry: none,
+  its ``sentry_trigger`` / ``sentry`` steps are built in). They are in
   the step-type catalogue only while the caller's team has the integration
   active, and a workflow using them can only be saved then — by someone who
   may modify the integration. Such a workflow is stamped
@@ -19,7 +20,7 @@ What each integration contributes is an :class:`IntegrationSpec`:
   to the pack (keeping its on/off state) and creates missing ones.
 
 A *scope* is where an integration is configured: ``"global"`` or a team id
-(a team with its own gbrain brain). Global default workflows are public, a
+(a team with its own gbrain brain; Sentry is organisation-wide, global only). Global default workflows are public, a
 team's are shared with that team — both still visible to integration admins
 only.
 """
@@ -182,11 +183,43 @@ GBRAIN_STEP_TYPES: tuple[dict[str, Any], ...] = (
     },
 )
 
+async def _sentry_configured(container: Any) -> bool:
+    sentry = getattr(container, "sentry", None)
+    if sentry is None:
+        return False
+    try:
+        return await sentry.config() is not None
+    except Exception:  # noqa: BLE001 - configured but unusable (a secret that cannot be read)
+        logger.warning("integration packs: Sentry configuration unreadable", exc_info=True)
+        return False
+
+
+async def _sentry_scope(container: Any, team_id: str | None) -> str | None:
+    """Sentry is configured for the whole carrier: every team uses the global
+    configuration, and there is no team scope of its own."""
+    return "global" if await _sentry_configured(container) else None
+
+
+async def _sentry_configured_scope(container: Any, team_id: str | None) -> str | None:
+    return None if team_id else await _sentry_scope(container, None)
+
+
+async def _sentry_all_scopes(container: Any) -> list[str]:
+    return ["global"] if await _sentry_configured(container) else []
+
+
 INTEGRATIONS: dict[str, IntegrationSpec] = {
     "gbrain": IntegrationSpec(
         name="gbrain", label="gbrain", step_types=GBRAIN_STEP_TYPES,
         active_scope=_gbrain_active_scope, configured_scope=_gbrain_configured_scope,
         all_scopes=_gbrain_all_scopes,
+    ),
+    # Its steps are built in (usable without being an integration admin); the
+    # spec exists for its default workflow pack.
+    "sentry": IntegrationSpec(
+        name="sentry", label="Sentry", step_types=(),
+        active_scope=_sentry_scope, configured_scope=_sentry_configured_scope,
+        all_scopes=_sentry_all_scopes,
     ),
 }
 
@@ -466,7 +499,12 @@ class IntegrationPacks:
         spec = spec_of(integration)
         scope = await spec.configured_scope(self._c, team_id)
         if scope is None:
-            where = f"team {team_id} (a team without a brain of its own uses the global one)" if team_id else "this carrier"
+            if not team_id:
+                where = "this carrier"
+            elif integration == "gbrain":
+                where = f"team {team_id} (a team without a brain of its own uses the global one)"
+            else:
+                where = f"team {team_id} ({spec.label} is configured for the whole carrier: omit team_id)"
             raise IntegrationWorkflowError(f"the {spec.label} integration is not configured for {where}", 409)
         return scope
 

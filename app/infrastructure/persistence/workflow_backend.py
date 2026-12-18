@@ -62,7 +62,7 @@ class LocalFilesWorkflowBackend(WorkflowDefinitionBackend):
 
     def _load_file(self, path: Path) -> WorkflowDefinition | None:
         try:
-            raw: dict[str, Any] = yaml.safe_load(path.read_text())
+            raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
             stat = path.stat()
             return WorkflowDefinition(
                 id=raw["id"],
@@ -153,7 +153,8 @@ class LocalFilesWorkflowBackend(WorkflowDefinitionBackend):
             if value:
                 data[key] = value
         self._file_path(definition.id).write_text(
-            yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
         )
 
 

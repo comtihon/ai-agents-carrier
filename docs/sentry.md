@@ -42,6 +42,23 @@ deployment's; without them the deployment's are used (see [Integration settings:
 | `SENTRY_DEDUP_WINDOW_SECONDS` | `86400` | default dedup window of `sentry_trigger` steps |
 | `SENTRY_TIMEOUT_SECONDS` | `15` | per-call timeout |
 
+## Default workflows
+
+The first time Sentry is configured (settings saved in the UI, or at startup
+when the deployment configures it), carrier creates the
+[Sentry pack](integration-packs.md)'s default workflows, **disabled**:
+
+| id | does |
+|---|---|
+| `sentry-fix-pr` | on a new or reopened `error` / `fatal` issue of any project: reads the latest event, has the built-in agent `carrier-default` fix it with a pull request against the repository's default branch, then links the PR on the issue (`link_pr`) or comments why there is none |
+
+Turn it on under Administration → Sentry, edit it like any workflow (e.g.
+narrow `projects`, set `github_repositories` or a `runtime` on the `fix`
+step), and use **Recreate default workflows** to go back to the shipped
+version. A default workflow has no owner, so `carrier-default` runs inside
+carrier on its configured LLM unless the step names a runtime. Like every
+integration workflow it is visible to super admins only.
+
 `GET /health/sentry` (unauthenticated, always 200): `{"status":
 "not_configured" | "unavailable" | "ok", "detail"}`, cached 30 s; never reveals
 the URL, organization or token.
