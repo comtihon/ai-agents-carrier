@@ -24,6 +24,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+import httpx
+
 logger = logging.getLogger(__name__)
 
 # How long a status probe result is reused. /health/brain is unauthenticated
@@ -32,6 +34,101 @@ STATUS_CACHE_SECONDS = 30.0
 
 
 _CONNECT_RETRY_DELAY_S = 1.0
+# Idle keep-alive connections stay open this long, so the next call (most
+# triggers poll every minute or more often) reuses one instead of opening a
+# new TCP connection, and a NAT gateway is not drained of ports.
+KEEPALIVE_EXPIRY_S = 120.0
+MAX_KEEPALIVE_CONNECTIONS = 8
+
+# The headers (credential, run id) and timeout of the call in progress. The
+# pooled httpx client is shared by every call of a GbrainClient, so they are
+# applied per request by a hook instead of being fixed on the client. The MCP
+# SDK starts its request tasks inside the call, so they see this value.
+_CALL: ContextVar[tuple[dict[str, str], float] | None] = ContextVar("gbrain_call", default=None)
+
+
+def pool_limits() -> Any:
+    """Connection-pool limits for gbrain traffic; also for a custom transport
+    (httpx applies a client's limits only to its default transport)."""
+    import httpx
+
+    return httpx.Limits(max_keepalive_connections=MAX_KEEPALIVE_CONNECTIONS, keepalive_expiry=KEEPALIVE_EXPIRY_S)
+
+
+# How long and how much of a half-read response is read to its end when it
+# is closed, so its connection can be reused (see _KeepAliveTransport).
+DRAIN_TIMEOUT_S = 2.0
+DRAIN_MAX_BYTES = 1 << 20
+
+
+class _DrainOnClose(httpx.AsyncByteStream):
+    """A response body that, when closed before its end, first reads the rest.
+
+    The MCP SDK stops reading a server-sent-events response as soon as the
+    reply it waits for has arrived; gbrain ends that stream right after it.
+    Closing it unread makes httpcore drop the connection, so every MCP request
+    would open a new one. Reading the few remaining bytes lets the connection
+    go back to the pool. Bounded by time and size: past either, the
+    connection is closed as before.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._chunks = inner.__aiter__()
+        self._done = False
+
+    async def __aiter__(self) -> Any:
+        while True:
+            try:
+                chunk = await self._chunks.__anext__()
+            except StopAsyncIteration:
+                self._done = True
+                return
+            yield chunk
+
+    async def aclose(self) -> None:
+        import anyio
+
+        try:
+            if not self._done:
+                read = 0
+                with anyio.move_on_after(DRAIN_TIMEOUT_S):
+                    async for chunk in self._chunks:
+                        read += len(chunk)
+                        if read > DRAIN_MAX_BYTES:
+                            break
+        except Exception:  # noqa: BLE001 - a broken stream is closed below either way
+            pass
+        finally:
+            await self._inner.aclose()
+
+
+class _KeepAliveTransport(httpx.AsyncBaseTransport):
+    """Wraps an httpx transport so responses closed early still free their
+    connection for reuse (:class:`_DrainOnClose`)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: Any) -> Any:
+        response = await self._inner.handle_async_request(request)
+        response.stream = _DrainOnClose(response.stream)
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+async def _apply_call(request: Any) -> None:
+    import httpx
+
+    call = _CALL.get()
+    if call is None:
+        return
+    headers, timeout = call
+    for name, value in headers.items():
+        request.headers[name] = value
+    request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
 
 
 class GbrainError(RuntimeError):
@@ -150,27 +247,6 @@ def _parse_result(result: Any) -> Any:
         return text
 
 
-class _closing:
-    """Async context wrapping *inner* that also closes *client* on exit."""
-
-    def __init__(self, inner, client) -> None:
-        self._inner = inner
-        self._client = client
-
-    async def __aenter__(self):
-        try:
-            return await self._inner.__aenter__()
-        except BaseException:
-            await self._client.aclose()
-            raise
-
-    async def __aexit__(self, *exc):
-        try:
-            return await self._inner.__aexit__(*exc)
-        finally:
-            await self._client.aclose()
-
-
 class GbrainClient:
     def __init__(
         self,
@@ -193,6 +269,7 @@ class GbrainClient:
         self._prefix = tool_prefix or ""
         self._timeout = float(timeout_seconds)
         self._status_cache: tuple[float, BrainStatus] | None = None
+        self._http: Any = None  # pooled httpx.AsyncClient, created on first use
 
     @classmethod
     def from_settings(cls, settings: Any) -> "GbrainClient | None":
@@ -238,17 +315,29 @@ class GbrainClient:
             return streamablehttp_client(
                 self._url, headers=headers, timeout=timeout
             )
+        # The SDK leaves an injected client open: one pooled client serves
+        # every call, so its connections are kept alive and reused.
+        return streamable_http_client(self._url, http_client=self._pooled_http())
+
+    def _pooled_http(self) -> Any:
         import httpx
 
-        # The SDK leaves an injected client open; it is closed with the
-        # session because terminate/close happen inside the same context.
-        http_client = httpx.AsyncClient(
-            headers=headers,
-            timeout=httpx.Timeout(timeout),
-            follow_redirects=True,
-            transport=self._http_transport,
-        )
-        return _closing(streamable_http_client(self._url, http_client=http_client), http_client)
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout),
+                follow_redirects=True,
+                transport=_KeepAliveTransport(
+                    self._http_transport or httpx.AsyncHTTPTransport(limits=pool_limits())
+                ),
+                event_hooks={"request": [_apply_call]},
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        """Close the pooled connections. Safe to call more than once."""
+        http, self._http = self._http, None
+        if http is not None:
+            await http.aclose()
 
     async def _with_session(self, fn, timeout: float | None = None):
         """Open one MCP session, run ``fn(session)``, close it, under the timeout.
@@ -275,6 +364,7 @@ class GbrainClient:
         from mcp import ClientSession
 
         headers = await self._headers()
+        token = _CALL.set((headers, timeout))
         try:
             with anyio.fail_after(timeout):
                 async with self._transport(headers, timeout) as (read, write, _):
@@ -299,6 +389,8 @@ class GbrainClient:
                     f"gbrain did not answer within {timeout:g}s"
                 ) from None
             raise GbrainError(f"gbrain is unreachable ({_safe_reason(exc)})") from None
+        finally:
+            _CALL.reset(token)
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None, *, timeout: float | None = None,

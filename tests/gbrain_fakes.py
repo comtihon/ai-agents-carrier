@@ -37,6 +37,7 @@ class FakeGbrain:
     plan_items: list[dict[str, Any]] = field(default_factory=list)
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     headers: list[dict[str, str]] = field(default_factory=list)
+    client_ports: list[int] = field(default_factory=list)
     submitted: list[dict[str, Any]] = field(default_factory=list)
     idempotent: dict[str, Any] = field(default_factory=dict)
     # Bearer tokens accepted; empty = any.
@@ -143,3 +144,36 @@ class FakeGbrain:
 
         async with mcp.session_manager.run():
             yield httpx.ASGITransport(app=recording)
+
+    @contextlib.asynccontextmanager
+    async def serve_tcp(self) -> AsyncIterator[str]:
+        """Like :meth:`serve`, over a real socket on 127.0.0.1: yields the MCP
+        URL and records each request's client port in :attr:`client_ports`."""
+        import asyncio
+        import socket
+
+        import uvicorn
+
+        mcp = self.build()
+        app = mcp.streamable_http_app()
+        fake = self
+
+        async def recording(scope, receive, send):  # type: ignore[no-untyped-def]
+            if scope["type"] == "http":
+                fake.headers.append({k.decode().lower(): v.decode() for k, v in scope.get("headers", [])})
+                fake.client_ports.append(scope["client"][1])
+            await app(scope, receive, send)
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(recording, log_level="warning", lifespan="off"))
+        async with mcp.session_manager.run():
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            while not server.started:
+                await asyncio.sleep(0.01)
+            try:
+                yield f"http://127.0.0.1:{port}/mcp"
+            finally:
+                server.should_exit = True
+                await task

@@ -168,6 +168,10 @@ the static key; the static `api_key` keeps working for brains not switched over.
 3. Tokens are cached until 30 s before they expire; a token gbrain refuses
    (401) is dropped and the call retried once with a fresh one.
 
+Each brain's client keeps its HTTP connections alive (up to 8, idle for at
+most 120 s) and reuses them for every call, instead of opening one per MCP
+request: frequent trigger polls would otherwise exhaust a NAT gateway's ports.
+
 Every call carrier makes for a run — gbrain steps and the agents' `/mcp/brain`
 bridge alike — carries `X-Carrier-Run-Id: <run id>`, which gbrain records in
 its audit log. Agents keep their per-run brain grants; they never see the
