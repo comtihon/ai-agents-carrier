@@ -24,6 +24,7 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "bearer": ("token",),
     "basic": ("username", "password"),
     "header": ("header_name", "value"),
+    "query": ("param_name", "value"),
 }
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -43,11 +44,27 @@ from app.infrastructure.datasources.bigquery import (
 )
 from app.infrastructure.datasources.destructive import DESTRUCTIVE_METHODS
 from app.infrastructure.net.egress import check_auth_target, guarded_client
-from app.infrastructure.net.redact import redact
+from app.infrastructure.net.redact import (
+    install_url_log_filter,
+    redact,
+    redact_url_params,
+    register_secret_query_param,
+)
 from app.infrastructure.net.secret_binding import check_secret_target
 from app.infrastructure.datasources.datastream import NotStreamable, StreamBuilder
 
 logger = logging.getLogger(__name__)
+
+# httpx logs every request URL at INFO, query string included; a ``query``
+# auth block puts its secret there. Scrub it before it reaches a log line.
+install_url_log_filter("httpx", "httpcore")
+
+# Largest non-JSON (binary) response body an operation may return. The body
+# becomes a base64 field of one stream record, so this also bounds the record.
+BINARY_RESPONSE_MAX_BYTES = 20 * 1024 * 1024
+
+# Marker key of the record a binary response becomes (see _binary_record).
+BINARY_MARKER = "__binary__"
 
 _JSON_TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -973,6 +990,9 @@ class DataSourceExecutor:
         check_secret_target(source.auth, source.base_url)
         auth_headers = await build_auth_headers(source.auth, self._token_provider, source.base_url)
         headers = {**source.default_headers, **auth_headers}
+        # A ``query`` auth block's secret: added last so that no operation
+        # param of the same name can replace it.
+        auth_query = await build_auth_query(source.auth, source.base_url)
 
         if source.kind == "graphql":
             query = self._render(op.query or "", params, memo, bound)
@@ -981,12 +1001,14 @@ class DataSourceExecutor:
                 variables = {}
             for path, value in extra.items():
                 _set_path(variables, path, value)
+            post_kwargs: dict[str, Any] = {"params": auth_query} if auth_query else {}
             resp = await client.post(
                 source.base_url,
                 json={"query": query, "variables": variables},
                 headers=headers,
+                **post_kwargs,
             )
-            resp.raise_for_status()
+            _raise_for_status(resp)
             return redact(resp.json())
 
         path = self._render_path(op, params, memo, bound)
@@ -1034,7 +1056,7 @@ class DataSourceExecutor:
         if method in ("GET", "DELETE", "HEAD"):
             resp = await client.request(
                 method, url,
-                params={**query, **loose, **query_extra},
+                params={**query, **loose, **query_extra, **auth_query},
                 headers=headers,
             )
         else:
@@ -1045,11 +1067,16 @@ class DataSourceExecutor:
                     _set_path(body, path, value)
             resp = await client.request(
                 method, url,
-                params={**query, **query_extra},
+                params={**query, **query_extra, **auth_query},
                 json=body,
                 headers=headers,
             )
-        resp.raise_for_status()
+        _raise_for_status(resp)
+        if _is_binary_response(resp):
+            # An image, a PDF, an archive: there is no JSON to parse. It becomes
+            # one structured record (see _binary_record) and so travels like
+            # any other result -- a DataRef to a one-line stream.
+            return _binary_record(resp, source, op)
         # Run state is readable by whoever sees the run: no credential that a
         # response happens to carry may land there.
         return redact(resp.json())
@@ -1365,6 +1392,113 @@ def _leaf_name(path: str) -> str:
     return leaf.split("[")[0] or path
 
 
+def _raise_for_status(resp: httpx.Response) -> None:
+    """``raise_for_status`` with secret query parameters scrubbed from the error.
+
+    httpx puts the full request URL into the message, and the message becomes
+    a step error in run state and a line in the log. The raised error keeps
+    its type and response (the paginator reads ``status_code``), but its
+    request is a copy carrying the scrubbed URL.
+    """
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        message = redact_url_params(str(exc))
+        if message == str(exc):
+            raise
+        safe_request = httpx.Request(
+            exc.request.method, redact_url_params(str(exc.request.url))
+        )
+        raise httpx.HTTPStatusError(
+            message, request=safe_request, response=exc.response
+        ) from None
+
+
+# Content types that are parsed as JSON as before, even when the API labels a
+# JSON body loosely (text/plain, a missing header). Everything else is binary.
+_TEXTUAL_TYPES = (
+    "application/json", "application/problem+json", "application/javascript",
+    "application/x-javascript", "application/xml", "application/x-ndjson",
+    "application/graphql-response+json",
+)
+
+
+def _content_type(resp: Any) -> str:
+    headers = getattr(resp, "headers", None) or {}
+    return (headers.get("content-type") or "").split(";")[0].strip().lower()
+
+
+def _is_binary_response(resp: httpx.Response) -> bool:
+    content_type = _content_type(resp)
+    if not content_type:
+        return False
+    if content_type.startswith("text/") or content_type in _TEXTUAL_TYPES:
+        return False
+    if content_type.endswith("+json") or content_type.endswith("+xml"):
+        return False
+    return True
+
+
+def _binary_record(
+    resp: httpx.Response, source: DataSourceDefinition, op: OperationDefinition
+) -> dict[str, Any]:
+    """A non-JSON response as one JSON record.
+
+    ``{"__binary__": true, "content_type", "bytes", "sha256", "data_base64"}``.
+    The record is written to the data stream store like every other result,
+    so a ``python`` step reads it from its DataRef (``base64.b64decode`` the
+    ``data_base64`` field) and the datasources MCP returns an image record to
+    an agent as image content. The base64 field is not run through
+    :func:`redact`: it is not text, and a credential pattern matching by chance
+    inside it would corrupt the payload.
+    """
+    data = resp.content
+    cap = BINARY_RESPONSE_MAX_BYTES
+    if source.max_result_bytes:
+        # base64 grows the body by a third on its way into the stream.
+        cap = min(cap, max(0, source.max_result_bytes) * 3 // 4)
+    if len(data) > cap:
+        raise ValueError(
+            f"data source '{source.id}' operation '{op.name}': binary response "
+            f"of {len(data)} bytes is over the {cap}-byte limit"
+        )
+    content_type = _content_type(resp)
+    return {
+        BINARY_MARKER: True,
+        "content_type": content_type,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def is_binary_record(value: Any) -> bool:
+    """True when *value* is the record a binary response became."""
+    return (
+        isinstance(value, dict)
+        and value.get(BINARY_MARKER) is True
+        and isinstance(value.get("data_base64"), str)
+    )
+
+
+async def build_auth_query(auth: Any, url: str | None = None) -> dict[str, str]:
+    """The query-string argument a ``query`` auth block adds; ``{}`` otherwise.
+
+    The stored reference / ciphertext is resolved for this request only and
+    host-checked against *url*, as for the header-carried secrets. The
+    parameter name is registered with the URL scrubber before the value is
+    ever put into a URL.
+    """
+    if getattr(auth, "type", None) != "query":
+        return {}
+    register_secret_query_param(auth.param_name)
+    from app.infrastructure.auth.datasource_secrets import materialize_auth
+    auth = await materialize_auth(auth, url)
+    if not auth.value:
+        raise ValueError("this data source's query auth has no value")
+    return {auth.param_name: auth.value}
+
+
 async def build_auth_headers(
     auth: Any, token_provider: Any = None, url: str | None = None
 ) -> dict[str, str]:
@@ -1410,6 +1544,7 @@ async def build_auth_headers(
         return {"Authorization": f"Basic {encoded}"}
     if kind == "header":
         return {auth.header_name: auth.value}
+    # ``query`` sends no header: see build_auth_query.
     return {}
 
 

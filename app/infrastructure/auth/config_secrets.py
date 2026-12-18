@@ -36,6 +36,7 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "bearer": ("token",),
     "basic": ("password",),
     "header": ("value",),
+    "query": ("value",),
 }
 
 FROM_CONFIG_FIELD = "from_config"

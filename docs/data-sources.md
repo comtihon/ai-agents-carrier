@@ -8,8 +8,8 @@ name: GitHub
 kind: http                       # http | graphql
 base_url: https://api.github.com
 auth:                            # secret values stored in the definition; API responses redact them
-  type: bearer                   # bearer | basic | header | none
-  token: <token value>           # basic: username/password; header: header_name/value
+  type: bearer                   # bearer | basic | header | query | none
+  token: <token value>           # basic: username/password; header: header_name/value; query: param_name/value
 default_headers:
   Accept: application/vnd.github+json
 timeout_seconds: 30
@@ -48,7 +48,11 @@ operations:
 
 **Cache** is in-memory and keyed by `(source id, operation, resolved params, resolved upstream/fan-out refs)` — so an operation whose template binds an upstream operation's result gets a distinct cache entry per upstream value — with a monotonic-clock TTL. Expired entries are dropped on access and swept opportunistically once the cache grows past a size threshold. **Auth** env vars are read at execution time and merged over `default_headers`.
 
-**MCP endpoint.** Every `<source> x <operation>` pair is exposed as an MCP tool `ds_<source_id>_<operation>` on a streamable-http server mounted at `/mcp/datasources`. The tool's input schema contains the operation's declared `params` only — upstream dependencies stay invisible. The backend registers this as the `datasources` MCP integration, so agents pick the tools up automatically; the server is connected lazily in the background after startup and re-published on every CRUD change (`MCP_DATASOURCES_ENABLED`, `MCP_DATASOURCES_URL`, `MCP_DATASOURCES_API_KEY`).
+**Query-string auth.** `{"type": "query", "param_name": "key", "secret_ref": "<gsm secret>"}` sends the secret as `?key=<value>` for APIs that take a key nowhere else (Google Static Maps rejects `X-Goog-Api-Key`). It supports `value`, `from_config`, `secret_ref` and `secret_enc` like the other secret-bearing types, is host-bound the same way (`bound_host`, `SECRET_HOST_BINDINGS`), is redacted by the REST API, and always wins over an operation param of the same name. Because the secret is part of the URL, the value of `param_name` (and of `key`, `api_key`, `token`, `signature`, ...) is scrubbed from the `httpx` request log line, from `HTTPStatusError` messages that become step errors, and from retry warnings. The probe and schema-import endpoints do not send it.
+
+**Binary responses.** A response whose `content-type` is not JSON or text (`image/png`, `application/pdf`, ...) becomes one record, written to the stream like any other result (a `shape: value` DataRef): `{"__binary__": true, "content_type": "image/png", "bytes": N, "sha256": "...", "data_base64": "..."}`. Bodies over 20 MiB (or ¾ of `max_result_bytes`) are refused. A `python` step decodes `data_base64`; the run state only holds the DataRef with a capped preview. Through the MCP endpoint an `image/*` record is returned as MCP image content plus a metadata text block, so an agent sees the picture; other binary types return metadata only.
+
+**MCP endpoint.** Every `<source> x <operation>` pair is exposed as an MCP tool `ds_<source_id>_<operation>` on a streamable-http server mounted at `/mcp/datasources`. The tool's input schema contains the operation's declared `params` only — upstream dependencies stay invisible. The backend registers this as the `datasources` MCP integration, so agents pick the tools up automatically; the server is connected lazily in the background after startup and re-published on every CRUD change (`MCP_DATASOURCES_ENABLED`, `MCP_DATASOURCES_URL`, `MCP_DATASOURCES_API_KEY`). A result up to 64 KiB is returned as data; a larger or truncated one returns a summary with a sample and asks the caller to narrow the request.
 
 **Workflow step.** The same executor is reachable from a workflow:
 

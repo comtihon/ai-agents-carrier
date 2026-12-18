@@ -802,7 +802,11 @@ def build_default_workflow(
             auth_json: Optional JSON auth block carrying the secret value itself,
                 e.g. {"type": "bearer", "token": "<token>"},
                 {"type": "basic", "username": "...", "password": "..."} or
-                {"type": "header", "header_name": "X-Api-Key", "value": "..."}.
+                {"type": "header", "header_name": "X-Api-Key", "value": "..."} or
+                {"type": "query", "param_name": "key", "value": "..."} for an
+                API that takes its key only in the query string (Google
+                Static Maps: ?key=); the value is redacted from logged and
+                raised URLs.
                 {"type": "google", "scopes": [...]} carries no secret — the
                 backend impersonates its configured Google service account.
                 Better than pasting a secret: replace the secret field with
@@ -810,6 +814,15 @@ def build_default_workflow(
                 {"type": "basic", "username": "svc@example.com",
                  "from_config": "JIRA_API_TOKEN"} — the backend substitutes the
                 value, so the secret never passes through this call.
+                With DATASOURCE_SECRET_STORAGE=protected, "secret_ref" names a
+                Secret Manager secret instead ("<secret>[#prop][@version]"),
+                e.g. {"type": "query", "param_name": "key",
+                 "secret_ref": "my-maps-api-key"}; either reference must be
+                bound to the base_url host in SECRET_HOST_BINDINGS.
+                A non-JSON response (image/png, application/pdf, ...) is
+                returned as one record {"__binary__": true, "content_type",
+                "bytes", "sha256", "data_base64"}; an agent calling the tool
+                gets an image as image content.
                 For Google Sheets use create_google_sheets_datasource instead,
                 which brings the operations with it.
         """

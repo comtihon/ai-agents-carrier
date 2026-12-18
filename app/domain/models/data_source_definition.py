@@ -90,6 +90,26 @@ class HeaderAuth(_SecretRefs):
     bound_host: str | None = None
 
 
+class QueryAuth(_SecretRefs):
+    """The secret travels as a query-string argument, e.g. ``?key=<api key>``.
+
+    For APIs that accept a key nowhere else -- Google Static Maps refuses the
+    ``X-Goog-Api-Key`` header and takes only ``key=``.  The value is added to
+    the request by the executor and never stored in the operation's
+    ``query_params``; every URL that is logged or raised in an error has the
+    parameter redacted (``app.infrastructure.net.redact.redact_url_params``).
+    """
+
+    type: Literal["query"] = "query"
+    _secret_field: ClassVar[str] = "value"
+    param_name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-\[\]]+$")
+    value: str = ""
+    # Host the secret was entered for (set by the backend on save, never by
+    # the caller). The executor refuses to send the secret anywhere else, so
+    # changing base_url requires entering the credential again.
+    bound_host: str | None = None
+
+
 class NoAuth(BaseModel):
     type: Literal["none"] = "none"
 
@@ -134,7 +154,7 @@ class GoogleAuth(BaseModel):
 
 
 AnyDataSourceAuth = Annotated[
-    Union[BearerAuth, BasicAuth, HeaderAuth, NoAuth, ServiceIdentityAuth, GoogleAuth],
+    Union[BearerAuth, BasicAuth, HeaderAuth, QueryAuth, NoAuth, ServiceIdentityAuth, GoogleAuth],
     Field(discriminator="type"),
 ]
 

@@ -375,6 +375,68 @@ def _python_param_names(names: list[str]) -> dict[str, str]:
     return out
 
 
+# Every executor result is a DataRef to a stream (see
+# app.infrastructure.datasources.datastream). A small one is read back and
+# returned as the tool result; only past this size does the caller get the
+# "narrow the request" summary below. A binary record (an image) has its own,
+# larger ceiling: the executor already bounds it.
+_INLINE_MAX_BYTES = 64 * 1024
+_NOT_INLINED = object()
+
+
+async def _read_back(executor: Any, handle: Any) -> Any:
+    """The records behind *handle* when small enough to return, else _NOT_INLINED."""
+    from app.infrastructure.datasources.executor import BINARY_RESPONSE_MAX_BYTES
+
+    store = getattr(executor, "stream_store", None)
+    if store is None or handle.truncated:
+        return _NOT_INLINED
+    # base64 is 4/3 of the body, plus the record's few metadata fields.
+    binary_ceiling = BINARY_RESPONSE_MAX_BYTES * 4 // 3 + 4096
+    ceiling = binary_ceiling if handle.shape == "value" else _INLINE_MAX_BYTES
+    if handle.bytes > ceiling:
+        return _NOT_INLINED
+    try:
+        value = await store.read_all(handle, max_bytes=ceiling)
+    except Exception:  # noqa: BLE001 — fall back to the summary
+        logger.warning("datasources MCP: could not read stream %s back", handle.id, exc_info=True)
+        return _NOT_INLINED
+    from app.infrastructure.datasources.executor import is_binary_record
+
+    if handle.bytes > _INLINE_MAX_BYTES and not is_binary_record(value):
+        return _NOT_INLINED
+    return value
+
+
+def _as_tool_result(value: Any) -> Any:
+    """A binary record as MCP content an agent can see; anything else as is.
+
+    An image becomes ``ImageContent`` (the model looks at the picture) next to
+    a text block with its metadata. Another binary type is described, not
+    dumped: base64 in a context window is noise.
+    """
+    from app.infrastructure.datasources.executor import is_binary_record
+
+    if not is_binary_record(value):
+        return value
+    import json as _json
+
+    from mcp.types import ImageContent, TextContent
+
+    meta = {k: v for k, v in value.items() if k != "data_base64"}
+    content_type = str(value.get("content_type") or "")
+    if content_type.startswith("image/"):
+        return [
+            TextContent(type="text", text=_json.dumps(meta)),
+            ImageContent(type="image", data=value["data_base64"], mimeType=content_type),
+        ]
+    meta["note"] = (
+        "binary content is not returned to an MCP caller; read it from a "
+        "workflow data_source step (data_base64 field) instead"
+    )
+    return meta
+
+
 def _make_handler(
     source_id: str,
     operation: str,
@@ -412,7 +474,10 @@ def _make_handler(
             # and still strictly better than the OOM this replaced.
             handle = as_data_ref(result)
             if handle is None:
-                return result
+                return _as_tool_result(result)
+            inlined = await _read_back(executor, handle)
+            if inlined is not _NOT_INLINED:
+                return _as_tool_result(inlined)
             logger.info(
                 "data source '%s' operation '%s': result spilled (%d items, "
                 "%d bytes); returning a summary to the MCP caller",
