@@ -178,6 +178,9 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
             # Questions come back as the attempt's result: the meta-agent decides.
             "questions_mode": "return",
         }
+        if config.github_repositories:
+            # Scopes the job's GitHub App tokens and git credentials.
+            agent_step["github_repositories"] = list(config.github_repositories)
         entry = config.pool_entry(job.agent_id)
         if entry is not None:
             # This workflow's runtime and addons for the agent (agent_usage).

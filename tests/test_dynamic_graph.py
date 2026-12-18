@@ -373,3 +373,39 @@ def test_roster_carries_description_and_addons():
     assert "MCP: blender" in roster and "jira" not in roster
     assert "tools: gh" in roster
     assert "datasource survey (get_points)" in roster
+
+
+@pytest.mark.asyncio
+async def test_jobs_get_the_steps_github_repositories():
+    steps = [dict(STEPS[0], github_repositories=["acme/api", "acme/web"], automation="auto"), STEPS[1]]
+    meta = _meta_llm(add(_job("code", "execution", "coder")), FINISH)
+    seen: list[object] = []
+
+    async def fake_execute(step, state, backend, run_id, cb, **kw):
+        seen.append(step.get("github_repositories"))
+        return {"summary": "done", "branch": "b"}
+
+    runner, run, repo = await _setup(steps)
+    p1, p2, p3 = _patched(meta, fake_execute)
+    with p1, p2, p3:
+        await stream_graph_to_pause(runner, run, repo, {"request": "x"})
+    assert run.status == "completed", run.state.get("error")
+    assert seen == [["acme/api", "acme/web"]]
+
+
+@pytest.mark.asyncio
+async def test_jobs_have_no_github_repositories_unless_the_step_lists_them():
+    steps = [dict(STEPS[0], automation="auto"), STEPS[1]]
+    meta = _meta_llm(add(_job("code", "execution", "coder")), FINISH)
+    seen: list[object] = []
+
+    async def fake_execute(step, state, backend, run_id, cb, **kw):
+        seen.append("github_repositories" in step)
+        return {"summary": "done", "branch": "b"}
+
+    runner, run, repo = await _setup(steps)
+    p1, p2, p3 = _patched(meta, fake_execute)
+    with p1, p2, p3:
+        await stream_graph_to_pause(runner, run, repo, {"request": "x"})
+    assert run.status == "completed", run.state.get("error")
+    assert seen == [False]
