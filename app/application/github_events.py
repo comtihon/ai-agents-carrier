@@ -19,13 +19,23 @@ Everything GitHub-specific goes through the integration's
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any, Awaitable, Callable, Coroutine
 
 from app.infrastructure.github import events as ev
 from app.infrastructure.github import update_type as ut
 from app.infrastructure.github.client import GitHubApiError, GitHubClient
-from app.infrastructure.github.policy import GitHubPolicy, Rule, first_match, merge_refusal, needs_pull_request
+from app.infrastructure.github.policy import (
+    GitHubPolicy,
+    Rule,
+    checks_state,
+    first_match,
+    merge_refusal,
+    needs_pull_request,
+    pull_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +82,62 @@ async def auto_merge(client: GitHubClient, repo: str, number: int, policy: GitHu
         return {**outcome, "merged": False, "reason": str(exc)}
     logger.info("GitHub auto-merged %s#%s (%s update, %s)", repo, number, kind.value, kind.source)
     return {**outcome, "merged": True, "reason": None}
+
+
+# A workflow's merge waits at most this long for checks (2 h): an agent
+# step has no limit, but a merge step should not hold a run for days.
+MAX_MERGE_WAIT_SECONDS = 7200
+
+
+async def merge_when_green(
+    client: GitHubClient,
+    repo: str,
+    number: int,
+    policy: GitHubPolicy,
+    *,
+    wait_seconds: float = 1800,
+    poll_seconds: float = 30,
+    method: str | None = None,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """A workflow's ``github`` step ``operation: merge``: wait until the pull
+    request's head commit is green, then merge it with that SHA pinned.
+
+    The guards of the ``auto_merge`` action apply (allowlisted base branch,
+    never ``main`` / ``master``, allowlisted author, open, not a draft,
+    mergeable) except the update type: this is how a workflow merges a major
+    update it made green. A red check stops at once; pending checks (none
+    reported yet, or still running) are polled until *wait_seconds*. A push
+    while waiting restarts the wait on the new head.
+    """
+    wait_seconds = max(0.0, min(float(wait_seconds), MAX_MERGE_WAIT_SECONDS))
+    deadline = clock() + wait_seconds
+    outcome: dict[str, Any] = {"action": "merge", "repo": repo, "pr_number": number}
+    while True:
+        pr = await client.get_pull(repo, number)
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
+        refusal = pull_refusal(policy.auto_merge, pr) or ("" if head_sha else "no head commit")
+        if refusal:
+            return {**outcome, "merged": False, "reason": refusal, "sha": head_sha or None}
+        check_runs = await client.list_check_runs(repo, head_sha)
+        status = await client.combined_status(repo, head_sha)
+        state, why = checks_state(check_runs, status)
+        if state == "red":
+            return {**outcome, "merged": False, "reason": why, "sha": head_sha}
+        if state == "green":
+            break
+        if clock() >= deadline:
+            return {**outcome, "merged": False, "reason": f"checks not green after {int(wait_seconds)} s: {why}",
+                    "sha": head_sha}
+        await sleep(max(1.0, min(float(poll_seconds), deadline - clock())))
+    try:
+        await client.merge_pull(repo, number, sha=head_sha, method=method or policy.auto_merge.merge_method)
+    except GitHubApiError as exc:
+        logger.warning("GitHub merge of %s#%s by a workflow failed: %s", repo, number, exc)
+        return {**outcome, "merged": False, "reason": str(exc), "sha": head_sha}
+    logger.info("GitHub: workflow merged %s#%s at %s", repo, number, head_sha[:12])
+    return {**outcome, "merged": True, "reason": None, "sha": head_sha}
 
 
 class GitHubEventRouter:
