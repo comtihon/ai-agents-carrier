@@ -64,6 +64,31 @@ _TOOL_PREFIX = re.compile(r"^[A-Za-z0-9_.-]{0,32}$")
 _NAMESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$")
 
 
+def _close_later(client: Any, grace_s: float) -> None:
+    """Close a replaced client's pooled connections once calls still running
+    on it (at most its timeout) are done."""
+    close = getattr(client, "aclose", None)
+    if close is None:
+        return
+
+    async def _later() -> None:
+        await asyncio.sleep(grace_s + 5)
+        try:
+            await close()
+        except Exception as exc:  # noqa: BLE001 - best effort cleanup
+            logger.debug("closing replaced gbrain client failed: %s", exc)
+
+    try:
+        task = asyncio.get_running_loop().create_task(_later())
+    except RuntimeError:
+        return
+    _CLOSING.add(task)
+    task.add_done_callback(_CLOSING.discard)
+
+
+_CLOSING: set[asyncio.Task[None]] = set()
+
+
 class GbrainConfigError(IntegrationConfigError):
     pass
 
@@ -360,6 +385,8 @@ class GbrainIntegration:
             return current[1]
         client = self._build_client(cfg)
         self._client = (cfg, client)
+        if current is not None:
+            _close_later(current[1], cfg.timeout_seconds)
         return client
 
     def _build_client(self, cfg: GbrainConfig) -> Any:
@@ -370,7 +397,9 @@ class GbrainIntegration:
         if cfg.source == "ui":
             from app.infrastructure.net.egress import GuardedTransport
 
-            transport = GuardedTransport(self._allowed_internal())
+            from app.infrastructure.brain.gbrain_client import pool_limits
+
+            transport = GuardedTransport(self._allowed_internal(), limits=pool_limits())
             token_transport = GuardedTransport(self._allowed_internal())
         token_source = None
         if cfg.auth_type == "client_credentials":
