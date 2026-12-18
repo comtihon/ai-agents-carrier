@@ -145,7 +145,7 @@ public half). It needs a trusted repository.
 * A machine that enrolls (`acp-web-proxy runner enroll`) with that key is
   **approved automatically**, without the six-digit number, once it proves it
   holds the private key: its enrollment poll carries an `X-Carrier-Proof` signed
-  with the device key and bound to the poll token (acp-web-proxy 0.5.9 and later). A request without a valid
+  with the device key and bound to the poll token (acp-web-proxy 0.5.8 and later). A request without a valid
   proof waits for ordinary approval.
 * Removing the file revokes the runner (with `prune` on): its credential stops
   working at once.
