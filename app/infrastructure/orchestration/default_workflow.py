@@ -398,7 +398,7 @@ def build_default_workflow(
                 prompt, depends_on, owns, datasources}], automation
                 ask|plan|auto|bypass, limits {max_total_jobs, max_retries,
                 max_rearrangements, max_replans, max_parallel}, repo {url,
-                base_branch, verify}, shared_volume, dispatcher_instructions,
+                base_branch, verify}, shared_volume, github_repositories, dispatcher_instructions,
                 output_key).
                 Example: [{"id": "trigger", "type": "http"}, {"id": "classify", "type": "llm", "system_prompt": "...", "user_template": "...", "output_key": "verdict"}]
                 Also available: storage (this workflow's own key/value state),

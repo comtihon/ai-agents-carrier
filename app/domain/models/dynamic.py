@@ -164,6 +164,10 @@ class DynamicConfig(BaseModel):
     dispatcher_instructions: str = ""
     shared_volume: SharedVolume | None = None
     repo: RepoConfig | None = None
+    # GitHub repositories (``owner/name``) every job of this step may work on,
+    # as a regular step's ``github_repositories``: they scope the jobs' GitHub
+    # App tokens (brokered GitHub MCP) and their read-only git credentials.
+    github_repositories: list[str] = Field(default_factory=list)
     # Where the final summary lands in workflow state.
     output_key: str | None = None
 

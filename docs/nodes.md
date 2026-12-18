@@ -400,6 +400,7 @@ it when the work does not have a fixed shape.
 | `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
+| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
 | `output_key` | no | step id | Where the result goes. |
