@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from app.application.definition_repos import items as repo_items
 from app.domain.models.graph_run import GraphRun, run_outcome
 from app.application.visibility import (
     VisibilityError,
@@ -181,6 +182,20 @@ class ManagementDeps:
     # Runtime pools (app.application.runtime_pools). None: the pool tools say
     # pools are unavailable.
     runtime_pool_backend: Any = None
+    # () -> DefinitionRepoService | None (app.application.definition_repos):
+    # the repository tools, and the guard on edits of items from a repository.
+    definition_repo_service: "Callable[[], Any] | None" = None
+
+
+async def _repo_guard(coro: Awaitable[None]) -> str | None:
+    """Run a definition-repository check; its refusal as tool text, else None."""
+    from app.application.definition_repos.items import RepoError
+
+    try:
+        await coro
+    except RepoError as exc:
+        return f"Refused: {exc}"
+    return None
 
 
 def deps_from_container(
@@ -210,6 +225,7 @@ def deps_from_container(
         team_directory=getattr(container, "team_directory", None),
         runner_backend=getattr(container, "runner_backend", None),
         runtime_pool_backend=getattr(container, "runtime_pool_backend", None),
+        definition_repo_service=getattr(container, "definition_repo_service", None),
     )
 
 
@@ -1222,6 +1238,7 @@ async def update_workflow(
         return err
     workflow_id = resolved
     defn = await deps.workflow_backend.get(workflow_id)
+    original = defn.model_copy(deep=True) if defn is not None else None
     if defn is None:
         return f"Workflow '{workflow_id}' not found."
     if defn.readonly:
@@ -1277,6 +1294,9 @@ async def update_workflow(
         from app.application.graph_layout import apply_layout
         defn.ui = apply_layout(defn.ui, defn.steps, relayout=True)
 
+    repo_refusal = await _repo_guard(repo_items.before_save(deps, "workflow", original, defn))
+    if repo_refusal:
+        return repo_refusal
     await deps.workflow_backend.update(workflow_id, defn)
     if deps.refresh_runner is not None:
         await deps.refresh_runner(workflow_id)
@@ -1301,6 +1321,9 @@ async def delete_workflow(deps: ManagementDeps, workflow_id: str) -> str:
         return f"Workflow '{workflow_id}' not found."
     if defn.readonly:
         return f"Workflow '{workflow_id}' is read-only and cannot be deleted."
+    repo_refusal = await _repo_guard(repo_items.before_delete(deps, "workflow", defn))
+    if repo_refusal:
+        return repo_refusal
 
     await deps.workflow_backend.delete(workflow_id)
     deps.registry.remove(workflow_id)
@@ -1542,6 +1565,9 @@ async def update_agent(
         updated.brain_access = brain_access  # type: ignore[assignment]
     if max_concurrency is not None:
         updated.max_concurrency = max_concurrency or None
+    repo_refusal = await _repo_guard(repo_items.before_save(deps, "agent", existing, updated))
+    if repo_refusal:
+        return repo_refusal
     await deps.agent_backend.update(resolved, updated)
     return f"Agent '{resolved}' updated."
 
@@ -1583,6 +1609,8 @@ async def update_runner_concurrency(
     if merged != runner.agent_concurrency:
         if not can_edit(runner):
             return f"You may not change the concurrency limits of runner '{name}'."
+        if runner.source is not None:
+            return f"Runner '{name}' is managed by repository '{runner.source.repo_name}': change its limits in git."
         await deps.runner_backend.update_runner(runner.id, {"agent_concurrency": merged})
     cap = merged.get(agent.strip())
     if cap:
@@ -1699,6 +1727,9 @@ async def delete_agent(deps: ManagementDeps, agent_id: str) -> str:
         return f"Agent '{agent_id}' not found. Use list_agents to see available agents."
     if existing.builtin:
         return f"Agent '{agent_id}' is built into carrier and cannot be deleted."
+    repo_refusal = await _repo_guard(repo_items.before_delete(deps, "agent", existing))
+    if repo_refusal:
+        return repo_refusal
     await deps.agent_backend.delete(agent_id)
     return f"Agent '{agent_id}' deleted."
 
@@ -4040,6 +4071,8 @@ async def get_runtime_pool(deps: ManagementDeps, pool_id: str) -> str:
     pool = await backend.get(pool_id)
     if pool is None:
         return f"Runtime pool '{pool_id}' not found."
+    if getattr(pool, "source", None) is not None:
+        return f"Runtime pool '{pool_id}' is managed by repository '{pool.source.repo_name}': change it in git."
     return _json.dumps(await _present_pool(deps, pool), indent=2, default=str)
 
 
@@ -4076,6 +4109,8 @@ async def update_runtime_pool(
     pool = await backend.get(pool_id)
     if pool is None:
         return f"Runtime pool '{pool_id}' not found."
+    if getattr(pool, "source", None) is not None:
+        return f"Runtime pool '{pool_id}' is managed by repository '{pool.source.repo_name}': change it in git."
     updated = pool.model_copy()
     if name is not None:
         updated.name = name
@@ -4119,6 +4154,8 @@ async def join_runtime_pool(deps: ManagementDeps, pool_id: str, agent_id: str) -
     pool = await backend.get(pool_id)
     if pool is None:
         return f"Runtime pool '{pool_id}' not found."
+    if getattr(pool, "source", None) is not None:
+        return f"Runtime pool '{pool_id}' is managed by repository '{pool.source.repo_name}': change it in git."
     resolved, err = await _resolve_agent_id(deps, agent_id)
     if err:
         return err
@@ -4141,6 +4178,155 @@ async def leave_runtime_pool(deps: ManagementDeps, pool_id: str, agent_id: str) 
     pool = await backend.get(pool_id)
     if pool is None:
         return f"Runtime pool '{pool_id}' not found."
+    if getattr(pool, "source", None) is not None:
+        return f"Runtime pool '{pool_id}' is managed by repository '{pool.source.repo_name}': change it in git."
     agent = await unwrap(deps.agent_backend).get(agent_id) if deps.agent_backend is not None else None
     await remove_member(unwrap(backend), pool, agent_id, agent)
     return f"Agent '{agent_id}' left runtime pool '{pool_id}'."
+
+
+# ---------------------------------------------------------------------------
+# Definition repositories (docs/definition-repos.md): super admins only. These
+# tools never take or return a credential or webhook secret: they would land
+# in a model transcript. Credentials are set in the UI or with the REST API.
+# ---------------------------------------------------------------------------
+
+_REPO_FIELDS = ("name", "url", "ref", "path", "mode", "visibility", "team_id", "trusted", "prune",
+                "enabled", "poll_interval_s")
+
+
+def _repo_service(deps: ManagementDeps) -> tuple[Any, str | None]:
+    from app.infrastructure.auth.authorization import get_current_subject
+
+    subject = get_current_subject()
+    if subject is not None and not subject.is_super_admin:
+        return None, "Refused: definition repositories need a super admin."
+    svc = deps.definition_repo_service() if deps.definition_repo_service is not None else None
+    if svc is None:
+        return None, "Definition repositories are not enabled on this carrier."
+    return svc, None
+
+
+def _repo_json(svc: Any, repo: Any) -> str:
+    return json.dumps(svc.present(repo), indent=2, default=str)
+
+
+@requires(Permission.READ)
+async def list_definition_repos(deps: ManagementDeps) -> str:
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    repos = await svc.list()
+    if not repos:
+        return "No definition repositories. Add one with create_definition_repo."
+    return json.dumps([
+        {k: v for k, v in svc.present(r).items() if k in ("id", "name", "url", "ref", "path", "mode", "visibility",
+                                                         "team_id", "trusted", "enabled", "status")}
+        for r in repos
+    ], indent=2, default=str)
+
+
+@requires(Permission.READ)
+async def get_definition_repo(deps: ManagementDeps, repo_id: str) -> str:
+    from app.application.definition_repos.service import RepoError
+
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    try:
+        return _repo_json(svc, await svc.get(repo_id))
+    except RepoError as exc:
+        return str(exc)
+
+
+@requires(Permission.WRITE)
+async def create_definition_repo(
+    deps: ManagementDeps, repo_id: str, url: str, name: str = "", ref: str = "main", path: str = "",
+    mode: str = "read_only", visibility: str = "public", team_id: str = "", trusted: bool = False,
+    prune: bool = True, enabled: bool = True, poll_interval_s: int = 300,
+) -> str:
+    from app.application.definition_repos.service import Author, RepoError, parse_input
+    from app.infrastructure.auth.authorization import get_current_subject
+
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    subject = get_current_subject()
+    author = Author(id=getattr(subject, "id", None), name=getattr(subject, "name", None) or "carrier user")
+    try:
+        body = parse_input({
+            "id": repo_id, "url": url, "name": name, "ref": ref, "path": path, "mode": mode,
+            "visibility": visibility, "team_id": team_id or None, "trusted": trusted, "prune": prune,
+            "enabled": enabled, "poll_interval_s": poll_interval_s,
+        })
+        repo, secret = await svc.create(body, author)
+    except RepoError as exc:
+        return f"Refused: {exc}"
+    status = await svc.sync(repo.id) if repo.enabled else repo.status
+    hook = ("A webhook secret was generated; open the repository in Administration → Repositories "
+            "and rotate it there to see it.") if secret else "Webhooks are unavailable (no KMS key or WEBHOOK_SECRET)."
+    return (f"Definition repository '{repo.id}' added ({repo.mode}, {repo.visibility}, "
+            f"{'trusted' if repo.trusted else 'untrusted'}). Sync: {status.state}"
+            + (f" at {status.commit[:12]}" if status.commit else "")
+            + (f" — {status.error}" if status.error else "")
+            + f", counts {status.counts}, {len(status.problems)} problem(s). {hook} "
+            "Private repositories need credentials, which are set in the UI only.")
+
+
+@requires(Permission.WRITE)
+async def update_definition_repo(
+    deps: ManagementDeps, repo_id: str, name: str | None = None, url: str | None = None, ref: str | None = None,
+    path: str | None = None, mode: str | None = None, visibility: str | None = None, team_id: str | None = None,
+    trusted: bool | None = None, prune: bool | None = None, enabled: bool | None = None,
+    poll_interval_s: int | None = None,
+) -> str:
+    from app.application.definition_repos.service import RepoError, parse_input
+
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    try:
+        current = await svc.get(repo_id)
+        given = {"name": name, "url": url, "ref": ref, "path": path, "mode": mode, "visibility": visibility,
+                 "team_id": team_id, "trusted": trusted, "prune": prune, "enabled": enabled,
+                 "poll_interval_s": poll_interval_s}
+        data = {k: getattr(current, k) for k in _REPO_FIELDS}
+        data.update({k: v for k, v in given.items() if v is not None})
+        # Credentials stay as stored (the tool never carries one).
+        data["auth"] = {"kind": current.auth.kind, "username": current.auth.username,
+                        "known_hosts": current.auth.known_hosts}
+        data["id"] = repo_id
+        repo = await svc.update(repo_id, parse_input(data))
+    except RepoError as exc:
+        return f"Refused: {exc}"
+    status = await svc.sync(repo.id) if repo.enabled else repo.status
+    return f"Definition repository '{repo_id}' updated. Sync: {status.state}" + (f" — {status.error}" if status.error else "")
+
+
+@requires(Permission.DELETE)
+async def delete_definition_repo(deps: ManagementDeps, repo_id: str, keep_items: bool = False) -> str:
+    from app.application.definition_repos.service import RepoError
+
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    try:
+        changed = await svc.delete(repo_id, keep_items=keep_items)
+    except RepoError as exc:
+        return f"Refused: {exc}"
+    return (f"Definition repository '{repo_id}' removed; {len(changed)} item(s) "
+            f"{'detached (kept as ordinary items)' if keep_items else 'deleted, runners revoked'}.")
+
+
+@requires(Permission.WRITE)
+async def sync_definition_repo(deps: ManagementDeps, repo_id: str) -> str:
+    from app.application.definition_repos.service import RepoError
+
+    svc, err = _repo_service(deps)
+    if err:
+        return err
+    try:
+        status = await svc.sync(repo_id)
+    except RepoError as exc:
+        return str(exc)
+    return json.dumps(status.model_dump(mode="json"), indent=2)

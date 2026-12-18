@@ -1261,6 +1261,16 @@ async def get_workflow_graph(
     }
 
 
+async def _repo_guard(coro) -> None:
+    """Edits of items from a definition repository (app.application.definition_repos.items)."""
+    from app.application.definition_repos.items import RepoError
+
+    try:
+        await coro
+    except RepoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
 @router.put("/{workflow_id}")
 async def update_workflow(
     workflow_id: str,
@@ -1325,6 +1335,8 @@ async def update_workflow(
         pack_version=existing.pack_version,
         **visibility_kwargs(body.visibility, body.team_id),
     )
+    from app.application.definition_repos import items as repo_items
+    await _repo_guard(repo_items.before_save(container, "workflow", existing, defn, body.visibility))
     saved = await container.workflow_backend.update(workflow_id, defn)
     await container.refresh_runner(workflow_id)
     return present_sharing(saved.model_dump(mode="json"), saved)
@@ -1366,6 +1378,8 @@ async def delete_workflow(
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
     if existing.readonly:
         raise HTTPException(status_code=403, detail=f"Workflow '{workflow_id}' is read-only")
+    from app.application.definition_repos import items as repo_items
+    await _repo_guard(repo_items.before_delete(container, "workflow", existing))
 
     await container.workflow_backend.delete(workflow_id)
     await container.refresh_runner(workflow_id)

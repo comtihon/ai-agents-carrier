@@ -88,9 +88,20 @@ async def get_pool(pool_id: str, container: ApplicationContainer = Depends(get_c
     return await _present(container, await _pool(container, pool_id))
 
 
+def _refuse_managed(pool: Any) -> None:
+    """A pool from a definition repository is changed in git only."""
+    from app.application.definition_repos.items import RepoError, refuse_if_managed
+
+    try:
+        refuse_if_managed("runtime pool", pool)
+    except RepoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
 @router.put("/{pool_id}")
 async def update_pool(pool_id: str, body: PoolUpdate, container: ApplicationContainer = Depends(get_container)):
     existing = await _pool(container, pool_id)
+    _refuse_managed(existing)
     pool = RuntimePool(
         id=pool_id,
         name=existing.name if body.name is None else body.name,
@@ -104,7 +115,7 @@ async def update_pool(pool_id: str, body: PoolUpdate, container: ApplicationCont
 
 @router.delete("/{pool_id}", status_code=204)
 async def delete_pool(pool_id: str, container: ApplicationContainer = Depends(get_container)):
-    await _pool(container, pool_id)
+    _refuse_managed(await _pool(container, pool_id))
     agents = await unwrap(container.agent_backend).list() if container.agent_backend is not None else []
     users = [a.id for a in agents if a.default_runtime == "pool" and a.pool_id == pool_id]
     if users:
@@ -119,6 +130,7 @@ async def delete_pool(pool_id: str, container: ApplicationContainer = Depends(ge
 @router.post("/{pool_id}/members", status_code=201)
 async def join_pool(pool_id: str, body: MemberAdd, container: ApplicationContainer = Depends(get_container)):
     pool = await _pool(container, pool_id)
+    _refuse_managed(pool)
     agent = await container.agent_backend.get(body.agent_id) if container.agent_backend is not None else None
     if agent is None:
         raise HTTPException(status_code=404, detail=f"Agent '{body.agent_id}' not found")
@@ -129,6 +141,7 @@ async def join_pool(pool_id: str, body: MemberAdd, container: ApplicationContain
 @router.delete("/{pool_id}/members/{agent_id}")
 async def leave_pool(pool_id: str, agent_id: str, container: ApplicationContainer = Depends(get_container)):
     pool = await _pool(container, pool_id)
+    _refuse_managed(pool)
     agent = await unwrap(container.agent_backend).get(agent_id) if container.agent_backend is not None else None
     await remove_member(unwrap(_backend(container)), pool, agent_id, agent)
     return await _present(container, await _pool(container, pool_id))

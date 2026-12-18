@@ -177,6 +177,10 @@ class ApplicationContainer:
     # Runtime pools (app.application.runtime_pools): sets of runner agents a
     # pool agent runs on. None in legacy test setups: the pool routes answer 404.
     runtime_pool_backend: Any = None
+    # Definition repositories (app.application.definition_repos): the store,
+    # and the service built on it in __post_init__-free style by
+    # :meth:`definition_repo_service`.
+    definition_repo_backend: Any = None
     # Slots and queues of concurrency-limited agent runtimes
     # (app.application.concurrency). None: the process-local in-memory store.
     concurrency_backend: Any = None
@@ -376,6 +380,11 @@ class ApplicationContainer:
             self.schedules.register_handler("sys.pvc_lease_cleanup", self._sys_tick(_pvc_cleanup))
         if self.warm_pod_repository is not None:
             self.schedules.register_handler("sys.warm_pod_ttl_cleanup", self._sys_tick(self._cleanup_expired_warm_pods))
+        if self.definition_repo_service() is not None:
+            async def _definition_repos() -> None:
+                await self.definition_repo_service().tick()
+
+            self.schedules.register_handler("sys.definition_repo_sync", self._sys_tick(_definition_repos))
         if self.runner_backend is not None and s.acp_runners_enabled and s.proxy_auto_update_enabled:
             from app.application import proxy_releases
 
@@ -383,6 +392,35 @@ class ApplicationContainer:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+
+    def definition_repo_service(self) -> Any:
+        """The definition repository service, or None when the feature is off."""
+        if self.definition_repo_backend is None or not self.settings.definition_repos_enabled:
+            return None
+        svc = self.__dict__.get("_definition_repo_service")
+        if svc is None:
+            from app.application.definition_repos.service import DefinitionRepoService
+            from app.application.definition_repos.sync import Stores
+
+            def stores() -> Stores:
+                from app.application.runners import get_runner_hub
+
+                hub = get_runner_hub()
+                return Stores(
+                    agents=unwrap(self.agent_backend), workflows=unwrap(self.workflow_backend),
+                    pools=unwrap(self.runtime_pool_backend), runners=self.runner_backend,
+                    scripts=unwrap(self.script_backend), refresh_workflow=self.refresh_runner,
+                    drop_runner=hub.drop,
+                    check_references=self._visibility_guard().check_references,
+                )
+
+            async def team_exists(team_id: str) -> bool:
+                directory = self.team_directory
+                return directory is None or await directory.get_team(team_id) is not None
+
+            svc = DefinitionRepoService(self.definition_repo_backend, self.settings, stores, team_exists=team_exists)
+            object.__setattr__(self, "_definition_repo_service", svc)
+        return svc
 
     @staticmethod
     def _sys_tick(job: Callable[[], Any]) -> Callable[[ScheduleFire], Any]:
@@ -408,6 +446,7 @@ class ApplicationContainer:
             "sys.pvc_lease_cleanup": 300.0,
             "sys.warm_pod_ttl_cleanup": 600.0,
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
+            "sys.definition_repo_sync": 60.0,
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)
@@ -1760,6 +1799,9 @@ class ApplicationContainer:
             await unwrap(self.workflow_backend).close()
         if isinstance(unwrap(self.agent_backend), MongoAgentBackend):
             await unwrap(self.agent_backend).close()
+        close = getattr(self.definition_repo_backend, "close", None)
+        if close is not None:
+            await close()
         if self.runner_backend is not None and hasattr(self.runner_backend, "close"):
             await self.runner_backend.close()
         if hasattr(unwrap(self.runtime_pool_backend), "close"):
@@ -1980,6 +2022,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
     team_directory = MongoTeamDirectory(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.runner_backend import MongoRunnerBackend
     runner_backend = MongoRunnerBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
+    from app.infrastructure.persistence.definition_repo_backend import MongoDefinitionRepoBackend
     from app.infrastructure.persistence.runtime_pool_backend import MongoRuntimePoolBackend
     runtime_pool_backend = MongoRuntimePoolBackend(settings.resolved_mongodb_uri(), settings.mongodb_database)
     from app.infrastructure.persistence.concurrency_backend import MongoConcurrencyBackend
@@ -2036,6 +2079,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
         warm_pod_repository=warm_pod_repository,
         runner_backend=runner_backend,
         runtime_pool_backend=runtime_pool_backend,
+        definition_repo_backend=MongoDefinitionRepoBackend(settings.resolved_mongodb_uri(), settings.mongodb_database),
         concurrency_backend=concurrency_backend,
         schedule_backend=schedule_backend,
         run_ownership=run_ownership,

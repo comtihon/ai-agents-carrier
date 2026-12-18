@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from app.domain.models.definition_repo import ItemSource
 from app.domain.models.agent_addon import (
     AnyAgentAddon,
     DatasourceAddon,
@@ -103,6 +104,9 @@ class AgentDefinition(GrantableResource):
     # Carrier's own agent (app.application.default_agent): seeded at startup,
     # never edited, shared or deleted through the API.
     builtin: bool = False
+    # Set when the agent comes from a definition repository (docs/definition-repos.md);
+    # only the repository sync sets it.
+    source: ItemSource | None = None
 
     # Timestamps
     created_at: datetime | None = None

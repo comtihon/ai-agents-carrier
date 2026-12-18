@@ -561,6 +561,62 @@ def register_management_tools(
         """
         return await core.update_runner_concurrency(deps(), runner_id, agent, max_concurrency)
 
+    async def list_definition_repos() -> str:
+        """Git repositories carrier syncs agents, workflows, pools and runners from (super admins).
+
+        Returns JSON per repository: url, ref, path, mode (read_only |
+        read_write), visibility, trusted, enabled and the last sync status
+        (state, commit, counts, problems).
+        """
+        return await core.list_definition_repos(deps())
+
+    async def get_definition_repo(repo_id: str) -> str:
+        """One definition repository with its full status and pre-authorised runners (super admins)."""
+        return await core.get_definition_repo(deps(), repo_id)
+
+    async def create_definition_repo(
+        repo_id: str, url: str, name: str = "", ref: str = "main", path: str = "", mode: str = "read_only",
+        visibility: str = "public", team_id: str = "", trusted: bool = False, prune: bool = True,
+        enabled: bool = True, poll_interval_s: int = 300,
+    ) -> str:
+        """Connect a git repository of agents/workflows/pools/runners and sync it (super admins).
+
+        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.
+        path: folder inside the repository holding agents/, workflows/,
+        pools/, runners/. mode: read_only, or read_write (edits in carrier
+        are committed and pushed). visibility: public | team (team_id) |
+        private — every item gets it. trusted: allow executable content
+        (python/execute steps, docker/k8s agents, brain access) and runners.
+        This tool takes no credentials: a private repository needs its token
+        or SSH key set in Administration → Repositories.
+        """
+        return await core.create_definition_repo(
+            deps(), repo_id, url, name, ref, path, mode, visibility, team_id, trusted, prune, enabled,
+            poll_interval_s,
+        )
+
+    async def update_definition_repo(
+        repo_id: str, name: str | None = None, url: str | None = None, ref: str | None = None,
+        path: str | None = None, mode: str | None = None, visibility: str | None = None,
+        team_id: str | None = None, trusted: bool | None = None, prune: bool | None = None,
+        enabled: bool | None = None, poll_interval_s: int | None = None,
+    ) -> str:
+        """Change a definition repository's settings (omitted ones stay) and sync it (super admins).
+        Credentials are kept as stored; change them in the UI."""
+        return await core.update_definition_repo(
+            deps(), repo_id, name, url, ref, path, mode, visibility, team_id, trusted, prune, enabled,
+            poll_interval_s,
+        )
+
+    async def delete_definition_repo(repo_id: str, keep_items: bool = False) -> str:
+        """Remove a definition repository (super admins). Its items are deleted and its runners
+        revoked, or with keep_items=true detached and kept as ordinary items."""
+        return await core.delete_definition_repo(deps(), repo_id, keep_items)
+
+    async def sync_definition_repo(repo_id: str) -> str:
+        """Fetch a definition repository now and apply it; returns the sync status (super admins)."""
+        return await core.sync_definition_repo(deps(), repo_id)
+
     async def list_runner_versions() -> str:
         """acp-web-proxy versions of the connected machines (runners).
 
@@ -1765,6 +1821,8 @@ def register_management_tools(
         post_message, read_messages, read_thread, send_direct_message,
         delete_message,
         list_runner_versions, set_runner_proxy_version, set_runner_auto_update, retry_runner_update,
+        list_definition_repos, get_definition_repo, create_definition_repo, update_definition_repo,
+        delete_definition_repo, sync_definition_repo,
         who_am_i, list_teams, list_users, create_team, rename_team, delete_team,
         set_team_member, remove_team_member, set_resource_visibility,
         list_resource_grants, grant_resource_access, revoke_resource_access,

@@ -112,6 +112,13 @@ EXPECTED_TOOL_PERMISSIONS: dict[str, Permission] = {
     "list_agent_concurrency": Permission.READ,
     "update_runner_concurrency": Permission.WRITE,
     "list_runner_versions": Permission.READ,
+    # definition repositories: super admins only, checked inside on top of the tier
+    "list_definition_repos": Permission.READ,
+    "get_definition_repo": Permission.READ,
+    "create_definition_repo": Permission.WRITE,
+    "update_definition_repo": Permission.WRITE,
+    "delete_definition_repo": Permission.DELETE,
+    "sync_definition_repo": Permission.WRITE,
     "set_runner_proxy_version": Permission.WRITE,
     "retry_runner_update": Permission.WRITE,
     "set_runner_auto_update": Permission.WRITE,

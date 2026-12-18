@@ -36,6 +36,7 @@ nav:
       - GitHub: github.md
       - Shared memory (gbrain): gbrain.md
       - Integration workflow packs: integration-packs.md
+      - Definition repositories: definition-repos.md
       - Add-ons: add-ons.md
   - Access control: access-control.md
   - Deployment (Helm): deployment.md
