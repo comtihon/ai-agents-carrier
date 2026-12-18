@@ -60,6 +60,8 @@ mcpIntegrations:
 | `env` / `envFromConfig` | Literal env vars, or ones copied from a backend env var / `.env` key |
 | `prestartHttp` | `false` when the CLI cannot be re-hosted over HTTP by the agent |
 | `eagerStart` | `false` when the backend must not dial the server during startup |
+| `gitRead` | `true` lets agents clone the step's `github_repositories` read-only (`auth: github_app` servers, through the credential broker) |
+| `allowedTools` | Tool names (fnmatch globs) agents may call through the broker; default all |
 
 Tokens are referenced by env var name, never inlined: the JSON blob lives in a
 ConfigMap, so `apiKeyEnv` + `apiKeySecret` keeps the secret in a Secret. For a
