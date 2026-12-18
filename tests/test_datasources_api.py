@@ -20,6 +20,36 @@ from app.infrastructure.persistence.mongo import MongoGraphRunRepository
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Resolve host names to a fixed public address instead of asking DNS.
+
+    Saving a data source runs the egress policy's save-time check on its
+    base_url (``definition_url_error``), which resolves the host and refuses
+    the save if *any* answer is not a public address. These tests use
+    ``api.github.com``; on 2026-12-18 eleven of them failed on main with 422
+    only in GitHub Actions (a re-run passed), i.e. on whatever the runner's
+    resolver answered at that moment. What these tests check is the API, not
+    the network: names resolve to a documentation-free public IP, and IP
+    literals still go through the real policy (``_resolve`` returns them
+    without a lookup), so a metadata or private base_url is still refused.
+    """
+    import ipaddress
+
+    from app.infrastructure.net import egress
+
+    real_resolve = egress._resolve
+
+    async def _resolve(host: str, port: int):
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return [ipaddress.ip_address("140.82.121.5")]
+        return await real_resolve(host, port)
+
+    monkeypatch.setattr(egress, "_resolve", _resolve)
+
+
 def _executor(**kwargs):
     """An executor with a throw-away stream store.
 
