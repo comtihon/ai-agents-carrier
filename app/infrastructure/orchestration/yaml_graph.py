@@ -2739,8 +2739,12 @@ class YamlGraphRunner:
         App integration's installation token.
 
         ``operation``: ``get_issue`` | ``comment`` (``text``) | ``add_labels``
-        (``labels``: a list or a comma-separated string). Pull requests are
-        issues to GitHub, so all three work on them too.
+        (``labels``: a list or a comma-separated string) | ``merge`` (pull
+        requests only: waits up to ``wait_seconds``, default 1800, max 7200,
+        polling every ``poll_seconds`` for the head commit's checks, then
+        merges with that SHA pinned under the auto-merge policy's guards
+        except the update type; ``merge_method`` overrides the policy's).
+        Pull requests are issues to GitHub, so the others work on them too.
 
         ``repo`` defaults to ``{<trigger output_key>.repo}`` (the workflow's
         ``github_trigger``, ``github_event`` by default) and ``number`` to that
@@ -2758,7 +2762,7 @@ class YamlGraphRunner:
 
         graph_id = self.id
         operation = str(step.get("operation") or "get_issue")
-        known = ("get_issue", "comment", "add_labels")
+        known = ("get_issue", "comment", "add_labels", "merge")
         if operation not in known:
             raise ValueError(
                 f"Step '{step['id']}' in graph '{graph_id}': unknown github operation "
@@ -2806,6 +2810,8 @@ class YamlGraphRunner:
                     if not text:
                         raise GitHubApiError("comment needs a non-empty text")
                     result = await client.comment(repo, number, text)
+                elif operation == "merge":
+                    result = await self._github_merge(step, state, client, repo, number)
                 else:  # add_labels
                     raw = step.get("labels") or []
                     items = raw if isinstance(raw, list) else str(raw).split(",")
@@ -2824,6 +2830,30 @@ class YamlGraphRunner:
             return {output_key: {"ok": True, "operation": operation, "repo": repo, "number": number, "result": result}}
 
         return node
+
+    async def _github_merge(self, step: dict[str, Any], state: dict, client: Any, repo: str, number: int) -> dict:
+        """``operation: merge`` of a ``github`` step (see :meth:`_github_node`)."""
+        from app.application.github_events import merge_when_green
+        from app.infrastructure.github.client import GitHubApiError
+
+        def seconds(field: str, default: float) -> float:
+            raw = self._render(str(step[field]), state).strip() if step.get(field) not in (None, "") else ""
+            try:
+                return float(raw) if raw else default
+            except ValueError:
+                raise GitHubApiError(f"{field} is not a number: {raw[:40]!r}") from None
+
+        method = self._render(str(step.get("merge_method") or ""), state).strip() or None
+        if method not in (None, "merge", "squash", "rebase"):
+            raise GitHubApiError(f"merge_method must be merge, squash or rebase, not {method!r}")
+        policy = await self._github.policy()
+        outcome = await merge_when_green(
+            client, repo, number, policy,
+            wait_seconds=seconds("wait_seconds", 1800), poll_seconds=seconds("poll_seconds", 30), method=method,
+        )
+        if not outcome.get("merged"):
+            raise GitHubApiError(f"not merged: {outcome.get('reason')}")
+        return outcome
 
     def _sentry_node(self, step: dict[str, Any]):
         """One Sentry operation on one issue, with the integration's credentials.

@@ -330,6 +330,28 @@ connected for the repository. All are `{key}` templates; set `repo` and
 `output_key` (default the step id) as `{ok, operation, repo, number,
 result}`; a GitHub error fails the step unless `ignore_errors: true`.
 
+**`operation: merge`** (pull requests) is how a workflow merges a pull
+request it made green, a major update included:
+
+```yaml
+- id: merge
+  type: github
+  operation: merge                 # repo / number default to the event's PR
+  wait_seconds: 1800               # default 1800, at most 7200
+  poll_seconds: 30                 # default 30
+  # merge_method: squash           # default: auto_merge.merge_method
+```
+
+It reads the pull request and its head commit's checks fresh, and waits while
+they are pending (none reported yet, or still running; a push restarts the
+wait on the new head). Red stops at once. Green merges with that head SHA
+pinned. The guards of the `auto_merge` action hold, except the update type:
+the base branch must be in `auto_merge.base_branches` (never `main` /
+`master`), the author in `auto_merge.authors`, and the pull request open, not
+a draft and mergeable. Not merged fails the step with the reason
+(`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
+sha}` under `result`. Agents get no merge tool: merging stays with carrier.
+
 ### Security: issue text is untrusted
 
 Anyone who may open an issue or comment writes `issue_title`, `issue_body`

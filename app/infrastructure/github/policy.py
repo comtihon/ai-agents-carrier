@@ -207,6 +207,32 @@ def needs_pull_request(policy: GitHubPolicy) -> bool:
 # ── auto-merge guards ────────────────────────────────────────────────────────
 
 
+def checks_state(check_runs: list[dict[str, Any]], status: dict[str, Any]) -> tuple[str, str | None]:
+    """``("green", None)``, ``("pending", why)`` or ``("red", why)`` for a commit's checks.
+
+    Pending: no check reported yet, a check run not completed, or a pending
+    combined status: waiting may still turn it green. Red: a check run that
+    completed with anything but success / neutral / skipped, or a failing
+    combined status.
+    """
+    statuses = int(status.get("total_count") or len(status.get("statuses") or []))
+    if not check_runs and not statuses:
+        return "pending", "no checks reported for the head commit"
+    pending: str | None = None
+    for run in check_runs:
+        name = run.get("name") or "?"
+        if run.get("status") != "completed":
+            pending = pending or f"check '{name}' is still {run.get('status') or 'pending'}"
+        elif run.get("conclusion") not in GREEN_CONCLUSIONS:
+            return "red", f"check '{name}' concluded {run.get('conclusion')}"
+    state = status.get("state")
+    if statuses and state in ("failure", "error"):
+        return "red", f"commit status is {state}"
+    if statuses and state != "success":
+        pending = pending or f"commit status is {state}"
+    return ("pending", pending) if pending else ("green", None)
+
+
 def checks_refusal(check_runs: list[dict[str, Any]], status: dict[str, Any]) -> str | None:
     """Why the commit's checks are not all green, or ``None`` when they are.
 
@@ -241,6 +267,22 @@ def merge_refusal(
     *pr* is the pull request as the REST API reports it now, not as a webhook
     described it earlier.
     """
+    refusal = pull_refusal(policy, pr)
+    if refusal:
+        return refusal
+    if update_type not in MERGEABLE_UPDATE_TYPES or not _in(update_type, policy.update_types):
+        return f"a {update_type or 'unknown'} update is not auto-merged"
+    return checks_refusal(check_runs, status)
+
+
+def pull_refusal(policy: AutoMergePolicy, pr: dict[str, Any]) -> str | None:
+    """Why carrier must not merge this pull request whatever its checks say,
+    or ``None``: the guards of every carrier merge except the update type.
+
+    Shared by the ``auto_merge`` action (which also limits the update type)
+    and a workflow's ``github`` step ``operation: merge`` (which merges a
+    pull request a workflow made green, majors included).
+    """
     base = str((pr.get("base") or {}).get("ref") or "")
     author = str((pr.get("user") or {}).get("login") or "")
     if pr.get("state") != "open" or pr.get("merged"):
@@ -248,13 +290,11 @@ def merge_refusal(
     if pr.get("draft"):
         return "the pull request is a draft"
     if base.lower() in PROTECTED_BRANCHES:
-        return f"auto-merge into '{base}' is never allowed"
+        return f"merging into '{base}' is never allowed"
     if not _in(base, policy.base_branches):
         return f"base branch '{base}' is not in the auto-merge allowlist"
     if not _in(author, policy.authors):
         return f"author '{author}' is not in the auto-merge allowlist"
-    if update_type not in MERGEABLE_UPDATE_TYPES or not _in(update_type, policy.update_types):
-        return f"a {update_type or 'unknown'} update is not auto-merged"
     if pr.get("mergeable") is False:
         return "GitHub reports the pull request as not mergeable"
-    return checks_refusal(check_runs, status)
+    return None
