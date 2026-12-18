@@ -331,3 +331,82 @@ def test_gbrain_daily_pass_keeps_cycle_order_and_continues_on_errors():
         seen.append(cur)
         cur = by_id[cur]["next"]
     assert seen == [s["id"] for s in steps]
+
+
+# ── Sentry pack ──────────────────────────────────────────────────────────────
+
+
+class _FakeSentry:
+    def __init__(self, configured: bool = True) -> None:
+        self.configured = configured
+
+    async def config(self):
+        return object() if self.configured else None
+
+
+def _sentry_container(tmp_path: Path, *, configured: bool = True) -> _Container:
+    container = _Container(tmp_path, configured=False)  # no gbrain: only Sentry seeds
+    container.sentry = _FakeSentry(configured)
+    return container
+
+
+def test_sentry_pack_builds_and_uses_only_the_default_agent():
+    from app.application.default_agent import DEFAULT_AGENT_ID
+
+    pack = load_pack(Path(PACKS) / "sentry", "sentry")
+    assert pack is not None and pack.agents == ()
+    assert {w.default_key for w in pack.workflows} == {"fix-pr"}
+    mcp = MagicMock(spec=McpToolsProvider)
+    mcp.get_tool = MagicMock(return_value=None)
+    mcp.get_tools = MagicMock(return_value=[])
+    for w in pack.workflows:
+        steps = w.definition["steps"]
+        assert steps[0]["type"] == "sentry_trigger"
+        agents = {s["agent_id"] for s in steps if s.get("type") in ("claude-agent", "langgraph-agent")}
+        assert agents == {DEFAULT_AGENT_ID}, w.default_key
+        runner = YamlGraphRunner(
+            {"id": w.default_key, **w.definition},
+            llm=FakeMessagesListChatModel(responses=[AIMessage(content="x")]), mcp_tools_provider=mcp,
+        )
+        assert runner._build() is not None, w.default_key
+
+
+async def test_sentry_pack_is_seeded_once_when_sentry_is_configured(tmp_path, as_subject):
+    container = _sentry_container(tmp_path)
+    await IntegrationPacks(container).seed_active()
+    inner = container.workflow_backend.inner
+    wf = await inner.get(workflow_id_for("sentry", "fix-pr", "global"))
+    assert wf is not None and wf.id == "sentry-fix-pr"
+    assert wf.enabled is False and wf.integration == "sentry" and wf.managed_by == "integration:sentry"
+    assert wf.visibility == "public" and wf.owner_id is None
+    assert await IntegrationPacks(container).seed("sentry", "global") == []
+
+    as_subject(ADMIN)
+    rows = await int_routes.list_default_workflows("sentry", None, container)
+    assert [(r["default_key"], r["state"]) for r in rows] == [("fix-pr", "default")]
+    # Organisation-wide: no team scope of its own.
+    with pytest.raises(HTTPException) as err:
+        await int_routes.list_default_workflows("sentry", "t1", container)
+    assert err.value.status_code == 409
+
+
+async def test_sentry_pack_is_not_seeded_without_sentry(tmp_path, as_subject):
+    container = _sentry_container(tmp_path, configured=False)
+    await IntegrationPacks(container).seed_active()
+    assert await container.workflow_backend.inner.get("sentry-fix-pr") is None
+    as_subject(ADMIN)
+    with pytest.raises(HTTPException) as err:
+        await int_routes.list_default_workflows("sentry", None, container)
+    assert err.value.status_code == 409
+
+
+async def test_saving_sentry_settings_seeds_its_pack(tmp_path, as_subject):
+    container = _sentry_container(tmp_path)
+    await int_routes._seed_sentry_pack(container)
+    assert await container.workflow_backend.inner.get("sentry-fix-pr") is not None
+
+
+def test_sentry_steps_stay_built_in(tmp_path):
+    from app.application.integration_workflows import integration_of_steps
+
+    assert integration_of_steps([{"id": "t", "type": "sentry_trigger"}, {"id": "s", "type": "sentry"}]) is None

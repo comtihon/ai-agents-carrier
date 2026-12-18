@@ -1,6 +1,6 @@
 # Integration workflow packs
 
-An integration (gbrain today; Sentry and GitHub can follow) can ship
+An integration (gbrain and Sentry today; GitHub can follow) can ship
 **default workflows**: ready-made workflows created for an admin the first
 time the integration is connected, so nobody builds them from scratch.
 
@@ -18,12 +18,22 @@ workflow: an ordinary workflow definition (`name`, `description`, `steps`,
 `agents/*.yaml` holds agent definitions the pack's workflows use; each is
 created once if absent and never overwritten.
 
+## Packs
+
+| Integration | Pack | Default workflows | Agents |
+|---|---|---|---|
+| gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
+| Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
+
+Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
+in their own workflows; only the pack's workflows carry `integration: sentry`.
+
 ## Workflow fields
 
 | Field | Meaning |
 |---|---|
-| `integration` | `"gbrain"` or `null`. Set on a default workflow, on any workflow saved with that integration's step types, and kept by copies. Such a workflow is listed, readable and editable only by users who may modify the integration (super admins) — for everyone else it does not exist (404), whatever its visibility or grants. |
-| `managed_by` | `"integration:gbrain"` on a default workflow, else `null`. Only these are touched by *recreate*. |
+| `integration` | `"gbrain"`, `"sentry"` or `null`. Set on a default workflow, on any workflow saved with that integration's step types, and kept by copies. Such a workflow is listed, readable and editable only by users who may modify the integration (super admins) — for everyone else it does not exist (404), whatever its visibility or grants. |
+| `managed_by` | `"integration:gbrain"` / `"integration:sentry"` on a default workflow, else `null`. Only these are touched by *recreate*. |
 | `default_key` | The pack entry it came from. |
 | `pack_version` | The pack version it was created or last recreated from. |
 
@@ -36,7 +46,8 @@ default workflow keeps them.
   configuration, or a team with its own (e.g. a team gbrain brain) — every pack
   workflow is created **disabled**, with id `<integration>-<default_key>`
   (global, public) or `<integration>-<default_key>--<team id>` (shared with
-  that team). A marker in Mongo (`integration_pack_markers`) makes this happen
+  that team). Sentry is configured for the whole carrier, so it has only the
+  global scope. A marker in Mongo (`integration_pack_markers`) makes this happen
   once per scope, on whichever replica gets there first: when the settings are
   saved in the UI, and at startup for deployment-configured scopes. Deleting a
   default workflow does not bring it back on restart.
