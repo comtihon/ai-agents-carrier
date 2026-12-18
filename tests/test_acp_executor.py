@@ -545,6 +545,26 @@ async def test_config_options_are_set_on_the_new_session_before_the_prompt():
 
 
 @pytest.mark.asyncio
+async def test_step_session_options_override_the_agent_options_on_the_session():
+    from app.domain.models.agent_usage import apply_session_options
+
+    proxy = FakeProxy()
+    await proxy.start()
+    try:
+        agent = apply_session_options(
+            _opt_agent(acp_config_options={"model": "gpt-6.3-astra", "reasoning_effort": "high"}),
+            {"id": "code", "model": "gpt-6-sol", "reasoning_effort": "medium"},
+        )
+        await _run(proxy, agent=agent)
+    finally:
+        await proxy.stop()
+    assert proxy.config_options == [
+        {"sessionId": "sess-1", "configId": "model", "value": "gpt-6-sol"},
+        {"sessionId": "sess-1", "configId": "reasoning_effort", "value": "medium"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_no_config_options_configured_none_sent():
     proxy = FakeProxy()
     await proxy.start()

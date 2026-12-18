@@ -184,3 +184,89 @@ async def test_execute_agent_step_runs_the_use_where_the_step_says(monkeypatch, 
     a = seen["agent"]
     assert (seen["via"], a.default_runtime, a.pool_id, a.runner_id) == expect
     assert any(x.type == "s3" and x.bucket == "wf" for x in a.addons)
+
+
+# ─── per-step ACP session options (model / reasoning_effort) ──────────────────
+
+from app.domain.models.agent_usage import apply_session_options, step_session_options  # noqa: E402
+
+CODEX = AgentDefinition(
+    id="box-codex", default_runtime="runner", runner_id="rnr-1", protocol="acp", acp_agent="codex",
+    agent_input={"runner_wait_s": 3600, "acp_config_options": {"model": "gpt-6.3-astra", "fast-mode": "off"}},
+)
+
+
+def test_step_without_session_options_keeps_the_agent():
+    assert step_session_options({"id": "m"}) == {}
+    assert apply_session_options(CODEX, {"id": "m"}) is CODEX
+
+
+def test_step_model_and_effort_override_the_agent_for_this_use_only():
+    a = apply_session_options(CODEX, {"id": "m", "model": "gpt-6-sol", "reasoning_effort": "medium"})
+    assert a.agent_input["acp_config_options"] == {"model": "gpt-6-sol", "fast-mode": "off", "reasoning_effort": "medium"}
+    assert a.agent_input["runner_wait_s"] == 3600
+    # the stored definition is untouched
+    assert CODEX.agent_input["acp_config_options"] == {"model": "gpt-6.3-astra", "fast-mode": "off"}
+
+
+def test_named_fields_win_over_the_step_acp_config_options_mapping():
+    opts = step_session_options({"id": "m", "acp_config_options": {"model": "gpt-6-luna", "mode": "agent"}, "model": "gpt-6-sol"})
+    assert opts == {"model": "gpt-6-sol", "mode": "agent"}
+
+
+@pytest.mark.parametrize("value", ["", "   ", None])
+def test_an_empty_rendered_option_falls_back_to_the_agent_default(value):
+    a = apply_session_options(CODEX, {"id": "m", "model": value, "reasoning_effort": " low "})
+    assert a.agent_input["acp_config_options"] == {"model": "gpt-6.3-astra", "fast-mode": "off", "reasoning_effort": "low"}
+
+
+def test_session_options_on_a_non_acp_agent_fail_instead_of_running_on_the_default():
+    http_agent = AgentDefinition(id="pi", default_runtime="k8s", protocol="http-poll")
+    with pytest.raises(ValueError, match="ACP agents only"):
+        apply_session_options(http_agent, {"id": "m", "model": "gpt-6-sol"})
+
+
+def test_acp_config_options_must_be_a_mapping():
+    with pytest.raises(ValueError, match="must be a mapping"):
+        step_session_options({"id": "m", "acp_config_options": ["model"]})
+
+
+def test_graph_renders_session_options_from_state():
+    from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner
+
+    graph = SimpleNamespace(_render=YamlGraphRunner._render)
+    step = {"id": "m", "model": "{mode[model]}", "reasoning_effort": "medium",
+            "acp_config_options": {"fast-mode": "{mode[fast]}", "n": 3}}
+    out = YamlGraphRunner._render_session_options(graph, step, {"mode": {"model": "gpt-6-sol"}})
+    assert out["model"] == "gpt-6-sol" and out["reasoning_effort"] == "medium"
+    assert out["acp_config_options"] == {"fast-mode": "", "n": 3}
+    assert step["model"] == "{mode[model]}"  # the step definition is not mutated
+    # rendered empty -> dropped -> the agent's default applies
+    assert apply_session_options(CODEX, out).agent_input["acp_config_options"] == {
+        "model": "gpt-6-sol", "fast-mode": "off", "reasoning_effort": "medium", "n": 3}
+    plain = {"id": "m"}
+    assert YamlGraphRunner._render_session_options(graph, plain, {}) is plain
+
+
+async def test_agent_step_runs_the_acp_session_with_the_step_options(monkeypatch):
+    """execute_agent_step hands run_acp_agent the agent as this step uses it."""
+    from app.core.config import get_settings
+    from app.steps import acp_executor
+    from app.steps.agent_executor import execute_agent_step
+
+    seen: list[AgentDefinition] = []
+
+    async def fake_run(**kw):
+        seen.append(kw["agent_def"])
+        return {"result": "done"}
+
+    class Backend:
+        async def get(self, agent_id):
+            return CODEX if agent_id == CODEX.id else None
+
+    monkeypatch.setattr(acp_executor, "run_acp_agent", fake_run)
+    step = {"id": "model", "type": "claude-agent", "agent_id": CODEX.id, "model": "gpt-6-sol", "reasoning_effort": "medium"}
+    await execute_agent_step(step, {"request": "look"}, Backend(), "run-1", "http://carrier",
+                             settings=get_settings(), use_meta_llm=False)
+    assert seen[0].agent_input["acp_config_options"] == {"model": "gpt-6-sol", "fast-mode": "off", "reasoning_effort": "medium"}
+    assert CODEX.agent_input["acp_config_options"]["model"] == "gpt-6.3-astra"
