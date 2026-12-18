@@ -36,7 +36,7 @@ dependencies = [
   "kubernetes>=28.1.0",
   # Service account impersonation for `google` data source auth (Sheets/Drive)
   "google-auth>=2.30,<3.0",
-  "google-cloud-storage>=2.18,<3.0",
+  "google-cloud-storage>=2.18,<4.0",
   "google-cloud-pubsub>=2.23,<3.0",
   "google-cloud-bigquery>=3.25,<4.0",
   # FastMCP server for /mcp/datasources
