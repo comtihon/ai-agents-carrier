@@ -36,7 +36,9 @@ from app.core.secrets import SecretProvider
 
 logger = logging.getLogger(__name__)
 
-SECRET_FIELD: dict[str, str] = {"bearer": "token", "basic": "password", "header": "value"}
+SECRET_FIELD: dict[str, str] = {
+    "bearer": "token", "basic": "password", "header": "value", "query": "value",
+}
 REF_FIELDS = ("from_config", "secret_ref", "secret_enc")
 ENC_PREFIX = "kms1:"
 
