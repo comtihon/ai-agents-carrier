@@ -302,6 +302,9 @@ _SYSTEM_ONLY_ALIASES = {
     # every issue of the organisation, the client secret forges webhooks.
     "SENTRY_AUTH_TOKEN",
     "SENTRY_CLIENT_SECRET",
+    # carrier's own error-reporting DSN: lets its holder send fake events
+    # into carrier's Sentry project.
+    "SENTRY_DSN",
     # GitHub integration credentials (app.infrastructure.github). The private
     # key mints tokens for every installation of the App, the webhook secret
     # forges GitHub events, the client secret impersonates the App in OAuth.
@@ -361,6 +364,7 @@ _SECRET_FIELDS: dict[str, str] = {
     "gbrain_wake_secret": "GBRAIN_WAKE_SECRET",
     "sentry_auth_token": "SENTRY_AUTH_TOKEN",
     "sentry_client_secret": "SENTRY_CLIENT_SECRET",
+    "sentry_dsn": "SENTRY_DSN",
     "github_app_private_key": "GITHUB_APP_PRIVATE_KEY",
     "github_app_webhook_secret": "GITHUB_APP_WEBHOOK_SECRET",
     "github_app_client_secret": "GITHUB_APP_CLIENT_SECRET",
@@ -1190,6 +1194,21 @@ class Settings(BaseSettings):
     sentry_dedup_window_seconds: int = Field(default=86400, alias="SENTRY_DEDUP_WINDOW_SECONDS")
     sentry_timeout_seconds: float = Field(default=15.0, alias="SENTRY_TIMEOUT_SECONDS")
 
+    # --- Error reporting to Sentry (app.infrastructure.error_reporting) ---
+    # carrier's *own* exceptions and ERROR logs, sent with the Sentry SDK.
+    # Unrelated to the Sentry integration above (which reads issues with an
+    # auth token): a DSN can only send events. Empty DSN (the default) = off.
+    # Events go out without PII, request bodies or local variables, and with
+    # every known secret masked (see app.infrastructure.error_reporting).
+    sentry_dsn: str | None = Field(default=None, alias="SENTRY_DSN")
+    sentry_environment: str = Field(default="production", alias="SENTRY_ENVIRONMENT")
+    # Empty = carrier's own version (the installed package's version).
+    sentry_release: str | None = Field(default=None, alias="SENTRY_RELEASE")
+    # Fraction of requests sent as performance traces; 0 = errors only.
+    sentry_traces_sample_rate: float = Field(
+        default=0.0, ge=0.0, le=1.0, alias="SENTRY_TRACES_SAMPLE_RATE"
+    )
+
     # --- Agent callback grants (app.infrastructure.auth.callback_grant) ---
     # Signs the per-step grants HTTP-protocol agents present on
     # /runs/{run_id}/agent/{output,question,input,progress}. Falls back to the
@@ -1310,6 +1329,7 @@ class Settings(BaseSettings):
         "callback_grant_signing_key",
         "sentry_auth_token",
         "sentry_client_secret",
+        "sentry_dsn",
         "github_app_webhook_secret",
         "github_app_client_secret",
     )

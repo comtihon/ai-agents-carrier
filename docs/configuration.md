@@ -103,6 +103,33 @@
 | `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest a step stays parked on an agent's usage limit (`agent_input.quota_max_wait_s` per agent) |
 | `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when an agent's limit gives no reset time |
 
+## Error reporting (Sentry SDK)
+
+carrier can send its own unhandled exceptions and `ERROR` log records to a
+Sentry project. This is separate from the [Sentry integration](sentry.md)
+(`SENTRY_URL`, `SENTRY_ORG`, `SENTRY_AUTH_TOKEN`, `SENTRY_CLIENT_SECRET`),
+which lets workflows read and update Sentry issues; either works without the
+other, and they may point at different Sentry organisations.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SENTRY_DSN` | — (off) | DSN of the Sentry project carrier reports to. Empty turns error reporting off. Treated as a secret: masked in logs and outputs, never forwarded to agents, readable from Secret Manager via `SECRET_REFS` |
+| `SENTRY_ENVIRONMENT` | `production` | Sentry environment of the events (`staging`, `home`, …) |
+| `SENTRY_RELEASE` | carrier's version | Release the events are tagged with |
+| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sent as performance traces; `0` sends errors only |
+
+What leaves the process: events are sent without PII (`send_default_pii`
+off), without request bodies, cookies or query strings, without local
+variables, and with credential headers (`Authorization`, `Cookie`, API key /
+token / signature headers) removed. Every string of an event, breadcrumbs
+included, is passed through the same secret masker as logs and run outputs
+(every secret value carrier knows becomes `****`) and through the
+credential-shape redactor. Only the FastAPI/Starlette and logging
+integrations are enabled; the SDK's auto-enabled ones (HTTP clients, MongoDB,
+LangChain) stay off, so prompts, queries and outbound requests are not
+collected. A DSN that fails to initialise logs a warning and leaves reporting
+off; it never stops carrier from starting.
+
 ## Docker runtime — private registry auth
 
 When a workflow step uses `runtime: docker`, the backend pulls the agent image via the Docker daemon. For private registries, set credentials via env vars:

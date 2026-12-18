@@ -90,6 +90,7 @@ from app.infrastructure.auth.datasource_grant import (
     looks_like_grant,
     verify_grant,
 )
+from app.infrastructure.error_reporting import init_error_reporting
 from app.infrastructure.net.secret_mask import get_secret_masker, install_log_masking
 from app.infrastructure.orchestration.chat_agent_loader import load_chat_agent_config
 from app.infrastructure.orchestration.default_workflow import build_default_workflow
@@ -839,6 +840,8 @@ def create_app() -> FastAPI:
     # Know the backend's secret values before anything can log or answer.
     get_secret_masker().load(settings=settings)
     install_log_masking()
+    # Opt-in (SENTRY_DSN); after the masker, which scrubs every event.
+    init_error_reporting(settings)
     app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
     app.state.settings = settings
     # Built once and shared by OAuthMiddleware and the management MCP gate.
