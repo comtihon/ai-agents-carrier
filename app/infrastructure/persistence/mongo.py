@@ -503,6 +503,66 @@ class MongoGraphRunRepository:
         query = self._build_run_query(workflow_id, status, search, exclude_workflow_ids)
         return await self._collection.count_documents(query)
 
+    async def list_groups(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        search: str | None = None,
+        exclude_workflow_ids: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Runs grouped by workflow, the group with the newest run first.
+
+        Each group: ``workflow_id``, ``latest_id`` (its newest run), ``total``
+        and the counts ``completed``, ``failed`` and ``running`` (running,
+        waiting for approval or for an agent). Returns ``(groups, number of
+        groups)``.
+        """
+        query = self._build_run_query(None, None, search, exclude_workflow_ids)
+
+        def count(statuses: tuple[str, ...]) -> dict[str, Any]:
+            return {"$sum": {"$cond": [{"$in": ["$status", list(statuses)]}, 1, 0]}}
+
+        pipeline: list[dict[str, Any]] = [
+            {"$match": query},
+            {"$sort": {"created_at": -1}},
+            {"$group": {
+                "_id": "$graph_id",
+                "latest_id": {"$first": "$_id"},
+                "latest_at": {"$first": "$created_at"},
+                "total": {"$sum": 1},
+                "completed": count(("completed",)),
+                "failed": count(("failed",)),
+                "running": count(INCOMPLETE_STATUSES),
+            }},
+            {"$sort": {"latest_at": -1, "_id": 1}},
+            {"$facet": {
+                "page": [{"$skip": max(offset, 0)}, {"$limit": max(limit, 1)}],
+                "count": [{"$count": "n"}],
+            }},
+        ]
+        result = await self._collection.aggregate(pipeline, allowDiskUse=True).to_list(length=1)
+        facet = result[0] if result else {"page": [], "count": []}
+        groups = [
+            {
+                "workflow_id": g["_id"],
+                "latest_id": g["latest_id"],
+                "total": g["total"],
+                "completed": g["completed"],
+                "failed": g["failed"],
+                "running": g["running"],
+            }
+            for g in facet.get("page", [])
+        ]
+        total = facet["count"][0]["n"] if facet.get("count") else 0
+        return groups, total
+
+    async def get_summaries(self, run_ids: list[str]) -> list[GraphRun]:
+        """The runs with these ids as the list endpoint reads them (no per-step payloads)."""
+        if not run_ids:
+            return []
+        docs = await self._collection.find({"_id": {"$in": run_ids}}, _LIST_PROJECTION).to_list(length=None)
+        return [self._from_doc(doc) for doc in docs]
+
     @staticmethod
     def _to_doc(run: GraphRun) -> dict[str, Any]:
         data = run.model_dump(mode="python")

@@ -294,6 +294,9 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
                 return {"__failed_step__": step_id, "error": f"dynamic step '{step_id}': agent '{entry.agent_id}' in the pool does not exist"}
             # The roster shows the agent as this workflow uses it.
             agents[entry.agent_id] = apply_usage(agent_def, entry.runtime, entry.addons)
+        fallback = await _offer_default_agent(runner, config)
+        if fallback is not None:
+            agents[fallback[0]] = fallback[1]
 
         template = step.get("request_template")
         request = runner._render(template, state) if template else str(state.get("request") or "")
@@ -374,8 +377,17 @@ def validate_dynamic_steps(steps: Any) -> list[str]:
                 loc = ".".join(str(p) for p in err.get("loc", ()))
                 errors.append(f"step '{sid}': {loc + ': ' if loc else ''}{err.get('msg')}")
             continue
+        if config.default_agent:
+            # The built-in agent joins the pool at run time and fills any category.
+            from app.application.default_agent import DEFAULT_AGENT_ID
+            from app.domain.models.dynamic import PoolAgent
+            if config.pool_entry(DEFAULT_AGENT_ID) is None:
+                config.agent_pool.append(PoolAgent(agent_id=DEFAULT_AGENT_ID, max_instances=2))
         if not config.agent_pool:
-            errors.append(f"step '{sid}': agent_pool is empty — select the agents this workflow may use")
+            errors.append(
+                f"step '{sid}': agent_pool is empty — select the agents this workflow may use, "
+                "or allow the default agent (default_agent: true)"
+            )
         for category, slot in config.jobs.items():
             can_fill = any(not a.categories or category in a.categories for a in config.agent_pool)
             if config.agent_pool and slot.min > 0 and not can_fill:
@@ -410,6 +422,34 @@ async def child_summaries(run_repository: Any, run_id: str) -> dict[str, Any]:
             "updated_at": child.updated_at.isoformat() if child.updated_at else None,
         }
     return out
+
+
+async def _offer_default_agent(runner: Any, config: DynamicConfig) -> tuple[str, Any] | None:
+    """Add carrier's built-in agent to *config*'s pool as the last resort.
+
+    Only when the step allows it and the author did not list it themselves (a
+    listed entry is used as written). It runs on the workflow owner's runtime
+    (app.application.default_agent.owner_runtime), else inside carrier.
+    """
+    from app.application.default_agent import DEFAULT_AGENT_ID, owner_runtime
+    from app.application.runners import get_runner_hub
+    from app.domain.models.agent_usage import apply_usage
+    from app.domain.models.dynamic import PoolAgent
+
+    if not config.default_agent or config.pool_entry(DEFAULT_AGENT_ID) is not None:
+        return None
+    agent_def = await _agents_for(runner).get(DEFAULT_AGENT_ID)
+    if agent_def is None:
+        return None
+    runtime = await owner_runtime(
+        getattr(runner, "owner_id", None), hub=get_runner_hub(), agent_backend=runner._agent_backend,
+    )
+    config.agent_pool.append(PoolAgent(agent_id=DEFAULT_AGENT_ID, max_instances=2, runtime=runtime))
+    logger.info(
+        "dynamic step: default agent offered on %s",
+        (runtime or {}).get("runner_id") or (runtime or {}).get("pool_id") or "carrier",
+    )
+    return DEFAULT_AGENT_ID, apply_usage(agent_def, runtime, None)
 
 
 def _agents_for(runner: Any) -> Any:

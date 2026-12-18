@@ -104,6 +104,16 @@ def _require_backend(container: ApplicationContainer) -> None:
         raise HTTPException(status_code=501, detail="Agent backend not configured")
 
 
+def _refuse_builtin(defn: AgentDefinition) -> None:
+    """Carrier's own agents stay as carrier defines them (app.application.default_agent)."""
+    if defn.builtin:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Agent '{defn.id}' is built into carrier and cannot be changed or deleted; "
+                   "create your own agent instead",
+        )
+
+
 _RUNTIMES = ("local", "docker", "k8s", "runner", "pool")
 
 
@@ -232,6 +242,8 @@ async def list_agents(
     granted = await _workflow_agents(container, workflow_id)
     granted_ids = {a.id for a in granted}
     agents += granted
+    # Carrier's own agents come last: users' agents are the ones they look for.
+    agents.sort(key=lambda a: a.builtin)
     if view == "summary":
         return [
             {
@@ -246,6 +258,7 @@ async def list_agents(
                 # agent added from the Runners panel) is a runtime, not a role.
                 "has_prompt": bool((a.agent_input or {}).get("system_prompt")),
                 "max_concurrency": a.max_concurrency,
+                "builtin": a.builtin,
                 **ownership_fields(a),
                 **(
                     {"granted_to_workflow": "read"}
@@ -359,6 +372,7 @@ async def update_agent(
     existing = await container.agent_backend.get(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    _refuse_builtin(existing)
     _require_admin_for_helm(body.helm_chart, body.helm_values, existing)
 
     from pydantic import TypeAdapter
@@ -421,6 +435,7 @@ async def delete_agent(
     existing = await container.agent_backend.get(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    _refuse_builtin(existing)
 
     await container.agent_backend.delete(agent_id)
     from app.application.runtime_pools import drop_agent_everywhere
@@ -460,6 +475,7 @@ async def update_agent_addons(
     existing = await container.agent_backend.get(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    _refuse_builtin(existing)
 
     from pydantic import TypeAdapter
     _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])

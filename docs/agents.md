@@ -12,6 +12,29 @@ Agents are registered persistent definitions that `langgraph-agent` / `claude-ag
 
 `local` needs `LOCAL_AGENT_DIR` set — there is no in-process agent to fall back on, and a step whose runtime resolves to `local` without it fails with a configuration error rather than running something different from production. Definitions written before this — `default_runtime: local` was the old inline LangGraph agent — need switching to `k8s`.
 
+## The built-in default agent
+
+Every carrier has one agent of its own, `carrier-default` ("Default agent"). It
+is created at startup and put back as carrier defines it on every start, so it
+cannot be edited, shared or deleted (the API answers 403). It names no provider
+and no model: a general-purpose role that runs wherever it is placed.
+
+- A static agent step can use it like any agent and pick its runtime with the
+  step's `runtime`. Without one it runs inside carrier, on its configured LLM.
+- A `type: dynamic` step offers it to the meta-agent as the **lowest-priority**
+  agent: listed last in the roster and used only for a job no agent of the
+  pool fits. Turn that off with `default_agent: false` on the step. With the
+  fallback on, an empty `agent_pool` is valid: every job goes to the default agent.
+  The fallback runs on the **workflow owner's runtime**: the owner's first
+  online machine (its default ACP agent), else the owner's first runtime pool
+  with a member online, else inside carrier. A run records no user who started
+  it, so this is the workflow's owner. An ownerless workflow (an integration's
+  default workflow) runs it inside carrier.
+- To run it elsewhere in a dynamic step, list `carrier-default` in the
+  `agent_pool` yourself with the `runtime` you want; that entry is used as written.
+
+`GET /api/v1/agents` lists it last, with `builtin: true` and `can_edit: false`.
+
 ## Runners: agents on users' machines
 
 A **runner** is [acp-web-proxy](https://github.com/comtihon/acp-web-proxy) on a
