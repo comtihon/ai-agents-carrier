@@ -114,6 +114,16 @@ def _refuse_builtin(defn: AgentDefinition) -> None:
         )
 
 
+async def _repo_guard(coro) -> None:
+    """Edits of items from a definition repository (app.application.definition_repos.items)."""
+    from app.application.definition_repos.items import RepoError
+
+    try:
+        await coro
+    except RepoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
 _RUNTIMES = ("local", "docker", "k8s", "runner", "pool")
 
 
@@ -259,6 +269,7 @@ async def list_agents(
                 "has_prompt": bool((a.agent_input or {}).get("system_prompt")),
                 "max_concurrency": a.max_concurrency,
                 "builtin": a.builtin,
+                "source": a.source.model_dump(mode="json") if a.source else None,
                 **ownership_fields(a),
                 **(
                     {"granted_to_workflow": "read"}
@@ -419,6 +430,8 @@ async def update_agent(
         **runner_fields,
         **visibility_kwargs(body.visibility, body.team_id),
     )
+    from app.application.definition_repos import items as repo_items
+    await _repo_guard(repo_items.before_save(container, "agent", existing, defn, body.visibility))
     saved = await container.agent_backend.update(agent_id, defn)
     return _present(saved)
 
@@ -436,6 +449,8 @@ async def delete_agent(
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     _refuse_builtin(existing)
+    from app.application.definition_repos import items as repo_items
+    await _repo_guard(repo_items.before_delete(container, "agent", existing))
 
     await container.agent_backend.delete(agent_id)
     from app.application.runtime_pools import drop_agent_everywhere
@@ -479,8 +494,11 @@ async def update_agent_addons(
 
     from pydantic import TypeAdapter
     _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])
-    existing.addons = _addon_adapter.validate_python(body.addons)
-    saved = await container.agent_backend.update(agent_id, existing)
+    updated = existing.model_copy(deep=True)
+    updated.addons = _addon_adapter.validate_python(body.addons)
+    from app.application.definition_repos import items as repo_items
+    await _repo_guard(repo_items.before_save(container, "agent", existing, updated))
+    saved = await container.agent_backend.update(agent_id, updated)
     return _present(saved)
 
 

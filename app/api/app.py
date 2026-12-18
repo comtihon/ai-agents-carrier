@@ -70,6 +70,8 @@ from app.api.routes.run_data import router as run_data_router
 from app.api.routes.runners import router as runners_router
 from app.api.routes.runtime_pools import router as runtime_pools_router
 from app.api.routes.webhooks import router as webhooks_router
+from app.api.routes.definition_repos import router as definition_repos_router
+from app.api.routes.definition_repos import webhook_router as definition_repos_webhook_router
 from app.api.routes.integrations import router as integrations_router
 from app.api.routes.github import router as github_router
 from app.api.routes.workflows import router as workflows_router
@@ -902,6 +904,8 @@ def create_app() -> FastAPI:
     app.include_router(scripts_router, prefix=settings.api_prefix)
     app.include_router(llm_router, prefix=settings.api_prefix)
     app.include_router(chat_router, prefix=settings.api_prefix)
+    app.include_router(definition_repos_router, prefix=settings.api_prefix)
+    app.include_router(definition_repos_webhook_router, prefix=settings.api_prefix)
     app.include_router(webhooks_router, prefix=settings.api_prefix)
     app.include_router(integrations_router, prefix=settings.api_prefix)
     app.include_router(github_router, prefix=settings.api_prefix)

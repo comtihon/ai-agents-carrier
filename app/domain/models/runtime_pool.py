@@ -18,6 +18,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.domain.models.definition_repo import ItemSource
 from app.domain.models.ownership import OwnedResource
 
 
@@ -38,6 +39,8 @@ class RuntimePool(OwnedResource):
     members: list[PoolMember] = Field(default_factory=list)
     # Round-robin position; advanced atomically by the backend.
     cursor: int = 0
+    # From a definition repository (docs/definition-repos.md); set by the sync only.
+    source: ItemSource | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

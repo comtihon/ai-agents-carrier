@@ -891,6 +891,20 @@ class Settings(BaseSettings):
     # checked and the default only moves when an operator sets it.
     proxy_auto_update_enabled: bool = Field(default=True, alias="PROXY_AUTO_UPDATE_ENABLED")
     proxy_release_check_interval_s: int = Field(default=3600, ge=60, alias="PROXY_RELEASE_CHECK_INTERVAL_S")
+    # --- Definition repositories (docs/definition-repos.md) ---
+    # Git repositories super admins connect to sync agents, workflows, pools
+    # and runners from. Off: the routes answer 404 and nothing is synced.
+    definition_repos_enabled: bool = Field(default=True, alias="DEFINITION_REPOS_ENABLED")
+    # Hosts a repository URL may resolve to a private address for (a company
+    # git server); loopback, link-local and metadata stay blocked for others.
+    definition_repo_private_hosts: list[str] = Field(default_factory=list, alias="DEFINITION_REPO_PRIVATE_HOSTS")
+    # Timeout of one git command (fetch, push).
+    definition_repo_git_timeout_s: int = Field(default=120, ge=10, le=900, alias="DEFINITION_REPO_GIT_TIMEOUT_S")
+    # KMS key for typed-in repository credentials; falls back to
+    # INTEGRATION_SECRET_KMS_KEY, then DATASOURCE_SECRET_KMS_KEY.
+    definition_repo_secret_kms_key: str | None = Field(default=None, alias="DEFINITION_REPO_SECRET_KMS_KEY")
+    # Author email of write-back commits (the author name is the user's).
+    definition_repo_commit_email: str = Field(default="carrier@users.noreply.carrier", alias="DEFINITION_REPO_COMMIT_EMAIL")
     # A release is taken only once it is this old, so a bad one can be pulled first.
     proxy_release_soak_s: int = Field(default=3600, ge=0, alias="PROXY_RELEASE_SOAK_S")
     # Take only releases published by the release workflow's bot (not by hand).

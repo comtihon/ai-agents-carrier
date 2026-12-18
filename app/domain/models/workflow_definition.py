@@ -5,6 +5,7 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
+from app.domain.models.definition_repo import ItemSource
 from app.domain.models.brain_access import BrainAccess
 from app.domain.models.ownership import GrantableResource
 
@@ -48,6 +49,8 @@ class WorkflowDefinition(GrantableResource):
     managed_by: str | None = None
     default_key: str | None = None
     pack_version: str | None = None
+    # From a definition repository (docs/definition-repos.md); set by the sync only.
+    source: ItemSource | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -75,4 +78,6 @@ class WorkflowDefinition(GrantableResource):
             d["managed_by"] = self.managed_by
             d["default_key"] = self.default_key
             d["pack_version"] = self.pack_version
+        if self.source is not None:
+            d["source"] = self.source.model_dump(mode="json")
         return d

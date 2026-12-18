@@ -100,6 +100,16 @@ POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; 
 GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
 POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
 
+# Definition repositories (super admin; see definition-repos.md)
+GET    /api/v1/definition-repos               list, with sync status (no secrets)
+POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
+GET    /api/v1/definition-repos/{id}          one, with status and pre-authorised runners
+PUT    /api/v1/definition-repos/{id}          change settings; secrets left out are kept
+DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are deleted (runners revoked) or detached
+POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
+POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
+POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
+
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve
 POST   /api/v1/callbacks/{run-id}/reject

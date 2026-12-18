@@ -285,6 +285,15 @@ async def create_enrollment(request: Request, container: ApplicationContainer = 
 async def poll_enrollment(enrollment_id: str, request: Request, container: ApplicationContainer = Depends(get_container)):
     auth = request.headers.get("authorization", "")
     token = auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else None
+    repos = container.definition_repo_service()
+    proof = request.headers.get("x-carrier-proof")
+    if repos is not None and proof:
+        from app.infrastructure.auth.agent_identity import request_url
+
+        await _service(container).preapprove(
+            enrollment_id, token, proof, request_url(request.scope),
+            lookup=repos.runner_key, max_age=get_settings().runner_proof_max_age_seconds,
+        )
     try:
         return await _service(container).poll(enrollment_id, token)
     except EnrollmentError as err:
@@ -525,6 +534,12 @@ async def update_runner(runner_id: str, body: RunnerUpdate, container: Applicati
         if not can_manage(runner):
             raise HTTPException(status_code=403, detail="Only the runner's owner may change how it updates")
         fields["proxy_auto_update"] = body.proxy_auto_update
+    if runner.source is not None and set(fields) & {"name", "visibility", "team_id", "agent_concurrency"}:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Runner '{runner.name}' is managed by repository '{runner.source.repo_name}': "
+                   "change its name, visibility and limits in git",
+        )
     if fields:
         await backend.update_runner(runner_id, fields)
         runner = await backend.get_runner(runner_id)

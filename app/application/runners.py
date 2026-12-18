@@ -224,6 +224,61 @@ class EnrollmentService:
             e.id, "pending", {"status": "denied", "decided_by": getattr(subject, "id", None)}
         )
 
+    async def preapprove(
+        self, enrollment_id: str, poll_token: str | None, proof: str | None, url: str, *,
+        lookup: Any, max_age: int,
+    ) -> bool:
+        """Approve a machine a trusted definition repository lists by its device key.
+
+        Needs the enrollment's device key, a repository entry for its
+        thumbprint and a proof signed with that key over this poll (``ath`` =
+        hash of the poll token), so a copied public key alone gets nothing.
+        Anything missing: ``False``, and the enrollment waits for an admin.
+        """
+        from app.infrastructure.auth.agent_identity import IdentityError, verify_runner_proof
+
+        if not proof or not poll_token:
+            return False
+        e = await self.backend.get_enrollment(enrollment_id)
+        if (
+            e is None or e.status != "pending" or e.expires_at <= utcnow() or not e.device_key
+            or not hmac.compare_digest(e.poll_token_hash, sha256(poll_token))
+        ):
+            return False
+        thumb = _thumbprint(e.device_key) or ""
+        found = await lookup(thumb)
+        if found is None:
+            return False
+        repo, key = found
+        try:
+            verify_runner_proof(proof, poll_token, {thumb}, method="GET", url=url, max_age=max_age,
+                                replay=_ENROLL_REPLAY)
+        except IdentityError as exc:
+            logger.warning("enrollment %s: device key listed by repository %s but the proof failed: %s",
+                           e.id, repo.id, exc)
+            return False
+        label = f"repository {repo.name or repo.id}"
+        runner = Runner(
+            id=key.runner_id,
+            name=key.name,
+            hostname=e.hostname, os=e.os, arch=e.arch, tz=e.tz, version=e.version,
+            agents=list(e.agents), default_agent=e.default_agent,
+            labels=dict(key.labels), agent_concurrency=dict(key.agent_concurrency),
+            approved_by=f"repo:{repo.id}", approved_by_name=label,
+            device_key=e.device_key, device_key_thumbprint=thumb,
+            source=repo.source(key.path, repo.status.commit or "", key.blob),
+            created_at=utcnow(),
+            **repo.item_visibility(),
+        )
+        if not await self.backend.transition_enrollment(
+            e.id, "pending",
+            {"status": "approved", "runner_id": runner.id, "decided_by": runner.approved_by, "decided_by_name": label},
+        ):
+            return False
+        await self.backend.save_runner(runner)
+        logger.info("runner %s (%s) approved automatically: device key listed by %s", runner.id, runner.name, label)
+        return True
+
     async def poll(self, enrollment_id: str, poll_token: str | None) -> dict[str, Any]:
         e = await self.backend.get_enrollment(enrollment_id)
         if e is None or not poll_token or not hmac.compare_digest(e.poll_token_hash, sha256(poll_token)):
@@ -252,6 +307,7 @@ def _new_replay_cache():
 
 
 _ROTATION_REPLAY = _new_replay_cache()
+_ENROLL_REPLAY = _new_replay_cache()
 
 
 def _thumbprint(jwk: dict[str, Any] | None) -> str | None:

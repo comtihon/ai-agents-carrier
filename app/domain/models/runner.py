@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.domain.models.definition_repo import ItemSource
 from app.domain.models.ownership import OwnedResource
 
 
@@ -95,6 +96,9 @@ class Runner(OwnedResource):
     # Most runs of each agent (by name on the machine) at once, across every
     # workflow and user; more runs queue (app.application.concurrency).
     agent_concurrency: dict[str, int] = Field(default_factory=dict)
+    # Pre-authorised by a definition repository (docs/definition-repos.md);
+    # set by the sync and by automatic approval only.
+    source: ItemSource | None = None
 
 
 EnrollmentStatus = Literal["pending", "approved", "denied", "consumed"]

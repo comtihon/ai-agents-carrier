@@ -22,8 +22,9 @@ FROM python:3.12-slim AS base
 
 ARG HELM_VERSION=3.16.4
 
-# Install system tools: uv for MCP servers, helm for K8s agent runtime
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+# Install system tools: uv for MCP servers, helm for K8s agent runtime, git and
+# the ssh client for definition repositories (docs/definition-repos.md).
+RUN apt-get update && apt-get install -y --no-install-recommends curl git openssh-client ca-certificates \
     && pip install --no-cache-dir uv \
     && curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" \
        | tar -xz -C /tmp \
