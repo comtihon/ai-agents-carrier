@@ -18,6 +18,12 @@ A workflow may run it elsewhere and give it different addons for that use:
 ``addons`` override the agent's own addons of the same type for this use; data
 source addons are merged by ``source_id`` (the override wins for a source both
 name).  Nothing is stored on the agent itself.
+
+An ACP agent's session options may also be chosen per use (static agent steps):
+``model``, ``reasoning_effort`` and ``acp_config_options`` on the step are laid
+over the agent's ``agent_input.acp_config_options`` (see
+:func:`apply_session_options`), so one workflow can run an agent on another
+model without touching the agent's default.
 """
 
 from __future__ import annotations
@@ -110,6 +116,58 @@ def apply_usage(agent_def: Any, runtime: Any = None, addons: Any = None, legacy_
         else:
             update.update(default_runtime=sel.kind, runner_id=None, pool_id=None)
     return agent_def.model_copy(update=update)
+
+
+# Step fields that name one ACP session config option each (codex-acp's ids).
+SESSION_OPTION_FIELDS: tuple[str, ...] = ("model", "reasoning_effort")
+
+
+def step_session_options(step: dict[str, Any]) -> dict[str, Any]:
+    """The ACP session options a step asks for: ``acp_config_options`` with
+    ``model`` / ``reasoning_effort`` laid over it.
+
+    Values are expected already rendered (templating happens in the graph, where
+    state is). A value that is ``None`` or an empty / whitespace-only string --
+    e.g. a template whose state key is absent -- is dropped, so the agent's own
+    default stays in force for that option.
+    """
+    raw = step.get("acp_config_options")
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError(
+            f"[step '{step.get('id')}'] acp_config_options must be a mapping of configId to value, "
+            f"got {type(raw).__name__}"
+        )
+    merged: dict[str, Any] = {str(k): v for k, v in (raw or {}).items() if k}
+    for field in SESSION_OPTION_FIELDS:
+        if field in step:
+            merged[field] = step[field]
+    return {
+        k: (v.strip() if isinstance(v, str) else v)
+        for k, v in merged.items()
+        if v is not None and not (isinstance(v, str) and not v.strip())
+    }
+
+
+def apply_session_options(agent_def: Any, step: dict[str, Any]) -> Any:
+    """*agent_def* with the step's ACP session options over its own (a copy).
+
+    The step's options win per configId; options the step does not name keep
+    the agent's ``agent_input.acp_config_options`` value, and an agent without
+    any keeps the adapter's default. Only an ACP agent has session options: a
+    step that sets them on any other agent fails rather than silently running
+    on the default model.
+    """
+    options = step_session_options(step)
+    if not options:
+        return agent_def
+    if getattr(agent_def, "protocol", None) != "acp":
+        raise ValueError(
+            f"[step '{step.get('id')}'] model / reasoning_effort / acp_config_options apply to ACP agents only; "
+            f"agent '{getattr(agent_def, 'id', '?')}' uses protocol '{getattr(agent_def, 'protocol', None)}'"
+        )
+    agent_input = dict(agent_def.agent_input or {})
+    agent_input["acp_config_options"] = {**(agent_input.get("acp_config_options") or {}), **options}
+    return agent_def.model_copy(update={"agent_input": agent_input})
 
 
 def usage_references(runtime: Any, addons: Any) -> list[tuple[str, str]]:

@@ -248,6 +248,29 @@ With `user_template` the rendered text is the agent's whole task: the run's
 `request` and the rest of state stay out of the prompt unless `input_mapping`
 names them.
 
+**Model and reasoning effort per step (ACP agents).** An ACP agent's session
+options can be chosen per step, without touching the agent's own default:
+
+```yaml
+- id: model
+  type: claude-agent
+  agent_id: airteam-box-codex      # an ACP agent (codex-acp on a runner)
+  model: gpt-6-sol                 # session/set_config_option model
+  reasoning_effort: "{mode[effort]}"   # templates render from state: chosen at runtime
+  acp_config_options:              # any other configId the adapter offers
+    fast-mode: "off"
+```
+
+They are laid over the agent's `agent_input.acp_config_options` (the step wins
+per configId) and set with `session/set_config_option` on the new session
+before its first prompt, and again when a parked session is reloaded. A value
+that renders empty is dropped, so the agent's default applies. The ids are the
+adapter's: codex-acp offers `model`, `reasoning_effort`, `mode`,
+`collaboration_mode` and `fast-mode`, and lists the accepted values in the
+`configOptions` of its `session/new` reply. An adapter that refuses an option
+fails the step before any prompt. Setting these on an agent that is not ACP
+fails the step.
+
 **Step outcome.** Carrier decides whether an agent step succeeded without any
 LLM first; the meta-LLM (below) only adds its verdict when it is enabled and
 configured. The step **fails** when:

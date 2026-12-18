@@ -993,8 +993,11 @@ async def execute_agent_step(
     # --- 2. Determine effective runtime ---
     # This use of the agent may run it elsewhere and with other addons
     # (app.domain.models.agent_usage): ``runtime`` / ``addons`` on the step.
-    from app.domain.models.agent_usage import apply_usage
+    from app.domain.models.agent_usage import apply_session_options, apply_usage
     agent_def = apply_usage(agent_def, step.get("runtime"), step.get("addons"), step.get("runtime_override"))
+    # model / reasoning_effort / acp_config_options on the step (rendered by the
+    # graph) override the agent's ACP session options for this use only.
+    agent_def = apply_session_options(agent_def, step)
     runtime_type: str = agent_def.default_runtime
     logger.info(
         "[step '%s'] agent='%s' runtime='%s' run_id='%s'",

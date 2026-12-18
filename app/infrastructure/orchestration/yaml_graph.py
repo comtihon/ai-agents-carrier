@@ -2076,6 +2076,31 @@ class YamlGraphRunner:
             return chosen["next"]
         return router
 
+    def _render_session_options(self, step: dict[str, Any], state: dict) -> dict[str, Any]:
+        """*step* with its ACP session options rendered against state (a copy).
+
+        ``model``, ``reasoning_effort`` and the string values of
+        ``acp_config_options`` are ``{key}`` templates, so a run can choose the
+        model at runtime (e.g. ``model: "{mode[model]}"``). A template that
+        renders empty is dropped later by ``step_session_options`` and the
+        agent's default applies.
+        """
+        from app.domain.models.agent_usage import SESSION_OPTION_FIELDS
+
+        fields = [f for f in SESSION_OPTION_FIELDS if f in step]
+        options = step.get("acp_config_options")
+        if not fields and not options:
+            return step
+        rendered = dict(step)
+        for field in fields:
+            if isinstance(step[field], str):
+                rendered[field] = self._render(step[field], state)
+        if isinstance(options, dict):
+            rendered["acp_config_options"] = {
+                k: self._render(v, state) if isinstance(v, str) else v for k, v in options.items()
+            }
+        return rendered
+
     def _step_brain_write_prefixes(self, step: dict[str, Any], state: dict) -> list[str]:
         """A step's own ``brain_write_prefixes``: a list, or one ``{placeholder}``
         naming a list (or a single prefix) in state. Anything else: none."""
@@ -2148,7 +2173,7 @@ class YamlGraphRunner:
                 step_prefixes = self._step_brain_write_prefixes(step, state)
             try:
                 return await execute_agent_step(
-                    step, state, agent_backend, run_id, callback_base_url,
+                    self._render_session_options(step, state), state, agent_backend, run_id, callback_base_url,
                     settings=get_settings(),
                     run_repository=self._current_run_repository,
                     pvc_lease_repository=self._pvc_lease_repository,
