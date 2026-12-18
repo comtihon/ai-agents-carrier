@@ -357,10 +357,15 @@ async def _run_response(
     if run.dynamic and not partial and run_repository is not None:
         from app.infrastructure.orchestration.dynamic.node import child_summaries
         dynamic_jobs = await child_summaries(run_repository, run.id)
+    snapshot = run.workflow_definition or {}
     return {
         "id": run.id,
         "workflow_id": run.graph_id,
         "workflow_name": workflow_name,
+        # Set on an integration's workflows (its defaults and their copies):
+        # the UI sets carrier's own workflows apart from users'.
+        "workflow_integration": snapshot.get("integration"),
+        "workflow_managed_by": snapshot.get("managed_by"),
         "user_request": run.user_request,
         "status": run.status,
         # A completed run whose steps failed (ignore_errors) is not a clean
@@ -901,6 +906,48 @@ async def list_runs(
         for run in runs
     ])
     return {"runs": list(run_responses), "total": total}
+
+
+@router.get("/runs/groups")
+async def list_run_groups(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    search: str | None = None,
+    exclude_workflow_ids: list[str] | None = Query(default=None),
+    container: ApplicationContainer = Depends(get_container),
+):
+    """Runs grouped by workflow, the group with the newest run first.
+
+    Each group carries its newest run (as a row of ``GET /workflows/runs``),
+    how many runs it has, and how many of them completed, failed or are still
+    running (incl. waiting for approval or an agent). Open a group with
+    ``GET /workflows/runs?workflow_id=…``. Returns ``{groups, total}``, where
+    ``total`` counts groups. Same visibility as the run list.
+    """
+    hidden = await hidden_workflow_ids(container.workflow_backend)
+    if hidden:
+        exclude_workflow_ids = list(exclude_workflow_ids or []) + hidden
+    groups, total = await container.run_repository.list_groups(
+        limit=limit, offset=offset, search=search, exclude_workflow_ids=exclude_workflow_ids,
+    )
+    latest = {
+        r.id: r for r in await container.run_repository.get_summaries([g["latest_id"] for g in groups])
+    }
+    rows = []
+    for g in groups:
+        run = latest.get(g["latest_id"])
+        if run is None:
+            continue  # deleted between the two reads
+        row = await _run_response(run, _get_runner_for_run(run, container), partial=True)
+        rows.append({
+            "workflow_id": g["workflow_id"],
+            "workflow_name": row["workflow_name"],
+            "workflow_integration": row.get("workflow_integration"),
+            "latest": row,
+            "counts": {"completed": g["completed"], "failed": g["failed"], "running": g["running"]},
+            "total": g["total"],
+        })
+    return {"groups": rows, "total": total}
 
 
 @router.post("/runs")

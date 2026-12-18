@@ -12,6 +12,7 @@ GET    /api/v1/step-types                     step types the caller may use: {st
 
 # Runs
 POST   /api/v1/workflows/runs                 start a run
+GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
 GET    /api/v1/workflows/runs/{id}            get run status
 GET    /api/v1/workflows/runs/{id}/trace      get LangSmith / token trace
 POST   /api/v1/workflows/runs/{id}/approve    approve a paused run
@@ -22,7 +23,7 @@ GET    /api/v1/agents                         list registered agents
 POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
-DELETE /api/v1/agents/{id}                    delete agent definition
+DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
 GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
 
 # Scripts (Python script library)
