@@ -333,9 +333,10 @@ def test_validate_dynamic_steps_reports_config_problems():
 
     assert validate_dynamic_steps(STEPS) == []
     errors = validate_dynamic_steps([
-        {"id": "a", "type": "dynamic", "agent_pool": []},
+        # Without the built-in fallback the author's pool is all there is.
+        {"id": "a", "type": "dynamic", "agent_pool": [], "default_agent": False},
         {"id": "b", "type": "dynamic", "agent_pool": [{"agent_id": "t", "categories": ["validation"]}],
-         "jobs": {"execution": {"min": 1, "max": 2}}},
+         "jobs": {"execution": {"min": 1, "max": 2}}, "default_agent": False},
         {"id": "c", "type": "dynamic", "automation": "sometimes", "agent_pool": [{"agent_id": "x"}]},
         {"id": "d", "type": "dynamic", "agent_pool": [{"agent_id": "t", "categories": ["validation"]}],
          "plan": [{"id": "code", "category": "execution", "agent_id": "t", "prompt": "p"},

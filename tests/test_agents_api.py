@@ -126,6 +126,8 @@ async def test_summary_view_omits_agent_input_and_addons(client):
         "acp_agent": None,
         "has_prompt": True,
         "max_concurrency": None,
+        # Carrier's own agent says so (app.application.default_agent).
+        "builtin": False,
         # Ownership travels with every list entry (auth off: public, unowned).
         "visibility": "public",
         "owner_id": None,

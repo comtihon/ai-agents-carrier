@@ -147,6 +147,10 @@ class DynamicConfig(BaseModel):
     """The ``type: dynamic`` step's own fields (everything but id/type/next)."""
 
     agent_pool: list[PoolAgent] = Field(default_factory=list)
+    # Offer carrier's built-in default agent (app.application.default_agent)
+    # to the meta-agent as the lowest-priority choice, for jobs no pool agent
+    # fits. It runs on the workflow owner's runtime unless the pool lists it.
+    default_agent: bool = True
     jobs: dict[JobCategory, JobSlot] = Field(default_factory=_default_slots)
     # An authored job DAG. When set the meta-agent does not plan the run.
     plan: list[JobSpec] | None = None

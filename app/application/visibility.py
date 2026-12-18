@@ -320,7 +320,10 @@ def can_edit(
     """Change its content: whoever may manage it, plus — for a kind whose team
     members may edit (workflows) — the members of its team, plus — for a kind
     a grant can open to editing (agents, workflows) — a user holding a
-    ``read_write`` grant."""
+    ``read_write`` grant. Nobody edits a built-in resource (carrier's own,
+    seeded at startup: app.application.default_agent)."""
+    if getattr(resource, "builtin", False):
+        return False
     if can_manage(resource):
         return True
     if team_editable is None:
@@ -338,7 +341,10 @@ def can_edit(
 def can_change_visibility(resource: Any) -> bool:
     """Change who can see it (visibility / team): whoever may manage it, plus
     an admin of the team it is shared with. That team admin may not delete it
-    or change its content beyond what can_edit allows — only who sees it."""
+    or change its content beyond what can_edit allows — only who sees it.
+    A built-in resource stays as carrier defines it."""
+    if getattr(resource, "builtin", False):
+        return False
     if can_manage(resource):
         return True
     subject = get_current_subject()

@@ -100,6 +100,10 @@ class AgentDefinition(GrantableResource):
     # Runner agents share the limit of their machine's agent ("runner:<id>:<agent>").
     max_concurrency: int | None = Field(default=None, ge=1)
 
+    # Carrier's own agent (app.application.default_agent): seeded at startup,
+    # never edited, shared or deleted through the API.
+    builtin: bool = False
+
     # Timestamps
     created_at: datetime | None = None
     updated_at: datetime | None = None

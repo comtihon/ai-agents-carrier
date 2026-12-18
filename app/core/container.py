@@ -346,6 +346,7 @@ class ApplicationContainer:
         if self.settings.mcp_datasources_enabled and self.data_source_backend is not None:
             self._datasources_mcp_task = asyncio.create_task(self._load_datasources_mcp())
         await self._ensure_system_schedules()
+        await self._ensure_default_agent()
 
     # ── schedules, ownership, takeover ───────────────────────────────────────
 
@@ -389,6 +390,14 @@ class ApplicationContainer:
             await job()
 
         return handler
+
+    async def _ensure_default_agent(self) -> None:
+        """Carrier's built-in agent (app.application.default_agent)."""
+        from app.application.default_agent import ensure_default_agent
+        try:
+            await ensure_default_agent(self.agent_backend)
+        except Exception:
+            logger.exception("failed to ensure the built-in default agent")
 
     async def _ensure_system_schedules(self) -> None:
         """Carrier's own periodic jobs: each tick runs on one replica."""

@@ -125,6 +125,8 @@ How to orchestrate:
   job an "owns" list (file globs or named parts). A validator of a part depends on that part only.
 - Pick for each job the agent whose description and capabilities fit, and grant it the data sources (from the
   enabled list) it needs, by source id. Do not grant sources a job does not need.
+- A roster entry marked LOWEST PRIORITY is carrier's general-purpose default agent. Give it a job only when no
+  other agent in the roster fits that job; prefer any fitting agent over it.
 - When a validator requests changes or an agent asks something, think about where the problem really is.
   Answer from what is already known when you can. Otherwise rewind to the job that has to change — the coder,
   or further back to a researcher with a precise new question — and everything after it runs again; rearrange

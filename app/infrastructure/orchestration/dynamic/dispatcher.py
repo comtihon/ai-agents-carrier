@@ -67,10 +67,16 @@ def build_roster(config: DynamicConfig, agents: dict[str, Any]) -> str:
             continue
         cats = ", ".join(entry.categories) if entry.categories else "any"
         name = agent_def.name or entry.agent_id
+        priority = (
+            " | LOWEST PRIORITY: only when no other agent fits"
+            if getattr(agent_def, "builtin", False) else ""
+        )
         lines.append(
             f"- agent_id: {entry.agent_id} | name: {name} | categories: {cats} | "
-            f"max parallel instances: {entry.max_instances}\n  {describe_agent(agent_def)}"
+            f"max parallel instances: {entry.max_instances}{priority}\n  {describe_agent(agent_def)}"
         )
+    # The built-in fallback goes last, after every agent the author chose.
+    lines.sort(key=lambda line: "LOWEST PRIORITY" in line)
     return "\n".join(lines) if lines else "(empty pool)"
 
 

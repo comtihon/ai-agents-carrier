@@ -1471,6 +1471,8 @@ async def update_agent(
     existing = await deps.agent_backend.get(resolved)
     if existing is None:
         return f"Agent '{resolved}' not found."
+    if existing.builtin:
+        return f"Agent '{resolved}' is built into carrier and cannot be changed; create your own agent instead."
     import json as _json
     # Partial update — only mutate provided fields
     updated = existing.model_copy()
@@ -1695,6 +1697,8 @@ async def delete_agent(deps: ManagementDeps, agent_id: str) -> str:
     existing = await deps.agent_backend.get(agent_id)
     if existing is None:
         return f"Agent '{agent_id}' not found. Use list_agents to see available agents."
+    if existing.builtin:
+        return f"Agent '{agent_id}' is built into carrier and cannot be deleted."
     await deps.agent_backend.delete(agent_id)
     return f"Agent '{agent_id}' deleted."
 
