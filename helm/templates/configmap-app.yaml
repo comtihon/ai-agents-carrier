@@ -78,6 +78,8 @@ data:
 {{- if $cfg.envFromConfig }}{{- $_ := set $server "env_from_config" $cfg.envFromConfig }}{{- end }}
 {{- if hasKey $cfg "prestartHttp" }}{{- $_ := set $server "prestart_http" $cfg.prestartHttp }}{{- end }}
 {{- if hasKey $cfg "eagerStart" }}{{- $_ := set $server "eager_start" $cfg.eagerStart }}{{- end }}
+{{- if hasKey $cfg "gitRead" }}{{- $_ := set $server "git_read" $cfg.gitRead }}{{- end }}
+{{- if $cfg.allowedTools }}{{- $_ := set $server "allowed_tools" $cfg.allowedTools }}{{- end }}
 {{- $servers = append $servers $server }}
 {{- end }}
   MCP_INTEGRATIONS: {{ toJson $servers | quote }}

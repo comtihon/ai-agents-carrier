@@ -327,6 +327,9 @@ llmIntegrations: []
 #                  into the stdio server's env, so its secrets stay in Secrets
 #   prestartHttp  false when the CLI cannot be re-hosted over HTTP by the agent
 #   eagerStart    false when the backend must not dial it during startup
+#   gitRead       true to let agents clone the step's github_repositories read-only
+#                 (auth: github_app servers; credential broker)
+#   allowedTools  tool names (fnmatch globs) agents may call through the broker
 #
 # Example:
 #   mcpIntegrations:
