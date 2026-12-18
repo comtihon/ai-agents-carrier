@@ -1,0 +1,77 @@
+# Daily engineering digest in Slack
+#
+# What it does
+#   Every working day at 09:00 Berlin time, carrier collects the pull requests
+#   merged since the previous working day (Friday's and the weekend's on a
+#   Monday), has the LLM write a short digest grouped by theme, and posts it to
+#   the team channel. No agent and no approval: one data source call, one LLM
+#   call, one Slack message.
+#
+# What you must configure
+#   - Data source `github` (examples/datasources/github.yaml) with
+#     GITHUB_READ_TOKEN bound to api.github.com in SECRET_HOST_BINDINGS.
+#   - The repository in the search query (`repo:acme/backend`); add more with
+#     `repo:a/b repo:c/d`, or use `org:acme`.
+#   - SLACK_BOT_TOKEN; change the channel id below. The bot must be a member
+#     of the channel.
+#   - The backend LLM (LLM_PROVIDER / model settings), or `model:` on the step.
+#
+# External systems touched: GitHub (search API, read only), the LLM, Slack.
+id: daily-digest
+name: Daily merged-PR digest
+description: >
+  Every working morning, summarises the pull requests merged since the
+  previous working day and posts the digest to Slack.
+
+steps:
+  - id: schedule
+    type: cron
+    schedule: "0 9 * * 1-5"
+    timezone: Europe/Berlin
+    request_template: "Digest for {date}"
+
+  # Monday looks back to Friday; other days to yesterday.
+  - id: window
+    type: python
+    code: |
+      from datetime import datetime, timedelta, timezone
+      raw = (state.get("trigger_info") or {}).get("triggered_at")
+      now = datetime.fromisoformat(raw) if raw else datetime.now(timezone.utc)
+      back = 3 if now.weekday() == 0 else 1
+      since = (now - timedelta(days=back)).date().isoformat()
+      output = {
+          "since": since,
+          "query": "repo:acme/backend is:pr is:merged merged:>=%s" % since,
+      }
+    output_key: window
+
+  - id: merged_prs
+    type: data_source
+    source: github
+    operation: search_pull_requests
+    params:
+      query: "{window.query}"
+    output_key: merged_prs
+
+  - id: digest
+    type: llm
+    stream: merged_prs                 # the LLM gets the records, not a file reference
+    sample_records: 100                # a day's merges fit; raise or use map_reduce for more
+    system_prompt: >
+      You write a short engineering digest for a Slack channel. Group the
+      pull requests by theme (features, fixes, chores), one bullet per PR with
+      its number as a link and the author. At most 15 bullets; if there are
+      more, say how many were left out. If there are none, say so in one line.
+      If the message carries a fetch error instead of records, say in one line
+      that the digest could not be built and why. Slack mrkdwn, no headings.
+    user_template: |
+      Pull requests merged since {window.since}:
+      {merged_prs.error}
+    output_key: digest
+
+  - id: post
+    type: slack
+    action: post
+    channel: C0ENGDIGEST
+    text: "*Merged since {window.since}*\n{digest}"
+    output_key: slack_message

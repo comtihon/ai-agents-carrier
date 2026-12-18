@@ -1,16 +1,35 @@
 # Agents
 
-Agents are registered persistent definitions that `langgraph-agent` / `claude-agent` steps look up by `agent_id`. Each definition stores the runtime type, Docker image, and the `agent_input` dict (system prompt, model, tools, etc.) forwarded to the agent on every run.
+An **agent definition** is a stored role: a prompt, a model, the tools and
+data it may use, and where it runs by default. Workflow steps of type
+`langgraph-agent` or `claude-agent` refer to it by `agent_id` (see
+[the node reference](nodes.md#agent)). One definition can be used by many
+workflows; a step may run it somewhere else or with other add-ons without
+changing the definition.
 
-**Runtimes.** All three run the same agent — [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent), the pi coding agent behind an HTTP server — so a workflow behaves the same on a laptop as in a cluster. Only the packaging differs:
+Agents are managed with `POST/GET/PUT/DELETE /api/v1/agents`, the management
+MCP (`create_agent`, `update_agent`, …) and the UI.
 
-| runtime  | how the agent is started | configured by |
-|----------|--------------------------|---------------|
-| `local`  | child process of the backend on a free localhost port | `LOCAL_AGENT_DIR` (a pi-cloud-agent checkout), `LOCAL_AGENT_COMMAND` |
-| `docker` | container, random host port | `image` on the definition, `DOCKER_REGISTRY_*` for private registries |
-| `k8s`    | Helm release in `AGENT_NAMESPACE` | `helm_chart` / `helm_values`, `AGENT_SERVICE_ACCOUNT` |
+## Fields
 
-`local` needs `LOCAL_AGENT_DIR` set — there is no in-process agent to fall back on, and a step whose runtime resolves to `local` without it fails with a configuration error rather than running something different from production. Definitions written before this — `default_runtime: local` was the old inline LangGraph agent — need switching to `k8s`.
+| Field | Meaning |
+|---|---|
+| `id` | Unique id. Steps reference it as `agent_id`. |
+| `name` | Display name. |
+| `description` | What the agent is for. Shown in the UI and given to the dynamic-workflow dispatcher, which picks agents for jobs by it. **Not** sent to the agent. |
+| `default_runtime` | Where the agent runs: `local`, `docker`, `k8s`, `runner` or `pool`. See [Runtimes](#runtimes). Default `local`. |
+| `protocol` | How carrier talks to the agent process: `http-poll` (the pi-cloud-agent HTTP API, the default) or `acp` ([Agent Client Protocol](acp-agents.md) through acp-web-proxy). `runner` and `pool` agents are always `acp`. |
+| `acp_agent` | ACP only: which agent of the proxy's config to launch (`claude`, `codex`, `pi`, …). Empty: the proxy's default agent. |
+| `runner_id` | `runner` runtime: the [connected machine](acp-agents.md#runners-agents-on-users-machines). |
+| `pool_id` | `pool` runtime: the [runtime pool](agent-pools.md). |
+| `agent_input` | Configuration sent to the agent on every run. See [agent_input](#agent_input). |
+| `image` | `docker` runtime: the image to run. A step may override it with `image_override`. |
+| `health_timeout` | `docker` runtime: seconds to wait for `/health` after the container starts. Default 300. |
+| `helm_chart`, `helm_values` | `k8s` runtime: chart reference (`oci://…` or a path) and `--set` overrides. Setting or changing them needs ADMIN. |
+| `addons` | What the agent may reach: MCP servers, bash tools, data source operations, a persistent workspace. See [Add-ons](add-ons.md#agent-add-ons). |
+| `brain_access` | Shared memory clearance: `none` (default), `read` or `write`. See [gbrain](gbrain.md). |
+| `max_concurrency` | Most runs of this agent's runtime at once, across all workflows and users. `null`: no limit. See [Concurrency limits](#concurrency-limits). |
+| `visibility`, `team_id` | Sharing, like every owned resource. See [Access control](access-control.md#ownership-and-visibility). |
 
 ## The built-in default agent
 
@@ -35,171 +54,194 @@ and no model: a general-purpose role that runs wherever it is placed.
 
 `GET /api/v1/agents` lists it last, with `builtin: true` and `can_edit: false`.
 
-## Runners: agents on users' machines
+`GET /api/v1/agents?view=summary` leaves out `agent_input`, `helm_values` and
+`addons`. `GET /api/v1/agents/types` lists the runtimes,
+`GET /api/v1/agents/tools` the tools an agent can be granted
+(`AGENT_TOOLS`), `GET /api/v1/agents/mcp-integrations` the MCP servers
+(`MCP_INTEGRATIONS`). A `PUT` that omits `addons`, `brain_access` or
+`max_concurrency` keeps the stored value.
 
-A **runner** is [acp-web-proxy](https://github.com/comtihon/acp-web-proxy) on a
-machine carrier cannot reach (a laptop, a VM behind NAT), offering the coding
-agents installed there (Claude Code, Codex, Gemini CLI) to carrier, or running
-in one of its container images (below). Ask Claude
-Code *"install acp-web-proxy and connect it to https://carrier.example.com"*, or
-run:
+### agent_input
 
-```bash
-npx -y github:comtihon/acp-web-proxy install https://carrier.example.com
+`agent_input` is passed to the agent whole, as `agent_config.extra`. Some keys
+are also read by carrier:
+
+| Key | Used for |
+|---|---|
+| `system_prompt` | The agent's system prompt. Carrier appends to it: a compression instruction, an *Output Protocol* section when the step has an `output_mapping`, and a shared-memory section when the agent has gbrain access. |
+| `model` | Model name, passed through. |
+| `llm_provider` | Name of an entry in `LLM_INTEGRATIONS`. Carrier adds its `llm_base_url` and `llm_api_key_env` to `extra`. Default: `LLM_PROVIDER`. |
+| `compression_level` | Output compression instruction; a step's `compression_level` wins. Default `none`. |
+| `workspace_exclude` | Tar patterns kept out of a runner's workspace upload ([s3 add-on](add-ons.md#s3)). |
+
+ACP agents read more keys (`acp_cwd`, `acp_session_mode`,
+`acp_config_options`, `claude_code_options`, `reject_tool_kinds`,
+`blocked_commands`, `runner_wait_s`, `quota_max_wait_s`, `pool_grace_s`, …);
+they are listed in [ACP agents](acp-agents.md#agent-options).
+
+## Runtimes
+
+`local`, `docker` and `k8s` run the same program —
+[pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent), the pi coding
+agent behind an HTTP server — so a workflow behaves the same on a laptop as in
+a cluster. Only the packaging differs. `runner` and `pool` run an ACP agent on
+a machine that connected to carrier.
+
+| Runtime | How the agent is started | Configured by |
+|---|---|---|
+| `local` | child process of the backend on a free localhost port | `LOCAL_AGENT_DIR` (a pi-cloud-agent checkout), `LOCAL_AGENT_COMMAND` (default `node src/server.js`) |
+| `docker` | container on a random host port | `image` on the definition, `DOCKER_REGISTRY_*` for private registries |
+| `k8s` | Helm release in `AGENT_NAMESPACE` | `helm_chart` / `helm_values`, `AGENT_SERVICE_ACCOUNT`, `AGENT_HELM_CHART_ALLOWLIST` |
+| `runner` | nothing is started: the step runs on a machine connected with acp-web-proxy | `runner_id`, `acp_agent` — see [ACP agents](acp-agents.md) |
+| `pool` | the run's member of a runtime pool (a runner agent) | `pool_id` — see [Runtime pools](agent-pools.md) |
+
+`local` needs `LOCAL_AGENT_DIR`. There is no in-process agent to fall back
+on: a step whose runtime resolves to `local` without it fails with a
+configuration error. Definitions from before this change (`default_runtime:
+local` used to mean the old inline LangGraph agent) need switching to `k8s`.
+
+`k8s` refuses a chart outside `AGENT_HELM_CHART_ALLOWLIST` (when the list is
+set) and drops `helm_values` keys that set identity, mounts, env, privileges
+or placement.
+
+**Per-step runtime and add-ons.** A step (or an `agent_pool` entry of a
+dynamic step) may run the agent elsewhere and with other add-ons, without
+changing the definition:
+
+```yaml
+- id: fix
+  type: claude-agent
+  agent_id: coder
+  runtime: {kind: runner, runner_id: r-laptop, acp_agent: claude}
+  # or {kind: docker} / {kind: k8s} / {kind: pool, pool_id: team-machines}
+  addons:
+    - {type: mcp, servers: {github: true}}
 ```
 
-The machine shows an **approval number**; a signed-in user with WRITE (and one
-of `ACP_RUNNER_ENROLL_ROLES`, when set) enters it in carrier-bridge (Runners →
-Approve device), sees the machine's details and approves. The approver owns the
-runner (private by default) and the agent definitions created for it
-(`default_runtime: "runner"`, `runner_id`, `protocol: "acp"`, `acp_agent`). Only
-someone who can see a runner can point an agent at it. Deleting the runner
-revokes its credential at once.
+`runtime.kind` is `default` (the agent's own), `local`, `docker`, `k8s`,
+`runner` (needs `runner_id`; `acp_agent` empty = the machine's default agent)
+or `pool` (needs `pool_id`). Step add-ons replace the agent's add-on of the
+same type; `datasource` add-ons are merged by `source_id`. The older
+`runtime_override: local | docker | k8s` still works, but it does not move a
+`runner` or `pool` agent off its machine; `runtime` does.
 
-The runner dials carrier (`/api/v1/acp/runners/connect`) and reconnects with
-backoff; a step waits up to `ACP_RUNNER_WAIT_S` for it to come online, and a
-step running on it survives socket drops (replay) and carrier restarts
-(re-attach). Each step runs in `<runner workspace>/<run_id>` unless the agent
-sets `agent_input.acp_cwd`. Live runner sockets are held in memory: serve
-runners from a single replica. On Cloud Run, an old instance stays up after a
-deploy for as long as a runner's websocket is open. The *instance takeover*
-sends the runners to the new instance: the old one closes their sockets with
-4000 (acp-web-proxy reconnects) and exits, and the new one re-attaches its
-runner steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
+## How an agent step runs
 
-### Claude Code and Codex in a container
+1. Carrier loads the definition by `agent_id` and applies the step's
+   `runtime` / `addons`.
+2. It builds the input from the workflow state with `input_mapping`. When the
+   step runs again in a loop, the previous attempt's input and output are added
+   as `previous_task`; answers to the agent's questions are added as
+   `clarification_context`.
+3. It builds `agent_config`: system prompt, model, granted tools and MCP
+   servers, credentials, `extra` (= `agent_input`), step `env_vars`, and the
+   fields the step's `output_mapping` expects.
+4. When the runtime has a [concurrency limit](#concurrency-limits), the step
+   waits for a slot. Then the step's `on_start_publish` hook fires.
+5. **`http-poll`:** carrier spawns the agent, sends `POST /start`, then polls
+   `GET /poll` every `AGENT_POLL_INTERVAL_SECONDS` (default 10) until it
+   reports `finished` or `failed`. Progress messages go into the run state as
+   they arrive. If the agent reports `idle` (it lost the task), carrier asks
+   the meta-LLM whether the task is in fact done, and otherwise sends the task
+   again, up to `AGENT_MAX_LOOPS` (default 3) times. On `k8s` the pod may be
+   kept warm for later steps of the same run; otherwise it is terminated.
+   **`acp`:** see [ACP agents](acp-agents.md#how-an-acp-step-runs).
+6. The raw output goes through the same post-processing for both protocols:
+   structured fields are extracted, the optional meta-LLM gate
+   (`success_criteria` / `fail_criteria`) checks it, and `output_mapping` or
+   `output_key` writes it into the workflow state. If the agent ends with
+   questions instead of an answer, the run pauses for a human (or, with
+   `questions_mode: return`, the step returns them).
 
-acp-web-proxy ships two agent images, documented in
-[acp-web-proxy docs/images.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/images.md):
+A carrier restart does not lose a running step: an `http-poll` step finds its
+container again and keeps polling; an ACP step re-attaches to its connection.
 
-| Image | Dockerfile | Agent (`acp_agent`) |
+### Agent HTTP protocol (`http-poll`)
+
+Carrier calls the agent:
+
+```
+GET  /health    → 200 when ready
+POST /start     {run_id, task_id, input, callback_url, agent_config} → 2xx
+GET  /poll      → {status: working|finished|failed|idle, outputs: [...]}
+POST /terminate
+```
+
+`outputs` entries have a `type`: `progress` (`content.message`) or `final`
+(`content` is the raw output).
+
+`agent_config` carries `system_prompt`, `model`, `tools`, `blocked_commands`,
+`mcp_servers`, `credentials`, `extra`, `env_vars` and
+`expected_output_fields`, plus grants (`callback_grant`, broker grants) when
+they are configured.
+
+### Callbacks
+
+The agent may also call the backend (no user token; see *callback grants*
+below):
+
+```
+POST {callback_url}/api/v1/runs/{run_id}/agent/output    {output: {...}}
+POST {callback_url}/api/v1/runs/{run_id}/agent/progress  {message: str}
+POST {callback_url}/api/v1/runs/{run_id}/agent/question  {question, options?}
+GET  {callback_url}/api/v1/runs/{run_id}/agent/input     (long-poll for the answer)
+```
+
+The UI (or a test client) answers with `POST /api/v1/runs/{run_id}/agent/reply
+{answer}`. A progress message starting with `__token__:` carries live token
+counts (`__token__:{"input_tokens":N,"output_tokens":N,"total_tokens":N}`);
+carrier stores it as `_live_token_usage_<step>` in the run state instead of
+showing it as progress.
+
+**Callback grants.** With a signing key, each step gets a signed
+`callback_grant` in `agent_config`, which the agent sends as its bearer on the
+routes above. While `AGENT_CALLBACK_GRANT_REQUIRED` (or
+`AGENT_IDENTITY_REQUIRED`) is off, an agent that sends no grant is still
+accepted — unless a grant was already presented for the same run step.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| Claude Code via `claude-agent-acp` | [`images/claude/Dockerfile`](https://github.com/comtihon/acp-web-proxy/blob/main/images/claude/Dockerfile) | `claude` |
-| Codex via `codex-acp` | [`images/codex/Dockerfile`](https://github.com/comtihon/acp-web-proxy/blob/main/images/codex/Dockerfile) | `codex` |
+| `CALLBACK_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs callback grants; secret |
+| `CALLBACK_GRANT_TTL_SECONDS` | `86400` | callback grant lifetime |
+| `AGENT_CALLBACK_GRANT_REQUIRED` | `false` | refuse agent callbacks without a valid grant |
 
-Use them in either of two ways:
+Agent identity (pod tokens, runner device keys) is described in
+[Deployment → Zero-secret deployment](deployment.md#zero-secret-deployment).
 
-- **As a runner** (dial-out; Cloud Run, a VM, any host carrier cannot reach):
-  enroll once with `install <carrier url> --no-service --updates off`, approve
-  the number as above, then start the container with `run`. The runner's home
-  (`/var/lib/acp-web-proxy`: config, credential, device key) must survive
-  restarts — a volume, or the three files mounted as secrets.
-- **As the image of a `protocol: "acp"` agent** on the `docker` or `k8s`
-  runtime: the image's default command serves the agent at `/acp` behind the
-  `ACP_PROXY_TOKEN` carrier sets when it spawns the container.
+## Credentials
 
-Logins are passed as environment at run time, never baked in: for Claude Code
-`CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription, from `claude setup-token`,
-valid about a year) or `ANTHROPIC_API_KEY`; for Codex `CODEX_API_KEY` /
-`OPENAI_API_KEY`, or a ChatGPT login kept in a persistent `CODEX_HOME`. A
-subscription that runs out of quota parks the step (`waiting_for_quota`) until
-the reset. A container loses its files on restart, so give such an agent the
-**s3** addon below to keep the step workspace between turns.
+What an agent gets in `agent_config.credentials`:
 
-Addons on a runner agent:
+- the API key of every configured LLM integration (`LLM_INTEGRATIONS`), under
+  its env name — or, with the credential broker on, a grant and a base URL
+  pointing at carrier's LLM proxy instead of the key;
+- the backend config keys listed in `AGENT_FORWARDED_CONFIG_KEYS` (empty by
+  default);
+- nothing that a tool in `AGENT_TOOLS` claims: a tool's secrets travel only
+  with that tool, to agents granted it.
 
-- **s3** — the same workspace a pod agent gets
-  (`gs://<bucket>/<path>/workspace.tar.gz`): carrier signs a GET and a PUT URL
-  for it and passes them in `_proxy/launch` `config.workspace`; the proxy
-  restores the step directory before the agent starts and uploads it after
-  every turn (acp-web-proxy ≥ 0.3, *Workspace sync*). The machine needs no
-  bucket access. Signing needs a credential that can sign — under Workload
-  Identity, `roles/iam.serviceAccountTokenCreator` for the backend's service
-  account on itself; without it the step runs unsynced and says so in its
-  progress. `agent_input.workspace_exclude` (tar patterns) keeps files out of
-  the upload.
-- **datasource** — works; the machine is handed `BASE_URL/mcp/datasources`
-  (not the cluster-internal callback address) with the scoped grant.
-- **mcp** — HTTP/SSE servers work when their URL is reachable from the
-  machine. Stdio servers are dropped by the proxy's default runner policy
-  (`allow_stdio_mcp: false`).
-- **tools** — the grant reaches the agent in `_meta.carrier.tools`, which only
-  pi-carrier-agent reads; tool secrets are never sent to a machine, nor are
-  backend credentials or step `env_vars`.
+A step's `env_vars` sets environment variables of the spawned agent:
 
-**Isolation.** Grants are scoped per agent definition inside carrier — a step
-gets only its own agent's MCP servers and data source operations — but every
-agent on one machine runs as the same OS user, with a shell and with that
-user's own local MCP configuration. Treat a machine as one trust domain: what
-is granted to one agent on it (data source grants, MCP bearer tokens) and what
-the user configured locally is reachable by every agent that runs there. Put
-agents that must not share access on different machines. Details:
-[acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md#isolation-between-agents-on-one-machine).
+```yaml
+env_vars:
+  - {name: LOG_LEVEL, value: debug}
+  - {name: SENTRY_TOKEN, from_config: SENTRY_AUTH_TOKEN}   # must be in AGENT_FORWARDED_CONFIG_KEYS
+```
 
-Runners need `/mcp/datasources` reachable at `BASE_URL`: its host is accepted
-alongside the callback address, so the static `MCP_DATASOURCES_API_KEY` (all
-sources) is usable wherever `BASE_URL` is — keep it secret accordingly. Protocol and enrollment details:
-[acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md).
+`from_config` works only for keys in `AGENT_FORWARDED_CONFIG_KEYS`; others are
+dropped with a warning. `GET /api/v1/llm/config/keys` lists the names (never
+values) of credential-like keys that are set.
 
-### Runner versions (acp-web-proxy updates)
+**GitHub App tokens.** A tool env var declared `{"github_app": true}` is
+filled with a GitHub App installation token minted when the step starts (valid
+one hour). A step's `github_repositories` (`owner/name` or `name`) narrows
+the token to those repositories; the same list narrows brokered GitHub MCP
+servers that use `auth: github_app`.
 
-Carrier decides which acp-web-proxy release each runner runs: a global
-default plus an optional target per runner, each a release tag pinned to its
-commit. A connected runner that runs another commit is asked to update over
-its control socket (`_proxy/update {ref, sha}`) right away, and an offline one
-when it next connects. The machine stays in charge: it updates only when its
-own `config.yaml` allows it (`updates.mode: carrier`, the default; `off`
-refuses), installs only from its configured source, waits until its agents are
-idle, and rolls back on its own if the new version does not connect. Progress
-comes back as `update_status` (`requested`, `accepted`, `waiting`,
-`installing`, `restarting`, `done`, `failed`, `refused`, `unsupported`). A
-release that failed on a runner is not asked for again on reconnect; retry it
-explicitly.
+Agents on a [runner](acp-agents.md#isolation) get none of this: no step env,
+no backend keys, no tool secrets, no raw MCP tokens.
 
-| | REST (`/api/v1/acp/runners`) | Management MCP |
-|---|---|---|
-| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner) | `list_runner_versions` |
-| Set the default (admin) | `PUT /proxy-version {"ref": "v0.5.0"}` | `set_runner_proxy_version(ref="v0.5.0")` |
-| Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
-| Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |
-| Ask again | `POST /{runner_id}/update` | `retry_runner_update(runner_id)` |
-| Turn auto-update on/off for a runner (owner or admin) | `PATCH /{runner_id} {"proxy_auto_update": false}` | `set_runner_auto_update(runner_id, enabled)` |
-| Look for a new release now (admin) | `POST /proxy-release/check` | — |
-
-`sha` is optional: without it carrier looks up the commit the tag names on
-GitHub (`ACP_PROXY_REPO`, default `comtihon/acp-web-proxy`). Branches are
-refused. Runners on acp-web-proxy < 0.5 report `unsupported`; run
-`acp-web-proxy install` on the machine once to move it to a version that can
-update itself. Details: [acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md#updates).
-
-#### Auto-update (new releases)
-
-Every runner has `proxy_auto_update` (on by default; the "Enable proxy
-autoupdate" checkbox of a runner agent in the UI). Carrier's release watcher
-asks GitHub for the latest release of `ACP_PROXY_REPO` every
-`PROXY_RELEASE_CHECK_INTERVAL_S` (one replica at a time, by a lease in Mongo;
-an unchanged release costs a 304 thanks to its ETag) and takes it only when:
-
-- its tag is a plain `vX.Y.Z`, it is neither a draft nor a pre-release, and it
-  is newer than the current default;
-- it was published by the release workflow (`PROXY_RELEASE_REQUIRE_BOT`);
-- it is at least `PROXY_RELEASE_SOAK_S` old, so a bad release can be pulled
-  first.
-
-The tag is then pinned to its commit, made the default, and runners that follow
-the default are asked to update (offline ones when they connect). Precedence:
-a release set on a runner itself always wins; with auto-update off and no
-release of its own, a runner is never asked to update; each release is applied
-once, so an operator who moves the default back keeps it there until the next
-release. The last check (`result`: `applied`, `current`, `soaking`, `skipped`,
-`no_release`, `error`) is under `auto_update.last_check` in
-`GET /proxy-version` and `list_runner_versions`.
-
-## Usage limits (ACP agents)
-
-When a subscription agent runs out of quota mid-step, carrier parks the step
-instead of failing it: the run state carries `_quota_wait_<step>` (`resume_at`,
-`kind`, `message`), and at the reset time carrier continues the same session
-with a "continue where you stopped" prompt — over the same connection, or with
-`session/load` on a new one when the old one is gone (also after a carrier
-restart). Reset times come from Claude's `_claude/rateLimit` updates or its
-"resets 3pm (Europe/Berlin)" message, and from Codex's "Try again at 3:42 PM"
-(in the runner's time zone). No reset time: retry every `ACP_QUOTA_RETRY_S`.
-Out of credits / spend cap: the step fails. A runner remembers an agent's limit,
-so later steps wait before launching it. Nothing waits longer than
-`ACP_QUOTA_MAX_WAIT_S`.
-
-## Concurrency limits (agent runtimes)
+## Concurrency limits
 
 An agent runtime can be limited to N runs at once **across every workflow of
 every user** (private ones included) and every carrier replica. Runs over the
@@ -231,6 +273,18 @@ exceeds the limit. `GET /api/v1/agent-runtimes/concurrency[?key=]` (MCP
 `list_agent_concurrency`) lists holders and queue per key; runs of workflows
 the caller cannot see are counted but shown as `hidden`.
 
+## Usage limits
+
+Subscription agents (Claude Code, Codex) that run out of quota mid-step park
+the step until the quota resets, instead of failing it. This applies to ACP
+agents: see [ACP agents → Usage limits](acp-agents.md#usage-limits).
+
+## Runners and runtime pools
+
+Agents on users' machines (runners), runner versions and auto-update are on
+[ACP agents](acp-agents.md). Sharing a set of runner agents with a team is on
+[Runtime pools](agent-pools.md).
+
 ## Two images: `slim` and `full`
 
 The backend ships as two images built from the same `Dockerfile`:
@@ -244,9 +298,8 @@ The unsuffixed tags stay slim, so an existing deployment keeps resolving to the
 image it always did; moving to `full` is a deliberate change of tag.
 
 `full` copies the agent out of the published `ghcr.io/comtihon/pi-cloud-agent`
-image rather than rebuilding it, so the two cannot drift: one image remains the
-single definition of what the agent is. Pin a different one with
-`--build-arg PI_AGENT_IMAGE=ghcr.io/comtihon/pi-cloud-agent:v0.1.5`.
+image rather than rebuilding it, so the two cannot drift. Pin a different one
+with `--build-arg PI_AGENT_IMAGE=ghcr.io/comtihon/pi-cloud-agent:v0.1.5`.
 
 ```bash
 docker build -t carrier:slim .                  # slim is the default target
@@ -257,46 +310,37 @@ docker build -t carrier:full --target full .
 it gets its own container, its own service account and its own filesystem; run
 as `local` it is a child process of the backend, sharing the backend's pod,
 filesystem, environment and service-account token. Agents run model-authored
-code, so that is a real reduction in blast-radius containment — the separate
-`langgraph-agent` identity exists precisely to avoid it. Use `full` where that
-trade is worth not needing a registry, a chart, or cluster permissions at run
-time; prefer `k8s` or `docker` otherwise.
+code, so that is a real loss of containment. Use `full` where not needing a
+registry, a chart or cluster permissions at run time is worth it; prefer `k8s`
+or `docker` otherwise.
 
 `full` carries Node, the agent and its `git` / `ripgrep` / `jq` helpers. It does
 not carry the agent image's heavier tooling (`gcloud`, `kubectl`, `gh`, `uv`,
 `semble`, `graphify`), so an agent granted one of those through `AGENT_TOOLS`
 needs the `docker` or `k8s` runtime.
 
+## Example
+
 ```yaml
-# Example agent definition (managed via API or copilot_ui)
 id: researcher
 name: Researcher
+description: Reads the codebase and answers questions about it.
 default_runtime: docker
-image: europe-west4-docker.pkg.dev/myorg/registry/langgraph-agent:0.1.6
+image: ghcr.io/comtihon/pi-cloud-agent:latest
+health_timeout: 300
 agent_input:
   system_prompt: "You are a research agent with access to bash and code-search tools."
   model: claude-opus-4-7
   max_tokens: 8096
-health_timeout: 300     # seconds to wait for /health after container starts
+addons:
+  - {type: mcp, servers: {github: true}}
+  - {type: tools, tools: {github: true}}
+brain_access: read
+max_concurrency: 3
 ```
 
-**Agent HTTP protocol** — the backend calls the agent container:
-
+```bash
+curl -X POST https://carrier.example.com/api/v1/agents \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d @researcher.json
 ```
-POST /start     {run_id, input, callback_url, agent_config}  → 202 Accepted
-GET  /health    → 200 when ready
-POST /terminate → graceful shutdown
-```
-
-The agent calls back to the backend:
-
-```
-POST {callback_url}/api/v1/runs/{run_id}/agent/output    {output: {...}}
-POST {callback_url}/api/v1/runs/{run_id}/agent/progress  {message: str}
-POST {callback_url}/api/v1/runs/{run_id}/agent/question  {question, options?}
-GET  {callback_url}/api/v1/runs/{run_id}/agent/input     (long-poll for answer)
-```
-
-Progress messages starting with `__token__:` carry live token counts: `__token__:{"input_tokens":N,"output_tokens":N,"total_tokens":N}` — the backend stores these in `_live_token_usage` and surfaces them in the run response for real-time display.
-
-**Credential forwarding** — any env var in the backend matching a credential suffix (`_API_KEY`, `_TOKEN`, `_JSON`, `_SECRET`, `_CREDENTIALS`) is automatically available to forward to agent containers via the `env_vars` step config. The list is exposed at `GET /api/v1/llm/config/keys` (names only, no values).

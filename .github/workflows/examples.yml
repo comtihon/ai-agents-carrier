@@ -1,0 +1,62 @@
+# Runs the example workflows in examples/workflows end to end (tests/examples).
+#
+# Every example is loaded by the real loader, compiled, and run to completion
+# by the production run driver, through its approvals, against stubs: the LLM,
+# agents, Sentry, GitHub, Jira (MCP), Slack and every outbound HTTP call are
+# faked in-process, so nothing here needs a secret or touches a real system.
+# On Linux x86_64 the `python` steps run in the real seccomp sandbox.
+#
+# The same tests also run in ci.yml's unit tier on every PR. This workflow adds
+# a nightly run, so an example broken by a change elsewhere is noticed the next
+# morning even when no PR touched examples/, and a fast, focused run on PRs
+# that change the examples or their tests.
+#
+# Runner: GitHub-hosted by default. Set the repository variable EXAMPLES_RUNNER
+# (e.g. to a self-hosted runner label) to run it on your own machine instead.
+name: Examples
+
+on:
+  schedule:
+    - cron: "43 2 * * *" # nightly, 02:43 UTC
+  workflow_dispatch:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "examples/**"
+      - "tests/examples/**"
+      - ".github/workflows/examples.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "examples/**"
+      - "tests/examples/**"
+      - ".github/workflows/examples.yml"
+
+concurrency:
+  group: examples-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  examples:
+    name: example workflows
+    runs-on: ${{ vars.EXAMPLES_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: uv pip install --system -e . pytest pytest-asyncio asgi-lifespan
+      - name: pytest tests/examples
+        run: pytest -q -rA --durations=10 tests/examples

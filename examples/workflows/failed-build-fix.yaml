@@ -1,0 +1,120 @@
+# Failed CI build on main -> agent fixes it -> Slack
+#
+# What it does
+#   GitHub sends a `workflow_run` webhook when an Actions run finishes. Runs
+#   that did not fail, or that ran on another branch, end immediately. For a
+#   failed run on main, carrier lists the failed jobs and steps, the
+#   `build-fixer` agent reads their logs, pushes a fix on a branch and opens a
+#   PR, and the result (PR link, or why it gave up) is posted to Slack.
+#
+# What you must configure
+#   - GitHub: a repository (or organization) webhook to
+#     <BASE_URL>/api/v1/webhooks/failed-build-fix, content type
+#     application/json, event "Workflow runs", secret = the carrier's
+#     WEBHOOK_SECRET. GitHub signs with X-Hub-Signature-256, which the trigger
+#     below checks.
+#     With the carrier GitHub App integration, a `github_trigger` step replaces
+#     the `http` trigger and no webhook has to be set up by hand.
+#   - Data source `github` (examples/datasources/github.yaml) with
+#     GITHUB_READ_TOKEN bound to api.github.com in SECRET_HOST_BINDINGS.
+#     An `http_call` step cannot carry a secret, so authenticated reads go
+#     through a data source.
+#   - Agent `build-fixer` with the GitHub App tool (AGENT_TOOLS
+#     {"github_app": true}); it receives `task` and `failed_jobs` and returns
+#     {"pr_url", "root_cause"}.
+#   - SLACK_BOT_TOKEN; change the channel id below to your CI channel.
+#   - Change `head_branch` and `github_repositories` to your own.
+#
+# External systems touched: GitHub (Actions API read, branch + PR through the
+#   agent), Slack (one message), the agent's LLM.
+id: failed-build-fix
+name: Fix failed builds on main
+description: >
+  When a GitHub Actions run fails on main, an agent reads the failed jobs'
+  logs, pushes a fix and opens a PR; the outcome is posted to Slack.
+
+steps:
+  - id: trigger
+    type: http
+    auth_mode: hmac                    # secret: WEBHOOK_SECRET
+    signature_header: X-Hub-Signature-256
+    output_key: build
+
+  # Only completed, failed runs on main are worth an agent.
+  - id: only_failures
+    type: switch
+    routes:
+      - when: >-
+          build.get('action') == 'completed'
+          and build.get('workflow_run', {}).get('conclusion') == 'failure'
+          and build.get('workflow_run', {}).get('head_branch') == 'main'
+        next: failed_jobs
+      - next: END
+
+  - id: failed_jobs
+    type: data_source
+    source: github
+    operation: list_failed_jobs
+    params:
+      owner: "{build.repository.owner.login}"
+      repo: "{build.repository.name}"
+      run_id: "{build.workflow_run.id}"
+    result_mode: ram                   # a short list; keep it inline for the task
+    output_key: failed_jobs
+
+  - id: task
+    type: python
+    code: |
+      run = state["build"]["workflow_run"]
+      repo = state["build"]["repository"]["full_name"]
+      jobs = state.get("failed_jobs")
+      if not isinstance(jobs, list):
+          jobs = []
+      lines = ["- %s (failed steps: %s) %s" % (j.get("name"), ", ".join(j.get("failed_steps") or []), j.get("url"))
+               for j in jobs]
+      output = (
+          "The GitHub Actions workflow '%s' failed on %s, commit %s (%s).\n"
+          "Failed jobs:\n%s\n\n"
+          "Read the logs of the failed steps, find the cause, and fix it on a new "
+          "branch. Open a pull request against main. Do not disable or skip tests. "
+          "If the failure is flaky or infrastructure-related, open no PR and "
+          "explain why in root_cause."
+      ) % (run.get("name"), repo, run.get("head_sha"), run.get("html_url"),
+           "\n".join(lines) or "- (the jobs list could not be read; start from the run page)")
+    output_key: task
+
+  - id: fix
+    type: claude-agent
+    agent_id: build-fixer
+    github_repositories: [acme/backend]
+    input_mapping:
+      task: task
+      failed_jobs: failed_jobs
+    output_mapping:
+      pr_url: pr_url
+      root_cause: root_cause
+    ignore_errors: true                # report the failure instead of dropping it
+    routes:
+      - {when: pr_url, next: announce_fix}
+      - {next: announce_no_fix}
+
+  - id: announce_fix
+    type: slack
+    action: post
+    channel: C0CIBUILDS
+    text: |
+      :wrench: {build.workflow_run.name} failed on main ({build.workflow_run.html_url}).
+      Carrier opened a fix: {pr_url}
+      Cause: {root_cause}
+    output_key: slack_message
+    next: END
+
+  - id: announce_no_fix
+    type: slack
+    action: post
+    channel: C0CIBUILDS
+    text: |
+      :warning: {build.workflow_run.name} failed on main ({build.workflow_run.html_url}).
+      Carrier did not open a fix. {root_cause}{fix.error}
+    output_key: slack_message
+    next: END

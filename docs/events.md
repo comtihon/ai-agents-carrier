@@ -16,7 +16,7 @@ event_schema:                    # blank: every message starts a run
     order_id: { type: string }
 ```
 
-An event carries no base URL, credentials or operations — it is not called, it is subscribed to. `pubsub` trigger steps point at one with `event: <id>` instead of repeating the topic, schema and subscription in every workflow; see [`pubsub` — Google Cloud Pub/Sub trigger](workflows.md#pubsub-google-cloud-pubsub-trigger).
+An event carries no base URL, credentials or operations — it is not called, it is subscribed to. `pubsub` trigger steps point at one with `event: <id>` instead of repeating the topic, schema and subscription in every workflow; see [`pubsub` — Google Cloud Pub/Sub trigger](nodes.md#pubsub).
 
 **Names are checked.** `POST /api/v1/events` answers `409` when another event already uses the name, so the UI can offer to overwrite that one instead of quietly creating a second event nobody can tell apart. `PUT` is the overwrite.
 

@@ -1,0 +1,36 @@
+# Incident war room (child workflow of parallel-triage)
+#
+# What it does
+#   Started by `parallel-triage` (a `workflow` step) or by hand with the
+#   incident as the request. The LLM turns the incident into a war-room
+#   brief - what is known, first checks, who to pull in - and carrier posts it
+#   to the war-room channel. A child run only gets `request` from its parent,
+#   so everything it needs is in that text.
+#
+# What you must configure
+#   - SLACK_BOT_TOKEN; change the channel id below to your war-room channel.
+#   - The backend LLM, or `model:` on the step.
+#
+# External systems touched: the LLM, Slack (one message).
+id: incident-war-room
+name: Incident war room
+description: >
+  Writes a war-room brief for an incident and posts it to the war-room
+  channel. Started by parallel-triage for approved high-severity incidents.
+
+steps:
+  - id: brief
+    type: llm
+    system_prompt: >
+      You open an incident war room. From the incident below write, in Slack
+      mrkdwn: one line on impact, what is known, the first three checks to
+      run, and who to pull in. Under 120 words. No headings.
+    user_template: "{request}"
+    output_key: brief
+
+  - id: post
+    type: slack
+    action: post
+    channel: C0WARROOM
+    text: ":rotating_light: *War room open*\n{brief}"
+    output_key: slack_message

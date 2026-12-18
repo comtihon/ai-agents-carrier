@@ -26,8 +26,12 @@ nav:
   - Getting started: getting-started.md
   - Configuration: configuration.md
   - Building workflows:
-      - Workflows and step types: workflows.md
-      - Agents and runners: agents.md
+      - Workflows: workflows.md
+      - Node reference: nodes.md
+      - Example workflows: examples.md
+      - Agents: agents.md
+      - ACP agents and runners: acp-agents.md
+      - Runtime pools: agent-pools.md
       - Data sources: data-sources.md
       - Events: events.md
   - Integrations:

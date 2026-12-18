@@ -1,0 +1,152 @@
+# Incident triage in parallel -> escalate high severity after human OK
+#
+# What it does
+#   An alerting system (Grafana, Alertmanager, Datadog, a status page...)
+#   posts an incident. Three things happen at once: the LLM rates the
+#   severity, a script pulls the fields that matter out of the payload, and
+#   the service catalog is asked who owns the service. The results are joined
+#   into one triage record. High severity asks the on-call lead (Slack message
+#   with approve/reject links); approved, carrier starts the
+#   `incident-war-room` workflow. Everything ends with a triage summary in the
+#   incidents channel.
+#
+# What you must configure
+#   - The alerting system's webhook: POST <BASE_URL>/api/v1/webhooks/parallel-triage,
+#     signed with HMAC-SHA256 of the body (key: the carrier's WEBHOOK_SECRET)
+#     in X-Webhook-Signature. A sender that can only send a static token:
+#     set `auth_mode: bearer` and `bearer_token` (stored with the definition).
+#   - The service catalog URL in `owner_lookup` (Backstage here). It must be
+#     reachable from carrier; internal hosts need EGRESS_ALLOWED_INTERNAL_HOSTS.
+#     The call carries no secret; use a data source if your catalog needs one.
+#   - SLACK_BOT_TOKEN, SLACK_APPROVALS_CHANNEL, BASE_URL; change the channel id
+#     of `summary` to your incidents channel.
+#   - The `incident-war-room` workflow (examples/workflows/incident-war-room.yaml).
+#
+# Expected payload (fields are read defensively; adapt `extract` to yours):
+#   {"title": "...", "service": "checkout", "description": "...",
+#    "url": "https://grafana.example.com/...", "started_at": "...", "labels": {...}}
+#
+# External systems touched: the LLM, the service catalog (one GET), Slack.
+id: parallel-triage
+name: Parallel incident triage
+description: >
+  Rates, parses and routes an incoming incident in parallel; high-severity
+  incidents start the war-room workflow after the on-call lead approves.
+
+steps:
+  - id: trigger
+    type: http
+    auth_mode: hmac                    # secret: WEBHOOK_SECRET
+    output_key: incident
+
+  - id: fan_out
+    type: parallel
+    targets: [classify, extract, owner_lookup]
+
+  - id: classify
+    type: llm
+    system_prompt: >
+      You rate production incidents. Answer with exactly one word: high,
+      medium or low. high = customers cannot pay, log in or use a core
+      feature, or data is at risk. low = cosmetic or internal only.
+    user_template: |
+      Title: {incident.title}
+      Service: {incident.service}
+      Description: {incident.description}
+    output_key: severity_raw
+    next: triaged
+
+  - id: extract
+    type: python
+    code: |
+      inc = state.get("incident") or {}
+      labels = inc.get("labels") or {}
+      output = {
+          "title": inc.get("title") or labels.get("alertname") or "untitled incident",
+          "service": inc.get("service") or labels.get("service") or "unknown",
+          "url": inc.get("url") or inc.get("generatorURL") or "",
+          "started_at": inc.get("started_at") or inc.get("startsAt") or "",
+      }
+    output_key: fields
+    next: triaged
+
+  - id: owner_lookup
+    type: http_call
+    method: GET
+    url: "https://backstage.example.com/api/catalog/entities/by-name/component/default/{incident.service}"
+    ignore_http_errors: true           # an unknown service is not a reason to stop triage
+    output_key: owner_response
+    next: triaged
+
+  - id: triaged
+    type: join
+
+  - id: assemble
+    type: python
+    code: |
+      import json
+      raw = (state.get("severity_raw") or "")
+      word = raw.strip().lower().split()[0] if isinstance(raw, str) and raw.strip() else ""
+      severity = word if word in ("high", "medium", "low") else "medium"
+      owner = {"team": "unassigned", "slack": ""}
+      resp = state.get("owner_response") or {}
+      if isinstance(resp, dict) and resp.get("status") == 200:
+          try:
+              entity = json.loads(resp.get("body") or "{}")
+              spec = entity.get("spec") or {}
+              annotations = (entity.get("metadata") or {}).get("annotations") or {}
+              owner = {"team": spec.get("owner") or "unassigned",
+                       "slack": annotations.get("slack.com/channel", "")}
+          except ValueError:
+              pass
+      f = state.get("fields") or {}
+      output = {"severity": severity, "owner": owner, **f}
+    output_key: triage
+
+  - id: route
+    type: switch
+    routes:
+      - {when: "triage['severity'] == 'high'", next: confirm_escalation}
+      - {next: summary}
+
+  - id: confirm_escalation
+    type: human_approval
+    interrupt_payload:
+      incident: "{triage.title} ({triage.service})"
+      severity: "{triage.severity}"
+      owner: "{triage.owner.team}"
+    notify:
+      url: https://slack.com/api/chat.postMessage
+      auth: {type: bearer, token: "{slack_bot_token}"}
+      payload:
+        channel: "{slack_approvals_channel}"
+        text: |
+          :rotating_light: High-severity incident: {triage.title} ({triage.service}), owner {triage.owner.team}
+          {triage.url}
+          Open a war room? Approve: {approve_url}  Reject: {reject_url}
+    routes:
+      - {when: approved, next: war_room}
+      - {next: summary}
+
+  - id: war_room
+    type: workflow
+    when: approved
+    workflow_id: incident-war-room
+    input_template: |
+      {triage.severity} incident: {triage.title}
+      Service: {triage.service} (owner {triage.owner.team}, {triage.owner.slack})
+      Started: {triage.started_at}
+      Link: {triage.url}
+    output_key: war_room
+    next: summary
+
+  - id: summary
+    type: slack
+    action: post
+    channel: C0INCIDENTS
+    text: |
+      Triage: *{triage.severity}* - {triage.title} ({triage.service})
+      Owner: {triage.owner.team}
+      {triage.url}
+      War room run: {war_room.child_run_id}
+    output_key: slack_message

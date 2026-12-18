@@ -1,0 +1,147 @@
+# Sentry issue -> fix pull request -> human review -> Sentry resolved
+#
+# What it does
+#   A new (or regressed) error in the backend project starts a run. Carrier
+#   reads the latest event of the issue, keeps the exception and the top stack
+#   frames, and has the `bugfixer` agent reproduce the bug with a test, fix it
+#   and open a pull request. A person reviews the PR link in Slack (or the
+#   carrier UI). Approved: the PR is linked on the Sentry issue and the issue
+#   is marked "resolved in next release". Rejected, or no fix found: the
+#   reason is left as a comment on the issue, so nobody has to look twice.
+#
+# What you must configure
+#   - Sentry integration (docs/sentry.md): SENTRY_ORG, SENTRY_AUTH_TOKEN,
+#     SENTRY_CLIENT_SECRET, webhook URL <BASE_URL>/api/v1/sentry/webhook
+#     subscribed to "issue".
+#   - Agent `bugfixer` (docs/agents.md) with the GitHub App tool enabled
+#     (AGENT_TOOLS {"github_app": true}) so it can push a branch and open a PR.
+#     Its own system prompt says how to work; this workflow sends it `task`
+#     and `issue` and expects {"pr_url", "summary"} back.
+#   - Slack: SLACK_BOT_TOKEN and SLACK_APPROVALS_CHANNEL for the approval
+#     message. BASE_URL so the message carries working approve/reject links.
+#   - Optional: gbrain (docs/gbrain.md). `brain_access: read` lets the agent
+#     look up how similar issues were fixed before.
+#   - Change `projects`, `github_repositories` to your own.
+#
+# External systems touched: Sentry (read event, comment, set status),
+#   GitHub (branch + PR, through the agent), Slack (approval message), the LLM.
+id: sentry-autofix
+name: Sentry issue to fix PR
+description: >
+  Fix new Sentry errors automatically: an agent reproduces the issue with a
+  test, fixes it and opens a PR; after a human approves, the PR is linked on
+  the issue and the issue is resolved in the next release.
+brain_access: read
+
+steps:
+  - id: trigger
+    type: sentry_trigger
+    actions: [created, unresolved]     # new issues and regressions
+    projects: [backend]
+    levels: [error, fatal]
+    dedup_window_seconds: 86400        # one run per issue per day
+    output_key: sentry_issue
+
+  - id: latest_event
+    type: sentry
+    operation: get_latest_event
+    output_key: sentry_event
+
+  # A full Sentry event is large; keep what an engineer reads first.
+  - id: stacktrace
+    type: python
+    code: |
+      event = (state.get("sentry_event") or {}).get("result") or {}
+      lines = []
+      for entry in event.get("entries") or []:
+          if entry.get("type") != "exception":
+              continue
+          for exc in (entry.get("data") or {}).get("values") or []:
+              lines.append("%s: %s" % (exc.get("type"), exc.get("value")))
+              frames = ((exc.get("stacktrace") or {}).get("frames") or [])[-8:]
+              for f in reversed(frames):
+                  lines.append("  at %s (%s:%s)" % (f.get("function"), f.get("filename"), f.get("lineNo")))
+      tags = {t.get("key"): t.get("value") for t in event.get("tags") or [] if isinstance(t, dict)}
+      output = {
+          "trace": "\n".join(lines) or "(no exception entry in the latest event)",
+          "release": tags.get("release", ""),
+          "environment": tags.get("environment", ""),
+      }
+    output_key: excerpt
+
+  - id: brief
+    type: llm
+    system_prompt: >
+      You write short, precise tasks for a senior engineer. No preamble.
+    user_template: |
+      Write the task: reproduce Sentry issue {sentry_issue.short_id}
+      ("{sentry_issue.title}", {sentry_issue.permalink}) with a failing test,
+      fix the root cause, and open a pull request against the default branch.
+      Say what the exception and the stack trace point at.
+
+      Release: {excerpt.release}  Environment: {excerpt.environment}
+      Culprit: {sentry_issue.culprit}
+      Stack trace (innermost first):
+      {excerpt.trace}
+    output_key: task
+
+  - id: fix
+    type: claude-agent
+    agent_id: bugfixer
+    github_repositories: [acme/backend]
+    input_mapping:
+      task: task
+      sentry_issue: issue
+    output_mapping:
+      pr_url: pr_url
+      summary: fix_summary
+    success_criteria: "A pull request URL is returned and the fix comes with a regression test."
+    ignore_errors: true                # a failed attempt is reported on the issue below
+    routes:
+      - {when: pr_url, next: review}
+      - {next: report_no_fix}
+
+  - id: review
+    type: human_approval
+    interrupt_payload:
+      issue: "{sentry_issue.short_id}: {sentry_issue.title}"
+      pull_request: "{pr_url}"
+      summary: "{fix_summary}"
+    notify:
+      url: https://slack.com/api/chat.postMessage
+      auth: {type: bearer, token: "{slack_bot_token}"}
+      payload:
+        channel: "{slack_approvals_channel}"
+        text: |
+          Carrier proposes a fix for Sentry {sentry_issue.short_id} ({sentry_issue.title})
+          PR: {pr_url}
+          {fix_summary}
+          Approve: {approve_url}
+          Reject: {reject_url}
+    routes:
+      - {when: approved, next: link_pr}
+      - {next: report_rejected}
+
+  - id: link_pr
+    type: sentry
+    when: approved                     # belt and braces: never resolve unreviewed
+    operation: link_pr
+    pr_url: "{pr_url}"
+    text: "Fix proposed and approved in carrier: {fix_summary}"
+    status: resolvedInNextRelease
+    output_key: sentry_link
+    next: END
+
+  - id: report_no_fix
+    type: sentry
+    operation: comment
+    text: "Carrier could not produce a fix for this issue. {fix_summary}{fix.error}"
+    output_key: sentry_note
+    next: END
+
+  - id: report_rejected
+    type: sentry
+    operation: comment
+    text: "Carrier's fix {pr_url} was rejected in review: {reject_reason}"
+    output_key: sentry_note
+    next: END
