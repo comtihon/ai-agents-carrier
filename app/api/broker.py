@@ -9,6 +9,10 @@ reaches every credentialed service through carrier:
   the grant's allow-list) and forwards each allowed call, adding the upstream
   credential itself: the bearer token, a GitHub App installation token, or —
   for stdio servers — the environment of a process carrier runs.
+* ``POST /mcp/proxy/<server>/git-credentials`` — for a GitHub App server with
+  ``git_read`` on: a read-only installation token for the step's
+  ``github_repositories``, as git credential helper output, so an agent can
+  clone without holding any long-lived credential (:func:`git_credentials`).
 * ``/llm-proxy/<provider>/<path>`` — a pass-through for the Anthropic Messages
   and OpenAI-compatible APIs. The agent's SDK is pointed here with
   ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` and the grant as its API key;
@@ -284,6 +288,69 @@ def build_proxy_server(pool: UpstreamPool) -> Server:
     return server
 
 
+# ── read-only git credentials ─────────────────────────────────────────────
+
+GIT_CREDENTIALS_PATH = "git-credentials"
+# Not a textual type on purpose: SecretMaskingMiddleware would turn the token
+# (which the GitHub App provider registers as a secret) into "****". This body
+# goes to a git credential helper only, never into a run transcript.
+GIT_CREDENTIALS_TYPE = b"application/x-git-credentials"
+GIT_READ_PERMISSIONS = {"contents": "read"}
+
+
+async def git_credentials(send, *, intg: McpIntegrationConfig, grant: AgentGrant, identity: str,
+                          settings: Any, started: float) -> None:
+    """``POST /mcp/proxy/<server>/git-credentials``: a read-only clone token.
+
+    On top of the proxy's checks (valid, unrevoked grant naming this server),
+    all of these must hold, independent of ``AGENT_IDENTITY_REQUIRED``:
+
+    * the caller proved it is the agent the grant is bound to (runner device
+      key proof or pod token); a bare grant is never enough;
+    * the server is a GitHub App server with ``git_read`` on;
+    * the grant names the repositories (the step's ``github_repositories``).
+
+    The token is ``contents: read`` on exactly those repositories, whatever the
+    caller asks for. The body is git credential helper output.
+    """
+    def _audit(outcome: str) -> None:
+        audit("git", grant=grant, target=intg.name, item="read-token", outcome=outcome,
+              started=started, identity=identity)
+
+    if identity == "unverified":
+        _audit("denied: unverified sender")
+        await _deny(send, 403, "Not authorized to access this service")
+        return
+    if not intg.git_read_enabled():
+        _audit("denied: git_read off")
+        await _deny(send, 404, "Not found")
+        return
+    repositories = [str(r) for r in ((grant.mcp_opts.get(intg.name) or {}).get("repositories") or []) if str(r)]
+    if not repositories:
+        _audit("denied: no repositories")
+        await _deny(send, 403, "This step lists no github_repositories")
+        return
+    from app.infrastructure.integrations.github_app import github_app_tokens
+
+    try:
+        token = await github_app_tokens(settings).installation_token(
+            repositories=repositories, permissions=dict(GIT_READ_PERMISSIONS),
+        )
+    except Exception as exc:  # noqa: BLE001 - boundary: log the type, never the detail
+        _audit(f"error: {type(exc).__name__}")
+        await _deny(send, 502, "Could not mint a GitHub token")
+        return
+    _mask(token)
+    _audit("ok")
+    body = f"username=x-access-token\npassword={token}\n".encode()
+    await send({"type": "http.response.start", "status": 200, "headers": [
+        (b"content-type", GIT_CREDENTIALS_TYPE),
+        (b"content-length", str(len(body)).encode()),
+        (b"cache-control", b"no-store"),
+    ]})
+    await send({"type": "http.response.body", "body": body})
+
+
 async def _deny(send, status: int, detail: str) -> None:
     body = json.dumps({"detail": detail}).encode()
     await send({"type": "http.response.start", "status": status,
@@ -314,7 +381,12 @@ class McpProxyApp:
         settings = self._settings()
         started = time.monotonic()
         path = get_route_path(scope)
-        server_name = path[len(PROXY_PREFIX):].strip("/").split("/", 1)[0]
+        parts = path[len(PROXY_PREFIX):].strip("/").split("/", 1)
+        server_name = parts[0]
+        sub_path = parts[1] if len(parts) > 1 else ""
+        if sub_path == GIT_CREDENTIALS_PATH and scope.get("method") != "POST":
+            await _deny(send, 405, "Method not allowed")
+            return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
         token = _bearer(headers)
         if not settings.mcp_broker_enabled or not token or not looks_like_grant(token):
@@ -337,6 +409,10 @@ class McpProxyApp:
         except IdentityError as exc:
             audit("mcp", grant=grant, target=server_name, item="-", outcome=f"identity: {exc}", started=started)
             await _deny(send, 403, "Not authorized to access this service")
+            return
+        if sub_path == GIT_CREDENTIALS_PATH:
+            await git_credentials(send, intg=intg, grant=grant, identity=identity, settings=settings,
+                                  started=started)
             return
         ctx_token = _ctx.set({"grant": grant, "intg": intg, "identity": identity, "settings": settings})
         try:

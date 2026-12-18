@@ -311,7 +311,10 @@ GitHub MCP server. Cap what it may do through the broker with the server's
 ```
 
 (Tool names are the GitHub MCP server's; an agent's mcp addon may narrow the
-list further.) The App needs **Issues** read & write for the issue tools; an
+list further.) Add `"git_read": true` to let the agent clone and fetch the
+step's `github_repositories` read-only with plain git, so it can search the
+code and run tests locally instead of reading file by file over MCP (see
+*Credential broker* in [Deployment](deployment.md)). The App needs **Issues** read & write for the issue tools; an
 App created earlier must be updated (*Update an existing App* above).
 
 ### The `github` step

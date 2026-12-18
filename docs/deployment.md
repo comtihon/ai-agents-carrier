@@ -189,6 +189,23 @@ unsetting its flag.
      still runs. Step-level `env_vars` do not accept `github_app` — workflow
      authors cannot mint App tokens; operators grant them through
      `AGENT_TOOLS`.
+   - read-only git through the broker: `"git_read": true` on the `github_app`
+     server in `MCP_INTEGRATIONS`. An agent that gets this server, in a step
+     that lists `github_repositories`, may `POST
+     /mcp/proxy/<server>/git-credentials` with its grant and receives a
+     `contents: read` token for exactly those repositories, as git credential
+     helper output. Unlike the `AGENT_TOOLS` route, nothing is handed over at
+     start: the runtime's credential helper asks when git needs it, so the
+     token stays out of the agent's context, its environment and run state.
+     The endpoint refuses a caller that does not prove its identity (runner
+     device-key proof or pod token) even when `AGENT_IDENTITY_REQUIRED` is
+     off, a revoked or foreign grant, a step without `github_repositories`,
+     and every method but `POST`; each call is one `broker_audit` line
+     (`"kind": "git"`). Writes still go through the MCP tools. An acp-web-proxy
+     with the git credential helper wires it up by itself (see its README); carrier marks
+     such a server with `git_credentials` in `_meta.carrier.mcp_servers` and
+     tells the agent in its system prompt. A token GitHub issued is valid for
+     an hour and cannot be shortened; it ends with neither the step nor the run.
 
 Also: `AGENT_HELM_CHART_ALLOWLIST` limits the charts a helm agent may deploy,
 `AGENT_HELM_REGISTRY_LOGIN_ALLOWLIST` the OCI registries the backend logs helm

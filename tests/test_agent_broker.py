@@ -567,3 +567,164 @@ def test_enroll_defaults_to_admin(monkeypatch):
         routes._require_enroller()
     finally:
         reset_current_permissions(t)
+
+
+# ── read-only git credentials ────────────────────────────────────────────
+
+MCP_GIT = json.dumps([
+    {"name": "github", "transport": "streamable_http", "url": "https://gh.example/mcp", "auth": "github_app",
+     "allowed_tools": ["get_*"], "git_read": True},
+    {"name": "github-nogit", "transport": "streamable_http", "url": "https://gh2.example/mcp", "auth": "github_app"},
+])
+GIT_URL = "http://carrier.svc/mcp/proxy/github/git-credentials"
+
+
+class FakeAppTokens:
+    def __init__(self, fail: bool = False):
+        self.calls = []
+        self.fail = fail
+
+    async def installation_token(self, repositories=None, permissions=None):
+        self.calls.append((repositories, permissions))
+        if self.fail:
+            raise RuntimeError("github said no: secret detail")
+        return "ghs_readonly_unit_test_token"
+
+
+async def _asgi_full(app, path, headers, method="POST"):
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        sent.append(m)
+
+    scope = {"type": "http", "method": method, "path": f"/mcp{path}", "root_path": "/mcp", "scheme": "http",
+             "headers": [(k.encode(), v.encode()) for k, v in headers.items()] + [(b"host", b"carrier.svc")]}
+    await app(scope, receive, send)
+    start = sent[0]
+    body = b"".join(m.get("body", b"") for m in sent[1:])
+    return start["status"], dict(start.get("headers") or []), body
+
+
+async def _git_setup(monkeypatch, *, required="false", fail=False, repos=("acme/backend",), server="github"):
+    from app.infrastructure.integrations import github_app
+
+    s = _settings(MCP_INTEGRATIONS=MCP_GIT, AGENT_IDENTITY_REQUIRED=required)
+    _use(monkeypatch, s)
+    tokens = FakeAppTokens(fail=fail)
+    monkeypatch.setattr(github_app, "github_app_tokens", lambda settings: tokens)
+    key, jwk = _device()
+    opts = {server: {"repositories": list(repos)}} if repos else {}
+    grant = await ag.mint_agent_grant(ag.AgentGrant(
+        run_id="r", scope="r_s_0", agent_id="dev", mcp={server: ["get_*"]}, mcp_opts=opts,
+        cnf={"kind": "runner", "runners": {"rnr-1": ai.jwk_thumbprint(jwk)}}), s)
+    app = broker.McpProxyApp(_Manager(), settings_getter=lambda: s)
+    return app, tokens, key, jwk, grant
+
+
+async def test_git_credentials_read_only_for_listed_repos(monkeypatch, caplog):
+    app, tokens, key, jwk, grant = await _git_setup(monkeypatch)
+    headers = {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: _proof(key, jwk, grant, url=GIT_URL)}
+    with caplog.at_level("INFO", logger="app.api.broker"):
+        status, resp_headers, body = await _asgi_full(app, "/proxy/github/git-credentials", headers)
+    assert status == 200
+    assert body == b"username=x-access-token\npassword=ghs_readonly_unit_test_token\n"
+    # Not a textual type, so the secret-masking middleware leaves it alone; never cached.
+    assert resp_headers[b"content-type"] == b"application/x-git-credentials"
+    assert resp_headers[b"cache-control"] == b"no-store"
+    assert tokens.calls == [(["acme/backend"], {"contents": "read"})]
+    line = next(r.getMessage() for r in caplog.records if '"kind": "git"' in r.getMessage())
+    assert '"outcome": "ok"' in line and "runner:rnr-1" in line and "ghs_" not in line
+
+
+async def test_git_credentials_need_a_proven_sender(monkeypatch):
+    # Even with AGENT_IDENTITY_REQUIRED off, a bare grant gets no token.
+    app, tokens, key, jwk, grant = await _git_setup(monkeypatch)
+    status, _, body = await _asgi_full(app, "/proxy/github/git-credentials", {"authorization": f"Bearer {grant}"})
+    assert status == 403 and b"ghs_" not in body and tokens.calls == []
+    # A proof made with another key, or for another URL, is refused.
+    other_key, other_jwk = _device()
+    for proof in (_proof(other_key, other_jwk, grant, url=GIT_URL),
+                  _proof(key, jwk, grant, url="http://carrier.svc/mcp/proxy/github")):
+        status, _, _ = await _asgi_full(app, "/proxy/github/git-credentials",
+                                        {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: proof})
+        assert status == 403
+    assert tokens.calls == []
+
+
+async def test_git_credentials_refusals(monkeypatch):
+    # No grant at all, or something that is not a grant.
+    app, tokens, key, jwk, grant = await _git_setup(monkeypatch)
+    assert (await _asgi_full(app, "/proxy/github/git-credentials", {}))[0] == 401
+    assert (await _asgi_full(app, "/proxy/github/git-credentials", {"authorization": "Bearer ghp_x"}))[0] == 401
+    # GET is not served (no caching proxies, no links).
+    assert (await _asgi_full(app, "/proxy/github/git-credentials", {"authorization": f"Bearer {grant}"},
+                             method="GET"))[0] == 405
+    # A revoked grant (the step ended).
+    await ag.revoke_scope("r_s_0")
+    headers = {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: _proof(key, jwk, grant, url=GIT_URL)}
+    assert (await _asgi_full(app, "/proxy/github/git-credentials", headers))[0] == 401
+    assert tokens.calls == []
+
+
+async def test_git_credentials_need_repositories_and_opt_in(monkeypatch):
+    app, tokens, key, jwk, grant = await _git_setup(monkeypatch, repos=())
+    headers = {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: _proof(key, jwk, grant, url=GIT_URL)}
+    assert (await _asgi_full(app, "/proxy/github/git-credentials", headers))[0] == 403  # installation-wide: never
+    app, tokens2, key, jwk, grant = await _git_setup(monkeypatch, server="github-nogit")
+    url = "http://carrier.svc/mcp/proxy/github-nogit/git-credentials"
+    headers = {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: _proof(key, jwk, grant, url=url)}
+    assert (await _asgi_full(app, "/proxy/github-nogit/git-credentials", headers))[0] == 404  # git_read off
+    assert tokens.calls == [] and tokens2.calls == []
+
+
+async def test_git_credentials_upstream_error_says_nothing(monkeypatch):
+    app, tokens, key, jwk, grant = await _git_setup(monkeypatch, fail=True)
+    headers = {"authorization": f"Bearer {grant}", ai.PROOF_HEADER: _proof(key, jwk, grant, url=GIT_URL)}
+    status, _, body = await _asgi_full(app, "/proxy/github/git-credentials", headers)
+    assert status == 502 and b"secret detail" not in body
+
+
+def test_git_read_marks_the_entry_only_with_repositories(monkeypatch):
+    s = _settings(MCP_INTEGRATIONS=MCP_GIT)
+    _use(monkeypatch, s)
+    agent = AgentDefinition(id="dev", name="Dev", default_runtime="k8s",
+                            addons=[MCPAddon(servers={"github": True, "github-nogit": True})])
+    conf = _build_agent_config(agent, s, run_id="run-1", step={"github_repositories": ["acme/backend"]})
+    by_name = {e["name"]: e for e in conf["mcp_servers"]}
+    assert by_name["github"]["git_credentials"] == {"host": "github.com"}
+    assert "git_credentials" not in by_name["github-nogit"]
+    assert "acme/backend" in conf["system_prompt"] and "credential helper" in conf["system_prompt"]
+    assert conf["_broker"]["mcp_opts"]["github"] == {"repositories": ["acme/backend"]}
+    # No repositories listed: no git credentials, and no hint.
+    conf = _build_agent_config(agent, s, run_id="run-1", step={})
+    by_name = {e["name"]: e for e in conf["mcp_servers"]}
+    assert "git_credentials" not in by_name["github"]
+    assert "Git access" not in (conf["system_prompt"] or "")
+
+
+async def test_git_credentials_body_passes_the_masking_middleware():
+    from app.api.middleware.secret_mask import SecretMaskingMiddleware
+    from app.infrastructure.net.secret_mask import get_secret_masker
+
+    token = "ghs_readonly_unit_test_token_masked"
+    get_secret_masker().add(token)
+    body = f"username=x-access-token\npassword={token}\n".encode()
+
+    async def inner(scope, receive, send):
+        for ctype in (broker.GIT_CREDENTIALS_TYPE, b"application/json"):
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", ctype), (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+
+    sent = []
+
+    async def send(m):
+        sent.append(m)
+
+    await SecretMaskingMiddleware(inner)({"type": "http", "method": "POST", "path": "/"}, None, send)
+    bodies = [m["body"] for m in sent if m["type"] == "http.response.body"]
+    assert token.encode() in bodies[0]       # the helper's body is left alone
+    assert token.encode() not in bodies[1]   # a JSON body with the same token would be masked

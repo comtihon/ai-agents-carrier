@@ -328,11 +328,18 @@ def _build_agent_config(
                     continue
             else:
                 # The agent gets carrier's proxy and a grant, never the credential.
-                mcp_servers.append(proxy_entry(intg))
-                broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
                 repos = (step or {}).get("github_repositories")
-                if intg.auth == "github_app" and isinstance(repos, list) and repos:
+                has_repos = intg.auth == "github_app" and isinstance(repos, list) and bool(repos)
+                # Read-only git clone credentials only for the step's listed
+                # repositories: never installation-wide.
+                git_read = intg.git_read_enabled() and has_repos
+                mcp_servers.append(proxy_entry(intg, git_credentials=git_read))
+                broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
+                if has_repos:
                     broker_mcp_opts[intg.name] = {"repositories": [str(r) for r in repos]}
+                if git_read:
+                    git_hint = _git_read_prompt([str(r) for r in repos])
+                    system_prompt = f"{system_prompt}\n\n{git_hint}" if system_prompt else git_hint
                 continue
         entry: dict[str, Any] = {"name": intg.name, "transport": intg.transport, "env": intg.env}
         if intg.transport == "stdio":
@@ -595,6 +602,20 @@ def _build_agent_config(
 
         result[BROKER_KEY] = {"mcp": broker_mcp, "mcp_opts": broker_mcp_opts, "llm": broker_llm}
     return result
+
+
+def _git_read_prompt(repositories: list[str]) -> str:
+    """What an agent with read-only git credentials should know (no secret in it)."""
+    repos = ", ".join(repositories)
+    return (
+        "## Git access\n\n"
+        f"You may clone and fetch these GitHub repositories read-only over HTTPS: {repos} "
+        "(for example `git clone --filter=blob:none https://github.com/<owner>/<name>.git`). "
+        "Credentials come from git's credential helper; never put a token into a URL or a file. "
+        "If cloning fails, read files with the GitHub MCP tools instead. "
+        "Pushing is not possible with git: write branches, commits and pull requests "
+        "with the GitHub MCP tools."
+    )
 
 
 async def _effective_brain_namespace(team_id: str | None = None) -> str | None:

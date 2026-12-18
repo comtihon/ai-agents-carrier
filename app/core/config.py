@@ -163,6 +163,15 @@ class McpIntegrationConfig(BaseModel):
     # (fnmatch globs). None: every tool the server lists. An agent's mcp
     # addon may narrow this further, never widen it.
     allowed_tools: list[str] | None = None
+    # GitHub App servers only (auth "github_app"): also hand agents read-only
+    # git clone credentials through the broker
+    # (POST /mcp/proxy/<name>/git-credentials, app.api.broker). The token is
+    # contents:read on the step's ``github_repositories`` only; a step that
+    # lists none gets nothing. Off by default.
+    git_read: bool = False
+
+    def git_read_enabled(self) -> bool:
+        return self.git_read and self.auth == "github_app"
 
     def carries_credential(self) -> bool:
         return bool(
