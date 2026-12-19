@@ -3,8 +3,9 @@
 #   semver-patch / semver-minor  label `dependabot-automerge`: the Dependabot
 #                                merge workflow merges it once CI is green.
 #   semver-major                 label `dependabot-major`, comment, leave open:
-#                                a major update waits for the major-update
-#                                agent and is never merged automatically.
+#                                a major update waits for carrier's agents and
+#                                is merged only once they label it
+#                                `carrier-approved` (dependabot-merge.yml).
 #   anything else                no label, comment: a human decides.
 #
 # Security updates are sorted the same way: a security fix that is a patch or
@@ -14,6 +15,16 @@
 #
 # Labels added with GITHUB_TOKEN start no workflow runs, so labelling does not
 # re-run CI on the PR.
+#
+# Carrier's labels are not this workflow's: `carrier-approved` and
+# `carrier-fixing` are never added or removed here (the merge workflow checks
+# that an approval is newer than the PR's head). When carrier's agents push
+# fixes onto the Dependabot branch, this runs again on `synchronize`;
+# fetch-metadata reads the PR's first commit, which stays Dependabot's, so the
+# verdict is the same. If it cannot read the metadata (say the branch was
+# rewritten and the first commit is no longer Dependabot's), the labels stay
+# as they are and the job still passes: it is not a required check, and a red
+# run here would only be noise.
 name: Dependabot triage
 
 on:
@@ -35,6 +46,7 @@ jobs:
     steps:
       - name: Dependabot metadata
         id: meta
+        continue-on-error: true
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
       - name: Label by update type
@@ -44,7 +56,12 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
           DEPS: ${{ steps.meta.outputs.dependency-names }}
+          META: ${{ steps.meta.outcome }}
         run: |
+          if [ "$META" != success ]; then
+            echo "PR #$PR: no Dependabot metadata (fetch-metadata: $META); labels left as they are" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "PR #$PR: $DEPS ($UPDATE_TYPE)" >> "$GITHUB_STEP_SUMMARY"
           label() { gh api -X POST "repos/$GH_REPO/issues/$PR/labels" -f "labels[]=$1" --silent; }
           unlabel() { gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$1" --silent 2>/dev/null || true; }
@@ -65,7 +82,7 @@ jobs:
             version-update:semver-major)
               unlabel dependabot-automerge
               label dependabot-major
-              comment_once major "Major update ($DEPS): not merged automatically. It waits for the major-update agent."
+              comment_once major "Major update ($DEPS): not merged automatically. It waits for carrier's agents and is merged once they approve it (label carrier-approved) and CI is green."
               ;;
             *)
               unlabel dependabot-automerge
