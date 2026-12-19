@@ -8,6 +8,10 @@ organizations can install the App; nobody copies a token or sets up a webhook
 by hand. Routing rules (Administration → GitHub → Routing rules) decide what an
 event does: start a carrier workflow, or the built-in **auto-merge**.
 
+Setting it up for the first time? Follow
+[Set up GitHub, step by step](github-setup.md): your own private App, created
+in one click or by hand, installed and verified. This page is the reference.
+
 It is also the App behind the GitHub MCP server (`"auth": "github_app"`, via
 the credential broker and the backend's MCP client) and `{"github_app": true}`
 agent tokens (*GitHub through a GitHub App* in [Deployment](deployment.md)).

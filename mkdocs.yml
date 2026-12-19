@@ -6,6 +6,8 @@ docs_dir: docs
 
 theme:
   name: material
+  logo: images/carrier-logo.png
+  favicon: images/favicon.png
   features:
     - navigation.sections
     - navigation.top
@@ -37,6 +39,7 @@ nav:
   - Integrations:
       - MCP integrations: mcp-integrations.md
       - Sentry: sentry.md
+      - Set up GitHub (step by step): github-setup.md
       - GitHub: github.md
       - Shared memory (gbrain): gbrain.md
       - Integration workflow packs: integration-packs.md
