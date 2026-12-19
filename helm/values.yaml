@@ -184,6 +184,10 @@ auth:
 #     name: langgraph-backend-secrets
 #     key: SENTRY_CLIENT_SECRET
 #     optional: true
+#   SENTRY_DSN:                     # error reporting (docs/configuration.md); not the integration
+#     name: langgraph-backend-secrets #   set SENTRY_ENVIRONMENT etc. under `config`
+#     key: SENTRY_DSN
+#     optional: true
 #   GITHUB_APP_WEBHOOK_SECRET:      # GitHub integration: verifies X-Hub-Signature-256
 #     name: langgraph-backend-secrets
 #     key: GITHUB_APP_WEBHOOK_SECRET
