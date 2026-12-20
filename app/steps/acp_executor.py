@@ -26,7 +26,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from app.application.concurrency import ConcurrencySlot, queue_reporter, runtime_for
 from app.steps.agent_start import fire_agent_on_start
@@ -51,6 +51,10 @@ PROGRESS_FLUSH_S = 2.0
 ANSWER_TIMEOUT_S = 30 * 60
 # Patched by tests: how a parked step waits.
 _sleep = asyncio.sleep
+
+# Transient limits (overloaded, rate limited) waited out in the session before
+# they count as the account's quota.
+TRANSIENT_RETRIES = 5
 
 CONTINUE_PROMPT = (
     "You were interrupted by a usage limit before you finished. Continue the task from where "
@@ -382,8 +386,6 @@ async def run_acp_agent(
             )
     runner_agent = agent_def.acp_agent or (runner.default_agent if runner else None)
     runner_wait_s = float(agent_input.get("runner_wait_s") or getattr(settings, "acp_runner_wait_s", 600))
-    quota_max_wait_s = float(agent_input.get("quota_max_wait_s") or getattr(settings, "acp_quota_max_wait_s", 86400))
-    quota_retry_s = float(getattr(settings, "acp_quota_retry_s", 1800))
     cwd: str | None = None
     agent_tz = runner.tz if runner else None
 
@@ -410,7 +412,6 @@ async def run_acp_agent(
     prompt_id: int | None = None
     prompt_future: asyncio.Future | None = None
     caps: dict[str, Any] = {}
-    quota_started: float | None = None
     transient_attempts = 0
     reattach_seq = 0
 
@@ -557,42 +558,52 @@ async def run_acp_agent(
             "prompt": [{"type": "text", "text": text}],
         }, req_id=prompt_id))
 
-    async def park(limit: LimitInfo) -> None:
-        """Wait out a usage limit (state, progress and the task say until when)."""
-        nonlocal quota_started, transient_attempts
+    async def give_up_quota(limit: LimitInfo, exc: BaseException | None = None) -> NoReturn:
+        """The agent's account is out of quota: end the step with a classified ``UsageLimitError``.
+
+        The workflow's quota queue decides what happens next (fail, or park the
+        run until the reset). The session is not kept: a resumed step starts a
+        new one, told that it was resumed.
+        """
+        from app.infrastructure.orchestration import usage_limits as ul
+
+        policy = ul.UsageLimitPolicy.from_settings(settings)
         now = _utcnow()
-        quota_started = quota_started or now.timestamp()
-        if limit.kind == "usage_limit":
-            if limit.resets_at is not None:
-                resume_at = max(limit.resets_at + timedelta(seconds=60), now + timedelta(seconds=30))
-            else:
-                resume_at = now + timedelta(seconds=quota_retry_s)
-            if runner is not None and runner_agent:
-                await hub.set_limit(runner.id, runner_agent, AgentLimit(until=limit.resets_at, kind=limit.kind, message=limit.message, updated_at=now))
+        kind = "credits_exhausted" if limit.kind == "quota_exhausted" else limit.kind
+        if limit.resets_at is not None:
+            resume_at = max(limit.resets_at, now) + timedelta(seconds=policy.margin_s)
+            source = "reset"
         else:
-            transient_attempts += 1
-            resume_at = now + timedelta(seconds=min(60 * 2 ** (transient_attempts - 1), 900))
-        if resume_at.timestamp() - quota_started > quota_max_wait_s:
-            raise RuntimeError(
-                f"[step '{step_id}'] agent hit its usage limit ({limit.message}); it would resume at "
-                f"{_iso(resume_at)}, past the {int(quota_max_wait_s)}s carrier waits (quota_max_wait_s)"
-            )
-        record = {"kind": limit.kind, "message": limit.message,
-                  "resets_at": _iso(limit.resets_at) if limit.resets_at else None, "resume_at": _iso(resume_at)}
-        if conn is not None:
-            await save_acp("waiting_for_quota", quota=record, quota_started=quota_started)
-        wait_key = f"_quota_wait_{step_id}"
-        await sink.set_state(wait_key, {
-            "resume_at": _iso(resume_at) if limit.kind != "usage_limit" or limit.resets_at else None,
-            "kind": limit.kind, "message": limit.message, "agent_id": agent_def.id, "since": _iso(now),
-        })
-        sink.add(f"⏸ {_limit_words(limit.kind)} — resuming at {resume_at:%Y-%m-%d %H:%M} UTC" + (f": {limit.message}" if limit.message else ""))
+            resume_at, source = now + timedelta(seconds=policy.retry_s), "retry"
+        if runner is not None and runner_agent:
+            await hub.set_limit(runner.id, runner_agent, AgentLimit(until=limit.resets_at, kind=limit.kind, message=limit.message, updated_at=now))
+        _flush_text(sink, chunks)
+        sink.add(f"⏸ {_limit_words(limit.kind)}" + (f": {limit.message}" if limit.message else ""))
         await sink.flush()
-        logger.info("[step '%s'] %s; parked until %s", step_id, limit.kind, _iso(resume_at))
-        # A parked step does not occupy its runtime: others may run meanwhile.
+        if agent_task_repository is not None:
+            # Not re-attachable: the next attempt starts a new session.
+            await agent_task_repository.update_task(task_key, {"status": "limited", "acp": None})
+        logger.info("[step '%s'] agent '%s' out of quota (%s): %s", step_id, agent_def.id, limit.kind, limit.message)
+        raise ul.UsageLimitError(ul.UsageLimit(
+            kind=kind, message=limit.message, resets_at=limit.resets_at, resume_at=resume_at, source=source,
+        )) from exc
+
+    async def backoff(limit: LimitInfo) -> None:
+        """A transient limit (provider overloaded, rate limited): wait a little in the session, then go on.
+
+        After ``TRANSIENT_RETRIES`` waits it is treated as the account's quota.
+        """
+        nonlocal transient_attempts
+        transient_attempts += 1
+        if transient_attempts > TRANSIENT_RETRIES:
+            await give_up_quota(limit)
+        delay = min(60 * 2 ** (transient_attempts - 1), 900)
+        sink.add(f"⏸ {_limit_words(limit.kind)} — retrying in {delay}s" + (f": {limit.message}" if limit.message else ""))
+        await sink.flush()
+        logger.info("[step '%s'] %s; retrying in %ss", step_id, limit.kind, delay)
+        # A waiting step does not occupy its runtime: others may run meanwhile.
         await slot.release()
-        await _sleep(max(0.0, (resume_at - _utcnow()).total_seconds()))
-        await sink.set_state(wait_key, None)
+        await _sleep(delay)
         await slot.acquire()
         sink.add("▶ resuming")
 
@@ -667,30 +678,18 @@ async def run_acp_agent(
             ) from exc
 
     try:
-        if acp_state and acp_state.get("prompt_id") is not None:
+        if acp_state and acp_state.get("prompt_id") is not None and not acp_state.get("quota"):
             agent_url, token = acp_state.get("agent_url"), acp_state.get("token")
             session_id = acp_state["session_id"]
             prompt_id = acp_state["prompt_id"]
             conn = new_conn(acp_state["connection_id"], first_id=int(acp_state.get("next_id") or 1000))
-            parked = acp_state.get("quota")
-            if parked:
-                quota_started = acp_state.get("quota_started")
-                reattach_seq = int(acp_state.get("received") or 0)
-                logger.info("[step '%s'] still parked on a usage limit; resuming the wait", step_id)
-            else:
-                logger.info("[step '%s'] re-attaching to ACP connection %s", step_id, acp_state["connection_id"])
-                # The turn is executing already: keep (or take back) its slot.
-                await slot.acquire(force=True)
-                # Replay from the start: the turn's text is rebuilt from its updates.
-                await conn.connect(last_seq=0)
-                prompt_future = conn.expect(prompt_id)
+            logger.info("[step '%s'] re-attaching to ACP connection %s", step_id, acp_state["connection_id"])
+            # The turn is executing already: keep (or take back) its slot.
+            await slot.acquire(force=True)
+            # Replay from the start: the turn's text is rebuilt from its updates.
+            await conn.connect(last_seq=0)
+            prompt_future = conn.expect(prompt_id)
         else:
-            parked = None
-            if runner is not None and runner_agent:
-                known = await hub.active_limit(runner.id, runner_agent)
-                if known is not None:
-                    # Known to be out of quota: wait before taking the machine's time.
-                    await park(LimitInfo(known.kind, known.until, known.message))
             await slot.acquire()
             # The agent starts working now (after the queue, if any): the step's on_start_publish.
             await fire_agent_on_start()
@@ -769,13 +768,6 @@ async def run_acp_agent(
             await send_prompt(first)
 
         while True:
-            if parked:
-                limit = LimitInfo(parked.get("kind", "usage_limit"), _parse_iso(parked.get("resets_at")), parked.get("message", ""))
-                parked = None
-                await park(limit)
-                await resume_session()
-                await send_prompt(CONTINUE_PROMPT)
-                continue
             assert prompt_future is not None
             try:
                 result = await _await_turn(conn, session_id, prompt_future, run_id, sink)
@@ -784,18 +776,17 @@ async def run_acp_agent(
                 limit = classify_limit(str(exc), exc.data, rate_limit=sink.rate_limit, tz=agent_tz)
                 if limit is None:
                     raise
-                if limit.kind == "quota_exhausted":
-                    if runner is not None and runner_agent:
-                        await hub.set_limit(runner.id, runner_agent, AgentLimit(until=None, kind=limit.kind, message=limit.message, updated_at=_utcnow()))
-                    raise RuntimeError(f"[step '{step_id}'] the agent's account has no quota left: {limit.message}") from exc
+                if limit.kind in ("quota_exhausted", "usage_limit"):
+                    await give_up_quota(limit, exc)
                 # What the agent said before the limit is progress, not the answer.
                 _flush_text(sink, chunks)
                 turn_text.clear()
-                await park(limit)
+                await backoff(limit)
                 await resume_session()
                 await send_prompt(CONTINUE_PROMPT)
 
-        if runner is not None and runner_agent and quota_started is not None:
+        if runner is not None and runner_agent and await hub.active_limit(runner.id, runner_agent) is not None:
+            # The agent answered: whatever limit it had is over.
             await hub.set_limit(runner.id, runner_agent, None)
         assert conn is not None
         final_text, meta_out = _turn_result(result, turn_text, chunks)
@@ -879,8 +870,10 @@ async def run_acp_agent(
             except Exception:
                 pass
         raise
-    except Exception:
-        if agent_task_repository is not None:
+    except Exception as exc:
+        from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+        if agent_task_repository is not None and not isinstance(exc, UsageLimitError):  # that one is "limited"
             try:
                 await agent_task_repository.update_task(task_key, {"status": "failed"})
             except Exception:
@@ -955,21 +948,12 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _parse_iso(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _limit_words(kind: str) -> str:
     return {
         "usage_limit": "usage limit reached",
         "rate_limited": "rate limited",
         "overloaded": "provider overloaded",
+        "quota_exhausted": "account out of credits",
     }.get(kind, kind)
 
 

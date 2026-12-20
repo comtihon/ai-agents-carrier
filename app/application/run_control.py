@@ -195,7 +195,7 @@ async def terminate_run(
     if run is None:
         raise RunControlError(404, "Run not found")
     await _require_run_visible(container, run)
-    if run.status not in ("running", "waiting_agent"):
+    if run.status not in ("running", "waiting_agent", "waiting_quota"):
         raise RunControlError(409, f"Run is not active (status: {run.status})")
     # Take the run from whichever replica executes it, first: that fences its
     # executor out (its next heartbeat or write fails and its task stops; a
@@ -219,7 +219,7 @@ async def terminate_run(
     if list_children is not None:
         try:
             for child in await list_children(run_id):
-                if child.status in ("running", "waiting_agent", "waiting_approval"):
+                if child.status in ("running", "waiting_agent", "waiting_approval", "waiting_quota"):
                     await cleanup_run_agents(child.id, container.settings)
                     full = await container.run_repository.get(child.id)
                     if full is not None:

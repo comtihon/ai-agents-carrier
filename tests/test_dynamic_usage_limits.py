@@ -1,4 +1,4 @@
-"""Dynamic steps waiting out a runtime's usage limit instead of burning retries."""
+"""Dynamic steps and runtime usage limits: waiting without burning retries, fail_on_quota, parking."""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.application.quota_queue import QuotaExceededError, QuotaQueue
 from app.domain.models.dynamic import DynamicRunState, Job, JobAttempt
 from app.domain.models.graph_run import GraphRun
 from app.infrastructure.orchestration import usage_limits as ul
 from app.infrastructure.orchestration.dynamic.engine import JobOutcome
 from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent
-from app.infrastructure.orchestration.dynamic.node import _RunStore
+from app.infrastructure.orchestration.dynamic.node import _quota_llm_call, _RunStore
+from app.infrastructure.orchestration.dynamic.quota import DynamicQuota
+from app.infrastructure.persistence.quota_lock_backend import InMemoryQuotaLockStore
 from tests.test_dynamic_engine import FakeRunner, Harness, ScriptedLLM, ScriptedMeta, _cfg, _job, add, finish
 
 NOW = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
@@ -110,28 +113,15 @@ async def test_jobs_on_a_limited_agent_wait_while_other_agents_continue(clock):
     assert h.state.limited == {}
 
 
-async def test_a_limit_past_the_max_wait_is_an_ordinary_failure(clock):
-    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
-    runner = TimedRunner(clock, {"code-a": [limited()]})
-    h = Harness(_cfg(), meta, runner, limit_policy=ul.UsageLimitPolicy(max_wait_s=600))
-    assert await h.advance() == "completed"
-    first = h.job("code-a").attempts[0]
-    assert "USAGE_LIMIT_MAX_WAIT_SECONDS" in (first.error or "")
-    assert first.usage_limit is None
-    assert h.job("code-a").attempts[1].reason == "retry"
-    assert clock.slept == 0
-
-
-async def test_unknown_reset_backs_off_and_doubles(clock):
+async def test_unknown_reset_is_tried_again_after_the_retry_interval(clock):
     meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
     err = JobOutcome(status="failed", error="429 Too Many Requests: rate limit exceeded")
     runner = TimedRunner(clock, {"code-a": [err, err]})
-    h = Harness(_cfg(), meta, runner, limit_policy=POLICY)
+    h = Harness(_cfg(), meta, runner, limit_policy=ul.UsageLimitPolicy(retry_s=600))
     assert await h.advance() == "completed"
     starts = [runner.started_at[("code-a", n)] for n in (1, 2, 3)]
-    assert starts[1] - starts[0] == timedelta(seconds=900)
-    assert starts[2] - starts[1] == timedelta(seconds=1800)
-    assert h.job("code-a").limit_waits == 0  # reset once an attempt got past the limit
+    assert starts[1] - starts[0] == timedelta(seconds=600)
+    assert starts[2] - starts[1] == timedelta(seconds=600)
 
 
 async def test_a_restarted_run_waits_only_for_what_is_left(clock):
@@ -196,3 +186,120 @@ async def test_meta_agent_asking_a_human_in_bypass_gets_one_more_turn():
     h = Harness(_cfg(automation="bypass"), LlmMetaAgent(ScriptedLLM(ask, ask, ask)), FakeRunner())
     assert await h.advance() == "failed"
     assert "nobody answers in bypass mode" in h.state.error
+
+
+# ─── with the runtime quota queue ───────────────────────────────────────────
+
+
+def _quota(fail_on_quota: bool, run_id: str = "12345678-run") -> DynamicQuota:
+    return DynamicQuota(QuotaQueue(InMemoryQuotaLockStore()), run_id, "orchestrator", fail_on_quota)
+
+
+async def test_fail_on_quota_fails_the_dynamic_step_and_locks_the_runtime(clock):
+    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
+    runner = TimedRunner(clock, {"code-a": [limited()]})
+    quota = _quota(True)
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    assert await h.advance() == "failed"
+    assert "fail_on_quota" in h.state.error and "agent:coder" in h.state.error
+    lock = await quota.queue.store.get("agent:coder")
+    assert lock is not None and lock.resets_at == RESET and lock.queue == []
+    assert clock.slept == 0
+
+
+async def test_fail_on_quota_fails_before_launching_on_a_locked_runtime(clock):
+    quota = _quota(True)
+    await quota.queue.store.lock("agent:coder", locked_until=NOW + timedelta(hours=1), kind="usage_limit",
+                                 message="spent", resets_at=None)
+    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
+    runner = TimedRunner(clock)
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    assert await h.advance() == "failed"
+    assert "is out of quota" in h.state.error and runner.started_at == {}
+
+
+async def test_waiting_jobs_park_the_run_and_it_resumes_from_the_mirrored_dag(clock):
+    meta = ScriptedMeta(
+        add(_job("code-a", "execution", "coder"), _job("test-b", "validation", "tester")),
+        finish(),
+    )
+    runner = TimedRunner(clock, {"code-a": [limited()]}, delay=0.01)
+    quota = _quota(False)
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    with pytest.raises(ul.QuotaParked) as parked:
+        await h.advance()
+    assert parked.value.key == "agent:coder"
+    # The other agent's job ran; nothing waited in this process.
+    assert runner.started_at[("test-b", 1)] == NOW and clock.slept == 0
+    lock = await quota.queue.store.get("agent:coder")
+    assert [e.run_id for e in lock.queue] == ["12345678-run"] and lock.locked_until == RESET + timedelta(seconds=120)
+    mirrored = DynamicRunState.model_validate(h.persisted[-1])
+    assert mirrored.job("code-a").pending_reason == "usage_limit"
+
+    # The queue resumes the run once the lock is due: it is the active run.
+    clock.t = RESET + timedelta(seconds=120)
+    assert (await quota.queue.store.claim_next("agent:coder", clock.t)).run_id == "12345678-run"
+    resumed = Harness(_cfg(), ScriptedMeta(finish()), runner, state=mirrored, limit_policy=POLICY, quota=quota)
+    assert await resumed.advance() == "completed"
+    assert resumed.job("code-a").attempts[-1].reason == "resume"
+    assert ul.RESUME_NOTE in runner.payload("code-a", 2)["feedback"]
+    # Its job got past the limit: the runtime is free again.
+    assert await quota.queue.store.get("agent:coder") is None
+
+
+async def test_a_job_on_a_runtime_with_runs_queued_waits_behind_them(clock):
+    quota = _quota(False, run_id="later-run")
+    await quota.queue.store.lock("agent:coder", locked_until=NOW + timedelta(hours=1), kind="usage_limit",
+                                 message="spent", resets_at=None, run_id="first-run", step_id="s")
+    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
+    runner = TimedRunner(clock)
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    with pytest.raises(ul.QuotaParked):
+        await h.advance()
+    assert runner.started_at == {}
+    lock = await quota.queue.store.get("agent:coder")
+    assert [e.run_id for e in lock.queue] == ["first-run", "later-run"]
+
+
+async def test_the_meta_llm_call_goes_through_its_accounts_queue(clock):
+    credits = RuntimeError("Your credit balance is too low to access the Anthropic API.")
+    answers: list = [credits, ("ok", None)]
+
+    async def llm(system: str, user: str):
+        out = answers.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    quota = _quota(False)
+    call = _quota_llm_call(llm, quota, "llm:anthropic")
+    with pytest.raises(ul.QuotaParked):
+        await call("s", "u")
+    lock = await quota.queue.store.get("llm:anthropic")
+    assert lock.kind == "credits_exhausted" and lock.locked_until == NOW + timedelta(hours=1)
+    assert [e.run_id for e in lock.queue] == ["12345678-run"]
+    # Not due: a second ask parks again without calling the LLM.
+    with pytest.raises(ul.QuotaParked):
+        await call("s", "u")
+    assert len(answers) == 1
+    # Credits added: the lock is lifted, the queue lets the run through, the answer comes.
+    await quota.queue.store.unlock("llm:anthropic", clock.t)
+    await quota.queue.store.claim_next("llm:anthropic", clock.t)
+    assert await call("s", "u") == ("ok", None)
+    assert await quota.queue.store.get("llm:anthropic") is None
+
+    failing = _quota(True)
+    call = _quota_llm_call(llm_fail := _always(credits), failing, "llm:anthropic")
+    with pytest.raises(QuotaExceededError):
+        await call("s", "u")
+    assert llm_fail.calls == 1
+
+
+class _always:
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+        self.calls = 0
+
+    async def __call__(self, system: str, user: str):
+        self.calls += 1
+        raise self.exc

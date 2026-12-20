@@ -26,6 +26,7 @@ from app.infrastructure.config.graph_loader import (
 from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.orchestration.checkpointer import MongoDBCheckpointSaver
 from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner, stream_graph_to_pause
+from app.infrastructure.persistence.quota_lock_backend import MongoQuotaLockStore
 from app.infrastructure.persistence.mongo import DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
 from app.application.visibility import ReferenceGuard, RunnerLookup, VisibilityScopedBackend, unwrap
 from app.infrastructure.persistence.login_script_store import (
@@ -213,6 +214,11 @@ class ApplicationContainer:
     # installations, routing policy and the delivery / rule claims. Always
     # present in production; None in legacy test setups (routes answer 503).
     github: Any = None
+    # Runtimes out of quota and the runs parked for them
+    # (app.application.quota_queue, app.infrastructure.persistence.quota_lock_backend).
+    # None: kept in memory (one process, tests).
+    quota_lock_store: Any = None
+    quota_queue: Any = None
     # Instance takeover (app.application.instance_takeover): built in
     # startup() when settings.instance_takeover_active(). The backend may be
     # injected (tests); otherwise MongoDB.
@@ -261,6 +267,8 @@ class ApplicationContainer:
         # Agent steps take runtime slots from here.
         from app.application.concurrency import set_concurrency_backend
         set_concurrency_backend(self.concurrency_backend)
+        # Agent steps out of quota fail or park through this queue.
+        self._build_quota_queue()
         # Fail fast on an enabled-but-incomplete outbound auth configuration.
         if self.service_token_provider is not None:
             self.service_token_provider.validate_configuration()
@@ -369,6 +377,8 @@ class ApplicationContainer:
         self.schedules.register_handler(CRON_HANDLER, self._fire_cron)
         self._register_gbrain_events()
         self.schedules.register_handler("sys.waiting_agent_watcher", self._sys_tick(self._watch_waiting_agents))
+        if self.quota_queue is not None:
+            self.schedules.register_handler("sys.quota_queue", self._sys_tick(self.quota_queue.tick))
         if self.pvc_lease_repository is not None:
             from app.infrastructure.pvc_cleanup import cleanup_expired_pvcs
 
@@ -447,6 +457,7 @@ class ApplicationContainer:
             "sys.warm_pod_ttl_cleanup": 600.0,
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
             "sys.definition_repo_sync": 60.0,
+            "sys.quota_queue": float(max(5, self.settings.quota_queue_tick_seconds)),
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)
@@ -508,6 +519,49 @@ class ApplicationContainer:
             if task is not None and not task.done():
                 task.cancel()
         self._takeover_sweeper_task = None
+
+    def _build_quota_queue(self) -> None:
+        """The runtime quota queue, resuming parked runs on this container."""
+        from app.application.quota_queue import QuotaQueue, set_quota_queue
+
+        if self.quota_queue is None:
+            self.quota_queue = QuotaQueue(self.quota_lock_store)
+        self.quota_queue.bind(resume=self._resume_quota_run, run_status=self._run_status)
+        set_quota_queue(self.quota_queue)
+
+    async def _run_status(self, run_id: str) -> str | None:
+        run = await self.run_repository.get(run_id)
+        return run.status if run is not None else None
+
+    async def _resume_quota_run(self, run_id: str) -> bool:
+        """Resume a run parked in a quota queue (waiting_quota → running), in the background.
+
+        False when the run is not waiting any more (terminated, resumed elsewhere)
+        or its workflow is gone (then the run fails, saying why).
+        """
+        claim = getattr(self.run_repository, "claim_quota_resume", None)
+        run = await claim(run_id) if claim is not None else None
+        if run is None:
+            return False
+        runner = self.runner_for_run(run)
+        if runner is None:
+            logger.warning("run %s: cannot resume after its quota wait, workflow '%s' not available", run.id, run.graph_id)
+            run.status = "failed"
+            run.state = {**(run.state or {}), "error": "Workflow definition not available to resume the run after its quota wait"}
+            run.touch()
+            await self.run_repository.update(run)
+            return False
+        if run.current_step:
+            run.step_statuses[run.current_step] = "running"
+        from app.infrastructure.orchestration.yaml_graph import stream_graph_to_pause
+
+        async def _go() -> None:
+            await stream_graph_to_pause(runner, run, self.run_repository, None, self.settings.base_url or None)
+            if run.status in ("completed", "failed", "cancelled", "rejected"):
+                self.live_runners.pop(run.id, None)
+
+        self._spawn_background(_go())
+        return True
 
     def runner_for_run(self, run: GraphRun) -> YamlGraphRunner | None:
         """The runner to resume *run* with, on whichever replica got the call.
@@ -1454,7 +1508,7 @@ class ApplicationContainer:
                 if run is None:
                     continue  # finished or failed since the candidate list was read
                 await self._recover_run(run)
-                if run.status in ("waiting_approval", "waiting_agent"):
+                if run.status in ("waiting_approval", "waiting_agent", "waiting_quota"):
                     # Re-parked without executing anything: the recovery itself
                     # survived, so this is not a crash loop.
                     run.recovery_attempts = 0
@@ -1500,6 +1554,10 @@ class ApplicationContainer:
             logger.exception("Failed to persist disable of workflow '%s' (%s)", workflow_id, reason)
 
     async def _recover_run(self, run: GraphRun) -> None:
+        if run.status == "waiting_quota":
+            # Parked in a runtime's quota queue: nothing runs it, the queue
+            # resumes it (app.application.quota_queue).
+            return
         if run.kind == "job":
             # A dynamic job attempt has no graph of its own: the parent's dynamic
             # step re-dispatches lost attempts when the parent recovers. Close
@@ -2090,6 +2148,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
             settings, MongoSentrySettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database)
         ),
         sentry_dedup=MongoSentryDedupStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        quota_lock_store=MongoQuotaLockStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
         gbrain_wake_nonces=MongoClaimStore(settings.resolved_mongodb_uri(), settings.mongodb_database, "gbrain_wake_nonces"),
         integration_pack_markers=MongoIntegrationPackMarkerStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
         github=GitHubIntegration(

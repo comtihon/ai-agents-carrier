@@ -37,7 +37,7 @@ _LIST_PROJECTION = {
 }
 
 
-INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent")
+INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent", "waiting_quota")
 
 # Changed only by the ownership operations below. A full-run write leaves
 # them as they are in Mongo, so a heartbeat is never undone by a writer
@@ -365,6 +365,19 @@ class MongoGraphRunRepository:
         """
         doc = await self._collection.find_one_and_update(
             {"_id": run_id, "status": "waiting_approval"},
+            {"$set": {"status": "running", "updated_at": datetime.now(timezone.utc)}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._from_doc(doc) if doc else None
+
+    async def claim_quota_resume(self, run_id: str) -> GraphRun | None:
+        """Atomically flip status waiting_quota → running (the quota queue resumes the run).
+
+        None when the run is not waiting for quota any more (terminated, or
+        resumed by another replica): the caller must not execute it.
+        """
+        doc = await self._collection.find_one_and_update(
+            {"_id": run_id, "status": "waiting_quota"},
             {"$set": {"status": "running", "updated_at": datetime.now(timezone.utc)}},
             return_document=ReturnDocument.AFTER,
         )

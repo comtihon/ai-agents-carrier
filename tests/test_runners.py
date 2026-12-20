@@ -578,7 +578,38 @@ async def test_revoking_closes_the_control_socket(server):
     assert exc.value.response.status_code == 403
 
 
-async def test_usage_limit_parks_and_continues_in_the_same_session(server, monkeypatch):
+OVERLOADED = {"code": -32603, "message": "Internal error", "data": {
+    "message": "The server is overloaded, try again later.", "codex_error_info": "server_overloaded"}}
+
+
+async def test_usage_limit_ends_the_step_and_marks_the_runner(server):
+    """Out of quota: the step ends with a classified limit; the workflow's quota queue decides the rest."""
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    try:
+        tasks = Tasks()
+        with pytest.raises(UsageLimitError) as exc:
+            await _step(tasks=tasks)
+        assert exc.value.limit.kind == "usage_limit" and exc.value.limit.resets_at is not None
+        assert exc.value.limit.resume_at > exc.value.limit.resets_at
+        assert (await server.runners.get_runner("rnr-1")).limits["codex"].kind == "usage_limit"
+        # Not re-attachable, and the runtime slot is free.
+        assert tasks.tasks["run-1_code_0"]["status"] == "limited" and tasks.tasks["run-1_code_0"]["acp"] is None
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_a_transient_overload_waits_and_continues_in_the_same_session(server, monkeypatch):
     _, token = await _runner(server)
     waits: list[float] = []
 
@@ -587,23 +618,20 @@ async def test_usage_limit_parks_and_continues_in_the_same_session(server, monke
 
     monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     await fake.start()
     try:
-        runs = Runs()
-        out = await _step(runs)
+        out = await _step(Runs())
         assert out["result"] == '{"summary": "done"}'
-        assert len(waits) == 1 and waits[0] > 0
+        assert waits == [60]
         assert [p["prompt"][0]["text"] for p in fake.prompts][1] == CONTINUE_PROMPT
         assert [m for m, _ in fake.calls].count("session/new") == 1
-        parked = [h["_quota_wait_code"] for h in runs.history if "_quota_wait_code" in h]
-        assert parked and parked[0]["kind"] == "usage_limit" and parked[0]["resume_at"]
-        assert "_quota_wait_code" not in runs.run.state
         assert (await server.runners.get_runner("rnr-1")).limits == {}
     finally:
         await fake.stop()
 
 
-async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
+async def test_a_step_waiting_out_an_overload_gives_up_its_runtime_slot(server, monkeypatch):
     from app.application.concurrency import set_concurrency_backend
     from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
 
@@ -619,11 +647,12 @@ async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
 
     monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     await fake.start()
     try:
         out = await _step()
         assert out["result"] == '{"summary": "done"}'
-        # Parked: the slot of runner:rnr-1:codex was free for others.
+        # Waiting: the slot of runner:rnr-1:codex was free for others.
         assert holders_while_parked == [0]
         assert leases.docs["runner:rnr-1:codex"]["holders"] == []
     finally:
@@ -631,7 +660,7 @@ async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
         await fake.stop()
 
 
-async def test_usage_limit_reloads_the_session_when_the_connection_is_gone(server, monkeypatch):
+async def test_an_overload_wait_reloads_the_session_when_the_connection_is_gone(server, monkeypatch):
     _, token = await _runner(server)
 
     async def slow_sleep(seconds: float) -> None:
@@ -639,6 +668,7 @@ async def test_usage_limit_reloads_the_session_when_the_connection_is_gone(serve
 
     monkeypatch.setattr(acp_executor, "_sleep", slow_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     fake.forget_after_limit = True
     await fake.start()
     try:
@@ -664,6 +694,7 @@ async def test_config_options_are_reapplied_on_reload_and_a_refusal_does_not_end
 
     monkeypatch.setattr(acp_executor, "_sleep", slow_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     fake.forget_after_limit = True
     fake.refuse_config_on_load = True
     await fake.start()
@@ -711,41 +742,23 @@ async def test_start_hook_fires_once_after_the_slot_is_acquired(server):
         await fake.stop()
 
 
-async def test_parked_step_resumes_after_a_carrier_restart(server, monkeypatch):
+async def test_a_step_stopped_by_a_limit_starts_a_new_session_when_resumed(server, monkeypatch):
+    """A task left by a usage limit is not re-attached: the resumed step starts over, told why."""
     _, token = await _runner(server)
-
-    async def fake_sleep(seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["ok"])
     await fake.start()
     try:
-        # The connection the step had before the restart, with one frame read.
-        fake.conns["c-old"] = {"frames": [json.dumps(_chunk("before "))]}
         tasks = Tasks()
         tasks.tasks["run-1_code_0"] = {"_id": "run-1_code_0", "status": "waiting_for_quota", "acp": {
             "agent_url": None, "token": None, "runner_id": "rnr-1", "connection_id": "c-old", "session_id": "s1",
             "prompt_id": 5, "next_id": 6, "received": 1,
             "quota": {"kind": "usage_limit", "message": "limit", "resets_at": None, "resume_at": None},
-            "quota_started": datetime.now(timezone.utc).timestamp(),
         }}
-        from app.steps.agent_start import agent_on_start
-
-        fired: list[bool] = []
-
-        async def hook() -> None:
-            fired.append(True)
-
-        reset = agent_on_start.set(hook)
-        try:
-            out = await _step(tasks=tasks)
-        finally:
-            agent_on_start.reset(reset)
-        assert fired == []  # resuming a step that already started is not a start
+        out = await _step(tasks=tasks)
         assert out["result"] == '{"summary": "done"}'
-        assert [m for m, _ in fake.calls] == ["session/prompt", "_proxy/shutdown"]
-        assert fake.prompts[0]["prompt"][0]["text"] == CONTINUE_PROMPT
+        methods = [m for m, _ in fake.calls]
+        assert "session/new" in methods and "session/load" not in methods
+        assert fake.prompts[0]["prompt"][0]["text"] != CONTINUE_PROMPT
         assert tasks.tasks["run-1_code_0"]["status"] == "finished"
     finally:
         await fake.stop()
@@ -759,8 +772,11 @@ async def test_quota_exhausted_fails_and_marks_the_agent(server):
         "codex_error_info": "usage_limit_exceeded"}}
     await fake.start()
     try:
-        with pytest.raises(RuntimeError, match="no quota left"):
+        from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+        with pytest.raises(UsageLimitError) as exc:
             await _step()
+        assert exc.value.limit.kind == "credits_exhausted" and "spend cap" in exc.value.limit.message
         limits = (await server.runners.get_runner("rnr-1")).limits
         assert limits["codex"].kind == "quota_exhausted"
     finally:

@@ -37,10 +37,12 @@ from app.domain.models.graph_run import GraphRun, run_outcome
 from app.domain.models.brain_access import BrainAccess
 from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import build_runner_from_definition
+from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.orchestration.yaml_graph import (
     YamlGraphRunner,
     fail_run_ending_on_failed_step,
     merge_out_of_band_state,
+    park_run,
     soft_failure_of,
 )
 from app.infrastructure.orchestration import step_outputs as _step_outputs
@@ -100,6 +102,7 @@ class WorkflowDefinitionRequest(BaseModel):
     on_finish: list[dict[str, Any]] = []
     ui: dict[str, Any] = Field(default_factory=dict)
     use_meta_llm: bool = True
+    fail_on_quota: bool = True
     use_storage: bool = False
     # Shared company memory ceiling for this workflow's agent steps.
     brain_access: BrainAccess = "none"
@@ -130,6 +133,7 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     # from the editor switched a workflow's storage back off, and the checkbox
     # appeared not to stick.
     use_meta_llm: bool | None = None
+    fail_on_quota: bool | None = None
     use_storage: bool | None = None
     brain_access: BrainAccess | None = None
     brain_write_prefixes: list[str] | None = None
@@ -347,24 +351,9 @@ async def _get_interrupt_payload(runner: YamlGraphRunner | None, run: GraphRun) 
 
 
 def _pause_of(run: GraphRun) -> dict[str, Any] | None:
-    """The run's usage-limit pause: ``run.pause``, else an ACP step parked in its session."""
+    """The run's usage-limit pause (set while it waits in a runtime's quota queue)."""
     if run.pause is not None:
         return run.pause.model_dump(mode="json")
-    for key, value in (run.state or {}).items():
-        # app.steps.acp_executor parks a step inside the agent's session and
-        # notes it as _quota_wait_<step id> (resume_at None: unknown yet).
-        if key.startswith("_quota_wait_") and isinstance(value, dict) and value.get("resume_at"):
-            return {
-                "reason": "usage_limit",
-                "step_id": key[len("_quota_wait_"):],
-                "job_ids": [],
-                "agent_id": value.get("agent_id"),
-                "message": value.get("message") or "",
-                "resets_at": None,
-                "resume_at": value["resume_at"],
-                "since": value.get("since"),
-                "waits": 0,
-            }
     return None
 
 
@@ -396,7 +385,7 @@ async def _run_response(
         dynamic_jobs = await child_summaries(run_repository, run.id)
     snapshot = run.workflow_definition or {}
     # Only a running run can be paused (a stale pause of an ended run is not shown).
-    pause = _pause_of(run) if run.status == "running" else None
+    pause = _pause_of(run) if run.status in ("running", "waiting_quota") else None
     return {
         "id": run.id,
         "workflow_id": run.graph_id,
@@ -547,6 +536,10 @@ async def _stream_graph(
                 run.state = _fresh_state
                 run.touch()
                 await container.run_repository.update(run)
+    except QuotaParked as parked:
+        _persist_trace()
+        await park_run(runner, run, container.run_repository, parked)
+        return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
         # Attribute the failure only to a step we can identify with confidence:
@@ -886,6 +879,7 @@ async def create_workflow(
         on_finish=body.on_finish,
         ui=body.ui,
         use_meta_llm=body.use_meta_llm,
+        fail_on_quota=body.fail_on_quota,
         use_storage=body.use_storage,
         brain_access=body.brain_access,
         brain_write_prefixes=_validated_brain_write_prefixes(body.brain_write_prefixes),
@@ -1368,6 +1362,9 @@ async def update_workflow(
         ui=body.ui,
         use_meta_llm=(
             existing.use_meta_llm if body.use_meta_llm is None else body.use_meta_llm
+        ),
+        fail_on_quota=(
+            existing.fail_on_quota if body.fail_on_quota is None else body.fail_on_quota
         ),
         use_storage=(
             existing.use_storage if body.use_storage is None else body.use_storage

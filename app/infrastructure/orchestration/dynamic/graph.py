@@ -33,6 +33,7 @@ from app.domain.models.dynamic import DynamicConfig, DynamicRunState
 from app.infrastructure.orchestration.dynamic.engine import JobDag, LostAttempt, parse_event
 from app.infrastructure.orchestration.dynamic.hub import JobHub
 from app.infrastructure.orchestration.dynamic.meta_agent import MetaAgent
+from app.infrastructure.orchestration.dynamic.quota import DynamicQuota
 from app.infrastructure.orchestration.usage_limits import UsageLimitPolicy, clock
 
 logger = logging.getLogger(__name__)
@@ -87,28 +88,44 @@ def build_job_graph(
     wake_seconds: float = WAKE_SECONDS,
     runtime_keys: dict[str, str] | None = None,
     limit_policy: UsageLimitPolicy | None = None,
+    quota: DynamicQuota | None = None,
+    agent_ids: list[str] | None = None,
 ):
     """Compile the job graph for one dynamic step.
 
     Without a checkpointer the graph is meant to run as a subgraph: called from
     a node of the workflow graph it checkpoints under that node, and a gate's
     interrupt pauses the whole workflow.
+
+    *quota* connects the step to the runtime quota queue: jobs whose runtime
+    is out of quota fail the run or wait in its queue, and when nothing but
+    such jobs is left the run is parked instead of waiting here. Without it
+    (tests) a job that hit a limit waits in this process until its resume time.
     """
 
     def job_dag(dag_state: DynamicRunState) -> JobDag:
         return JobDag(
             config=config, state=dag_state, meta=meta, roster=roster, request=request, run_id=run_id,
             workspace=workspace, runtime_keys=runtime_keys, limit_policy=limit_policy,
+            fail_on_quota=quota.fail_on_quota if quota is not None else False,
         )
+
+    def quota_keys(dag: JobDag, dag_state: DynamicRunState) -> list[str]:
+        ids = [*(agent_ids or []), *(e.agent_id for e in config.agent_pool), *(j.agent_id for j in dag_state.jobs)]
+        return [dag.quota_key(a) for a in dict.fromkeys(ids)]
 
     async def schedule(state: JobGraphState) -> Command:
         dag_state = DynamicRunState.model_validate(state["dag"])
         dag = job_dag(dag_state)
         events = [parse_event(e) for e in state.get("events") or []]
         stopped = bool(stop_check is not None and await stop_check())
+        if quota is not None:
+            dag.blocked = await quota.blocked(quota_keys(dag, dag_state))
         step = await dag.schedule(events=events, resolution=state.get("resolution"), stopped=stopped)
         if persist is not None:
             await persist(dag_state)
+        if quota is not None:
+            await quota.apply(dag)
         for ref in step.cancels:
             hub.cancel(ref.job_id, ref.attempt)
         for delivery in step.deliveries:
@@ -140,9 +157,22 @@ def build_job_graph(
         # Jobs waiting out a usage limit: wake up when the first may start.
         # The time is in the DAG (checkpointed, mirrored on the run), so a
         # restarted or taken-over run waits only what is left of it.
-        wake = job_dag(dag_state).wake_at()
+        dag = job_dag(dag_state)
+        wake = dag.wake_at()
         if not running and wake is None:
             return {"events": []}
+        if not running and quota is not None and not quota.fail_on_quota:
+            # Only jobs waiting for quota are left: nothing to wait for here.
+            keys = dag.limited_keys()
+            admitted = await quota.admitted(keys)
+            if admitted:
+                # The queue let this run use these runtimes again (it resumed it).
+                dag.lift(admitted)
+                if persist is not None:
+                    await persist(dag_state)
+                return {"dag": dag_state.model_dump(mode="json"), "events": []}
+            if keys:
+                await quota.park(keys)
         while True:
             timeout = wake_seconds
             if wake is not None:

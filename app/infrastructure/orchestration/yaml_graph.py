@@ -36,6 +36,7 @@ from app.infrastructure.orchestration import step_outputs as _step_outputs
 from app.application.step_normalization import normalize_edges
 from app.domain.exceptions import RunBusyError, RunOwnershipLostError
 from app.domain.models.graph_run import GraphRun
+from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 
 if TYPE_CHECKING:
@@ -533,6 +534,29 @@ async def _probe_state_divergence(runner: Any, run_id: str, node_name: str,
             )
 
 
+async def park_run(runner: YamlGraphRunner, run: GraphRun, run_repository: Any, parked: QuotaParked) -> None:
+    """The run waits in a runtime's quota queue: set it ``waiting_quota`` and let go of it.
+
+    Not a failure. Nothing keeps executing the run; the queue resumes it from
+    the last checkpoint (app.application.quota_queue), which runs the parked
+    step again.
+    """
+    logger.info("run %s: step '%s' parked: %s", run.id, parked.step_id, parked)
+    run.status = "waiting_quota"
+    run.current_step = parked.step_id
+    if parked.step_id in run.step_statuses or runner.step_by_id(parked.step_id) is not None:
+        run.step_statuses[parked.step_id] = "waiting_quota"
+    run.touch()
+    try:
+        await run_repository.update(run)
+    except RunOwnershipLostError:
+        raise
+    except Exception:
+        # The run stays "running" in the store; its queue place is kept, and
+        # the takeover sweeper resumes it once its lease runs out.
+        logger.exception("run %s: recording the quota park failed", run.id)
+
+
 async def stream_graph_to_pause(
     runner: YamlGraphRunner,
     run: GraphRun,
@@ -682,6 +706,9 @@ async def _stream_graph_to_pause(
         # Another replica owns the run now (or it was terminated): nothing
         # of what this replica holds may be written any more.
         raise
+    except QuotaParked as parked:
+        await park_run(runner, run, run_repository, parked)
+        return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
         # Attribute the failure to a specific step only when we can identify
@@ -1450,6 +1477,9 @@ class YamlGraphRunner:
         self.description: str = definition.get("description", "")
         self._max_iterations: int = definition.get("max_iterations", 10)
         self._use_meta_llm: bool = definition.get("use_meta_llm", True)
+        # A step's runtime out of quota: fail the run (True), or park it in the
+        # runtime's queue until the quota is back (app.application.quota_queue).
+        self.fail_on_quota: bool = bool(definition.get("fail_on_quota", True))
         # Ceiling on agent steps' shared memory access; unknown/missing = none.
         from app.domain.models.brain_access import normalize_brain_access
         self._brain_access: str = normalize_brain_access(definition.get("brain_access"))
@@ -2234,6 +2264,9 @@ class YamlGraphRunner:
 
             try:
                 return await self._agent_with_usage_limits(step, state, task_text, agent_backend, _execute)
+            except QuotaParked:
+                # Not a failure: the run waits in its runtime's quota queue.
+                raise
             except Exception as _step_exc:
                 from app.steps.agent_executor import MetaLLMRejectionError
                 from app.steps.agent_outcome import AgentStepFailed
@@ -2296,14 +2329,18 @@ class YamlGraphRunner:
         agent_backend: Any,
         execute: Callable[[dict[str, Any], dict, str | None], Awaitable[dict]],
     ) -> dict:
-        """Run an agent step; a failure on the runtime's usage limit waits for the reset and runs it again.
+        """Run an agent step through its runtime's quota queue (app.application.quota_queue).
 
-        The wait is not a failure and uses up nothing: the step stays running,
-        ``run.pause`` says until when (persisted, so a restarted or taken-over
-        run waits only what is left), and the next run of the agent gets the
-        same task plus a note that it was resumed. A wait past
-        ``USAGE_LIMIT_MAX_WAIT_SECONDS`` is not taken: the step fails, saying so.
+        Before the agent starts, the queue admits the step, or (its runtime is
+        out of quota, or other runs wait for it) fails the run
+        (``fail_on_quota``) or parks it. An attempt that fails on the
+        runtime's usage limit or credits locks the runtime and does the same.
+        Parking raises ``QuotaParked``: the run stops here, holding nothing, and
+        this node runs again when the queue resumes it, with a note that it
+        was resumed. Once the agent answered (or failed for another reason) the
+        runtime goes to the next queued run.
         """
+        from app.application.quota_queue import get_quota_queue
         from app.core.config import get_settings
         from app.domain.models.graph_run import RunPause
         from app.infrastructure.orchestration import usage_limits as ul
@@ -2311,83 +2348,72 @@ class YamlGraphRunner:
         graph_id, step_id = self.id, step["id"]
         run = self._current_run
         repo = self._current_run_repository
+        run_id = run.id if run is not None else None
+        queue = get_quota_queue()
+        fail = self.fail_on_quota
         policy = ul.UsageLimitPolicy.from_settings(get_settings())
+        agent_id = step.get("agent_id")
+        info: ul.RuntimeInfo | None = None
+        try:
+            from app.domain.models.agent_usage import apply_usage
 
-        async def stopped() -> bool:
-            if repo is None or run is None:
-                return False
-            try:
-                fresh = await repo.get(run.id)
-            except Exception:
-                return False
-            return fresh is not None and fresh.status in ("failed", "cancelled")
+            agent_def = await agent_backend.get(agent_id) if agent_id else None
+            if agent_def is not None:
+                info = await ul.runtime_info(apply_usage(agent_def, step.get("runtime"), None, step.get("runtime_override")))
+        except Exception:
+            logger.debug("[%s] step '%s': resolving the agent's runtime failed", graph_id, step_id, exc_info=True)
+        key = (info.key if info is not None else None) or f"agent:{agent_id or 'unknown'}"
 
-        while True:
-            pause = getattr(run, "pause", None) if run is not None else None
-            if pause is not None and (pause.step_id != step_id or pause.job_ids):
-                pause = None
-            run_step, run_state, run_task = step, state, task_text
-            if pause is not None:
-                if pause.resume_at > ul.clock().now():
-                    logger.info(
-                        "[%s] step '%s' paused on a usage limit until %s",
-                        graph_id, step_id, pause.resume_at.isoformat(),
-                    )
-                    if not await ul.wait_until(pause.resume_at, stop=stopped):
-                        await ul.save_pause(run, repo, None)
-                        raise RuntimeError(f"[step '{step_id}'] run stopped while waiting out a usage limit")
-                logger.info("[%s] step '%s' resuming after a usage limit", graph_id, step_id)
-                run_state = {**state, "usage_limit_resume_note": ul.RESUME_NOTE}
-                if step.get("input_mapping"):
-                    run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
-                if task_text is not None:
-                    run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
-            try:
-                result = await execute(run_step, run_state, run_task)
-            except Exception as exc:
-                text = ul.limit_text(exc)
-                if ul.classify_usage_limit(text) is None:
-                    raise
-                info = None
-                agent_id = step.get("agent_id")
-                try:
-                    from app.domain.models.agent_usage import apply_usage
+        pause = getattr(run, "pause", None) if run is not None else None
+        if pause is not None and (pause.step_id != step_id or pause.job_ids):
+            pause = None
 
-                    agent_def = await agent_backend.get(agent_id) if agent_id else None
-                    if agent_def is not None:
-                        info = await ul.runtime_info(apply_usage(agent_def, step.get("runtime"), None, step.get("runtime_override")))
-                except Exception:
-                    logger.debug("[%s] step '%s': resolving the agent's runtime failed", graph_id, step_id, exc_info=True)
-                now = ul.clock().now()
-                limit = ul.classify_usage_limit(
-                    text, now=now, tz=info.tz if info else None, policy=policy,
-                    backoff_attempt=pause.waits if pause is not None else 0,
-                )
-                if limit is None:
-                    raise
-                since = pause.since if pause is not None else now
-                if ul.too_long(limit, since, policy, now):
-                    await ul.save_pause(run, repo, None)
-                    raise RuntimeError(f"[step '{step_id}'] {ul.over_limit_reason(limit, policy)}") from exc
-                if info is not None:
-                    await ul.mark_runner_limited(info, limit)
-                waits = (pause.waits if pause is not None else 0) + (1 if limit.resets_at is None else 0)
-                new_pause = RunPause(
-                    step_id=step_id, agent_id=agent_id, message=limit.message, resets_at=limit.resets_at,
-                    resume_at=limit.resume_at, since=since, waits=waits,
-                )
-                if run is None:
-                    # Nothing to persist the pause on: wait here, then run again.
-                    await ul.wait_until(limit.resume_at)
-                    continue
-                await ul.save_pause(run, repo, new_pause)
-                logger.info(
-                    "[%s] step '%s': agent '%s' hit a usage limit; paused until %s (%s)",
-                    graph_id, step_id, agent_id, limit.resume_at.isoformat(), limit.message,
-                )
-                continue
-            await ul.save_pause(run, repo, None)
-            return result
+        async def park(parked_key: str, message: str, resets_at: Any, resume_at: Any) -> None:
+            now = ul.clock().now()
+            await ul.save_pause(run, repo, RunPause(
+                step_id=step_id, key=parked_key, agent_id=agent_id, message=message, resets_at=resets_at,
+                resume_at=resume_at or now, since=pause.since if pause is not None else now,
+                waits=(pause.waits if pause is not None else 0) + 1,
+            ))
+
+        try:
+            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail)
+        except ul.QuotaParked as parked:
+            lock = await queue.store.get(key)
+            await park(key, parked.message, lock.resets_at if lock else None, lock.locked_until if lock else None)
+            raise
+
+        run_step, run_state, run_task = step, state, task_text
+        if pause is not None:
+            logger.info("[%s] step '%s' resuming after its runtime's quota came back", graph_id, step_id)
+            run_state = {**state, "usage_limit_resume_note": ul.RESUME_NOTE}
+            if step.get("input_mapping"):
+                run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
+            if task_text is not None:
+                run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
+        try:
+            result = await execute(run_step, run_state, run_task)
+        except Exception as exc:
+            limit = ul.classify_error(exc, tz=info.tz if info else None, policy=policy)
+            if limit is None:
+                await queue.done(run_id=run_id, key=key)
+                raise
+            # The meta-LLM's account (llm:<provider>) may be the one out of quota.
+            hit_key = ul.limit_error_key(exc) or key
+            if info is not None and hit_key == key:
+                await ul.mark_runner_limited(info, limit)
+            if hit_key != key:
+                await queue.done(run_id=run_id, key=key)
+            if not fail and run is not None:
+                await park(hit_key, limit.message, limit.resets_at, limit.resume_at)
+            logger.info(
+                "[%s] step '%s': runtime '%s' out of quota (%s): %s",
+                graph_id, step_id, hit_key, limit.kind, limit.message,
+            )
+            await queue.hit(run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail)
+        await ul.save_pause(run, repo, None)
+        await queue.done(run_id=run_id, key=key)
+        return result
 
     def _arm_on_start_publish(self, step: dict[str, Any], state: dict):
         """Set the agent step's start hook (``on_start_publish``) for this node's executor call.

@@ -73,6 +73,7 @@ from app.api.routes.webhooks import router as webhooks_router
 from app.api.routes.definition_repos import router as definition_repos_router
 from app.api.routes.definition_repos import webhook_router as definition_repos_webhook_router
 from app.api.routes.integrations import router as integrations_router
+from app.api.routes.quota_locks import router as quota_locks_router
 from app.api.routes.github import router as github_router
 from app.api.routes.workflows import router as workflows_router
 from app.core.config import get_settings
@@ -911,6 +912,7 @@ def create_app() -> FastAPI:
     app.include_router(definition_repos_webhook_router, prefix=settings.api_prefix)
     app.include_router(webhooks_router, prefix=settings.api_prefix)
     app.include_router(integrations_router, prefix=settings.api_prefix)
+    app.include_router(quota_locks_router, prefix=settings.api_prefix)
     app.include_router(github_router, prefix=settings.api_prefix)
     app.include_router(callbacks_router, prefix=settings.api_prefix)
     # Agent callback routes — registered after callbacks but the /runs prefix
