@@ -1,6 +1,20 @@
-# Dependabot merge: once CI has passed on a Dependabot PR that the triage
-# workflow labelled `dependabot-automerge` (semver patch or minor), merge it,
-# then start the release.
+# Dependabot merge: merge a Dependabot PR once CI is green on its head, then
+# start the release. A PR qualifies on one of two paths:
+#
+#   automerge  labelled `dependabot-automerge` by the triage workflow (semver
+#              patch or minor), not `dependabot-major`, not `carrier-fixing`,
+#              and every commit on it is Dependabot's own. A PR that carrier's
+#              agents touched needs the carrier path instead.
+#   carrier    labelled `carrier-approved`: carrier's coder agent fixed the
+#              update (new commits on the Dependabot branch) or found nothing
+#              to fix, its QA agent validated it, and carrier added the label.
+#              Any update type, majors included. Carrier never merges into the
+#              default branch itself; this workflow does. The approval must be
+#              newer than the head commit: a commit pushed after the label was
+#              added has not been validated, so the PR waits for a fresh one.
+#
+# Labels are only trusted on PRs opened by Dependabot (the PR author; later
+# commits by carrier's GitHub App on the branch are expected).
 #
 # Why not `gh pr merge --auto`: a merge made with GITHUB_TOKEN starts no push
 # run, so main's full tier and release would never run for it and no version
@@ -10,11 +24,17 @@
 # merge still goes through main's ruleset (PR, `pr-gate` green), and only the
 # exact commit CI passed on is merged.
 #
-# Sweep (hourly, or by hand): a merge run can still be lost (cancelled,
-# GitHub outage, a PR labelled after its CI finished), and nothing would ever
-# re-trigger it, leaving a green patch/minor PR open for good. The sweep merges
-# every open `dependabot-automerge` PR whose required checks are green at its
-# current head, then dispatches one release for all of them.
+# Triggers:
+#   workflow_run  CI finished green on a Dependabot branch: decide for that PR,
+#                 pinned to the head CI tested. Adding `carrier-approved` (with
+#                 carrier's App token, not GITHUB_TOKEN) starts a CI run
+#                 (`labeled`), so an approval is normally merged right after it.
+#   schedule      hourly sweep, also by hand (workflow_dispatch): catches lost
+#                 merge runs (cancelled, GitHub outage) and labels that arrived
+#                 without starting a CI run. It merges every qualifying PR that
+#                 is CLEAN (mergeable, required checks green) and whose latest
+#                 CI run at its head succeeded, pinned to that head, then
+#                 dispatches one release for all of them. Worst case: one hour.
 name: Dependabot merge
 
 on:
@@ -28,105 +48,110 @@ on:
 permissions: {}
 
 # No concurrency group: GitHub keeps only one pending run per group, so a
-# burst of green PRs would lose merges. Runs are independent (one PR each);
-# releases are serialized by ci.yml's release concurrency group, and a release
-# with nothing new since the last tag is skipped.
+# burst of green PRs would lose merges. Runs are independent; a PR merged by
+# one run is "already merged" to the next. Releases are serialized by ci.yml's
+# release concurrency group, and a release with nothing new since the last tag
+# is skipped.
 
 jobs:
   merge:
     name: merge and release
     if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       startsWith(github.event.workflow_run.head_branch, 'dependabot/') &&
-      github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      pull-requests: write
-      actions: write # dispatch ci.yml
-    steps:
-      - name: Merge the PR if it is a green patch/minor Dependabot update
-        id: merge
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          pr=$(gh api "repos/$GH_REPO/pulls?state=open&base=main&head=${GH_REPO%%/*}:$HEAD_BRANCH" --jq '.[0] // empty')
-          if [ -z "$pr" ]; then echo "no open PR for $HEAD_BRANCH"; exit 0; fi
-          number=$(jq -r .number <<<"$pr")
-          author=$(jq -r .user.login <<<"$pr")
-          head=$(jq -r .head.sha <<<"$pr")
-          labels=$(jq -r '[.labels[].name] | join(",")' <<<"$pr")
-          echo "PR #$number by $author at $head, labels: $labels" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$author" != "dependabot[bot]" ]; then echo "not a Dependabot PR"; exit 0; fi
-          if [ "$head" != "$HEAD_SHA" ]; then echo "PR moved on since CI ran ($HEAD_SHA); its next CI run decides"; exit 0; fi
-          case ",$labels," in
-            *,dependabot-major,*) echo "major update: left for the major-update agent"; exit 0 ;;
-            *,dependabot-automerge,*) ;;
-            *) echo "not labelled dependabot-automerge: left open"; exit 0 ;;
-          esac
-          if ! gh pr merge "$number" --merge --match-head-commit "$HEAD_SHA"; then
-            # Another run (a CI re-run) may have merged it already.
-            state=$(gh pr view "$number" --json state --jq .state)
-            if [ "$state" = MERGED ]; then echo "already merged"; exit 0; fi
-            exit 1
-          fi
-          echo "merged=true" >> "$GITHUB_OUTPUT"
-          echo "Merged #$number" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Release the merge (full tier + release on main)
-        if: steps.merge.outputs.merged == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh workflow run ci.yml --ref main -f release=true
-          echo "Dispatched ci.yml on main with release=true" >> "$GITHUB_STEP_SUMMARY"
-
-  sweep:
-    name: sweep green automerge PRs
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
-      actions: write # dispatch ci.yml
+      actions: write # read CI runs, dispatch ci.yml
     steps:
-      - name: Merge every green patch/minor Dependabot PR
-        id: sweep
+      - name: Merge qualifying Dependabot PRs
+        id: merge
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          BASE: main
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
+          summary() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          reason_file="$RUNNER_TEMP/reason"
+
+          # Which path lets PR $1 at head $2 (labels $3, comma-separated) merge:
+          # prints "automerge" or "carrier", or nothing and the reason on stderr.
+          merge_path() {
+            local number=$1 head=$2 labels=",$3,"
+            if [[ $labels == *,carrier-approved,* ]]; then
+              approved_at=$(gh api "repos/$GH_REPO/issues/$number/events" --paginate \
+                --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | .created_at' | tail -n1)
+              committed_at=$(gh api "repos/$GH_REPO/commits/$head" --jq .commit.committer.date)
+              # Both UTC ISO 8601 (...Z), so they compare as strings.
+              if [[ -n $approved_at && $approved_at > $committed_at ]]; then echo carrier; return; fi
+              echo "carrier-approved (${approved_at:-?}) is older than head $head (committed $committed_at): waits for a fresh approval" >&2
+              return
+            fi
+            if [[ $labels == *,dependabot-major,* ]]; then echo "major update: waits for carrier's agents (carrier-approved)" >&2; return; fi
+            if [[ $labels != *,dependabot-automerge,* ]]; then echo "neither dependabot-automerge nor carrier-approved" >&2; return; fi
+            if [[ $labels == *,carrier-fixing,* ]]; then echo "carrier's agents are working on it (carrier-fixing)" >&2; return; fi
+            foreign=$(gh api "repos/$GH_REPO/pulls/$number/commits" --paginate \
+              --jq '.[] | select(.author.login != "dependabot[bot]") | .sha' | wc -l)
+            if [ "$foreign" -gt 0 ]; then echo "$foreign commit(s) not by Dependabot: needs carrier-approved" >&2; return; fi
+            echo automerge
+          }
+
+          # Conclusion of the latest finished CI pull_request run at commit $1
+          # (cancelled and skipped runs ignored), "none" if there is none.
+          ci_at() {
+            gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$1&event=pull_request&per_page=100" \
+              --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
+                    | sort_by(.created_at) | last | .conclusion // "none"'
+          }
+
+          if [ "$EVENT" = workflow_run ]; then
+            numbers=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%%/*}:$HEAD_BRANCH" --jq '.[].number')
+            [ -n "$numbers" ] || summary "no open PR for $HEAD_BRANCH"
+          else
+            numbers=$(gh pr list --base "$BASE" --state open --author app/dependabot --limit 100 --json number --jq '.[].number')
+          fi
+
           merged=0
-          # Labels are only trusted on PRs by Dependabot; majors are never swept.
-          prs=$(gh pr list --base main --state open --author app/dependabot \
-            --label dependabot-automerge --json number,headRefOid,labels,mergeStateStatus \
-            --jq '.[] | select([.labels[].name] | index("dependabot-major") | not)
-                      | "\(.number) \(.headRefOid) \(.mergeStateStatus)"')
-          while read -r number head state; do
-            [ -n "$number" ] || continue
-            # CLEAN: mergeable and every required check (pr-gate) green at head.
-            if [ "$state" != CLEAN ]; then
-              echo "#$number: $state, left open" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            if gh pr merge "$number" --merge --match-head-commit "$head"; then
-              echo "#$number: merged" >> "$GITHUB_STEP_SUMMARY"
-              merged=$((merged + 1))
+          for number in $numbers; do
+            pr=$(gh api "repos/$GH_REPO/pulls/$number")
+            author=$(jq -r .user.login <<<"$pr")
+            head=$(jq -r .head.sha <<<"$pr")
+            labels=$(jq -r '[.labels[].name] | join(",")' <<<"$pr")
+            if [ "$author" != "dependabot[bot]" ]; then summary "#$number by $author: not a Dependabot PR"; continue; fi
+            if [ "$EVENT" = workflow_run ]; then
+              # Only the exact commit this CI run passed on.
+              if [ "$head" != "$HEAD_SHA" ]; then summary "#$number moved on since CI ran ($HEAD_SHA -> $head): its next CI run decides"; continue; fi
             else
-              echo "#$number: merge refused, left open" >> "$GITHUB_STEP_SUMMARY"
+              state=$(gh pr view "$number" --json mergeStateStatus --jq .mergeStateStatus)
+              if [ "$state" != CLEAN ]; then summary "#$number: $state, left open"; continue; fi
+              ci=$(ci_at "$head")
+              if [ "$ci" != success ]; then summary "#$number: latest CI at $head is $ci, left open"; continue; fi
             fi
-          done <<< "$prs"
+            path=$(merge_path "$number" "$head" "$labels" 2>"$reason_file") || true
+            if [ -z "$path" ]; then summary "#$number [$labels]: $(cat "$reason_file"), left open"; continue; fi
+            if gh pr merge "$number" --merge --match-head-commit "$head"; then
+              summary "#$number [$labels]: merged at $head via the $path path"
+              merged=$((merged + 1))
+            elif [ "$(gh pr view "$number" --json state --jq .state)" = MERGED ]; then
+              summary "#$number: already merged by another run"
+            else
+              summary "#$number: merge refused, left open"
+              # A sweep goes on with the other PRs; a single-PR run fails visibly.
+              [ "$EVENT" != workflow_run ] || exit 1
+            fi
+          done
           echo "merged=$merged" >> "$GITHUB_OUTPUT"
 
       - name: Release the merges (full tier + release on main)
-        if: steps.sweep.outputs.merged != '0'
+        if: steps.merge.outputs.merged != '' && steps.merge.outputs.merged != '0'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
