@@ -525,8 +525,10 @@ def register_management_tools(
         addons_json: the agent's full addon list (replaces it; "[]" clears),
         read the current one with get_agent first. Types: s3 {bucket, path --
         "{workflow_id}" is the run id; the run's workspace archive lives at
-        <path>/workspace.tar.gz}, mcp {servers: {name: bool}}, tools {tools:
-        {name: bool}}, datasource {source_id, allowed_operations}.
+        <path>/workspace.tar.gz}, mcp {servers: {name: bool | access level
+        {preset, tools: [globs], permissions: {github_permission: read|write},
+        git_read}}}, tools {tools: {name: bool}}, datasource {source_id,
+        allowed_operations}.
         brain_access: shared company memory clearance ("none" | "read" |
         "write"); omit to keep current.
         max_concurrency: most runs of this agent's runtime executing at once,

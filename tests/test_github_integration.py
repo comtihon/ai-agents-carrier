@@ -328,6 +328,10 @@ def mint(monkeypatch):
     minted: list[tuple[str, dict | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # GET /app/installations/{id}: the installation's permissions,
+            # which narrowed requests are clipped to. Not known here.
+            return httpx.Response(404)
         inst = request.url.path.split("/")[-2]
         minted.append((inst, json.loads(request.content) if request.content else None))
         return httpx.Response(201, json={"token": f"ghs_inst{inst}_{len(minted)}", "expires_at": "2099-01-01T00:00:00Z"})

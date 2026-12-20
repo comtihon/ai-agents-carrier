@@ -188,6 +188,14 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
                 agent_step["runtime"] = entry.runtime
             if entry.addons:
                 agent_step["addons"] = entry.addons
+        # MCP access limits: the step's, then the pool entry's (each can only narrow).
+        layers = [
+            {k: (v.model_dump(mode="json") if v is not None else None) for k, v in m.items()}
+            for m in (config.mcp_access, entry.mcp_access if entry is not None else {})
+            if m
+        ]
+        if layers:
+            agent_step["_mcp_access_layers"] = layers
         # Only sources enabled for the step reach the grant, whatever the job lists.
         grants = {
             d.source_id: list(d.operations)

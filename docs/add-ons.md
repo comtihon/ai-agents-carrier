@@ -16,7 +16,7 @@ default-deny: no add-on of a type means nothing of that type is granted.
 
 | `type` | Grants | Fields |
 |---|---|---|
-| [`mcp`](#mcp) | MCP servers from `MCP_INTEGRATIONS` | `servers: {name: bool}` |
+| [`mcp`](#mcp) | MCP servers from `MCP_INTEGRATIONS` | `servers: {name: bool \| access level}` |
 | [`tools`](#tools) | bash-level tools from `AGENT_TOOLS` | `tools: {name: bool}` |
 | [`datasource`](#datasource) | operations of one registered data source | `source_id`, `allowed_operations: [..]` |
 | [`s3`](#s3) | a workspace kept between steps and runs | `bucket`, `path` |
@@ -64,6 +64,72 @@ server that carries a credential is reached through carrier's
 `/mcp/proxy/<name>` with a per-step grant instead, and the agent never sees
 the token. On [runners](acp-agents.md#add-ons-on-a-runner), servers that
 need a carrier credential are withheld unless brokered.
+
+#### Access levels
+
+Instead of `true`, a server can be given an **access level** that narrows it
+for this agent. It can only take away from the operator's ceiling (the
+server's `allowed_tools` in `MCP_INTEGRATIONS`), never add to it:
+
+```yaml
+addons:
+  - type: mcp
+    servers:
+      github:                      # a QA agent: read-only GitHub
+        preset: read_only          # UI hint only; the fields below decide
+        tools: ["get_*", "list_*", "search_*", "*_read"]
+        permissions: {contents: read, pull_requests: read, issues: read,
+                      checks: read, statuses: read, actions: read, metadata: read}
+        git_read: true
+      sentry: true                 # full ceiling, as before
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false` turns the server off (like `false`). |
+| `preset` | `custom` | `full`, `read_write`, `read_only`, `issues` or `custom`. Only remembered for the UI. |
+| `tools` | `null` | fnmatch globs; a tool must match one of them **and** the ceiling. `null` = no extra limit. |
+| `permissions` | `null` | GitHub App permissions (`contents`, `issues`, `pull_requests`, `checks`, `statuses`, `actions`, `metadata`, `workflows`, …) → `read` or `write`. The installation token carrier mints for this agent carries exactly these, so GitHub itself refuses anything else. `null` = everything the App has. `auth: github_app` servers only. |
+| `git_read` | `true` | Read-only git clone credentials (if the server has `git_read` and the step lists `github_repositories`). Also needs `contents` to be readable under `permissions`. |
+
+`true` and `{preset: full}` grant exactly what `true` always did. An empty
+`permissions: {}` or `tools: []` leaves nothing to grant: the server is not
+handed to the agent at all. An unknown level (anything but `read`/`write`)
+is rejected when the agent is saved (HTTP 422).
+
+Access levels are enforced by the credential broker (`MCP_BROKER_ENABLED`):
+the tool lists travel in the agent's grant and are checked on both
+`tools/list` and `tools/call`, the permissions go into the minted token.
+A server that is not brokered cannot be narrowed; if a level narrows one
+anyway, the server is withheld (logged).
+
+**Workflows narrow further.** A static agent step, a `dynamic` step and an
+`agent_pool` entry take `mcp_access: {<server>: <level> | null}` with the same
+fields (no `enabled`). Each layer can only restrict: the effective access is
+the intersection of the operator's ceiling, the agent's level, the step's and
+the pool entry's —
+
+- a tool is allowed only if it matches a glob in every layer that lists tools;
+- a permission survives only if every layer that lists permissions has it, at
+  the lowest level any of them gives;
+- `git_read` needs every layer to allow it;
+- `null` for a server denies it for that use. A server the agent does not have
+  is a no-op (logged).
+
+```yaml
+steps:
+  - id: review
+    type: langgraph-agent
+    agent_id: coder                 # read/write on its own
+    github_repositories: [acme/api]
+    mcp_access:
+      github: {preset: read_only, tools: ["get_*", "list_*", "search_*"],
+               permissions: {contents: read, pull_requests: read, metadata: read}}
+      sentry: null                  # not in this step
+```
+
+`GET /api/v1/integrations/mcp/access-presets` lists every MCP server with its
+ceiling and the presets (see [GitHub → Agent access levels](github.md#agent-access-levels)).
 
 Two names are reserved and never granted by this add-on: `datasources`
 (use [`datasource`](#datasource) add-ons) and `brain` (use `brain_access`,

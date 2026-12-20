@@ -398,6 +398,18 @@ class GitHubIntegration:
         inst = await self.select_installation(cfg, repositories)
         return await provider.installation_token(repositories, permissions, installation_id=inst)
 
+    async def installation_permissions(self, repositories: list[str] | None = None) -> dict[str, str] | None:
+        """The permissions of the installation :meth:`select_installation`
+        picks; None when unknown. Never raises."""
+        try:
+            cfg = await self._require()
+            provider = self._provider_for(cfg)
+            inst = await self.select_installation(cfg, repositories)
+            return await provider.installation_permissions(inst)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("GitHub App permissions unavailable: %s", type(exc).__name__)
+            return None
+
     async def invalidate_token(
         self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,
     ) -> None:

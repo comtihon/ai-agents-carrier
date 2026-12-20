@@ -1170,6 +1170,10 @@ async def create_workflow(
     publish_errors = validate_pubsub_publish_steps(steps)
     if publish_errors:
         return "Invalid pubsub_publish step: " + "; ".join(publish_errors)
+    from app.domain.models.mcp_access import validate_mcp_access_steps
+    access_errors = validate_mcp_access_steps(steps)
+    if access_errors:
+        return "Invalid mcp_access: " + "; ".join(access_errors)
     combined_errors = await _combined_errors(deps, steps, workflow_id)
     if combined_errors:
         return "Invalid combined_datasource step: " + "; ".join(combined_errors)
@@ -1278,6 +1282,10 @@ async def update_workflow(
         publish_errors = validate_pubsub_publish_steps(steps)
         if publish_errors:
             return "Invalid pubsub_publish step: " + "; ".join(publish_errors)
+        from app.domain.models.mcp_access import validate_mcp_access_steps
+        access_errors = validate_mcp_access_steps(steps)
+        if access_errors:
+            return "Invalid mcp_access: " + "; ".join(access_errors)
         combined_errors = await _combined_errors(deps, steps, workflow_id)
         if combined_errors:
             return "Invalid combined_datasource step: " + "; ".join(combined_errors)

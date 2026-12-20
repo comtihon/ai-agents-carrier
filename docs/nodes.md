@@ -261,6 +261,7 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
 | `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
 | `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
 | `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
 | `model`, `reasoning_effort`, `acp_config_options` | no | agent's | ACP agents only: session options for this step (see below). Templated; a value that renders empty is dropped. |
@@ -391,7 +392,7 @@ it when the work does not have a fixed shape.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), and per-workflow `runtime` / `addons` as on agent steps. |
+| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`). When set, the meta-agent does not plan; it only reacts to events. |
@@ -401,6 +402,7 @@ it when the work does not have a fixed shape.
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
+| `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
 | `output_key` | no | step id | Where the result goes. |

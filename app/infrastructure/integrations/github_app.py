@@ -60,6 +60,20 @@ logger = logging.getLogger(__name__)
 _JWT_LIFETIME = 540        # GitHub allows at most 10 minutes
 _CLOCK_SKEW = 60
 _REFRESH_BEFORE = 300
+_PERMISSIONS_TTL = 600
+_LEVEL_RANK = {"read": 1, "write": 2, "admin": 3}
+
+
+def clip_permissions(requested: dict[str, str], granted: dict[str, str]) -> dict[str, str]:
+    """*requested* limited to what the installation was *granted*: a permission
+    it lacks is dropped, a level above its own is lowered. Never widens."""
+    out: dict[str, str] = {}
+    for name, level in requested.items():
+        have = granted.get(name)
+        if have is None:
+            continue
+        out[name] = level if _LEVEL_RANK.get(level, 0) <= _LEVEL_RANK.get(have, 0) else have
+    return out
 
 
 class GitHubAppError(RuntimeError):
@@ -117,6 +131,8 @@ class GitHubAppTokenProvider:
         self._clock = clock
         self._cache: dict[str, tuple[str, float]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # installation → (its permissions or None when GitHub could not say, until)
+        self._permissions: dict[str, tuple[dict[str, str] | None, float]] = {}
 
     async def _sign(self, digest: bytes) -> bytes:
         if self._signer is not None:
@@ -165,6 +181,46 @@ class GitHubAppTokenProvider:
             sort_keys=True,
         )
 
+    async def installation_permissions(self, installation_id: str | int | None = None) -> dict[str, str] | None:
+        """The permissions the installation was granted (``GET
+        /app/installations/{id}``), cached for ten minutes; None if GitHub
+        cannot be asked. Needs no installation token."""
+        inst = self._installation(installation_id)
+        cached = self._permissions.get(inst)
+        if cached and cached[1] > self._clock():
+            return dict(cached[0]) if cached[0] is not None else None
+        perms = await self._fetch_installation_permissions(inst)
+        # A failure is remembered too, so a GitHub that will not say is not
+        # asked again on every mint.
+        self._permissions[inst] = (perms, self._clock() + _PERMISSIONS_TTL)
+        return dict(perms) if perms is not None else None
+
+    async def _fetch_installation_permissions(self, inst: str) -> dict[str, str] | None:
+        try:
+            jwt_token = await self.app_jwt()
+            client, owned = self.http_client()
+            try:
+                resp = await client.get(
+                    f"{self.api_url}/app/installations/{inst}",
+                    headers={
+                        "Authorization": f"Bearer {jwt_token}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                )
+            finally:
+                if owned:
+                    await client.aclose()
+            if resp.status_code != 200:
+                return None
+            raw = (resp.json() or {}).get("permissions")
+        except Exception as exc:  # noqa: BLE001 - best effort: the caller falls back
+            logger.info("github app: installation permissions unavailable (%s)", type(exc).__name__)
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return {str(k): str(v) for k, v in raw.items()}
+
     async def installation_token(
         self,
         repositories: list[str] | None = None,
@@ -172,8 +228,23 @@ class GitHubAppTokenProvider:
         *,
         installation_id: str | int | None = None,
     ) -> str:
-        """A (cached) installation token, optionally narrowed for one run."""
+        """A (cached) installation token, optionally narrowed for one run.
+
+        Requested *permissions* are first clipped to what the installation
+        has (:func:`clip_permissions`), so an access level that names a
+        permission the App was never given still mints, with less.
+        """
         inst = self._installation(installation_id)
+        if permissions:
+            granted = await self.installation_permissions(inst)
+            if granted is not None:
+                clipped = clip_permissions(permissions, granted)
+                if not clipped:
+                    raise GitHubAppError(
+                        "the GitHub App installation has none of the requested permissions "
+                        f"({', '.join(sorted(permissions))})"
+                    )
+                permissions = clipped
         key = self._key(repositories, permissions, inst)
         cached = self._cache.get(key)
         if cached and cached[1] - _REFRESH_BEFORE > self._clock():
@@ -234,6 +305,11 @@ class GitHubAppTokenProvider:
     ) -> None:
         """Forget a cached token, e.g. after GitHub rejected it."""
         self._cache.pop(self._key(repositories, permissions, installation_id), None)
+        granted = self._permissions.get(self._installation(installation_id)) if permissions else None
+        if granted is not None and granted[0] is not None:
+            # The token was cached under the clipped permissions.
+            clipped = clip_permissions(permissions or {}, granted[0])
+            self._cache.pop(self._key(repositories, clipped, installation_id), None)
 
 
 class GitHubAppTokens(Protocol):
@@ -333,6 +409,9 @@ class _DeploymentAppTokens:
 
     async def tokens_configured(self) -> bool:
         return bool(self._settings.github_app_configured())
+
+    async def installation_permissions(self) -> dict[str, str] | None:
+        return await get_github_app_provider(self._settings).installation_permissions()
 
     async def installation_token(
         self, repositories: list[str] | None = None, permissions: dict[str, str] | None = None,

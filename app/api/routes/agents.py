@@ -213,6 +213,19 @@ async def list_mcp_integrations():
     return settings.list_mcp_candidates()
 
 
+def _parse_addons(raw: list[dict]) -> list[AnyAgentAddon]:
+    """*raw* as addons; an invalid one (e.g. an unknown MCP permission level) is a 422."""
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        return TypeAdapter(list[AnyAgentAddon]).validate_python(raw)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg')}" for err in exc.errors()
+        )
+        raise HTTPException(status_code=422, detail=f"invalid addons: {problems}") from None
+
+
 # ─── Collection routes ────────────────────────────────────────────────────────
 
 def _present(defn: AgentDefinition, workflow_id: str | None = None) -> dict[str, Any]:
@@ -319,8 +332,6 @@ async def create_agent(
         raise HTTPException(status_code=409, detail=f"Agent '{body.id}' already exists")
     _require_admin_for_helm(body.helm_chart, body.helm_values)
 
-    from pydantic import TypeAdapter
-    _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])
     runner_fields = await _runner_fields(
         container, body.default_runtime, body.runner_id, body.protocol, body.acp_agent or None, body.pool_id
     )
@@ -333,7 +344,7 @@ async def create_agent(
         image=body.image,
         helm_chart=body.helm_chart,
         helm_values=body.helm_values,
-        addons=_addon_adapter.validate_python(body.addons),
+        addons=_parse_addons(body.addons),
         brain_access=body.brain_access,
         max_concurrency=body.max_concurrency,
         **runner_fields,
@@ -386,8 +397,6 @@ async def update_agent(
     _refuse_builtin(existing)
     _require_admin_for_helm(body.helm_chart, body.helm_values, existing)
 
-    from pydantic import TypeAdapter
-    _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])
     # body.addons is None when the caller omits the field entirely (e.g. a UI
     # form that only round-trips system_prompt/model) — preserve existing
     # addons in that case instead of silently wiping them. An explicit []
@@ -395,7 +404,7 @@ async def update_agent(
     addons = (
         existing.addons
         if body.addons is None
-        else _addon_adapter.validate_python(body.addons)
+        else _parse_addons(body.addons)
     )
     protocol = existing.protocol if body.protocol is None else body.protocol
     acp_agent = existing.acp_agent if body.protocol is None else (body.acp_agent or None)
@@ -492,10 +501,8 @@ async def update_agent_addons(
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     _refuse_builtin(existing)
 
-    from pydantic import TypeAdapter
-    _addon_adapter: TypeAdapter[list[AnyAgentAddon]] = TypeAdapter(list[AnyAgentAddon])
     updated = existing.model_copy(deep=True)
-    updated.addons = _addon_adapter.validate_python(body.addons)
+    updated.addons = _parse_addons(body.addons)
     from app.application.definition_repos import items as repo_items
     await _repo_guard(repo_items.before_save(container, "agent", existing, updated))
     saved = await container.agent_backend.update(agent_id, updated)

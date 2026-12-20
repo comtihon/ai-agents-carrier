@@ -341,6 +341,9 @@ async def test_real_integration_as_source_mints_for_the_manifest_app(monkeypatch
     minted: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # The installation's permissions (narrowed requests are clipped to them).
+            return httpx.Response(200, json={"permissions": {"contents": "write", "metadata": "read"}})
         minted.append(request.url.path)
         return httpx.Response(201, json={"token": "ghs_from_manifest_app", "expires_at": "2099-01-01T00:00:00Z"})
 

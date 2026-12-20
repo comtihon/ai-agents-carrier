@@ -75,6 +75,7 @@ GET    /api/v1/integrations/github/setup  GitHub App setup URL: GitHub's redirec
 GET    /api/v1/integrations/github/manifest/callback  GitHub's redirect after "Create GitHub App" (KMS-sealed single-use state)
 
 # Integrations
+GET    /api/v1/integrations/mcp/access-presets  MCP servers, their allowed_tools ceiling, access-level presets and the GitHub App's permission names (any user; no secrets)
 GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
 PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
 DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)

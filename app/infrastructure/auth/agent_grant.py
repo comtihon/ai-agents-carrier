@@ -4,10 +4,17 @@ An agent never receives an MCP token or an LLM provider key. It gets one
 grant: a JWT signed by carrier, naming exactly what this run's agent may do
 through carrier's brokers until the step ends —
 
-* ``mcp``: brokered MCP server → tool allow-list (fnmatch globs);
+* ``mcp``: brokered MCP server → tool allow-list (fnmatch globs: the
+  integration's ``allowed_tools`` ceiling, or ``["*"]``);
+* ``mcp_layers``: brokered MCP server → further tool allow-lists, one per
+  narrowing layer (agent addon access level, workflow step, pool entry —
+  ``app.domain.models.mcp_access``); a tool must match every one. Grants that
+  carry any narrowing are ``v: 2``, so a carrier that predates layers refuses
+  them instead of ignoring the narrowing;
 * ``llm``: LLM integration → model allow-list (fnmatch globs);
 * ``mcp_opts``: per-server options carrier applies upstream (e.g. the GitHub
-  repositories an installation token is narrowed to);
+  repositories and permissions an installation token is narrowed to, and
+  ``git_read: false`` to withhold read-only clone credentials);
 * ``cnf``: the identity it is bound to (``app.infrastructure.auth.agent_identity``):
   ``{"pod": {"namespace", "release"}}`` for a cluster agent,
   ``{"jkt": <device key thumbprint>, "runner_id"}`` for a runner;
@@ -45,7 +52,12 @@ GRANT_TYP = "carrier-grant+jwt"
 ISSUER = "carrier"
 
 
+SUPPORTED_GRANT_VERSIONS = frozenset({1, 2})
+
+
 class AgentGrant(BaseModel):
+    # 1: no narrowing beyond ``mcp``; 2: ``mcp_layers`` / narrowed ``mcp_opts``
+    # (see :meth:`with_version`).
     v: int = 1
     jti: str = Field(default_factory=lambda: uuid.uuid4().hex)
     run_id: str = ""
@@ -53,6 +65,7 @@ class AgentGrant(BaseModel):
     agent_id: str = ""
     workflow_id: str = ""
     mcp: dict[str, list[str]] = Field(default_factory=dict)
+    mcp_layers: dict[str, list[list[str]]] = Field(default_factory=dict)
     mcp_opts: dict[str, dict[str, Any]] = Field(default_factory=dict)
     llm: dict[str, list[str]] = Field(default_factory=dict)
     cnf: dict[str, Any] = Field(default_factory=dict)
@@ -60,7 +73,25 @@ class AgentGrant(BaseModel):
     exp: int = 0
 
     def tool_allowed(self, server: str, tool: str) -> bool:
-        return any(fnmatch.fnmatchcase(tool, p) for p in self.mcp.get(server, []))
+        if not any(fnmatch.fnmatchcase(tool, p) for p in self.mcp.get(server, [])):
+            return False
+        return all(
+            any(fnmatch.fnmatchcase(tool, p) for p in layer)
+            for layer in self.mcp_layers.get(server, [])
+        )
+
+    def narrowed(self) -> bool:
+        """Whether this grant narrows a server beyond what a v1 grant can say."""
+        if any(self.mcp_layers.values()):
+            return True
+        return any(
+            "permissions" in opts or opts.get("git_read") is False
+            for opts in self.mcp_opts.values()
+        )
+
+    def with_version(self) -> "AgentGrant":
+        """This grant with ``v`` set: 2 when it narrows anything, else 1."""
+        return self.model_copy(update={"v": 2 if self.narrowed() else 1})
 
     def model_allowed(self, provider: str, model: str) -> bool:
         return any(fnmatch.fnmatchcase(model, p) for p in self.llm.get(provider, []))
@@ -247,7 +278,10 @@ async def mint_agent_grant(
     now_i = int(now if now is not None else time.time())
     cap = int(settings.agent_grant_max_ttl_seconds)
     ttl = cap if ttl_seconds is None else max(1, min(int(ttl_seconds), cap))
-    claims = grant.model_copy(update={"iat": now_i, "exp": now_i + ttl}).model_dump(mode="json")
+    claims = grant.with_version().model_copy(update={"iat": now_i, "exp": now_i + ttl}).model_dump(mode="json")
+    if not claims.get("mcp_layers"):
+        # v1 grants stay byte-for-byte what they were.
+        claims.pop("mcp_layers", None)
     claims["iss"] = ISSUER
     return await signer_from_settings(settings).sign(claims)
 
@@ -264,7 +298,7 @@ async def verify_agent_grant(
         grant = AgentGrant.model_validate(claims)
     except Exception:  # noqa: BLE001
         raise GrantError("grant payload does not match the schema") from None
-    if grant.v != 1:
+    if grant.v not in SUPPORTED_GRANT_VERSIONS:
         raise GrantError("unsupported grant version")
     store = revocations or get_revocations()
     if await store.is_revoked(grant.jti, f"scope:{grant.scope}" if grant.scope else "",

@@ -196,7 +196,12 @@ def parse_workflow(data: dict[str, Any], repo: DefinitionRepo) -> WorkflowDefini
     defn.steps = normalize_edges(defn.steps)
     if integration_of_steps(defn.steps):
         raise ParseError("integration steps (gbrain) come from the integration packs, not from repositories")
-    errors = validate_dynamic_steps(defn.steps) + validate_pubsub_publish_steps(defn.steps)
+    from app.domain.models.mcp_access import validate_mcp_access_steps
+
+    errors = (
+        validate_dynamic_steps(defn.steps) + validate_pubsub_publish_steps(defn.steps)
+        + validate_mcp_access_steps(defn.steps)
+    )
     if errors:
         raise ParseError("; ".join(errors)[:300])
     if not repo.trusted:
