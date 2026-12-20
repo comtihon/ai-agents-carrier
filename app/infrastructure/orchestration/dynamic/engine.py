@@ -270,7 +270,9 @@ class JobDag:
         # limits hit (key, limit), runtimes queued behind (key), runtimes done with (key).
         self.quota_hits: list[tuple[str, UsageLimit]] = []
         self.quota_waits: list[str] = []
-        self.quota_done: list[str] = []
+        # (key, answered): answered False when the attempt failed for another
+        # reason, which is no proof the runtime has quota again.
+        self.quota_done: list[tuple[str, bool]] = []
         # The meta-LLM's account is out of quota while attempts still run: its
         # situations stay open and are asked again on the next pass.
         self.meta_parked = False
@@ -427,7 +429,7 @@ class JobDag:
                     return
                 self._defer(job, attempt, limit)
                 return
-            self._quota_done(job)
+            self._quota_done(job, answered=False)
             self.state.log("attempt_failed", job.id, result.error or "")
             job.limit_since, job.limit_waits = None, 0
             if self._retries_left(job):
@@ -479,10 +481,10 @@ class JobDag:
         """The runtime whose quota *agent_id* uses: its runner agent or pool, else the agent."""
         return self.runtime_keys.get(agent_id) or f"agent:{agent_id}"
 
-    def _quota_done(self, job: Job) -> None:
+    def _quota_done(self, job: Job, answered: bool = True) -> None:
         key = self.quota_key(job.agent_id)
-        if key not in self.quota_done:
-            self.quota_done.append(key)
+        if (key, answered) not in self.quota_done:
+            self.quota_done.append((key, answered))
 
     def _queue_behind(self, job: Job, key: str, until: datetime | None) -> None:
         """*job*'s runtime is locked, or other runs wait for it: the job waits in its queue."""

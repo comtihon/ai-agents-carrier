@@ -72,10 +72,12 @@ class DynamicQuota:
             for key in dag.quota_waits:
                 await self.queue.store.enqueue(key, self.run_id, self.step_id, self.since)
         hit = {k for k, _ in dag.quota_hits}
-        self.touched |= hit | set(dag.quota_waits) | set(dag.quota_done)
-        for key in dag.quota_done:
-            if key not in hit:
-                await self.queue.done(run_id=self.run_id, key=key)
+        done = {k for k, _ in dag.quota_done}
+        answered = {k for k, ok in dag.quota_done if ok}
+        self.touched |= hit | set(dag.quota_waits) | done
+        for key in done - hit:
+            # Confirms the quota is back only if one of its jobs finished on it.
+            await self.queue.done(run_id=self.run_id, key=key, answered=key in answered)
         dag.quota_hits, dag.quota_waits, dag.quota_done = [], [], []
         # Runtimes no job of this run needs any more (moved, cancelled,
         # finished on another): stop holding them or waiting for them.

@@ -427,3 +427,37 @@ async def test_runs_that_could_not_be_resumed_keep_their_place():
     # Not lost: r2 (resume failed) and r3 (status unknown) wait for the next tick, in order.
     assert [e.run_id for e in lock.queue] == ["r2", "r3"]
     assert lock.queue[0].enqueued_at == now - timedelta(minutes=9)
+
+
+async def test_a_run_whose_resume_keeps_failing_moves_to_the_end():
+    from app.application.quota_queue import MAX_RESUME_FAILURES
+
+    async def resume(run_id: str) -> bool:
+        return run_id != "r1"  # r1 cannot be resumed
+
+    async def status(run_id: str) -> str:
+        return "waiting_quota"
+
+    queue = QuotaQueue(InMemoryQuotaLockStore(), resume=resume, run_status=status)
+    now = datetime.now(timezone.utc)
+    await queue.store.lock(KEY, locked_until=now - timedelta(seconds=1), kind="credits_exhausted", message="m",
+                           resets_at=None)
+    await queue.store.enqueue(KEY, "r1", "fix", now - timedelta(minutes=10))
+    await queue.store.enqueue(KEY, "r2", "fix", now - timedelta(minutes=5))
+    for _ in range(MAX_RESUME_FAILURES - 1):
+        await queue.tick()
+        lock = await queue.store.get(KEY)
+        assert lock.active is None and [e.run_id for e in lock.queue] == ["r1", "r2"]  # keeps its place
+    await queue.tick()
+    lock = await queue.store.get(KEY)
+    assert [e.run_id for e in lock.queue] == ["r2", "r1"]  # given up on for now: to the end
+    await queue.tick()
+    assert (await queue.store.get(KEY)).active.run_id == "r2"
+
+
+async def test_in_memory_ties_sort_by_run_id_like_mongo():
+    store = InMemoryQuotaLockStore()
+    same = datetime.now(timezone.utc)
+    await store.enqueue(KEY, "rb", "a", same)
+    await store.enqueue(KEY, "ra", "a", same)
+    assert [e.run_id for e in (await store.get(KEY)).queue] == ["ra", "rb"]

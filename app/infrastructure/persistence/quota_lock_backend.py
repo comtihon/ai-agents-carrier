@@ -35,7 +35,7 @@ def _lock_fields(locked_until: dt.datetime, kind: str, message: str, resets_at: 
 
 def _insert(queue: list[dict[str, Any]], entry: dict[str, Any]) -> list[dict[str, Any]]:
     """*queue* with *entry* in its place: ordered by when each run first waited (stable)."""
-    return sorted([*queue, entry], key=lambda e: e["enqueued_at"])
+    return sorted([*queue, entry], key=lambda e: (e["enqueued_at"], e["run_id"]))
 
 
 def _defaults(now: dt.datetime) -> dict[str, Any]:
@@ -84,7 +84,8 @@ class QuotaLockStore(ABC):
     async def requeue_front(
         self, key: str, run_id: str, step_id: str, enqueued_at: dt.datetime | None = None,
     ) -> None:
-        """Put *run_id* back at the head (a resume that did not take place), keeping when it first waited."""
+        """Put *run_id* back in the queue (a resume that did not take place) at its place by
+        *enqueued_at* (when it first waited; default now)."""
 
     @abstractmethod
     async def claim_next(self, key: str, now: dt.datetime) -> QuotaQueueEntry | None:
@@ -146,7 +147,7 @@ class InMemoryQuotaLockStore(QuotaLockStore):
         if active is not None and active["run_id"] == run_id:
             doc["active"] = None
             doc["probes"] = int(doc.get("probes") or 0) + 1
-            doc["queue"].insert(0, {**active, "step_id": step_id or active["step_id"]})
+            doc["queue"] = _insert(doc["queue"], {**active, "step_id": step_id or active["step_id"]})
         elif not any(e["run_id"] == run_id for e in doc["queue"]):
             doc["queue"] = _insert(doc["queue"], _entry(run_id, step_id or "", since or now))
 
@@ -164,8 +165,9 @@ class InMemoryQuotaLockStore(QuotaLockStore):
         doc = self._doc(key, now)
         if doc.get("active") and doc["active"]["run_id"] == run_id:
             doc["active"] = None
-        doc["queue"] = [e for e in doc["queue"] if e["run_id"] != run_id]
-        doc["queue"].insert(0, _entry(run_id, step_id, enqueued_at or now))
+        doc["queue"] = _insert(
+            [e for e in doc["queue"] if e["run_id"] != run_id], _entry(run_id, step_id, enqueued_at or now),
+        )
 
     async def claim_next(self, key: str, now: dt.datetime) -> QuotaQueueEntry | None:
         doc = self.docs.get(key)
@@ -263,14 +265,15 @@ class MongoQuotaLockStore(QuotaLockStore):
         await self._col.update_one({"_id": key}, [{"$set": {**_defaults(now), **fields}}], upsert=True)
         if run_id is None:
             return
-        # The active run probed and hit the limit again: back to the head.
+        # The active run probed and hit the limit again: back to its place (it
+        # waited longest, so normally the head).
         moved = await self._col.update_one(
             {"_id": key, "active.run_id": run_id},
             [{"$set": {
-                "queue": {"$concatArrays": [
+                "queue": {"$sortArray": {"input": {"$concatArrays": [
                     [{"$mergeObjects": ["$active", {"step_id": step_id} if step_id else {}]}],
                     {"$filter": {"input": "$queue", "cond": {"$ne": ["$$this.run_id", run_id]}}},
-                ]},
+                ]}, "sortBy": {"enqueued_at": 1, "run_id": 1}}},
                 "active": None,
                 "probes": {"$add": [{"$ifNull": ["$probes", 0]}, 1]},
             }}],
@@ -306,10 +309,10 @@ class MongoQuotaLockStore(QuotaLockStore):
                 **_defaults(now),
                 "active": {"$cond": [{"$eq": [{"$ifNull": ["$active.run_id", None]}, run_id]}, None,
                                      {"$ifNull": ["$active", None]}]},
-                "queue": {"$concatArrays": [
+                "queue": {"$sortArray": {"input": {"$concatArrays": [
                     [{"$literal": _entry(run_id, step_id, enqueued_at or now)}],
                     {"$filter": {"input": {"$ifNull": ["$queue", []]}, "cond": {"$ne": ["$$this.run_id", run_id]}}},
-                ]},
+                ]}, "sortBy": {"enqueued_at": 1, "run_id": 1}}},
             }}],
             upsert=True,
         )

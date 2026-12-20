@@ -303,3 +303,23 @@ class _always:
     async def __call__(self, system: str, user: str):
         self.calls += 1
         raise self.exc
+
+
+async def test_a_job_failing_for_another_reason_does_not_confirm_the_quota(clock):
+    quota = _quota(False)
+    store = quota.queue.store
+    await store.lock("agent:coder", locked_until=NOW, kind="credits_exhausted", message="m", resets_at=None,
+                     run_id="12345678-run", step_id="orchestrator")
+    await store.enqueue("agent:coder", "other-run", "s", NOW)  # someone waits behind the probe
+    assert (await store.claim_next("agent:coder", NOW)).run_id == "12345678-run"  # this run is the probe
+    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish())
+    crash = JobOutcome(status="failed", error="the agent crashed")
+    runner = TimedRunner(clock, {"code-a": [crash, crash, crash, crash]})
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    # The crash says nothing about the credits: the run gives up the probe and
+    # waits behind the next one instead of releasing everyone.
+    with pytest.raises(ul.QuotaParked):
+        await h.advance()
+    lock = await store.get("agent:coder")
+    assert lock is not None and not lock.confirmed and not lock.releases_all(clock.t)
+    assert {e.run_id for e in lock.queue} == {"12345678-run", "other-run"}

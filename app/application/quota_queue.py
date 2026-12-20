@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import NoReturn
 
-from app.domain.models.quota_lock import QuotaLock
+from app.domain.models.quota_lock import QuotaLock, QuotaQueueEntry
 from app.infrastructure.orchestration.usage_limits import QuotaParked, UsageLimit
 from app.infrastructure.persistence.quota_lock_backend import InMemoryQuotaLockStore, QuotaLockStore
 
@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 _FINAL = ("completed", "failed", "cancelled", "rejected")
 # A status that could not be read.
 _UNKNOWN = "unknown"
+# A run whose resume keeps failing goes to the end of the queue after this
+# many tries in a row, so it does not hold up everyone behind it.
+MAX_RESUME_FAILURES = 5
 
 Resume = Callable[[str], Awaitable[bool]]
 RunStatus = Callable[[str], Awaitable[str | None]]
@@ -73,6 +76,8 @@ class QuotaQueue:
         run_status: RunStatus | None = None,
     ) -> None:
         self.store = store or InMemoryQuotaLockStore()
+        # (key, run_id) → resumes that failed in a row (this process).
+        self._failures: dict[tuple[str, str], int] = {}
         # Resumes a parked run (waiting_quota → running, executed in the
         # background); False when the run was not waiting any more.
         self._resume = resume
@@ -211,26 +216,18 @@ class QuotaQueue:
         resumed = 0
         for entry in entries:
             status = await self._status(entry.run_id)
-            if status in (*_FINAL, None):
-                continue  # it stopped waiting
             if status == "running":
                 # A dynamic step whose other jobs go on: with the lock gone the
                 # runtime is free for it (it re-queues itself if it parks). A
                 # static run is never "running" here: it hit a lock that is not
                 # due yet, so this queue was not released.
                 continue
-            ok = False
-            if status == "waiting_quota":
-                try:
-                    ok = await self._resume(entry.run_id)
-                except Exception:
-                    logger.exception("runtime '%s': resuming run %s failed", key, entry.run_id)
-            if ok:
+            if status not in ("waiting_quota", _UNKNOWN):
+                continue  # it stopped waiting (finished, or waits for something else now)
+            if status == "waiting_quota" and await self._try_resume(key, entry):
                 resumed += 1
             else:
-                # Not resumed (failed, or its status could not be read): keep
-                # its place for the next tick.
-                await self.store.enqueue(key, entry.run_id, entry.step_id, entry.enqueued_at)
+                await self._retry_later(key, entry)
         if entries:
             logger.info("runtime '%s': quota back, released %d queued run(s) (%d resumed)", key, len(entries), resumed)
 
@@ -248,22 +245,40 @@ class QuotaQueue:
                 # waiting_quota, puts it back at the head and resumes it).
                 logger.info("runtime '%s': run %s is running, it may use the runtime now", key, entry.run_id)
                 break
-            if status in (*_FINAL, None):
+            if status not in ("waiting_quota", _UNKNOWN):
+                # It stopped waiting (finished, or waits for something else now).
                 await self.store.clear_active(key, entry.run_id)
                 continue
-            ok = False
-            if status == "waiting_quota" and self._resume is not None:
-                try:
-                    ok = await self._resume(entry.run_id)
-                except Exception:
-                    logger.exception("runtime '%s': resuming run %s failed", key, entry.run_id)
-            if ok:
+            if status == "waiting_quota" and self._resume is not None and await self._try_resume(key, entry):
                 logger.info("runtime '%s': resumed run %s at step '%s'", key, entry.run_id, entry.step_id)
-            else:
-                # Not resumed (no resumer, failed, or status unknown): back at
-                # the head, tried again on the next tick.
+            elif self._resume is None:
                 await self.store.requeue_front(key, entry.run_id, entry.step_id, entry.enqueued_at)
+            else:
+                await self._retry_later(key, entry)
             break
+
+    async def _try_resume(self, key: str, entry: QuotaQueueEntry) -> bool:
+        assert self._resume is not None
+        try:
+            ok = await self._resume(entry.run_id)
+        except Exception:
+            logger.exception("runtime '%s': resuming run %s failed", key, entry.run_id)
+            ok = False
+        if ok:
+            self._failures.pop((key, entry.run_id), None)
+        return ok
+
+    async def _retry_later(self, key: str, entry: QuotaQueueEntry) -> None:
+        """Not resumed (it failed, or its status could not be read): try again on the next tick,
+        from its place; after ``MAX_RESUME_FAILURES`` failures in a row from the end of the queue."""
+        n = self._failures.get((key, entry.run_id), 0) + 1
+        self._failures[(key, entry.run_id)] = n
+        since = entry.enqueued_at
+        if n >= MAX_RESUME_FAILURES:
+            logger.error("runtime '%s': run %s could not be resumed %d times; moving it to the end", key, entry.run_id, n)
+            self._failures.pop((key, entry.run_id), None)
+            since = _now()
+        await self.store.requeue_front(key, entry.run_id, entry.step_id, since)
 
     async def _status(self, run_id: str) -> str | None:
         if self._run_status is None:
