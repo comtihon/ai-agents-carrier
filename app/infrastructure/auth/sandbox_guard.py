@@ -75,10 +75,12 @@ def _steps_of(definition: Any) -> Iterable[dict]:
             return
 
     if isinstance(raw, dict):
+        # A workflow's on_finish steps are steps too (a python one included).
+        on_finish = raw.get("on_finish")
         for key in ("steps", "nodes", "graph"):
             value = raw.get(key)
             if isinstance(value, list):
-                raw = value
+                raw = value + (on_finish if isinstance(on_finish, list) else [])
                 break
         else:
             # A mapping of step_id -> step is also accepted.

@@ -44,6 +44,7 @@ from app.infrastructure.orchestration.yaml_graph import (
     soft_failure_of,
 )
 from app.infrastructure.orchestration import step_outputs as _step_outputs
+from app.infrastructure.orchestration.on_finish import run_on_finish
 from app.infrastructure.orchestration.step_outputs import (
     resolve_for_display,
     step_input_snapshot,
@@ -95,6 +96,8 @@ class WorkflowDefinitionRequest(BaseModel):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # Clean-up steps run once when a run ends (docs/workflows.md#on_finish).
+    on_finish: list[dict[str, Any]] = []
     ui: dict[str, Any] = Field(default_factory=dict)
     use_meta_llm: bool = True
     use_storage: bool = False
@@ -115,6 +118,8 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # None keeps the stored on_finish steps; [] removes them.
+    on_finish: list[dict[str, Any]] | None = None
     ui: dict[str, Any] = Field(default_factory=dict)
     # None (field omitted) keeps the stored value for every flag below, so a
     # client that predates a flag cannot silently reset it by PUTting a full
@@ -133,6 +138,16 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     # With visibility "team": which team. Omitted = the caller's own (a
     # super admin may name any team; anyone else only their own).
     team_id: str | None = None
+
+
+def _guard_on_finish(workflow_id: str, steps: list[dict[str, Any]], on_finish: list[dict[str, Any]]) -> None:
+    """422 on an ``on_finish`` section the runner would refuse to load."""
+    from app.infrastructure.orchestration.on_finish import OnFinishConfigError, validate_on_finish
+
+    try:
+        validate_on_finish(on_finish, workflow_id, {str(s.get("id")) for s in steps if isinstance(s, dict)})
+    except OnFinishConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validated_brain_write_prefixes(prefixes: list[str]) -> list[str]:
@@ -585,6 +600,7 @@ async def _stream_graph(
         _persist_trace(extra_errors=[str(exc)])
         run.touch()
         await container.run_repository.update(run)
+        await run_on_finish(runner, run, container.run_repository)
         return
 
     snap = await runner.graph.aget_state(_config(run.id))
@@ -636,6 +652,7 @@ async def _stream_graph(
     _persist_trace()
     run.touch()
     await container.run_repository.update(run)
+    await run_on_finish(runner, run, container.run_repository)
 
     if run.status == "waiting_approval" and base_url and run.current_step:
         step = next((s for s in runner.steps if s["id"] == run.current_step), None)
@@ -849,10 +866,11 @@ async def create_workflow(
     """Create a new workflow definition and store it in the backend."""
     _require_backend(container)
     assert container.workflow_backend is not None
-    _guard_sandbox(request, body.steps)
+    _guard_sandbox(request, body.steps + body.on_finish)
     _guard_dynamic(body.steps)
     await _guard_combined(container, body.steps, body.id)
-    integration = await _guard_integration(container, body.steps, body.visibility, body.team_id)
+    _guard_on_finish(body.id, body.steps, body.on_finish)
+    integration = await _guard_integration(container, body.steps + body.on_finish, body.visibility, body.team_id)
 
     existing = await container.workflow_backend.get(body.id)
     if existing is not None:
@@ -865,6 +883,7 @@ async def create_workflow(
         name=body.name,
         description=body.description,
         steps=normalize_edges(body.steps),
+        on_finish=body.on_finish,
         ui=body.ui,
         use_meta_llm=body.use_meta_llm,
         use_storage=body.use_storage,
@@ -1320,7 +1339,7 @@ async def update_workflow(
     _require_backend(container)
     assert container.workflow_backend is not None
     if body.steps is not None:
-        _guard_sandbox(request, body.steps)
+        _guard_sandbox(request, body.steps + (body.on_finish or []))
         _guard_dynamic(body.steps)
         await _guard_combined(container, body.steps, workflow_id)
 
@@ -1336,6 +1355,8 @@ async def update_workflow(
         require_active=normalize_edges(body.steps) != normalize_edges(existing.steps or []),
     )
 
+    on_finish = list(existing.on_finish or []) if body.on_finish is None else body.on_finish
+    _guard_on_finish(workflow_id, body.steps, on_finish)
     await capture_inline_scripts(workflow_id, body.steps, container.script_backend)
 
     defn = WorkflowDefinition(
@@ -1343,6 +1364,7 @@ async def update_workflow(
         name=body.name,
         description=body.description,
         steps=normalize_edges(body.steps),
+        on_finish=on_finish,
         ui=body.ui,
         use_meta_llm=(
             existing.use_meta_llm if body.use_meta_llm is None else body.use_meta_llm

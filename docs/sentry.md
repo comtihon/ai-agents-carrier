@@ -41,6 +41,8 @@ deployment's; without them the deployment's are used (see [Integration settings:
 | `SENTRY_SECRET_KMS_KEY` | `INTEGRATION_SECRET_KMS_KEY` | KMS key for Sentry secrets typed into the UI |
 | `SENTRY_DEDUP_WINDOW_SECONDS` | `86400` | default dedup window of `sentry_trigger` steps |
 | `SENTRY_TIMEOUT_SECONDS` | `15` | per-call timeout |
+| `SENTRY_RECONCILE_INTERVAL_SECONDS` | `1800` | how often `reconcile: true` triggers look at unresolved issues |
+| `SENTRY_RECONCILE_MAX_ISSUES` | `100` | unresolved issues read per pass (one page, max 100) |
 
 ## Default workflows
 
@@ -84,6 +86,42 @@ second run.
   levels: [error, fatal]           # empty = all
   dedup_window_seconds: 86400      # default SENTRY_DEDUP_WINDOW_SECONDS; 0 = off
   output_key: sentry_issue         # default
+  reconcile: false                 # true: retry failed runs without a new webhook
+```
+
+### `reconcile: true` — retry without a new webhook
+
+A Sentry issue sends `created` once. When the run it started fails, nothing
+retries it. With `reconcile: true` the trigger reconciler, every
+`SENTRY_RECONCILE_INTERVAL_SECONDS` (30 min) and on one replica, reads the
+organization's unresolved issues (`is:unresolved`, up to
+`SENTRY_RECONCILE_MAX_ISSUES`, oldest first), keeps those the step's
+`projects` and `levels` match, and starts the workflow for an issue as the
+webhook would have (the same `sentry_issue` shape, action `created`, or
+`unresolved` when the step listens only to that), when:
+
+- no run of the workflow is active for the issue, and its last run failed or
+  there was none (a `completed`, `rejected` or `cancelled` run is left
+  alone: the workflow decided);
+- the step's dedup window has passed (the same claim as the webhook);
+- no agent the workflow runs is waiting out a usage limit, and fewer than
+  `RECONCILE_CONCURRENCY` (1) reconciler runs of the workflow are active.
+
+After `RECONCILE_MAX_ATTEMPTS` (3) failed reconciler runs for one issue it
+comments once on the issue ("carrier gave up after N attempts: <last error>,
+needs a human") and stops. A webhook that starts a run (a regression) or a
+successful run resets the count. Whether carrier already opened a pull
+request is not checked: a run that opened one completed, so it is not
+retried. Status: `GET /api/v1/integrations/reconcile`, see
+[GitHub](github.md#reconcile-self-healing-of-failed-runs).
+
+```yaml
+- id: trigger
+  type: sentry_trigger
+  actions: [created]
+  projects: [backend]
+  levels: [error, fatal]
+  reconcile: true
 ```
 
 `{sentry_issue}` holds `issue_id`, `short_id`, `title`, `culprit`, `level`,

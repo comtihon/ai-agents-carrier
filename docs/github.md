@@ -209,7 +209,9 @@ for `issue_comment` the comment's author. The action is `workflow` (start
 branch, and commit (for comments: comment) within `dedup_window_seconds`,
 default `GITHUB_DEDUP_WINDOW_SECONDS` = 1 h) or `auto_merge`. An issue opened
 with a label arrives as `opened` and `labeled`; the per-issue dedup starts one
-run for both.
+run for both. `reconcile: true` (default `false`) lets the
+[reconciler](#reconcile-self-healing-of-failed-runs) retry the rule's failed
+runs without a new event.
 
 ```yaml
 rules:
@@ -219,7 +221,7 @@ rules:
   - {name: escalate major, events: [check_run], conclusions: [success], update_types: [major],
      authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
   - {name: fix red PR, events: [check_run], conclusions: [failure], pull_request: true,
-     branches: [staging], action: workflow, workflow_id: fix-pr}
+     branches: [staging], action: workflow, workflow_id: fix-pr, reconcile: true}
   - {name: red staging, events: [check_run], conclusions: [failure], pull_request: false,
      branches: [staging], action: workflow, workflow_id: fix-staging}
   - {name: issue to agent, events: [issues], actions: [opened, labeled], labels: [carrier],
@@ -252,6 +254,67 @@ largest of all updated dependencies); a Dependabot group listed in
 …", or the branch, `dependabot/<ecosystem>/<group>-<hash>`); the title "Bump
 X from a to b". Anything unclear is **major**, so it is never auto-merged
 (versions below 1.0: a change of the first non-zero component is major).
+
+## Reconcile: self-healing of failed runs
+
+Rules start runs only when an event arrives. When a run fails (an agent
+error, a usage limit, a carrier bug) nothing retries it until another event
+comes. A rule with `reconcile: true` is re-evaluated every
+`GITHUB_RECONCILE_INTERVAL_SECONDS` (15 min) by the trigger reconciler, on
+one replica (a system schedule):
+
+1. It lists the open pull requests of the App's installed repositories that
+   pass the rule's static filters (`repos`, `branches`, `authors`, `labels`).
+2. It skips a pull request while a run of the workflow is active for it,
+   after a run that ended without failing (`completed`, `rejected`,
+   `cancelled`: the workflow decided), and once it gave up on it.
+3. It rebuilds the event from the pull request's current state, the head
+   commit's latest check run as a `check_run` (`check_suite`) delivery
+   (nothing while checks are still running), or the `pull_request` event
+   for a rule on `pull_request` (action: the rule's first `actions` entry,
+   else `synchronize`), and runs it through the same code as a webhook:
+   normalisation, enrichment and the rules **in order**. The workflow starts
+   only when this rule is the first that matches.
+4. It starts the workflow through the rule's dedup claim: the
+   `dedup_window_seconds` of the rule holds for reconciler runs too.
+
+Runs it starts carry `trigger_info.reconciled: true` and a
+`trigger_message_id` starting with `reconcile/`.
+
+- **Attempts.** After `RECONCILE_MAX_ATTEMPTS` (3) failed runs it started for
+  one pull request, the reconciler stops and comments once on the pull
+  request: "carrier gave up after N attempts: <last error>, needs a human".
+  A new commit, a real event that starts a run, or a successful run resets
+  the count.
+- **One at a time.** At most `RECONCILE_CONCURRENCY` (1) reconciler-started
+  runs of one workflow are active at once, oldest pull request first, so a
+  limited subscription is not drained by a backlog.
+- **Usage limits.** Nothing is started while an agent the workflow runs is
+  waiting out a usage limit (a paused step, a dynamic step's limited agent,
+  an ACP step parked on its quota, or the runner's recorded limit); a
+  dynamic step blocks only when every agent of its pool is limited.
+- The reconciler knows nothing about a workflow's own labels: a gate that
+  skips claimed pull requests still decides inside the workflow. Release such
+  claims with [`on_finish`](workflows.md#on_finish-clean-up-when-a-run-ends),
+  or a failed run keeps its pull request claimed forever.
+
+```yaml
+rules:
+  - name: fix red dependabot PR
+    events: [check_run]
+    conclusions: [failure]
+    pull_request: true
+    branches: [staging]
+    authors: ["dependabot[bot]"]
+    action: workflow
+    workflow_id: dependabot-fix
+    reconcile: true
+```
+
+`GET /api/v1/integrations/reconcile` (super admin) shows each source's last
+pass (time, candidates, started run ids, skip reasons, error), the totals and
+the items the reconciler gave up on. Every pass logs one INFO line, every
+start and every give-up one more.
 
 ## `github_trigger` — a workflow started by a rule
 
@@ -324,8 +387,9 @@ App created earlier must be updated (*Update an existing App* above).
 ### The `github` step
 
 One deterministic GitHub operation with the App's installation token, no
-agent involved: `operation: get_issue` (default), `comment` (`text`) or
-`add_labels` (`labels`: a list or comma-separated). `repo` defaults to the
+agent involved: `operation: get_issue` (default), `comment` (`text`),
+`add_labels` or `remove_labels` (`labels`: a list or comma-separated;
+removing a label that is not there is not an error). `repo` defaults to the
 event's (`{github_event.repo}`), `number` to its `issue_number`, else
 `pr_number` (pull requests are issues to GitHub, so it comments on pull
 requests too), `installation_id` to the event's, else the installation
@@ -463,6 +527,10 @@ when the credentials override is removed.
 | `GITHUB_DELIVERY_DEDUP_SECONDS` | `259200` | how long a delivery GUID is remembered |
 | `GITHUB_DEDUP_WINDOW_SECONDS` | `3600` | default per-rule run dedup window; 0 = off |
 | `GITHUB_TIMEOUT_SECONDS` | `15` | per-call timeout |
+| `GITHUB_RECONCILE_INTERVAL_SECONDS` | `900` | how often `reconcile: true` rules are re-evaluated |
+| `RECONCILE_MAX_ATTEMPTS` | `3` | failed reconciler runs per pull request before carrier gives up |
+| `RECONCILE_CONCURRENCY` | `1` | reconciler-started runs of one workflow active at once |
+| `RECONCILE_ENABLED` | `true` | `false`: no reconcile passes at all |
 | `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup-installed`, `-updated`, `-requested` or `-error`), and the *Create GitHub App* callback (`/#github-app-created` or `-error`); a refusal's reason is logged |
 
 ---

@@ -268,3 +268,25 @@ async def test_github_step_errors_are_clear():
     assert soft["c"]["ok"] is False
     with pytest.raises(ValueError, match="unknown github operation"):
         runner._github_node({**step, "operation": "close"})
+
+
+async def test_github_step_removes_labels_and_a_missing_label_is_fine():
+    client = FakeClient()
+    integ, _, _ = await configured(client=client)
+    step = {"id": "unclaim", "type": "github", "operation": "remove_labels", "repo": "acme/api", "number": "7",
+            "labels": "carrier-fixing, {extra}"}
+    runner = _runner(step)
+    runner._github = integ
+    out = await runner._github_node(step)({"extra": "carrier-review"})
+    assert out["unclaim"]["ok"] is True
+    assert out["unclaim"]["result"] == {"removed": ["carrier-fixing", "carrier-review"]}
+    assert client.unlabelled == [("acme/api", 7, "carrier-fixing"), ("acme/api", 7, "carrier-review")]
+
+    async def missing(repo, number, label):
+        return False
+
+    client.remove_label = missing
+    out = await runner._github_node(step)({"extra": "x"})
+    assert out["unclaim"]["ok"] is True and out["unclaim"]["result"] == {"removed": []}
+    with pytest.raises(ValueError, match="remove_labels needs at least one label"):
+        await runner._github_node({**step, "labels": []})({})

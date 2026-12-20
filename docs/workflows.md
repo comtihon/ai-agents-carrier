@@ -41,6 +41,7 @@ steps:
 | `name` | id in title case | Display name. |
 | `description` | `""` | Free text. |
 | `steps` | `[]` | The nodes, in order. See [How steps connect](#how-steps-connect). |
+| `on_finish` | `[]` | Clean-up steps run once when a run ends, whatever the outcome. See [`on_finish`](#on_finish-clean-up-when-a-run-ends). |
 | `enabled` | `true` | A disabled workflow keeps its triggers registered but starts no run, from any trigger or by hand. |
 | `use_meta_llm` | `true` | Run the meta-LLM quality gate after each agent step. See [agent steps](nodes.md#agent). |
 | `use_storage` | `false` | Allow `storage` steps. A `storage` step in a workflow with this off fails. |
@@ -243,6 +244,76 @@ Agent steps have no wall-clock limit; bound long work inside the agent's task.
 
 A failed run can be retried (`POST /api/v1/workflows/runs/{id}/retry`) or
 restarted from a chosen step (`POST /api/v1/workflows/runs/{id}/restart-from-step`).
+
+### `on_finish`: clean-up when a run ends
+
+A workflow may list steps that run **once, when a run reaches a terminal
+status**: `completed`, `failed` (a step raised, the graph halted after a
+failed step, or a user terminated the run), `cancelled` or `rejected`. Use
+them to release what the run claimed at its start (a label, a lock) and to
+say why it stopped. They see the run's final state plus:
+
+| Key | Value |
+|---|---|
+| `run_status` | `completed`, `failed`, `cancelled` or `rejected` |
+| `run_error` | the run's error, `""` when there is none |
+| `failed_step` | the step that failed, `""` when none did |
+| `run_id`, `workflow_id` | the run and its workflow |
+
+Each step may have a `when`: a condition like a route's (a state key, `!key`
+or a Python expression; a key that is not set reads as `None`). Without one
+the step always runs. Every step runs even when an earlier one failed; a
+failure is logged and recorded but never changes the run's status. Allowed
+step types: `github`, `sentry`, `http_call`, `pubsub_publish`, `python`,
+`storage` (nothing that waits for a person or an agent: the run is over).
+Ids share the namespace of `steps`. What ran is recorded in the run's state
+under `_on_finish` (`{status, steps: {<id>: {status, error?}}}`), which is
+also what keeps the steps from running twice.
+
+The `dependabot-fix` pattern: a workflow claims a pull request with a label
+and its gate skips pull requests carrying it. Without a release, a failed run
+leaves the label forever and the pull request is never processed again:
+
+```yaml
+id: dependabot-fix
+steps:
+  - {id: trigger, type: github_trigger}
+  - id: claim                          # the gate skips PRs carrying the label
+    type: github
+    operation: add_labels
+    labels: [carrier-fixing]
+  - id: fix
+    type: claude-agent
+    agent_id: coder
+    output_mapping: {approved: approved}
+  - id: release_on_approve             # merge workflows refuse PRs still carrying
+    type: github                       # carrier-fixing, even when approved
+    operation: remove_labels
+    labels: [carrier-fixing]
+    when: approved
+  - id: approve
+    type: github
+    operation: add_labels
+    labels: [carrier-approved]
+    when: approved
+on_finish:
+  - id: release_claim                  # failed, cancelled, rejected or not approved:
+    type: github                       # give the PR back, so the next event or the
+    operation: remove_labels           # reconciler can pick it up again
+    labels: [carrier-fixing]
+    when: run_status != "completed" or not approved
+    ignore_errors: true
+  - id: explain
+    type: github
+    operation: comment
+    text: "carrier stopped on this PR ({run_status}): {run_error}"
+    when: run_status != "completed" or not approved
+    ignore_errors: true
+```
+
+Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
+this makes a failed run retry by itself: `on_finish` gives the pull request
+back, the reconciler starts the workflow again.
 
 ### Usage limits: pause and resume
 

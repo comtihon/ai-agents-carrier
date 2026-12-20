@@ -352,7 +352,7 @@ def build_default_workflow(
                 repo, pr_*, issue_number, issue_title, issue_body, comment_body, ...),
                 github (one GitHub App operation on an issue or PR, repo/number
                 default from github_event: operation get_issue | comment (text)
-                | add_labels (labels) | merge (wait_seconds; PRs only, waits for green checks)),
+                | add_labels (labels) | remove_labels (labels) | merge (wait_seconds; PRs only, waits for green checks)),
                 langgraph-agent, claude-agent (optional `runtime` = where this
                 use runs: {kind: default|local|docker|k8s|runner|pool,
                 runner_id, acp_agent, pool_id}; optional `addons` = addons for

@@ -18,6 +18,9 @@ class WorkflowDefinition(GrantableResource):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # Steps run once when a run ends in any terminal status
+    # (app.infrastructure.orchestration.on_finish).
+    on_finish: list[dict[str, Any]] = []
     ui: dict[str, Any] = Field(default_factory=dict)
     readonly: bool = False
     # Disabling a workflow stops every trigger and every manual start (see
@@ -65,6 +68,8 @@ class WorkflowDefinition(GrantableResource):
             "description": self.description,
             "steps": self.steps,
         }
+        if self.on_finish:
+            d["on_finish"] = self.on_finish
         if self.ui:
             d["ui"] = self.ui
         d["use_meta_llm"] = self.use_meta_llm

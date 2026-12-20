@@ -232,6 +232,15 @@ async def terminate_run(
     run.state = {**(run.state or {}), "error": "Terminated by user"}
     run.touch()
     await container.run_repository.update(run)
+    runner = container.live_runners.get(run_id) if hasattr(container, "live_runners") else None
+    if runner is None and hasattr(container, "runner_for_run"):
+        try:
+            runner = container.runner_for_run(run)
+        except Exception:  # noqa: BLE001 - no on_finish without a runner; the run is stopped anyway
+            logger.warning("run %s: no runner to run on_finish with", run_id, exc_info=True)
+    if runner is not None:
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, container.run_repository)
     if ownership is not None and token is not None:
         await ownership.release(run_id, token.epoch)
     container.live_runners.pop(run_id, None)
@@ -365,21 +374,25 @@ async def _resume_rejected(
     # completed, not been rejected.
     paused_at = next((s for s in runner.steps if s.get("id") == run.current_step), None)
     rejection_continues = bool(paused_at and paused_at.get("type") == "dynamic")
-    await _stream_graph(
-        runner, run, container,
-        Command(resume={
-            "approved": False,
-            "reason": reason,
-            "approver_name": approver_name,
-            "approver_id": approver_id,
-            "approver_source": approver_source,
-            "decided_at": datetime.now(timezone.utc).isoformat(),
-        }),
-    )
+    from app.infrastructure.orchestration import on_finish
+    # on_finish runs below, once the final status (rejected) is known.
+    with on_finish.deferred():
+        await _stream_graph(
+            runner, run, container,
+            Command(resume={
+                "approved": False,
+                "reason": reason,
+                "approver_name": approver_name,
+                "approver_id": approver_id,
+                "approver_source": approver_source,
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }),
+        )
     if run.status == "completed" and not rejection_continues:
         run.status = "rejected"
         run.touch()
         await container.run_repository.update(run)
+    await on_finish.run_on_finish(runner, run, container.run_repository)
     if run.status in ("cancelled", "rejected"):
         from app.services.agent_cleanup import cleanup_run_agents
         await cleanup_run_agents(run.id, container.settings)
