@@ -2376,8 +2376,9 @@ class YamlGraphRunner:
                 waits=(pause.waits if pause is not None else 0) + 1,
             ))
 
+        since = pause.since if pause is not None else None
         try:
-            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail)
+            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail, since=since)
         except ul.QuotaParked as parked:
             lock = await queue.store.get(key)
             await park(key, parked.message, lock.resets_at if lock else None, lock.locked_until if lock else None)
@@ -2391,26 +2392,39 @@ class YamlGraphRunner:
                 run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
             if task_text is not None:
                 run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
+        from app.application.concurrency import queue_since
+
+        # Released by the quota queue: the runtime's concurrency queue orders it
+        # by when it first waited, not by when it got here.
+        since_token = queue_since.set(since)
+        answered_token = ul.runtime_answered.set(ul.once(lambda: queue.done(run_id=run_id, key=key)))
         try:
             result = await execute(run_step, run_state, run_task)
         except Exception as exc:
             limit = ul.classify_error(exc, tz=info.tz if info else None, policy=policy)
             if limit is None:
-                await queue.done(run_id=run_id, key=key)
+                # Failed for another reason: not proof the quota is back.
+                await queue.done(run_id=run_id, key=key, answered=False)
                 raise
             # The meta-LLM's account (llm:<provider>) may be the one out of quota.
             hit_key = ul.limit_error_key(exc) or key
             if info is not None and hit_key == key:
                 await ul.mark_runner_limited(info, limit)
             if hit_key != key:
-                await queue.done(run_id=run_id, key=key)
+                await queue.done(run_id=run_id, key=key, answered=False)
             if not fail and run is not None:
                 await park(hit_key, limit.message, limit.resets_at, limit.resume_at)
             logger.info(
                 "[%s] step '%s': runtime '%s' out of quota (%s): %s",
                 graph_id, step_id, hit_key, limit.kind, limit.message,
             )
-            await queue.hit(run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail)
+            await queue.hit(
+                run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail,
+                since=since or ul.clock().now(),
+            )
+        finally:
+            queue_since.reset(since_token)
+            ul.runtime_answered.reset(answered_token)
         await ul.save_pause(run, repo, None)
         await queue.done(run_id=run_id, key=key)
         return result

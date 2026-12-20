@@ -21,6 +21,7 @@ import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from app.domain.exceptions import RunOwnershipLostError
@@ -37,10 +38,13 @@ from app.infrastructure.orchestration.usage_limits import (
     UsageLimitPolicy,
     classify_error,
     classify_usage_limit,
+    clock,
     limit_text,
     llm_quota_key,
     mark_runner_limited,
+    once,
     parse_iso,
+    runtime_answered,
     runtime_info,
     runtime_key,
     save_pause,
@@ -188,7 +192,10 @@ def _questions_from_interrupt(exc: BaseException) -> list[str]:
     return questions or ["The agent needs more information to continue."]
 
 
-def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: DynamicConfig, parent_run_id: str):
+def make_job_runner(
+    runner: "YamlGraphRunner", step: dict[str, Any], config: DynamicConfig, parent_run_id: str,
+    on_answered: Callable[[str], Awaitable[None]] | None = None,
+):
     """Execute one job attempt as a child run through execute_agent_step."""
 
     async def run_job(job: Job, attempt: JobAttempt, payload: dict[str, Any], started) -> JobOutcome:
@@ -268,6 +275,9 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
         # recognising a usage limit.
         failure_text = ""
         classified: UsageLimitError | None = None
+        answered_token = runtime_answered.set(
+            once(lambda: on_answered(job.agent_id)) if on_answered is not None else None,  # type: ignore[misc]
+        )
         try:
             result = await execute_agent_step(
                 agent_step,
@@ -303,6 +313,7 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
             failure_text = limit_text(exc)
             outcome = JobOutcome(status="failed", error=exc.reason, output=exc.mapped_result or None)
         except asyncio.CancelledError:
+            runtime_answered.reset(answered_token)
             outcome = JobOutcome(status="failed", error="cancelled")
             await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
             raise
@@ -315,6 +326,7 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
             if classify_usage_limit(failure_text) is None:
                 logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
             outcome = JobOutcome(status="failed", error=str(exc))
+        runtime_answered.reset(answered_token)
         if outcome.status == "failed" and outcome.error != "cancelled" and classified is None:
             outcome = await _with_usage_limit(runner, config, job, outcome, failure_text or outcome.error or "", settings)
         await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
@@ -391,17 +403,23 @@ def _quota_llm_call(call: Any, quota: DynamicQuota, key: str) -> Any:
     queue = quota.queue
 
     async def guarded(system: str, user: str) -> tuple[str, dict[str, int] | None]:
-        await queue.admit(run_id=quota.run_id, key=key, step_id=quota.step_id, fail_on_quota=quota.fail_on_quota)
+        await queue.admit(
+            run_id=quota.run_id, key=key, step_id=quota.step_id, fail_on_quota=quota.fail_on_quota, since=quota.since,
+        )
         try:
             answer = await call(system, user)
         except Exception as exc:
             limit = classify_error(exc)
             if limit is None:
-                await queue.done(run_id=quota.run_id, key=key)
+                # Failed for another reason: not proof the quota is back.
+                await queue.done(run_id=quota.run_id, key=key, answered=False)
                 raise
             logger.info("dynamic step '%s': meta-LLM account %s out of quota: %s", quota.step_id, key, limit.message)
+            if not quota.fail_on_quota and quota.since is None:
+                quota.since = clock().now()
             await queue.hit(
                 run_id=quota.run_id, key=key, step_id=quota.step_id, limit=limit, fail_on_quota=quota.fail_on_quota,
+                since=quota.since,
             )
         await queue.done(run_id=quota.run_id, key=key)
         return answer
@@ -464,14 +482,23 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         if run is not None:
             from app.application.quota_queue import get_quota_queue
 
-            quota = DynamicQuota(get_quota_queue(), run_id, step_id, runner.fail_on_quota)
+            pause = getattr(run, "pause", None)
+            quota = DynamicQuota(
+                get_quota_queue(), run_id, step_id, runner.fail_on_quota,
+                since=pause.since if pause is not None and pause.step_id == step_id else None,
+            )
             llm_call = _quota_llm_call(
                 llm_call, quota, llm_quota_key(config.dispatcher_provider or settings.meta_llm_provider or settings.llm_provider),
             )
 
         hub = hub_for(run_id, step_id)
         hub.configure(
-            job_runner=make_job_runner(runner, step, config, run_id),
+            job_runner=make_job_runner(
+                runner, step, config, run_id,
+                # A job's agent waiting for a human: its runtime answered.
+                on_answered=(lambda agent_id: quota.queue.done(run_id=run_id, key=store.key_of(agent_id)))
+                if quota is not None else None,
+            ),
             on_attempt=store.record_attempt,
             recorded=store.recorded,
             deliver_answer=deliver,
@@ -494,6 +521,11 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         # A fresh pass starts from the mirrored DAG (empty, or kept by a manual
         # retry); a resumed pass ignores the input and continues from the
         # subgraph's own checkpoint.
+        from app.application.concurrency import queue_since
+
+        # Released by the quota queue: its jobs take their places in the
+        # runtimes' concurrency queues by when the run first waited.
+        since_token = queue_since.set(quota.since if quota is not None else None)
         try:
             final = await graph.ainvoke(initial_input(store.load()), {"recursion_limit": RECURSION_LIMIT})
         except GraphBubbleUp:
@@ -508,6 +540,8 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         except BaseException:
             drop_hub(run_id, step_id)
             raise
+        finally:
+            queue_since.reset(since_token)
         drop_hub(run_id, step_id)
         await _let_go_quota(quota, step_id)
         dag = DynamicRunState.model_validate(final["dag"])

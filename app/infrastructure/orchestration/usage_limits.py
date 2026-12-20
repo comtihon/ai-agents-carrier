@@ -35,6 +35,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
@@ -44,6 +46,35 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 UsageLimitKind = Literal["usage_limit", "rate_limited", "credits_exhausted"]
 
 logger = logging.getLogger(__name__)
+
+# Set by the step around its agent call: tells the quota queue the runtime
+# answered (it has quota), before the step is over. Called when the agent stops
+# to wait for a human, so a probe run that waits for an answer does not keep
+# the other runs on its runtime waiting too.
+runtime_answered: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("runtime_answered", default=None)
+
+
+def once(fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+    """*fn*, run at most once."""
+    done = False
+
+    async def call() -> None:
+        nonlocal done
+        if not done:
+            done = True
+            await fn()
+
+    return call
+
+
+async def notify_runtime_answered() -> None:
+    hook = runtime_answered.get()
+    if hook is None:
+        return
+    try:
+        await hook()
+    except Exception:
+        logger.warning("telling the quota queue the runtime answered failed", exc_info=True)
 
 RESUME_NOTE = (
     "Resumed after a usage limit of your runtime; continue where you left off. Check the branch/PR "

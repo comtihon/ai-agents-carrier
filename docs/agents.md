@@ -260,6 +260,12 @@ definition's `acp_agent`, else the runner's default agent) and
 configured value: for a runner key, the runner's cap and `max_concurrency` of
 every agent definition using that runner agent. Nothing configured: no gating.
 
+A step that waits for a human (an ACP agent asking a question mid-turn)
+gives its slot up while it waits and takes it again, queueing FIFO, when the
+answer comes: waiting uses no quota and no compute, so others may use the
+runtime meanwhile. It also tells the [quota queue](workflows.md#usage-limits-and-credits-fail_on_quota)
+the runtime answered, so runs parked on it are released.
+
 Slots are leases in MongoDB (`agent_runtime_leases`, one document per key,
 single-document atomic updates). A holder heartbeats every
 `AGENT_CONCURRENCY_TTL_S / 4`; a slot not refreshed for

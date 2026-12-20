@@ -45,7 +45,8 @@ async def test_list_and_resume_after_credits_were_added(api):
 
     r = await c.post("/quota-locks/resume", json={"key": "llm:anthropic"})
     assert r.status_code == 200, r.text
-    assert resumed == ["r1"] and r.json()["lock"]["active"]["run_id"] == "r1"
+    # Credits added: the quota is back for sure, the whole queue goes.
+    assert resumed == ["r1"] and r.json()["lock"] is None
     assert (await c.post("/quota-locks/resume", json={"key": "agent:nobody"})).status_code == 404
 
 

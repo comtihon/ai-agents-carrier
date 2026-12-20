@@ -297,6 +297,8 @@ async def run_acp_agent(
     """
     step_id = step["id"]
     sink = _ProgressSink(run_repository, run_id, step_id)
+    # Set once the step is over; a human's late answer must then not take the slot.
+    step_over = asyncio.Event()
     chunks: list[str] = []
     turn_text: list[str] = []
     blocked = list(agent_config.get("blocked_commands") or [])
@@ -351,6 +353,45 @@ async def run_acp_agent(
             else:
                 sink.add(f"workspace upload failed: {params.get('error')}")
 
+    async def _take_slot_back() -> bool:
+        """Take the slot again after a question; False if the step ended meanwhile.
+
+        A question handler runs in the connection's own task, not the step's:
+        the step may be over (cancelled, agent gone, connection lost). Then
+        the slot stays free; taking it would leak it, as nothing would release
+        it again. Waiting in the queue stops as soon as the step ends.
+        """
+        over = asyncio.ensure_future(step_over.wait())
+        acq: asyncio.Future | None = None
+        try:
+            while not step_over.is_set():
+                acq = asyncio.ensure_future(slot.acquire())
+                await asyncio.wait({acq, over}, return_when=asyncio.FIRST_COMPLETED)
+                if not acq.done():
+                    acq.cancel()  # the step ended: leave the queue
+                    await asyncio.gather(acq, return_exceptions=True)
+                    break
+                if acq.exception() is None:
+                    if not step_over.is_set():
+                        sink.add("▶ answer received; runtime slot taken again")
+                        return True
+                    break
+                # The turn must not go on unleased: the lease store is the
+                # only way acquire fails, so keep trying until it is back.
+                logger.warning(
+                    "[step '%s'] agent '%s': taking the runtime slot back failed; retrying",
+                    step_id, agent_def.id, exc_info=acq.exception(),
+                )
+                await asyncio.wait({over}, timeout=5)
+            if slot.held:  # got it just as the step ended
+                await slot.release()
+            return False
+        finally:
+            over.cancel()
+            if acq is not None and not acq.done():  # this handler was cancelled: leave the queue
+                acq.cancel()
+                await asyncio.gather(acq, return_exceptions=True)
+
     async def on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             answer = pick_permission_option(params, blocked, reject_kinds)
@@ -362,7 +403,22 @@ async def run_acp_agent(
                 sink.add(f"permission refused: {title[:200]}")
             return answer
         if method == "_carrier/ask":
-            answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
+            from app.infrastructure.orchestration.usage_limits import notify_runtime_answered
+
+            # Waiting for a human uses no quota and no compute: the runtime has
+            # quota (it just answered), and its concurrency slot is free for
+            # others until the answer comes.
+            await notify_runtime_answered()
+            held = slot.held and not step_over.is_set()
+            if held:
+                await slot.release()
+                sink.add("⏸ waiting for an answer; runtime slot released")
+            try:
+                answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
+            finally:
+                # Also when asking failed: the turn goes on, so it needs its slot.
+                if held and not await _take_slot_back():
+                    answer = None
             return {"cancelled": True} if answer is None else {"answer": answer}
         raise AcpError(f"carrier does not implement {method}")
 
@@ -880,6 +936,9 @@ async def run_acp_agent(
                 pass
         raise
     finally:
+        # First, before any await: a question answered from here on must not
+        # take the slot back for a step that is ending.
+        step_over.set()
         try:
             await sink.flush()
             if conn is not None:

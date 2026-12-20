@@ -257,6 +257,7 @@ class FakeRunner:
         self.control = None
         self.task: asyncio.Task | None = None
         self.forget_after_limit = False
+        self.responses: dict[str, asyncio.Future] = {}  # our own requests to carrier (_carrier/ask)
         self.refuse_config_on_load = False
         self.upload_result: dict = {"event": "uploaded", "bytes": 10}
 
@@ -318,6 +319,9 @@ class FakeRunner:
     async def _on_frame(self, cid: str, msg: dict) -> None:
         m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
         if m is None:
+            fut = self.responses.get(str(rid))
+            if fut is not None and not fut.done():
+                fut.set_result(msg.get("result"))
             return
         self.calls.append((m, p))
         reply = lambda result: self.emit(cid, {"jsonrpc": "2.0", "id": rid, "result": result})  # noqa: E731
@@ -341,6 +345,20 @@ class FakeRunner:
         elif m == "session/prompt":
             self.prompts.append(p)
             step = self.script.pop(0) if self.script else "ok"
+            if step == "ask":
+                # Ask carrier a question mid-turn, then finish once it answers
+                # (in a task: this frame loop must keep reading the answer).
+                async def ask_then_finish() -> None:
+                    fut = asyncio.get_running_loop().create_future()
+                    self.responses["ask-1"] = fut
+                    await self.emit(cid, {"jsonrpc": "2.0", "id": "ask-1", "method": "_carrier/ask",
+                                          "params": {"question": "which branch?"}})
+                    self.answer = await fut
+                    await self.emit(cid, _chunk('{"summary": "done"}'))
+                    await reply({"stopReason": "end_turn"})
+
+                asyncio.get_running_loop().create_task(ask_then_finish())
+                return
             if step == "limit":
                 await self.emit(cid, _chunk("half done. "))
                 await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": self.LIMIT_ERROR})
@@ -1024,3 +1042,221 @@ async def test_only_the_owner_turns_auto_update_off(server):
     await server.runners.update_runner("rnr-1", {"visibility": "public"})
     async with server.client("bob") as bob:
         assert (await bob.patch("/rnr-1", json={"proxy_auto_update": False})).status_code == 403
+
+
+async def test_an_agent_waiting_for_a_human_frees_its_runtime(server):
+    """Waiting for an answer: the concurrency slot is free for others and the quota counts as answered."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.orchestration import usage_limits as ul
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    answered: list[bool] = []
+
+    async def on_answered() -> None:
+        answered.append(True)
+
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    token_ctx = ul.runtime_answered.set(on_answered)
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert runs.run.state["_pending_question"]["question"] == "which branch?"
+        assert answered == [True]
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # free while it waits
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # released at the end again
+    finally:
+        ul.runtime_answered.reset(token_ctx)
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_an_answer_after_the_step_ended_does_not_take_the_slot_back(server):
+    """The question handler outlives the step: a late answer must leave the slot free."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert "_pending_question" in runs.run.state
+        step.cancel()  # the run is cancelled while the question waits
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        cb._answers["run-1"] = "main"  # the human answers anyway
+        cb._get_or_create_event("run-1").set()
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # nobody holds it forever
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def _wait_question(runs) -> None:
+    for _ in range(200):
+        if "_pending_question" in runs.run.state:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the agent never asked")
+
+
+async def test_asking_that_fails_still_takes_the_slot_back(server, monkeypatch):
+    """The turn goes on after a failed question, so it must hold its slot again."""
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.steps import acp_executor
+
+    async def broken_ask(*args, **kwargs):
+        raise RuntimeError("the run store is down")
+
+    monkeypatch.setattr(acp_executor, "_ask_human", broken_ask)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    taken: list[int] = []
+    real = leases.try_acquire
+
+    async def counting(key, entry, *args, **kwargs):
+        res = await real(key, entry, *args, **kwargs)
+        if res.acquired:
+            taken.append(len(leases.docs[key]["holders"]))
+        return res
+
+    leases.try_acquire = counting  # type: ignore[method-assign]
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        out = await asyncio.wait_for(_step(), 10)
+        assert out["result"] == '{"summary": "done"}'
+        assert len(taken) == 2  # at the start, and again after the failed question
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_a_handler_queued_for_the_slot_leaves_the_queue_when_the_step_ends(server):
+    """Answered while the runtime is busy, then the run is cancelled: no waiter is left behind."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    key = "runner:rnr-1:codex"
+    try:
+        fast = SimpleNamespace(**vars(SETTINGS), agent_concurrency_poll_s=0.05)
+        step = asyncio.create_task(_step(runs, settings=fast))
+        await _wait_question(runs)
+        # Someone else takes the free slot while the question waits.
+        other = {"id": "other-run", "run_id": "other-run"}
+        assert (await leases.try_acquire(key, other, 1, datetime.now(timezone.utc), 60)).acquired
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        for _ in range(100):
+            if leases.docs[key]["queue"]:
+                break
+            await asyncio.sleep(0.02)
+        assert len(leases.docs[key]["queue"]) == 1  # the handler waits for the slot
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        await asyncio.sleep(0.5)  # many polls: a waiter left behind would be back in the queue
+        assert leases.docs[key]["queue"] == []
+        assert [h["id"] for h in leases.docs[key]["holders"]] == ["other-run"]
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_taking_the_slot_back_retries_while_the_lease_store_fails(server, monkeypatch):
+    """The answer came but the lease store is down for a moment: retry, never go on unleased."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    real_wait = asyncio.wait
+
+    async def quick_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        return await real_wait(fs, timeout=min(timeout, 0.05) if timeout else timeout, return_when=return_when)
+
+    monkeypatch.setattr("app.steps.acp_executor.asyncio.wait", quick_wait)  # no 5 s pause in the test
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    calls = {"n": 0, "failed": 0}
+    real = leases.try_acquire
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2 and not calls["failed"]:  # the first take-back attempt
+            calls["failed"] += 1
+            raise ConnectionError("mongo is down")
+        return await real(*args, **kwargs)
+
+    leases.try_acquire = flaky  # type: ignore[method-assign]
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        await _wait_question(runs)
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert calls["failed"] == 1 and calls["n"] >= 3  # failed once, then took it
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()

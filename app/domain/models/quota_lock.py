@@ -3,9 +3,15 @@
 One :class:`QuotaLock` per runtime key (``agent:<id>``, ``runner:<id>:<agent>``,
 ``pool:<id>``, ``llm:<provider>``) while it is limited or while runs still
 wait in its queue. The lock says until when the runtime is out of quota
-(``locked_until``); ``queue`` holds the parked runs in arrival order;
-``active`` is the one run the queue let through, whose step on the runtime is
-in progress. The next queued run goes only once that step is over.
+(``locked_until``); ``queue`` holds the parked runs in arrival order (by when
+each first waited, so a run that hits the limit again keeps its place).
+
+When the quota is back the whole queue is released at once, first come first
+served; how many run at a time is the runtime's concurrency limit. "Back"
+means: the reset time the runtime gave has passed, the owner said so (credits
+added), or a probe went through. Without a reset time the queue first lets
+one run through (``active``) as that probe; once its step answered, the rest
+follow.
 """
 from __future__ import annotations
 
@@ -46,7 +52,11 @@ class QuotaLock(BaseModel):
     since: datetime | None = None
     # How often a resumed run hit the limit again.
     probes: int = 0
+    # The probe: the one run let through to find out whether the quota is back.
     active: QuotaQueueEntry | None = None
+    # The quota is known to be back (a probe answered, or the owner added
+    # credits): release the whole queue instead of probing.
+    confirmed: bool = False
     queue: list[QuotaQueueEntry] = Field(default_factory=list)
     updated_at: datetime | None = None
 
@@ -71,6 +81,10 @@ class QuotaLock(BaseModel):
     def due(self, now: datetime) -> bool:
         """The queue's head may be resumed now."""
         return self.active is None and bool(self.queue) and not self.limited(now)
+
+    def releases_all(self, now: datetime) -> bool:
+        """The quota is back for sure: everyone queued may go, not just a probe."""
+        return self.due(now) and (self.confirmed or self.resets_at is not None)
 
     def idle(self, now: datetime) -> bool:
         """Nothing left to keep: not limited, no queue, no active run."""
