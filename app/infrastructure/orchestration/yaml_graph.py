@@ -2171,9 +2171,10 @@ class YamlGraphRunner:
             step_prefixes = brain_write_prefixes
             if step.get("brain_write_prefixes") is not None:
                 step_prefixes = self._step_brain_write_prefixes(step, state)
-            try:
+            async def _execute(run_step: dict[str, Any], run_state: dict, run_task: str | None) -> dict:
                 return await execute_agent_step(
-                    self._render_session_options(step, state), state, agent_backend, run_id, callback_base_url,
+                    self._render_session_options(run_step, run_state), run_state, agent_backend, run_id,
+                    callback_base_url,
                     settings=get_settings(),
                     run_repository=self._current_run_repository,
                     pvc_lease_repository=self._pvc_lease_repository,
@@ -2184,8 +2185,11 @@ class YamlGraphRunner:
                     workflow_brain_access=brain_access,
                     workflow_brain_write_prefixes=step_prefixes,
                     workflow_team_id=self.team_id,
-                    task_text=task_text,
+                    task_text=run_task,
                 )
+
+            try:
+                return await self._agent_with_usage_limits(step, state, task_text, agent_backend, _execute)
             except Exception as _step_exc:
                 from app.steps.agent_executor import MetaLLMRejectionError
                 from app.steps.agent_outcome import AgentStepFailed
@@ -2239,6 +2243,107 @@ class YamlGraphRunner:
                     agent_on_start.reset(on_start_token)
 
         return node
+
+    async def _agent_with_usage_limits(
+        self,
+        step: dict[str, Any],
+        state: dict,
+        task_text: str | None,
+        agent_backend: Any,
+        execute: Callable[[dict[str, Any], dict, str | None], Awaitable[dict]],
+    ) -> dict:
+        """Run an agent step; a failure on the runtime's usage limit waits for the reset and runs it again.
+
+        The wait is not a failure and uses up nothing: the step stays running,
+        ``run.pause`` says until when (persisted, so a restarted or taken-over
+        run waits only what is left), and the next run of the agent gets the
+        same task plus a note that it was resumed. A wait past
+        ``USAGE_LIMIT_MAX_WAIT_SECONDS`` is not taken: the step fails, saying so.
+        """
+        from app.core.config import get_settings
+        from app.domain.models.graph_run import RunPause
+        from app.infrastructure.orchestration import usage_limits as ul
+
+        graph_id, step_id = self.id, step["id"]
+        run = self._current_run
+        repo = self._current_run_repository
+        policy = ul.UsageLimitPolicy.from_settings(get_settings())
+
+        async def stopped() -> bool:
+            if repo is None or run is None:
+                return False
+            try:
+                fresh = await repo.get(run.id)
+            except Exception:
+                return False
+            return fresh is not None and fresh.status in ("failed", "cancelled")
+
+        while True:
+            pause = getattr(run, "pause", None) if run is not None else None
+            if pause is not None and (pause.step_id != step_id or pause.job_ids):
+                pause = None
+            run_step, run_state, run_task = step, state, task_text
+            if pause is not None:
+                if pause.resume_at > ul.clock().now():
+                    logger.info(
+                        "[%s] step '%s' paused on a usage limit until %s",
+                        graph_id, step_id, pause.resume_at.isoformat(),
+                    )
+                    if not await ul.wait_until(pause.resume_at, stop=stopped):
+                        await ul.save_pause(run, repo, None)
+                        raise RuntimeError(f"[step '{step_id}'] run stopped while waiting out a usage limit")
+                logger.info("[%s] step '%s' resuming after a usage limit", graph_id, step_id)
+                run_state = {**state, "usage_limit_resume_note": ul.RESUME_NOTE}
+                if step.get("input_mapping"):
+                    run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
+                if task_text is not None:
+                    run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
+            try:
+                result = await execute(run_step, run_state, run_task)
+            except Exception as exc:
+                text = ul.limit_text(exc)
+                if ul.classify_usage_limit(text) is None:
+                    raise
+                info = None
+                agent_id = step.get("agent_id")
+                try:
+                    from app.domain.models.agent_usage import apply_usage
+
+                    agent_def = await agent_backend.get(agent_id) if agent_id else None
+                    if agent_def is not None:
+                        info = await ul.runtime_info(apply_usage(agent_def, step.get("runtime"), None, step.get("runtime_override")))
+                except Exception:
+                    logger.debug("[%s] step '%s': resolving the agent's runtime failed", graph_id, step_id, exc_info=True)
+                now = ul.clock().now()
+                limit = ul.classify_usage_limit(
+                    text, now=now, tz=info.tz if info else None, policy=policy,
+                    backoff_attempt=pause.waits if pause is not None else 0,
+                )
+                if limit is None:
+                    raise
+                since = pause.since if pause is not None else now
+                if ul.too_long(limit, since, policy, now):
+                    await ul.save_pause(run, repo, None)
+                    raise RuntimeError(f"[step '{step_id}'] {ul.over_limit_reason(limit, policy)}") from exc
+                if info is not None:
+                    await ul.mark_runner_limited(info, limit)
+                waits = (pause.waits if pause is not None else 0) + (1 if limit.resets_at is None else 0)
+                new_pause = RunPause(
+                    step_id=step_id, agent_id=agent_id, message=limit.message, resets_at=limit.resets_at,
+                    resume_at=limit.resume_at, since=since, waits=waits,
+                )
+                if run is None:
+                    # Nothing to persist the pause on: wait here, then run again.
+                    await ul.wait_until(limit.resume_at)
+                    continue
+                await ul.save_pause(run, repo, new_pause)
+                logger.info(
+                    "[%s] step '%s': agent '%s' hit a usage limit; paused until %s (%s)",
+                    graph_id, step_id, agent_id, limit.resume_at.isoformat(), limit.message,
+                )
+                continue
+            await ul.save_pause(run, repo, None)
+            return result
 
     def _arm_on_start_publish(self, step: dict[str, Any], state: dict):
         """Set the agent step's start hook (``on_start_publish``) for this node's executor call.

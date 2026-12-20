@@ -244,6 +244,63 @@ Agent steps have no wall-clock limit; bound long work inside the agent's task.
 A failed run can be retried (`POST /api/v1/workflows/runs/{id}/retry`) or
 restarted from a chosen step (`POST /api/v1/workflows/runs/{id}/restart-from-step`).
 
+### Usage limits: pause and resume
+
+Agents on subscription runtimes (Codex on a ChatGPT plan, Claude Code on a
+Claude plan) stop when the plan's window is used up. Such a failure is not the
+agent's fault, so carrier does not fail the step and does not use up a retry:
+it waits for the reset and runs the agent again.
+
+Recognised (in the error text of the attempt, whatever the runtime):
+
+| Message | Read as |
+|---|---|
+| `You’ve hit your usage limit … try again at 4:42 PM.` (Codex) | clock time, next occurrence, in the runtime's time zone |
+| `Claude AI usage limit reached\|1766246400` | unix timestamp |
+| `5-hour limit reached ∙ resets 5pm`, `… resets at 3:00 PM (Europe/Berlin)` | clock time; a zone in parentheses (or `CET`, `UTC+2`) wins |
+| `… resets at 2026-12-20T18:30:00Z`, `try again in 2 hours` | ISO time, relative time |
+| HTTP `429` with `Retry-After: 120` | seconds |
+| `rate limit`, `quota exceeded`, `429` without a time | unknown: back off |
+
+A clock time without a date is the next time it comes round. It is read in the
+agent's `agent_input.timezone` if set, else the time zone of the runner it
+runs on, else `USAGE_LIMIT_DEFAULT_TZ`. Carrier resumes `USAGE_LIMIT_RESUME_MARGIN_SECONDS`
+after the reset. Without a reset time it waits `USAGE_LIMIT_BACKOFF_SECONDS`,
+doubling with each consecutive wait up to `USAGE_LIMIT_BACKOFF_MAX_SECONDS`.
+A wait that would end more than `USAGE_LIMIT_MAX_WAIT_SECONDS` after the limit
+was first hit is not taken: the attempt fails as before, and its error says so.
+Messages that waiting cannot fix (out of credits, spend cap, plan does not
+include it) fail at once.
+
+**Agent steps** (`claude-agent`, `langgraph-agent`): the step stays `running`
+and the run gets a `pause` (`step_id`, `agent_id`, `message`, `resets_at`,
+`resume_at`, `since`). `GET /api/v1/workflows/runs/{id}` shows it as `pause`,
+`pending_reason: "usage_limit"` and `resume_at`, for a "paused until 16:44
+(usage limit)" badge. At `resume_at` the agent gets the same task plus a note:
+it was resumed after a usage limit, should continue where it left off and check
+the branch / PR state first, since an earlier attempt may have pushed. With
+`ignore_errors` the step waits too; only a failure after that is ignored.
+
+**Dynamic steps:** the job goes back to `pending` with `pending_reason:
+"usage_limit"` and `resume_at`, the attempt records the limit
+(`attempts[].usage_limit`), and the DAG logs a `usage_limit` event. The attempt
+is not counted against `max_retries` and the meta-agent is not asked about it;
+it sees the pause in the DAG and may react (for example move the job to
+another agent with `update_job`). Until `resume_at`, no job starts on the same
+agent, or on another agent sharing its quota (the same runner agent or
+runtime pool); jobs on other agents go on. The next attempt runs with reason
+`resume` and the same note. The run's `pause` names the waiting jobs.
+
+**Restarts:** the resume time is stored on the run (`pause`, and the dynamic
+DAG). The waiting replica keeps its lease on the run; if it dies or is
+redeployed, the run takeover sweeper (or startup recovery) resumes the run on
+another replica, which waits only for what is left of the pause and then runs
+the agent. A limit is logged at INFO, not reported as an error.
+
+ACP agents also park inside their own session when the adapter reports a limit
+([ACP usage limits](acp-agents.md#usage-limits)); this is the net under it for
+every runtime.
+
 ## Loops and the loop guard
 
 A route may point back to an earlier step. Each time a step runs, carrier counts

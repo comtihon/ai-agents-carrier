@@ -945,6 +945,22 @@ class Settings(BaseSettings):
     # Retry interval when the agent did not say when its limit resets.
     acp_quota_retry_s: int = Field(default=1800, alias="ACP_QUOTA_RETRY_S")
 
+    # --- Usage limits of any runtime (app.infrastructure.orchestration.usage_limits) ---
+    # An agent step or dynamic job that fails on its runtime's usage limit waits
+    # for the reset and runs again instead of failing (no retry is used up).
+    # Time zone of a reset time given without one ("try again at 4:42 PM"),
+    # when the runner does not report its own.
+    usage_limit_default_tz: str = Field(default="UTC", alias="USAGE_LIMIT_DEFAULT_TZ")
+    # Added to the reset time before the step runs again.
+    usage_limit_resume_margin_seconds: int = Field(default=120, alias="USAGE_LIMIT_RESUME_MARGIN_SECONDS")
+    # First wait when the reset time is unknown; doubles per consecutive wait.
+    usage_limit_backoff_seconds: int = Field(default=900, alias="USAGE_LIMIT_BACKOFF_SECONDS")
+    # Longest single backoff wait.
+    usage_limit_backoff_max_seconds: int = Field(default=14400, alias="USAGE_LIMIT_BACKOFF_MAX_SECONDS")
+    # A wait ending later than this after the limit was first hit is not
+    # taken: the step fails as before, saying why.
+    usage_limit_max_wait_seconds: int = Field(default=93600, alias="USAGE_LIMIT_MAX_WAIT_SECONDS")
+
     # --- Agent runtime concurrency (AgentDefinition.max_concurrency, Runner.agent_concurrency) ---
     # A slot (or queue place) not heartbeated for this long is freed: a crashed
     # replica cannot hold a runtime forever.

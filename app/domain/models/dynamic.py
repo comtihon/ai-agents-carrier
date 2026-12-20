@@ -234,6 +234,9 @@ class JobAttempt(BaseModel):
     error: str | None = None
     # What the agent asked when the attempt ended in needs_input.
     questions: list[str] = Field(default_factory=list)
+    # The attempt stopped on its runtime's usage limit (UsageLimit.to_dict());
+    # such an attempt is not counted against the job's retries.
+    usage_limit: dict[str, Any] | None = None
 
 
 class JobNote(BaseModel):
@@ -268,6 +271,18 @@ class Job(BaseModel):
     pending_reason: str | None = None
     # Answers the next attempt receives as clarification_context.
     pending_answers: dict[str, Any] | None = None
+    # Usage limit (pending_reason "usage_limit"): the next attempt starts at
+    # resume_at, not before. limit_since is when the limit was first hit and
+    # limit_waits the waits without a known reset (backoff), both kept until
+    # an attempt gets past the limit.
+    resume_at: datetime | None = None
+    limit_since: datetime | None = None
+    limit_waits: int = 0
+
+    @field_validator("resume_at", "limit_since")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
     created_by: Literal["dispatcher", "planner", "delegation", "human", "author", "meta"] = "meta"
     # Legacy records (before meta-agent rewinds) — read, never written.
     delegated_by: str | None = None
@@ -364,6 +379,14 @@ class DynamicRunState(BaseModel):
     summary: str | None = None
     error: str | None = None
     usage: dict[str, int] = Field(default_factory=dict)
+    # Agents (and runtimes: "runner:<id>:<agent>", "pool:<id>") out of quota,
+    # until when: no job starts on them before that.
+    limited: dict[str, datetime] = Field(default_factory=dict)
+
+    @field_validator("limited")
+    @classmethod
+    def _limited_utc(cls, value: dict[str, datetime]) -> dict[str, datetime]:
+        return {k: v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v for k, v in value.items()}
     # Legacy counters (before meta-agent rewinds).
     delegations: int = 0
     expanded: bool = False

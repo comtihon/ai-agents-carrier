@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class RoutingEvent(BaseModel):
@@ -22,6 +22,37 @@ class WaitingTransition(BaseModel):
     target: str
     wait_seconds: float
     started_at: datetime
+
+
+class RunPause(BaseModel):
+    """A step (or dynamic jobs) of a running run waits out a runtime's usage limit.
+
+    The run stays ``running`` and owned (its lease is kept by the replica that
+    waits); after a restart or takeover the step reads ``resume_at`` back from
+    here (static steps) or from its DAG (dynamic jobs) and waits only the rest.
+    """
+
+    reason: Literal["usage_limit"] = "usage_limit"
+    step_id: str
+    # Dynamic steps: the jobs waiting (empty for a static agent step).
+    job_ids: list[str] = Field(default_factory=list)
+    agent_id: str | None = None
+    message: str = ""
+    # When the runtime said it resets (None: it did not say; resume_at is a backoff).
+    resets_at: datetime | None = None
+    resume_at: datetime
+    # When the limit was first hit (the max wait counts from here).
+    since: datetime
+    # Consecutive waits without a known reset (the backoff doubles with each).
+    waits: int = 0
+
+    @field_validator("resets_at", "resume_at", "since")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        # MongoDB hands datetimes back naive (in UTC): compare them as UTC.
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 class GraphRun(BaseModel):
@@ -45,6 +76,8 @@ class GraphRun(BaseModel):
     step_inputs: dict[str, Any] = {}    # step_id → state snapshot passed into the node
     step_outputs: dict[str, Any] = {}   # step_id → raw node output dict (captured during streaming)
     waiting_transition: WaitingTransition | None = None
+    # Set while a step waits out a usage limit (see RunPause); None otherwise.
+    pause: RunPause | None = None
     # Routing + node-start journal — used to recover from backend restarts mid-run.
     # Appended on every routing decision and every node execution start so that on
     # resume we know the exact position in the graph and can clear stale sentinels

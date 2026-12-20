@@ -30,6 +30,16 @@ from app.infrastructure.orchestration.dynamic.engine import OUTPUT_FIELDS, Attem
 from app.infrastructure.orchestration.dynamic.graph import build_job_graph, initial_input
 from app.infrastructure.orchestration.dynamic.hub import drop_hub, hub_for
 from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent
+from app.infrastructure.orchestration.usage_limits import (
+    UsageLimitPolicy,
+    classify_usage_limit,
+    limit_text,
+    mark_runner_limited,
+    parse_iso,
+    runtime_info,
+    runtime_key,
+    save_pause,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner
@@ -71,6 +81,36 @@ class _RunStore:
     async def save(self, state: DynamicRunState) -> None:
         async with self._lock:
             await self._write(state.model_dump(mode="json"))
+        await self._mirror_pause(state)
+
+    async def _mirror_pause(self, state: DynamicRunState) -> None:
+        """The run's ``pause``: the step's jobs waiting out a usage limit, if any."""
+        from app.domain.models.graph_run import RunPause
+
+        current = getattr(self.run, "pause", None) if self.run is not None else None
+        waiting = [
+            j for j in state.jobs
+            if j.status == "pending" and j.pending_reason == "usage_limit" and j.resume_at is not None
+        ]
+        if not waiting:
+            if current is not None and current.step_id == self.step_id:
+                await save_pause(self.run, self.repo, None)
+            return
+        first = min(waiting, key=lambda j: j.resume_at)  # type: ignore[arg-type,return-value]
+        info = next((a.usage_limit for a in reversed(first.attempts) if a.usage_limit), None) or {}
+        pause = RunPause(
+            step_id=self.step_id,
+            job_ids=[j.id for j in waiting],
+            agent_id=first.agent_id,
+            message=str(info.get("message") or ""),
+            resets_at=parse_iso(info.get("resets_at")),
+            resume_at=first.resume_at,  # type: ignore[arg-type]
+            since=min((j.limit_since or j.resume_at) for j in waiting),  # type: ignore[type-var]
+            waits=first.limit_waits,
+        )
+        if current is not None and current.model_dump() == pause.model_dump():
+            return
+        await save_pause(self.run, self.repo, pause)
 
     async def record_attempt(self, job_id: str, n: int, child_run_id: str | None, result: AttemptResult | None) -> None:
         """Note an attempt's child run, then its result, on the mirrored DAG."""
@@ -205,6 +245,9 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
 
         outcome: JobOutcome
         result: dict[str, Any] = {}
+        # Everything the failure said (the agent's own words included), for
+        # recognising a usage limit.
+        failure_text = ""
         try:
             result = await execute_agent_step(
                 agent_step,
@@ -234,20 +277,54 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
         except GraphInterrupt as exc:
             outcome = JobOutcome(status="needs_input", questions=_questions_from_interrupt(exc))
         except MetaLLMRejectionError as exc:
+            failure_text = limit_text(exc)
             outcome = JobOutcome(status="failed", error=f"quality gate rejected the output: {exc.reason}", output=exc.mapped_result or None)
         except AgentStepFailed as exc:
+            failure_text = limit_text(exc)
             outcome = JobOutcome(status="failed", error=exc.reason, output=exc.mapped_result or None)
         except asyncio.CancelledError:
             outcome = JobOutcome(status="failed", error="cancelled")
             await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
             raise
         except Exception as exc:
-            logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
+            failure_text = limit_text(exc)
+            if classify_usage_limit(failure_text) is None:
+                logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
             outcome = JobOutcome(status="failed", error=str(exc))
+        if outcome.status == "failed" and outcome.error != "cancelled":
+            outcome = await _with_usage_limit(runner, config, job, outcome, failure_text or outcome.error or "", settings)
         await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
         return outcome
 
     return run_job
+
+
+async def _with_usage_limit(
+    runner: Any, config: DynamicConfig, job: Job, outcome: JobOutcome, text: str, settings: Any,
+) -> JobOutcome:
+    """*outcome* with its usage limit classified in the agent's time zone (and its runner told)."""
+    if classify_usage_limit(text) is None:
+        return outcome
+    from app.domain.models.agent_usage import apply_usage
+
+    info = None
+    try:
+        agent_def = await _agents_for(runner).get(job.agent_id)
+        if agent_def is not None:
+            entry = config.pool_entry(job.agent_id)
+            info = await runtime_info(apply_usage(agent_def, entry.runtime if entry else None, None))
+    except Exception:
+        logger.debug("dynamic job %s: resolving the agent's runtime failed", job.id, exc_info=True)
+    limit = classify_usage_limit(
+        text, tz=info.tz if info else None,
+        policy=UsageLimitPolicy.from_settings(settings), backoff_attempt=job.limit_waits,
+    )
+    if limit is None:
+        return outcome
+    if info is not None:
+        await mark_runner_limited(info, limit)
+    logger.info("dynamic job %s (agent %s): usage limit, can resume at %s", job.id, job.agent_id, limit.resume_at.isoformat())
+    return outcome.model_copy(update={"usage_limit": limit.to_dict()})
 
 
 async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings, cleanup_run_agents, runner) -> None:
@@ -337,6 +414,9 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
             hub=hub,
             persist=store.save,
             stop_check=stopped,
+            # Agents sharing a runner agent or a pool share its usage limit.
+            runtime_keys={aid: key for aid, a in agents.items() if (key := runtime_key(a))},
+            limit_policy=UsageLimitPolicy.from_settings(get_settings()),
         )
         # A fresh pass starts from the mirrored DAG (empty, or kept by a manual
         # retry); a resumed pass ignores the input and continues from the

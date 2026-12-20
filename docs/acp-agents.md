@@ -304,6 +304,12 @@ A runner remembers an agent's limit, so later steps wait before launching it.
 Nothing waits longer than `ACP_QUOTA_MAX_WAIT_S` (default one day) or
 `agent_input.quota_max_wait_s`.
 
+Messages without the adapter's structured signal (Codex's "You’ve hit your
+usage limit … try again at 4:42 PM." without `codex_error_info`, a plain 429)
+are recognised from their text. A limit the step still fails on is caught one
+level up: the agent step or dynamic job waits for the reset and runs again
+([usage limits](workflows.md#usage-limits-pause-and-resume)).
+
 ## Settings
 
 | Variable | Default | Meaning |

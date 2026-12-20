@@ -33,6 +33,7 @@ from app.domain.models.dynamic import DynamicConfig, DynamicRunState
 from app.infrastructure.orchestration.dynamic.engine import JobDag, LostAttempt, parse_event
 from app.infrastructure.orchestration.dynamic.hub import JobHub
 from app.infrastructure.orchestration.dynamic.meta_agent import MetaAgent
+from app.infrastructure.orchestration.usage_limits import UsageLimitPolicy, clock
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,8 @@ def build_job_graph(
     workspace: dict[str, Any] | None = None,
     checkpointer: Any = None,
     wake_seconds: float = WAKE_SECONDS,
+    runtime_keys: dict[str, str] | None = None,
+    limit_policy: UsageLimitPolicy | None = None,
 ):
     """Compile the job graph for one dynamic step.
 
@@ -92,9 +95,15 @@ def build_job_graph(
     interrupt pauses the whole workflow.
     """
 
+    def job_dag(dag_state: DynamicRunState) -> JobDag:
+        return JobDag(
+            config=config, state=dag_state, meta=meta, roster=roster, request=request, run_id=run_id,
+            workspace=workspace, runtime_keys=runtime_keys, limit_policy=limit_policy,
+        )
+
     async def schedule(state: JobGraphState) -> Command:
         dag_state = DynamicRunState.model_validate(state["dag"])
-        dag = JobDag(config=config, state=dag_state, meta=meta, roster=roster, request=request, run_id=run_id, workspace=workspace)
+        dag = job_dag(dag_state)
         events = [parse_event(e) for e in state.get("events") or []]
         stopped = bool(stop_check is not None and await stop_check())
         step = await dag.schedule(events=events, resolution=state.get("resolution"), stopped=stopped)
@@ -126,12 +135,27 @@ def build_job_graph(
                 continue
             done = hub.recorded_result(job_id, n)
             orphans.append(done.model_dump(mode="json") if done is not None else LostAttempt(job_id=job_id, attempt=n).model_dump(mode="json"))
-        if orphans or not running:
+        if orphans:
             return {"events": orphans}
+        # Jobs waiting out a usage limit: wake up when the first may start.
+        # The time is in the DAG (checkpointed, mirrored on the run), so a
+        # restarted or taken-over run waits only what is left of it.
+        wake = job_dag(dag_state).wake_at()
+        if not running and wake is None:
+            return {"events": []}
         while True:
-            events = await hub.next_events(timeout=wake_seconds)
-            if events:
-                return {"events": events}
+            timeout = wake_seconds
+            if wake is not None:
+                remaining = (wake - clock().now()).total_seconds()
+                if remaining <= 0:
+                    return {"events": []}
+                timeout = min(timeout, remaining)
+            if running:
+                events = await hub.next_events(timeout=timeout)
+                if events:
+                    return {"events": events}
+            else:
+                await clock().sleep(timeout)
             if stop_check is not None and await stop_check():
                 return {"events": []}
 

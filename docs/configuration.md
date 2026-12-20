@@ -102,6 +102,11 @@
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |
 | `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest a step stays parked on an agent's usage limit (`agent_input.quota_max_wait_s` per agent) |
 | `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when an agent's limit gives no reset time |
+| `USAGE_LIMIT_DEFAULT_TZ` | `UTC` | Time zone of a reset time given without one ("try again at 4:42 PM") when the runner reports none ([usage limits](workflows.md#usage-limits-pause-and-resume)) |
+| `USAGE_LIMIT_RESUME_MARGIN_SECONDS` | `120` | Added to the reset time before an agent step or dynamic job runs again |
+| `USAGE_LIMIT_BACKOFF_SECONDS` | `900` | First wait when a usage limit gives no reset time; doubles per consecutive wait |
+| `USAGE_LIMIT_BACKOFF_MAX_SECONDS` | `14400` | Longest single backoff wait |
+| `USAGE_LIMIT_MAX_WAIT_SECONDS` | `93600` | A usage-limit wait ending later than this after the limit was first hit is not taken; the step fails, saying why |
 
 ## Error reporting (Sentry SDK)
 

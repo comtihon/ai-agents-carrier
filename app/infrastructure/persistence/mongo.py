@@ -604,6 +604,20 @@ class MongoGraphRunRepository:
             if current is not None:
                 raise StaleRunWriteError(run_id, epoch, current.get("epoch"))
 
+    async def set_pause(self, run_id: str, pause: dict[str, Any] | None, epoch: int | None = None) -> None:
+        """Write (or with None clear) the run's usage-limit pause, nothing else.
+
+        Fenced on *epoch* like ``set_dynamic``.
+        """
+        query: dict[str, Any] = {"_id": run_id}
+        if epoch is not None:
+            query["epoch"] = _epoch_filter(epoch)
+        result = await self._collection.update_one(query, {"$set": {"pause": pause}})
+        if epoch is not None and not result.matched_count:
+            current = await self._collection.find_one({"_id": run_id}, {"epoch": 1})
+            if current is not None:
+                raise StaleRunWriteError(run_id, epoch, current.get("epoch"))
+
     async def list_children(self, parent_run_id: str) -> list[GraphRun]:
         """Dynamic job attempts spawned by *parent_run_id* (summary projection)."""
         cursor = self._collection.find(
