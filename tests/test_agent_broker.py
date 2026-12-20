@@ -144,6 +144,10 @@ async def test_github_app_jwt_is_kms_signed_and_token_cached():
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # The installation's own permissions (requested ones are clipped
+            # to them); this installation does not say.
+            return httpx.Response(404)
         calls.append(request)
         return httpx.Response(201, json={"token": "ghs_installation", "expires_at": "2099-01-01T00:00:00Z"})
 

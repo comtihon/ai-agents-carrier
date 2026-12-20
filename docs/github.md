@@ -311,7 +311,7 @@ GitHub MCP server. Cap what it may do through the broker with the server's
 ```
 
 (Tool names are the GitHub MCP server's; an agent's mcp addon may narrow the
-list further.) Add `"git_read": true` to let the agent clone and fetch the
+list further, see [Agent access levels](#agent-access-levels).) Add `"git_read": true` to let the agent clone and fetch the
 step's `github_repositories` read-only with plain git, so it can search the
 code and run tests locally instead of reading file by file over MCP (see
 *Credential broker* in [Deployment](deployment.md)). The App needs **Issues** read & write for the issue tools; an
@@ -366,6 +366,73 @@ and `comment_body`. On a public repository that is anyone on GitHub.
   request that is reviewed and checked like any other; never let an
   issue-started workflow merge or push to protected branches.
 - Bodies are cut to 8000 characters, titles to 512.
+
+## Agent access levels
+
+With the App connected, every agent that has the GitHub MCP server gets
+carrier's proxy and a grant, and carrier mints the installation token for it.
+What that token and the proxy allow is set per agent, and narrowed further per
+workflow:
+
+| Level | Tools | Token permissions | Clone |
+|---|---|---|---|
+| `full` (or `true`) | the server's `allowed_tools` | everything the App has | yes |
+| `read_write` | the server's `allowed_tools` | contents, pull_requests, issues: write; checks, statuses, actions, metadata: read | yes |
+| `read_only` | `get_*`, `list_*`, `search_*`, `*_read` | contents, pull_requests, issues, checks, statuses, actions, metadata: read | yes |
+| `issues` | issue tools only (`get_issue*`, `list_issue*`, `search_issues`, `add_issue_comment`, `create_issue`, `update_issue`, `get_me`) | issues: write, metadata: read | no |
+| `custom` | your globs | your map | your choice |
+
+The token permissions are enforced by GitHub: an agent on `read_only` cannot
+push or comment even through a tool the globs let through. A permission the
+App does not have is dropped when the token is minted (carrier reads the
+installation's permissions), so a preset never asks for more than the App was
+given.
+
+A QA agent that may read code, pull requests and CI results but change
+nothing:
+
+```json
+{"type": "mcp", "servers": {"github": {
+  "preset": "read_only",
+  "tools": ["get_*", "list_*", "search_*", "*_read"],
+  "permissions": {"contents": "read", "pull_requests": "read", "issues": "read",
+                  "checks": "read", "statuses": "read", "actions": "read", "metadata": "read"},
+  "git_read": true}}}
+```
+
+An issue-triage agent (labels and comments, no code):
+
+```json
+{"type": "mcp", "servers": {"github": {"preset": "issues",
+  "tools": ["get_issue*", "list_issue*", "search_issues", "add_issue_comment",
+            "create_issue", "update_issue", "get_me"],
+  "permissions": {"issues": "write", "metadata": "read"}, "git_read": false}}}
+```
+
+A workflow narrows further with `mcp_access` on an agent step, on a `dynamic`
+step (all jobs) or on an `agent_pool` entry (that agent's jobs); `null` takes
+the server away:
+
+```yaml
+- id: fix
+  type: dynamic
+  github_repositories: [acme/api]
+  mcp_access:
+    github: {permissions: {contents: write, pull_requests: write, metadata: read}}
+  agent_pool:
+    - agent_id: coder
+    - agent_id: qa
+      mcp_access:
+        github: {preset: read_only, tools: ["get_*", "list_*", "search_*"],
+                 permissions: {contents: read, pull_requests: read, metadata: read}}
+```
+
+`GET /api/v1/integrations/mcp/access-presets` returns, per MCP server, its
+`auth`, `allowed_tools` ceiling, whether it is brokered and the presets above
+(for `github_app` servers), plus `github_app_permissions` — the installation's
+permissions when GitHub can be asked (`source: installation`), else a static
+list of names (`source: static`). The rules are in
+[Add-ons → Access levels](add-ons.md#access-levels).
 
 ## Settings
 

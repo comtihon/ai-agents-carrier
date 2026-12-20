@@ -308,7 +308,10 @@ async def git_credentials(send, *, intg: McpIntegrationConfig, grant: AgentGrant
     * the caller proved it is the agent the grant is bound to (runner device
       key proof or pod token); a bare grant is never enough;
     * the server is a GitHub App server with ``git_read`` on;
-    * the grant names the repositories (the step's ``github_repositories``).
+    * the grant names the repositories (the step's ``github_repositories``);
+    * the grant's access level allows it (``mcp_opts[server]`` has no
+      ``git_read: false`` and, if it narrows ``permissions``, keeps
+      ``contents`` readable).
 
     The token is ``contents: read`` on exactly those repositories, whatever the
     caller asks for. The body is git credential helper output.
@@ -325,7 +328,16 @@ async def git_credentials(send, *, intg: McpIntegrationConfig, grant: AgentGrant
         _audit("denied: git_read off")
         await _deny(send, 404, "Not found")
         return
-    repositories = [str(r) for r in ((grant.mcp_opts.get(intg.name) or {}).get("repositories") or []) if str(r)]
+    opts = grant.mcp_opts.get(intg.name) or {}
+    permissions = opts.get("permissions")
+    if opts.get("git_read") is False or (
+        isinstance(permissions, dict) and permissions.get("contents") not in ("read", "write")
+    ):
+        # The agent's access level (or the step's) withholds clone access.
+        _audit("denied: git_read not granted")
+        await _deny(send, 403, "Read-only git access is not granted to this agent")
+        return
+    repositories = [str(r) for r in (opts.get("repositories") or []) if str(r)]
     if not repositories:
         _audit("denied: no repositories")
         await _deny(send, 403, "This step lists no github_repositories")

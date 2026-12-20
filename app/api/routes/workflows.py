@@ -801,7 +801,12 @@ def _guard_dynamic(steps: object) -> None:
 
     from app.infrastructure.orchestration.pubsub_publish import validate_pubsub_publish_steps
 
-    errors = validate_dynamic_steps(steps) + validate_pubsub_publish_steps(steps)
+    from app.domain.models.mcp_access import validate_mcp_access_steps
+
+    errors = (
+        validate_dynamic_steps(steps) + validate_pubsub_publish_steps(steps)
+        + validate_mcp_access_steps(steps)
+    )
     if errors:
         raise HTTPException(status_code=422, detail="; ".join(errors))
 

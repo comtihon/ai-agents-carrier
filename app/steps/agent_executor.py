@@ -306,10 +306,22 @@ def _build_agent_config(
         enabled_mcp = agent_def.mcp_addon.enabled_servers()
     mcp_servers: list[dict[str, Any]] = []
     from app.application.agent_broker import broker_active, llm_broker_env, proxy_entry
+    from app.domain.models.mcp_access import effective_access
 
     use_broker = broker_active(settings)
     broker_mcp: dict[str, list[str]] = {}
+    broker_mcp_layers: dict[str, list[list[str]]] = {}
     broker_mcp_opts: dict[str, dict[str, Any]] = {}
+    # Workflow-side narrowing (static step ``mcp_access``; a dynamic job's
+    # step-level and pool-entry limits): can only restrict.
+    use_limits = _use_mcp_limits(step, agent_def.id)
+    for limits in use_limits:
+        for server in limits:
+            if server not in enabled_mcp:
+                logger.info(
+                    "agent '%s': mcp_access names server '%s' the agent does not have — no effect",
+                    agent_def.id, server,
+                )
     for intg in raw_integrations:
         if intg.name in (DATASOURCES_MCP_NAME, BRAIN_MCP_NAME):
             # Granted only by datasource addons / brain_access, below — never
@@ -317,6 +329,16 @@ def _build_agent_config(
             continue
         if intg.name not in enabled_mcp:
             continue
+        # Agent addon level (absent for a plain ``true``), then the workflow's.
+        addon_level = agent_def.mcp_addon.access_for(intg.name) if agent_def.mcp_addon else None
+        access = effective_access(
+            ([addon_level] if addon_level is not None else [])
+            + [limits[intg.name] for limits in use_limits if intg.name in limits]
+        )
+        if not access.granted:
+            logger.info("agent '%s': MCP server '%s' withheld (%s)", agent_def.id, intg.name, access.reason)
+            continue
+        narrows = bool(access.tool_layers) or access.permissions is not None
         if intg.brokered():
             if not use_broker:
                 if intg.auth == "github_app" or intg.broker == "proxy":
@@ -331,16 +353,37 @@ def _build_agent_config(
                 repos = (step or {}).get("github_repositories")
                 has_repos = intg.auth == "github_app" and isinstance(repos, list) and bool(repos)
                 # Read-only git clone credentials only for the step's listed
-                # repositories: never installation-wide.
-                git_read = intg.git_read_enabled() and has_repos
+                # repositories: never installation-wide; and only if every
+                # access layer allows them.
+                git_read = intg.git_read_enabled() and has_repos and access.git_read
                 mcp_servers.append(proxy_entry(intg, git_credentials=git_read))
                 broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
+                if access.tool_layers:
+                    broker_mcp_layers[intg.name] = [list(t) for t in access.tool_layers]
+                opts: dict[str, Any] = {}
                 if has_repos:
-                    broker_mcp_opts[intg.name] = {"repositories": [str(r) for r in repos]}
+                    opts["repositories"] = [str(r) for r in repos]
+                if intg.auth == "github_app" and access.permissions is not None:
+                    # The installation token is minted with exactly these:
+                    # GitHub itself refuses anything beyond them.
+                    opts["permissions"] = dict(access.permissions)
+                if intg.git_read_enabled() and has_repos and not access.git_read:
+                    opts["git_read"] = False
+                if opts:
+                    broker_mcp_opts[intg.name] = opts
                 if git_read:
                     git_hint = _git_read_prompt([str(r) for r in repos])
                     system_prompt = f"{system_prompt}\n\n{git_hint}" if system_prompt else git_hint
                 continue
+        if narrows:
+            # A direct server cannot be narrowed (carrier never sees its
+            # calls): fail closed rather than hand over the full server.
+            logger.warning(
+                "agent '%s': MCP server '%s' has a narrowed access level but is not "
+                "brokered, so it cannot be enforced — withheld",
+                agent_def.id, intg.name,
+            )
+            continue
         entry: dict[str, Any] = {"name": intg.name, "transport": intg.transport, "env": intg.env}
         if intg.transport == "stdio":
             cmd = [intg.command] if intg.command else []
@@ -601,7 +644,35 @@ def _build_agent_config(
         from app.application.agent_broker import BROKER_KEY
 
         result[BROKER_KEY] = {"mcp": broker_mcp, "mcp_opts": broker_mcp_opts, "llm": broker_llm}
+        if broker_mcp_layers:
+            result[BROKER_KEY]["mcp_layers"] = broker_mcp_layers
     return result
+
+
+def _use_mcp_limits(step: dict[str, Any] | None, agent_id: str) -> list[dict[str, Any]]:
+    """The workflow's MCP access limits for this use, outermost first.
+
+    ``mcp_access`` on a static agent step; a dynamic job carries its step's
+    and its pool entry's as ``_mcp_access_layers``. Validated on save; a limit
+    that no longer parses denies every server it names (fail closed).
+    """
+    from pydantic import ValidationError
+
+    from app.domain.models.mcp_access import parse_mcp_access
+
+    raw: list[Any] = []
+    if step:
+        if step.get("mcp_access"):
+            raw.append(step["mcp_access"])
+        raw.extend(m for m in (step.get("_mcp_access_layers") or []) if m)
+    out: list[dict[str, Any]] = []
+    for value in raw:
+        try:
+            out.append(parse_mcp_access(value))
+        except ValidationError:
+            logger.warning("agent '%s': invalid mcp_access on the step — the servers it names are withheld", agent_id)
+            out.append({str(k): None for k in (value if isinstance(value, dict) else {})})
+    return out
 
 
 def _git_read_prompt(repositories: list[str]) -> str:

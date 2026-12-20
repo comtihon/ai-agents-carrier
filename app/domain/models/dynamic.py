@@ -27,6 +27,8 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
+from app.domain.models.mcp_access import McpAccessLimit
+
 JobCategory = Literal["planning", "execution", "validation", "integration"]
 JOB_CATEGORIES: tuple[JobCategory, ...] = ("planning", "execution", "validation", "integration")
 
@@ -63,6 +65,9 @@ class PoolAgent(BaseModel):
     # here (app.domain.models.agent_usage): omitted = the agent's own.
     runtime: dict[str, Any] | None = None
     addons: list[dict[str, Any]] = Field(default_factory=list)
+    # Narrows this agent's MCP servers for its jobs here, on top of the step's
+    # ``mcp_access`` (app.domain.models.mcp_access). ``null`` denies a server.
+    mcp_access: dict[str, McpAccessLimit | None] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _usage(self) -> "PoolAgent":
@@ -168,6 +173,9 @@ class DynamicConfig(BaseModel):
     # as a regular step's ``github_repositories``: they scope the jobs' GitHub
     # App tokens (brokered GitHub MCP) and their read-only git credentials.
     github_repositories: list[str] = Field(default_factory=list)
+    # Narrows every job's MCP servers (app.domain.models.mcp_access): can only
+    # restrict what the agent's own addon grants. ``null`` denies a server.
+    mcp_access: dict[str, McpAccessLimit | None] = Field(default_factory=dict)
     # Where the final summary lands in workflow state.
     output_key: str | None = None
 

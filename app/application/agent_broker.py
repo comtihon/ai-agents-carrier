@@ -111,7 +111,8 @@ async def materialize_grant(
 
     grant = AgentGrant(
         run_id=run_id or "", scope=scope or "", agent_id=agent_id, workflow_id=workflow_id or "",
-        mcp=spec.get("mcp") or {}, mcp_opts=spec.get("mcp_opts") or {}, llm=spec.get("llm") or {},
+        mcp=spec.get("mcp") or {}, mcp_layers=spec.get("mcp_layers") or {},
+        mcp_opts=spec.get("mcp_opts") or {}, llm=spec.get("llm") or {},
         cnf=cnf or {},
     )
     try:
