@@ -10,7 +10,7 @@ import logging
 from unittest.mock import MagicMock
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from app.api.mcp.brain_server import (
     build_brain_mcp,
@@ -370,7 +370,7 @@ class TestManagementTools:
 
         mcp = build_management_mcp()
         _register(mcp, _MgmtContainer())
-        schemas = {t.name: t.inputSchema for t in await mcp.list_tools()}
+        schemas = {t.name: t.input_schema for t in await mcp.list_tools()}
         assert "brain_write_prefixes" in schemas["create_workflow"]["properties"]
         assert "brain_write_prefixes" in schemas["update_workflow"]["properties"]
 

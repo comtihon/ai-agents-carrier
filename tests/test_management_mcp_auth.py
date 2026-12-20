@@ -24,15 +24,7 @@ from app.infrastructure.auth.auth_service import AuthError, AuthService
 
 @pytest.fixture(autouse=True)
 def _reset_management_mcp():
-    """Drop the process-wide management MCP singleton around every test.
-
-    ``get_management_mcp`` memoizes and ``allowed_hosts`` only applies on the
-    building call, so any earlier ``create_app()`` — in this file or any other —
-    would otherwise freeze this file's server with whatever
-    MANAGEMENT_MCP_ALLOWED_HOSTS the ambient environment happened to hold.
-    Rebuilding per test makes the allow-list pins below actually take effect and
-    keeps the file order-independent.
-    """
+    """Keep process-wide tool registration and the app lifespan isolated."""
     from app.api.mcp import management_server
 
     management_server._mcp = None
@@ -235,7 +227,7 @@ async def test_create_app_omits_management_when_disabled(monkeypatch):
 # This test exercises the mounted scope, so a dispatcher that compares against
 # the wrong path field turns every /mcp/* request into a 404 and fails here.
 #
-# ``Host: localhost:8000`` is required — FastMCP's DNS-rebinding guard only
+# ``Host: localhost:8000`` is required — MCPServer's DNS-rebinding guard only
 # accepts a host:port form from its allow list.
 # ---------------------------------------------------------------------------
 
@@ -289,7 +281,7 @@ async def test_mounted_mcp_endpoints_answer_the_real_handshake(monkeypatch):
     register_management_tools(get_management_mcp(), lambda: MagicMock())
 
     async with AsyncExitStack() as stack:
-        # Both FastMCP apps need a live session manager, which create_app's
+        # Both MCPServer apps need a live session manager, which create_app's
         # lifespan starts; entered directly here so the test needs no Mongo.
         await stack.enter_async_context(get_datasources_mcp().session_manager.run())
         await stack.enter_async_context(get_management_mcp().session_manager.run())
@@ -380,14 +372,17 @@ async def test_non_http_scopes_never_reach_the_inner_app():
 
 
 # ---------------------------------------------------------------------------
-# DNS-rebinding allow list (FastMCP returns 421 for a host it was not told about)
+# DNS-rebinding allow list (MCPServer returns 421 for a host it was not told about)
 # ---------------------------------------------------------------------------
 
 async def test_configured_allowed_hosts_admit_a_real_hostname():
-    from app.api.mcp.management_server import build_management_mcp
+    from app.api.mcp.management_server import _transport_security, build_management_mcp
 
-    mcp = build_management_mcp(["carrier.example.com"])
-    inner = mcp.streamable_http_app()  # also creates the session manager
+    mcp = build_management_mcp()
+    inner = mcp.streamable_http_app(
+        streamable_http_path="/management", stateless_http=True,
+        transport_security=_transport_security(["carrier.example.com"]),
+    )
     async with mcp.session_manager.run():
         async with AsyncClient(
             transport=ASGITransport(app=inner),
@@ -404,10 +399,13 @@ async def test_configured_allowed_hosts_admit_a_real_hostname():
 
 
 async def test_default_allowed_hosts_keep_local_dev_working():
-    from app.api.mcp.management_server import build_management_mcp
+    from app.api.mcp.management_server import _transport_security, build_management_mcp
 
     mcp = build_management_mcp()
-    inner = mcp.streamable_http_app()  # also creates the session manager
+    inner = mcp.streamable_http_app(
+        streamable_http_path="/management", stateless_http=True,
+        transport_security=_transport_security(),
+    )
     async with mcp.session_manager.run():
         for host in ("localhost", "localhost:8000", "127.0.0.1:8000"):
             async with AsyncClient(

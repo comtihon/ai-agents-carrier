@@ -289,6 +289,8 @@ loopback while agents are handed `AGENT_CALLBACK_URL` (or `BASE_URL`) +
 the bridge with `MCP_DATASOURCES_ENABLED=false`, or declare an entry named
 `datasources` to override its addressing.
 
+**HTTP request size.** Carrier's MCP endpoints accept request bodies up to 4 MiB.
+
 **Audit log.** Every tool call on `/mcp/management` and `/mcp/datasources` logs one
 line on the `app.audit.mcp` logger: `mcp_audit {"server", "tool", "caller", "outcome",
 "duration_ms", "arg_keys", ...}`. `caller` is `user` (with `user_id`, `email`), `grant`

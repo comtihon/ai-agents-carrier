@@ -36,6 +36,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+import httpx2
 
 logger = logging.getLogger(__name__)
 
@@ -170,8 +171,8 @@ class GitHubAppTokenProvider:
         self._cache.pop(self._key(repositories, permissions), None)
 
 
-class GitHubAppAuth(httpx.Auth):
-    """httpx auth that sends a current installation token on every request.
+class GitHubAppAuth(httpx2.Auth):
+    """httpx2 auth that sends a current installation token on every request.
 
     The provider caches the token until five minutes before it expires, so a
     long-lived client never sends a stale one. A 401 drops the cached token and
@@ -198,10 +199,10 @@ class GitHubAppAuth(httpx.Auth):
             repositories=self._repositories, permissions=self._permissions,
         )
 
-    def sync_auth_flow(self, request: httpx.Request):  # pragma: no cover - async clients only
+    def sync_auth_flow(self, request: httpx2.Request):  # pragma: no cover - async clients only
         raise RuntimeError("GitHubAppAuth supports async clients only")
 
-    async def async_auth_flow(self, request: httpx.Request):
+    async def async_auth_flow(self, request: httpx2.Request):
         request.headers["Authorization"] = f"Bearer {await self._token()}"
         response = yield request
         if response.status_code == 401:

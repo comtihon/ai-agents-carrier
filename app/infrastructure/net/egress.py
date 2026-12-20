@@ -38,6 +38,7 @@ import socket
 from typing import Any, Iterable
 
 import httpx
+import httpx2
 
 METADATA_HOSTNAMES = frozenset({
     "metadata",
@@ -155,7 +156,7 @@ async def _resolve(host: str, port: int) -> list[ipaddress._BaseAddress]:
     return out
 
 
-async def resolve_checked(url: httpx.URL, allowed_internal: Iterable[str]) -> ipaddress._BaseAddress:
+async def resolve_checked(url: httpx.URL | httpx2.URL, allowed_internal: Iterable[str]) -> ipaddress._BaseAddress:
     """Validate *url* and return the address the request must connect to."""
     _check_scheme(url.scheme)
     host = url.host
@@ -180,6 +181,23 @@ def _settings_allowed_internal() -> list[str]:
     return list(get_settings().egress_allowed_internal_hosts or [])
 
 
+async def _pin_request(
+    request: httpx.Request | httpx2.Request, allowed_internal: Iterable[str],
+) -> None:
+    url = request.url
+    ip = await resolve_checked(url, allowed_internal)
+    host = url.host
+    if _norm_host(host) != str(ip):
+        # Pin the connection to the address that passed the check. Host
+        # header was set from the original URL when the request was built;
+        # SNI (and certificate verification) keep using the name.
+        request.url = url.copy_with(host=str(ip))
+        if "host" not in request.headers:
+            request.headers["Host"] = url.netloc.decode("ascii")
+        if url.scheme == "https":
+            request.extensions = {**request.extensions, "sni_hostname": host}
+
+
 class GuardedTransport(httpx.AsyncBaseTransport):
     """An httpx transport that applies the egress policy to every request."""
 
@@ -196,19 +214,32 @@ class GuardedTransport(httpx.AsyncBaseTransport):
         return self._allowed if self._allowed is not None else _settings_allowed_internal()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        url = request.url
-        ip = await resolve_checked(url, self._allowed_internal())
-        host = url.host
-        if _norm_host(host) != str(ip):
-            # Pin the connection to the address that passed the check. Host
-            # header was set from the original URL when the request was built;
-            # SNI (and certificate verification) keep using the name.
-            request.url = url.copy_with(host=str(ip))
-            if "host" not in request.headers:
-                request.headers["Host"] = url.netloc.decode("ascii")
-            if url.scheme == "https":
-                request.extensions = {**request.extensions, "sni_hostname": host}
+        await _pin_request(request, self._allowed_internal())
         return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class GuardedMcpTransport(httpx2.AsyncBaseTransport):
+    """Apply the same egress policy to the MCP SDK's HTTP transport."""
+
+    def __init__(
+        self, allowed_internal: Iterable[str], inner: httpx2.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._allowed_internal = tuple(allowed_internal)
+        self._inner = inner if inner is not None else httpx2.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        url, extensions = request.url, request.extensions
+        try:
+            await _pin_request(request, self._allowed_internal)
+            return await self._inner.handle_async_request(request)
+        except httpx.ConnectError as exc:
+            raise httpx2.ConnectError(str(exc), request=request) from exc
+        finally:
+            # Redirect resolution and origin checks use the logical URL.
+            request.url, request.extensions = url, extensions
 
     async def aclose(self) -> None:
         await self._inner.aclose()

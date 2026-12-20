@@ -20,7 +20,6 @@ dependencies = [
   "httpx<1.0.0,>=0.27.2",
   # ACP agents (acp-web-proxy) are driven over a WebSocket; websockets.asyncio API
   "websockets>=13.0,<16.0",
-  "langchain-mcp-adapters>=0.2.2,<1.0.0",
   "langchain-anthropic>=1.0.0,<2.0.0",
   "langchain-openai>=1.0.0,<2.0.0",
   "pyjwt[crypto]>=2.12.1,<3.0.0",
@@ -39,8 +38,9 @@ dependencies = [
   "google-cloud-storage>=2.18,<3.0",
   "google-cloud-pubsub>=2.23,<3.0",
   "google-cloud-bigquery>=3.25,<4.0",
-  # FastMCP server for /mcp/datasources
-  "mcp>=1.9.0,<3.0.0",
+  # MCP servers and clients, including the SDK's HTTP transport
+  "mcp>=2.3.0,<3.0.0",
+  "httpx2>=2.10.0,<3.0.0",
   # JMESPath response mapping in data source operations
   "jmespath>=1.0.1,<2.0.0",
   # Multipart form parsing for specification file uploads

@@ -1,4 +1,4 @@
-"""FastMCP server exposing every data source operation as an MCP tool.
+"""MCPServer server exposing every data source operation as an MCP tool.
 
 The server is mounted by ``app.api.app`` and is the single access path for
 data sources: agents reach it through the ``datasources`` MCP integration, and
@@ -38,12 +38,13 @@ from collections.abc import Callable
 from contextvars import ContextVar, Token
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult, Tool
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
-from app.api.mcp.audit import AuditedFastMCP
+from app.api.mcp.audit import AuditedMCPServer
 from app.domain.models.datastream import as_data_ref
 from app.domain.models.data_source_definition import (
     OperationDefinition,
@@ -79,7 +80,7 @@ _GRANT: ContextVar[DatasourceGrant | None] = ContextVar(
     "datasource_grant", default=None
 )
 
-_mcp: FastMCP | None = None
+_mcp: MCPServer | None = None
 _rebuild_lock = asyncio.Lock()
 
 
@@ -116,18 +117,12 @@ def grant_tool_names(grant: DatasourceGrant) -> frozenset[str]:
     )
 
 
-class ScopedDatasourcesMCP(AuditedFastMCP):
-    """FastMCP that answers only for the operations the caller was granted.
-
-    ``FastMCP._setup_handlers`` registers ``self.list_tools`` / ``self.call_tool``
-    as bound methods, so overriding them here is enough to gate every protocol
-    request without touching the tool manager or re-registering per caller.
-    """
+class ScopedDatasourcesMCP(AuditedMCPServer):
+    """Expose only the tool operations the caller was granted."""
 
     audit_server = "datasources"
 
-
-    async def list_tools(self):  # type: ignore[override]
+    async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
         grant = _GRANT.get()
         if grant is None:
@@ -135,7 +130,9 @@ class ScopedDatasourcesMCP(AuditedFastMCP):
         allowed = grant_tool_names(grant)
         return [tool for tool in tools if tool.name in allowed]
 
-    async def dispatch_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+    async def dispatch_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
         grant = _GRANT.get()
         if grant is not None and name not in grant_tool_names(grant):
             # Refuse before the handler runs, so nothing resolves a data source
@@ -147,12 +144,12 @@ class ScopedDatasourcesMCP(AuditedFastMCP):
                 grant.run_id, grant.agent_id, name,
             )
             raise ToolError(f"Operation not granted: {name}")
-        return await super().dispatch_tool(name, arguments)
+        return await super().dispatch_tool(name, arguments, context)
 
 
-# Host header values FastMCP's DNS-rebinding guard accepts without being told.
+# Host header values MCPServer's DNS-rebinding guard accepts without being told.
 # Mirrors app.api.mcp.management_server.DEFAULT_ALLOWED_HOSTS: the backend's own
-# loopback MCP client, in both bare and with-port forms.  FastMCP's own default
+# loopback MCP client, in both bare and with-port forms.  MCPServer's own default
 # accepts only the with-port forms, which is why a spawned agent dialling this
 # mount under a real hostname needs the deployment's address added — see
 # Settings.datasources_mcp_allowed_hosts.
@@ -184,19 +181,15 @@ def _transport_security(
     return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
 
 
-def build_datasources_mcp(
-    allowed_hosts: list[str] | None = None,
-) -> ScopedDatasourcesMCP:
-    """Create the (stateless) FastMCP server instance for data sources."""
+def build_datasources_mcp() -> ScopedDatasourcesMCP:
+    """Create the (stateless) MCPServer server instance for data sources."""
     return ScopedDatasourcesMCP(
         "datasources",
         instructions=(
             "Query configured data sources. Each tool wraps one operation of "
             "one data source; upstream dependencies are resolved automatically."
         ),
-        stateless_http=True,
-        streamable_http_path=STREAMABLE_HTTP_PATH,
-        transport_security=_transport_security(allowed_hosts),
+        subscriptions=False,
     )
 
 
@@ -204,9 +197,7 @@ def get_datasources_mcp() -> ScopedDatasourcesMCP:
     """Return the process-wide data sources MCP server, building it on demand."""
     global _mcp
     if _mcp is None:
-        from app.core.config import get_settings
-
-        _mcp = build_datasources_mcp(get_settings().datasources_mcp_allowed_hosts())
+        _mcp = build_datasources_mcp()
     return _mcp
 
 
@@ -386,7 +377,7 @@ def _make_handler(
     original_names: dict[str, str] = {}  # safe Python name -> declared name
 
     async def handler(**kwargs: Any) -> Any:
-        # FastMCP passes aliased params under their declared name already;
+        # MCPServer passes aliased params under their declared name already;
         # map any safe Python name back so the executor always sees the
         # operation's declared param names.
         kwargs = {original_names.get(k, k): v for k, v in kwargs.items()}
@@ -444,11 +435,11 @@ def _make_handler(
     # ``from``/``class``/``import``, a leading underscore or digit, a dash)
     # gets a safe Python name and keeps its declared name as the pydantic
     # alias: the tool's inputSchema and the caller still use the declared
-    # name, and FastMCP hands the handler its arguments keyed by alias.
+    # name, and MCPServer hands the handler its arguments keyed by alias.
     py_names = _python_param_names([spec.name for spec in params])
 
     # A declared description travels as Annotated[..., Field(description=...)]
-    # so FastMCP's schema builder puts it in the tool's inputSchema — without
+    # so MCPServer's schema builder puts it in the tool's inputSchema — without
     # it a param is a bare name and the model has to guess what "range" means.
     annotations: dict[str, Any] = {}
     for spec in params:
@@ -479,7 +470,7 @@ def _make_handler(
 
 
 async def rebuild_datasource_tools(
-    mcp: FastMCP,
+    mcp: MCPServer,
     backend: Any,
     container_getter: Callable[[], Any],
 ) -> None:
@@ -491,7 +482,9 @@ async def rebuild_datasource_tools(
         # triggered by another CRUD change can't race this one and clear a
         # tool set built from stale/mixed definitions.
         definitions = await backend.list()
-        mcp._tool_manager._tools.clear()
+        # Use the full registry even when the caller has a scoped grant.
+        for tool in await MCPServer.list_tools(mcp):
+            mcp.remove_tool(tool.name)
         count = 0
         seen_names: dict[str, str] = {}  # tool name -> "source_id.operation"
         for defn in definitions:

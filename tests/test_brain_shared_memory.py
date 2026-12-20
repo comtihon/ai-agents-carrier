@@ -21,7 +21,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from app.api.app import _BrainAuthWrapper
 from app.api.mcp.brain_server import (
@@ -357,7 +358,7 @@ class TestBrainTools:
             "content_origin": "inferred",
         }
         tool = next(t for t in await mcp.list_tools() if t.name == "brain_remember")
-        assert "provenance" not in tool.inputSchema["properties"]
+        assert "provenance" not in tool.input_schema["properties"]
 
     async def test_upstream_error_becomes_tool_error(self, brain):
         mcp, client = brain
@@ -379,7 +380,7 @@ class TestGbrainClient:
         class _Session:
             async def call_tool(self, name, args):
                 seen.update(name=name, args=args)
-                return MagicMock(isError=False, content=[MagicMock(type="text", text='{"a": 1}')])
+                return CallToolResult(content=[TextContent(type="text", text='{"a": 1}')])
 
         async def _with_session(fn):
             return await fn(_Session())
@@ -389,12 +390,59 @@ class TestGbrainClient:
         assert result == {"a": 1}
         assert seen == {"name": "gbrain_recall", "args": {"entity": "x"}}
 
+    async def test_guarded_transport_supports_repeated_mcp_connections(self, monkeypatch):
+        import ipaddress
+
+        import httpx2
+        from mcp.server import MCPServer
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        from app.infrastructure.net import egress
+
+        server = MCPServer("test-brain")
+
+        @server.tool()
+        async def gbrain_search(query: str) -> dict[str, str]:
+            return {"query": query}
+
+        seen: list[tuple[str, int]] = []
+
+        async def resolve(host: str, port: int):
+            seen.append((host, port))
+            return [ipaddress.ip_address("93.184.215.14")]
+
+        monkeypatch.setattr(egress, "_resolve", resolve)
+        inner = server.streamable_http_app(
+            stateless_http=True, json_response=True,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["brain.example.test"],
+            ),
+        )
+
+        async def app(scope, receive, send):
+            assert scope["server"][0] == "93.184.215.14"
+            assert dict(scope["headers"])[b"authorization"] == b"Bearer sk-unit-test-brain"
+            await inner(scope, receive, send)
+
+        client = GbrainClient(
+            "https://brain.example.test/mcp", "sk-unit-test-brain", tool_prefix="gbrain_",
+            transport_factory=lambda: egress.GuardedMcpTransport(
+                [], inner=httpx2.ASGITransport(app=app),
+            ),
+        )
+        async with server.session_manager.run():
+            assert await client.list_tool_names() == ["gbrain_search"]
+            assert await client.call_tool("search", {"query": "first"}) == {"query": "first"}
+            assert await client.call_tool("search", {"query": "second"}) == {"query": "second"}
+        assert seen and set(seen) == {("brain.example.test", 443)}
+
     async def test_tool_error_raises(self, monkeypatch):
         client = GbrainClient(GBRAIN_URL)
 
         class _Session:
             async def call_tool(self, name, args):
-                return MagicMock(isError=True, content=[MagicMock(type="text", text="conflict")])
+                return CallToolResult(is_error=True, content=[TextContent(type="text", text="conflict")])
 
         async def _with_session(fn):
             return await fn(_Session())

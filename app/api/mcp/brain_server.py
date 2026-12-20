@@ -1,4 +1,4 @@
-"""FastMCP server exposing a curated slice of gbrain to agents at ``/mcp/brain``.
+"""MCPServer server exposing a curated slice of gbrain to agents at ``/mcp/brain``.
 
 gbrain (the shared company memory) has well over a hundred tools; an agent gets
 seven.  Each is a thin wrapper that calls the matching upstream tool through
@@ -32,7 +32,7 @@ caller — nothing inside the backend uses this endpoint — so *no grant* means
 *no tools*, here as well as at the gate.
 """
 # No `from __future__ import annotations`: the tool signatures below embed the
-# configured namespace in their Field descriptions, which FastMCP must be able
+# configured namespace in their Field descriptions, which MCPServer must be able
 # to evaluate — stringified annotations would reference a closure variable.
 import logging
 import uuid
@@ -40,11 +40,11 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar, Token
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult, Tool
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from app.api.mcp.datasources_server import _transport_security
 from app.infrastructure.auth.brain_grant import BrainGrant
 
 logger = logging.getLogger(__name__)
@@ -79,14 +79,16 @@ def allowed_tool_names(grant: BrainGrant | None) -> frozenset[str]:
     return READ_TOOLS | WRITE_TOOLS if grant.can_write else READ_TOOLS
 
 
-class ScopedBrainMCP(FastMCP):
-    """FastMCP that answers only for the tools the caller's grant allows."""
+class ScopedBrainMCP(MCPServer):
+    """MCPServer that answers only for the tools the caller's grant allows."""
 
-    async def list_tools(self):  # type: ignore[override]
+    async def list_tools(self) -> list[Tool]:
         allowed = allowed_tool_names(_GRANT.get())
         return [t for t in await super().list_tools() if t.name in allowed]
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
         grant = _GRANT.get()
         if name not in allowed_tool_names(grant):
             logger.warning(
@@ -97,7 +99,7 @@ class ScopedBrainMCP(FastMCP):
                 grant.access if grant else "none",
             )
             raise ToolError(f"Tool not granted: {name}")
-        return await super().call_tool(name, arguments)
+        return await super().call_tool(name, arguments, context)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +196,6 @@ def build_brain_mcp(
     container_getter: Callable[[], Any],
     *,
     write_namespace: "str | Callable[..., Awaitable[str]]" = "carrier",
-    allowed_hosts: list[str] | None = None,
 ) -> ScopedBrainMCP:
     """Create the stateless brain MCP server with its seven curated tools.
 
@@ -215,9 +216,7 @@ def build_brain_mcp(
             "knows; when granted write access, record new knowledge under "
             f"{ns_label}."
         ),
-        stateless_http=True,
-        streamable_http_path=STREAMABLE_HTTP_PATH,
-        transport_security=_transport_security(allowed_hosts),
+        subscriptions=False,
     )
 
     def _team_id() -> str | None:

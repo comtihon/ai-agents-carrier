@@ -1,4 +1,4 @@
-"""Tests for the /mcp/management FastMCP tool surface.
+"""Tests for the /mcp/management MCPServer tool surface.
 
 The management MCP server and the internal chat agent must expose the same
 tools, backed by the same shared cores — the only intended difference is
@@ -177,7 +177,7 @@ async def test_agent_and_mcp_arg_schemas_match(mcp):
     as much part of the tool contract, and a drifting default or a param renamed
     on one surface only would otherwise go unnoticed."""
     _register(mcp, _Container())
-    mcp_schemas = {t.name: _norm_schema(t.inputSchema) for t in await mcp.list_tools()}
+    mcp_schemas = {t.name: _norm_schema(t.input_schema) for t in await mcp.list_tools()}
     agent_schemas = {
         t.name: _norm_schema(t.tool_call_schema.model_json_schema())
         for t in await _agent_tools(container=MagicMock())
@@ -508,10 +508,10 @@ async def test_list_runs_clamps_limit_and_passes_workflow_filter(mcp):
 
 
 # ---------------------------------------------------------------------------
-# JSON-carrying params must survive FastMCP's argument pre-parsing
+# JSON-carrying params must survive MCPServer's argument pre-parsing
 # ---------------------------------------------------------------------------
-# FastMCP pre-parses a string argument whenever the annotation is not exactly
-# `str` (mcp/server/fastmcp/utilities/func_metadata.py: `field_info.annotation
+# MCPServer pre-parses a string argument whenever the annotation is not exactly
+# `str` (mcp/server/mcpserver/utilities/func_metadata.py: `field_info.annotation
 # is not str`). Annotating a JSON param `str | None` therefore turned the
 # payload into a list/dict and then failed validation against that same
 # annotation, so the field could not be set at all — update_datasource could
@@ -696,7 +696,7 @@ async def test_create_workflow_can_be_called_disabled_and_with_storage():
     """
     mcp = build_management_mcp()
     _register(mcp, _Container())
-    schemas = {t.name: t.inputSchema for t in await mcp.list_tools()}
+    schemas = {t.name: t.input_schema for t in await mcp.list_tools()}
 
     create_props = schemas["create_workflow"]["properties"]
     assert "enabled" in create_props, "cannot create a workflow already disabled"

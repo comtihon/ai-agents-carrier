@@ -1,4 +1,4 @@
-"""FastMCP server exposing the platform's own management tools at /mcp/management.
+"""MCPServer server exposing the platform's own management tools at /mcp/management.
 
 Same tool set as the internal chat agent — workflow/agent/data-source CRUD plus
 run control — minus ``ask_user`` (which only makes sense inside a chat turn).
@@ -21,10 +21,10 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
-from app.api.mcp.audit import AuditedFastMCP
+from app.api.mcp.audit import AuditedMCPServer
 from app.application import management_tools as core
 from app.application import run_control
 from app.application.management_tools import _spawn_background, deps_from_container
@@ -39,7 +39,7 @@ STREAMABLE_HTTP_PATH = "/management"
 APPROVER_NAME = "management-mcp"
 APPROVER_SOURCE = "mcp"
 
-# FastMCP's DNS-rebinding guard rejects any Host header it was not told about
+# MCPServer's DNS-rebinding guard rejects any Host header it was not told about
 # with 421.  Its own default requires a port, so even "Host: localhost" fails.
 # These defaults keep local development working; a deployment reached under a
 # real hostname must add it via MANAGEMENT_MCP_ALLOWED_HOSTS (never "*").
@@ -52,7 +52,7 @@ DEFAULT_ALLOWED_HOSTS = [
     "[::1]:*",
 ]
 
-_mcp: FastMCP | None = None
+_mcp: MCPServer | None = None
 
 
 def _transport_security(
@@ -68,9 +68,9 @@ def _transport_security(
     return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
 
 
-def build_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:
-    """Create the (stateless) FastMCP server instance for platform management."""
-    mcp = AuditedFastMCP(
+def build_management_mcp() -> MCPServer:
+    """Create the (stateless) MCPServer server instance for platform management."""
+    mcp = AuditedMCPServer(
         "management",
         instructions=(
             "Manage this workflow automation platform: list/create/update/delete "
@@ -86,22 +86,17 @@ def build_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:
             "owns a workflow, agent, data source or script); users by email, "
             "name or id, teams by name or id; who_am_i shows what you may manage."
         ),
-        stateless_http=True,
-        streamable_http_path=STREAMABLE_HTTP_PATH,
-        transport_security=_transport_security(allowed_hosts),
+        subscriptions=False,
     )
     mcp.audit_server = "management"
     return mcp
 
 
-def get_management_mcp(allowed_hosts: list[str] | None = None) -> FastMCP:
-    """Return the process-wide management MCP server, building it on demand.
-
-    ``allowed_hosts`` only applies on the first (building) call.
-    """
+def get_management_mcp() -> MCPServer:
+    """Return the process-wide management MCP server, building it on demand."""
     global _mcp
     if _mcp is None:
-        _mcp = build_management_mcp(allowed_hosts)
+        _mcp = build_management_mcp()
     return _mcp
 
 
@@ -112,7 +107,7 @@ def _refresher(container: Any) -> Callable[[], Any]:
 
 
 def register_management_tools(
-    mcp: FastMCP, container_getter: Callable[[], Any]
+    mcp: MCPServer, container_getter: Callable[[], Any]
 ) -> None:
     """Register the full management tool set on *mcp* (idempotent per server)."""
 
@@ -432,8 +427,8 @@ def register_management_tools(
                 arrangement no longer describes the graph.
         """
         # NOTE: JSON-carrying params are annotated `str`, never `str | None`.
-        # FastMCP pre-parses a string argument whenever the annotation is not
-        # exactly `str` (mcp/server/fastmcp/utilities/func_metadata.py), so a
+        # MCPServer pre-parses a string argument whenever the annotation is not
+        # exactly `str` (mcp/server/mcpserver/utilities/func_metadata.py), so a
         # `str | None` field turns a valid JSON payload into a list/dict and
         # then fails validation against its own annotation — making the field
         # impossible to set. Empty string means "omitted"; `or None` restores
@@ -787,8 +782,8 @@ def register_management_tools(
                 current Pub/Sub block (omit to keep current).
         """
         # NOTE: JSON-carrying params are annotated `str`, never `str | None`.
-        # FastMCP pre-parses a string argument whenever the annotation is not
-        # exactly `str` (mcp/server/fastmcp/utilities/func_metadata.py), so a
+        # MCPServer pre-parses a string argument whenever the annotation is not
+        # exactly `str` (mcp/server/mcpserver/utilities/func_metadata.py), so a
         # `str | None` field turns a valid JSON payload into a list/dict and
         # then fails validation against its own annotation — making the field
         # impossible to set. Empty string means "omitted"; `or None` restores
@@ -1215,8 +1210,8 @@ def register_management_tools(
                 keep current).
         """
         # NOTE: JSON-carrying params are annotated `str`, never `str | None`.
-        # FastMCP pre-parses a string argument whenever the annotation is not
-        # exactly `str` (mcp/server/fastmcp/utilities/func_metadata.py), so a
+        # MCPServer pre-parses a string argument whenever the annotation is not
+        # exactly `str` (mcp/server/mcpserver/utilities/func_metadata.py), so a
         # `str | None` field turns a valid JSON payload into a list/dict and
         # then fails validation against its own annotation — making the field
         # impossible to set. Empty string means "omitted"; `or None` restores

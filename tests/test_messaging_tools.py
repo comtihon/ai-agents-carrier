@@ -161,7 +161,7 @@ async def test_no_tool_accepts_a_token(mcp):
     tools = {t.name: t for t in await mcp.list_tools()}
     for name in ("post_message", "read_messages", "read_thread",
                  "send_direct_message", "delete_message"):
-        properties = set(tools[name].inputSchema.get("properties") or {})
+        properties = set(tools[name].input_schema.get("properties") or {})
         assert not {"token", "bot_token", "api_key", "auth"} & properties
 
 

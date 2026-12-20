@@ -26,6 +26,7 @@ from starlette.routing import Route
 
 from app.api.app import _DatasourcesAuthWrapper
 from app.api.mcp.datasources_server import (
+    _transport_security,
     build_datasources_mcp,
     grant_tool_names,
     rebuild_datasource_tools,
@@ -559,7 +560,7 @@ class TestScopedToolSurface:
         self, bridge, scoped, monkeypatch
     ):
         """Listing is not authorization. The name is guessable; the call is not."""
-        from mcp.server.fastmcp.exceptions import ToolError
+        from mcp.server.mcpserver.exceptions import ToolError
 
         mcp, container = bridge
 
@@ -580,7 +581,7 @@ class TestScopedToolSurface:
     async def test_a_different_source_is_refused(self, bridge, scoped, monkeypatch):
         """source_id is baked into the tool name at registration, never read
         from the request body — so there is nothing to substitute."""
-        from mcp.server.fastmcp.exceptions import ToolError
+        from mcp.server.mcpserver.exceptions import ToolError
 
         mcp, container = bridge
 
@@ -635,7 +636,7 @@ class TestScopedToolSurface:
         """One tool per operation, not one generic call — so the ParamSpec
         schema survives."""
         mcp, _ = bridge
-        schema = {t.name: t.inputSchema for t in await mcp.list_tools()}
+        schema = {t.name: t.input_schema for t in await mcp.list_tools()}
         assert set(schema["ds_crm-projects_get_project"]["properties"]) == {"id"}
         assert schema["ds_crm-projects_get_project"]["required"] == ["id"]
 
@@ -867,7 +868,7 @@ class TestAuthGate:
 # ---------------------------------------------------------------------------
 
 async def test_the_grant_reaches_the_mounted_server_over_real_http():
-    """The context variable is set by an ASGI wrapper and read inside FastMCP's
+    """The context variable is set by an ASGI wrapper and read inside MCPServer's
     own request handling — different code, possibly a different task.  This
     drives a real JSON-RPC ``tools/list`` through the mount to prove it
     actually arrives, rather than trusting that it should.
@@ -875,11 +876,14 @@ async def test_the_grant_reaches_the_mounted_server_over_real_http():
     backend = InMemoryDataSourceBackend()
     await backend.create(_projects_source())
     container = _Container(backend)
-    mcp = build_datasources_mcp(allowed_hosts=["agents.example"])
+    mcp = build_datasources_mcp()
     await rebuild_datasource_tools(mcp, backend, lambda: container)
 
     wrapper = _DatasourcesAuthWrapper(
-        mcp.streamable_http_app(),
+        mcp.streamable_http_app(
+            streamable_http_path="/datasources", stateless_http=True,
+            transport_security=_transport_security(["agents.example"]),
+        ),
         api_key="static-key",
         oauth_enabled=True,
         grant_signing_key=SIGNING_KEY,
@@ -894,7 +898,7 @@ async def test_the_grant_reaches_the_mounted_server_over_real_http():
     )
 
     async with mcp.session_manager.run():
-        # The agent-facing host, not loopback: FastMCP's DNS-rebinding guard
+        # The agent-facing host, not loopback: MCPServer's DNS-rebinding guard
         # 421s any Host it was not told about, before the request is read — so
         # this also covers the deployment address reaching the mount at all.
         async with AsyncClient(

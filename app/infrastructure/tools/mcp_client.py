@@ -1,15 +1,109 @@
 from __future__ import annotations
 
-import inspect
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from langchain_core.tools import BaseTool
-from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_core.messages.content import (
+    FileContentBlock,
+    ImageContentBlock,
+    TextContentBlock,
+    create_file_block,
+    create_image_block,
+    create_text_block,
+)
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
+from mcp import Client, StdioServerParameters, types
 
 from app.core.config import Settings
+from app.infrastructure.tools.mcp_transport import open_http_mcp
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _open_client(config: dict[str, Any]) -> AsyncIterator[Client]:
+    if config["transport"] == "stdio":
+        params = StdioServerParameters(
+            command=config["command"], args=config["args"] or [], env=config.get("env"),
+        )
+        async with Client(params) as client:
+            yield client
+        return
+
+    async with open_http_mcp(
+        config["url"], sse=config["transport"] == "sse",
+        headers=config.get("headers"), auth=config.get("auth"),
+    ) as client:
+        yield client
+
+
+_ToolContent = TextContentBlock | ImageContentBlock | FileContentBlock
+
+
+def _content_block(block: types.ContentBlock) -> _ToolContent:
+    if isinstance(block, types.TextContent):
+        return create_text_block(text=block.text)
+    if isinstance(block, types.ImageContent):
+        return create_image_block(base64=block.data, mime_type=block.mime_type)
+    if isinstance(block, types.ResourceLink):
+        if block.mime_type and block.mime_type.startswith("image/"):
+            return create_image_block(url=block.uri, mime_type=block.mime_type)
+        return create_file_block(url=block.uri, mime_type=block.mime_type)
+    if isinstance(block, types.EmbeddedResource):
+        resource = block.resource
+        if isinstance(resource, types.TextResourceContents):
+            return create_text_block(text=resource.text)
+        if resource.mime_type and resource.mime_type.startswith("image/"):
+            return create_image_block(base64=resource.blob, mime_type=resource.mime_type)
+        return create_file_block(base64=resource.blob, mime_type=resource.mime_type)
+    raise NotImplementedError(f"Unsupported MCP content block: {type(block).__name__}")
+
+
+class _ToolExecutionError(ToolException):
+    def __init__(self, content: list[_ToolContent]) -> None:
+        super().__init__("MCP tool returned an error with empty content.")
+        self.content = content
+
+
+def _tool_error(error: ToolException) -> list[_ToolContent]:
+    if not isinstance(error, _ToolExecutionError):
+        raise error
+    return error.content or [create_text_block(text=str(error))]
+
+
+def _adapt_tool(tool: types.Tool, config: dict[str, Any]) -> BaseTool:
+    async def invoke(**arguments: Any) -> tuple[list[_ToolContent], dict[str, Any] | None]:
+        async with _open_client(config) as client:
+            result = await client.call_tool(tool.name, arguments)
+        content = [_content_block(block) for block in result.content]
+        if result.is_error:
+            raise _ToolExecutionError(content)
+        artifact = (
+            {"structured_content": result.structured_content}
+            if result.structured_content is not None else None
+        )
+        return content, artifact
+
+    return StructuredTool(
+        name=tool.name, description=tool.description or "", args_schema=tool.input_schema,
+        coroutine=invoke, response_format="content_and_artifact", handle_tool_error=_tool_error,
+    )
+
+
+async def _load_tools(config: dict[str, Any]) -> list[BaseTool]:
+    tools: list[BaseTool] = []
+    cursor: str | None = None
+    async with _open_client(config) as client:
+        for _ in range(1000):
+            page = await client.list_tools(cursor=cursor)
+            tools.extend(_adapt_tool(tool, config) for tool in page.tools)
+            cursor = page.next_cursor
+            if cursor is None:
+                return tools
+    raise RuntimeError("MCP tools/list exceeded 1000 pages.")
+
 
 
 class McpToolsProvider:
@@ -23,22 +117,17 @@ class McpToolsProvider:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._client: MultiServerMCPClient | None = None
         self._tools: list[BaseTool] = []
         self._tool_server: dict[str, str] = {}  # tool name → server name
-        # Per-server clients created by refresh_server(); kept alive so their
-        # tools stay callable.
-        self._refresh_clients: dict[str, MultiServerMCPClient] = {}
 
     async def start(self) -> None:
         server_configs = self._build_server_configs()
         if not server_configs:
             return
-        self._client = MultiServerMCPClient(server_configs)
         self._tools = []
         self._tool_server = {}
-        for server_name in server_configs:
-            server_tools = await self._client.get_tools(server_name=server_name)
+        for server_name, config in server_configs.items():
+            server_tools = await _load_tools(config)
             for tool in server_tools:
                 self._tools.append(tool)
                 self._tool_server[tool.name] = server_name
@@ -50,10 +139,8 @@ class McpToolsProvider:
             )
 
     async def stop(self) -> None:
-        self._client = None
         self._tools = []
         self._tool_server = {}
-        self._refresh_clients = {}
 
     def get_tools(self) -> list[BaseTool]:
         return list(self._tools)
@@ -76,8 +163,7 @@ class McpToolsProvider:
         if cfg is None:
             logger.debug("MCP server '%s' is not configured — nothing to refresh", name)
             return
-        client = MultiServerMCPClient({name: cfg})
-        server_tools = await client.get_tools(server_name=name)
+        server_tools = await _load_tools(cfg)
         # Atomic swap: build the new lists first, then rebind.
         tools = [t for t in self._tools if self._tool_server.get(t.name) != name]
         tool_server = {k: v for k, v in self._tool_server.items() if v != name}
@@ -86,27 +172,10 @@ class McpToolsProvider:
             tool_server[tool.name] = name
         self._tools = tools
         self._tool_server = tool_server
-        old_client = self._refresh_clients.get(name)
-        self._refresh_clients[name] = client
-        if old_client is not None:
-            await self._maybe_close_client(old_client)
         logger.info(
             "MCP server '%s': refreshed with %d tool(s): %s",
             name, len(server_tools), [t.name for t in server_tools],
         )
-
-    @staticmethod
-    async def _maybe_close_client(client: MultiServerMCPClient) -> None:
-        """Best-effort close of a replaced MCP client, if it exposes one."""
-        closer = getattr(client, "aclose", None) or getattr(client, "close", None)
-        if closer is None:
-            return
-        try:
-            result = closer()
-            if inspect.isawaitable(result):
-                await result
-        except Exception:
-            logger.debug("failed to close replaced MCP client", exc_info=True)
 
     def _config_for(self, name: str) -> dict[str, Any] | None:
         """Build the client config for one configured MCP server, or None."""

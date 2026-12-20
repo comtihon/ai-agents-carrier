@@ -1,6 +1,6 @@
 """Team, user and visibility management through the management MCP tools.
 
-Every call goes through the registered FastMCP tool (the same wrappers an MCP
+Every call goes through the registered MCPServer tool (the same wrappers an MCP
 client reaches), with the caller bound the way _ManagementAuthWrapper binds
 one: a Subject whose team comes from the directory via resolve_subject, on
 every call.
@@ -18,6 +18,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+from mcp.types import CallToolResult
 
 from app.api.mcp.management_server import (
     build_management_mcp,
@@ -53,11 +54,8 @@ _PEOPLE = {
 _SUPER = {"root"}
 
 
-def _text(result) -> str:
-    # FastMCP.call_tool returns content blocks, or (content, structured).
-    if isinstance(result, tuple):
-        result = result[0]
-    return "\n".join(getattr(block, "text", "") for block in result)
+def _text(result: CallToolResult) -> str:
+    return "\n".join(getattr(block, "text", "") for block in result.content)
 
 
 def _registry_over(container):

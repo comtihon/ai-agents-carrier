@@ -13,7 +13,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
-from mcp import types
+from mcp import Client, types
 
 import app.core.config as cfg
 from app.api import broker
@@ -383,7 +383,7 @@ class FakePool:
 
     async def list_tools(self, intg, grant, settings):
         schema = {"type": "object"}
-        return [types.Tool(name=n, inputSchema=schema) for n in ("get_file", "push_files", "create_pull_request")]
+        return [types.Tool(name=n, input_schema=schema) for n in ("get_file", "push_files", "create_pull_request")]
 
     async def call_tool(self, intg, grant, settings, name, arguments):
         self.calls.append((intg.name, name, arguments))
@@ -399,17 +399,14 @@ async def test_proxy_server_filters_and_audits(monkeypatch, caplog):
     grant = ag.AgentGrant(run_id="r", agent_id="dev", mcp={"github": ["*"]})
     token = broker._ctx.set({"grant": grant, "intg": intg, "identity": "pod:x", "settings": s})
     try:
-        listed = await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))
-        names = [t.name for t in listed.root.tools]
-        assert names == ["get_file", "create_pull_request"]  # integration allow-list applies
-        call = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name="push_files", arguments={}))
-        denied = await server.request_handlers[types.CallToolRequest](call)
-        assert denied.root.isError and pool.calls == []
-        with caplog.at_level("INFO", logger="app.api.broker"):
-            call = types.CallToolRequest(method="tools/call",
-                                         params=types.CallToolRequestParams(name="get_file", arguments={"path": "SECRETARG"}))
-            ok = await server.request_handlers[types.CallToolRequest](call)
-        assert not ok.root.isError and pool.calls == [("github", "get_file", {"path": "SECRETARG"})]
+        async with Client(server) as client:
+            listed = await client.list_tools()
+            assert [t.name for t in listed.tools] == ["get_file", "create_pull_request"]
+            denied = await client.call_tool("push_files", {})
+            assert denied.is_error and pool.calls == []
+            with caplog.at_level("INFO", logger="app.api.broker"):
+                ok = await client.call_tool("get_file", {"path": "SECRETARG"})
+            assert not ok.is_error and pool.calls == [("github", "get_file", {"path": "SECRETARG"})]
         line = next(r.getMessage() for r in caplog.records if "broker_audit" in r.getMessage())
         assert '"item": "get_file"' in line and '"run_id": "r"' in line and "SECRETARG" not in line
     finally:

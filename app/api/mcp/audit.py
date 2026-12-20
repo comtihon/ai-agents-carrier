@@ -25,7 +25,8 @@ import logging
 import time
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, InputRequiredResult
+from mcp.server.mcpserver import Context, MCPServer
 
 from app.infrastructure.auth.authorization import get_current_subject
 
@@ -54,10 +55,9 @@ def _caller() -> dict[str, Any]:
     return {"caller": "static_key"}
 
 
-def _first_text(result: Any) -> str:
-    blocks = result[0] if isinstance(result, tuple) else result
-    if isinstance(blocks, (list, tuple)) and blocks:
-        return str(getattr(blocks[0], "text", "") or "")
+def _first_text(result: CallToolResult | InputRequiredResult) -> str:
+    if isinstance(result, CallToolResult) and result.content:
+        return str(getattr(result.content[0], "text", "") or "")
     return ""
 
 
@@ -82,23 +82,32 @@ def log_tool_call(
     logger.info("mcp_audit %s", json.dumps(record, default=str, sort_keys=True))
 
 
-class AuditedFastMCP(FastMCP):
-    """FastMCP that writes an audit line for every tool call."""
+class AuditedMCPServer(MCPServer):
+    """MCPServer that writes an audit line for every tool call."""
 
     audit_server = "mcp"
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
         started = time.monotonic()
         try:
-            result = await self.dispatch_tool(name, arguments)
+            result = await self.dispatch_tool(name, arguments, context)
         except Exception as exc:
             outcome = "refused" if str(exc).startswith(_REFUSAL_PREFIXES) else "error"
             log_tool_call(self.audit_server, name, arguments, outcome, started, type(exc).__name__)
             raise
-        outcome = "refused" if _first_text(result).startswith(_REFUSAL_PREFIXES) else "ok"
+        if _first_text(result).startswith(_REFUSAL_PREFIXES):
+            outcome = "refused"
+        elif isinstance(result, CallToolResult) and result.is_error:
+            outcome = "error"
+        else:
+            outcome = "ok"
         log_tool_call(self.audit_server, name, arguments, outcome, started)
         return result
 
-    async def dispatch_tool(self, name: str, arguments: dict[str, Any]):
+    async def dispatch_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
         """Run the tool; subclasses gate calls here so refusals are audited too."""
-        return await FastMCP.call_tool(self, name, arguments)
+        return await super().call_tool(name, arguments, context)

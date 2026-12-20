@@ -167,7 +167,7 @@ async def test_the_mcp_update_tool_exposes_relayout():
 
     server = build_management_mcp()
     register_management_tools(server, _Container)
-    schemas = {t.name: t.inputSchema for t in await server.list_tools()}
+    schemas = {t.name: t.input_schema for t in await server.list_tools()}
     assert "relayout" in schemas["update_workflow"]["properties"]
 
 

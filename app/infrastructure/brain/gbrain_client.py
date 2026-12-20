@@ -19,8 +19,18 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
+
+import anyio
+import httpx2
+from mcp import Client
+from mcp.types import CallToolResult
+
+from app.infrastructure.tools.mcp_transport import open_http_mcp
+
+_T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
@@ -59,58 +69,34 @@ def _safe_reason(exc: BaseException) -> str:
     httpx and the MCP SDK put the request URL into their messages, so only
     the exception's *kind* (plus an HTTP status code) is ever reported.
     """
-    import httpx
-
     exc = _leaf(exc)
     if isinstance(exc, GbrainError):
         return str(exc)
     if isinstance(exc, TimeoutError):
         return "timed out"
-    if isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx2.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, httpx2.TimeoutException):
         return "timed out"
-    if isinstance(exc, httpx.HTTPError):
+    if isinstance(exc, httpx2.HTTPError):
         return "connection failed"
     return type(exc).__name__
 
 
-def _parse_result(result: Any) -> Any:
+def _parse_result(result: CallToolResult) -> Any:
     """Turn a ``CallToolResult`` into plain data: JSON if the text is JSON."""
     texts = [
         getattr(item, "text", "")
-        for item in (getattr(result, "content", None) or [])
+        for item in result.content
         if getattr(item, "type", None) == "text"
     ]
     text = "\n".join(t for t in texts if t)
     if not text:
-        structured = getattr(result, "structuredContent", None)
-        return structured if structured is not None else ""
+        return result.structured_content if result.structured_content is not None else ""
     try:
         return json.loads(text)
     except (TypeError, ValueError):
         return text
-
-
-class _closing:
-    """Async context wrapping *inner* that also closes *client* on exit."""
-
-    def __init__(self, inner, client) -> None:
-        self._inner = inner
-        self._client = client
-
-    async def __aenter__(self):
-        try:
-            return await self._inner.__aenter__()
-        except BaseException:
-            await self._client.aclose()
-            raise
-
-    async def __aexit__(self, *exc):
-        try:
-            return await self._inner.__aexit__(*exc)
-        finally:
-            await self._client.aclose()
 
 
 class GbrainClient:
@@ -121,12 +107,10 @@ class GbrainClient:
         *,
         tool_prefix: str = "",
         timeout_seconds: float = 15.0,
-        transport: Any = None,
+        transport_factory: Callable[[], httpx2.AsyncBaseTransport] | None = None,
     ) -> None:
         self._url = url.strip()
-        # An httpx transport for every request, e.g. the egress-guarded one a
-        # URL configured in the UI must go through. ``None``: plain httpx.
-        self._http_transport = transport
+        self._transport_factory = transport_factory
         self._api_key = (api_key or "").strip() or None
         self._prefix = tool_prefix or ""
         self._timeout = float(timeout_seconds)
@@ -150,42 +134,16 @@ class GbrainClient:
     def upstream_name(self, name: str) -> str:
         return f"{self._prefix}{name}"
 
-    def _transport(self):
-        """The SDK's streamable-http client context, newest API first."""
-        try:
-            from mcp.client.streamable_http import streamable_http_client
-        except ImportError:  # mcp < 1.24
-            from mcp.client.streamable_http import streamablehttp_client
-
-            if self._http_transport is not None:
-                raise GbrainError("this gbrain URL needs mcp >= 1.24 (egress-guarded transport)")
-
-            return streamablehttp_client(
-                self._url, headers=self._headers(), timeout=self._timeout
-            )
-        import httpx
-
-        # The SDK leaves an injected client open; it is closed with the
-        # session because terminate/close happen inside the same context.
-        http_client = httpx.AsyncClient(
-            headers=self._headers(),
-            timeout=httpx.Timeout(self._timeout),
-            follow_redirects=True,
-            transport=self._http_transport,
-        )
-        return _closing(streamable_http_client(self._url, http_client=http_client), http_client)
-
-    async def _with_session(self, fn):
-        """Open one MCP session, run ``fn(session)``, close it, under the timeout."""
-        import anyio
-        from mcp import ClientSession
-
+    async def _with_session(self, fn: Callable[[Client], Awaitable[_T]]) -> _T:
+        """Open one MCP connection and run the operation under the same deadline."""
         try:
             with anyio.fail_after(self._timeout):
-                async with self._transport() as (read, write, _):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        return await fn(session)
+                transport = self._transport_factory() if self._transport_factory else None
+                async with open_http_mcp(
+                    self._url, headers=self._headers(), transport=transport,
+                    timeout=httpx2.Timeout(self._timeout),
+                ) as client:
+                    return await fn(client)
         except GbrainError:
             raise
         except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
@@ -206,9 +164,9 @@ class GbrainClient:
         upstream = self.upstream_name(name)
         args = {k: v for k, v in (arguments or {}).items() if v is not None}
 
-        async def _call(session):
+        async def _call(session: Client) -> Any:
             result = await session.call_tool(upstream, args)
-            if getattr(result, "isError", False):
+            if result.is_error:
                 message = _parse_result(result)
                 if not isinstance(message, str):
                     message = json.dumps(message, default=str)
@@ -220,7 +178,7 @@ class GbrainClient:
         return await self._with_session(_call)
 
     async def list_tool_names(self) -> list[str]:
-        async def _list(session):
+        async def _list(session: Client) -> list[str]:
             listed = await session.list_tools()
             return [t.name for t in listed.tools]
 

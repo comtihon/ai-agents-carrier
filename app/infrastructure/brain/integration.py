@@ -34,6 +34,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable
 
 import httpx
@@ -271,12 +272,13 @@ class GbrainIntegration:
             return self._client_factory(cfg)
         transport = None
         if cfg.source == "ui":
-            from app.infrastructure.net.egress import GuardedTransport
+            from app.infrastructure.net.egress import GuardedMcpTransport
 
-            transport = GuardedTransport(self._allowed_internal())
+            allowed_internal = self._allowed_internal()
+            transport = partial(GuardedMcpTransport, allowed_internal)
         return GbrainClient(
             cfg.url, cfg.api_key or None, tool_prefix=cfg.tool_prefix,
-            timeout_seconds=cfg.timeout_seconds, transport=transport,
+            timeout_seconds=cfg.timeout_seconds, transport_factory=transport,
         )
 
     async def status(self) -> dict[str, Any]:

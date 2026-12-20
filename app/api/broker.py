@@ -30,12 +30,12 @@ import json
 import logging
 import os
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
-from mcp import types
-from mcp.client.session import ClientSession
-from mcp.server.lowlevel import Server
+from mcp import Client, StdioServerParameters, types
+from mcp.server import Server, ServerRequestContext
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -43,6 +43,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from app.core.config import LLMIntegrationConfig, McpIntegrationConfig, get_settings
 from app.infrastructure.auth.agent_grant import AgentGrant, GrantError, looks_like_grant, verify_agent_grant
 from app.infrastructure.auth.agent_identity import IdentityError, check_sender
+from app.infrastructure.tools.mcp_transport import open_http_mcp
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,7 @@ class _StdioHolder:
     def __init__(self, intg: McpIntegrationConfig, settings: Any) -> None:
         self.intg = intg
         self.settings = settings
-        self._session: ClientSession | None = None
+        self._session: Client | None = None
         self._task: asyncio.Task | None = None
         self._ready = asyncio.Event()
         self._stop = asyncio.Event()
@@ -127,15 +128,12 @@ class _StdioHolder:
         self.lock = asyncio.Lock()
 
     async def _run(self) -> None:
-        from mcp.client.stdio import StdioServerParameters, stdio_client
-
         params = StdioServerParameters(
             command=self.intg.command or "", args=list(self.intg.args or []),
             env=stdio_env(self.intg, self.settings),
         )
         try:
-            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-                await session.initialize()
+            async with Client(params) as session:
                 self._session = session
                 self._ready.set()
                 await self._stop.wait()
@@ -145,7 +143,7 @@ class _StdioHolder:
             self._session = None
             self._ready.set()
 
-    async def session(self) -> ClientSession:
+    async def session(self) -> Client:
         if self._task is None or self._task.done():
             self._ready = asyncio.Event()
             self._error = None
@@ -190,7 +188,9 @@ class UpstreamPool:
         return {}
 
     @contextlib.asynccontextmanager
-    async def session(self, intg: McpIntegrationConfig, grant: AgentGrant, settings: Any):
+    async def session(
+        self, intg: McpIntegrationConfig, grant: AgentGrant, settings: Any,
+    ) -> AsyncIterator[Client]:
         if intg.transport == "stdio":
             holder = self._stdio.get(intg.name)
             if holder is None:
@@ -206,18 +206,8 @@ class UpstreamPool:
         url = intg.url or ""
         if intg.url_from == "self_datasources":
             url = settings.resolved_mcp_datasources_url()
-        if intg.transport == "sse":
-            from mcp.client.sse import sse_client
-
-            async with sse_client(url, headers=headers) as (read, write), ClientSession(read, write) as s:
-                await s.initialize()
-                yield s
-        else:
-            from mcp.client.streamable_http import streamablehttp_client
-
-            async with streamablehttp_client(url, headers=headers) as (read, write, _), ClientSession(read, write) as s:
-                await s.initialize()
-                yield s
+        async with open_http_mcp(url, sse=intg.transport == "sse", headers=headers) as client:
+            yield client
 
     async def list_tools(self, intg: McpIntegrationConfig, grant: AgentGrant, settings: Any) -> list[types.Tool]:
         cached = self._tools.get(intg.name)
@@ -248,18 +238,19 @@ def tool_allowed(intg: McpIntegrationConfig, grant: AgentGrant, tool: str) -> bo
 
 
 def build_proxy_server(pool: UpstreamPool) -> Server:
-    server: Server = Server("carrier-mcp-proxy")
-
-    @server.list_tools()
-    async def _list_tools() -> list[types.Tool]:
+    async def _list_tools(
+        _request: ServerRequestContext, _params: types.PaginatedRequestParams | None,
+    ) -> types.ListToolsResult:
         ctx = _ctx.get()
         assert ctx is not None
         intg, grant = ctx["intg"], ctx["grant"]
         tools = await pool.list_tools(intg, grant, ctx["settings"])
-        return [t for t in tools if tool_allowed(intg, grant, t.name)]
+        return types.ListToolsResult(tools=[t for t in tools if tool_allowed(intg, grant, t.name)])
 
-    @server.call_tool(validate_input=False)
-    async def _call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+    async def _call_tool(
+        _request: ServerRequestContext, params: types.CallToolRequestParams,
+    ) -> types.CallToolResult:
+        name = params.name
         ctx = _ctx.get()
         assert ctx is not None
         intg, grant = ctx["intg"], ctx["grant"]
@@ -269,19 +260,22 @@ def build_proxy_server(pool: UpstreamPool) -> Server:
                   started=started, identity=ctx["identity"])
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"tool '{name}' is not granted to this agent")],
-                isError=True,
+                is_error=True,
             )
         try:
-            result = await pool.call_tool(intg, grant, ctx["settings"], name, arguments or {})
+            result = await pool.call_tool(intg, grant, ctx["settings"], name, params.arguments or {})
         except Exception as exc:
             audit("mcp", grant=grant, target=intg.name, item=name, outcome="error",
                   started=started, identity=ctx["identity"])
-            raise RuntimeError(f"upstream MCP call failed ({type(exc).__name__})") from None
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"upstream MCP call failed ({type(exc).__name__})")],
+                is_error=True,
+            )
         audit("mcp", grant=grant, target=intg.name, item=name,
-              outcome="error" if result.isError else "ok", started=started, identity=ctx["identity"])
+              outcome="error" if result.is_error else "ok", started=started, identity=ctx["identity"])
         return result
 
-    return server
+    return Server("carrier-mcp-proxy", on_list_tools=_list_tools, on_call_tool=_call_tool)
 
 
 async def _deny(send, status: int, detail: str) -> None:

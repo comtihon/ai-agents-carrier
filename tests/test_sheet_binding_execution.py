@@ -215,12 +215,12 @@ async def test_a_compiled_binding_is_published_as_an_mcp_tool():
 
     read = tools["ds_google-sheets_read_open_projects"]
     # The param is the state path the binding references, and it is the only one.
-    assert set(read.inputSchema["properties"]) == {"assignee"}
+    assert set(read.input_schema["properties"]) == {"assignee"}
     assert "[GET · READ]" in read.description
     assert "Read columns project_id, status, owner" in read.description
 
     write = tools["ds_google-sheets_update_project"]
-    assert set(write.inputSchema["properties"]) == {"project_id", "classification_status"}
+    assert set(write.input_schema["properties"]) == {"project_id", "classification_status"}
     # The marker a model reads before deciding how careful to be.
     assert "[POST · WRITE]" in write.description
     assert "left untouched" in write.description

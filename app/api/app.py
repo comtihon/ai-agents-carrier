@@ -19,17 +19,25 @@ from langgraph.types import Command
 from starlette.routing import get_route_path
 
 from app.api.mcp.datasources_server import (
+    STREAMABLE_HTTP_PATH as DATASOURCES_MCP_PATH,
+    _transport_security as datasource_transport_security,
     get_datasources_mcp,
     rebuild_datasource_tools,
     reset_current_grant,
     set_current_grant,
 )
 from app.api.mcp.brain_server import (
+    STREAMABLE_HTTP_PATH as BRAIN_MCP_PATH,
     build_brain_mcp,
     reset_current_brain_grant,
     set_current_brain_grant,
 )
-from app.api.mcp.management_server import get_management_mcp, register_management_tools
+from app.api.mcp.management_server import (
+    STREAMABLE_HTTP_PATH as MANAGEMENT_MCP_PATH,
+    _transport_security as management_transport_security,
+    get_management_mcp,
+    register_management_tools,
+)
 from app.api.middleware.auth import OAuthMiddleware
 from app.api.middleware.secret_mask import SecretMaskingMiddleware
 from app.infrastructure.auth.authorization import (
@@ -448,7 +456,7 @@ class _ManagementAuthWrapper:
     async def _call_with_principal(self, permissions, subject, scope, receive, send) -> None:
         """Run the inner app with *permissions* bound for this request's task.
 
-        FastMCP passes no request object to tool bodies, so a tool cannot ask who
+        MCPServer passes no request object to tool bodies, so a tool cannot ask who
         is calling; it reads the ambient principal instead. Set and reset around
         the call so nothing leaks between requests.
         """
@@ -467,7 +475,7 @@ class _McpDispatcher:
     Starlette matches mounts in registration order and ``Mount("/mcp")``
     swallows every ``/mcp/*`` path, so a second ``app.mount("/mcp", ...)``
     would be dead code.  This dispatcher sits behind the single ``/mcp`` mount
-    and picks the inner app by path prefix instead.  Each inner FastMCP keeps
+    and picks the inner app by path prefix instead.  Each inner MCPServer keeps
     its native ``streamable_http_path`` (``/datasources``, ``/management``), so
     the inner apps see exactly the paths they already expect.
     """
@@ -716,7 +724,7 @@ async def lifespan(app: FastAPI):
     # means the server is never built and never mounted (404 at /mcp/management).
     management_mcp = None
     if settings.management_mcp_enabled:
-        management_mcp = get_management_mcp(settings.management_mcp_allowed_hosts)
+        management_mcp = get_management_mcp()
         register_management_tools(management_mcp, lambda: app.state.container)
 
     router_graph = build_router_graph(container.llm)
@@ -791,15 +799,8 @@ async def lifespan(app: FastAPI):
     )
 
     async with AsyncExitStack() as stack:
-        # FastMCP's streamable-http app requires an active session manager.
-        await stack.enter_async_context(datasources_mcp.session_manager.run())
-        if management_mcp is not None:
-            await stack.enter_async_context(management_mcp.session_manager.run())
-        # Shared memory MCP: always mounted (gbrain can be configured at
-        # runtime); its gate answers 404 while it is off.
-        brain_mcp = getattr(app.state, "brain_mcp", None)
-        if brain_mcp is not None:
-            await stack.enter_async_context(brain_mcp.session_manager.run())
+        for manager in app.state.mcp_session_managers:
+            await stack.enter_async_context(manager.run())
         proxy_manager = getattr(app.state, "mcp_proxy_manager", None)
         if proxy_manager is not None:
             await stack.enter_async_context(proxy_manager.run())
@@ -923,9 +924,17 @@ def create_app() -> FastAPI:
             "/mcp/datasources will reject every request (fail closed). Set "
             "MCP_DATASOURCES_API_KEY so the backend's own agents can reach it."
         )
+    datasources = get_datasources_mcp()
+    datasources_app = datasources.streamable_http_app(
+        streamable_http_path=DATASOURCES_MCP_PATH,
+        stateless_http=True,
+        transport_security=datasource_transport_security(settings.datasources_mcp_allowed_hosts()),
+    )
+    # Each SDK app factory creates a new manager, even for the same server.
+    app.state.mcp_session_managers = [datasources.session_manager]
     mcp_routes: dict = {
         "/datasources": _DatasourcesAuthWrapper(
-            get_datasources_mcp().streamable_http_app(),
+            datasources_app,
             api_key=settings.mcp_datasources_api_key,
             oauth_enabled=settings.oauth_enabled,
             grant_signing_key=settings.resolved_datasource_grant_signing_key(),
@@ -943,8 +952,15 @@ def create_app() -> FastAPI:
                 "set and OAuth is disabled — /mcp/management will reject every "
                 "request (fail closed). Set MANAGEMENT_MCP_API_KEY to use it."
             )
+        management = get_management_mcp()
+        management_app = management.streamable_http_app(
+            streamable_http_path=MANAGEMENT_MCP_PATH,
+            stateless_http=True,
+            transport_security=management_transport_security(settings.management_mcp_allowed_hosts),
+        )
+        app.state.mcp_session_managers.append(management.session_manager)
         mcp_routes["/management"] = _ManagementAuthWrapper(
-            get_management_mcp(settings.management_mcp_allowed_hosts).streamable_http_app(),
+            management_app,
             api_key=settings.management_mcp_api_key,
             oauth_enabled=settings.oauth_enabled,
             auth_service=auth_service,
@@ -986,11 +1002,16 @@ def create_app() -> FastAPI:
     brain_mcp = build_brain_mcp(
         lambda: getattr(app.state, "container", None),
         write_namespace=_brain_namespace,
-        allowed_hosts=settings.brain_mcp_allowed_hosts(),
     )
     app.state.brain_mcp = brain_mcp
+    brain_app = brain_mcp.streamable_http_app(
+        streamable_http_path=BRAIN_MCP_PATH,
+        stateless_http=True,
+        transport_security=datasource_transport_security(settings.brain_mcp_allowed_hosts()),
+    )
+    app.state.mcp_session_managers.append(brain_mcp.session_manager)
     mcp_routes["/brain"] = _BrainAuthWrapper(
-        brain_mcp.streamable_http_app(),
+        brain_app,
         grant_signing_key=settings.resolved_brain_grant_signing_key(),
         configured=_brain_configured,
     )

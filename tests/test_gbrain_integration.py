@@ -26,7 +26,7 @@ from app.infrastructure.integration_settings import (
     IntegrationConfigError,
     IntegrationSecretError,
 )
-from app.infrastructure.net.egress import GuardedTransport
+from app.infrastructure.net.egress import GuardedMcpTransport
 from app.steps.agent_executor import _build_agent_config
 
 KMS = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
@@ -203,10 +203,15 @@ async def test_ui_client_is_egress_guarded_env_client_is_not():
     integ, _ = _integration()
     await integ.save({"url": "https://brain.example.com/mcp", "api_key": {"value": UI_KEY}}, actor=None)
     client = await integ.client()
-    assert isinstance(client, GbrainClient) and isinstance(client._http_transport, GuardedTransport)
+    assert isinstance(client, GbrainClient) and client._transport_factory is not None
+    transport = client._transport_factory()
+    try:
+        assert isinstance(transport, GuardedMcpTransport)
+    finally:
+        await transport.aclose()
     env_integ, _ = _integration(_settings(env=True))
     env_client = await env_integ.client()
-    assert env_client._http_transport is None
+    assert env_client._transport_factory is None
 
 
 # ── runtime reload ───────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import json
 import logging
 
 import httpx
+import httpx2
 import pytest
 
 import app.core.config as cfg
@@ -205,12 +206,12 @@ def test_mcp_client_skips_github_app_server_without_settings(caplog):
 async def test_github_app_auth_sends_current_token_and_retries_on_401(provider):
     seen: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request.headers["authorization"])
-        return httpx.Response(401 if len(seen) == 1 else 200, json={})
+        return httpx2.Response(401 if len(seen) == 1 else 200, json={})
 
     auth = GitHubAppAuth(lambda: gha._provider)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), auth=auth) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), auth=auth) as client:
         resp = await client.post("https://gh.example/mcp/", json={"jsonrpc": "2.0"})
     assert resp.status_code == 200
     assert seen == ["Bearer ghs_fake_token_1_all", "Bearer ghs_fake_token_2_all"]

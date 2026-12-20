@@ -1,4 +1,4 @@
-"""Tests for the /mcp/datasources FastMCP tool surface."""
+"""Tests for the /mcp/datasources MCPServer tool surface."""
 from __future__ import annotations
 
 import pytest
@@ -56,12 +56,12 @@ async def test_tool_naming_and_params_only_schema(mcp):
     assert set(tools) == {"ds_github_list_repos", "ds_github_languages"}
     assert tool_name_for("github", "list_repos") == "ds_github_list_repos"
 
-    schema = tools["ds_github_list_repos"].inputSchema
+    schema = tools["ds_github_list_repos"].input_schema
     assert set(schema["properties"]) == {"owner", "limit"}
     assert schema["required"] == ["owner"]
 
     # Dependencies are invisible: the dependent tool takes no inputs.
-    assert tools["ds_github_languages"].inputSchema.get("properties", {}) == {}
+    assert tools["ds_github_languages"].input_schema.get("properties", {}) == {}
 
 
 async def test_tool_names_sanitise_dots_and_slashes(mcp):
@@ -193,7 +193,7 @@ async def test_google_sheets_tool_schemas_carry_param_types_and_descriptions(mcp
     await rebuild_datasource_tools(mcp, backend, lambda: _Container(backend))
     tools = {t.name: t for t in await mcp.list_tools()}
 
-    schema = tools["ds_google-sheets_append_values"].inputSchema
+    schema = tools["ds_google-sheets_append_values"].input_schema
     assert set(schema["properties"]) == {
         "spreadsheet_id", "range", "values", "value_input_option", "insert_data_option",
     }
@@ -234,7 +234,7 @@ async def test_reserved_and_invalid_param_names_keep_declared_names(mcp, monkeyp
 
     tools = {t.name: t for t in await mcp.list_tools()}
     assert "ds_credits_export" in tools
-    schema = tools["ds_credits_export"].inputSchema
+    schema = tools["ds_credits_export"].input_schema
     assert set(schema["properties"]) == {
         "from", "to", "class", "None", "_private", "page-size", "2fa", "p_import", "import",
     }
