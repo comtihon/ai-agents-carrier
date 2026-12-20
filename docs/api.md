@@ -25,6 +25,8 @@ GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
 DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
 GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
+POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
 # Scripts (Python script library)
 GET    /api/v1/scripts                        list scripts

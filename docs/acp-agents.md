@@ -23,8 +23,8 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 ## How an ACP step runs
 
 1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot if the
-   runtime has a limit. On a runner whose agent is known to be out of quota,
-   it first waits for the quota (see [Usage limits](#usage-limits)).
+   runtime has a limit. A runtime out of quota is handled before that, by the
+   workflow's quota queue (see [Usage limits](#usage-limits)).
 2. It opens a connection and sends `_proxy/launch` (with `agent` = the
    definition's `acp_agent`, and the workspace for a runner), then
    `initialize`, and `authenticate` when `agent_input.acp_auth_method` is set.
@@ -86,7 +86,6 @@ Keys of `agent_input` that ACP steps read. All are optional.
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
 | `runner_wait_s` | How long to wait for an offline runner. Default `ACP_RUNNER_WAIT_S` (600). |
-| `quota_max_wait_s` | Longest a step stays parked on a usage limit. Default `ACP_QUOTA_MAX_WAIT_S` (86400). |
 | `pool_grace_s`, `pool_wait_s` | [Runtime pool](agent-pools.md#timing) timing. |
 | `workspace_exclude` | Tar patterns kept out of a runner's workspace upload. |
 
@@ -287,28 +286,23 @@ stops the watcher.
 
 ## Usage limits
 
-When a subscription agent runs out of quota mid-step, carrier parks the step
-instead of failing it: the run state carries `_quota_wait_<step>` (`resume_at`,
-`kind`, `message`), and at the reset time carrier continues the same session
-with a "continue where you stopped" prompt — over the same connection, or with
-`session/load` on a new one when the old one is gone (also after a carrier
-restart). A parked step gives up its concurrency slot.
+When a subscription agent runs out of quota mid-step, the step ends with the
+limit, classified from the adapter's structured signal: the session is closed,
+the concurrency slot freed, and the runner remembers the limit (shown on the
+runner and its pool). The workflow's `fail_on_quota` decides what happens next:
+the run fails, or it is parked in the runtime's queue and the step runs again,
+in a new session told it was resumed, when the quota is back
+([usage limits](workflows.md#usage-limits-and-credits-fail_on_quota)).
 
 | Kind | Detected from | What carrier does |
 |---|---|---|
-| `usage_limit` | Claude's `_claude/rateLimit` updates or its "resets 3pm (Europe/Berlin)" message; Codex's "Try again at 3:42 PM" (in the runner's time zone) | wait until the reset (+1 min); no reset time: retry every `ACP_QUOTA_RETRY_S` (default 1800) |
-| `rate_limited`, `overloaded` | a 429 / overload the adapter did not absorb | retry after 1, 2, 4 … minutes, at most 15 |
-| `quota_exhausted` | out of credits, spend cap, plan does not include it | fail the step |
-
-A runner remembers an agent's limit, so later steps wait before launching it.
-Nothing waits longer than `ACP_QUOTA_MAX_WAIT_S` (default one day) or
-`agent_input.quota_max_wait_s`.
+| `usage_limit` | Claude's `_claude/rateLimit` updates or its "resets 3pm (Europe/Berlin)" message; Codex's "Try again at 3:42 PM" (in the runner's time zone) | end the step with the limit; the lock lasts until the reset (+`USAGE_LIMIT_RESUME_MARGIN_SECONDS`), without a reset time `QUOTA_RETRY_SECONDS` |
+| `quota_exhausted` | out of credits, spend cap, plan does not include it | end the step with the limit (out of credits); the lock lasts `QUOTA_RETRY_SECONDS` |
+| `rate_limited`, `overloaded` | a 429 / overload the adapter did not absorb | retry in the same session after 1, 2, 4 … minutes (at most 15); after 5 tries, treated like `usage_limit` |
 
 Messages without the adapter's structured signal (Codex's "You’ve hit your
 usage limit … try again at 4:42 PM." without `codex_error_info`, a plain 429)
-are recognised from their text. A limit the step still fails on is caught one
-level up: the agent step or dynamic job waits for the reset and runs again
-([usage limits](workflows.md#usage-limits-pause-and-resume)).
+are recognised from their text one level up, by the same rules.
 
 ## Settings
 
@@ -324,8 +318,6 @@ level up: the agent step or dynamic job waits for the reset and runs again
 | `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often it checks |
 | `PROXY_RELEASE_SOAK_S` | `3600` | Minimum release age |
 | `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (default `github-actions[bot]`) |
-| `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest wait on a usage limit |
-| `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when the reset time is unknown |
 | `ACP_POOL_GRACE_S`, `ACP_POOL_WAIT_S` | `120`, `0` | [Runtime pool](agent-pools.md#timing) timing |
 | `UI_BASE_URL` | unset | carrier-bridge URL, for the approval link a runner prints |
 
