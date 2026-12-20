@@ -116,7 +116,10 @@ async def server():
     hub = get_runner_hub()
     hub.backend = s.runners
     hub.sessions.clear()
-    srv = uvicorn.Server(uvicorn.Config(_with_test_subject(app), host="127.0.0.1", port=0, log_level="warning", lifespan="off"))
+    config = uvicorn.Config(
+        _with_test_subject(app), host="127.0.0.1", port=0, log_level="warning", lifespan="off", ws="websockets-sansio"
+    )
+    srv = uvicorn.Server(config)
     task = asyncio.create_task(srv.serve())
     while not srv.started:
         await asyncio.sleep(0.01)

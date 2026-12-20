@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import websockets
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
 
 from app.domain.models.agent_definition import AgentDefinition
 from app.infrastructure.acp.client import AcpConnection, AcpConnectionLost, to_ws_url
@@ -49,7 +50,7 @@ class FakeProxy:
         self.fail_config_option = False
 
     async def start(self) -> None:
-        self.server = await websockets.serve(self._handler, "127.0.0.1", 0, process_request=self._process, process_response=self._respond)
+        self.server = await serve(self._handler, "127.0.0.1", 0, process_request=self._process, process_response=self._respond)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
@@ -76,7 +77,7 @@ class FakeProxy:
                 msg = json.loads(raw)
                 self.received.append(msg)
                 asyncio.ensure_future(self._on_client(msg))
-        except websockets.ConnectionClosed:
+        except ConnectionClosed:
             pass
 
     async def emit(self, obj: dict) -> None:
@@ -85,7 +86,7 @@ class FakeProxy:
         if self.ws is not None:
             try:
                 await self.ws.send(frame)
-            except websockets.ConnectionClosed:
+            except ConnectionClosed:
                 pass
         if self.drop_after is not None and len(self.frames) == self.drop_after:
             self.drop_after = None
@@ -332,10 +333,28 @@ async def test_client_gives_up_when_proxy_refuses():
     proxy.token = "right"
     try:
         conn = AcpConnection(f"ws://127.0.0.1:{proxy.port}/acp", "wrong")
-        with pytest.raises(AcpConnectionLost):
+        with pytest.raises(AcpConnectionLost, match=r"proxy refused the connection \(HTTP 401\)"):
             await conn.connect()
     finally:
         await proxy.stop()
+
+
+@pytest.mark.parametrize("close_code", [4001, 4409])
+async def test_client_fails_pending_request_on_terminal_proxy_close(close_code: int) -> None:
+    async def close_after_request(ws: ServerConnection) -> None:
+        await ws.recv()
+        await ws.close(code=close_code)
+
+    async with serve(close_after_request, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        conn = AcpConnection(f"ws://127.0.0.1:{port}/acp", None)
+        try:
+            await conn.connect()
+            with pytest.raises(AcpConnectionLost, match=rf"close code {close_code}"):
+                await conn.request("session/prompt", timeout=2)
+            assert conn.lost
+        finally:
+            await conn.close()
 
 
 @pytest.mark.asyncio
