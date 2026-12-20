@@ -42,6 +42,15 @@ from app.infrastructure.orchestration.dynamic.dispatcher import (
     validate_jobs,
 )
 from app.infrastructure.orchestration.dynamic.meta_agent import MetaAction, MetaAgent, MetaDecision, MetaView
+from app.infrastructure.orchestration.usage_limits import (
+    RESUME_NOTE,
+    UsageLimit,
+    UsageLimitPolicy,
+    classify_usage_limit,
+    clock,
+    over_limit_reason,
+    too_long,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +72,9 @@ class JobOutcome(BaseModel):
     # Messages sent to the running agent that it never took (it cannot take
     # messages mid-run, or finished first): the job runs again with them.
     unread_messages: list[str] = Field(default_factory=list)
+    # A failure on the runtime's usage limit, as the runner classified it
+    # (UsageLimit.to_dict()); None: the engine classifies ``error`` itself.
+    usage_limit: dict[str, Any] | None = None
 
 
 class AttemptResult(JobOutcome):
@@ -234,6 +246,8 @@ class JobDag:
         request: str,
         run_id: str,
         workspace: dict[str, Any] | None = None,
+        runtime_keys: dict[str, str] | None = None,
+        limit_policy: UsageLimitPolicy | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -242,6 +256,9 @@ class JobDag:
         self.request = request
         self.run_id = run_id
         self.workspace = workspace or {}
+        # agent id → the quota it shares with others (runner agent, pool).
+        self.runtime_keys = runtime_keys or {}
+        self._limit_policy = limit_policy
         self._step = Step(status="run")
         # Live questions not yet answered, by job id: (attempt, child run id).
         self._live: dict[str, tuple[int, str | None]] = {}
@@ -295,7 +312,7 @@ class JobDag:
                 await self._consult()
                 continue
             launches = self._launch_ready()
-            if launches or self.state.running() or self._phase_over():
+            if launches or self.state.running() or self._phase_over() or self.wake_at() is not None:
                 break
             self._situation("phase_done")
         else:
@@ -308,7 +325,9 @@ class JobDag:
         if self.state.open_decisions():
             self.state.status = "waiting_approval"
             return "gate"
-        if self.state.running():
+        if self.state.running() or self.wake_at() is not None:
+            # Running attempts, or jobs waiting out a usage limit: the graph
+            # waits for events or for the earliest resume time.
             self.state.status = "running"
             return "run"
         if self.state.situations:
@@ -377,7 +396,13 @@ class JobDag:
             return
 
         if result.status == "failed":
+            limit = self._usage_limit(job, result)
+            if limit is not None:
+                self._defer(job, attempt, limit)
+                return
+            attempt.error = result.error  # a limit past the max wait says so
             self.state.log("attempt_failed", job.id, result.error or "")
+            job.limit_since, job.limit_waits = None, 0
             if self._retries_left(job):
                 job.status = "pending"
                 job.pending_reason = "retry"
@@ -388,6 +413,7 @@ class JobDag:
             return
 
         job.status = "finished"
+        job.limit_since, job.limit_waits = None, 0
         self.state.log("attempt_finished", job.id, str((result.output or {}).get("summary", ""))[:300])
         if result.unread_messages:
             # The agent finished before it could take what it was told: run it
@@ -406,6 +432,75 @@ class JobDag:
                 "feedback": output.get("feedback") or output.get("summary") or "validation failed",
                 "suggested_targets": _as_list(output.get("handback_to")),
             })
+
+    # ── usage limits ────────────────────────────────────────────────────────
+
+    @property
+    def limit_policy(self) -> UsageLimitPolicy:
+        if self._limit_policy is None:
+            self._limit_policy = UsageLimitPolicy.from_settings()
+        return self._limit_policy
+
+    def _usage_limit(self, job: Job, result: AttemptResult) -> UsageLimit | None:
+        """The usage limit *result* failed on, if it may be waited out; else None.
+
+        A limit whose wait would end past the max wait is not waited out: the
+        attempt counts as an ordinary failure, with that reason as its error.
+        """
+        now = clock().now()
+        if result.usage_limit:
+            limit = UsageLimit.from_dict(result.usage_limit)
+        else:
+            limit = classify_usage_limit(result.error, now=now, policy=self.limit_policy, backoff_attempt=job.limit_waits)
+        if limit is None:
+            return None
+        if too_long(limit, job.limit_since or now, self.limit_policy, now):
+            result.error = over_limit_reason(limit, self.limit_policy)
+            logger.info("dynamic job %s: %s", job.id, result.error)
+            return None
+        return limit
+
+    def _defer(self, job: Job, attempt: JobAttempt, limit: UsageLimit) -> None:
+        """Wait out a usage limit: no retry used, no meta-agent; the job runs again at resume_at."""
+        now = clock().now()
+        attempt.usage_limit = limit.to_dict()
+        job.status, job.pending_reason = "pending", "usage_limit"
+        job.resume_at = limit.resume_at
+        job.limit_since = job.limit_since or now
+        if limit.resets_at is None:
+            job.limit_waits += 1
+        for key in self._limit_keys(job.agent_id):
+            current = self.state.limited.get(key)
+            if current is None or current < limit.resume_at:
+                self.state.limited[key] = limit.resume_at
+        self.state.log(
+            "usage_limit", job.id,
+            f"agent {job.agent_id} hit its usage limit; resuming at {limit.resume_at.isoformat()} "
+            f"({'reset ' + limit.resets_at.isoformat() if limit.resets_at else 'reset unknown, backoff'}): {limit.message}",
+        )
+        logger.info(
+            "dynamic job %s (agent %s): usage limit, paused until %s",
+            job.id, job.agent_id, limit.resume_at.isoformat(),
+        )
+
+    def _limit_keys(self, agent_id: str) -> list[str]:
+        keys = [f"agent:{agent_id}"]
+        if self.runtime_keys.get(agent_id):
+            keys.append(self.runtime_keys[agent_id])
+        return keys
+
+    def _blocked_until(self, job: Job, now: datetime) -> datetime | None:
+        """When *job* may start at the earliest, if that is still ahead (usage limits)."""
+        times = [job.resume_at] if job.resume_at is not None else []
+        times += [t for k in self._limit_keys(job.agent_id) if (t := self.state.limited.get(k)) is not None]
+        latest = max(times, default=None)
+        return latest if latest is not None and latest > now else None
+
+    def wake_at(self) -> datetime | None:
+        """The earliest time a job waiting out a usage limit may start; None when none waits."""
+        now = clock().now()
+        times = [t for j in self.state.jobs if j.status == "pending" and (t := self._blocked_until(j, now)) is not None]
+        return min(times, default=None)
 
     def _retries_left(self, job: Job) -> bool:
         """Failed attempts since the job last ran for another reason, against the budget."""
@@ -555,7 +650,8 @@ class JobDag:
         if errors:
             return errors
         trial = JobDag(config=self.config, state=self.state.model_copy(deep=True), meta=self.meta,
-                       roster=self.roster, request=self.request, run_id=self.run_id, workspace=self.workspace)
+                       roster=self.roster, request=self.request, run_id=self.run_id, workspace=self.workspace,
+                       runtime_keys=self.runtime_keys, limit_policy=self._limit_policy)
         trial._live = dict(self._live)
         try:
             trial._apply(decision, situations, dry_run=True)
@@ -644,6 +740,11 @@ class JobDag:
         updated = Job.model_validate({**job.model_dump(), **a.changes})  # raises on malformed changes
         for key in a.changes:
             setattr(job, key, getattr(updated, key))
+        if "agent_id" in a.changes and job.resume_at is not None:
+            # Moved off the agent whose usage limit it waited out.
+            job.resume_at = None
+            if job.pending_reason == "usage_limit":
+                job.pending_reason = "rewind"
         if job.status in ("finished", "failed", "skipped", "waiting"):
             job.status, job.pending_reason = "pending", job.pending_reason or "rewind"
         self.state.log("job_updated", job.id, ", ".join(a.changes))
@@ -805,14 +906,24 @@ class JobDag:
         for job in running:
             per_agent[job.agent_id] = per_agent.get(job.agent_id, 0) + 1
         launches: list[Launch] = []
+        now = clock().now()
+        for key, until in list(self.state.limited.items()):
+            if until <= now:
+                del self.state.limited[key]
         for job in self._ready():
             if len(running) + len(launches) >= self.config.limits.max_parallel:
                 break
+            if self._blocked_until(job, now) is not None:
+                continue  # its agent is out of quota until then
             entry = self.config.pool_entry(job.agent_id)
             cap = entry.max_instances if entry else 1
             if per_agent.get(job.agent_id, 0) >= cap:
                 continue
             per_agent[job.agent_id] = per_agent.get(job.agent_id, 0) + 1
+            if job.pending_reason == "usage_limit":
+                job.note("system", RESUME_NOTE)
+                job.pending_reason = "resume"
+            job.resume_at = None
             fresh = job.new_notes()
             attempt = JobAttempt(
                 n=len(job.attempts) + 1,
@@ -942,11 +1053,13 @@ def reset_for_retry(raw: dict[str, Any]) -> dict[str, Any]:
             job.status = "pending"
             job.awaiting = []
             job.pending_reason = "retry"
+            job.resume_at, job.limit_since, job.limit_waits = None, None, 0
             state.decisions.append(Decision(
                 id=uuid.uuid4().hex[:10], kind="escalation", summary=f"manual retry of {job.id}",
                 payload={"job_id": job.id}, resolved=True, approved=True, reason="manual retry",
             ))
     state.situations = [s for s in state.situations if s.kind != "live_question"]
+    state.limited = {}
     state.status = "running" if state.jobs else "planning"
     state.finished = False
     state.error = None

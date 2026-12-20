@@ -419,6 +419,9 @@ Rejecting a decision is an instruction to the meta-agent, not the end of the
 run.
 
 **Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+A job attempt that fails on its runtime's usage limit is not a failure: the job
+waits for the reset and runs again, without using a retry or asking the
+meta-agent ([usage limits](workflows.md#usage-limits-pause-and-resume)).
 
 **Gotchas:** each job attempt runs as a child run, through the same code as an
 agent step, so runtimes, add-ons and the quality gate apply. The step is

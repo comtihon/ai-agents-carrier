@@ -179,6 +179,11 @@ def _job_line(job: Job) -> str:
         + (f" owns={job.owns}" if job.owns else "")
     )
     parts = [head, f"  brief: {_truncate(job.prompt, 600)}"]
+    if job.status == "pending" and job.resume_at is not None:
+        parts.append(
+            f"  paused: its agent hit a usage limit; carrier resumes it at {job.resume_at.isoformat()} "
+            "by itself (no action needed; you may move it to another agent with update_job)"
+        )
     if job.output is not None:
         parts.append(f"  output: {_truncate(job.output, 1500)}")
     last = job.last
@@ -203,6 +208,8 @@ def render_view(view: MetaView) -> str:
         )
     if config.shared_volume is not None:
         context.append(f"All jobs share a volume at {config.shared_volume.mount_point}.")
+    if config.automation == "bypass":
+        context.append("Automation is bypass: no human answers. Never use ask_human; decide yourself.")
     if config.dispatcher_instructions.strip():
         context.append("Author's instructions:\n" + config.dispatcher_instructions.strip())
     situations = "\n".join(
@@ -241,7 +248,10 @@ class LlmMetaAgent:
     async def decide(self, view: MetaView, validate: Validate) -> MetaDecision:
         user = render_view(view)
         text = await self._ask(user)
-        for attempt in range(2):
+        # One repair turn; an answer that only asks a human nobody is there to
+        # answer (bypass) gets one more, as a normal turn, instead of failing.
+        repairs, bypass_turn = 1, False
+        while True:
             try:
                 decision = MetaDecision.model_validate(_extract_json(text))
                 errors = validate(decision)
@@ -249,8 +259,17 @@ class LlmMetaAgent:
                 errors = [f"answer is not valid JSON for the schema: {exc}"]
             if not errors:
                 return decision
-            if attempt == 1:
+            if repairs == 0:
+                if not bypass_turn and any(e.startswith("ask_human: nobody answers") for e in errors):
+                    bypass_turn = True
+                    logger.info("meta-agent asked a human in bypass mode; asking it to decide itself")
+                    text = await self._ask(
+                        user + "\n\nNobody answers in bypass mode: you cannot ask a human. Decide yourself, "
+                        "with your best judgement, and state your assumptions in the summary."
+                    )
+                    continue
                 raise DispatcherError("meta-agent answer still invalid after repair: " + "; ".join(errors))
+            repairs -= 1
             logger.info("meta-agent answer invalid, repairing: %s", errors)
             text = await self._ask(
                 user
@@ -260,4 +279,3 @@ class LlmMetaAgent:
                 + "\n- ".join(errors)
                 + "\n\nAnswer again, fixing every problem."
             )
-        raise DispatcherError("unreachable")

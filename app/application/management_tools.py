@@ -520,6 +520,9 @@ async def get_run(deps: ManagementDeps, run_id: str) -> str:
     outcome = run_outcome(run)
     if outcome and outcome != run.status:
         parts.append(f"Outcome: {outcome}")
+    pause = getattr(run, "pause", None)
+    if pause is not None:
+        parts.append(f"Paused until {pause.resume_at.isoformat()} ({pause.reason}, step {pause.step_id})")
     if run.step_statuses:
         parts.append("Steps:")
         for step_id, status in run.step_statuses.items():
