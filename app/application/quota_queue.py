@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import NoReturn
 
 from app.domain.models.quota_lock import QuotaLock, QuotaQueueEntry
@@ -196,6 +196,7 @@ class QuotaQueue:
         for entry in list(lock.queue):
             if await self._status(entry.run_id) in (*_FINAL, None):  # unknown stays
                 await self.store.remove(key, entry.run_id)
+                self._failures.pop((key, entry.run_id), None)
         current = await self.store.get(key)
         if current is not None and current.releases_all(now):
             await self._release_all(key, now)
@@ -227,7 +228,7 @@ class QuotaQueue:
             if status == "waiting_quota" and await self._try_resume(key, entry):
                 resumed += 1
             else:
-                await self._retry_later(key, entry)
+                await self._retry_later(key, entry, failed=status == "waiting_quota")
         if entries:
             logger.info("runtime '%s': quota back, released %d queued run(s) (%d resumed)", key, len(entries), resumed)
 
@@ -248,13 +249,14 @@ class QuotaQueue:
             if status not in ("waiting_quota", _UNKNOWN):
                 # It stopped waiting (finished, or waits for something else now).
                 await self.store.clear_active(key, entry.run_id)
+                self._failures.pop((key, entry.run_id), None)
                 continue
             if status == "waiting_quota" and self._resume is not None and await self._try_resume(key, entry):
                 logger.info("runtime '%s': resumed run %s at step '%s'", key, entry.run_id, entry.step_id)
             elif self._resume is None:
                 await self.store.requeue_front(key, entry.run_id, entry.step_id, entry.enqueued_at)
             else:
-                await self._retry_later(key, entry)
+                await self._retry_later(key, entry, failed=status == "waiting_quota")
             break
 
     async def _try_resume(self, key: str, entry: QuotaQueueEntry) -> bool:
@@ -268,16 +270,23 @@ class QuotaQueue:
             self._failures.pop((key, entry.run_id), None)
         return ok
 
-    async def _retry_later(self, key: str, entry: QuotaQueueEntry) -> None:
-        """Not resumed (it failed, or its status could not be read): try again on the next tick,
-        from its place; after ``MAX_RESUME_FAILURES`` failures in a row from the end of the queue."""
-        n = self._failures.get((key, entry.run_id), 0) + 1
-        self._failures[(key, entry.run_id)] = n
+    async def _retry_later(self, key: str, entry: QuotaQueueEntry, *, failed: bool) -> None:
+        """Not resumed: try again on the next tick, from its place. A resume that *failed*
+        ``MAX_RESUME_FAILURES`` times in a row goes to the end of the queue instead (an
+        unreadable status does not count: the store is down, not the run)."""
         since = entry.enqueued_at
-        if n >= MAX_RESUME_FAILURES:
-            logger.error("runtime '%s': run %s could not be resumed %d times; moving it to the end", key, entry.run_id, n)
-            self._failures.pop((key, entry.run_id), None)
-            since = _now()
+        if failed:
+            n = self._failures.get((key, entry.run_id), 0) + 1
+            self._failures[(key, entry.run_id)] = n
+            if n >= MAX_RESUME_FAILURES:
+                logger.error(
+                    "runtime '%s': run %s could not be resumed %d times; moving it to the end", key, entry.run_id, n,
+                )
+                self._failures.pop((key, entry.run_id), None)
+                lock = await self.store.get(key)
+                last = max((e.enqueued_at for e in lock.queue), default=entry.enqueued_at) if lock else entry.enqueued_at
+                # Strictly after everyone queued (ms precision in Mongo, ties sort by run id).
+                since = max(_now(), last + timedelta(milliseconds=1))
         await self.store.requeue_front(key, entry.run_id, entry.step_id, since)
 
     async def _status(self, run_id: str) -> str | None:
