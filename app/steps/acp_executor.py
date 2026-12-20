@@ -36,6 +36,7 @@ from app.domain.models.runner import AgentLimit
 from app.infrastructure.acp.client import AcpConnection, AcpError, AcpMethodError, to_ws_url
 from app.services import agent_inbox
 from app.steps.acp_limits import LimitInfo, classify_limit
+from app.application.runner_workspaces import workspace_state_key
 from app.steps.acp_runner_workspace import WorkspaceUnavailable, runner_workspace
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -483,6 +484,10 @@ async def run_acp_agent(
                 # The machine reports its workspace when it connects.
                 runner = await hub.backend.get_runner(runner.id) or runner
             cwd = _session_cwd(agent_def, runner, run_id)
+            if runner is not None and not (agent_def.agent_input or {}).get("acp_cwd"):
+                # The run's own directory on the machine: removed when the run ends
+                # (app.application.runner_workspaces). A configured acp_cwd is the user's.
+                await sink.set_state(workspace_state_key(step_id), {"runner_id": runner.id, "dir": cwd})
         return cwd
 
     async def launch_workspace() -> dict[str, Any] | None:

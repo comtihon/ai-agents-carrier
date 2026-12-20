@@ -261,7 +261,9 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
 # State keys that are written to Mongo directly (POST /agent/progress and
 # poll-forwarding) and never flow through the LangGraph checkpoint. A run.state
 # rebuild from a graph snapshot would clobber them, so they are re-overlaid.
-_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_",)
+# _runner_workspace_: where a step ran on a machine, removed when the run ends
+# (app.application.runner_workspaces); written by the ACP executor, not the graph.
+_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_", "_runner_workspace_")
 
 
 async def merge_out_of_band_state(run_repository, run_id: str, merged: dict) -> dict:
@@ -768,7 +770,9 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
-        await cleanup_run_agents(run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository)
+        await cleanup_run_agents(
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository, run_repository=run_repository,
+        )
         return
 
     snap = await runner.graph.aget_state(config)
@@ -863,7 +867,9 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
-        await cleanup_run_agents(run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository)
+        await cleanup_run_agents(
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository, run_repository=run_repository,
+        )
 
     if run.status == "waiting_agent" and run.current_step:
         # Extract agent_url from the interrupt payload and persist it on the run

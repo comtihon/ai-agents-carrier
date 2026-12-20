@@ -210,7 +210,7 @@ async def terminate_run(
             raise RunControlError(409, f"Run is not active (status: {current.status if current else 'gone'})")
         run = await container.run_repository.get(run_id) or run
     from app.services.agent_cleanup import cleanup_run_agents
-    await cleanup_run_agents(run_id, container.settings)
+    await cleanup_run_agents(run_id, container.settings, run_repository=container.run_repository)
     # Dynamic job attempts run in the background of their step: stop them.
     from app.infrastructure.orchestration.dynamic.hub import close_hubs
     close_hubs(run_id)
@@ -220,7 +220,7 @@ async def terminate_run(
         try:
             for child in await list_children(run_id):
                 if child.status in ("running", "waiting_agent", "waiting_approval", "waiting_quota"):
-                    await cleanup_run_agents(child.id, container.settings)
+                    await cleanup_run_agents(child.id, container.settings, run_repository=container.run_repository)
                     full = await container.run_repository.get(child.id)
                     if full is not None:
                         full.status = "cancelled"
@@ -395,7 +395,7 @@ async def _resume_rejected(
     await on_finish.run_on_finish(runner, run, container.run_repository)
     if run.status in ("cancelled", "rejected"):
         from app.services.agent_cleanup import cleanup_run_agents
-        await cleanup_run_agents(run.id, container.settings)
+        await cleanup_run_agents(run.id, container.settings, run_repository=container.run_repository)
     if run.status in ("completed", "failed", "cancelled", "rejected"):
         container.live_runners.pop(run.id, None)
 

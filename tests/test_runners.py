@@ -20,6 +20,7 @@ from langchain_core.messages import AIMessage
 import app.steps.acp_executor as acp_executor
 import app.steps.acp_runner_workspace as acp_runner_workspace
 from app.api.app import create_app
+from app.application.runner_workspaces import recorded_workspaces, remove_run_workspaces
 from app.application.runners import get_runner_hub, sha256
 from app.core.config import Settings
 from app.core.container import ApplicationContainer
@@ -259,6 +260,9 @@ class FakeRunner:
         self.forget_after_limit = False
         self.refuse_config_on_load = False
         self.upload_result: dict = {"event": "uploaded", "bytes": 10}
+        # Answer to _proxy/remove_workspace; None: an older proxy without the method.
+        self.remove_result: dict | None = {"removed": True}
+        self.removed: list[str] = []
 
     async def start(self) -> None:
         self.control = await websockets.connect(self.s.ws, additional_headers={"Authorization": f"Bearer {self.token}"})
@@ -291,6 +295,13 @@ class FakeRunner:
                 asyncio.create_task(self._data(cid, int(p.get("last_seq") or 0)))
             elif msg.get("method") == "_proxy/close":
                 await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}))
+            elif msg.get("method") == "_proxy/remove_workspace":
+                if self.remove_result is None:
+                    await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                        "code": -32601, "message": "unknown method _proxy/remove_workspace"}}))
+                    continue
+                self.removed.append(msg["params"]["dir"])
+                await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": self.remove_result}))
 
     async def _data(self, cid: str, last_seq: int) -> None:
         conn = self.conns[cid]
@@ -425,6 +436,65 @@ async def test_runner_step_runs_on_the_machine(server):
         assert "env_vars" not in new["_meta"]["carrier"]
     finally:
         await fake.stop()
+
+
+async def test_a_finished_run_removes_its_directory_on_the_machine(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs)
+        assert recorded_workspaces(runs.run.state) == [("rnr-1", "/home/val/carrier-workspaces/run-1")]
+        assert await remove_run_workspaces("run-1", runs) == 1
+        assert fake.removed == ["/home/val/carrier-workspaces/run-1"]
+    finally:
+        await fake.stop()
+
+
+async def test_a_machine_that_keeps_the_directory_or_runs_an_older_proxy_does_not_fail_the_cleanup(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs)
+        fake.remove_result = {"removed": False, "reason": "disabled"}
+        assert await remove_run_workspaces("run-1", runs) == 0
+        fake.remove_result = None
+        assert await remove_run_workspaces("run-1", runs) == 0
+    finally:
+        await fake.stop()
+    # Offline machine: kept for its own clean-up, no error either.
+    assert await remove_run_workspaces("run-1", runs) == 0
+
+
+async def test_a_configured_acp_cwd_is_never_removed(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs, agent_input={"acp_cwd": "/home/val/src/my-repo"})
+        assert dict(fake.calls)["session/new"]["cwd"] == "/home/val/src/my-repo"
+        assert recorded_workspaces(runs.run.state) == []
+        assert await remove_run_workspaces("run-1", runs) == 0
+        assert fake.removed == []
+    finally:
+        await fake.stop()
+
+
+async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
+    import app.application.runner_workspaces as runner_workspaces
+    from app.services.agent_cleanup import cleanup_run_agents
+
+    remove = AsyncMock(return_value=1)
+    monkeypatch.setattr(runner_workspaces, "remove_run_workspaces", remove)
+    monkeypatch.setattr("app.runtime.k8s.K8sRuntime.terminate_by_run_id", AsyncMock())
+    monkeypatch.setattr("app.runtime.docker.DockerRuntime.terminate_by_run_id", AsyncMock())
+    repo = Runs()
+    await cleanup_run_agents("run-1", Settings(), run_repository=repo)
+    remove.assert_awaited_once_with("run-1", repo)
 
 
 S3_CONFIG = {"system_prompt": "be good", "extra": {"s3_bucket": "ws-bucket", "s3_path": "runs/run-1/", "workspace_exclude": ["*.jpg"]}}

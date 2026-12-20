@@ -351,7 +351,9 @@ async def _with_usage_limit(
 async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings, cleanup_run_agents, runner) -> None:
     try:
         # Agents are per attempt: nothing reuses a job's pod.
-        await cleanup_run_agents(child.id, settings, warm_pod_repository=runner._warm_pod_repository)
+        await cleanup_run_agents(
+            child.id, settings, warm_pod_repository=runner._warm_pod_repository, run_repository=repo,
+        )
     except Exception:
         logger.debug("cleanup for job run %s failed", child.id, exc_info=True)
     if repo is None:

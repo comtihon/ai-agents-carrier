@@ -140,6 +140,27 @@ runners to the new instance: the old one closes their sockets with 4000
 (acp-web-proxy reconnects) and exits, and the new one re-attaches its runner
 steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
 
+### Run directories on the machine
+
+A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
+sets `agent_input.acp_cwd`). Carrier records that directory in the run's state
+(`_runner_workspace_<step_id>` = `{runner_id, dir}`) and, when the run ends
+(completed, failed, cancelled, rejected, terminated or deleted; a dynamic
+job's attempt when it closes), asks the machine to delete it with
+`_proxy/remove_workspace {dir}` on the control socket. A directory set with
+`acp_cwd` is never removed.
+
+The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
+`workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),
+never a directory a connection still uses, and an older proxy answers "unknown
+method". A machine that is offline when the run ends, or a carrier restart in
+between, leaves the directory to the proxy's own sweep (`workspace_autoclean_days: 7`
+deletes directories whose session ended more than a week ago). Retrying a
+failed run after its directory was removed starts the retried steps in an
+empty directory (or from the workspace archive, with an `s3` addon).
+Files agents write outside the workspace (for example under `/tmp`) are not
+covered.
+
 ### Claude Code and Codex in a container
 
 acp-web-proxy ships two agent images, documented in
