@@ -679,23 +679,6 @@ class Settings(BaseSettings):
     github_dedup_window_seconds: int = Field(default=3600, alias="GITHUB_DEDUP_WINDOW_SECONDS")
     github_timeout_seconds: float = Field(default=15.0, alias="GITHUB_TIMEOUT_SECONDS")
 
-    # --- Trigger reconciler (app.application.trigger_reconciler) ---
-    # Self-healing of event-triggered workflows: GitHub routing rules and
-    # sentry_trigger steps with `reconcile: true` are re-evaluated on a
-    # schedule, so a failed run is retried without a new event. Off: no pass.
-    reconcile_enabled: bool = Field(default=True, alias="RECONCILE_ENABLED")
-    # How often open pull requests are checked against `reconcile` rules.
-    github_reconcile_interval_seconds: int = Field(default=900, alias="GITHUB_RECONCILE_INTERVAL_SECONDS")
-    # How often unresolved Sentry issues are checked against `reconcile` triggers.
-    sentry_reconcile_interval_seconds: int = Field(default=1800, alias="SENTRY_RECONCILE_INTERVAL_SECONDS")
-    # Runs the reconciler starts for one pull request / issue (per workflow)
-    # that may fail before it gives up and asks for a human.
-    reconcile_max_attempts: int = Field(default=3, alias="RECONCILE_MAX_ATTEMPTS")
-    # Reconciler-started runs of one workflow that may be active at a time.
-    reconcile_concurrency: int = Field(default=1, alias="RECONCILE_CONCURRENCY")
-    # Unresolved Sentry issues read per pass (one page, max 100).
-    sentry_reconcile_max_issues: int = Field(default=100, alias="SENTRY_RECONCILE_MAX_ISSUES")
-
     # --- Helm agent runtime hardening (app.runtime.k8s) ---
     # Charts (fnmatch globs over the chart reference) an agent definition may
     # deploy. Empty: no helm chart may be deployed at all. Only ADMIN may set

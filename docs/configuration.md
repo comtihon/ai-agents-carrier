@@ -106,12 +106,6 @@
 | `USAGE_LIMIT_RESUME_MARGIN_SECONDS` | `120` | Added to the reset time before an agent step or dynamic job runs again |
 | `USAGE_LIMIT_BACKOFF_SECONDS` | `900` | First wait when a usage limit gives no reset time; doubles per consecutive wait |
 | `USAGE_LIMIT_BACKOFF_MAX_SECONDS` | `14400` | Longest single backoff wait |
-| `RECONCILE_ENABLED` | `true` | Run the trigger reconciler's passes ([GitHub](github.md#reconcile-self-healing-of-failed-runs), [Sentry](sentry.md#reconcile-true-retry-without-a-new-webhook)) |
-| `GITHUB_RECONCILE_INTERVAL_SECONDS` | `900` | How often GitHub routing rules with `reconcile: true` are re-evaluated |
-| `SENTRY_RECONCILE_INTERVAL_SECONDS` | `1800` | How often `sentry_trigger` steps with `reconcile: true` look at unresolved issues |
-| `SENTRY_RECONCILE_MAX_ISSUES` | `100` | Unresolved Sentry issues read per reconcile pass (max 100) |
-| `RECONCILE_MAX_ATTEMPTS` | `3` | Failed reconciler-started runs per pull request / issue before carrier gives up and comments |
-| `RECONCILE_CONCURRENCY` | `1` | Reconciler-started runs of one workflow that may be active at once |
 | `USAGE_LIMIT_MAX_WAIT_SECONDS` | `93600` | A usage-limit wait ending later than this after the limit was first hit is not taken; the step fails, saying why |
 
 ## Error reporting (Sentry SDK)

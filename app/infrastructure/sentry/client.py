@@ -86,11 +86,11 @@ class SentryClient:
             return httpx.AsyncClient(transport=self._transport, timeout=self._timeout, headers=headers)
         return guarded_client(timeout=self._timeout, headers=headers)
 
-    async def _request(self, method: str, path: str, body: dict | None = None, params: dict | None = None) -> Any:
+    async def _request(self, method: str, path: str, body: dict | None = None) -> Any:
         url = f"{self._base}/api/0/organizations/{self._org}{path}"
         try:
             async with self._client() as client:
-                resp = await client.request(method, url, json=body, params=params)
+                resp = await client.request(method, url, json=body)
         except httpx.HTTPError as exc:
             raise SentryError(f"Sentry unreachable: {type(exc).__name__}") from exc
         if resp.status_code >= 400:
@@ -115,15 +115,6 @@ class SentryClient:
 
     async def get_issue(self, issue_id: Any) -> dict:
         return await self._request("GET", f"/issues/{check_issue_id(issue_id)}/")
-
-    async def list_issues(self, query: str = "is:unresolved", *, limit: int = 100, stats_period: str = "") -> list[dict]:
-        """The organization's issues matching *query* (Sentry search syntax),
-        newest activity first; at most *limit* (one page, max 100)."""
-        params: dict[str, Any] = {"query": query, "limit": max(1, min(int(limit), 100)), "sort": "date"}
-        if stats_period:
-            params["statsPeriod"] = stats_period
-        data = await self._request("GET", "/issues/", params=params)
-        return [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
 
     async def get_latest_event(self, issue_id: Any) -> dict:
         return await self._request("GET", f"/issues/{check_issue_id(issue_id)}/events/latest/")

@@ -149,16 +149,12 @@ class GitHubEventRouter:
         spawn: Spawn | None = None,
         delivery_window_seconds: int = 259200,
         default_dedup_seconds: int = 3600,
-        reconcile_store: Any = None,
     ) -> None:
         self._github = integration
         self._start_workflow = start_workflow
         self._spawn = spawn
         self._delivery_window = int(delivery_window_seconds)
         self._default_dedup = int(default_dedup_seconds)
-        # app.infrastructure.persistence.reconcile_backend: every run a rule
-        # starts for a pull request is noted for the trigger reconciler.
-        self._reconcile = reconcile_store
 
     @property
     def _claims(self):
@@ -227,7 +223,9 @@ class GitHubEventRouter:
         client = await self._github.client(installation_id)
         outcomes = []
         for subject in subjects:
-            rule = await self.match(client, policy, subject)
+            if subject.get("pr_number") and needs_pull_request(policy):
+                await self._enrich(client, subject, policy)
+            rule = first_match(policy, subject)
             if rule is None:
                 outcomes.append({"rule": None, "action": None})
                 continue
@@ -240,13 +238,6 @@ class GitHubEventRouter:
                 outcome = await self._run_workflow(rule, subject)
             outcomes.append({"rule": rule.name, **outcome})
         return outcomes
-
-    async def match(self, client: GitHubClient, policy: GitHubPolicy, subject: dict[str, Any]) -> Rule | None:
-        """The rule that decides *subject* (filled in from GitHub first when
-        a rule needs pull request details), or None."""
-        if subject.get("pr_number") and needs_pull_request(policy):
-            await self._enrich(client, subject, policy)
-        return first_match(policy, subject)
 
     async def _enrich(self, client: GitHubClient, subject: dict[str, Any], policy: GitHubPolicy) -> None:
         """Add the pull request's author, title, labels and update type.
@@ -266,21 +257,7 @@ class GitHubEventRouter:
             subject["sha"] = sha
         subject.update((await detect_update_type(client, subject["repo"], pr, policy.dependabot_groups)).to_dict())
 
-    @staticmethod
-    def reconcile_key(rule: Rule, subject: dict[str, Any]) -> str:
-        """The trigger reconciler's key of a rule and pull request."""
-        return f"github:{rule.name}:{subject['repo']}#{subject['pr_number']}"
-
-    async def start_rule_workflow(
-        self, rule: Rule, subject: dict[str, Any], *, message_id: str | None = None, reconciled: bool = False,
-    ) -> dict[str, Any]:
-        """Start *rule*'s workflow for *subject* as an event would (dedup
-        window included). The trigger reconciler's entry point."""
-        return await self._run_workflow(rule, subject, message_id=message_id, reconciled=reconciled)
-
-    async def _run_workflow(
-        self, rule: Rule, subject: dict[str, Any], *, message_id: str | None = None, reconciled: bool = False,
-    ) -> dict[str, Any]:
+    async def _run_workflow(self, rule: Rule, subject: dict[str, Any]) -> dict[str, Any]:
         target = (
             subject.get("pr_number") or subject.get("issue_number") or subject.get("branch")
             or subject.get("alert_number") or "-"
@@ -302,10 +279,7 @@ class GitHubEventRouter:
             "delivery_id": subject.get("delivery_id"),
             "rule": rule.name,
         }
-        if reconciled:
-            trigger_info["reconciled"] = True
-        if message_id is None and subject.get("delivery_id"):
-            message_id = f"github/{subject.get('delivery_id')}/{rule.name}/{target}"
+        message_id = f"github/{subject.get('delivery_id')}/{rule.name}/{target}" if subject.get("delivery_id") else None
         try:
             run_id = await self._start_workflow(rule.workflow_id, ev.request_text(subject), subject, trigger_info, message_id)
         except Exception:
@@ -317,19 +291,4 @@ class GitHubEventRouter:
             return {**outcome, "run_id": None, "reason": "not started"}
         if window and self._claims is not None:
             await self._claims.attach_run(key, run_id)
-        await self._note_start(rule, subject, run_id, reconciled)
         return {**outcome, "run_id": run_id, "reason": None}
-
-    async def _note_start(self, rule: Rule, subject: dict[str, Any], run_id: str, reconciled: bool) -> None:
-        if self._reconcile is None or not subject.get("pr_number"):
-            return
-        try:
-            await self._reconcile.record_start(
-                self.reconcile_key(rule, subject), source="github", workflow_id=rule.workflow_id,
-                target={"repo": subject["repo"], "number": int(subject["pr_number"]),
-                        "installation_id": subject.get("installation_id") or "", "rule": rule.name},
-                version=str(subject.get("sha") or ""), run_id=run_id,
-                by="reconciler" if reconciled else "event",
-            )
-        except Exception:  # noqa: BLE001 - the run is started; the reconciler only knows less
-            logger.warning("GitHub rule '%s': noting run %s for the reconciler failed", rule.name, run_id, exc_info=True)

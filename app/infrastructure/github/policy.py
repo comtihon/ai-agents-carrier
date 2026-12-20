@@ -21,7 +21,7 @@ Example, the CI/CD loop of one product::
          branches: [staging], authors: ["dependabot[bot]", "carrier-bot[bot]"],
          update_types: [patch, minor], action: auto_merge}
       - {name: fix red PR, events: [check_run], conclusions: [failure], pull_request: true,
-         branches: [staging], action: workflow, workflow_id: fix-pr, reconcile: true}
+         branches: [staging], action: workflow, workflow_id: fix-pr}
       - {name: escalate major, events: [check_run], conclusions: [success],
          update_types: [major], authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major}
       - {name: red staging, events: [check_run], conclusions: [failure], pull_request: false,
@@ -44,8 +44,6 @@ from app.infrastructure.github.update_type import MAJOR, UPDATE_TYPES
 # Never merged into, whatever the policy says.
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 MERGEABLE_UPDATE_TYPES = ("patch", "minor")
-# Events the reconciler can rebuild from a pull request's current state.
-RECONCILE_EVENTS = ("check_run", "check_suite", "pull_request")
 
 
 def _clean(values: list[str]) -> list[str]:
@@ -71,11 +69,6 @@ class Rule(BaseModel):
     action: Literal["workflow", "auto_merge"]
     workflow_id: str = ""
     dedup_window_seconds: int | None = None
-    # Self-healing (app.application.trigger_reconciler): every
-    # GITHUB_RECONCILE_INTERVAL_SECONDS, open pull requests this rule matches
-    # are evaluated as if their event had just arrived, so a failed run is
-    # retried (up to RECONCILE_MAX_ATTEMPTS) without a new event.
-    reconcile: bool = False
 
     @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types")
     @classmethod
@@ -96,16 +89,6 @@ class Rule(BaseModel):
         self.workflow_id = self.workflow_id.strip()
         if self.action == "workflow" and not self.workflow_id:
             raise ValueError(f"rule '{self.name}': action workflow needs a workflow_id")
-        if self.reconcile:
-            if self.action != "workflow":
-                raise ValueError(f"rule '{self.name}': reconcile needs action workflow")
-            if self.pull_request is False:
-                raise ValueError(f"rule '{self.name}': reconcile works on pull requests only")
-            other = set(self.events) - set(RECONCILE_EVENTS)
-            if other:
-                raise ValueError(
-                    f"rule '{self.name}': reconcile can replay only {list(RECONCILE_EVENTS)}, not {sorted(other)}"
-                )
         return self
 
 
