@@ -97,7 +97,8 @@ class DynamicQuota:
             if any(e.run_id == self.run_id for e in lock.queue):
                 await self.queue.store.remove(key, self.run_id)
             if lock.active is not None and lock.active.run_id == self.run_id:
-                await self.queue.done(run_id=self.run_id, key=key)
+                # Not needed any more: it gives up the probe without an answer.
+                await self.queue.done(run_id=self.run_id, key=key, answered=False)
             else:
                 await self.queue.store.delete_if_idle(key, clock().now())
 

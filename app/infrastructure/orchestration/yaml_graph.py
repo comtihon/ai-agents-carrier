@@ -2402,14 +2402,15 @@ class YamlGraphRunner:
         except Exception as exc:
             limit = ul.classify_error(exc, tz=info.tz if info else None, policy=policy)
             if limit is None:
-                await queue.done(run_id=run_id, key=key)
+                # Failed for another reason: not proof the quota is back.
+                await queue.done(run_id=run_id, key=key, answered=False)
                 raise
             # The meta-LLM's account (llm:<provider>) may be the one out of quota.
             hit_key = ul.limit_error_key(exc) or key
             if info is not None and hit_key == key:
                 await ul.mark_runner_limited(info, limit)
             if hit_key != key:
-                await queue.done(run_id=run_id, key=key)
+                await queue.done(run_id=run_id, key=key, answered=False)
             if not fail and run is not None:
                 await park(hit_key, limit.message, limit.resets_at, limit.resume_at)
             logger.info(

@@ -81,8 +81,10 @@ class QuotaLockStore(ABC):
         """Queue *run_id* on *key* (once), ordered by *since* (when it first waited; default now)."""
 
     @abstractmethod
-    async def requeue_front(self, key: str, run_id: str, step_id: str) -> None:
-        """Put *run_id* back at the head (a resume that did not take place)."""
+    async def requeue_front(
+        self, key: str, run_id: str, step_id: str, enqueued_at: dt.datetime | None = None,
+    ) -> None:
+        """Put *run_id* back at the head (a resume that did not take place), keeping when it first waited."""
 
     @abstractmethod
     async def claim_next(self, key: str, now: dt.datetime) -> QuotaQueueEntry | None:
@@ -90,12 +92,14 @@ class QuotaLockStore(ABC):
 
     @abstractmethod
     async def claim_all(self, key: str, now: dt.datetime) -> list[QuotaQueueEntry]:
-        """Take the whole queue, in order, when the lock is due and no probe is out."""
+        """Take the whole queue, in order, when the quota is known to be back
+        (due, and a reset time or confirmed) and no probe is out."""
 
     @abstractmethod
-    async def release(self, key: str, run_id: str) -> None:
-        """*run_id*'s step on the runtime is over. If it was the probe, the
-        runtime answered: the lock is lifted and confirmed. Removes an idle lock."""
+    async def release(self, key: str, run_id: str, *, answered: bool = True) -> None:
+        """*run_id*'s step on the runtime is over. If it was the probe and the
+        runtime *answered*, the lock is lifted and confirmed; a probe that failed
+        for another reason only stops being active. Removes an idle lock."""
 
     @abstractmethod
     async def clear_active(self, key: str, run_id: str) -> None:
@@ -155,13 +159,13 @@ class InMemoryQuotaLockStore(QuotaLockStore):
         if not any(e["run_id"] == run_id for e in doc["queue"]):
             doc["queue"] = _insert(doc["queue"], _entry(run_id, step_id, since or now))
 
-    async def requeue_front(self, key: str, run_id: str, step_id: str) -> None:
+    async def requeue_front(self, key: str, run_id: str, step_id: str, enqueued_at=None) -> None:
         now = _now()
         doc = self._doc(key, now)
         if doc.get("active") and doc["active"]["run_id"] == run_id:
             doc["active"] = None
         doc["queue"] = [e for e in doc["queue"] if e["run_id"] != run_id]
-        doc["queue"].insert(0, _entry(run_id, step_id, now))
+        doc["queue"].insert(0, _entry(run_id, step_id, enqueued_at or now))
 
     async def claim_next(self, key: str, now: dt.datetime) -> QuotaQueueEntry | None:
         doc = self.docs.get(key)
@@ -180,17 +184,22 @@ class InMemoryQuotaLockStore(QuotaLockStore):
             return []
         if doc.get("locked_until") is not None and doc["locked_until"] > now:
             return []
+        if not (doc.get("confirmed") or doc.get("resets_at") is not None):
+            return []
         entries, doc["queue"] = doc["queue"], []
         doc["updated_at"] = now
         return [QuotaQueueEntry(**e) for e in entries]
 
-    async def release(self, key: str, run_id: str) -> None:
+    async def release(self, key: str, run_id: str, *, answered: bool = True) -> None:
         doc = self.docs.get(key)
         if doc is None:
             return
         now = _now()
         if doc.get("active") is not None and doc["active"]["run_id"] == run_id:
             doc["active"] = None
+            if not answered:
+                await self.delete_if_idle(key, now)
+                return
             # A lock set after it was claimed (another run hit the limit) stays.
             if doc.get("locked_until") is None or doc["locked_until"] <= now:
                 doc["locked_until"] = None
@@ -284,12 +293,12 @@ class MongoQuotaLockStore(QuotaLockStore):
                 ]},
                 queue,
                 # At its place: by when it first waited (stable, so ties keep arrival order).
-                {"$sortArray": {"input": {"$concatArrays": [queue, [entry]]}, "sortBy": {"enqueued_at": 1}}},
+                {"$sortArray": {"input": {"$concatArrays": [queue, [entry]]}, "sortBy": {"enqueued_at": 1, "run_id": 1}}},
             ]}}}],
             upsert=True,
         )
 
-    async def requeue_front(self, key: str, run_id: str, step_id: str) -> None:
+    async def requeue_front(self, key: str, run_id: str, step_id: str, enqueued_at=None) -> None:
         now = _now()
         await self._col.update_one(
             {"_id": key},
@@ -298,7 +307,7 @@ class MongoQuotaLockStore(QuotaLockStore):
                 "active": {"$cond": [{"$eq": [{"$ifNull": ["$active.run_id", None]}, run_id]}, None,
                                      {"$ifNull": ["$active", None]}]},
                 "queue": {"$concatArrays": [
-                    [{"$literal": _entry(run_id, step_id, now)}],
+                    [{"$literal": _entry(run_id, step_id, enqueued_at or now)}],
                     {"$filter": {"input": {"$ifNull": ["$queue", []]}, "cond": {"$ne": ["$$this.run_id", run_id]}}},
                 ]},
             }}],
@@ -327,7 +336,11 @@ class MongoQuotaLockStore(QuotaLockStore):
         doc = await self._col.find_one_and_update(
             {
                 "_id": key, "active": None, "queue.0": {"$exists": True},
-                "$or": [{"locked_until": None}, {"locked_until": {"$lte": now}}],
+                "$and": [
+                    {"$or": [{"locked_until": None}, {"locked_until": {"$lte": now}}]},
+                    # Known to be back: checked in the same update as the take.
+                    {"$or": [{"confirmed": True}, {"resets_at": {"$ne": None}}]},
+                ],
             },
             {"$set": {"queue": [], "updated_at": now}},
             projection={"queue": 1},
@@ -335,8 +348,14 @@ class MongoQuotaLockStore(QuotaLockStore):
         )
         return [QuotaQueueEntry(**e) for e in (doc or {}).get("queue") or []]
 
-    async def release(self, key: str, run_id: str) -> None:
+    async def release(self, key: str, run_id: str, *, answered: bool = True) -> None:
         now = _now()
+        if not answered:
+            # The probe failed for another reason: not known whether the quota
+            # is back, so the next one probes.
+            await self.clear_active(key, run_id)
+            await self.delete_if_idle(key, now)
+            return
         await self._col.update_one(
             {"_id": key, "active.run_id": run_id},
             [{"$set": {

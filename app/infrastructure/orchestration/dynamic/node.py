@@ -400,7 +400,8 @@ def _quota_llm_call(call: Any, quota: DynamicQuota, key: str) -> Any:
         except Exception as exc:
             limit = classify_error(exc)
             if limit is None:
-                await queue.done(run_id=quota.run_id, key=key)
+                # Failed for another reason: not proof the quota is back.
+                await queue.done(run_id=quota.run_id, key=key, answered=False)
                 raise
             logger.info("dynamic step '%s': meta-LLM account %s out of quota: %s", quota.step_id, key, limit.message)
             if not quota.fail_on_quota and quota.since is None:

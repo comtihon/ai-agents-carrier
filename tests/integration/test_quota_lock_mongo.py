@@ -144,3 +144,24 @@ async def test_a_probe_that_answers_confirms_the_quota_is_back(store):
     await store.lock(KEY, locked_until=now + timedelta(hours=1), kind="usage_limit", message="m", resets_at=None)
     assert not (await store.get(KEY)).confirmed
     assert await store.unlock(KEY, now) and (await store.get(KEY)).confirmed
+
+
+async def test_claim_all_needs_the_quota_known_back_and_ties_keep_run_order(store):
+    now = _now()
+    await store.lock(KEY, locked_until=now, kind="credits_exhausted", message="m", resets_at=None)
+    same = now - timedelta(minutes=1)
+    await store.enqueue(KEY, "rb", "a", same)
+    await store.enqueue(KEY, "ra", "a", same)
+    assert [e.run_id for e in (await store.get(KEY)).queue] == ["ra", "rb"]
+    # Due, but not known to be back (no reset time, no probe answered): nothing taken.
+    assert await store.claim_all(KEY, now) == []
+    head = await store.claim_next(KEY, now)
+    await store.requeue_front(KEY, head.run_id, head.step_id, head.enqueued_at)
+    assert (await store.get(KEY)).queue[0].enqueued_at == same  # kept its place in time
+    # A probe that failed for another reason does not confirm it.
+    assert (await store.claim_next(KEY, now)).run_id == "ra"
+    await store.release(KEY, "ra", answered=False)
+    lock = await store.get(KEY)
+    assert not lock.confirmed and lock.active is None
+    assert await store.unlock(KEY, now)
+    assert [e.run_id for e in await store.claim_all(KEY, now)] == ["rb"]

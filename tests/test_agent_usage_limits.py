@@ -375,3 +375,55 @@ async def test_an_ordinary_failure_releases_the_runtime_for_the_next_run(clock):
         await world.settle()
     assert first.status == "failed" and second.status == "completed"
     assert await world.queue.store.get(KEY) is None
+
+
+async def test_a_probe_that_fails_for_another_reason_does_not_release_the_queue(clock):
+    world = World(fail_on_quota=False)
+    runs = await _three_parked(world, "insufficient_quota: You exceeded your current quota")
+    clock.t = NOW + timedelta(hours=1)
+    agent = Recording()
+    agent.outcomes = {"r1": [RuntimeError("the agent crashed")]}
+    agent.gates["r2"] = asyncio.Event()
+    with agent.patched():
+        await world.queue.tick()
+        await world.settle()
+        # r1 failed, but that says nothing about the credits: the next one probes, alone.
+        assert runs[0].status == "failed"
+        assert agent.order == ["r1", "r2"]
+        lock = await world.queue.store.get(KEY)
+        assert not lock.confirmed and lock.active.run_id == "r2" and [e.run_id for e in lock.queue] == ["r3"]
+        # r2 got through: now the rest follow.
+        agent.gates["r2"].set()
+        await world.settle()
+        await world.settle()
+    assert agent.order == ["r1", "r2", "r3"] and runs[2].status == "completed"
+
+
+async def test_runs_that_could_not_be_resumed_keep_their_place():
+    resumed: list[str] = []
+
+    async def resume(run_id: str) -> bool:
+        if run_id == "r2":
+            raise RuntimeError("store down")
+        resumed.append(run_id)
+        return True
+
+    statuses = {"r1": "waiting_quota", "r2": "waiting_quota", "r3": "waiting_quota"}
+
+    async def status(run_id: str) -> str:
+        if run_id == "r3":
+            raise RuntimeError("store down")
+        return statuses[run_id]
+
+    queue = QuotaQueue(InMemoryQuotaLockStore(), resume=resume, run_status=status)
+    now = datetime.now(timezone.utc)
+    await queue.store.lock(KEY, locked_until=now - timedelta(seconds=1), kind="usage_limit", message="m",
+                           resets_at=now - timedelta(minutes=1))
+    for i, run_id in enumerate(("r1", "r2", "r3")):
+        await queue.store.enqueue(KEY, run_id, "fix", now - timedelta(minutes=10 - i))
+    await queue.tick()
+    assert resumed == ["r1"]
+    lock = await queue.store.get(KEY)
+    # Not lost: r2 (resume failed) and r3 (status unknown) wait for the next tick, in order.
+    assert [e.run_id for e in lock.queue] == ["r2", "r3"]
+    assert lock.queue[0].enqueued_at == now - timedelta(minutes=9)
