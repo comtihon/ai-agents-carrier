@@ -1,0 +1,421 @@
+# Set up GitHub, step by step
+
+This guide connects one carrier deployment to GitHub through **its own GitHub
+App**, from nothing to the first event arriving. The reference for every
+setting, event key and routing rule is [GitHub integration](github.md).
+
+## Why your own, private App
+
+Every carrier deployment uses **its own** GitHub App:
+
+* GitHub sends the App's webhooks to **one** URL, your carrier's
+  `<BASE_URL>/api/v1/integrations/github/events`. An App shared by several
+  carriers would deliver every installation's events to one of them only.
+* The App's **private key** mints installation tokens for every account that
+  installed it. It belongs to the carrier that uses it and to nobody else.
+
+There is **no shared or public carrier App** to install from the Marketplace,
+and you should not publish yours. Create it on your personal account or on
+your organization and keep *Where can this GitHub App be installed?* at
+**Only on this account**. To use carrier on another organization's
+repositories, that organization creates its own App for its own carrier (or
+you create the App in that organization, as its owner).
+
+Two ways to create it:
+
+| Path | When | Secrets end up |
+|---|---|---|
+| [A: one click](#path-a-one-click-from-carriers-ui) | carrier has a KMS key for typed-in secrets (GKE, Cloud Run, …) | in carrier's database, KMS-encrypted |
+| [B: by hand](#path-b-by-hand-configured-through-the-environment) | no KMS key (docker compose on a home server, a laptop), or you want the key in env / a Kubernetes Secret | in carrier's environment |
+
+Both need a carrier **super admin** and a `BASE_URL` that GitHub can reach
+over HTTPS.
+
+## Before you start
+
+1. **`BASE_URL`** is the public URL of carrier's API, as GitHub reaches it
+   (`https://carrier.example.com`, no trailing path). carrier builds the
+   webhook and setup URLs from it. Check it from outside your network:
+
+    ```bash
+    curl -s https://carrier.example.com/health
+    ```
+
+2. **`UI_BASE_URL`**: set it when the UI (carrier-bridge) is served from
+   another URL than the API. GitHub's redirects end there
+   (`/#github-setup-installed`, `/#github-app-created`, …). Default:
+   `BASE_URL`.
+3. **No login in front of the callback paths.** GitHub calls these without
+   carrier's login; they authenticate themselves (webhook signature, signed
+   one-time `state`):
+
+    | Path (under `BASE_URL`) | Called by |
+    |---|---|
+    | `POST /api/v1/integrations/github/events` | GitHub's webhook deliveries |
+    | `GET /api/v1/integrations/github/setup` | the browser, after an installation |
+    | `GET /api/v1/integrations/github/manifest/callback` | the browser, after *Create GitHub App* (path A) |
+
+    An oauth2-proxy, IAP, Cloudflare Access or basic-auth in front of carrier
+    must let these through.
+4. **Who creates the App**: for your personal account, you; for an
+   organization, an organization owner (or a member the owner made a *GitHub
+   App manager*).
+
+## Path A: one click from carrier's UI
+
+Needs a KMS key for typed-in secrets: `GITHUB_SECRET_KMS_KEY`, else
+`INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`
+(`projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`; carrier's service
+account needs encrypt and decrypt on it). Without one the **Create GitHub
+App** button is disabled: the private key would have nowhere safe to go. Use
+[path B](#path-b-by-hand-configured-through-the-environment) then.
+
+1. In carrier open **Administration → GitHub**.
+2. Fill in **Create GitHub App**:
+
+    | Field | Value |
+    |---|---|
+    | Organization | blank for your personal account, else the organization's login (`acme`) |
+    | App name | default `carrier (<host>)`. Names are unique across all of GitHub, at most 34 characters |
+    | Installable on any account | **leave off** (*Only on this account*) |
+
+3. Click **Create GitHub App**. Your browser posts carrier's manifest to
+   GitHub's *New GitHub App* page: name, webhook URL, setup URL, permissions
+   and events are filled in. Check the name and click **Create GitHub App for
+   …** on GitHub.
+4. GitHub sends you back to carrier, which exchanges GitHub's one-time code
+   (valid one hour) for the App's ID, slug, private key, webhook secret and
+   OAuth client. The page shows the App and **Install on GitHub**.
+5. Continue with [Install the App](#install-the-app-on-your-repositories).
+
+If the page lands on `#github-app-error`, carrier's log says why (an expired
+or reused link, an App already configured without *Replace the configured
+App* ticked, …). An App GitHub created before the error stays on GitHub:
+delete it there (*Settings → Developer settings → GitHub Apps → \<App\> →
+Advanced → Delete GitHub App*) and start again.
+
+## Path B: by hand, configured through the environment
+
+For a deployment **without a KMS key**, such as docker compose on a home
+server, or when you want the App's secrets in env / a Kubernetes Secret.
+
+### B1. Create the App on GitHub
+
+Open *New GitHub App*:
+
+* personal account: <https://github.com/settings/apps/new>
+  (*Settings → Developer settings → GitHub Apps → New GitHub App*);
+* organization: `https://github.com/organizations/<org>/settings/apps/new`
+  (*Organization settings → Developer settings → GitHub Apps*).
+
+Generate the webhook secret first and keep it for step B3:
+
+```bash
+openssl rand -hex 32
+```
+
+Fill in the form (`<BASE_URL>` is your carrier's, e.g.
+`https://carrier.example.com`):
+
+| Field | Value |
+|---|---|
+| GitHub App name | anything unique on GitHub, e.g. `carrier (home)` or `acme-carrier` |
+| Homepage URL | `<BASE_URL>` |
+| Callback URL | leave empty |
+| Request user authorization (OAuth) during installation | optional; off is fine |
+| Setup URL | `<BASE_URL>/api/v1/integrations/github/setup` |
+| Redirect on update | **ticked** |
+| Webhook → Active | **ticked** |
+| Webhook URL | `<BASE_URL>/api/v1/integrations/github/events` |
+| Webhook secret | the `openssl rand -hex 32` value |
+| SSL verification | enabled |
+| Where can this GitHub App be installed? | **Only on this account** |
+
+**Repository permissions** (the ones carrier's one-click manifest asks for;
+everything else stays *No access*):
+
+| Permission | Access | Used for |
+|---|---|---|
+| Contents | Read and write | branches, merges |
+| Pull requests | Read and write | read, open, merge, comment on and label pull requests |
+| Issues | Read and write | read, comment on and label issues; issue events |
+| Checks | Read-only | check runs of a commit (auto-merge, `check_run` events) |
+| Commit statuses | Read-only | the commit's combined status (auto-merge) |
+| Metadata | Read-only | mandatory for every App |
+| Dependabot alerts | Read-only | `dependabot_alert` events |
+
+Optional extras, not requested by carrier itself but useful to agents that get
+App tokens (`auth: github_app` MCP server, `{"github_app": true}` tokens):
+
+| Permission | Access | Lets agents |
+|---|---|---|
+| Actions | Read-only | read GitHub Actions runs and job logs (fix a red build from its log) |
+| Workflows | Read and write | push changes to `.github/workflows/` (fix pull requests that bump GitHub Actions) |
+
+**Subscribe to events**: **Check run**, **Check suite**, **Pull request**,
+**Push**, **Dependabot alert**, **Issues**, **Issue comment**. (Issues and
+Issue comment only appear once the Issues permission is set;
+`installation` / `installation_repositories` are always sent.)
+
+Click **Create GitHub App**. On the App's page note:
+
+* **App ID** (a number);
+* the **slug**: the last part of the public link
+  `https://github.com/apps/<slug>`;
+* optionally **Client ID**, and a **client secret** (*Generate a new client
+  secret*), only if you ticked *Request user authorization*.
+
+Then, at the bottom of the same page, **Generate a private key**. GitHub
+downloads `<slug>.<date>.private-key.pem` once; it cannot be downloaded
+again (generate another one if it is lost, and delete the old one).
+
+### B2. Give carrier the App's settings
+
+| Variable | Value | Secret |
+|---|---|---|
+| `GITHUB_APP_ID` | App ID | no |
+| `GITHUB_APP_SLUG` | slug | no |
+| `GITHUB_APP_WEBHOOK_SECRET` | the `openssl rand -hex 32` value | **yes** |
+| `GITHUB_APP_PRIVATE_KEY` | the whole `.pem` file, newlines included | **yes** |
+| `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` | optional, only with *Request user authorization* | the secret: **yes** |
+
+!!! warning "`GITHUB_APP_PRIVATE_KEY` must be the real multi-line PEM"
+    carrier does **not** turn `\n` escapes back into newlines for this
+    variable. A value on one line, with literal `\n` between the PEM's lines,
+    fails with *the GitHub App private key is not a valid PEM RSA key*. Pass the file's
+    content as it is, with its line breaks. That also rules out
+    `docker run --env-file` and one-line `.env` entries.
+
+**docker compose.** Keep the non-secret values wherever your carrier service
+gets its environment (`.env`, `env_file`), and put the secrets into a
+`docker-compose.override.yml` next to your `docker-compose.yml`, which
+compose merges in automatically. The YAML block scalar (`|`) keeps the PEM's
+line breaks:
+
+```yaml
+# docker-compose.override.yml   (chmod 600; never commit it)
+services:
+  carrier:                      # your carrier service's name
+    environment:
+      GITHUB_APP_ID: "123456"
+      GITHUB_APP_SLUG: carrier-home
+      GITHUB_APP_WEBHOOK_SECRET: 3f9c…   # openssl rand -hex 32
+      GITHUB_APP_PRIVATE_KEY: |
+        -----BEGIN RSA PRIVATE KEY-----
+        <the .pem lines>
+        -----END RSA PRIVATE KEY-----
+```
+
+```bash
+chmod 600 docker-compose.override.yml
+echo docker-compose.override.yml >> .gitignore    # if the directory is a git checkout
+docker compose up -d carrier     # recreates the container; `restart` keeps the old env
+```
+
+Indent every PEM line by the same amount, and copy it whole, the `BEGIN` and
+`END` lines included.
+
+**Kubernetes (Helm chart).** The chart passes secrets as `secretKeyRef` env
+vars (`secrets:` in `values.yaml`) and plain settings through its ConfigMap
+(`config:`). `--from-file` keeps the PEM's newlines:
+
+```bash
+kubectl -n carrier create secret generic carrier-github \
+  --from-file=GITHUB_APP_PRIVATE_KEY=./carrier-home.2026-12-19.private-key.pem \
+  --from-literal=GITHUB_APP_WEBHOOK_SECRET="$(cat webhook-secret.txt)"
+```
+
+```yaml
+# values.yaml
+config:
+  GITHUB_APP_ID: "123456"
+  GITHUB_APP_SLUG: carrier-home
+secrets:
+  GITHUB_APP_PRIVATE_KEY:
+    name: carrier-github
+    key: GITHUB_APP_PRIVATE_KEY
+  GITHUB_APP_WEBHOOK_SECRET:
+    name: carrier-github
+    key: GITHUB_APP_WEBHOOK_SECRET
+```
+
+`helm upgrade` rolls the pods when `config` changes; after changing only the
+Secret, restart them (`kubectl rollout restart deployment/<carrier deployment>`). With
+`SECRETS_SOURCE=gsm`, Secret Manager holds the same two secrets instead (a
+secret's value is the PEM file as it is). On GCP you can also import the key
+into Cloud KMS and set `GITHUB_APP_KMS_KEY_VERSION` instead of
+`GITHUB_APP_PRIVATE_KEY`, so the key never reaches carrier (*Create the GitHub
+App by hand* in [GitHub integration](github.md)).
+
+### B3. Check carrier sees the App
+
+1. Open **Administration → GitHub**. The settings show *set by the
+   deployment* (secrets are never displayed).
+2. Click **Test connection**. carrier signs a JWT with the private key, reads
+   `GET /app` and lists the App's installations (none yet). An error here is
+   almost always the key or the App ID, see
+   [Troubleshooting](#troubleshooting).
+3. Delete the downloaded `.pem` from your laptop once carrier has it (or keep
+   it in your password manager, not in Downloads).
+
+### B′. Optional: the manifest flow by hand
+
+GitHub can also create the App from a manifest without carrier's button,
+which fills in the form for you. Save this as `manifest.html`, replace
+`carrier.example.com`, open it in a browser and submit:
+
+```html
+<form action="https://github.com/settings/apps/new" method="post">
+  <!-- organization: https://github.com/organizations/<org>/settings/apps/new -->
+  <input type="hidden" name="manifest" value='{
+    "name": "carrier (home)",
+    "url": "https://carrier.example.com",
+    "hook_attributes": {"url": "https://carrier.example.com/api/v1/integrations/github/events", "active": true},
+    "redirect_url": "https://carrier.example.com/",
+    "setup_url": "https://carrier.example.com/api/v1/integrations/github/setup",
+    "setup_on_update": true,
+    "public": false,
+    "default_permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
+      "checks": "read", "statuses": "read", "metadata": "read", "vulnerability_alerts": "read"},
+    "default_events": ["check_run", "check_suite", "pull_request", "push",
+      "dependabot_alert", "issues", "issue_comment"]}'>
+  <button type="submit">Create the carrier GitHub App</button>
+</form>
+```
+
+After you confirm on GitHub, the browser lands on
+`https://carrier.example.com/?code=<code>`. Exchange the code **within one
+hour**; no token is needed:
+
+```bash
+curl -s -X POST https://api.github.com/app-manifests/<code>/conversions > app.json
+chmod 600 app.json
+```
+
+`app.json` holds `id`, `slug`, `pem`, `webhook_secret`, `client_id` and
+`client_secret`: continue with [B2](#b2-give-carrier-the-apps-settings)
+(`pem` is the private key; write it to a file with `jq -r .pem app.json >
+app.pem` to get the real newlines). The App only exists on GitHub once the
+code was exchanged; an unexchanged code expires and nothing is created.
+
+## Install the App on your repositories
+
+Both paths end here.
+
+1. In carrier, **Administration → GitHub → Install on GitHub**.
+2. GitHub's install page opens. Pick the account (your user or the
+   organization the App belongs to) and **Only select repositories** with the
+   repositories carrier should act on (or *All repositories*). Click
+   **Install**.
+3. GitHub sends you back to carrier (`#github-setup-installed`), which reads
+   the installation from GitHub and lists it with its repositories.
+
+Start installations from carrier's button, not from the App's public page on
+GitHub: the button's link carries a signed one-time `state`. An installation
+started on GitHub directly is refused by the setup callback, and carrier
+ignores the events of installations it never connected (the delivery's
+response says `installation not connected to carrier`).
+
+Changing the repository selection later on GitHub (*Settings → Applications →
+Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
+`installation_repositories` events keep carrier's list in sync.
+
+## Verify it works
+
+1. **Deliveries.** On GitHub open the App's settings → **Advanced → Recent
+   Deliveries**. The `ping` from creating the App and the `installation`
+   event should show a green tick with response code **202**. The response
+   body says what carrier did with each: `pong`, `synced`, `accepted`,
+   `ignored` (with the reason) or `duplicate`.
+   With path B the `ping` was sent before carrier knew the webhook secret,
+   so it shows **401**; *Redeliver* it once carrier is configured.
+2. **carrier's log.** A connected installation logs `GitHub installation
+   <id> (<account>) stored: selected, <n> repositories`; a bad signature logs
+   `GitHub event: invalid or missing signature`.
+3. **A test rule.** In **Administration → GitHub → Routing rules** add a rule
+   that starts a harmless workflow, for example one whose first step is
+   `github_trigger` and whose second posts a comment:
+
+    ```yaml
+    # workflow "github-hello"
+    steps:
+      - {id: trigger, type: github_trigger}
+      - {id: hello, type: github, operation: comment, text: "carrier got this issue."}
+    ```
+
+    ```yaml
+    rules:
+      - {name: hello, events: [issues], actions: [labeled], labels: [carrier-test],
+         repos: [acme/sandbox], action: workflow, workflow_id: github-hello}
+    ```
+
+    Label an issue in `acme/sandbox` with `carrier-test`: a run starts and the
+    comment appears, written by `<slug>[bot]`. Remove the rule afterwards.
+
+## Next steps
+
+* **Routing rules**: what each event does, auto-merge for green Dependabot
+  patch and minor updates, the event keys you can use in templates:
+  [Routing rules](github.md#routing-rules) and
+  [`github_trigger`](github.md#github_trigger-a-workflow-started-by-a-rule).
+* **GitHub for agents**: declare the GitHub MCP server with
+  `auth: github_app` (and `gitRead: true` / `"git_read": true` so agents can
+  clone the step's `github_repositories` read-only) in
+  [MCP integrations](mcp-integrations.md); how the tokens are minted is
+  under *GitHub through a GitHub App* in [Deployment](deployment.md). The
+  agents then act as `<slug>[bot]`, and carrier ignores the issue events
+  they cause.
+
+    ```yaml
+    mcpIntegrations:
+      - name: github
+        transport: streamable_http
+        url: https://api.githubcopilot.com/mcp/
+        auth: github_app
+        gitRead: true
+    ```
+
+* **Dependabot**: merge green minor and patch updates, let an agent fix red
+  ones and review majors:
+
+    ```yaml
+    rules:
+      - {name: merge green deps, events: [check_run, check_suite], conclusions: [success],
+         branches: [staging], authors: ["dependabot[bot]"], update_types: [patch, minor],
+         action: auto_merge}
+      - {name: fix red deps, events: [check_run], conclusions: [failure], pull_request: true,
+         branches: [staging], authors: ["dependabot[bot]"], action: workflow, workflow_id: fix-pr}
+      - {name: review major, events: [check_run], conclusions: [success], update_types: [major],
+         authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
+    auto_merge:
+      base_branches: [staging]
+      authors: ["dependabot[bot]"]
+      update_types: [patch, minor]
+      merge_method: squash
+    ```
+
+    Auto-merge never merges into `main` or `master`: `base_branches` (and
+    the rules' `branches`, a pull request's base branch) name an integration
+    branch such as `staging`, where Dependabot opens its pull requests
+    (`target-branch` in `dependabot.yml`).
+    The `fix-pr` workflow is a `github_trigger` step plus an agent step that
+    pushes to `{github_event.head_branch}`; a `github` step with
+    `operation: merge` can merge it once green. See
+    [Routing rules](github.md#routing-rules) and
+    [The `github` step](github.md#the-github-step).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Deliveries fail with **401** `Invalid or missing X-Hub-Signature-256` | The webhook secret on GitHub and carrier's `GITHUB_APP_WEBHOOK_SECRET` (or the one saved in the UI) differ, or carrier has none. Set the same value on both sides (*App settings → Webhook secret*), restart carrier, then **Redeliver** one delivery |
+| Deliveries time out, or fail with 5xx / an HTML login page / a Cloudflare page | `BASE_URL` is not reachable from GitHub, or something in front of carrier answers instead. Open the three callback paths (*Before you start*) in the proxy; with Cloudflare, exempt `/api/v1/integrations/github/*` from Access, *Bot Fight Mode* and WAF challenges. Behind a tunnel, check the tunnel routes to carrier |
+| *the GitHub App private key is not a valid PEM RSA key* (on *Test connection* or in the log) | `GITHUB_APP_PRIVATE_KEY` has lost its line breaks (`\n` escapes, one line, an `env_file`) or is cut off. Pass the multi-line PEM ([B2](#b2-give-carrier-the-apps-settings)) |
+| *Test connection* fails (GitHub answers 401 or 404) | Wrong `GITHUB_APP_ID`, a key of another App, or a key deleted on GitHub. Compare the App ID with the App's page, generate a new key if needed |
+| *Install on GitHub* missing or failing | `GITHUB_APP_SLUG` is not set or wrong (it is the last part of `https://github.com/apps/<slug>`) |
+| After installing: `#github-setup-error` | The installation was started on GitHub instead of from carrier, the install link was older than an hour or used twice, or the installation belongs to another App. Start again from **Install on GitHub**; the reason is in carrier's log |
+| Deliveries succeed with `ignored: installation not connected to carrier` | The App is installed on GitHub but carrier never connected that installation. Click **Install on GitHub** in carrier and pick the same account |
+| Issue rules never fire; `github` steps on issues get 403 | The App was created without the **Issues** permission and events. Add them and have the installation owner accept: [Update an existing App](github.md#update-an-existing-app-new-permissions-or-events) |
+| Agents cannot read CI logs, or cannot push a change under `.github/workflows/` | Add the optional **Actions** read / **Workflows** write permissions (B1) and accept the new permissions on the installation |
+| *Create GitHub App* is disabled | No KMS key for typed-in secrets: set `GITHUB_SECRET_KMS_KEY` (or `INTEGRATION_SECRET_KMS_KEY`), or use [path B](#path-b-by-hand-configured-through-the-environment) |
+| GitHub returns to a wrong host after creating or installing | `UI_BASE_URL` (or `BASE_URL`) points elsewhere. Set it to the URL you open carrier's UI at |
