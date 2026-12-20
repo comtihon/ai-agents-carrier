@@ -80,6 +80,7 @@ from app.infrastructure.github import store as github_store
 from app.infrastructure.persistence.github_installation_backend import MongoInstallationStore
 from app.infrastructure.sentry.integration import SentryIntegration
 from app.infrastructure.sentry.store import MongoSentryDedupStore, MongoSentrySettingsStore
+from app.infrastructure.persistence.reconcile_backend import MongoReconcileStore
 from app.infrastructure.triggers.pubsub_subscriber import (
     PubSubSubscriberManager,
     PubSubTriggerSpec,
@@ -213,6 +214,13 @@ class ApplicationContainer:
     # installations, routing policy and the delivery / rule claims. Always
     # present in production; None in legacy test setups (routes answer 503).
     github: Any = None
+    # The trigger reconciler's items and status (app.application.trigger_reconciler,
+    # app.infrastructure.persistence.reconcile_backend). None: no self-healing
+    # of event-triggered workflows.
+    trigger_reconcile_store: Any = None
+    # "Is this agent out of quota?" for the reconciler
+    # (app.application.agent_availability). None: read from running runs.
+    agent_availability: Any = None
     # Instance takeover (app.application.instance_takeover): built in
     # startup() when settings.instance_takeover_active(). The backend may be
     # injected (tests); otherwise MongoDB.
@@ -286,6 +294,11 @@ class ApplicationContainer:
                 await self.github.claims.ensure_indexes()
             except Exception:
                 logger.exception("failed to ensure github_claims indexes")
+        if self.trigger_reconcile_store is not None:
+            try:
+                await self.trigger_reconcile_store.ensure_indexes()
+            except Exception:
+                logger.exception("failed to ensure trigger_reconcile indexes")
         for store, label in (
             (self.gbrain_wake_nonces, "gbrain_wake_nonces"),
             (self.integration_pack_markers, "integration_pack_markers"),
@@ -392,6 +405,17 @@ class ApplicationContainer:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+        if self.trigger_reconcile_store is not None and s.reconcile_enabled:
+            async def _github_reconcile() -> None:
+                await self.trigger_reconciler().reconcile_github()
+
+            async def _sentry_reconcile() -> None:
+                await self.trigger_reconciler().reconcile_sentry()
+
+            if self.github is not None:
+                self.schedules.register_handler("sys.github_reconcile", self._sys_tick(_github_reconcile))
+            if self.sentry is not None:
+                self.schedules.register_handler("sys.sentry_reconcile", self._sys_tick(_sentry_reconcile))
 
     def definition_repo_service(self) -> Any:
         """The definition repository service, or None when the feature is off."""
@@ -447,6 +471,8 @@ class ApplicationContainer:
             "sys.warm_pod_ttl_cleanup": 600.0,
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
             "sys.definition_repo_sync": 60.0,
+            "sys.github_reconcile": float(max(60, self.settings.github_reconcile_interval_seconds)),
+            "sys.sentry_reconcile": float(max(60, self.settings.sentry_reconcile_interval_seconds)),
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)
@@ -1109,7 +1135,6 @@ class ApplicationContainer:
         issue = st.normalize(resource, payload)
         if issue is None:
             return counts
-        default_window = int(getattr(self.settings, "sentry_dedup_window_seconds", 86400))
         for wf_id in self.yaml_graph_registry.list_ids():
             registered = self.yaml_graph_registry.get(wf_id)
             if registered is None:
@@ -1121,31 +1146,63 @@ class ApplicationContainer:
             if step is None:
                 counts["unmatched"] += 1
                 continue
-            key = st.dedup_key(wf_id, step["id"], issue)
-            window = st.dedup_window(step, default_window)
-            if window and self.sentry_dedup is not None and not await self.sentry_dedup.claim(key, window):
+            outcome, _ = await self.start_sentry_trigger(wf_id, step, issue, request_id=request_id)
+            if outcome == "duplicate":
                 counts["duplicates"] += 1
-                logger.info(
-                    "Sentry trigger: issue %s already started workflow '%s' within %ss; skipped",
-                    issue["issue_id"], wf_id, window,
-                )
-                continue
-            try:
-                run_id = await self._start_sentry_run(wf_id, step, issue, request_id)
-            except Exception:
-                logger.exception("Sentry trigger: starting workflow '%s' failed", wf_id)
-                run_id = None
-            if run_id is None:
-                if window and self.sentry_dedup is not None:
-                    await self.sentry_dedup.release(key)
-                continue
-            if window and self.sentry_dedup is not None:
-                await self.sentry_dedup.attach_run(key, run_id)
-            counts["runs"] += 1
+            elif outcome == "started":
+                counts["runs"] += 1
         return counts
+
+    async def start_sentry_trigger(
+        self, wf_id: str, step: dict, issue: dict, *, request_id: str | None = None,
+        message_id: str | None = None, reconciled: bool = False,
+    ) -> tuple[str, str | None]:
+        """Start *wf_id* for a Sentry issue through its trigger step's dedup
+        window: ``("started", run_id)``, ``("duplicate", None)`` or
+        ``("not_started", None)``. The webhook and the trigger reconciler both
+        come through here."""
+        from app.infrastructure.sentry import trigger as st
+
+        default_window = int(getattr(self.settings, "sentry_dedup_window_seconds", 86400))
+        key = st.dedup_key(wf_id, step["id"], issue)
+        window = st.dedup_window(step, default_window)
+        if window and self.sentry_dedup is not None and not await self.sentry_dedup.claim(key, window):
+            logger.info(
+                "Sentry trigger: issue %s already started workflow '%s' within %ss; skipped",
+                issue["issue_id"], wf_id, window,
+            )
+            return "duplicate", None
+        try:
+            run_id = await self._start_sentry_run(
+                wf_id, step, issue, request_id, message_id=message_id, reconciled=reconciled,
+            )
+        except Exception:
+            logger.exception("Sentry trigger: starting workflow '%s' failed", wf_id)
+            run_id = None
+        if run_id is None:
+            if window and self.sentry_dedup is not None:
+                await self.sentry_dedup.release(key)
+            return "not_started", None
+        if window and self.sentry_dedup is not None:
+            await self.sentry_dedup.attach_run(key, run_id)
+        if self.trigger_reconcile_store is not None:
+            from app.application.trigger_reconciler import TriggerReconciler
+
+            try:
+                await self.trigger_reconcile_store.record_start(
+                    TriggerReconciler.sentry_key(wf_id, step["id"], issue["issue_id"]), source="sentry",
+                    workflow_id=wf_id,
+                    target={"issue_id": issue["issue_id"], "short_id": issue.get("short_id") or "",
+                            "step_id": step["id"]},
+                    version="", run_id=run_id, by="reconciler" if reconciled else "event",
+                )
+            except Exception:
+                logger.warning("Sentry trigger: noting run %s for the reconciler failed", run_id, exc_info=True)
+        return "started", run_id
 
     async def _start_sentry_run(
         self, workflow_id: str, step: dict, issue: dict, request_id: str | None,
+        *, message_id: str | None = None, reconciled: bool = False,
     ) -> str | None:
         from app.infrastructure.sentry import trigger as st
 
@@ -1156,10 +1213,13 @@ class ApplicationContainer:
             "request_id": request_id,
             "step_id": step["id"],
         }
-        run_id = await self.start_triggered_run(
-            workflow_id, st.request_text(issue), issue, trigger_info,
+        if reconciled:
+            trigger_info["reconciled"] = True
+        if message_id is None and request_id:
             # Sentry retries a delivery with the same Request-ID.
-            f"sentry/{request_id}" if request_id else None,
+            message_id = f"sentry/{request_id}"
+        run_id = await self.start_triggered_run(
+            workflow_id, st.request_text(issue), issue, trigger_info, message_id,
         )
         if run_id is not None:
             logger.info(
@@ -1250,9 +1310,58 @@ class ApplicationContainer:
                 spawn=self._spawn_background,
                 delivery_window_seconds=int(getattr(self.settings, "github_delivery_dedup_seconds", 259200)),
                 default_dedup_seconds=int(getattr(self.settings, "github_dedup_window_seconds", 3600)),
+                reconcile_store=self.trigger_reconcile_store,
             )
             object.__setattr__(self, "_github_router", router)
         return router
+
+    def trigger_reconciler(self):
+        """The self-healing pass of event-triggered workflows, bound to this container."""
+        from app.application.agent_availability import RunStateAgentAvailability
+        from app.application.runners import get_runner_hub
+        from app.application.trigger_reconciler import TriggerReconciler
+
+        rec = self.__dict__.get("_trigger_reconciler")
+        if rec is not None and rec._store is self.trigger_reconcile_store and rec._github is self.github:
+            return rec
+        s = self.settings
+
+        async def load_steps(workflow_id: str) -> list[dict] | None:
+            runner = self.yaml_graph_registry.get(workflow_id)
+            if runner is None or not getattr(runner, "enabled", True):
+                return None
+            return list(runner.steps)
+
+        async def list_workflows() -> list[tuple[str, list[dict]]]:
+            out = []
+            for wf_id in self.yaml_graph_registry.list_ids():
+                runner = self.yaml_graph_registry.get(wf_id)
+                if runner is not None and getattr(runner, "enabled", True):
+                    out.append((wf_id, list(runner.steps)))
+            return out
+
+        async def start_sentry(wf_id: str, step: dict, issue: dict, message_id: str) -> tuple[str, str | None]:
+            return await self.start_sentry_trigger(wf_id, step, issue, message_id=message_id, reconciled=True)
+
+        availability = self.agent_availability or RunStateAgentAvailability(
+            self.run_repository, unwrap(self.agent_backend), get_runner_hub(),
+        )
+        rec = TriggerReconciler(
+            store=self.trigger_reconcile_store,
+            run_repository=self.run_repository,
+            load_steps=load_steps,
+            list_workflows=list_workflows,
+            github=self.github,
+            router=self.github_router if self.github is not None else None,
+            sentry=self.sentry,
+            start_sentry=start_sentry,
+            availability=availability,
+            max_attempts=s.reconcile_max_attempts,
+            concurrency=s.reconcile_concurrency,
+            sentry_max_issues=s.sentry_reconcile_max_issues,
+        )
+        object.__setattr__(self, "_trigger_reconciler", rec)
+        return rec
 
     def _spawn_background(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -2100,4 +2209,5 @@ def build_container(settings: Settings) -> ApplicationContainer:
             claims=github_store.mongo_claim_store(settings.resolved_mongodb_uri(), settings.mongodb_database),
             oauth_checker=user_sees_installation,
         ),
+        trigger_reconcile_store=MongoReconcileStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
     )
