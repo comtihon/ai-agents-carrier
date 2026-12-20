@@ -28,6 +28,8 @@ class DynamicQuota:
     run_id: str
     step_id: str
     fail_on_quota: bool
+    # When the run first waited for quota (from its pause): its place in queues.
+    since: datetime | None = None
     # Job runtimes this run is locked on, queued for or active on.
     touched: set[str] = field(default_factory=set)
 
@@ -56,16 +58,19 @@ class DynamicQuota:
     async def apply(self, dag: "JobDag") -> None:
         """Carry out what a pass of *dag* did with runtimes."""
         wait = not self.fail_on_quota
+        if wait and (dag.quota_hits or dag.quota_waits) and self.since is None:
+            self.since = clock().now()
         for key, limit in dag.quota_hits:
             await self.queue.store.lock(
                 key, locked_until=limit.resume_at, kind=limit.kind, message=limit.message,
                 resets_at=limit.resets_at, run_id=self.run_id if wait else None, step_id=self.step_id,
+                since=self.since,
             )
             if not wait:
                 await self.queue.store.clear_active(key, self.run_id)
         if wait:
             for key in dag.quota_waits:
-                await self.queue.store.enqueue(key, self.run_id, self.step_id)
+                await self.queue.store.enqueue(key, self.run_id, self.step_id, self.since)
         hit = {k for k, _ in dag.quota_hits}
         self.touched |= hit | set(dag.quota_waits) | set(dag.quota_done)
         for key in dag.quota_done:
@@ -102,7 +107,8 @@ class DynamicQuota:
         self.touched |= set(keys)
         lock = await self.queue.store.get(key)
         # Queued for each runtime it waits for; whichever lets it go first resumes it.
+        self.since = self.since or clock().now()
         for k in keys:
-            await self.queue.store.enqueue(k, self.run_id, self.step_id)
+            await self.queue.store.enqueue(k, self.run_id, self.step_id, self.since)
         message = (lock.message or lock.kind) if lock is not None else "waiting for quota"
         raise QuotaParked(key, self.step_id, message)

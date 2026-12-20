@@ -37,6 +37,7 @@ from app.infrastructure.orchestration.usage_limits import (
     UsageLimitPolicy,
     classify_error,
     classify_usage_limit,
+    clock,
     limit_text,
     llm_quota_key,
     mark_runner_limited,
@@ -391,7 +392,9 @@ def _quota_llm_call(call: Any, quota: DynamicQuota, key: str) -> Any:
     queue = quota.queue
 
     async def guarded(system: str, user: str) -> tuple[str, dict[str, int] | None]:
-        await queue.admit(run_id=quota.run_id, key=key, step_id=quota.step_id, fail_on_quota=quota.fail_on_quota)
+        await queue.admit(
+            run_id=quota.run_id, key=key, step_id=quota.step_id, fail_on_quota=quota.fail_on_quota, since=quota.since,
+        )
         try:
             answer = await call(system, user)
         except Exception as exc:
@@ -400,8 +403,11 @@ def _quota_llm_call(call: Any, quota: DynamicQuota, key: str) -> Any:
                 await queue.done(run_id=quota.run_id, key=key)
                 raise
             logger.info("dynamic step '%s': meta-LLM account %s out of quota: %s", quota.step_id, key, limit.message)
+            if not quota.fail_on_quota and quota.since is None:
+                quota.since = clock().now()
             await queue.hit(
                 run_id=quota.run_id, key=key, step_id=quota.step_id, limit=limit, fail_on_quota=quota.fail_on_quota,
+                since=quota.since,
             )
         await queue.done(run_id=quota.run_id, key=key)
         return answer
@@ -464,7 +470,11 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         if run is not None:
             from app.application.quota_queue import get_quota_queue
 
-            quota = DynamicQuota(get_quota_queue(), run_id, step_id, runner.fail_on_quota)
+            pause = getattr(run, "pause", None)
+            quota = DynamicQuota(
+                get_quota_queue(), run_id, step_id, runner.fail_on_quota,
+                since=pause.since if pause is not None and pause.step_id == step_id else None,
+            )
             llm_call = _quota_llm_call(
                 llm_call, quota, llm_quota_key(config.dispatcher_provider or settings.meta_llm_provider or settings.llm_provider),
             )
@@ -494,6 +504,11 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         # A fresh pass starts from the mirrored DAG (empty, or kept by a manual
         # retry); a resumed pass ignores the input and continues from the
         # subgraph's own checkpoint.
+        from app.application.concurrency import queue_since
+
+        # Released by the quota queue: its jobs take their places in the
+        # runtimes' concurrency queues by when the run first waited.
+        since_token = queue_since.set(quota.since if quota is not None else None)
         try:
             final = await graph.ainvoke(initial_input(store.load()), {"recursion_limit": RECURSION_LIMIT})
         except GraphBubbleUp:
@@ -508,6 +523,8 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         except BaseException:
             drop_hub(run_id, step_id)
             raise
+        finally:
+            queue_since.reset(since_token)
         drop_hub(run_id, step_id)
         await _let_go_quota(quota, step_id)
         dag = DynamicRunState.model_validate(final["dag"])

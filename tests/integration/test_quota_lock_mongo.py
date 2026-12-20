@@ -110,3 +110,37 @@ async def test_claim_quota_resume_flips_a_parked_run_once():
     assert stored is not None and stored.status == "running"
     assert await repo.claim_quota_resume("missing") is None
     client.close()
+
+
+async def test_claim_all_takes_the_queue_in_first_waited_order(store):
+    now = _now()
+    until = now + timedelta(hours=1)
+    await store.lock(KEY, locked_until=until, kind="usage_limit", message="m", resets_at=until,
+                     run_id="r2", step_id="a", since=now - timedelta(minutes=5))
+    await store.enqueue(KEY, "r3", "a")  # waits from now: last
+    await store.enqueue(KEY, "r1", "a", since=now - timedelta(minutes=30))  # waited longest: first
+    lock = await store.get(KEY)
+    assert [e.run_id for e in lock.queue] == ["r1", "r2", "r3"]
+    assert lock.releases_all(until) and not lock.releases_all(now)  # the reset time is known
+
+    assert await store.claim_all(KEY, now) == []  # not due
+    entries = await store.claim_all(KEY, until)
+    assert [e.run_id for e in entries] == ["r1", "r2", "r3"]
+    assert (await store.get(KEY)).queue == [] and await store.claim_all(KEY, until) == []
+
+
+async def test_a_probe_that_answers_confirms_the_quota_is_back(store):
+    now = _now()
+    await store.lock(KEY, locked_until=now, kind="credits_exhausted", message="m", resets_at=None,
+                     run_id="r1", step_id="a")
+    await store.enqueue(KEY, "r2", "a")
+    lock = await store.get(KEY)
+    assert not lock.confirmed and not lock.releases_all(now)  # no reset time: probe first
+    assert (await store.claim_next(KEY, now)).run_id == "r1"
+    await store.release(KEY, "r1")
+    lock = await store.get(KEY)
+    assert lock.confirmed and lock.releases_all(now)
+    # A new limit is not confirmed any more.
+    await store.lock(KEY, locked_until=now + timedelta(hours=1), kind="usage_limit", message="m", resets_at=None)
+    assert not (await store.get(KEY)).confirmed
+    assert await store.unlock(KEY, now) and (await store.get(KEY)).confirmed

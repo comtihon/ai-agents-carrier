@@ -191,10 +191,37 @@ async def test_with_fail_on_quota_off_the_run_parks_and_holds_nothing(clock):
     assert await world.queue.store.get(KEY) is None
 
 
-async def test_runs_reaching_a_locked_runtime_queue_and_resume_one_by_one_in_order(clock):
-    world = World(fail_on_quota=False)
+class Recording:
+    """An agent whose steps block until released, noting the order they start in."""
+
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.gates: dict[str, asyncio.Event] = {}
+        self.outcomes: dict[str, list[Any]] = {}
+
+    async def __call__(self, step, state, *args, **kwargs):
+        run_id = args[1]
+        self.order.append(run_id)
+        queued = self.outcomes.get(run_id) or []
+        if queued:
+            out = queued.pop(0)
+            if isinstance(out, Exception):
+                raise out
+        gate = self.gates.get(run_id)
+        if gate is not None:
+            await gate.wait()
+        return {"fix_out": run_id}
+
+    @contextmanager
+    def patched(self):
+        with patch("app.steps.agent_executor.execute_agent_step", new=self), \
+                patch("app.application.visibility.granted_for_workflow", new=lambda backend, wf: backend):
+            yield
+
+
+async def _three_parked(world: World, limit: str = LIMIT) -> tuple[GraphRun, GraphRun, GraphRun]:
     calls: list = []
-    with _agent(RuntimeError(LIMIT), calls=calls):
+    with _agent(RuntimeError(limit), calls=calls):
         first = await world.start("r1")
     with _agent(calls=calls):
         second = await world.start("r2")
@@ -204,49 +231,92 @@ async def test_runs_reaching_a_locked_runtime_queue_and_resume_one_by_one_in_ord
     assert [r.status for r in (first, second, third)] == ["waiting_quota"] * 3
     lock = await world.queue.store.get(KEY)
     assert [e.run_id for e in lock.queue] == ["r1", "r2", "r3"]
+    return first, second, third
 
+
+async def test_at_the_reset_every_queued_run_is_released_at_once_in_order(clock):
+    world = World(fail_on_quota=False)
+    runs = await _three_parked(world)
     clock.t = RESUME
-    gate = asyncio.Event()
-    order: list[str] = []
-
-    async def _execute(step, state, *args, **kwargs):
-        run_id = args[1]
-        order.append(run_id)
-        if run_id == "r1":
-            await gate.wait()  # the first run's step takes a while
-        return {"fix_out": run_id}
-
-    with patch("app.steps.agent_executor.execute_agent_step", new=_execute), \
-            patch("app.application.visibility.granted_for_workflow", new=lambda backend, wf: backend):
+    agent = Recording()
+    agent.gates["r1"] = asyncio.Event()  # the first one's step takes a while
+    with agent.patched():
         await world.queue.tick()
         await world.settle()
-        # Only the head runs; the others wait until its step is over.
-        assert order == ["r1"] and second.status == "waiting_quota" and third.status == "waiting_quota"
+        # Not one by one: all started, first come first served; the runtime's
+        # concurrency limit (none here) is what would hold some back.
+        assert agent.order == ["r1", "r2", "r3"]
+        assert [r.status for r in runs] == ["running", "completed", "completed"]
+        assert await world.queue.store.get(KEY) is None
+        agent.gates["r1"].set()
+        await world.settle()
+    assert [r.status for r in runs] == ["completed"] * 3
+
+
+async def test_without_a_reset_time_one_run_probes_then_the_rest_follow(clock):
+    world = World(fail_on_quota=False)
+    credits = "insufficient_quota: You exceeded your current quota"
+    runs = await _three_parked(world, credits)
+    clock.t = NOW + timedelta(hours=1)
+    agent = Recording()
+    agent.gates["r1"] = asyncio.Event()
+    with agent.patched():
+        await world.queue.tick()
+        await world.settle()
+        # Not known whether the credits are back: only the head goes.
+        assert agent.order == ["r1"]
         lock = await world.queue.store.get(KEY)
         assert lock.active.run_id == "r1" and [e.run_id for e in lock.queue] == ["r2", "r3"]
-        gate.set()
+        agent.gates["r1"].set()
         await world.settle()
         await world.settle()
-    assert order == ["r1", "r2", "r3"]
-    assert [r.status for r in (first, second, third)] == ["completed"] * 3
+    # It got through: the rest were released together.
+    assert agent.order == ["r1", "r2", "r3"]
+    assert [r.status for r in runs] == ["completed"] * 3
     assert await world.queue.store.get(KEY) is None
 
 
-async def test_a_resumed_run_still_out_of_quota_goes_back_to_the_head(clock):
+async def test_a_released_run_out_of_quota_again_keeps_its_place(clock):
     world = World(fail_on_quota=False)
-    with _agent(RuntimeError(LIMIT), calls=[]):
-        first = await world.start("r1")
-    with _agent(calls=[]):
-        await world.start("r2")
+    runs = await _three_parked(world)
     clock.t = RESUME
-    still = "You've hit your usage limit. Try again in 2 hours."
-    with _agent(RuntimeError(still), calls=[]):
+    still = RuntimeError("You've hit your usage limit. Try again in 2 hours.")
+    agent = Recording()
+    # r3 starts first this time and hits the limit first; r1 and r2 after it.
+    agent.outcomes = {"r1": [still], "r2": [still], "r3": [still]}
+    with agent.patched():
         await world.queue.tick()
         await world.settle()
-    assert first.status == "waiting_quota" and first.pause.waits == 2
+    assert [r.status for r in runs] == ["waiting_quota"] * 3
+    assert runs[0].pause.waits == 2
     lock = await world.queue.store.get(KEY)
-    assert lock.active is None and [e.run_id for e in lock.queue] == ["r1", "r2"]
-    assert lock.locked_until == RESUME + timedelta(hours=2, seconds=120) and lock.probes == 1
+    # Back in the order they first waited in, whoever hit the limit first.
+    assert [e.run_id for e in lock.queue] == ["r1", "r2", "r3"]
+    assert lock.locked_until == RESUME + timedelta(hours=2, seconds=120)
+
+
+async def test_released_runs_queue_for_a_limited_runtime_by_when_they_first_waited(clock):
+    from app.application.concurrency import ConcurrencySlot, queue_since
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    backend = InMemoryConcurrencyBackend()
+    holder = ConcurrencySlot("runner:gmk:codex", 1, {"id": "h", "run_id": "h"}, backend=backend, poll_s=0.01)
+    await holder.acquire()
+    early, late = NOW - timedelta(hours=3), NOW - timedelta(hours=1)
+    tasks = []
+    # The run that waited longer gets here last, and still queues first.
+    for entry_id, since in (("late", late), ("early", early)):
+        token = queue_since.set(since)
+        slot = ConcurrencySlot("runner:gmk:codex", 1, {"id": entry_id, "run_id": entry_id}, backend=backend, poll_s=0.01)
+        tasks.append(asyncio.create_task(slot.acquire()))
+        queue_since.reset(token)
+        await asyncio.sleep(0.02)
+    [row] = await backend.list_keys(datetime.now(timezone.utc))
+    assert [q["id"] for q in row["queue"]] == ["early", "late"]
+    await holder.release()
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def test_credits_added_resume_the_queue_at_once(clock):

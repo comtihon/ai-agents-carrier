@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -168,6 +169,12 @@ def merge_agent_concurrency(current: dict[str, int], changes: dict[str, int | No
 
 WaitCallback = Callable[[int, int], Awaitable[None]]
 
+# When the run first waited for its runtime's quota, set while a run the quota
+# queue released runs its step again (app.application.quota_queue): it takes
+# its place in this queue by that time, so runs released together queue in
+# the order they first waited, however fast each gets here.
+queue_since: ContextVar[datetime | None] = ContextVar("queue_since", default=None)
+
 
 class ConcurrencySlot:
     """One step's claim on a runtime: ``acquire()`` waits its turn, ``release()`` frees it.
@@ -214,7 +221,7 @@ class ConcurrencySlot:
         """
         if not self.gated or self.held:
             return
-        self.entry.setdefault("enqueued_at", _utcnow())
+        self.entry.setdefault("enqueued_at", queue_since.get() or _utcnow())
         waited = False
         last: tuple[int, int] | None = None
         try:

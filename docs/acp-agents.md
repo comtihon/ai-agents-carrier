@@ -165,8 +165,8 @@ Logins are passed as environment at run time, never baked in: for Claude Code
 `CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription, from `claude setup-token`,
 valid about a year) or `ANTHROPIC_API_KEY`; for Codex `CODEX_API_KEY` /
 `OPENAI_API_KEY`, or a ChatGPT login kept in a persistent `CODEX_HOME`. A
-subscription that runs out of quota parks the step (`waiting_for_quota`) until
-the reset. A container loses its files on restart, so give such an agent the
+subscription that runs out of quota fails the run or parks it until the quota
+is back, as the workflow's [`fail_on_quota`](workflows.md#usage-limits-and-credits-fail_on_quota) says. A container loses its files on restart, so give such an agent the
 **s3** [add-on](add-ons.md) to keep the step workspace between turns.
 
 ### Add-ons on a runner

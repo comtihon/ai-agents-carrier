@@ -2376,8 +2376,9 @@ class YamlGraphRunner:
                 waits=(pause.waits if pause is not None else 0) + 1,
             ))
 
+        since = pause.since if pause is not None else None
         try:
-            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail)
+            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail, since=since)
         except ul.QuotaParked as parked:
             lock = await queue.store.get(key)
             await park(key, parked.message, lock.resets_at if lock else None, lock.locked_until if lock else None)
@@ -2391,6 +2392,11 @@ class YamlGraphRunner:
                 run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
             if task_text is not None:
                 run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
+        from app.application.concurrency import queue_since
+
+        # Released by the quota queue: the runtime's concurrency queue orders it
+        # by when it first waited, not by when it got here.
+        since_token = queue_since.set(since)
         try:
             result = await execute(run_step, run_state, run_task)
         except Exception as exc:
@@ -2410,7 +2416,12 @@ class YamlGraphRunner:
                 "[%s] step '%s': runtime '%s' out of quota (%s): %s",
                 graph_id, step_id, hit_key, limit.kind, limit.message,
             )
-            await queue.hit(run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail)
+            await queue.hit(
+                run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail,
+                since=since or ul.clock().now(),
+            )
+        finally:
+            queue_since.reset(since_token)
         await ul.save_pause(run, repo, None)
         await queue.done(run_id=run_id, key=key)
         return result

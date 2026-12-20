@@ -343,23 +343,32 @@ what its quota belongs to (the runner agent it runs on, its runtime pool), or
 the meta-LLM's account (`llm:<provider>`). The lock lasts until the reset the
 runtime reported plus `USAGE_LIMIT_RESUME_MARGIN_SECONDS`; when it gave no
 reset time (or the account is out of credits) until `QUOTA_RETRY_SECONDS`
-(default one hour) from now. Runs reach the lock in order and are queued in
-that order, first come first served:
+(default one hour) from now. The lock lists the runs waiting for it, in the
+order they first waited.
 
-1. When the lock is due, the run at the head of the queue is resumed. Its step
-   runs again with a note: it was resumed after a usage limit, should continue
-   where it left off and check the branch / PR state first, since an earlier
-   attempt may have pushed.
-2. If the runtime is still out of quota, that run goes back to the head of the
-   queue and the lock is renewed (the next reset, or another retry interval).
-3. If the runtime answers, the lock is lifted. When that run's step on the
-   runtime is over, the next queued run is resumed, one at a time, until the
-   queue is empty.
+When the quota is back, **every waiting run is released at once**, first come
+first served. The quota does not decide how many run at a time: the runtime's
+[concurrency limit](agents.md#concurrency-limits) does. Released runs take
+their places in its queue by when they first waited, so the run that waited
+longest gets the first free slot. Without a limit they all start, in that
+order. Each resumed step runs again with a note: it was resumed after a usage
+limit, should continue where it left off and check the branch / PR state
+first, since an earlier attempt may have pushed.
 
-A run that is terminated while it waits leaves the queue. Credits added: lift
-the lock at once with `POST /api/v1/quota-locks/resume` (`{"key": "llm:openai"}`)
-instead of waiting for the next try; `GET /api/v1/quota-locks` lists every lock
-and its queue.
+"Back" means:
+
+* **the reset time the runtime gave has passed:** everyone goes at once;
+* **the owner added credits** (`POST /api/v1/quota-locks/resume`,
+  `{"key": "llm:openai"}`): everyone goes at once;
+* **no reset time** (out of credits, or a limit without a time): every
+  `QUOTA_RETRY_SECONDS` one run (the one that waited longest) tries first, so a
+  failed try does not start them all. If it gets through, the rest follow at
+  once; if not, it goes back to its place and the lock is renewed.
+
+A released run that is still out of quota parks again at its old place, and
+the lock is renewed (the next reset, or another retry interval). A run that is
+terminated while it waits leaves the queue. `GET /api/v1/quota-locks` lists
+every lock and who waits for it.
 
 Recognised (in the error text of the attempt, whatever the runtime; the ACP
 adapters' structured signals first, see [ACP usage limits](acp-agents.md#usage-limits)):
