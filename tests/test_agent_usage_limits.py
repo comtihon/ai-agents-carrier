@@ -461,3 +461,31 @@ async def test_in_memory_ties_sort_by_run_id_like_mongo():
     await store.enqueue(KEY, "rb", "a", same)
     await store.enqueue(KEY, "ra", "a", same)
     assert [e.run_id for e in (await store.get(KEY)).queue] == ["ra", "rb"]
+
+
+async def test_a_probe_waiting_for_a_human_lets_the_others_go(clock):
+    world = World(fail_on_quota=False)
+    runs = await _three_parked(world, "insufficient_quota: You exceeded your current quota")
+    clock.t = NOW + timedelta(hours=1)
+    human = asyncio.Event()
+    order: list[str] = []
+
+    async def execute(step, state, *args, **kwargs):
+        run_id = args[1]
+        order.append(run_id)
+        if run_id == "r1":
+            await ul.notify_runtime_answered()  # the agent asks a human: it got through
+            await human.wait()
+        return {"fix_out": run_id}
+
+    with patch("app.steps.agent_executor.execute_agent_step", new=execute), \
+            patch("app.application.visibility.granted_for_workflow", new=lambda backend, wf: backend):
+        await world.queue.tick()
+        await world.settle()
+        await world.settle()
+        # r1 still waits for its answer, but the credits are back: r2 and r3 went.
+        assert order == ["r1", "r2", "r3"]
+        assert [r.status for r in runs] == ["running", "completed", "completed"]
+        human.set()
+        await world.settle()
+    assert runs[0].status == "completed"

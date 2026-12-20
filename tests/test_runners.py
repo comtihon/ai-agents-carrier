@@ -257,6 +257,7 @@ class FakeRunner:
         self.control = None
         self.task: asyncio.Task | None = None
         self.forget_after_limit = False
+        self.responses: dict[str, asyncio.Future] = {}  # our own requests to carrier (_carrier/ask)
         self.refuse_config_on_load = False
         self.upload_result: dict = {"event": "uploaded", "bytes": 10}
 
@@ -318,6 +319,9 @@ class FakeRunner:
     async def _on_frame(self, cid: str, msg: dict) -> None:
         m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
         if m is None:
+            fut = self.responses.get(str(rid))
+            if fut is not None and not fut.done():
+                fut.set_result(msg.get("result"))
             return
         self.calls.append((m, p))
         reply = lambda result: self.emit(cid, {"jsonrpc": "2.0", "id": rid, "result": result})  # noqa: E731
@@ -341,6 +345,20 @@ class FakeRunner:
         elif m == "session/prompt":
             self.prompts.append(p)
             step = self.script.pop(0) if self.script else "ok"
+            if step == "ask":
+                # Ask carrier a question mid-turn, then finish once it answers
+                # (in a task: this frame loop must keep reading the answer).
+                async def ask_then_finish() -> None:
+                    fut = asyncio.get_running_loop().create_future()
+                    self.responses["ask-1"] = fut
+                    await self.emit(cid, {"jsonrpc": "2.0", "id": "ask-1", "method": "_carrier/ask",
+                                          "params": {"question": "which branch?"}})
+                    self.answer = await fut
+                    await self.emit(cid, _chunk('{"summary": "done"}'))
+                    await reply({"stopReason": "end_turn"})
+
+                asyncio.get_running_loop().create_task(ask_then_finish())
+                return
             if step == "limit":
                 await self.emit(cid, _chunk("half done. "))
                 await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": self.LIMIT_ERROR})
@@ -1024,3 +1042,44 @@ async def test_only_the_owner_turns_auto_update_off(server):
     await server.runners.update_runner("rnr-1", {"visibility": "public"})
     async with server.client("bob") as bob:
         assert (await bob.patch("/rnr-1", json={"proxy_auto_update": False})).status_code == 403
+
+
+async def test_an_agent_waiting_for_a_human_frees_its_runtime(server):
+    """Waiting for an answer: the concurrency slot is free for others and the quota counts as answered."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.orchestration import usage_limits as ul
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    answered: list[bool] = []
+
+    async def on_answered() -> None:
+        answered.append(True)
+
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    token_ctx = ul.runtime_answered.set(on_answered)
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert runs.run.state["_pending_question"]["question"] == "which branch?"
+        assert answered == [True]
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # free while it waits
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # released at the end again
+    finally:
+        ul.runtime_answered.reset(token_ctx)
+        set_concurrency_backend(None)
+        await fake.stop()

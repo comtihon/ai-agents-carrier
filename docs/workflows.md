@@ -362,8 +362,9 @@ first, since an earlier attempt may have pushed.
   `{"key": "llm:openai"}`): everyone goes at once;
 * **no reset time** (out of credits, or a limit without a time): every
   `QUOTA_RETRY_SECONDS` one run (the one that waited longest) tries first, so a
-  failed try does not start them all. If it gets through, the rest follow at
-  once; if not, it goes back to its place and the lock is renewed.
+  failed try does not start them all. If it gets through (its agent answers,
+  or stops to ask a human), the rest follow at once; if not, it goes back to
+  its place and the lock is renewed.
 
 A released run that is still out of quota parks again at its old place, and
 the lock is renewed (the next reset, or another retry interval). A run that is

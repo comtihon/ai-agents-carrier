@@ -323,3 +323,19 @@ async def test_a_job_failing_for_another_reason_does_not_confirm_the_quota(clock
     lock = await store.get("agent:coder")
     assert lock is not None and not lock.confirmed and not lock.releases_all(clock.t)
     assert {e.run_id for e in lock.queue} == {"12345678-run", "other-run"}
+
+
+async def test_a_job_asking_questions_releases_its_runtime(clock):
+    quota = _quota(False)
+    store = quota.queue.store
+    await store.lock("agent:coder", locked_until=NOW, kind="credits_exhausted", message="m", resets_at=None,
+                     run_id="12345678-run", step_id="orchestrator")
+    await store.enqueue("agent:coder", "other-run", "s", NOW + timedelta(seconds=1))
+    assert (await store.claim_next("agent:coder", NOW)).run_id == "12345678-run"
+    meta = ScriptedMeta(add(_job("code-a", "execution", "coder")), finish(), finish())
+    runner = TimedRunner(clock, {"code-a": [JobOutcome(status="needs_input", questions=["which branch?"])]})
+    h = Harness(_cfg(), meta, runner, limit_policy=POLICY, quota=quota)
+    await h.advance()
+    lock = await store.get("agent:coder")
+    # The job's agent answered (with a question): the quota is back, the others may go.
+    assert lock is not None and lock.active is None and lock.confirmed

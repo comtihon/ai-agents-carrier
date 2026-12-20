@@ -74,9 +74,10 @@ async def test_requeue_remove_and_clear_active(store):
     now = _now()
     await store.lock(KEY, locked_until=now, kind="usage_limit", message="m", resets_at=None, run_id="r1", step_id="a")
     await store.enqueue(KEY, "r2", "b")
-    assert (await store.claim_next(KEY, now)).run_id == "r1"
-    # Not parked yet when the queue tried it: back to the head.
-    await store.requeue_front(KEY, "r1", "a")
+    head = await store.claim_next(KEY, now)
+    assert head.run_id == "r1"
+    # Not resumed: back at its place, by when it first waited (the head).
+    await store.requeue_front(KEY, "r1", "a", head.enqueued_at)
     lock = await store.get(KEY)
     assert lock.active is None and [e.run_id for e in lock.queue] == ["r1", "r2"]
     await store.remove(KEY, "r1")

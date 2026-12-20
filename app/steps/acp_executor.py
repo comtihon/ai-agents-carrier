@@ -362,7 +362,22 @@ async def run_acp_agent(
                 sink.add(f"permission refused: {title[:200]}")
             return answer
         if method == "_carrier/ask":
-            answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
+            from app.infrastructure.orchestration.usage_limits import notify_runtime_answered
+
+            # Waiting for a human uses no quota and no compute: the runtime has
+            # quota (it just answered), and its concurrency slot is free for
+            # others until the answer comes.
+            await notify_runtime_answered()
+            held = slot.held
+            if held:
+                await slot.release()
+                sink.add("⏸ waiting for an answer; runtime slot released")
+            try:
+                answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
+            finally:
+                if held:
+                    await slot.acquire()
+                    sink.add("▶ answer received; runtime slot taken again")
             return {"cancelled": True} if answer is None else {"answer": answer}
         raise AcpError(f"carrier does not implement {method}")
 

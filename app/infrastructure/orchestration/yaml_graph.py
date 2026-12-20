@@ -2397,6 +2397,7 @@ class YamlGraphRunner:
         # Released by the quota queue: the runtime's concurrency queue orders it
         # by when it first waited, not by when it got here.
         since_token = queue_since.set(since)
+        answered_token = ul.runtime_answered.set(ul.once(lambda: queue.done(run_id=run_id, key=key)))
         try:
             result = await execute(run_step, run_state, run_task)
         except Exception as exc:
@@ -2423,6 +2424,7 @@ class YamlGraphRunner:
             )
         finally:
             queue_since.reset(since_token)
+            ul.runtime_answered.reset(answered_token)
         await ul.save_pause(run, repo, None)
         await queue.done(run_id=run_id, key=key)
         return result

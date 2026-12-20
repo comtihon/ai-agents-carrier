@@ -410,6 +410,9 @@ class JobDag:
             return  # stopped while it ran: the result is kept, nothing follows from it
 
         if result.status == "needs_input":
+            # The agent answered (with questions): its runtime has quota, and
+            # waiting for the answer must not hold it for anyone.
+            self._quota_done(job)
             job.status = "waiting"
             self._situation("question", job, attempt.n, {"questions": result.questions})
             return
