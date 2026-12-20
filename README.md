@@ -10,7 +10,7 @@ Workflow orchestration backend for AI-assisted software delivery. Workflows are 
 docker-compose up -d          # start MongoDB
 pip install -e ".[dev]"       # install deps
 cp .env.example .env          # configure (see below)
-uvicorn app.main:app --reload --ws websockets-sansio
+uvicorn app.main:app --reload
 ```
 
 API at `http://localhost:8000`. Health check: `GET /health`.
