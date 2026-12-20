@@ -10,7 +10,8 @@
 #                            (no LLM, no API key), upload. First run: AST-only build.
 #   workflow_dispatch        mode "append" as above, or mode "clean": rebuild from scratch
 #                            with LLM semantic extraction (needs the ANTHROPIC_API_KEY
-#                            secret).
+#                            secret). Skipped (no LLM call, no artifact) when the newest
+#                            clean-* graph of staging was built from the same commit.
 #   graphify-clean.yml       calls this with mode "clean"; carrier's daily cron dispatches
 #                            it on staging (no inputs needed).
 #   pull_request (this file) dry run of "append", artifact "pr-<n>-append-<version>", 3 days.
@@ -103,7 +104,70 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "graph artifact: $name"
 
+      - name: Skip the clean rebuild if staging has not changed
+        id: unchanged
+        if: steps.meta.outputs.mode == 'clean'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import io, json, os, tarfile, urllib.error, urllib.request, zipfile
+
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          auth = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+          head = os.environ["HEAD_SHA"]
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def get(url, headers):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
+
+          found = []
+          for page in range(1, 6):
+              url = f"{api}/repos/{os.environ['REPO']}/actions/artifacts?per_page=100&page={page}"
+              batch = json.load(get(url, auth)).get("artifacts", [])
+              found += [
+                  a for a in batch
+                  if not a["expired"]
+                  and a["name"].startswith("clean-")
+                  and (a.get("workflow_run") or {}).get("head_branch") == os.environ["GRAPH_BRANCH"]
+              ]
+              if len(batch) < 100:
+                  break
+          if not found:
+              print("no previous clean graph: rebuilding")
+              out.write("skip=false\n")
+              raise SystemExit(0)
+          art = max(found, key=lambda a: a["created_at"])
+          # The archive URL redirects to blob storage; fetch that without the token.
+          try:
+              urllib.request.build_opener(NoRedirect).open(
+                  urllib.request.Request(art["archive_download_url"], headers=auth), timeout=120)
+              raise SystemExit("expected a redirect to the artifact blob")
+          except urllib.error.HTTPError as e:
+              if e.code not in (301, 302, 303, 307, 308):
+                  raise
+              location = e.headers["Location"]
+          with zipfile.ZipFile(io.BytesIO(get(location, {}).read())) as z:
+              member = next(n for n in z.namelist() if n.endswith(".tar.gz"))
+              with tarfile.open(fileobj=io.BytesIO(z.read(member)), mode="r:gz") as t:
+                  meta = json.load(t.extractfile("graphify-out/ARTIFACT.json"))
+          built = meta.get("sha", "")
+          if built == head:
+              print(f"::notice::No changes since {built}: {art['name']} is already built from this commit, skipping the clean rebuild")
+              out.write("skip=true\n")
+          else:
+              print(f"newest clean graph {art['name']} is from {built or 'an unknown commit'}, staging is at {head}: rebuilding")
+              out.write("skip=false\n")
+          PY
+
       - name: Install graphify
+        if: steps.unchanged.outputs.skip != 'true'
         env:
           MODE: ${{ steps.meta.outputs.mode }}
         run: |
@@ -183,7 +247,7 @@ jobs:
           graphify cluster-only . --no-label
 
       - name: Rebuild the graph from scratch with LLM extraction
-        if: steps.meta.outputs.mode == 'clean'
+        if: steps.meta.outputs.mode == 'clean' && steps.unchanged.outputs.skip != 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
@@ -197,6 +261,7 @@ jobs:
 
       - name: Package
         id: pack
+        if: steps.unchanged.outputs.skip != 'true'
         env:
           NAME: ${{ steps.meta.outputs.name }}
           MODE: ${{ steps.meta.outputs.mode }}
@@ -218,6 +283,7 @@ jobs:
           ls -la "$RUNNER_TEMP/$NAME.tar.gz"
 
       - uses: actions/upload-artifact@v4
+        if: steps.unchanged.outputs.skip != 'true'
         with:
           name: ${{ steps.meta.outputs.name }}
           path: ${{ steps.pack.outputs.path }}
