@@ -10,7 +10,9 @@
 #                            (no LLM, no API key), upload. First run: AST-only build.
 #   workflow_dispatch        mode "append" as above, or mode "clean": rebuild from scratch
 #                            with LLM semantic extraction (needs the ANTHROPIC_API_KEY
-#                            secret). Carrier's daily cron dispatches mode=clean on staging.
+#                            secret).
+#   graphify-clean.yml       calls this with mode "clean"; carrier's daily cron dispatches
+#                            it on staging (no inputs needed).
 #   pull_request (this file) dry run of "append", artifact "pr-<n>-append-<version>", 3 days.
 #
 # Agents take the newest "clean-*" artifact of a staging run, else the newest "append-*".
@@ -27,6 +29,11 @@ on:
         description: "append = incremental AST update of the latest graph; clean = full rebuild with LLM"
         type: choice
         options: [append, clean]
+        default: append
+  workflow_call:
+    inputs:
+      mode:
+        type: string
         default: append
 
 permissions:
