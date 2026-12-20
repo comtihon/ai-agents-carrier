@@ -44,6 +44,7 @@ steps:
 | `on_finish` | `[]` | Clean-up steps run once when a run ends, whatever the outcome. See [`on_finish`](#on_finish-clean-up-when-a-run-ends). |
 | `enabled` | `true` | A disabled workflow keeps its triggers registered but starts no run, from any trigger or by hand. |
 | `use_meta_llm` | `true` | Run the meta-LLM quality gate after each agent step. See [agent steps](nodes.md#agent). |
+| `fail_on_quota` | `true` | Fail the run when an agent or the meta-LLM is out of quota or credits; `false` parks it in the runtime's queue until the quota is back. See [usage limits](#usage-limits-and-credits-fail_on_quota). |
 | `use_storage` | `false` | Allow `storage` steps. A `storage` step in a workflow with this off fails. |
 | `brain_access` | `none` | `none`, `read` or `write`. Each agent step gets the lower of this and the agent's own level. Unknown values count as `none`. See [Shared memory (gbrain)](gbrain.md). |
 | `brain_write_prefixes` | `[]` | Extra gbrain slug prefixes (for example `kb/initiatives/`) the workflow's agents may write under. Only prefixes in the operator allowlist `GBRAIN_WRITE_PREFIXES_ALLOWED` take effect, and only for agents whose effective level is `write`. |
@@ -315,14 +316,53 @@ Together with the [trigger reconciler](github.md#reconcile-self-healing-of-faile
 this makes a failed run retry by itself: `on_finish` gives the pull request
 back, the reconciler starts the workflow again.
 
-### Usage limits: pause and resume
+### Usage limits and credits: `fail_on_quota`
 
 Agents on subscription runtimes (Codex on a ChatGPT plan, Claude Code on a
-Claude plan) stop when the plan's window is used up. Such a failure is not the
-agent's fault, so carrier does not fail the step and does not use up a retry:
-it waits for the reset and runs the agent again.
+Claude plan) stop when the plan's window is used up; API accounts stop when
+they run out of credits. The same goes for the meta-LLM's account. What a run
+does then is the workflow's choice:
 
-Recognised (in the error text of the attempt, whatever the runtime):
+```yaml
+id: nightly-dependabot
+fail_on_quota: false   # default true
+steps: [...]
+```
+
+* **`fail_on_quota: true`** (default): the run fails as soon as a step's
+  runtime hits its usage limit or runs out of credits, with an error that says
+  so. It also fails at once when it reaches a step whose runtime is already
+  out of quota, without asking it.
+* **`fail_on_quota: false`**: the run waits for the quota instead, without
+  holding anything: it is **parked** (status `waiting_quota`) in the runtime's
+  queue. No process or task waits for it; it is a queue entry in MongoDB and
+  the run's checkpoint, so restarts and redeploys do not matter.
+
+**The runtime's lock and queue.** A limit locks the runtime: the agent, or
+what its quota belongs to (the runner agent it runs on, its runtime pool), or
+the meta-LLM's account (`llm:<provider>`). The lock lasts until the reset the
+runtime reported plus `USAGE_LIMIT_RESUME_MARGIN_SECONDS`; when it gave no
+reset time (or the account is out of credits) until `QUOTA_RETRY_SECONDS`
+(default one hour) from now. Runs reach the lock in order and are queued in
+that order, first come first served:
+
+1. When the lock is due, the run at the head of the queue is resumed. Its step
+   runs again with a note: it was resumed after a usage limit, should continue
+   where it left off and check the branch / PR state first, since an earlier
+   attempt may have pushed.
+2. If the runtime is still out of quota, that run goes back to the head of the
+   queue and the lock is renewed (the next reset, or another retry interval).
+3. If the runtime answers, the lock is lifted. When that run's step on the
+   runtime is over, the next queued run is resumed, one at a time, until the
+   queue is empty.
+
+A run that is terminated while it waits leaves the queue. Credits added: lift
+the lock at once with `POST /api/v1/quota-locks/resume` (`{"key": "llm:openai"}`)
+instead of waiting for the next try; `GET /api/v1/quota-locks` lists every lock
+and its queue.
+
+Recognised (in the error text of the attempt, whatever the runtime; the ACP
+adapters' structured signals first, see [ACP usage limits](acp-agents.md#usage-limits)):
 
 | Message | Read as |
 |---|---|
@@ -331,46 +371,32 @@ Recognised (in the error text of the attempt, whatever the runtime):
 | `5-hour limit reached ∙ resets 5pm`, `… resets at 3:00 PM (Europe/Berlin)` | clock time; a zone in parentheses (or `CET`, `UTC+2`) wins |
 | `… resets at 2026-12-20T18:30:00Z`, `try again in 2 hours` | ISO time, relative time |
 | HTTP `429` with `Retry-After: 120` | seconds |
-| `rate limit`, `quota exceeded`, `429` without a time | unknown: back off |
+| `rate limit`, `quota exceeded`, `429` without a time | no reset time: retry interval |
+| `credit balance is too low`, `insufficient_quota`, `out of credits`, spend cap, HTTP `402` | out of credits: retry interval |
 
 A clock time without a date is the next time it comes round. It is read in the
 agent's `agent_input.timezone` if set, else the time zone of the runner it
-runs on, else `USAGE_LIMIT_DEFAULT_TZ`. Carrier resumes `USAGE_LIMIT_RESUME_MARGIN_SECONDS`
-after the reset. Without a reset time it waits `USAGE_LIMIT_BACKOFF_SECONDS`,
-doubling with each consecutive wait up to `USAGE_LIMIT_BACKOFF_MAX_SECONDS`.
-A wait that would end more than `USAGE_LIMIT_MAX_WAIT_SECONDS` after the limit
-was first hit is not taken: the attempt fails as before, and its error says so.
-Messages that waiting cannot fix (out of credits, spend cap, plan does not
-include it) fail at once.
+runs on, else `USAGE_LIMIT_DEFAULT_TZ`.
 
-**Agent steps** (`claude-agent`, `langgraph-agent`): the step stays `running`
-and the run gets a `pause` (`step_id`, `agent_id`, `message`, `resets_at`,
-`resume_at`, `since`). `GET /api/v1/workflows/runs/{id}` shows it as `pause`,
-`pending_reason: "usage_limit"` and `resume_at`, for a "paused until 16:44
-(usage limit)" badge. At `resume_at` the agent gets the same task plus a note:
-it was resumed after a usage limit, should continue where it left off and check
-the branch / PR state first, since an earlier attempt may have pushed. With
-`ignore_errors` the step waits too; only a failure after that is ignored.
+**Agent steps** (`claude-agent`, `langgraph-agent`): a parked run shows
+`status: "waiting_quota"`, the step `waiting_quota`, and a `pause` (`step_id`,
+`key`, `agent_id`, `message`, `resets_at`, `resume_at`, `since`, `waits`) in
+`GET /api/v1/workflows/runs/{id}`. With `ignore_errors` a `fail_on_quota`
+failure is ignored like any other; a parked step waits.
 
-**Dynamic steps:** the job goes back to `pending` with `pending_reason:
-"usage_limit"` and `resume_at`, the attempt records the limit
-(`attempts[].usage_limit`), and the DAG logs a `usage_limit` event. The attempt
-is not counted against `max_retries` and the meta-agent is not asked about it;
-it sees the pause in the DAG and may react (for example move the job to
-another agent with `update_job`). Until `resume_at`, no job starts on the same
-agent, or on another agent sharing its quota (the same runner agent or
-runtime pool); jobs on other agents go on. The next attempt runs with reason
-`resume` and the same note. The run's `pause` names the waiting jobs.
+**Dynamic steps:** with `fail_on_quota: true` a job whose runtime is out of
+quota fails the dynamic step. Otherwise the job goes back to `pending` with
+`pending_reason: "usage_limit"` (the attempt records the limit in
+`attempts[].usage_limit`, not counted against `max_retries`, the meta-agent not
+asked) and the run is queued for the runtime; jobs on other runtimes go on.
+When nothing but such jobs is left, the run is parked; when the queue resumes
+it, the jobs whose runtime it may use start again with reason `resume`. A
+meta-LLM call that finds its account out of quota fails or parks the run the
+same way, and asks again when it is resumed.
 
-**Restarts:** the resume time is stored on the run (`pause`, and the dynamic
-DAG). The waiting replica keeps its lease on the run; if it dies or is
-redeployed, the run takeover sweeper (or startup recovery) resumes the run on
-another replica, which waits only for what is left of the pause and then runs
-the agent. A limit is logged at INFO, not reported as an error.
-
-ACP agents also park inside their own session when the adapter reports a limit
-([ACP usage limits](acp-agents.md#usage-limits)); this is the net under it for
-every runtime.
+The meta-LLM's quality check of a static agent step's output is not part of
+this: it never blocks a step, and lets the output pass when its account is out
+of quota (logged as a warning).
 
 ## Loops and the loop guard
 

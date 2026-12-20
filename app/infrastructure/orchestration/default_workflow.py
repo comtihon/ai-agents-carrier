@@ -321,6 +321,7 @@ def build_default_workflow(
         use_storage: bool = False, enabled: bool = True, use_meta_llm: bool = True,
         brain_access: str = "none",
         brain_write_prefixes: list[str] | str | None = None,
+        fail_on_quota: bool = True,
     ) -> str:
         """Create a new workflow definition and register it immediately.
 
@@ -414,6 +415,12 @@ def build_default_workflow(
                 default. Turn it off for a workflow that must stay fully
                 deterministic -- a scheduled watchdog whose verdict is computed
                 in `python` steps has no use for it.
+            fail_on_quota: What a run does when an agent's runtime (or the
+                meta-LLM's account) hits its usage limit or runs out of credits.
+                True (default): the run fails at once. False: the run waits in
+                that runtime's queue (status waiting_quota, nothing held in
+                memory) and is resumed first come first served when the quota
+                is back; without a known reset time it is tried every hour.
             brain_access: Shared company memory (gbrain) ceiling for this
                 workflow's agent steps: "none" (default), "read" or "write".
                 Each agent step gets the lower of this and the agent's own
@@ -441,6 +448,7 @@ def build_default_workflow(
             deps, workflow_id, name, description, steps_json,
             use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm,
             brain_access=brain_access, brain_write_prefixes=brain_write_prefixes,
+            fail_on_quota=fail_on_quota,
         )
 
     @tool
@@ -455,6 +463,7 @@ def build_default_workflow(
         relayout: bool = False,
         brain_access: str | None = None,
         brain_write_prefixes: list[str] | str | None = None,
+        fail_on_quota: bool | None = None,
     ) -> str:
         """Update an existing workflow definition (name, description, steps, enabled).
 
@@ -474,6 +483,9 @@ def build_default_workflow(
                 Omit to keep current. A `storage` step in a workflow that has it
                 off fails loudly rather than quietly not persisting.
             use_meta_llm: Turn the meta-LLM on or off. Omit to keep current.
+            fail_on_quota: True: a runtime out of quota fails the run. False:
+                the run waits in the runtime's queue until the quota is back.
+                Omit to keep current.
             brain_access: Shared company memory ceiling ("none" | "read" |
                 "write") for the agent steps. Omit to keep current.
             brain_write_prefixes: Extra gbrain slug prefixes this workflow's
@@ -496,7 +508,7 @@ def build_default_workflow(
         return await core.update_workflow(
             deps, workflow_id, name, description, steps_json or None, enabled,
             use_storage, use_meta_llm, relayout=relayout, brain_access=brain_access,
-            brain_write_prefixes=brain_write_prefixes,
+            brain_write_prefixes=brain_write_prefixes, fail_on_quota=fail_on_quota,
         )
 
     @tool

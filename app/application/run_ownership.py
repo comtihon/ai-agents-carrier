@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent")
+INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent", "waiting_quota")
 
 
 def make_owner_id() -> str:

@@ -30,10 +30,15 @@ from app.infrastructure.orchestration.dynamic.engine import OUTPUT_FIELDS, Attem
 from app.infrastructure.orchestration.dynamic.graph import build_job_graph, initial_input
 from app.infrastructure.orchestration.dynamic.hub import drop_hub, hub_for
 from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent
+from app.infrastructure.orchestration.dynamic.quota import DynamicQuota
 from app.infrastructure.orchestration.usage_limits import (
+    QuotaParked,
+    UsageLimitError,
     UsageLimitPolicy,
+    classify_error,
     classify_usage_limit,
     limit_text,
+    llm_quota_key,
     mark_runner_limited,
     parse_iso,
     runtime_info,
@@ -70,6 +75,11 @@ class _RunStore:
         self.repo = repo
         self.step_id = step_id
         self._lock = asyncio.Lock()
+        # agent id → its runtime's quota key (set by the node).
+        self.runtime_keys: dict[str, str] = {}
+
+    def key_of(self, agent_id: str) -> str:
+        return self.runtime_keys.get(agent_id) or f"agent:{agent_id}"
 
     def _raw(self) -> dict[str, Any] | None:
         return (getattr(self.run, "dynamic", None) or {}).get(self.step_id) if self.run is not None else None
@@ -100,6 +110,7 @@ class _RunStore:
         info = next((a.usage_limit for a in reversed(first.attempts) if a.usage_limit), None) or {}
         pause = RunPause(
             step_id=self.step_id,
+            key=self.key_of(first.agent_id),
             job_ids=[j.id for j in waiting],
             agent_id=first.agent_id,
             message=str(info.get("message") or ""),
@@ -256,6 +267,7 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
         # Everything the failure said (the agent's own words included), for
         # recognising a usage limit.
         failure_text = ""
+        classified: UsageLimitError | None = None
         try:
             result = await execute_agent_step(
                 agent_step,
@@ -294,12 +306,16 @@ def make_job_runner(runner: "YamlGraphRunner", step: dict[str, Any], config: Dyn
             outcome = JobOutcome(status="failed", error="cancelled")
             await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
             raise
+        except UsageLimitError as exc:
+            # Classified where it was read (the ACP adapter's signal).
+            classified = exc
+            outcome = JobOutcome(status="failed", error=str(exc), usage_limit=exc.limit.to_dict())
         except Exception as exc:
             failure_text = limit_text(exc)
             if classify_usage_limit(failure_text) is None:
                 logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
             outcome = JobOutcome(status="failed", error=str(exc))
-        if outcome.status == "failed" and outcome.error != "cancelled":
+        if outcome.status == "failed" and outcome.error != "cancelled" and classified is None:
             outcome = await _with_usage_limit(runner, config, job, outcome, failure_text or outcome.error or "", settings)
         await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
         return outcome
@@ -323,10 +339,7 @@ async def _with_usage_limit(
             info = await runtime_info(apply_usage(agent_def, entry.runtime if entry else None, None))
     except Exception:
         logger.debug("dynamic job %s: resolving the agent's runtime failed", job.id, exc_info=True)
-    limit = classify_usage_limit(
-        text, tz=info.tz if info else None,
-        policy=UsageLimitPolicy.from_settings(settings), backoff_attempt=job.limit_waits,
-    )
+    limit = classify_usage_limit(text, tz=info.tz if info else None, policy=UsageLimitPolicy.from_settings(settings))
     if limit is None:
         return outcome
     if info is not None:
@@ -357,6 +370,43 @@ async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings,
         await repo.update(fresh)
     except Exception:
         logger.exception("failed to close job run %s", child.id)
+
+
+async def _let_go_quota(quota: DynamicQuota | None, step_id: str) -> None:
+    if quota is None:
+        return
+    try:
+        await quota.finish()
+    except Exception:
+        logger.warning("dynamic step '%s': releasing its quota queue places failed", step_id, exc_info=True)
+
+
+def _quota_llm_call(call: Any, quota: DynamicQuota, key: str) -> Any:
+    """The meta-LLM call through its account's quota queue (*key* = ``llm:<provider>``).
+
+    Before the call: fail or park when the account is locked or runs wait for
+    it. A call that fails on the account's limit or credits locks it and does
+    the same; the parked run asks again when the queue resumes it.
+    """
+    queue = quota.queue
+
+    async def guarded(system: str, user: str) -> tuple[str, dict[str, int] | None]:
+        await queue.admit(run_id=quota.run_id, key=key, step_id=quota.step_id, fail_on_quota=quota.fail_on_quota)
+        try:
+            answer = await call(system, user)
+        except Exception as exc:
+            limit = classify_error(exc)
+            if limit is None:
+                await queue.done(run_id=quota.run_id, key=key)
+                raise
+            logger.info("dynamic step '%s': meta-LLM account %s out of quota: %s", quota.step_id, key, limit.message)
+            await queue.hit(
+                run_id=quota.run_id, key=key, step_id=quota.step_id, limit=limit, fail_on_quota=quota.fail_on_quota,
+            )
+        await queue.done(run_id=quota.run_id, key=key)
+        return answer
+
+    return guarded
 
 
 def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
@@ -406,6 +456,19 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
 
         # The hub outlives this node across a gate: attempts started before the
         # pause keep running and are found again on resume.
+        settings = get_settings()
+        runtime_keys = {aid: key for aid, a in agents.items() if (key := runtime_key(a))}
+        store.runtime_keys = runtime_keys
+        quota: DynamicQuota | None = None
+        llm_call = build_llm_call(config, settings)
+        if run is not None:
+            from app.application.quota_queue import get_quota_queue
+
+            quota = DynamicQuota(get_quota_queue(), run_id, step_id, runner.fail_on_quota)
+            llm_call = _quota_llm_call(
+                llm_call, quota, llm_quota_key(config.dispatcher_provider or settings.meta_llm_provider or settings.llm_provider),
+            )
+
         hub = hub_for(run_id, step_id)
         hub.configure(
             job_runner=make_job_runner(runner, step, config, run_id),
@@ -415,7 +478,7 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         )
         graph = build_job_graph(
             config=config,
-            meta=LlmMetaAgent(build_llm_call(config, get_settings())),
+            meta=LlmMetaAgent(llm_call),
             roster=build_roster(config, agents),
             request=request,
             run_id=run_id,
@@ -423,8 +486,10 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
             persist=store.save,
             stop_check=stopped,
             # Agents sharing a runner agent or a pool share its usage limit.
-            runtime_keys={aid: key for aid, a in agents.items() if (key := runtime_key(a))},
-            limit_policy=UsageLimitPolicy.from_settings(get_settings()),
+            runtime_keys=runtime_keys,
+            limit_policy=UsageLimitPolicy.from_settings(settings),
+            quota=quota,
+            agent_ids=list(agents),
         )
         # A fresh pass starts from the mirrored DAG (empty, or kept by a manual
         # retry); a resumed pass ignores the input and continues from the
@@ -433,10 +498,18 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
             final = await graph.ainvoke(initial_input(store.load()), {"recursion_limit": RECURSION_LIMIT})
         except GraphBubbleUp:
             raise  # paused at a gate: the hub keeps the running attempts
+        except QuotaParked:
+            drop_hub(run_id, step_id)
+            raise  # parked: it keeps its places in the quota queues
+        except Exception:
+            drop_hub(run_id, step_id)
+            await _let_go_quota(quota, step_id)
+            raise
         except BaseException:
             drop_hub(run_id, step_id)
             raise
         drop_hub(run_id, step_id)
+        await _let_go_quota(quota, step_id)
         dag = DynamicRunState.model_validate(final["dag"])
         update: dict[str, Any] = {out_key: result_of(dag)}
         approvals = final.get("approvals") or []

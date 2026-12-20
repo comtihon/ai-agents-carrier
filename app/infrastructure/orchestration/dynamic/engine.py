@@ -21,7 +21,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -44,12 +44,11 @@ from app.infrastructure.orchestration.dynamic.dispatcher import (
 from app.infrastructure.orchestration.dynamic.meta_agent import MetaAction, MetaAgent, MetaDecision, MetaView
 from app.infrastructure.orchestration.usage_limits import (
     RESUME_NOTE,
+    QuotaParked,
     UsageLimit,
     UsageLimitPolicy,
     classify_usage_limit,
     clock,
-    over_limit_reason,
-    too_long,
 )
 
 logger = logging.getLogger(__name__)
@@ -248,6 +247,8 @@ class JobDag:
         workspace: dict[str, Any] | None = None,
         runtime_keys: dict[str, str] | None = None,
         limit_policy: UsageLimitPolicy | None = None,
+        fail_on_quota: bool = True,
+        blocked: dict[str, datetime | None] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -259,6 +260,20 @@ class JobDag:
         # agent id → the quota it shares with others (runner agent, pool).
         self.runtime_keys = runtime_keys or {}
         self._limit_policy = limit_policy
+        # A job's runtime out of quota fails the run (True) or the job waits
+        # in the runtime's queue (app.application.quota_queue).
+        self.fail_on_quota = fail_on_quota
+        # Runtimes the quota queue does not let this run use now (key → until
+        # when it is locked, None: runs queued ahead of it), read before the pass.
+        self.blocked: dict[str, datetime | None] = dict(blocked or {})
+        # What the pass did with runtimes, for the queue to carry out after it:
+        # limits hit (key, limit), runtimes queued behind (key), runtimes done with (key).
+        self.quota_hits: list[tuple[str, UsageLimit]] = []
+        self.quota_waits: list[str] = []
+        self.quota_done: list[str] = []
+        # The meta-LLM's account is out of quota while attempts still run: its
+        # situations stay open and are asked again on the next pass.
+        self.meta_parked = False
         self._step = Step(status="run")
         # Live questions not yet answered, by job id: (attempt, child run id).
         self._live: dict[str, tuple[int, str | None]] = {}
@@ -310,6 +325,8 @@ class JobDag:
                 break
             if self.state.situations:
                 await self._consult()
+                if self.meta_parked:
+                    break
                 continue
             launches = self._launch_ready()
             if launches or self.state.running() or self._phase_over() or self.wake_at() is not None:
@@ -398,9 +415,19 @@ class JobDag:
         if result.status == "failed":
             limit = self._usage_limit(job, result)
             if limit is not None:
+                key = self.quota_key(job.agent_id)
+                self.quota_hits.append((key, limit))
+                if self.fail_on_quota:
+                    attempt.usage_limit = limit.to_dict()
+                    self._fail(
+                        f"job {job.id}: runtime '{key}' of agent '{job.agent_id}' is out of quota "
+                        f"({limit.message or limit.kind}); the workflow has fail_on_quota on, so the run fails "
+                        "instead of waiting"
+                    )
+                    return
                 self._defer(job, attempt, limit)
                 return
-            attempt.error = result.error  # a limit past the max wait says so
+            self._quota_done(job)
             self.state.log("attempt_failed", job.id, result.error or "")
             job.limit_since, job.limit_waits = None, 0
             if self._retries_left(job):
@@ -414,6 +441,7 @@ class JobDag:
 
         job.status = "finished"
         job.limit_since, job.limit_waits = None, 0
+        self._quota_done(job)
         self.state.log("attempt_finished", job.id, str((result.output or {}).get("summary", ""))[:300])
         if result.unread_messages:
             # The agent finished before it could take what it was told: run it
@@ -442,23 +470,57 @@ class JobDag:
         return self._limit_policy
 
     def _usage_limit(self, job: Job, result: AttemptResult) -> UsageLimit | None:
-        """The usage limit *result* failed on, if it may be waited out; else None.
-
-        A limit whose wait would end past the max wait is not waited out: the
-        attempt counts as an ordinary failure, with that reason as its error.
-        """
-        now = clock().now()
+        """The usage limit (or empty credits) *result* failed on; None for any other failure."""
         if result.usage_limit:
-            limit = UsageLimit.from_dict(result.usage_limit)
-        else:
-            limit = classify_usage_limit(result.error, now=now, policy=self.limit_policy, backoff_attempt=job.limit_waits)
-        if limit is None:
-            return None
-        if too_long(limit, job.limit_since or now, self.limit_policy, now):
-            result.error = over_limit_reason(limit, self.limit_policy)
-            logger.info("dynamic job %s: %s", job.id, result.error)
-            return None
-        return limit
+            return UsageLimit.from_dict(result.usage_limit)
+        return classify_usage_limit(result.error, now=clock().now(), policy=self.limit_policy)
+
+    def quota_key(self, agent_id: str) -> str:
+        """The runtime whose quota *agent_id* uses: its runner agent or pool, else the agent."""
+        return self.runtime_keys.get(agent_id) or f"agent:{agent_id}"
+
+    def _quota_done(self, job: Job) -> None:
+        key = self.quota_key(job.agent_id)
+        if key not in self.quota_done:
+            self.quota_done.append(key)
+
+    def _queue_behind(self, job: Job, key: str, until: datetime | None) -> None:
+        """*job*'s runtime is locked, or other runs wait for it: the job waits in its queue."""
+        resume_at = until or clock().now() + timedelta(seconds=self.limit_policy.retry_s)
+        job.pending_reason = "usage_limit"
+        job.resume_at = resume_at
+        job.limit_since = job.limit_since or clock().now()
+        for k in self._limit_keys(job.agent_id):
+            current = self.state.limited.get(k)
+            if current is None or current < resume_at:
+                self.state.limited[k] = resume_at
+        if key not in self.quota_waits:
+            self.quota_waits.append(key)
+            self.state.log("usage_limit", job.id, f"runtime {key} of agent {job.agent_id} is out of quota; queued behind it")
+
+    def limited_keys(self) -> list[str]:
+        """Runtimes the jobs waiting for quota need, the earliest resume first."""
+        waiting = sorted(
+            (j for j in self.state.jobs if j.status == "pending" and j.pending_reason == "usage_limit"),
+            key=lambda j: j.resume_at or clock().now(),
+        )
+        keys: list[str] = []
+        for job in waiting:
+            key = self.quota_key(job.agent_id)
+            if key not in keys:
+                keys.append(key)
+        return keys
+
+    def lift(self, keys: Iterable[str]) -> None:
+        """The quota queue let this run use *keys* again: their waiting jobs may start now."""
+        lifted = set(keys)
+        for job in self.state.jobs:
+            if job.status == "pending" and self.quota_key(job.agent_id) in lifted:
+                job.resume_at = None
+                for k in self._limit_keys(job.agent_id):
+                    self.state.limited.pop(k, None)
+        for key in lifted:
+            self.state.limited.pop(key, None)
 
     def _defer(self, job: Job, attempt: JobAttempt, limit: UsageLimit) -> None:
         """Wait out a usage limit: no retry used, no meta-agent; the job runs again at resume_at."""
@@ -476,7 +538,7 @@ class JobDag:
         self.state.log(
             "usage_limit", job.id,
             f"agent {job.agent_id} hit its usage limit; resuming at {limit.resume_at.isoformat()} "
-            f"({'reset ' + limit.resets_at.isoformat() if limit.resets_at else 'reset unknown, backoff'}): {limit.message}",
+            f"({'reset ' + limit.resets_at.isoformat() if limit.resets_at else 'reset unknown, retry'}): {limit.message}",
         )
         logger.info(
             "dynamic job %s (agent %s): usage limit, paused until %s",
@@ -526,10 +588,18 @@ class JobDag:
         if rejection is not None:
             situations.append(Situation(kind="rejected", detail=rejection))
         view = MetaView(request=self.request, config=self.config, roster=self.roster, dag=self.state, situations=situations)
+        self.meta_parked = False
         try:
             decision = await self.meta.decide(view, lambda d: self.validate(d, situations))
         except DispatcherError as exc:
             self._fail(str(exc))
+            return
+        except QuotaParked:
+            if not self.state.running():
+                raise  # nothing else to do: park the run
+            # Attempts still run: let them finish, ask again on the next pass.
+            self.meta_parked = True
+            self.state.log("meta_quota_wait", None, "meta-LLM out of quota; asking again when attempts finish")
             return
         self.state.situations = []
         kind = self._kind_of(decision, situations)
@@ -651,7 +721,8 @@ class JobDag:
             return errors
         trial = JobDag(config=self.config, state=self.state.model_copy(deep=True), meta=self.meta,
                        roster=self.roster, request=self.request, run_id=self.run_id, workspace=self.workspace,
-                       runtime_keys=self.runtime_keys, limit_policy=self._limit_policy)
+                       runtime_keys=self.runtime_keys, limit_policy=self._limit_policy,
+                       fail_on_quota=self.fail_on_quota, blocked=self.blocked)
         trial._live = dict(self._live)
         try:
             trial._apply(decision, situations, dry_run=True)
@@ -913,6 +984,16 @@ class JobDag:
         for job in self._ready():
             if len(running) + len(launches) >= self.config.limits.max_parallel:
                 break
+            key = self.quota_key(job.agent_id)
+            if key in self.blocked:
+                if self.fail_on_quota:
+                    self._fail(
+                        f"job {job.id}: runtime '{key}' of agent '{job.agent_id}' is out of quota; the workflow "
+                        "has fail_on_quota on, so the run fails instead of waiting"
+                    )
+                    break
+                self._queue_behind(job, key, self.blocked[key])
+                continue
             if self._blocked_until(job, now) is not None:
                 continue  # its agent is out of quota until then
             entry = self.config.pool_entry(job.agent_id)

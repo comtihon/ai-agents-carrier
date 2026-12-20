@@ -25,25 +25,30 @@ class WaitingTransition(BaseModel):
 
 
 class RunPause(BaseModel):
-    """A step (or dynamic jobs) of a running run waits out a runtime's usage limit.
+    """A step (or dynamic jobs) of a run waits for a runtime's quota.
 
-    The run stays ``running`` and owned (its lease is kept by the replica that
-    waits); after a restart or takeover the step reads ``resume_at`` back from
-    here (static steps) or from its DAG (dynamic jobs) and waits only the rest.
+    Set while the run is ``waiting_quota``: parked in the runtime's queue
+    (``app.application.quota_queue``), with no process holding it. When the
+    queue resumes the run, the step runs again with a note that it was resumed;
+    the pause is cleared once the step got past the limit.
     """
 
     reason: Literal["usage_limit"] = "usage_limit"
     step_id: str
+    # The runtime whose queue the run waits in (agent:<id>, runner:<id>:<agent>,
+    # pool:<id>, llm:<provider>).
+    key: str | None = None
     # Dynamic steps: the jobs waiting (empty for a static agent step).
     job_ids: list[str] = Field(default_factory=list)
     agent_id: str | None = None
     message: str = ""
-    # When the runtime said it resets (None: it did not say; resume_at is a backoff).
+    # When the runtime said it resets (None: it did not say; resume_at is the retry interval).
     resets_at: datetime | None = None
+    # When the runtime is tried again (the lock's, as last known to this run).
     resume_at: datetime
-    # When the limit was first hit (the max wait counts from here).
+    # When the limit was first hit.
     since: datetime
-    # Consecutive waits without a known reset (the backoff doubles with each).
+    # How often the run was parked on this step.
     waits: int = 0
 
     @field_validator("resets_at", "resume_at", "since")
@@ -59,7 +64,9 @@ class GraphRun(BaseModel):
     id: str                          # == LangGraph thread_id
     graph_id: str
     user_request: str = ""
-    status: Literal["running", "waiting_approval", "waiting_agent", "completed", "failed", "cancelled", "rejected"]
+    status: Literal[
+        "running", "waiting_approval", "waiting_agent", "waiting_quota", "completed", "failed", "cancelled", "rejected"
+    ]
     parent_run_id: str | None = None  # set when this run was spawned by a workflow step
     # "job": one attempt of a dynamic-workflow job, executed under its own run id
     # so parallel instances of one agent never share a container/pod identity.
@@ -72,7 +79,7 @@ class GraphRun(BaseModel):
     workflow_definition: dict[str, Any] | None = None
     state: dict[str, Any] = {}       # latest graph state snapshot
     current_step: str | None = None  # id of the node currently active / paused
-    step_statuses: dict[str, str] = {}   # step_id → pending/running/finished/skipped/failed/waiting_clarification/waiting_approval
+    step_statuses: dict[str, str] = {}   # step_id → pending/running/finished/skipped/failed/waiting_clarification/waiting_approval/waiting_quota
     step_inputs: dict[str, Any] = {}    # step_id → state snapshot passed into the node
     step_outputs: dict[str, Any] = {}   # step_id → raw node output dict (captured during streaming)
     waiting_transition: WaitingTransition | None = None

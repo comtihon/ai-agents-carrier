@@ -100,19 +100,10 @@
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |
-| `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest a step stays parked on an agent's usage limit (`agent_input.quota_max_wait_s` per agent) |
-| `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when an agent's limit gives no reset time |
-| `USAGE_LIMIT_DEFAULT_TZ` | `UTC` | Time zone of a reset time given without one ("try again at 4:42 PM") when the runner reports none ([usage limits](workflows.md#usage-limits-pause-and-resume)) |
-| `USAGE_LIMIT_RESUME_MARGIN_SECONDS` | `120` | Added to the reset time before an agent step or dynamic job runs again |
-| `USAGE_LIMIT_BACKOFF_SECONDS` | `900` | First wait when a usage limit gives no reset time; doubles per consecutive wait |
-| `USAGE_LIMIT_BACKOFF_MAX_SECONDS` | `14400` | Longest single backoff wait |
-| `RECONCILE_ENABLED` | `true` | Run the trigger reconciler's passes ([GitHub](github.md#reconcile-self-healing-of-failed-runs), [Sentry](sentry.md#reconcile-true-retry-without-a-new-webhook)) |
-| `GITHUB_RECONCILE_INTERVAL_SECONDS` | `900` | How often GitHub routing rules with `reconcile: true` are re-evaluated |
-| `SENTRY_RECONCILE_INTERVAL_SECONDS` | `1800` | How often `sentry_trigger` steps with `reconcile: true` look at unresolved issues |
-| `SENTRY_RECONCILE_MAX_ISSUES` | `100` | Unresolved Sentry issues read per reconcile pass (max 100) |
-| `RECONCILE_MAX_ATTEMPTS` | `3` | Failed reconciler-started runs per pull request / issue before carrier gives up and comments |
-| `RECONCILE_CONCURRENCY` | `1` | Reconciler-started runs of one workflow that may be active at once |
-| `USAGE_LIMIT_MAX_WAIT_SECONDS` | `93600` | A usage-limit wait ending later than this after the limit was first hit is not taken; the step fails, saying why |
+| `USAGE_LIMIT_DEFAULT_TZ` | `UTC` | Time zone of a reset time given without one ("try again at 4:42 PM") when the runner reports none ([usage limits](workflows.md#usage-limits-and-credits-fail_on_quota)) |
+| `USAGE_LIMIT_RESUME_MARGIN_SECONDS` | `120` | Added to the reset time before the quota queue resumes a parked run |
+| `QUOTA_RETRY_SECONDS` | `3600` | A runtime out of quota that gave no reset time (or out of credits) is tried again after this long, and again after each failed try |
+| `QUOTA_QUEUE_TICK_SECONDS` | `30` | How often the quota queue looks for locks that are due (min 5) |
 
 ## Error reporting (Sentry SDK)
 

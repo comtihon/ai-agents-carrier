@@ -6,7 +6,6 @@
 ``GET    /api/v1/integrations/gbrain/brains``    the configured brains the caller can reach, with their status (any user)
 ``GET|PUT|DELETE /api/v1/integrations/gbrain/teams/{team_id}``  one team's brain, like the global one (super admin)
 ``POST   /api/v1/sentry/webhook``                Sentry internal integration webhook (HMAC-verified, no user auth)
-``GET    /api/v1/integrations/reconcile``       the trigger reconciler: last passes, started runs, given-up items (super admin)
 ``GET    /api/v1/step-types``                    the workflow step types the caller may use (any user)
 ``GET    /api/v1/integrations/mcp/access-presets``  MCP servers, their tool ceilings and access-level presets (any user)
 ``GET    /api/v1/integrations/{integration}/default-workflows``           the integration's default workflows and their state (integration admin)
@@ -111,15 +110,6 @@ def _require_super_admin() -> str | None:
 def _webhook_url(container: ApplicationContainer) -> str:
     s = container.settings
     return f"{(s.base_url or '').rstrip('/')}{s.api_prefix}{WEBHOOK_PATH}"
-
-
-@router.get("/integrations/reconcile")
-async def get_reconcile_status(container: ApplicationContainer = Depends(get_container)) -> dict[str, Any]:
-    """Self-healing of event-triggered workflows (docs/github.md#reconcile)."""
-    _require_super_admin()
-    if getattr(container, "trigger_reconcile_store", None) is None:
-        raise HTTPException(status_code=503, detail="The trigger reconciler is unavailable on this carrier")
-    return await container.trigger_reconciler().describe(settings=container.settings)
 
 
 @router.get("/integrations/sentry")

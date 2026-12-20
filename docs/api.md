@@ -25,6 +25,8 @@ GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
 DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
 GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
+POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
 # Scripts (Python script library)
 GET    /api/v1/scripts                        list scripts
@@ -76,7 +78,6 @@ GET    /api/v1/integrations/github/manifest/callback  GitHub's redirect after "C
 
 # Integrations
 GET    /api/v1/integrations/mcp/access-presets  MCP servers, their allowed_tools ceiling, access-level presets and the GitHub App's permission names (any user; no secrets)
-GET    /api/v1/integrations/reconcile         trigger reconciler: last passes, started runs, given-up items (super admin)
 GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
 PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
 DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)

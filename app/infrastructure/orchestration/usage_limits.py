@@ -9,27 +9,31 @@ stop working when the plan's window is used up and say so in plain text:
     usage limit reached … resets at 3:00 PM (Europe/Berlin)
     HTTP 429 Too Many Requests … Retry-After: 120
 
-Such a failure is not the agent's fault and retrying at once only burns the
-retries. ``classify_usage_limit`` turns the text into a ``UsageLimit`` with the
-time to try again (``resume_at``); the step or dynamic job waits until then
-instead of failing (``yaml_graph`` agent steps, ``dynamic.engine``).
+An account out of credits (an API key's balance, a spend cap) is a limit too:
+it has no reset time, it ends when the owner adds credits.
 
-The ACP executor parks inside an agent's session on the adapter's structured
-signal (``app.steps.acp_limits``); this is the text-level net under it, for
-every runtime and for messages that signal does not cover.
+Such a failure is not the agent's fault. ``classify_usage_limit`` turns the
+text into a ``UsageLimit`` with the time to try again (``resume_at``); what
+happens then is the workflow's ``fail_on_quota`` choice
+(``app.application.quota_queue``): fail the run, or park it in the runtime's
+queue until the limit is over.
+
+The ACP executor reads the adapter's structured signal
+(``app.steps.acp_limits``) and raises ``UsageLimitError``; this module is the
+text-level net under it, for every runtime and every message that signal does
+not cover.
 
 Times without a date are the next occurrence after *now* in the runtime's time
 zone (the runner's, else ``USAGE_LIMIT_DEFAULT_TZ``). A margin
 (``USAGE_LIMIT_RESUME_MARGIN_SECONDS``) is added to the reset. When no reset
-time can be read the wait backs off: ``USAGE_LIMIT_BACKOFF_SECONDS``, doubled
-per consecutive wait, capped at ``USAGE_LIMIT_BACKOFF_MAX_SECONDS``. A wait
-that would end more than ``USAGE_LIMIT_MAX_WAIT_SECONDS`` after the limit was
-first hit is not taken: the attempt fails as before, with that reason.
+time can be read (credits, a limit that does not say), the runtime is tried
+again every ``QUOTA_RETRY_SECONDS``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -37,7 +41,9 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-UsageLimitKind = Literal["usage_limit", "rate_limited"]
+UsageLimitKind = Literal["usage_limit", "rate_limited", "credits_exhausted"]
+
+logger = logging.getLogger(__name__)
 
 RESUME_NOTE = (
     "Resumed after a usage limit of your runtime; continue where you left off. Check the branch/PR "
@@ -50,13 +56,12 @@ RESUME_NOTE = (
 
 @dataclass(frozen=True)
 class UsageLimitPolicy:
-    """How long to wait (the ``USAGE_LIMIT_*`` settings)."""
+    """When to try a limited runtime again (``USAGE_LIMIT_*``, ``QUOTA_RETRY_SECONDS``)."""
 
     default_tz: str = "UTC"
     margin_s: float = 120.0
-    backoff_s: float = 900.0
-    backoff_max_s: float = 4 * 3600.0
-    max_wait_s: float = 26 * 3600.0
+    # No reset time known: try again after this long.
+    retry_s: float = 3600.0
 
     @classmethod
     def from_settings(cls, settings: Any = None) -> "UsageLimitPolicy":
@@ -67,9 +72,7 @@ class UsageLimitPolicy:
         return cls(
             default_tz=str(getattr(settings, "usage_limit_default_tz", "UTC") or "UTC"),
             margin_s=float(getattr(settings, "usage_limit_resume_margin_seconds", 120)),
-            backoff_s=float(getattr(settings, "usage_limit_backoff_seconds", 900)),
-            backoff_max_s=float(getattr(settings, "usage_limit_backoff_max_seconds", 4 * 3600)),
-            max_wait_s=float(getattr(settings, "usage_limit_max_wait_seconds", 26 * 3600)),
+            retry_s=float(getattr(settings, "quota_retry_seconds", 3600)),
         )
 
 
@@ -106,9 +109,9 @@ class UsageLimit:
     message: str
     # When the runtime said the limit resets; None when it did not say.
     resets_at: datetime | None
-    # When to try again: the reset plus the margin, or a backoff.
+    # When to try again: the reset plus the margin, or now + the retry interval.
     resume_at: datetime
-    # How resume_at was found: unix | retry_after | iso | relative | clock | backoff
+    # How resume_at was found: unix | retry_after | iso | relative | clock | retry
     source: str
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -132,26 +135,17 @@ class UsageLimit:
         )
 
 
-def too_long(limit: UsageLimit, since: datetime | None, policy: UsageLimitPolicy, now: datetime | None = None) -> bool:
-    """The wait would end more than ``max_wait_s`` after the limit was first hit."""
-    start = since or now or clock().now()
-    return (limit.resume_at - start).total_seconds() > policy.max_wait_s
-
-
-def over_limit_reason(limit: UsageLimit, policy: UsageLimitPolicy) -> str:
-    return (
-        f"usage limit ({limit.message or limit.kind}): the runtime would resume at {limit.resume_at.isoformat()}, "
-        f"past the {int(policy.max_wait_s)}s carrier waits (USAGE_LIMIT_MAX_WAIT_SECONDS)"
-    )
-
-
 # ─── detection ───────────────────────────────────────────────────────────────
 
-# Waiting does not help: credits, spend caps, the plan does not include it.
+# The account is out of credits (or capped): no reset, it ends when the owner
+# adds credits. Waited for like any limit, tried again every retry interval.
 _EXHAUSTED = re.compile(
     r"out of (?:usage )?credits|out of extra usage|org is out of usage|spend cap|seat type doesn't include"
     r"|usage allocation has been disabled|usage limit is set to \$0|requires usage credits"
-    r"|not included in your plan|billing (?:hard )?limit|insufficient[_ ]quota|account (?:is )?on hold",
+    r"|not included in your plan|billing (?:hard )?limit|insufficient[_ ]quota|account (?:is )?on hold"
+    r"|credit balance is too low|insufficient (?:credits|balance|funds)|payment required"
+    r"|(?:http|status|code|error)\D{0,12}\b402\b"
+    r"|exceeded your current quota|run out of (?:tokens|credits)",
     re.I,
 )
 _USAGE = re.compile(
@@ -308,14 +302,14 @@ def reset_time(text: str, *, now: datetime, tz: str | None = None) -> tuple[date
 
 
 def is_usage_limit(text: str) -> UsageLimitKind | None:
-    """The kind of limit *text* reports, or None (not a limit, or one waiting does not fix)."""
+    """The kind of limit *text* reports, or None (not a limit)."""
     if not text:
         return None
     text = _normalise(text)
     usage = _USAGE.search(text)
     has_reset = bool(re.search(r"try again at|resets?\b", text, re.I))
     if _EXHAUSTED.search(text) and not has_reset:
-        return None
+        return "credits_exhausted"
     if usage:
         return "usage_limit"
     if _RATE.search(text):
@@ -329,14 +323,12 @@ def classify_usage_limit(
     now: datetime | None = None,
     tz: str | None = None,
     policy: UsageLimitPolicy | None = None,
-    backoff_attempt: int = 0,
 ) -> UsageLimit | None:
     """The usage limit *error_text* reports, with when to try again; None for any other error.
 
     *tz* is the runtime's time zone (clock times without a zone are read in
-    it; default ``policy.default_tz``). *backoff_attempt* counts the waits
-    without a known reset already taken for this limit: the backoff doubles
-    with each.
+    it; default ``policy.default_tz``). Without a reset time the runtime is
+    tried again after ``policy.retry_s``.
     """
     if not error_text:
         return None
@@ -345,14 +337,68 @@ def classify_usage_limit(
         return None
     policy = policy or UsageLimitPolicy()
     now = now or clock().now()
-    resets_at, source = reset_time(error_text, now=now, tz=tz or policy.default_tz)
+    resets_at, source = reset_time(error_text, now=now, tz=tz or policy.default_tz) if kind != "credits_exhausted" else (None, "")
     if resets_at is not None:
         resume_at = max(resets_at, now) + timedelta(seconds=policy.margin_s)
     else:
-        delay = min(policy.backoff_s * (2 ** max(0, backoff_attempt)), policy.backoff_max_s)
-        resume_at, source = now + timedelta(seconds=delay), "backoff"
+        resume_at, source = now + timedelta(seconds=policy.retry_s), "retry"
     message = re.sub(r"\s+", " ", _normalise(error_text)).strip()
     return UsageLimit(kind=kind, message=message[:500], resets_at=resets_at, resume_at=resume_at, source=source)
+
+
+class UsageLimitError(RuntimeError):
+    """An agent or LLM call failed on its runtime's usage limit, already classified.
+
+    Raised where the limit is read from a structured signal (the ACP adapter)
+    or where the runtime is known (*key*, e.g. the meta-LLM's ``llm:<provider>``)
+    so the caller need not guess either from the text.
+    """
+
+    def __init__(self, limit: UsageLimit, key: str | None = None) -> None:
+        super().__init__(limit.message or limit.kind)
+        self.limit = limit
+        self.key = key
+
+
+class QuotaParked(Exception):
+    """The run waits for a runtime's quota: stop executing it, keep it resumable.
+
+    Raised out of a node; ``stream_graph_to_pause`` catches it and sets the run
+    ``waiting_quota`` without failing it. LangGraph runs the node again from
+    the last checkpoint when the run is resumed (``app.application.quota_queue``).
+    """
+
+    def __init__(self, key: str, step_id: str, message: str) -> None:
+        super().__init__(f"[step '{step_id}'] waiting for runtime '{key}': {message}")
+        self.key = key
+        self.step_id = step_id
+        self.message = message
+
+
+def classify_error(
+    exc: BaseException, *, now: datetime | None = None, tz: str | None = None, policy: UsageLimitPolicy | None = None,
+) -> UsageLimit | None:
+    """The usage limit an exception reports (``UsageLimitError`` or its text); None for any other error."""
+    found = _find_limit_error(exc)
+    if found is not None:
+        return found.limit
+    return classify_usage_limit(limit_text(exc), now=now, tz=tz, policy=policy)
+
+
+def limit_error_key(exc: BaseException) -> str | None:
+    """The runtime key a ``UsageLimitError`` (or its cause) names, if any."""
+    found = _find_limit_error(exc)
+    return found.key if found is not None else None
+
+
+def _find_limit_error(exc: BaseException | None) -> UsageLimitError | None:
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, UsageLimitError):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return None
 
 
 def limit_text(exc: BaseException | None = None, *parts: Any) -> str:
@@ -374,20 +420,6 @@ def limit_text(exc: BaseException | None = None, *parts: Any) -> str:
     return "\n".join(t for t in texts if t)
 
 
-# ─── waiting ─────────────────────────────────────────────────────────────────
-
-
-async def wait_until(resume_at: datetime, *, chunk_s: float = 60.0, stop: Any = None) -> bool:
-    """Sleep until *resume_at* in chunks; False when *stop* (an async callable) said to stop."""
-    while True:
-        remaining = (resume_at - clock().now()).total_seconds()
-        if remaining <= 0:
-            return True
-        await clock().sleep(min(remaining, chunk_s))
-        if stop is not None and await stop():
-            return False
-
-
 # ─── the runtime an agent runs on ────────────────────────────────────────────
 
 
@@ -398,6 +430,16 @@ class RuntimeInfo:
     tz: str | None = None
     runner_id: str | None = None
     runner_agent: str | None = None
+
+
+def quota_key(agent_def: Any, agent_id: str | None) -> str:
+    """The lock key of an agent's quota: its runner's agent, its pool, else the agent itself."""
+    return runtime_key(agent_def) or f"agent:{agent_id or getattr(agent_def, 'id', None) or 'unknown'}"
+
+
+def llm_quota_key(provider: str | None) -> str:
+    """The lock key of the meta-LLM's account."""
+    return f"llm:{provider or 'default'}"
 
 
 def runtime_key(agent_def: Any) -> str | None:
@@ -443,10 +485,8 @@ async def mark_runner_limited(info: RuntimeInfo, limit: UsageLimit) -> None:
             info.runner_id, info.runner_agent,
             AgentLimit(until=limit.resets_at or limit.resume_at, kind="usage_limit", message=limit.message, updated_at=clock().now()),
         )
-    except Exception:  # best effort: the wait itself does not depend on it
-        import logging
-
-        logging.getLogger(__name__).debug("recording the runner's usage limit failed", exc_info=True)
+    except Exception:  # best effort: the queue does not depend on it
+        logger.debug("recording the runner's usage limit failed", exc_info=True)
 
 
 # ─── the run's pause ─────────────────────────────────────────────────────────
@@ -456,7 +496,7 @@ async def save_pause(run: Any, repo: Any, pause: Any) -> None:
     """Set (or with None clear) ``run.pause`` and persist just that field.
 
     *pause* is a ``RunPause`` or None. Ownership errors propagate (the run
-    changed hands: stop); anything else is logged, the wait goes on.
+    changed hands: stop); anything else is logged.
     """
     from app.domain.exceptions import RunOwnershipLostError, StaleRunWriteError
 
@@ -477,6 +517,4 @@ async def save_pause(run: Any, repo: Any, pause: Any) -> None:
     except (RunOwnershipLostError, StaleRunWriteError):
         raise
     except Exception:
-        import logging
-
-        logging.getLogger(__name__).exception("run %s: failed to persist the usage-limit pause", run.id)
+        logger.exception("run %s: failed to persist the usage-limit pause", run.id)

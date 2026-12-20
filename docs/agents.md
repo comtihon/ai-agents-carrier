@@ -76,7 +76,7 @@ are also read by carrier:
 
 ACP agents read more keys (`acp_cwd`, `acp_session_mode`,
 `acp_config_options`, `claude_code_options`, `reject_tool_kinds`,
-`blocked_commands`, `runner_wait_s`, `quota_max_wait_s`, `pool_grace_s`, …);
+`blocked_commands`, `runner_wait_s`, `pool_grace_s`, …);
 they are listed in [ACP agents](acp-agents.md#agent-options).
 
 ## Runtimes
@@ -275,9 +275,10 @@ the caller cannot see are counted but shown as `hidden`.
 
 ## Usage limits
 
-Subscription agents (Claude Code, Codex) that run out of quota mid-step park
-the step until the quota resets, instead of failing it. This applies to ACP
-agents: see [ACP agents → Usage limits](acp-agents.md#usage-limits).
+An agent that runs out of quota or credits mid-step fails the run, or parks it
+until the quota is back: the workflow's `fail_on_quota` decides
+([Workflows → Usage limits and credits](workflows.md#usage-limits-and-credits-fail_on_quota)).
+How ACP agents report limits: [ACP agents → Usage limits](acp-agents.md#usage-limits).
 
 ## Runners and runtime pools
 

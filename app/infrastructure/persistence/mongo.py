@@ -37,7 +37,7 @@ _LIST_PROJECTION = {
 }
 
 
-INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent")
+INCOMPLETE_STATUSES = ("running", "waiting_approval", "waiting_agent", "waiting_quota")
 
 # Changed only by the ownership operations below. A full-run write leaves
 # them as they are in Mongo, so a heartbeat is never undone by a writer
@@ -348,48 +348,6 @@ class MongoGraphRunRepository:
             "status": {"$in": list(INCOMPLETE_STATUSES)},
         })
 
-    async def latest_triggered_run(self, graph_id: str, payload_match: dict[str, Any]) -> tuple[str, str] | None:
-        """``(run id, status)`` of the newest run of *graph_id* whose trigger
-        payload has the given values (e.g. ``{"issue_id": "42"}``), or None.
-
-        Used by the trigger reconciler for items it has no record of yet (runs
-        started before it existed); a scan of one workflow's runs.
-        """
-        query: dict[str, Any] = {"graph_id": graph_id}
-        query.update({f"state.trigger_payload.{k}": v for k, v in payload_match.items()})
-        doc = await self._collection.find_one(query, {"status": 1}, sort=[("created_at", -1)])
-        return (str(doc["_id"]), str(doc.get("status") or "")) if doc else None
-
-    async def running_usage_limits(self) -> list[dict[str, Any]]:
-        """What running runs record about runtimes out of quota.
-
-        One entry per running run that has any: ``pause`` (a static step's
-        RunPause), ``limited`` (each dynamic step's ``limited`` map) and
-        ``quota`` (the ``_quota_wait_<step>`` entries an ACP step parks with).
-        Read by app.application.agent_availability.
-        """
-        pipeline = [
-            {"$match": {"status": "running"}},
-            {"$project": {
-                "pause": 1,
-                "limited": {"$map": {
-                    "input": {"$objectToArray": {"$ifNull": ["$dynamic", {}]}},
-                    "as": "d", "in": "$$d.v.limited",
-                }},
-                "quota": {"$filter": {
-                    "input": {"$objectToArray": {"$ifNull": ["$state", {}]}},
-                    "as": "s", "cond": {"$regexMatch": {"input": "$$s.k", "regex": "^_quota_wait_"}},
-                }},
-            }},
-        ]
-        out: list[dict[str, Any]] = []
-        async for doc in self._collection.aggregate(pipeline):
-            quota = [q.get("v") for q in doc.get("quota") or [] if isinstance(q.get("v"), dict)]
-            limited = [m for m in doc.get("limited") or [] if isinstance(m, dict) and m]
-            if doc.get("pause") or quota or limited:
-                out.append({"run_id": doc["_id"], "pause": doc.get("pause"), "limited": limited, "quota": quota})
-        return out
-
     async def get(self, run_id: str) -> GraphRun | None:
         doc = await self._collection.find_one({"_id": run_id})
         return self._from_doc(doc) if doc else None
@@ -407,6 +365,19 @@ class MongoGraphRunRepository:
         """
         doc = await self._collection.find_one_and_update(
             {"_id": run_id, "status": "waiting_approval"},
+            {"$set": {"status": "running", "updated_at": datetime.now(timezone.utc)}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._from_doc(doc) if doc else None
+
+    async def claim_quota_resume(self, run_id: str) -> GraphRun | None:
+        """Atomically flip status waiting_quota → running (the quota queue resumes the run).
+
+        None when the run is not waiting for quota any more (terminated, or
+        resumed by another replica): the caller must not execute it.
+        """
+        doc = await self._collection.find_one_and_update(
+            {"_id": run_id, "status": "waiting_quota"},
             {"$set": {"status": "running", "updated_at": datetime.now(timezone.utc)}},
             return_document=ReturnDocument.AFTER,
         )

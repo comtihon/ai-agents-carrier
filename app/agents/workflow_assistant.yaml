@@ -114,8 +114,7 @@ system_prompt: |
     integration is configured): `actions` (default [created]; also
     unresolved = regression, resolved, assigned, ignored, triggered = alert
     rule), `projects`, `levels`, `dedup_window_seconds` (one run per issue in
-    the window), `reconcile: true` (retry failed runs on unresolved issues
-    without a new webhook). Later steps template `{sentry_issue.issue_id}`,
+    the window). Later steps template `{sentry_issue.issue_id}`,
     `{sentry_issue.title}`, `{sentry_issue.permalink}`, ...
   - `sentry` — one Sentry operation, instead of http_call/python chains:
     `operation` get_issue | get_latest_event (stack trace for an agent) |

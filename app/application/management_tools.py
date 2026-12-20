@@ -1083,6 +1083,7 @@ async def get_workflow(
         f"Enabled: {defn.enabled}",
         f"Use storage: {defn.use_storage}",
         f"Use meta LLM: {defn.use_meta_llm}",
+        f"Fail on quota: {defn.fail_on_quota}",
         f"Brain access: {defn.brain_access}",
         f"Brain write prefixes: {', '.join(defn.brain_write_prefixes) or '(none)'}",
         f"Read-only: {defn.readonly}",
@@ -1147,6 +1148,7 @@ async def create_workflow(
     use_storage: bool = False, enabled: bool = True, use_meta_llm: bool = True,
     brain_access: str = "none",
     brain_write_prefixes: list[str] | str | None = None,
+    fail_on_quota: bool = True,
 ) -> str:
     if deps.workflow_backend is None:
         return "Workflow creation unavailable: no persistent backend configured."
@@ -1197,7 +1199,7 @@ async def create_workflow(
     # places them here, once, at the point the definition is written.
     defn = WorkflowDefinition(
         id=workflow_id, name=name, description=description, steps=steps,
-        use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm,
+        use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm, fail_on_quota=fail_on_quota,
         brain_access=brain_access,
         brain_write_prefixes=write_prefixes or [],
         ui=apply_layout(None, steps),
@@ -1229,6 +1231,7 @@ async def update_workflow(
     relayout: bool = False,
     brain_access: str | None = None,
     brain_write_prefixes: list[str] | str | None = None,
+    fail_on_quota: bool | None = None,
 ) -> str:
     if deps.workflow_backend is None:
         return "Workflow updates unavailable: no persistent backend configured."
@@ -1263,6 +1266,8 @@ async def update_workflow(
         defn.use_storage = use_storage
     if use_meta_llm is not None:
         defn.use_meta_llm = use_meta_llm
+    if fail_on_quota is not None:
+        defn.fail_on_quota = fail_on_quota
     if brain_access is not None:
         defn.brain_access = brain_access  # type: ignore[assignment]
     if write_prefixes is not None:

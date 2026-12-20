@@ -7,16 +7,21 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.infrastructure.orchestration.usage_limits import (
+    QuotaParked,
+    UsageLimit,
+    UsageLimitError,
     UsageLimitPolicy,
+    classify_error,
     classify_usage_limit,
-    over_limit_reason,
-    too_long,
+    limit_error_key,
+    llm_quota_key,
+    quota_key,
 )
 from app.steps.acp_limits import classify_limit
 
 # 2026-12-20 16:00 UTC (17:00 in Berlin).
 NOW = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
-POLICY = UsageLimitPolicy()  # margin 120 s, backoff 900 s, max 26 h
+POLICY = UsageLimitPolicy()  # margin 120 s, retry 3600 s
 MARGIN = timedelta(seconds=120)
 
 CODEX_PM = (
@@ -87,34 +92,63 @@ def test_http_429_with_retry_after():
     assert limit.resume_at == NOW + timedelta(seconds=120) + MARGIN
 
 
-def test_unknown_reset_backs_off_doubling_and_capped():
+def test_unknown_reset_is_tried_again_after_the_retry_interval():
     first = _classify("Error: quota exceeded for this model")
-    assert first.source == "backoff" and first.resets_at is None
-    assert first.resume_at == NOW + timedelta(seconds=900)
-    assert _classify("rate limit hit", backoff_attempt=1).resume_at == NOW + timedelta(seconds=1800)
-    assert _classify("rate limit hit", backoff_attempt=10).resume_at == NOW + timedelta(seconds=POLICY.backoff_max_s)
+    assert first.source == "retry" and first.resets_at is None
+    assert first.resume_at == NOW + timedelta(seconds=3600)
+    policy = UsageLimitPolicy(retry_s=600)
+    assert _classify("rate limit hit", policy=policy).resume_at == NOW + timedelta(seconds=600)
+
+
+@pytest.mark.parametrize("text", [
+    "You're out of usage credits",
+    "Your org is out of usage",
+    "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+    "Error code: 429 - {'error': {'message': 'You exceeded your current quota, please check your plan and billing details.', 'type': 'insufficient_quota'}}",
+    "HTTP 402 Payment Required",
+])
+def test_an_account_out_of_credits_is_a_limit_without_a_reset(text):
+    limit = _classify(text)
+    assert limit is not None and limit.kind == "credits_exhausted"
+    assert limit.resets_at is None and limit.source == "retry"
+    assert limit.resume_at == NOW + timedelta(seconds=POLICY.retry_s)
 
 
 @pytest.mark.parametrize("text", [
     "pod crashed",
     "connection reset by peer",
     "line 429: unexpected token",
-    "You're out of usage credits",
-    "Your org is out of usage",
+    "line 402: unexpected token",
     "",
 ])
-def test_other_errors_and_exhausted_quota_do_not_wait(text):
+def test_other_errors_are_not_limits(text):
     assert _classify(text) is None
 
 
-def test_a_wait_past_the_max_fails_with_a_clear_reason():
-    policy = UsageLimitPolicy(max_wait_s=600)
-    limit = _classify(CODEX_PM, policy=policy)
-    assert too_long(limit, NOW, policy, NOW)
-    assert "USAGE_LIMIT_MAX_WAIT_SECONDS" in over_limit_reason(limit, policy)
-    # Counted from when the limit was first hit, not from now.
-    assert not too_long(limit, NOW, POLICY, NOW)
-    assert too_long(limit, NOW - timedelta(hours=26), POLICY, NOW)
+def test_classify_error_prefers_a_classified_usage_limit_error():
+    limit = UsageLimit(kind="usage_limit", message="spent", resets_at=None, resume_at=NOW, source="reset")
+    exc = UsageLimitError(limit, key="llm:openai")
+    assert classify_error(exc) is limit and limit_error_key(exc) == "llm:openai"
+    wrapped = RuntimeError("step failed")
+    wrapped.__cause__ = exc
+    assert classify_error(wrapped) is limit and limit_error_key(wrapped) == "llm:openai"
+    text_only = RuntimeError(CODEX_PM)
+    assert classify_error(text_only, now=NOW, policy=POLICY).kind == "usage_limit"
+    assert limit_error_key(text_only) is None and classify_error(RuntimeError("boom")) is None
+
+
+def test_quota_keys():
+    class Agent:
+        id = "coder"
+        default_runtime = "runner"
+        runner_id = "gmk"
+        acp_agent = "codex"
+
+    assert quota_key(Agent(), "coder") == "runner:gmk:codex"
+    Agent.default_runtime = "k8s"
+    assert quota_key(Agent(), "coder") == "agent:coder"
+    assert llm_quota_key("openai") == "llm:openai" and llm_quota_key(None) == "llm:default"
+    assert "runtime 'agent:coder'" in str(QuotaParked("agent:coder", "fix", "spent"))
 
 
 def test_acp_classifier_recognises_codex_text_without_structured_data():
