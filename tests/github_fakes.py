@@ -96,6 +96,7 @@ class FakeClient:
         self.merged: list[tuple] = []
         self.comments: list[tuple] = []
         self.labelled: list[tuple] = []
+        self.unlabelled: list[tuple] = []
 
     async def get_pull(self, repo, number):
         try:
@@ -127,6 +128,14 @@ class FakeClient:
     async def add_labels(self, repo, number, labels):
         self.labelled.append((repo, number, list(labels)))
         return [{"name": n} for n in labels]
+
+    async def remove_label(self, repo, number, label):
+        self.unlabelled.append((repo, number, label))
+        return True
+
+    async def list_pulls(self, repo, *, state="open", base=None):
+        return [dict(p) for (r, _), p in sorted(self.prs.items()) if r == repo and p.get("state", "open") == state
+                and (base is None or (p.get("base") or {}).get("ref") == base)]
 
     async def branch_sha(self, repo, branch):
         return "base-sha"

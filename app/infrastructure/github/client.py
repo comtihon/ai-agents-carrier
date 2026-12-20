@@ -7,7 +7,8 @@
   manifest flow: exchange its ``code`` for the new App's credentials.
 * :class:`GitHubClient` — what carrier does *in* one installation, with a
   short-lived installation token: read pull requests, commits and checks;
-  merge, comment, label, create a branch and a pull request.
+  list open pull requests; merge, comment, label, create a branch and a
+  pull request.
 
 Tokens come from :class:`~app.infrastructure.integrations.github_app.GitHubAppTokenProvider`
 (cached until five minutes before expiry, registered with the secret masker)
@@ -67,6 +68,10 @@ class GitHubClient(Protocol):
     async def comment(self, repo: str, number: int, body: str) -> dict[str, Any]: ...
 
     async def add_labels(self, repo: str, number: int, labels: list[str]) -> list[dict[str, Any]]: ...
+
+    async def remove_label(self, repo: str, number: int, label: str) -> bool: ...
+
+    async def list_pulls(self, repo: str, *, state: str = "open", base: str | None = None) -> list[dict[str, Any]]: ...
 
     async def branch_sha(self, repo: str, branch: str) -> str: ...
 
@@ -226,6 +231,35 @@ class GitHubRestClient(_Rest):
             "POST", f"/repos/{_check_repo(repo)}/issues/{int(number)}/labels", "adding labels",
             body={"labels": list(labels)},
         )
+
+    async def remove_label(self, repo: str, number: int, label: str) -> bool:
+        """Remove one label; ``False`` when the issue did not carry it."""
+        from urllib.parse import quote
+
+        try:
+            await self._call(
+                "DELETE", f"/repos/{_check_repo(repo)}/issues/{int(number)}/labels/{quote(label, safe='')}",
+                "removing a label",
+            )
+        except GitHubApiError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        return True
+
+    async def list_pulls(self, repo: str, *, state: str = "open", base: str | None = None) -> list[dict[str, Any]]:
+        pulls: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"state": state, "per_page": 100}
+        if base:
+            params["base"] = base
+        for page in range(1, _MAX_PAGES + 1):
+            batch = await self._call(
+                "GET", f"/repos/{_check_repo(repo)}/pulls", "listing pull requests", params={**params, "page": page},
+            )
+            pulls.extend(batch or [])
+            if len(batch or []) < 100:
+                break
+        return pulls
 
     async def branch_sha(self, repo: str, branch: str) -> str:
         data = await self._call("GET", f"/repos/{_check_repo(repo)}/git/ref/heads/{branch}", "reading the branch")

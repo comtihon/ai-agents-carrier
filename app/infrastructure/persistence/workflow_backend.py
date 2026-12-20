@@ -69,6 +69,7 @@ class LocalFilesWorkflowBackend(WorkflowDefinitionBackend):
                 name=raw.get("name", ""),
                 description=raw.get("description", ""),
                 steps=raw.get("steps", []),
+                on_finish=raw.get("on_finish") or [],
                 ui=raw.get("ui", {}),
                 readonly=raw.get("readonly", self._readonly),
                 enabled=raw.get("enabled", True),

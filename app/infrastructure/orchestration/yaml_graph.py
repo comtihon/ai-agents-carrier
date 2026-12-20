@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
+import builtins
 import json
 import logging
 import contextlib
@@ -373,6 +375,74 @@ def soft_failure_of(output: Any, node_name: str) -> str | None:
     return None
 
 
+# AST node types that are never safe to execute in a route condition.
+_UNSAFE_AST = (
+    ast.Import, ast.ImportFrom,
+    ast.FunctionDef, ast.AsyncFunctionDef,
+    ast.ClassDef, ast.Lambda,
+    ast.Global, ast.Nonlocal,
+    ast.Await, ast.Yield, ast.YieldFrom,
+    ast.Delete,
+)
+
+
+class _NoneForMissing(dict):
+    """Condition namespace where a state key that is not set reads as None."""
+
+    def __missing__(self, key: str) -> Any:
+        if hasattr(builtins, key):
+            raise KeyError(key)
+        return None
+
+
+def eval_condition(
+    when: str, state: dict, *, graph_id: str = "", source_id: str = "", missing_as_none: bool = False,
+) -> bool:
+    """Parse and evaluate a route (or ``on_finish`` step) condition against *state*.
+
+    Accepts:
+    - Simple state key:  ``approved``
+    - Negation:          ``!approved``
+    - Any Python expression using state vars and stdlib builtins:
+      ``len(hello_out) <= len(world_out)``
+      ``score > 4 and status != "skip"``
+    JS-style ``&&`` / ``||`` / ``===`` / ``!==`` are rewritten to Python.
+    With *missing_as_none* a state key that is not set reads as ``None``
+    instead of making the expression fall back to a key lookup.
+    """
+    expr = (
+        str(when)
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("!==", " != ")
+        .replace("===", " == ")
+    )
+    try:
+        tree = ast.parse(expr, mode="eval")
+        for node in ast.walk(tree):
+            if isinstance(node, _UNSAFE_AST):
+                raise ValueError(f"unsafe AST node: {type(node).__name__}")
+        code = compile(tree, "<route-condition>", "eval")
+        names = _NoneForMissing(state) if missing_as_none else dict(state)
+        result = bool(eval(code, vars(builtins), names))  # noqa: S307
+        logger.debug(
+            "[%s] router '%s': condition %r → %s",
+            graph_id, source_id, when, result,
+        )
+        return result
+    except Exception:
+        # Fallback: simple state-key lookup with optional ! negation
+        negate = expr.strip().startswith("!")
+        key = expr.strip()[1:].strip() if negate else expr.strip()
+        val = bool(state.get(key))
+        result = not val if negate else val
+        logger.debug(
+            "[%s] router '%s': condition %r → %s (fallback key-lookup, key=%r, raw=%r)",
+            graph_id, source_id, when, result, key, state.get(key),
+        )
+        return result
+
+
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
 
 
@@ -662,6 +732,8 @@ async def _stream_graph_to_pause(
         run.current_step = None
         run.touch()
         await run_repository.update(run)
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, run_repository)
         await _close_openhands_conversations(runner, current_state)
         if runner._pvc_lease_repository is not None:
             from app.core.config import get_settings as _get_settings
@@ -755,6 +827,8 @@ async def _stream_graph_to_pause(
     run.touch()
     await run_repository.update(run)
     if run.status in ("completed", "failed"):
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, run_repository)
         await _close_openhands_conversations(runner, snap.values)
         if runner._pvc_lease_repository is not None:
             from app.core.config import get_settings as _get_settings
@@ -1481,6 +1555,14 @@ class YamlGraphRunner:
         self._current_run_repository: Any = None
         self._state_schema = _build_state_schema(self._steps)
         self.graph = self._build()
+        # Steps run once when a run ends, whatever its outcome
+        # (app.infrastructure.orchestration.on_finish).
+        from app.infrastructure.orchestration.on_finish import validate_on_finish
+        self.on_finish_steps: list[dict[str, Any]] = validate_on_finish(
+            definition.get("on_finish"), self.id, {s["id"] for s in self._steps},
+        )
+        for _step in self.on_finish_steps:
+            self._node_fn(_step)  # unknown operations etc. fail at load, not at the end of a run
 
     @property
     def steps(self) -> list[dict[str, Any]]:
@@ -1682,6 +1764,22 @@ class YamlGraphRunner:
         return self._llm
 
     def _make_node(self, step: dict[str, Any]):
+        fn = self._node_fn(step)
+        wrapped = self._wrap_with_status_running(self._wrap_with_loop_guard(step, fn), step)
+        wrapped = self._wrap_with_when(step, wrapped)
+        return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
+
+    def on_finish_node(self, step: dict[str, Any]):
+        """The node of one ``on_finish`` step (app.infrastructure.orchestration.on_finish).
+
+        Outside the graph: no status/loop/fail guards (the run is over, a
+        failed step must not stop the clean-up) and ``when`` is the caller's
+        condition, not a state key. Stored outputs are still resolved.
+        """
+        bare = {k: v for k, v in step.items() if k != "when"}
+        return self._wrap_with_step_io(bare, self._node_fn(bare))
+
+    def _node_fn(self, step: dict[str, Any]):
         t = step["type"]
         if t == "llm_structured":
             raise ValueError(
@@ -1752,9 +1850,7 @@ class YamlGraphRunner:
             fn = make_dynamic_node(self, step)
         else:
             raise ValueError(f"Unknown step type '{t}' in graph '{self.id}'")
-        wrapped = self._wrap_with_status_running(self._wrap_with_loop_guard(step, fn), step)
-        wrapped = self._wrap_with_when(step, wrapped)
-        return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
+        return fn
 
     _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "github_trigger", "gbrain_events", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
     # join handles __failed_step__ itself via failure_policy; all others must abort when
@@ -1905,62 +2001,10 @@ class YamlGraphRunner:
         visualise the pause; it's cleared in a ``finally`` block so a
         cancellation or exception doesn't leave a stale waiting indicator.
         """
-        import ast as _ast
-        import builtins as _builtins
-
         graph_id = self.id
 
-        # AST node types that are never safe to execute in a route condition.
-        _UNSAFE_AST = (
-            _ast.Import, _ast.ImportFrom,
-            _ast.FunctionDef, _ast.AsyncFunctionDef,
-            _ast.ClassDef, _ast.Lambda,
-            _ast.Global, _ast.Nonlocal,
-            _ast.Await, _ast.Yield, _ast.YieldFrom,
-            _ast.Delete,
-        )
-
         def _eval_condition(when: str, state: dict) -> bool:
-            """Parse and evaluate a route condition against the current state.
-
-            Accepts:
-            - Simple state key:  ``approved``
-            - Negation:          ``!approved``
-            - Any Python expression using state vars and stdlib builtins:
-              ``len(hello_out) <= len(world_out)``
-              ``score > 4 and status != "skip"``
-            JS-style ``&&`` / ``||`` / ``===`` / ``!==`` are rewritten to Python.
-            """
-            expr = (
-                str(when)
-                .replace("&&", " and ")
-                .replace("||", " or ")
-                .replace("!==", " != ")
-                .replace("===", " == ")
-            )
-            try:
-                tree = _ast.parse(expr, mode="eval")
-                for node in _ast.walk(tree):
-                    if isinstance(node, _UNSAFE_AST):
-                        raise ValueError(f"unsafe AST node: {type(node).__name__}")
-                code = compile(tree, "<route-condition>", "eval")
-                result = bool(eval(code, vars(_builtins), dict(state)))  # noqa: S307
-                logger.debug(
-                    "[%s] router '%s': condition %r → %s",
-                    graph_id, source_id, when, result,
-                )
-                return result
-            except Exception:
-                # Fallback: simple state-key lookup with optional ! negation
-                negate = expr.strip().startswith("!")
-                key = expr.strip()[1:].strip() if negate else expr.strip()
-                val = bool(state.get(key))
-                result = not val if negate else val
-                logger.debug(
-                    "[%s] router '%s': condition %r → %s (fallback key-lookup, key=%r, raw=%r)",
-                    graph_id, source_id, when, result, key, state.get(key),
-                )
-                return result
+            return eval_condition(when, state, graph_id=graph_id, source_id=source_id)
 
         def _select(state: dict) -> dict[str, Any]:
             for route in routes:
@@ -2844,7 +2888,8 @@ class YamlGraphRunner:
         App integration's installation token.
 
         ``operation``: ``get_issue`` | ``comment`` (``text``) | ``add_labels``
-        (``labels``: a list or a comma-separated string) | ``merge`` (pull
+        / ``remove_labels`` (``labels``: a list or a comma-separated string;
+        removing a label the issue does not carry is not an error) | ``merge`` (pull
         requests only: waits up to ``wait_seconds``, default 1800, max 7200,
         polling every ``poll_seconds`` for the head commit's checks, then
         merges with that SHA pinned under the auto-merge policy's guards
@@ -2867,7 +2912,7 @@ class YamlGraphRunner:
 
         graph_id = self.id
         operation = str(step.get("operation") or "get_issue")
-        known = ("get_issue", "comment", "add_labels", "merge")
+        known = ("get_issue", "comment", "add_labels", "remove_labels", "merge")
         if operation not in known:
             raise ValueError(
                 f"Step '{step['id']}' in graph '{graph_id}': unknown github operation "
@@ -2917,13 +2962,17 @@ class YamlGraphRunner:
                     result = await client.comment(repo, number, text)
                 elif operation == "merge":
                     result = await self._github_merge(step, state, client, repo, number)
-                else:  # add_labels
+                else:  # add_labels / remove_labels
                     raw = step.get("labels") or []
                     items = raw if isinstance(raw, list) else str(raw).split(",")
                     labels = [x for x in (self._render(str(i), state).strip() for i in items) if x]
                     if not labels:
-                        raise GitHubApiError("add_labels needs at least one label")
-                    result = await client.add_labels(repo, number, labels)
+                        raise GitHubApiError(f"{operation} needs at least one label")
+                    if operation == "add_labels":
+                        result = await client.add_labels(repo, number, labels)
+                    else:
+                        # A label that is not there is fine: the goal is "not there".
+                        result = {"removed": [lbl for lbl in labels if await client.remove_label(repo, number, lbl)]}
             except (GitHubApiError, ValueError) as exc:
                 if step.get("ignore_errors"):
                     return {

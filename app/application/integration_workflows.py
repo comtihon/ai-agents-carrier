@@ -630,6 +630,7 @@ async def duplicate_workflow(container: Any, workflow_id: str, name: str | None)
         name=copy_name,
         description=source.description,
         steps=[dict(s) for s in source.steps],
+        on_finish=[dict(s) for s in source.on_finish],
         ui=dict(source.ui),
         use_meta_llm=source.use_meta_llm,
         use_storage=source.use_storage,
