@@ -313,6 +313,7 @@ def make_job_runner(
             failure_text = limit_text(exc)
             outcome = JobOutcome(status="failed", error=exc.reason, output=exc.mapped_result or None)
         except asyncio.CancelledError:
+            runtime_answered.reset(answered_token)
             outcome = JobOutcome(status="failed", error="cancelled")
             await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
             raise
@@ -325,7 +326,6 @@ def make_job_runner(
             if classify_usage_limit(failure_text) is None:
                 logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
             outcome = JobOutcome(status="failed", error=str(exc))
-        # (Each attempt runs in its own task: a cancelled one ends with it.)
         runtime_answered.reset(answered_token)
         if outcome.status == "failed" and outcome.error != "cancelled" and classified is None:
             outcome = await _with_usage_limit(runner, config, job, outcome, failure_text or outcome.error or "", settings)

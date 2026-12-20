@@ -1060,6 +1060,10 @@ async def test_an_agent_waiting_for_a_human_frees_its_runtime(server):
     async def on_answered() -> None:
         answered.append(True)
 
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
     runs = Runs()
     runs.run.kind, runs.run.parent_run_id = "workflow", None
     fake = FakeRunner(server, token, ["ask"])
@@ -1081,5 +1085,43 @@ async def test_an_agent_waiting_for_a_human_frees_its_runtime(server):
         assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # released at the end again
     finally:
         ul.runtime_answered.reset(token_ctx)
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_an_answer_after_the_step_ended_does_not_take_the_slot_back(server):
+    """The question handler outlives the step: a late answer must leave the slot free."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert "_pending_question" in runs.run.state
+        step.cancel()  # the run is cancelled while the question waits
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        cb._answers["run-1"] = "main"  # the human answers anyway
+        cb._get_or_create_event("run-1").set()
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # nobody holds it forever
+    finally:
         set_concurrency_backend(None)
         await fake.stop()
