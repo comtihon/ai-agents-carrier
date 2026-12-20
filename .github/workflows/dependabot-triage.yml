@@ -18,7 +18,8 @@
 #
 # Carrier's labels are not this workflow's: `carrier-approved` and
 # `carrier-fixing` are never added or removed here (the merge workflow checks
-# that an approval is newer than the PR's head). When carrier's agents push
+# that an approval was added by carrier's App and is newer than the PR's
+# head). When carrier's agents push
 # fixes onto the Dependabot branch, this runs again on `synchronize`;
 # fetch-metadata reads the PR's first commit, which stays Dependabot's, so the
 # verdict is the same. If it cannot read the metadata (say the branch was
