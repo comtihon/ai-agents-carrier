@@ -208,6 +208,9 @@ class ConcurrencySlot:
         self.on_acquired = on_acquired
         self.held = False
         self._heartbeat: asyncio.Task | None = None
+        # One acquire at a time: two callers (a step and a question handler)
+        # sharing this entry must not both start a heartbeat.
+        self._lock = asyncio.Lock()
 
     @property
     def gated(self) -> bool:
@@ -221,6 +224,12 @@ class ConcurrencySlot:
         """
         if not self.gated or self.held:
             return
+        async with self._lock:
+            if self.held:  # taken by whoever held the lock before us
+                return
+            await self._acquire(force)
+
+    async def _acquire(self, force: bool) -> None:
         self.entry.setdefault("enqueued_at", queue_since.get() or _utcnow())
         waited = False
         last: tuple[int, int] | None = None
@@ -244,6 +253,8 @@ class ConcurrencySlot:
             await self._release_quietly()
             raise
         self.held = True
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
         self._heartbeat = asyncio.ensure_future(self._beat())
         if self.on_acquired is not None:
             try:

@@ -1125,3 +1125,90 @@ async def test_an_answer_after_the_step_ended_does_not_take_the_slot_back(server
     finally:
         set_concurrency_backend(None)
         await fake.stop()
+
+
+async def _wait_question(runs) -> None:
+    for _ in range(200):
+        if "_pending_question" in runs.run.state:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the agent never asked")
+
+
+async def test_asking_that_fails_still_takes_the_slot_back(server, monkeypatch):
+    """The turn goes on after a failed question, so it must hold its slot again."""
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.steps import acp_executor
+
+    async def broken_ask(*args, **kwargs):
+        raise RuntimeError("the run store is down")
+
+    monkeypatch.setattr(acp_executor, "_ask_human", broken_ask)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    taken: list[int] = []
+    real = leases.try_acquire
+
+    async def counting(key, entry, *args, **kwargs):
+        res = await real(key, entry, *args, **kwargs)
+        if res.acquired:
+            taken.append(len(leases.docs[key]["holders"]))
+        return res
+
+    leases.try_acquire = counting  # type: ignore[method-assign]
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        out = await asyncio.wait_for(_step(), 10)
+        assert out["result"] == '{"summary": "done"}'
+        assert len(taken) == 2  # at the start, and again after the failed question
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_a_handler_queued_for_the_slot_leaves_the_queue_when_the_step_ends(server):
+    """Answered while the runtime is busy, then the run is cancelled: no waiter is left behind."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    key = "runner:rnr-1:codex"
+    try:
+        fast = SimpleNamespace(**vars(SETTINGS), agent_concurrency_poll_s=0.05)
+        step = asyncio.create_task(_step(runs, settings=fast))
+        await _wait_question(runs)
+        # Someone else takes the free slot while the question waits.
+        other = {"id": "other-run", "run_id": "other-run"}
+        assert (await leases.try_acquire(key, other, 1, datetime.now(timezone.utc), 60)).acquired
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        for _ in range(100):
+            if leases.docs[key]["queue"]:
+                break
+            await asyncio.sleep(0.02)
+        assert len(leases.docs[key]["queue"]) == 1  # the handler waits for the slot
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        await asyncio.sleep(0.5)  # many polls: a waiter left behind would be back in the queue
+        assert leases.docs[key]["queue"] == []
+        assert [h["id"] for h in leases.docs[key]["holders"]] == ["other-run"]
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()

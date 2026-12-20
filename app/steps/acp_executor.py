@@ -353,6 +353,41 @@ async def run_acp_agent(
             else:
                 sink.add(f"workspace upload failed: {params.get('error')}")
 
+    async def _take_slot_back() -> bool:
+        """Take the slot again after a question; False if the step ended meanwhile.
+
+        A question handler runs in the connection's own task, not the step's:
+        the step may be over (cancelled, agent gone, connection lost). Then
+        the slot stays free; taking it would leak it, as nothing would release
+        it again. Waiting in the queue stops as soon as the step ends.
+        """
+        over = asyncio.ensure_future(step_over.wait())
+        try:
+            while not step_over.is_set():
+                acq = asyncio.ensure_future(slot.acquire())
+                await asyncio.wait({acq, over}, return_when=asyncio.FIRST_COMPLETED)
+                if not acq.done():
+                    acq.cancel()  # the step ended: leave the queue
+                    await asyncio.gather(acq, return_exceptions=True)
+                    break
+                if acq.exception() is None:
+                    if not step_over.is_set():
+                        sink.add("▶ answer received; runtime slot taken again")
+                        return True
+                    break
+                # The turn must not go on unleased: the lease store is the
+                # only way acquire fails, so keep trying until it is back.
+                logger.warning(
+                    "[step '%s'] agent '%s': taking the runtime slot back failed; retrying",
+                    step_id, agent_def.id, exc_info=acq.exception(),
+                )
+                await asyncio.wait({over}, timeout=5)
+            if slot.held:  # got it just as the step ended
+                await slot.release()
+            return False
+        finally:
+            over.cancel()
+
     async def on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
             answer = pick_permission_option(params, blocked, reject_kinds)
@@ -374,32 +409,12 @@ async def run_acp_agent(
             if held:
                 await slot.release()
                 sink.add("⏸ waiting for an answer; runtime slot released")
-            answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
-            if held:
-                # This handler runs in the connection's own task, not the
-                # step's: the step may be over by now (cancelled, agent gone,
-                # connection lost). Then the slot stays free; taking it would
-                # leak it, as nothing would release it again.
-                if step_over.is_set():
-                    return {"cancelled": True}
-                # The turn must not go on unleased: keep trying (the lease
-                # store being down is the only way acquire fails).
-                while True:
-                    try:
-                        await slot.acquire()
-                        break
-                    except Exception:
-                        logger.warning(
-                            "[step '%s'] agent '%s': taking the runtime slot back failed; retrying",
-                            step_id, agent_def.id, exc_info=True,
-                        )
-                        if step_over.is_set():
-                            return {"cancelled": True}
-                        await asyncio.sleep(5)
-                if step_over.is_set():  # ended while we queued for the slot
-                    await slot.release()
-                    return {"cancelled": True}
-                sink.add("▶ answer received; runtime slot taken again")
+            try:
+                answer = await _ask_human(run_repository, run_id, str(params.get("question") or ""), params.get("options"))
+            finally:
+                # Also when asking failed: the turn goes on, so it needs its slot.
+                if held and not await _take_slot_back():
+                    answer = None
             return {"cancelled": True} if answer is None else {"answer": answer}
         raise AcpError(f"carrier does not implement {method}")
 
@@ -917,6 +932,9 @@ async def run_acp_agent(
                 pass
         raise
     finally:
+        # First, before any await: a question answered from here on must not
+        # take the slot back for a step that is ending.
+        step_over.set()
         try:
             await sink.flush()
             if conn is not None:
@@ -930,7 +948,6 @@ async def run_acp_agent(
                 await _terminate(runtime, agent_def, run_id, agent_url)
         finally:
             # Only once the agent is gone does the next run get its runtime.
-            step_over.set()  # a question still pending must not take the slot back
             if slot.gated:
                 await slot.release()
                 await sink.set_state(f"_queue_wait_{step_id}", None)
