@@ -362,6 +362,7 @@ async def run_acp_agent(
         it again. Waiting in the queue stops as soon as the step ends.
         """
         over = asyncio.ensure_future(step_over.wait())
+        acq: asyncio.Future | None = None
         try:
             while not step_over.is_set():
                 acq = asyncio.ensure_future(slot.acquire())
@@ -387,6 +388,9 @@ async def run_acp_agent(
             return False
         finally:
             over.cancel()
+            if acq is not None and not acq.done():  # this handler was cancelled: leave the queue
+                acq.cancel()
+                await asyncio.gather(acq, return_exceptions=True)
 
     async def on_request(method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":

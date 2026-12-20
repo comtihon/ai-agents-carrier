@@ -1212,3 +1212,51 @@ async def test_a_handler_queued_for_the_slot_leaves_the_queue_when_the_step_ends
     finally:
         set_concurrency_backend(None)
         await fake.stop()
+
+
+async def test_taking_the_slot_back_retries_while_the_lease_store_fails(server, monkeypatch):
+    """The answer came but the lease store is down for a moment: retry, never go on unleased."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    real_wait = asyncio.wait
+
+    async def quick_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        return await real_wait(fs, timeout=min(timeout, 0.05) if timeout else timeout, return_when=return_when)
+
+    monkeypatch.setattr("app.steps.acp_executor.asyncio.wait", quick_wait)  # no 5 s pause in the test
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    calls = {"n": 0, "failed": 0}
+    real = leases.try_acquire
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2 and not calls["failed"]:  # the first take-back attempt
+            calls["failed"] += 1
+            raise ConnectionError("mongo is down")
+        return await real(*args, **kwargs)
+
+    leases.try_acquire = flaky  # type: ignore[method-assign]
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        await _wait_question(runs)
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert calls["failed"] == 1 and calls["n"] >= 3  # failed once, then took it
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
