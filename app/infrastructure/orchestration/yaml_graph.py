@@ -1780,6 +1780,30 @@ class YamlGraphRunner:
                 return starts
         return int(((state or {}).get("_visit_counts") or {}).get(step_id, 0)) + 1
 
+    def _implicit_state_keys(self, step: dict[str, Any]) -> set[str]:
+        """State keys *step* reads without naming them in its config.
+
+        A ``github`` step defaults ``repo`` / ``number`` / ``installation_id``
+        to the event its workflow's ``github_trigger`` published, a ``sentry``
+        step its ``issue_id`` to the ``sentry_trigger``'s issue. Those keys
+        appear in no template of the step, so :func:`referenced_keys` misses
+        them; once the event is large enough to be stored as a reference, the
+        step would read the reference stub instead of the event.
+        """
+        step_type = step.get("type")
+        if step_type == "github":
+            trigger_key = next(
+                (s.get("output_key") or "github_event" for s in self._steps if s.get("type") == "github_trigger"),
+                "github_event",
+            )
+            return {trigger_key, "trigger_payload"}
+        if step_type == "sentry" and not step.get("issue_id"):
+            return {next(
+                (s.get("output_key") or "sentry_issue" for s in self._steps if s.get("type") == "sentry_trigger"),
+                "sentry_issue",
+            )}
+        return set()
+
     def _wrap_with_step_io(self, step: dict[str, Any], fn: Callable) -> Callable:
         """Resolve the stored outputs a step reads; store the outputs it writes.
 
@@ -1790,6 +1814,8 @@ class YamlGraphRunner:
         step_id = step["id"]
         step_type = str(step.get("type") or "")
         needed = _step_outputs.referenced_keys(step)
+        if needed is not None:
+            needed = needed | self._implicit_state_keys(step)
         is_async = asyncio.iscoroutinefunction(fn)
 
         async def _io(state: dict, config=None) -> dict:

@@ -8,6 +8,7 @@ meta-agent and a scripted job runner.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 from collections.abc import Callable
 from typing import Any
@@ -540,6 +541,28 @@ async def test_attempts_without_a_live_task_are_adopted_or_rerun_after_a_restart
     assert [(c[0], c[1]) for c in runner.calls] == [("b", 2), ("check", 1)]
     assert h.job("a").output == {"summary": "a ok"} and len(h.job("a").attempts) == 1
     assert h.job("b").attempts[0].status == "cancelled" and h.job("b").attempts[1].reason == "restart"
+
+
+async def test_a_result_recorded_before_a_restart_settles_its_running_job():
+    """Prod incident: the attempt's result was mirrored onto the DAG (attempt
+    finished, output stored) but the process died before the engine settled
+    the job, so the restored DAG had a running job whose last attempt was
+    already finished. The adopted result was dropped as "already settled", the
+    job stayed running, and wait/schedule looped with no pause, writing ~3000
+    checkpoints a minute until Mongo ran out of space."""
+    done = AttemptResult(status="finished", output={"summary": "a ok"}, job_id="a", attempt=1, child_run_id="c-a")
+    settled = JobAttempt(n=1, child_run_id="c-a", status="finished", output={"summary": "a ok"},
+                         finished_at=datetime.now(timezone.utc))
+    state = DynamicRunState(step_id="orchestrator", status="running", jobs=[
+        Job(id="a", category="execution", agent_id="coder", prompt="p", status="running", attempts=[settled]),
+        Job(id="check", category="validation", agent_id="tester", prompt="p", depends_on=["a"]),
+    ])
+    runner = FakeRunner()
+    h = Harness(_cfg(), ScriptedMeta(finish()), runner, state=state, recorded=lambda j, n: done if (j, n) == ("a", 1) else None)
+    assert await asyncio.wait_for(h.advance(), timeout=5) == "completed"
+    assert [(c[0], c[1]) for c in runner.calls] == [("check", 1)]
+    assert h.job("a").status == "finished" and len(h.job("a").attempts) == 1
+    assert h.job("a").output == {"summary": "a ok"}
 
 
 async def test_reset_for_retry_keeps_finished_jobs():
