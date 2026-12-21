@@ -279,13 +279,13 @@ leaves the label forever and the pull request is never processed again:
 id: dependabot-fix
 steps:
   - {id: trigger, type: github_trigger}
+  - id: check_open                     # guard first: skip if already merged/closed
+    type: github                       # (avoids adding carrier-fixing to a dead PR)
+    operation: check_pr_open
   - id: claim                          # the gate skips PRs carrying the label
     type: github
     operation: add_labels
     labels: [carrier-fixing]
-  - id: check_open                     # guard: skip the rest when already merged
-    type: github
-    operation: check_pr_open
   - id: fix
     type: claude-agent
     agent_id: coder
@@ -317,21 +317,29 @@ on_finish:
 
 The `check_pr_open` step raises `PrClosedError` and ends the run as `cancelled`
 (without posting the `explain` comment) when the PR was merged or closed before
-the agent begins.  The `_pr_closed_cancel` flag in state lets the `explain` step
-skip posting a comment to a PR that is already gone or merged.
+the agent begins.  Placing it **before** `claim` means carrier never adds the
+`carrier-fixing` label to a PR that is already gone.
 
-The step JSON for a deployed Mongo `dependabot-fix` definition (insert after
-the `claim` step):
+Carrier automatically skips `github: comment` on_finish steps when
+`_pr_closed_cancel` is set, so deployed definitions do not need to change
+their `explain` step's `when` condition.  The flag is still provided in state
+for workflows that want explicit control:
+
+```
+(run_status != "completed" or not approved) and not _pr_closed_cancel
+```
+
+The step JSON for a deployed Mongo `dependabot-fix` definition (insert
+**before** the `claim` step):
 
 ```json
 {"id": "check_open", "type": "github", "operation": "check_pr_open"}
 ```
 
-And update the `explain` on_finish step's `when` condition to:
-
-```
-(run_status != "completed" or not approved) and not _pr_closed_cancel
-```
+If the stored `claim` step has an explicit `next` key routing to the step
+after it, wire `check_open` into that chain:
+`check_open → claim → <original next>`.  Without an explicit `next` the
+default graph order applies and no rewiring is needed.
 
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
 this makes a failed run retry by itself: `on_finish` gives the pull request

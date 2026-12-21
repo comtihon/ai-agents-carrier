@@ -152,6 +152,23 @@ async def run_on_finish(runner: Any, run: Any, run_repository: Any, *, force: bo
         ):
             record["steps"][sid] = {"status": "skipped"}
             continue
+        # When the run was cancelled because its PR was closed/merged, skip
+        # github comment steps automatically — the PR is gone or merged and
+        # carrier should not post noise.  Label-removal steps still run so
+        # any claim label is released.  Deployed definitions do not need to
+        # add `when: not _pr_closed_cancel` to their explain step; it is
+        # still supported for backwards compatibility.
+        if (
+            state.get("_pr_closed_cancel")
+            and step.get("type") == "github"
+            and step.get("operation") == "comment"
+        ):
+            record["steps"][sid] = {"status": "skipped"}
+            logger.info(
+                "run %s (%s): on_finish step '%s' skipped (PR closed/merged — no comment posted)",
+                run.id, graph_id, sid,
+            )
+            continue
         try:
             result = await runner.on_finish_node(step)(state)
         except Exception as exc:  # noqa: BLE001 - recorded, the other steps still run

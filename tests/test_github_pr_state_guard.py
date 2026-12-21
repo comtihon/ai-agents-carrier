@@ -208,6 +208,9 @@ async def test_quota_resume_cancels_run_when_pr_merged():
         def runner_for_run(self, run):
             return None  # no runner needed for the cancelled path
 
+        async def _try_release_carrier_label(self, run):
+            pass  # no-op; label release is tested separately
+
         def _spawn_background(self, coro):
             pass
 
@@ -326,3 +329,237 @@ async def test_trigger_skip_if_pr_closed_false_opts_out():
     assert result["github_event"]["pr_number"] == 7
     # get_pull must not have been called (guard disabled)
     assert github._last_get_pull_args is None
+
+
+# ─── _cancel_child_runs: uses close_job_run when available ───────────────────
+
+
+async def test_cancel_child_runs_uses_close_job_run():
+    """_cancel_child_runs calls close_job_run + cleanup_run_agents for each child."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.infrastructure.orchestration.yaml_graph import _cancel_child_runs
+
+    class _FakeCandidate:
+        def __init__(self, run_id: str) -> None:
+            self.id = run_id
+
+    run = MagicMock()
+    run.id = "parent-1"
+
+    run_repo = AsyncMock()
+    run_repo.list_open_job_runs = AsyncMock(return_value=[_FakeCandidate("child-1"), _FakeCandidate("child-2")])
+    run_repo.close_job_run = AsyncMock(return_value=True)
+
+    with patch("app.services.agent_cleanup.cleanup_run_agents", new_callable=AsyncMock) as mock_cleanup:
+        await _cancel_child_runs(run, run_repo)
+
+    # close_job_run must have been called for each child (atomic owner fence)
+    assert run_repo.close_job_run.call_count == 2
+    called_ids = {call.args[0] for call in run_repo.close_job_run.call_args_list}
+    assert called_ids == {"child-1", "child-2"}
+    # cleanup_run_agents must also have been called per child
+    assert mock_cleanup.call_count == 2
+
+
+async def test_cancel_child_runs_fallback_when_no_close_job_run():
+    """_cancel_child_runs falls back to update() when close_job_run is absent."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.infrastructure.orchestration.yaml_graph import _cancel_child_runs
+
+    class _FakeCandidate:
+        def __init__(self, run_id: str) -> None:
+            self.id = run_id
+
+    run = MagicMock()
+    run.id = "parent-2"
+
+    child_run = MagicMock()
+    child_run.status = "running"
+    child_run.state = {}
+    child_run.touch = MagicMock()
+
+    update_calls: list = []
+    get_calls: list = []
+
+    # Use a plain class — no close_job_run attribute → triggers fallback path.
+    class _PlainRepo:
+        async def list_open_job_runs(self, parent_run_id=None, limit=200):
+            return [_FakeCandidate("child-3")]
+
+        async def get(self, run_id):
+            get_calls.append(run_id)
+            return child_run
+
+        async def update(self, r):
+            update_calls.append(r)
+
+    with patch("app.services.agent_cleanup.cleanup_run_agents", new_callable=AsyncMock):
+        await _cancel_child_runs(run, _PlainRepo())
+
+    assert len(update_calls) == 1, "update must be called once via fallback"
+    assert child_run.status == "cancelled"
+
+
+# ─── on_finish: comment suppressed when _pr_closed_cancel is set ─────────────
+
+
+async def test_on_finish_skips_comment_when_pr_closed_cancel():
+    """run_on_finish auto-skips github comment steps when _pr_closed_cancel is set."""
+    from app.infrastructure.orchestration.on_finish import run_on_finish
+
+    comment_called = False
+    remove_label_called = False
+
+    async def _comment_node(state):
+        nonlocal comment_called
+        comment_called = True
+        return {}
+
+    async def _remove_label_node(state):
+        nonlocal remove_label_called
+        remove_label_called = True
+        return {}
+
+    runner = MagicMock()
+    runner.on_finish_steps = [
+        {"id": "explain", "type": "github", "operation": "comment"},
+        {"id": "release_claim", "type": "github", "operation": "remove_labels"},
+    ]
+    runner.id = "wf-test"
+
+    def _on_finish_node(step):
+        if step["operation"] == "comment":
+            return _comment_node
+        return _remove_label_node
+
+    runner.on_finish_node = _on_finish_node
+
+    run = MagicMock()
+    run.id = "r-pr-closed"
+    run.status = "cancelled"
+    run.state = {"_pr_closed_cancel": True, "error": "PR merged"}
+
+    run_repo = AsyncMock()
+
+    await run_on_finish(runner, run, run_repo)
+
+    assert not comment_called, "comment step must be skipped when _pr_closed_cancel is set"
+    assert remove_label_called, "remove_labels step must still run"
+
+
+async def test_on_finish_comment_runs_without_pr_closed_cancel():
+    """run_on_finish runs github comment steps normally when _pr_closed_cancel is absent."""
+    from app.infrastructure.orchestration.on_finish import run_on_finish
+
+    comment_called = False
+
+    async def _comment_node(state):
+        nonlocal comment_called
+        comment_called = True
+        return {}
+
+    runner = MagicMock()
+    runner.on_finish_steps = [
+        {"id": "explain", "type": "github", "operation": "comment"},
+    ]
+    runner.id = "wf-test"
+    runner.on_finish_node = lambda step: _comment_node
+
+    run = MagicMock()
+    run.id = "r-normal"
+    run.status = "failed"
+    run.state = {"error": "something failed"}  # no _pr_closed_cancel
+
+    run_repo = AsyncMock()
+
+    await run_on_finish(runner, run, run_repo)
+
+    assert comment_called, "comment step must run when _pr_closed_cancel is not set"
+
+
+# ─── _cancel_if_pr_closed: recovery path teardown ────────────────────────────
+
+
+async def test_cancel_if_pr_closed_calls_teardown_for_waiting_agent():
+    """_cancel_if_pr_closed invokes _pr_closed_teardown when PR is merged (waiting_agent path)."""
+    from app.domain.models.graph_run import GraphRun
+    from app.core.container import ApplicationContainer
+
+    _github = FakeGitHub(_pull(state="closed", merged=True))
+    _run_repo = AsyncMock()
+    _run_repo.update = AsyncMock()
+
+    class _Container:
+        github = _github
+        run_repository = _run_repo
+
+    run = GraphRun(id="r-wa", graph_id="wf", status="waiting_agent")
+    run.state = {"trigger_payload": {"repo": "acme/api", "pr_number": "7", "installation_id": "42"}}
+
+    runner_mock = MagicMock()
+
+    teardown_calls: list = []
+
+    async def _fake_teardown(runner, run_, repo, **kwargs):
+        teardown_calls.append(run_.id)
+
+    with patch(
+        "app.core.container.ApplicationContainer._cancel_if_pr_closed",
+        wraps=ApplicationContainer._cancel_if_pr_closed,
+    ):
+        with patch(
+            "app.infrastructure.orchestration.yaml_graph._pr_closed_teardown",
+            side_effect=_fake_teardown,
+        ):
+            result = await ApplicationContainer._cancel_if_pr_closed(
+                _Container(), run, runner_mock  # type: ignore[arg-type]
+            )
+
+    assert result is True
+    assert run.status == "cancelled"
+    assert teardown_calls == ["r-wa"]
+
+
+# ─── quota-resume: runner-None → direct label release ────────────────────────
+
+
+async def test_quota_resume_runner_none_tries_direct_label_release():
+    """When runner is unavailable, _resume_quota_run calls _try_release_carrier_label."""
+    from app.domain.models.graph_run import GraphRun
+    from app.core.container import ApplicationContainer
+
+    _github = FakeGitHub(_pull(state="closed", merged=True))
+    _run_repo = AsyncMock()
+    _run_repo.claim_quota_resume = AsyncMock(return_value=None)
+    # Simulate no claim available → early return False
+    _run_repo.claim_quota_resume = AsyncMock(return_value=__import__(
+        "app.domain.models.graph_run", fromlist=["GraphRun"]
+    ).GraphRun(id="r-nr", graph_id="wf", status="waiting_quota"))
+
+    run = GraphRun(id="r-nr", graph_id="wf", status="waiting_quota")
+    run.state = {"trigger_payload": {"repo": "acme/api", "pr_number": "7", "installation_id": "42"}}
+    _run_repo.claim_quota_resume = AsyncMock(return_value=run)
+    _run_repo.update = AsyncMock()
+
+    release_calls: list = []
+
+    class _Container:
+        github = _github
+        run_repository = _run_repo
+        live_runners: dict = {}
+        settings = MagicMock(base_url=None)
+
+        def runner_for_run(self, r):
+            return None  # no runner
+
+        async def _try_release_carrier_label(self, r):
+            release_calls.append(r.id)
+
+        def _spawn_background(self, coro):
+            pass
+
+    result = await ApplicationContainer._resume_quota_run(_Container(), "r-nr")  # type: ignore[arg-type]
+
+    assert result is True
+    assert run.status == "cancelled"
+    assert release_calls == ["r-nr"], "_try_release_carrier_label must be called when runner is None"
