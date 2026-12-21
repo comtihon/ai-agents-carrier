@@ -541,11 +541,47 @@ class ApplicationContainer:
 
         False when the run is not waiting any more (terminated, resumed elsewhere)
         or its workflow is gone (then the run fails, saying why).
+
+        Before resuming, checks whether the run's trigger PR is still open.
+        If the PR was merged or closed while the run waited, the run is
+        cancelled cleanly (on_finish steps still run to release claim labels).
         """
         claim = getattr(self.run_repository, "claim_quota_resume", None)
         run = await claim(run_id) if claim is not None else None
         if run is None:
             return False
+
+        # PR-state guard: a run can wait hours; the PR may have been merged.
+        trigger = (run.state or {}).get("trigger_payload") or {}
+        pr_number_raw = str(trigger.get("pr_number") or "").strip()
+        repo = str(trigger.get("repo") or "").strip()
+        installation = str(trigger.get("installation_id") or "").strip()
+        if pr_number_raw and repo and self.github is not None:
+            try:
+                pr_number = int(pr_number_raw)
+                client = await self.github.client_for(installation or None, [repo])
+                pr = await client.get_pull(repo, pr_number)
+                pr_state = str(pr.get("state") or "open").lower()
+                merged = bool(pr.get("merged"))
+                if pr_state == "closed" or merged:
+                    label = "merged" if merged else "closed"
+                    reason = f"PR #{pr_number} in {repo} is {label} — nothing to do"
+                    logger.info("run %s: PR closed/merged while parked in quota queue, cancelling: %s", run_id, reason)
+                    run.status = "cancelled"
+                    run.state = {**(run.state or {}), "error": reason}
+                    run.touch()
+                    await self.run_repository.update(run)
+                    runner = self.runner_for_run(run)
+                    if runner is not None:
+                        from app.infrastructure.orchestration.on_finish import run_on_finish
+                        await run_on_finish(runner, run, self.run_repository)
+                    return True  # claimed as waiting_quota; now cancelled, do not re-queue
+            except Exception as exc:
+                logger.warning(
+                    "run %s: could not check PR state on quota resume (%s); resuming anyway",
+                    run_id, exc,
+                )
+
         runner = self.runner_for_run(run)
         if runner is None:
             logger.warning("run %s: cannot resume after its quota wait, workflow '%s' not available", run.id, run.graph_id)

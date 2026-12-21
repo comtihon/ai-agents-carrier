@@ -39,6 +39,15 @@ from app.domain.models.graph_run import GraphRun
 from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.tools.mcp_client import McpToolsProvider
 
+
+class PrClosedError(Exception):
+    """Raised when a workflow's PR is found closed or merged.
+
+    Caught by the graph runner to end the run cleanly (status: cancelled)
+    without failing it.  ``on_finish`` steps still run so claim labels are
+    released.
+    """
+
 if TYPE_CHECKING:
     from app.infrastructure.integrations.openhands import OpenHandsAdapter
 
@@ -710,6 +719,22 @@ async def _stream_graph_to_pause(
         raise
     except QuotaParked as parked:
         await park_run(runner, run, run_repository, parked)
+        return
+    except PrClosedError as exc:
+        # The PR was closed or merged before (or while) the run did any work.
+        # End cleanly so on_finish steps still run (releasing claim labels).
+        reason = str(exc)
+        logger.info("run %s: %s", run.id, reason)
+        run.status = "cancelled"
+        run.state = await merge_out_of_band_state(
+            run_repository, run.id,
+            {**(run.state or {}), "error": reason},
+        )
+        run.current_step = None
+        run.touch()
+        await run_repository.update(run)
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, run_repository)
         return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
@@ -2916,8 +2941,53 @@ class YamlGraphRunner:
         with the event subject (app.infrastructure.github.events) and
         ``trigger_info`` with the delivery and rule; this node republishes the
         subject under ``output_key`` (default ``github_event``).
+
+        When the event subject is for a pull request, a fresh GitHub API call
+        checks the PR state.  If the PR is already closed or merged, the run
+        ends cleanly (``PrClosedError`` → status ``cancelled``) without
+        launching any agent jobs or labelling the PR.
         """
-        return self._event_trigger_node(step, "github_event", "github", "repo")
+        graph_id = self.id
+        output_key = step.get("output_key") or "github_event"
+
+        async def node(state: dict) -> dict:
+            payload = state.get("trigger_payload") or {}
+            logger.info(
+                "[%s] step '%s' running (github trigger, repo %s)",
+                graph_id, step["id"], (payload or {}).get("repo", "-"),
+            )
+            updates: dict[str, Any] = {output_key: payload}
+            if payload and not state.get("request"):
+                updates["request"] = json.dumps(payload)
+
+            # Fresh PR-state guard: a webhook payload can be minutes old by
+            # the time the run starts; a PR merged in the meantime wastes work.
+            pr_number_raw = str(payload.get("pr_number") or "").strip()
+            repo = str(payload.get("repo") or "").strip()
+            installation = str(payload.get("installation_id") or "").strip()
+            if pr_number_raw and repo and self._github is not None:
+                try:
+                    pr_number = int(pr_number_raw)
+                    client = await self._github.client_for(installation or None, [repo])
+                    pr = await client.get_pull(repo, pr_number)
+                    pr_state = str(pr.get("state") or "open").lower()
+                    merged = bool(pr.get("merged"))
+                    if pr_state == "closed" or merged:
+                        label = "merged" if merged else "closed"
+                        raise PrClosedError(
+                            f"PR #{pr_number} in {repo} is {label} — nothing to do"
+                        )
+                except PrClosedError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] step '%s': could not verify PR state for %s#%s (%s); continuing",
+                        graph_id, step["id"], repo, pr_number_raw, exc,
+                    )
+
+            return updates
+
+        return node
 
     def _event_trigger_node(self, step: dict[str, Any], default_key: str, source: str, ident: str):
         graph_id = self.id
@@ -2965,7 +3035,7 @@ class YamlGraphRunner:
 
         graph_id = self.id
         operation = str(step.get("operation") or "get_issue")
-        known = ("get_issue", "comment", "add_labels", "remove_labels", "merge")
+        known = ("get_issue", "comment", "add_labels", "remove_labels", "merge", "check_pr_open")
         if operation not in known:
             raise ValueError(
                 f"Step '{step['id']}' in graph '{graph_id}': unknown github operation "
@@ -3006,7 +3076,20 @@ class YamlGraphRunner:
                 except ValueError:
                     raise GitHubApiError(f"not an issue number: {number_text[:40]!r}") from None
                 client = await self._github.client_for(installation or None, [repo])
-                if operation == "get_issue":
+                if operation == "check_pr_open":
+                    # Verify the pull request is still open.  Raises
+                    # PrClosedError when it is closed or merged so the run
+                    # ends cleanly without further work or labelling.
+                    pr = await client.get_pull(repo, number)
+                    pr_state = str(pr.get("state") or "open").lower()
+                    merged = bool(pr.get("merged"))
+                    if pr_state == "closed" or merged:
+                        label = "merged" if merged else "closed"
+                        raise PrClosedError(
+                            f"PR #{number} in {repo} is {label} — nothing to do"
+                        )
+                    result = {"state": pr_state, "merged": merged}
+                elif operation == "get_issue":
                     result = await client.get_issue(repo, number)
                 elif operation == "comment":
                     text = self._render(str(step.get("text") or ""), state).strip()
@@ -3026,6 +3109,8 @@ class YamlGraphRunner:
                     else:
                         # A label that is not there is fine: the goal is "not there".
                         result = {"removed": [lbl for lbl in labels if await client.remove_label(repo, number, lbl)]}
+            except PrClosedError:
+                raise  # always propagate: ends the run cleanly regardless of ignore_errors
             except (GitHubApiError, ValueError) as exc:
                 if step.get("ignore_errors"):
                     return {
