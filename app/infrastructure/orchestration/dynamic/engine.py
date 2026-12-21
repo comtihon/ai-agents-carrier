@@ -251,6 +251,26 @@ def _help_request(output: dict[str, Any] | None) -> str | None:
     return text
 
 
+def _needs_human_reason(result: JobOutcome) -> str:
+    """Why a person is needed, in the agent's own words when it gave any.
+
+    An agent that ends with ``step_status: needs_human`` often explains itself
+    in the job's ``delegate`` request (or its ``summary``) instead of
+    ``step_error``; without this the question would read "no reason given".
+    """
+    error = (result.error or "").strip()
+    explained = error and not error.endswith("no reason given")
+    if explained:
+        return error
+    detail = _help_request(result.output)
+    if not detail and isinstance(result.output, dict):
+        summary = result.output.get("summary")
+        detail = str(summary).strip() if summary else None
+    if detail:
+        return f"the agent needs a person: {_truncate(detail, 4000)}"
+    return error or "the agent needs a person"
+
+
 _NO_REQUEST = frozenset({"", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"})
 
 
@@ -482,7 +502,7 @@ class JobDag:
                 # Neither a retry nor a meta-agent rearrangement can grant a
                 # permission or credential; working around it (dropping the
                 # change, pinning an older version) would hide what is needed.
-                self._needs_human(f"job {job.id}: {result.error or 'the agent needs a person'}")
+                self._needs_human(f"job {job.id}: {_needs_human_reason(result)}")
                 return
             if self._retries_left(job):
                 job.status = "pending"
