@@ -539,8 +539,24 @@ class ApplicationContainer:
 
         if self.quota_queue is None:
             self.quota_queue = QuotaQueue(self.quota_lock_store)
-        self.quota_queue.bind(resume=self._resume_quota_run, run_status=self._run_status)
+        self.quota_queue.bind(
+            resume=self._resume_quota_run, run_status=self._run_status, capacity=self._pool_has_capacity,
+        )
         set_quota_queue(self.quota_queue)
+
+    async def _pool_has_capacity(self, key: str) -> bool:
+        """Whether runtime pool *key* (``pool:<id>``) has a member online and in quota."""
+        from app.application.runners import get_runner_hub
+        from app.application.runtime_pools import in_quota_member
+
+        hub = get_runner_hub()
+        if hub.pool_backend is None:
+            return False
+        pool = await hub.pool_backend.get(key.removeprefix("pool:"))
+        if pool is None:
+            return False
+        member = await in_quota_member(pool, agent_backend=self.agent_backend, hub=hub, exclude=set())
+        return member is not None
 
     async def _run_status(self, run_id: str) -> str | None:
         run = await self.run_repository.get(run_id)
