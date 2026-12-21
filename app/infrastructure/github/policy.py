@@ -38,6 +38,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+# Active (non-final) run statuses: a run in one of these is still doing work.
+ACTIVE_STATUSES = frozenset({"running", "waiting_approval", "waiting_agent", "waiting_quota"})
+
 from app.infrastructure.github.events import GREEN_CONCLUSIONS, ISSUE_EVENTS, ROUTED_EVENTS
 from app.infrastructure.github.update_type import MAJOR, UPDATE_TYPES
 
@@ -69,8 +72,20 @@ class Rule(BaseModel):
     action: Literal["workflow", "auto_merge"]
     workflow_id: str = ""
     dedup_window_seconds: int | None = None
+    # "pr_head": one run per (workflow, repo, PR number, head SHA), stored
+    # permanently in the run repository.  Replaces the time-limited claim.
+    # Pair with ``wait_for_all_checks: true`` for check_run-triggered workflows
+    # so the run starts only when all other CI is finished.
+    # "" (default): existing claim-based deduplication within dedup_window_seconds.
+    dedupe: Literal["", "pr_head"] = ""
+    # When True, skip the event unless ALL other CI check runs on the head SHA
+    # are completed (status == "completed").  The last check run's event triggers.
+    # GitHub App slugs listed in ``wait_exclude_checks`` are ignored (use this
+    # to skip carrier's own checks, which may still be in_progress).
+    wait_for_all_checks: bool = False
+    wait_exclude_checks: list[str] = Field(default_factory=list)
 
-    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types")
+    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types", "wait_exclude_checks")
     @classmethod
     def _strip(cls, value: list[str]) -> list[str]:
         return _clean(value)

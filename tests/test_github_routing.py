@@ -428,3 +428,173 @@ async def test_github_trigger_step_republishes_the_subject():
     assert out["github_event"] == subject and json.loads(out["request"])["pr_number"] == 7
     custom = await runner._github_trigger_node({**step, "output_key": "gh"})({"trigger_payload": subject, "request": "r"})
     assert custom == {"gh": subject}
+
+
+# ── dedupe: pr_head ───────────────────────────────────────────────────────────
+
+DEDUP_RULE = Rule(
+    name="dedup-fix",
+    events=["check_run"],
+    conclusions=["success"],
+    pull_request=True,
+    action="workflow",
+    workflow_id="dependabot-fix",
+    dedupe="pr_head",
+)
+
+
+async def _dedup_router(rule=DEDUP_RULE, *, start=None):
+    """Router with a pr_head dedup rule; start is overrideable."""
+    integ, _, client = await configured()
+    await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
+    started = []
+
+    async def default_start(workflow_id, request, subject, info, message_id):
+        started.append((workflow_id, subject.get("sha"), info.get("_pr_head_dedup_key")))
+        return f"run-{len(started)}"
+
+    return GitHubEventRouter(integ, start_workflow=start or default_start), client, started
+
+
+async def test_pr_head_dedup_multiple_check_events_same_sha_start_one_run():
+    """Different check_run events (different delivery IDs) for the same PR+SHA
+    each call start_workflow; the second one returns None (simulating DB dedup)
+    and the outcome is 'not started', not 'duplicate'."""
+    call_count = 0
+
+    async def counting_start(workflow_id, request, subject, info, message_id):
+        nonlocal call_count
+        call_count += 1
+        # Simulate: first call succeeds, subsequent calls return None (DB dedup).
+        return "run-1" if call_count == 1 else None
+
+    router, _, _ = await _dedup_router(start=counting_start)
+    # First event: starts the run.
+    out1 = await router.accept("check_run", "d-1", _check_run())
+    assert out1["outcomes"][0]["run_id"] == "run-1"
+    assert out1["outcomes"][0]["reason"] is None
+    # Second event: different delivery but same PR+SHA → start_workflow returns None.
+    out2 = await router.accept("check_run", "d-2", _check_run())
+    assert out2["outcomes"][0]["run_id"] is None
+    assert out2["outcomes"][0]["reason"] == "not started"
+    assert call_count == 2  # both events called start_workflow; DB rejected the 2nd
+
+
+async def test_pr_head_dedup_new_sha_starts_new_run():
+    """A new head SHA (Dependabot rebased or coder pushed a fix) is eligible."""
+    router, _, started = await _dedup_router()
+    await router.accept("check_run", "d-1", _check_run(sha="sha-v1"))
+    await router.accept("check_run", "d-2", _check_run(sha="sha-v2"))
+    shas = [s[1] for s in started]
+    assert shas == ["sha-v1", "sha-v2"]
+
+
+async def test_pr_head_dedup_key_format_in_trigger_info():
+    """The dedup key is passed as _pr_head_dedup_key in trigger_info."""
+    router, _, started = await _dedup_router()
+    await router.accept("check_run", "d-1", _check_run(sha="mysha"))
+    # started contains (workflow_id, sha, _pr_head_dedup_key)
+    assert started[0][2] == "acme/api:7:mysha"
+
+
+async def test_pr_head_dedup_no_key_when_no_pr_or_sha():
+    """Without a PR number or SHA the dedup key is empty and no key is passed."""
+    # Branch-only event (no pr_number): _pr_head_dedup_key should not be set.
+    branch_rule = DEDUP_RULE.model_copy(update={"pull_request": None, "conclusions": ["failure"]})
+    keys_seen = []
+
+    async def spy_start(workflow_id, request, subject, info, message_id):
+        keys_seen.append(info.get("_pr_head_dedup_key"))
+        return "run-1"
+
+    router, _, _ = await _dedup_router(rule=branch_rule, start=spy_start)
+    await router.accept("check_run", "d-1", _check_run(conclusion="failure", prs=(), branch="staging"))
+    assert keys_seen == [None]
+
+
+# ── wait_for_all_checks ───────────────────────────────────────────────────────
+
+WAIT_RULE = Rule(
+    name="wait-fix",
+    events=["check_run"],
+    conclusions=["success", "failure", "timed_out", "cancelled"],
+    pull_request=True,
+    action="workflow",
+    workflow_id="dependabot-fix",
+    dedupe="pr_head",
+    wait_for_all_checks=True,
+    wait_exclude_checks=["carrier-bot"],
+)
+
+
+def _mixed_checks(*, still_running=1):
+    """A list of check_run objects with *still_running* in-progress entries."""
+    runs = [{"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+    for i in range(still_running):
+        runs.append({"name": f"test-{i}", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}})
+    return runs
+
+
+async def _wait_router(check_runs_by_sha=None):
+    integ, _, _ = await configured()
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    started = []
+
+    async def start_wf(workflow_id, request, subject, info, message_id):
+        started.append((workflow_id, subject.get("all_check_runs")))
+        return f"run-{len(started)}"
+
+    client = FakeClient(check_runs=check_runs_by_sha or {})
+    integ._client = client  # type: ignore[attr-defined]
+
+    from app.infrastructure.github import integration as integ_mod
+    orig_client_factory = integ._client_factory  # type: ignore[attr-defined]
+    integ._client_factory = lambda cfg, inst: client  # type: ignore[attr-defined]
+
+    router = GitHubEventRouter(integ, start_workflow=start_wf)
+    return router, started
+
+
+async def test_wait_for_all_checks_skips_when_checks_still_in_progress():
+    """Event arrives while other checks are still running: skip."""
+    runs_by_sha = {"abc123": _mixed_checks(still_running=2)}
+    router, started = await _wait_router(runs_by_sha)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "checks still in progress"
+    assert started == []
+
+
+async def test_wait_for_all_checks_triggers_when_all_done():
+    """All checks completed: run starts and all_check_runs are attached to subject."""
+    all_done = [
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    ]
+    runs_by_sha = {"abc123": all_done}
+    router, started = await _wait_router(runs_by_sha)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] is None
+    assert len(started) == 1
+    assert started[0][1] == all_done  # all_check_runs passed to agent
+
+
+async def test_wait_for_all_checks_excludes_carrier_own_check():
+    """Carrier's own in-progress check (carrier-bot slug) is ignored."""
+    runs = [
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "carrier", "status": "in_progress", "conclusion": None, "app": {"slug": "carrier-bot"}},
+    ]
+    runs_by_sha = {"abc123": runs}
+    router, started = await _wait_router(runs_by_sha)
+    out = await router.accept("check_run", "d-1", _check_run())
+    # carrier-bot is in wait_exclude_checks → not counted as in-progress
+    assert out["outcomes"][0]["reason"] is None
+    assert len(started) == 1
+
+
+async def test_wait_for_all_checks_no_checks_skips():
+    """No check runs reported for the SHA: conservative skip."""
+    router, started = await _wait_router({"abc123": []})
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "no checks reported"
+    assert started == []

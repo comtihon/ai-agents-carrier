@@ -27,7 +27,7 @@ from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.orchestration.checkpointer import MongoDBCheckpointSaver
 from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner, stream_graph_to_pause
 from app.infrastructure.persistence.quota_lock_backend import MongoQuotaLockStore
-from app.infrastructure.persistence.mongo import DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
+from app.infrastructure.persistence.mongo import DuplicatePrHeadError, DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
 from app.application.visibility import ReferenceGuard, RunnerLookup, VisibilityScopedBackend, unwrap
 from app.infrastructure.persistence.login_script_store import (
     LoginScriptStore,
@@ -1267,6 +1267,10 @@ class ApplicationContainer:
             return None
 
         now = datetime.datetime.now(datetime.timezone.utc)
+        # ``_pr_head_dedup_key`` is a private internal key passed by the GitHub
+        # event router for rules with ``dedupe: pr_head``; extract it here so it
+        # is not stored in the trigger_info seen by the workflow.
+        pr_head_dedup_key: str | None = trigger_info.pop("_pr_head_dedup_key", None)  # type: ignore[arg-type]
         trigger_info = {**trigger_info, "triggered_at": now.isoformat()}
         thread_id = str(uuid4())
         run = GraphRun(
@@ -1278,11 +1282,17 @@ class ApplicationContainer:
             state={"trigger_payload": payload, "trigger_info": trigger_info},
             step_statuses={s["id"]: "pending" for s in runner.steps},
             trigger_message_id=trigger_message_id,
+            pr_head_dedup_key=pr_head_dedup_key,
         )
         try:
             await self.run_repository.create(run)
         except DuplicateTriggerError:
             logger.warning("%s delivery %s already started workflow '%s'", source, trigger_message_id, workflow_id)
+            return None
+        except DuplicatePrHeadError:
+            logger.info(
+                "%s pr_head dedup: workflow '%s' already has a run for %s", source, workflow_id, pr_head_dedup_key
+            )
             return None
         self.live_runners[thread_id] = runner
         self._start_background_run(

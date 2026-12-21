@@ -23,6 +23,15 @@ class DuplicateTriggerError(Exception):
         self.trigger_message_id = trigger_message_id
 
 
+class DuplicatePrHeadError(Exception):
+    """A run already exists for this workflow + repo + PR + head SHA (``dedupe: pr_head``)."""
+
+    def __init__(self, graph_id: str, pr_head_dedup_key: str) -> None:
+        super().__init__(f"workflow '{graph_id}' already has a run for {pr_head_dedup_key}")
+        self.graph_id = graph_id
+        self.pr_head_dedup_key = pr_head_dedup_key
+
+
 # Fields the run list never draws. This is where the weight sits: step_inputs
 # alone averages 471 KB per run against 611 KB for the whole document, so a
 # 13-row page was shipping — and sorting — megabytes to render a list of
@@ -126,6 +135,14 @@ class MongoGraphRunRepository:
             unique=True,
             partialFilterExpression={"trigger_message_id": {"$type": "string"}},
         )
+        # One run per (workflow, repo, PR, head SHA) for rules with
+        # ``dedupe: pr_head``: permanent dedup regardless of time window.
+        await self._collection.create_index(
+            [("graph_id", 1), ("pr_head_dedup_key", 1)],
+            name="uniq_pr_head_dedup",
+            unique=True,
+            partialFilterExpression={"pr_head_dedup_key": {"$type": "string"}},
+        )
         # The takeover sweeper looks for running runs whose lease ran out.
         await self._collection.create_index(
             [("status", 1), ("lease_expires_at", 1)], name="status_lease",
@@ -141,6 +158,8 @@ class MongoGraphRunRepository:
 
         Raises ``DuplicateTriggerError`` when the run carries a
         ``trigger_message_id`` that already started a run of the same workflow.
+        Raises ``DuplicatePrHeadError`` when the run carries a
+        ``pr_head_dedup_key`` that already has a run of the same workflow.
         """
         run.touch()
         try:
@@ -148,6 +167,8 @@ class MongoGraphRunRepository:
         except DuplicateKeyError as exc:
             if run.trigger_message_id:
                 raise DuplicateTriggerError(run.graph_id, run.trigger_message_id) from exc
+            if run.pr_head_dedup_key:
+                raise DuplicatePrHeadError(run.graph_id, run.pr_head_dedup_key) from exc
             raise
 
     async def update(self, run: GraphRun) -> None:
