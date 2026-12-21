@@ -1035,3 +1035,16 @@ def test_cleanup_script_plan_group_keeps_active_else_newest_and_spares_running()
     assert script.plan_group([w_new, w_old]) == (w_new, [w_old], [])
     keep, cancel, running = script.plan_group([w_new, run_a, w_old, run_b])
     assert keep is run_a and cancel == [w_new, w_old] and running == [run_b]
+
+
+def test_exclude_labels_skip_a_pr_handed_to_a_person():
+    from app.infrastructure.github.policy import needs_pull_request
+
+    rule = Rule(name="dependabot red", events=["check_run"], authors=["dependabot[bot]"],
+                exclude_labels=["Needs_Human"], action="workflow", workflow_id="fix")
+    pr = {"repo": "acme/api", "pr_number": 7, "event": "check_run", "action": "completed",
+          "base_branch": "staging", "pr_author": "dependabot[bot]", "labels": ["dependencies"]}
+    assert matches(rule, pr)
+    assert not matches(rule, {**pr, "labels": ["dependencies", "needs_human"]})
+    # A check event carries no labels, so the PR must be fetched to apply the filter.
+    assert needs_pull_request(GitHubPolicy(rules=[rule.model_copy(update={"authors": []})]))
