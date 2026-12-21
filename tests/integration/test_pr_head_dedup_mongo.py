@@ -87,7 +87,7 @@ async def _seed(repo, db, run_id, sha_char, status, age_minutes, pr=7):
     await db["graph_runs"].update_one(
         {"_id": run_id},
         {"$set": {
-            "user_request": f"acme/api#{pr} head {sha_char * 40}",
+            "user_request": f"acme/api#{pr} @ {sha_char * 40}",
             "created_at": datetime.now(timezone.utc) - timedelta(minutes=age_minutes),
         }},
     )
