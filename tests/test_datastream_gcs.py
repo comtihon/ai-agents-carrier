@@ -11,8 +11,18 @@ from __future__ import annotations
 
 import io
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, create_autospec
 
 import pytest
+import requests
+from google.auth.credentials import AnonymousCredentials
+from google.auth.transport.requests import AuthorizedSession
+from google.cloud import storage
+from google.cloud.storage.retry import (
+    DEFAULT_RETRY_IF_GENERATION_SPECIFIED,
+    DEFAULT_RETRY_IF_METAGENERATION_SPECIFIED,
+    ConditionalRetryPolicy,
+)
 
 from app.domain.models.datastream import DataRef
 from app.infrastructure.datasources.datastream import StreamGone
@@ -43,7 +53,10 @@ class _FakeBlob:
     def size(self) -> int:
         return len(self._bucket.objects.get(self.name, b""))
 
-    def upload_from_filename(self, path: str, content_type: str = "") -> None:
+    def upload_from_filename(
+        self, path: str, content_type: str = "", *, retry: ConditionalRetryPolicy
+    ) -> None:
+        assert retry is DEFAULT_RETRY_IF_GENERATION_SPECIFIED
         with open(path, "rb") as fh:
             self._bucket.objects[self.name] = fh.read()
         self.content_type = content_type
@@ -57,13 +70,15 @@ class _FakeBlob:
         assert mode == "rt"
         return io.StringIO(self._data.decode(encoding))
 
-    def delete(self) -> None:
+    def delete(self, *, retry: ConditionalRetryPolicy) -> None:
+        assert retry is DEFAULT_RETRY_IF_GENERATION_SPECIFIED
         if self.name not in self._bucket.objects:
             raise FileNotFoundError(self.name)
         del self._bucket.objects[self.name]
         self._bucket.blobs.pop(self.name, None)
 
-    def patch(self) -> None:
+    def patch(self, *, retry: ConditionalRetryPolicy) -> None:
+        assert retry is DEFAULT_RETRY_IF_METAGENERATION_SPECIFIED
         # GCS merges a metadata patch and treats a None value as a removal.
         stored = self._bucket.blobs.setdefault(self.name, self)
         merged = dict(stored.metadata or {})
@@ -186,6 +201,48 @@ async def test_a_missing_object_raises_stream_gone(store):
     await store.delete(ref)
     with pytest.raises(StreamGone):
         await store.copy_to(ref, io.BytesIO())
+
+
+async def test_named_upload_does_not_retry_after_a_lost_response() -> None:
+    http = create_autospec(AuthorizedSession, instance=True)
+    http.is_mtls = False
+    upload = Mock(side_effect=[
+        requests.exceptions.ConnectionError("upload response lost"),
+        AssertionError("an upload without a generation precondition was retried"),
+    ])
+
+    def request(method: str, url: str, **kwargs: object) -> requests.Response:
+        if method == "POST":
+            return upload(url, **kwargs)
+        # Storage v3 can fetch bucket metadata in the background. The service
+        # account has object permissions, so bucket metadata may return 403.
+        assert method == "GET"
+        response = requests.Response()
+        response.status_code = 403
+        response.url = url
+        return response
+
+    http.request.side_effect = request
+    client = storage.Client(
+        project="carrier-test", credentials=AnonymousCredentials(), _http=http
+    )
+    store = GcsStreamStore("carrier-test", client=client)
+
+    with pytest.raises(requests.exceptions.ConnectionError, match="upload response lost"):
+        await store.put_object("runs/run-1/plan.md", b"one plan")
+
+    upload.assert_called_once()
+
+
+async def test_delete_objects_uses_the_conditional_retry_policy(
+    store: GcsStreamStore, client: _FakeClient,
+) -> None:
+    name = "streams/runs/run-1/plan.md"
+    client.blobs[name] = client.bucket("carrier-test").blob(name)
+    client.objects[name] = b"one plan"
+
+    assert await store.delete_objects("runs/run-1/") == 1
+    assert await store.delete_objects("runs/run-1/") == 0
 
 
 async def test_the_store_is_marked_persistent(store):

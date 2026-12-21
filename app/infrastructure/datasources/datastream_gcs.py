@@ -44,6 +44,11 @@ from collections.abc import AsyncIterator, Iterable
 from datetime import timedelta
 from typing import Any, BinaryIO
 
+from google.cloud.storage.retry import (
+    DEFAULT_RETRY_IF_GENERATION_SPECIFIED,
+    DEFAULT_RETRY_IF_METAGENERATION_SPECIFIED,
+)
+
 from app.domain.models.datastream import PREVIEW_ITEMS, DataRef, shrink_preview
 from app.infrastructure.datasources.datastream import (
     DataStreamStore,
@@ -254,7 +259,13 @@ class GcsStreamStore(DataStreamStore):
     def _upload(self, stream_id: str, path: str) -> None:
         blob = self._bucket().blob(self._key_for(stream_id))
         blob.chunk_size = _CHUNK_BYTES
-        blob.upload_from_filename(path, content_type="application/x-ndjson")
+        # Storage v3 retries mutations by default. Keep retries conditional so
+        # a request whose response was lost can only be replayed safely.
+        blob.upload_from_filename(
+            path,
+            content_type="application/x-ndjson",
+            retry=DEFAULT_RETRY_IF_GENERATION_SPECIFIED,
+        )
 
     # -- writing --------------------------------------------------------
     async def open_writer(
@@ -426,7 +437,7 @@ class GcsStreamStore(DataStreamStore):
 
         def _delete() -> None:
             try:
-                blob.delete()
+                blob.delete(retry=DEFAULT_RETRY_IF_GENERATION_SPECIFIED)
             except Exception:  # noqa: BLE001 — already gone is the goal state
                 logger.debug("data stream '%s': delete found nothing", ref.id)
 
@@ -439,7 +450,7 @@ class GcsStreamStore(DataStreamStore):
             metadata = dict(blob.metadata or {})
             metadata[PIN_METADATA_KEY] = str(int(time.time()))
             blob.metadata = metadata
-            blob.patch()
+            blob.patch(retry=DEFAULT_RETRY_IF_METAGENERATION_SPECIFIED)
 
         await asyncio.to_thread(_pin)
 
@@ -460,7 +471,7 @@ class GcsStreamStore(DataStreamStore):
             # patch merges rather than replaces.
             metadata[PIN_METADATA_KEY] = None
             blob.metadata = metadata
-            blob.patch()
+            blob.patch(retry=DEFAULT_RETRY_IF_METAGENERATION_SPECIFIED)
 
         await asyncio.to_thread(_unpin)
 
@@ -498,7 +509,7 @@ class GcsStreamStore(DataStreamStore):
                 if age_ok:
                     continue
                 try:
-                    blob.delete()
+                    blob.delete(retry=DEFAULT_RETRY_IF_GENERATION_SPECIFIED)
                     removed += 1
                 except Exception:  # noqa: BLE001 — another sweeper got there first
                     continue
@@ -533,7 +544,11 @@ class GcsStreamStore(DataStreamStore):
 
         def _put() -> None:
             blob = self._bucket().blob(name)
-            blob.upload_from_string(data, content_type=content_type)
+            blob.upload_from_string(
+                data,
+                content_type=content_type,
+                retry=DEFAULT_RETRY_IF_GENERATION_SPECIFIED,
+            )
 
         await asyncio.to_thread(_put)
         return self.object_uri(key)
@@ -560,7 +575,7 @@ class GcsStreamStore(DataStreamStore):
             removed = 0
             for blob in self._client.list_blobs(self._bucket_name, prefix=name):  # type: ignore[union-attr]
                 try:
-                    blob.delete()
+                    blob.delete(retry=DEFAULT_RETRY_IF_GENERATION_SPECIFIED)
                     removed += 1
                 except Exception:  # noqa: BLE001 — already gone is the goal state
                     continue
