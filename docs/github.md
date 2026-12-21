@@ -356,6 +356,38 @@ a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
 
+**`operation: check_pr_open`** ends the run cleanly when the pull request has
+already been closed or merged.  Use it as a guard step before expensive
+operations so carrier does not do work on a PR that is already gone:
+
+```yaml
+- id: check_open
+  type: github
+  operation: check_pr_open   # repo / number default to the event's PR
+```
+
+If the PR is closed or merged the run ends with `status: cancelled`.
+On-finish `comment` steps are skipped automatically (the `_pr_closed_cancel`
+flag is set in state).  Label-removal steps (`remove_labels`) still run so
+the claim label is released.  `ignore_errors: true` does **not** suppress
+this — the cancellation is intentional.  A GitHub API error while checking
+fails open (warning, step passes), like the trigger guard.
+
+**`github_trigger` PR-state guard.** When a workflow is triggered by a pull
+request event, `github_trigger` makes a fresh GitHub API call to check whether
+the PR is still open before the first step runs.  If it is closed or merged,
+the run ends as `cancelled` without touching the PR.
+
+Two escape hatches are provided for unusual workflows:
+
+- Set `skip_if_pr_closed: false` on the `github_trigger` step to disable the
+  guard entirely (for example, a post-merge cleanup workflow that intentionally
+  reacts to a closed PR).
+- The guard is automatically disabled when the event's `action` field is
+  `"closed"` — a rule whose trigger event is a pull request being closed
+  should run, not be cancelled.  Document this in the routing rule's
+  description so future editors know the skip is intentional.
+
 ### Security: issue text is untrusted
 
 Anyone who may open an issue or comment writes `issue_title`, `issue_body`

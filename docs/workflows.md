@@ -279,6 +279,9 @@ leaves the label forever and the pull request is never processed again:
 id: dependabot-fix
 steps:
   - {id: trigger, type: github_trigger}
+  - id: check_open                     # guard first: skip if already merged/closed
+    type: github                       # (avoids adding carrier-fixing to a dead PR)
+    operation: check_pr_open
   - id: claim                          # the gate skips PRs carrying the label
     type: github
     operation: add_labels
@@ -308,9 +311,52 @@ on_finish:
     type: github
     operation: comment
     text: "carrier stopped on this PR ({run_status}): {run_error}"
-    when: run_status != "completed" or not approved
+    when: (run_status != "completed" or not approved) and not _pr_closed_cancel
     ignore_errors: true
 ```
+
+The `check_pr_open` step raises `PrClosedError` and ends the run as `cancelled`
+(without posting the `explain` comment) when the PR was merged or closed before
+the agent begins.  Placing it **before** `claim` means carrier never adds the
+`carrier-fixing` label to a PR that is already gone.
+
+Carrier automatically skips `github: comment` on_finish steps when
+`_pr_closed_cancel` is set, so deployed definitions do not need to change
+their `explain` step's `when` condition.  The flag is still provided in state
+for workflows that want explicit control:
+
+```
+(run_status != "completed" or not approved) and not _pr_closed_cancel
+```
+
+Limits of the automatic comment skip: only `github` `comment` on_finish steps
+are skipped.  Other step types that can post to the PR (`python`, `http_call`,
+`sentry`, `pubsub`) are not recognised, since carrier cannot tell what they
+do; give those `when: not _pr_closed_cancel` yourself.
+
+`check_pr_open` fails open: when GitHub cannot be reached the step logs a
+warning and passes (result `{state: "unknown", checked: false}`), the same as
+the `github_trigger` guard.  Only a PR positively known to be closed/merged
+cancels the run.
+
+When a run ends without its workflow being available (definition missing after
+a restart, or on the replica resuming a quota wait), `on_finish` cannot run.
+Carrier then releases the claim label directly.  The labels come from the
+`remove_labels` steps of the run's stored definition's `on_finish` (templated
+labels are skipped); only if none are found does it fall back to
+`carrier-fixing`.
+
+The step JSON for a deployed Mongo `dependabot-fix` definition (insert
+**before** the `claim` step):
+
+```json
+{"id": "check_open", "type": "github", "operation": "check_pr_open"}
+```
+
+If the stored `claim` step has an explicit `next` key routing to the step
+after it, wire `check_open` into that chain:
+`check_open → claim → <original next>`.  Without an explicit `next` the
+default graph order applies and no rewiring is needed.
 
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
 this makes a failed run retry by itself: `on_finish` gives the pull request
