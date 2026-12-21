@@ -1,18 +1,36 @@
 # Daily full from-scratch rebuild of the graphify code graph (AST only, no LLM; artifact clean-<version>).
-# Carrier's cron workflow dispatches this on staging through the GitHub MCP tool
-# actions_run_trigger, which cannot pass workflow inputs, hence a separate entry point
-# without inputs. See graphify.yml.
+# A GitHub Actions schedule triggers the dispatch job on the default branch; that job
+# re-dispatches this workflow on the graph branch, where the actual rebuild runs.
+# See graphify.yml.
 name: graphify-clean
 
 on:
+  schedule:
+    - cron: "30 2 * * *"
   workflow_dispatch:
+
+env:
+  GRAPH_BRANCH: staging
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  dispatch:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch graphify-clean on graph branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run graphify-clean.yml --ref "${{ env.GRAPH_BRANCH }}" -R "$GITHUB_REPOSITORY"
+
   clean:
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/graphify.yml
     with:
       mode: clean

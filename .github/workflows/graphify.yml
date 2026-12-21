@@ -5,14 +5,14 @@
 # graphify-out/ (graph.json, GRAPH_REPORT.md, manifest + AST cache for incremental
 # updates, ARTIFACT.json). <version> is the repo version at the built commit.
 #
-#   push to staging          kind "append": restore the newest staging graph (clean or
+#   push to staging          kind "append": restore the newest graph-branch graph (clean or
 #                            append), update it incrementally with tree-sitter AST only
 #                            (no LLM, no API key), upload. First run: AST-only build.
 #   workflow_dispatch        mode "append" as above, or mode "clean": full from-scratch
 #                            rebuild (AST only, no LLM). Skipped (no artifact) when the
-#                            newest clean-* graph of staging was built from the same commit.
-#   graphify-clean.yml       calls this with mode "clean"; carrier's daily cron dispatches
-#                            it on staging (no inputs needed).
+#                            newest clean-* graph of the graph branch was built from the same commit.
+#   graphify-clean.yml       calls this with mode "clean"; a GitHub Actions schedule dispatches
+#                            it on the graph branch (no inputs needed).
 #   pull_request (this file) dry run of "append", artifact "pr-<n>-append-<version>", 3 days.
 #
 # Agents take the newest "clean-*" artifact of a staging run, else the newest "append-*".
