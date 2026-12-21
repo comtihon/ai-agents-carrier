@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -218,6 +219,22 @@ class MongoGraphRunRepository:
         """
         doc = await self._collection.find_one(
             {"graph_id": graph_id, "pr_head_dedup_key": pr_head_dedup_key},
+            {"_id": 1, "graph_id": 1, "status": 1, "pr_head_dedup_key": 1},
+        )
+        return self._from_doc(doc) if doc is not None else None
+
+    async def find_active_for_pr(self, graph_id: str, repo: str, pr_number: Any) -> GraphRun | None:
+        """An unfinished run of *graph_id* for pull request *repo*#*pr_number*
+        at any head SHA, or ``None``.
+
+        A workflow that pushes to the pull request it works on (an autodev
+        coder) moves its head; without this the new head would start a second
+        run beside the one still working on it.
+        """
+        prefix = re.escape(f"{repo}:{pr_number}:")
+        doc = await self._collection.find_one(
+            {"graph_id": graph_id, "pr_head_dedup_key": {"$regex": f"^{prefix}"},
+             "status": {"$in": list(INCOMPLETE_STATUSES)}},
             {"_id": 1, "graph_id": 1, "status": 1, "pr_head_dedup_key": 1},
         )
         return self._from_doc(doc) if doc is not None else None

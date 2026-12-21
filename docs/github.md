@@ -256,7 +256,10 @@ Carrier stores a `pr_head_dedup_key` on the run record
 (`owner/repo:pr_number:sha40`) and enforces uniqueness with a MongoDB partial
 index.  **This key is never released**, even if the run fails or is cancelled —
 one run per (repo, PR, head SHA) is an absolute guarantee.  A new commit on the
-same PR (new SHA) is a new key and starts a new run normally.  To re-run on the
+same PR (new SHA) is a new key and starts a new run, but only once no run of
+the workflow for that PR is still unfinished: a workflow that pushes to its own
+PR (an autodev coder) does not start a second run on the head it created; the
+next event or sweep after the run ends picks the new head up.  To re-run on the
 same SHA, use the UI's retry/restart button, which reuses the existing run record
 rather than creating a new one.
 
