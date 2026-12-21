@@ -27,7 +27,13 @@ from typing import TYPE_CHECKING, Any
 from app.domain.exceptions import RunOwnershipLostError
 from app.domain.models.dynamic import DynamicConfig, DynamicRunState, Job, JobAttempt
 from app.infrastructure.orchestration.dynamic.dispatcher import build_llm_call, build_roster, validate_jobs
-from app.infrastructure.orchestration.dynamic.engine import OUTPUT_FIELDS, AttemptResult, JobOutcome, result_of
+from app.infrastructure.orchestration.dynamic.engine import (
+    OUTPUT_FIELDS,
+    REQUIRED_FIELDS,
+    AttemptResult,
+    JobOutcome,
+    result_of,
+)
 from app.infrastructure.orchestration.dynamic.graph import build_job_graph, initial_input
 from app.infrastructure.orchestration.dynamic.hub import drop_hub, hub_for
 from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent
@@ -258,6 +264,8 @@ def make_job_runner(
             "agent_id": job.agent_id,
             "input_mapping": {k: k for k in payload if k != "clarification_context"},
             "output_mapping": {f: f for f in fields},
+            # Only these must be there; `delegate`, `artifacts`, … are optional.
+            "success_criteria": {"required": list(REQUIRED_FIELDS[job.category])},
             # Questions come back as the attempt's result: the meta-agent decides.
             "questions_mode": "return",
         }

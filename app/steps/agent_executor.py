@@ -326,13 +326,24 @@ def _build_agent_config(
     output_mapping = (step or {}).get("output_mapping") or {}
     _protocol_keys = list(output_mapping)
     if _protocol_keys:
-        field_list = "\n".join(f"- {k}" for k in _protocol_keys)
+        from app.steps.agent_outcome import required_output_keys
+
+        # success_criteria.required (when set) names the fields that must be
+        # there; the others are optional and must not be filled for form's sake.
+        _required = [k for k in required_output_keys(step or {}) if k in output_mapping]
+        _optional = [k for k in _protocol_keys if k not in _required]
         protocol = (
             "\n\n## Output Protocol\n\n"
-            "Your output MUST include these fields (YAML or JSON — the orchestrator "
-            "extracts either format):\n\n"
-            f"{field_list}"
+            "Return your output as YAML or JSON (the orchestrator extracts either format)."
         )
+        if _required:
+            protocol += "\n\nIt MUST include these fields:\n\n" + "\n".join(f"- {k}" for k in _required)
+        if _optional:
+            protocol += (
+                "\n\n" + ("Include these only when they apply" if _required else "Include those of these fields that apply")
+                + "; leave the others out (never fill a field with a placeholder):\n\n"
+                + "\n".join(f"- {k}" for k in _optional)
+            )
         system_prompt = f"{system_prompt}{protocol}" if system_prompt else protocol.lstrip()
     if step is not None:
         # How the agent says it could not do the task: carrier decides the
