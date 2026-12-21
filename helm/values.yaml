@@ -416,6 +416,13 @@ ingress:
   #     - langgraph.example.com
 
 resources: {}
+# Extra annotations on the backend pod. The default keeps the cluster
+# autoscaler from deleting the pod to scale its node down: carrier runs one
+# replica that holds live agent sessions and run leases, and every such move
+# cancelled the agents working at that moment (their work was redone or lost).
+podAnnotations:
+  cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
 nodeSelector: {}
 affinity: {}
 tolerations: []

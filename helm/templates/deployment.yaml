@@ -22,6 +22,9 @@ spec:
 {{- if $loginScript }}
         checksum/login-script: {{ $loginScript | sha256sum }}
 {{- end }}
+{{- with .Values.podAnnotations }}
+{{ toYaml . | indent 8 }}
+{{- end }}
     spec:
       serviceAccountName: {{ include "ai-agents-carrier.serviceAccountName" . }}
 {{- with .Values.podSecurityContext }}

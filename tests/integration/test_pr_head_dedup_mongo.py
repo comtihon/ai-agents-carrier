@@ -72,6 +72,23 @@ async def test_key_kept_after_update_to_terminal_state(env, terminal):
         await repo.create(_run("r2", _KEY))
 
 
+
+async def test_find_active_for_pr_any_head(env):
+    repo, _ = env
+    assert await repo.find_active_for_pr("dependabot-fix", "acme/api", 7) is None
+    await repo.create(_run("r1", _KEY))
+    found = await repo.find_active_for_pr("dependabot-fix", "acme/api", 7)
+    assert found is not None and found.id == "r1"
+    # Another PR, another repo whose name starts the same, another workflow: no.
+    assert await repo.find_active_for_pr("dependabot-fix", "acme/api", 70) is None
+    assert await repo.find_active_for_pr("dependabot-fix", "acme/ap", 7) is None
+    assert await repo.find_active_for_pr("other", "acme/api", 7) is None
+    # Once the run has ended, the PR is free again.
+    stored = await repo.get("r1")
+    stored.status = "completed"
+    await repo.update(stored)
+    assert await repo.find_active_for_pr("dependabot-fix", "acme/api", 7) is None
+
 # ── cleanup script ───────────────────────────────────────────────────────────
 
 def _load_script():

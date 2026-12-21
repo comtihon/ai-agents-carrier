@@ -13,6 +13,12 @@ A workflow may declare, next to ``steps``::
         operation: comment
         text: "carrier stopped ({run_status}): {run_error}"
         when: run_status != "completed"
+      - id: alert
+        type: slack
+        action: post
+        channel: C0123456789
+        text: "run {run_id} ended {run_status} at step {failed_step}: {run_error}"
+        when: run_status == "failed"
 
 These steps run **once**, after the run reached a terminal status
 (``completed``, ``failed``, ``cancelled``, ``rejected``), also when the graph
@@ -46,7 +52,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-ON_FINISH_STEP_TYPES = ("github", "sentry", "http_call", "pubsub_publish", "python", "storage")
+ON_FINISH_STEP_TYPES = ("github", "sentry", "slack", "http_call", "pubsub_publish", "python", "storage")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled", "rejected")
 DONE_KEY = "_on_finish"
 
