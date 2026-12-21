@@ -4,9 +4,10 @@ Runs accumulated before the ``dedupe: pr_head`` guard was deployed.  For each
 *(repo, PR number, head SHA)* triplet there should be at most one run.  This
 script groups ALL non-terminal runs of the workflow and keeps one per group:
 a ``running`` / ``waiting_agent`` run if there is one (it is active), else the
-newest.  The others are cancelled, except ``running`` runs, which are never
-touched (they are only reported).  Child runs of cancelled runs are cancelled
-too (again skipping ``running`` ones).
+newest.  The others are cancelled, except protected runs (``running`` /
+``waiting_agent`` / ``waiting_approval``), which are never touched (only
+reported).  ``waiting_quota`` / pending runs hold no agent and are cancellable.
+Child runs of cancelled runs are cancelled too (again skipping protected ones).
 
 With ``--apply`` the kept run also gets ``pr_head_dedup_key`` (same key format
 as the app, ``app.application.github_events.pr_head_key``) so the event path
@@ -45,6 +46,9 @@ from pymongo.errors import DuplicateKeyError
 WORKFLOW_ID = "dependabot-fix"
 TERMINAL_STATUSES = ["completed", "cancelled", "failed", "rejected"]
 ACTIVE_STATUSES = ("running", "waiting_agent")  # preferred as the kept run
+# Never cancelled: these hold (or are about to hold) an agent or a human decision.
+# waiting_quota / pending hold no agent and stay cancellable.
+PROTECTED_STATUSES = ("running", "waiting_agent", "waiting_approval")
 CANCELLED_STATUS = "cancelled"
 
 # Matches pr_head_dedup_key format: "owner/repo:pr_number:sha40"
@@ -75,13 +79,14 @@ def plan_group(group: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[s
     """``(keep, cancel, untouched_running)`` for one (repo, PR, SHA) group.
 
     *group* is newest-first.  Keep: the newest ``running`` / ``waiting_agent``
-    run, else the newest run.  Cancel: every other run that is not ``running``.
-    Other ``running`` runs are never flipped; they are returned for reporting.
+    run, else the newest run.  Cancel: every other run that is not protected
+    (``running`` / ``waiting_agent`` / ``waiting_approval``).  Protected runs are
+    never flipped; they are returned for reporting.
     """
     keep = next((r for r in group if r.get("status") in ACTIVE_STATUSES), group[0])
     others = [r for r in group if r is not keep]
-    running = [r for r in others if r.get("status") == "running"]
-    cancel = [r for r in others if r.get("status") != "running"]
+    running = [r for r in others if r.get("status") in PROTECTED_STATUSES]
+    cancel = [r for r in others if r.get("status") not in PROTECTED_STATUSES]
     return keep, cancel, running
 
 
@@ -176,7 +181,7 @@ async def process(db: Any, *, apply: bool) -> dict[str, Any]:
 
     # Cancel (status guard: never flips a run that started running meanwhile).
     result = await runs_col.update_many(
-        {"_id": {"$in": cancel_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}},
+        {"_id": {"$in": cancel_ids}, "status": {"$nin": [*TERMINAL_STATUSES, *PROTECTED_STATUSES]}},
         {"$set": {"status": CANCELLED_STATUS, "updated_at": now}},
     )
     print(f"Cancelled {result.modified_count} run(s) in graph_runs.")
@@ -184,12 +189,12 @@ async def process(db: Any, *, apply: bool) -> dict[str, Any]:
     # Non-running children of the cancelled runs.
     parent_ids = [str(i) for i in cancel_ids]
     child_docs = await runs_col.find(
-        {"parent_run_id": {"$in": parent_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}}, {"_id": 1},
+        {"parent_run_id": {"$in": parent_ids}, "status": {"$nin": [*TERMINAL_STATUSES, *PROTECTED_STATUSES]}}, {"_id": 1},
     ).to_list(length=None)
     child_ids = [d["_id"] for d in child_docs]
     if child_ids:
         child_result = await runs_col.update_many(
-            {"_id": {"$in": child_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}},
+            {"_id": {"$in": child_ids}, "status": {"$nin": [*TERMINAL_STATUSES, *PROTECTED_STATUSES]}},
             {"$set": {"status": CANCELLED_STATUS, "updated_at": now}},
         )
         print(f"Cancelled {child_result.modified_count} child run(s).")

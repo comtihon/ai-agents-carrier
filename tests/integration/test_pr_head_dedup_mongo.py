@@ -133,6 +133,20 @@ async def test_script_prefers_running_and_never_flips_running(env):
     assert report["running_untouched"] == ["run-old"]
 
 
+async def test_script_never_cancels_waiting_agent_or_approval(env):
+    repo, db = env
+    script = _load_script()
+    await _seed(repo, db, "agent", "d", "waiting_agent", 20)
+    await _seed(repo, db, "approval", "d", "waiting_approval", 15)
+    await _seed(repo, db, "wait-new", "d", "waiting_quota", 1)
+    report = await script.process(db, apply=True)
+    runs = {d["_id"]: d async for d in db["graph_runs"].find({})}
+    assert runs["agent"]["status"] == "waiting_agent"
+    assert runs["approval"]["status"] == "waiting_approval"
+    assert runs["wait-new"]["status"] == "cancelled"
+    assert report["running_untouched"] == ["approval"]
+
+
 async def test_script_key_conflict_keeps_holder(env):
     repo, db = env
     script = _load_script()

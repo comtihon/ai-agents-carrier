@@ -562,75 +562,54 @@ class ApplicationContainer:
             return False
 
         # PR-state guard: a run can wait hours; the PR may have been merged.
-        # Narrow the try to only the GitHub API call so that a persist failure
-        # is not silently swallowed and the run is not left in an inconsistent
-        # state (returned as "resumed" when it was actually cancelled).
-        trigger = (run.state or {}).get("trigger_payload") or {}
-        pr_number_raw = str(trigger.get("pr_number") or "").strip()
-        repo = str(trigger.get("repo") or "").strip()
-        installation = str(trigger.get("installation_id") or "").strip()
-        if pr_number_raw and repo and self.github is not None:
-            pr_data: dict[str, Any] | None = None
-            pr_number_int: int | None = None
+        # The GitHub check fails open; a persist failure below propagates so the
+        # run is not reported as "resumed" when it was actually cancelled.
+        reason = await self._pr_closed_reason(run)
+        if reason is not None:
+            logger.info(
+                "run %s: PR closed/merged while parked in quota queue, cancelling (PR closed): %s",
+                run_id, reason,
+            )
+            run.status = "cancelled"
+            run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
+            run.touch()
+            # Persist BEFORE teardown, synchronously.  claim_quota_resume
+            # already flipped the run to "running"; if this write fails
+            # put it back to waiting_quota (best effort) so the queue
+            # retries instead of leaving a "running" run nobody executes.
             try:
-                pr_number_int = int(pr_number_raw)
-                client = await self.github.client_for(installation or None, [repo])
-                pr_data = await client.get_pull(repo, pr_number_int)
-            except Exception as exc:
+                await self.run_repository.update(run)
+            except Exception:
                 logger.warning(
-                    "run %s: could not check PR state on quota resume (%s); resuming anyway",
-                    run_id, exc,
+                    "run %s: could not persist PR-closed cancel on quota resume; "
+                    "reverting to waiting_quota", run_id, exc_info=True,
                 )
-            if pr_data is not None:
-                pr_state = str(pr_data.get("state") or "open").lower()
-                merged = bool(pr_data.get("merged"))
-                if pr_state == "closed" or merged:
-                    label = "merged" if merged else "closed"
-                    reason = f"PR #{pr_number_int} in {repo} is {label} — nothing to do"
-                    logger.info(
-                        "run %s: PR closed/merged while parked in quota queue, cancelling (PR closed): %s",
-                        run_id, reason,
-                    )
-                    run.status = "cancelled"
-                    run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
+                run.status = "waiting_quota"
+                run.state = {k: v for k, v in (run.state or {}).items() if k != "_pr_closed_cancel"}
+                try:
                     run.touch()
-                    # Persist BEFORE teardown, synchronously.  claim_quota_resume
-                    # already flipped the run to "running"; if this write fails
-                    # put it back to waiting_quota (best effort) so the queue
-                    # retries instead of leaving a "running" run nobody executes.
-                    try:
-                        await self.run_repository.update(run)
-                    except Exception:
-                        logger.warning(
-                            "run %s: could not persist PR-closed cancel on quota resume; "
-                            "reverting to waiting_quota", run_id, exc_info=True,
-                        )
-                        run.status = "waiting_quota"
-                        run.state = {k: v for k, v in (run.state or {}).items() if k != "_pr_closed_cancel"}
-                        try:
-                            run.touch()
-                            await self.run_repository.update(run)
-                        except Exception:
-                            logger.warning("run %s: revert to waiting_quota failed too", run_id, exc_info=True)
-                        raise
-                    cancel_runner = self.runner_for_run(run)
+                    await self.run_repository.update(run)
+                except Exception:
+                    logger.warning("run %s: revert to waiting_quota failed too", run_id, exc_info=True)
+                raise
+            cancel_runner = self.runner_for_run(run)
 
-                    async def _teardown() -> None:
-                        try:
-                            if cancel_runner is not None:
-                                from app.infrastructure.orchestration.yaml_graph import _pr_closed_teardown
-                                await _pr_closed_teardown(cancel_runner, run, self.run_repository)
-                            else:
-                                await self._teardown_without_runner(run)
-                        except Exception:
-                            logger.warning("run %s: PR-closed teardown after quota cancel failed", run.id, exc_info=True)
-                        finally:
-                            self.live_runners.pop(run.id, None)
+            async def _teardown() -> None:
+                try:
+                    if cancel_runner is not None:
+                        from app.infrastructure.orchestration.yaml_graph import _pr_closed_teardown
+                        await _pr_closed_teardown(cancel_runner, run, self.run_repository)
+                    else:
+                        await self._teardown_without_runner(run)
+                except Exception:
+                    logger.warning("run %s: PR-closed teardown after quota cancel failed", run.id, exc_info=True)
+                finally:
+                    self.live_runners.pop(run.id, None)
 
-                    # Not awaited inline: teardown may take a while and the
-                    # quota resume loop is sequential.
-                    self._spawn_background(_teardown())
-                    return True  # claimed; now cancelled (PR closed), do not re-queue
+            # Not awaited inline: teardown may take a while and the
+            # quota resume loop is sequential.
+            self._spawn_background(_teardown())
+            return True  # claimed; now cancelled (PR closed), do not re-queue
 
         runner = self.runner_for_run(run)
         if runner is None:
@@ -1677,28 +1656,9 @@ class ApplicationContainer:
         teardown errors propagate so the caller is not misled into thinking the
         run was left in a valid state.
         """
-        trigger = (run.state or {}).get("trigger_payload") or {}
-        pr_number_raw = str(trigger.get("pr_number") or "").strip()
-        repo = str(trigger.get("repo") or "").strip()
-        installation = str(trigger.get("installation_id") or "").strip()
-        if not (pr_number_raw and repo and self.github is not None):
+        reason = await self._pr_closed_reason(run)
+        if reason is None:
             return False
-        # Narrow try to just the GitHub API call so a persist/teardown failure
-        # propagates instead of silently returning False (= "PR is open, resume").
-        pr: dict[str, Any] | None = None
-        try:
-            pr_number = int(pr_number_raw)
-            client = await self.github.client_for(installation or None, [repo])
-            pr = await client.get_pull(repo, pr_number)
-        except Exception as exc:
-            logger.warning("run %s: could not check PR state on recovery (%s); continuing", run.id, exc)
-            return False
-        pr_state = str(pr.get("state") or "open").lower()
-        merged = bool(pr.get("merged"))
-        if pr_state != "closed" and not merged:
-            return False
-        label = "merged" if merged else "closed"
-        reason = f"PR #{pr_number} in {repo} is {label} — nothing to do"
         logger.info("run %s: PR closed/merged during wait, cancelling: %s", run.id, reason)
         run.status = "cancelled"
         run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
@@ -1714,9 +1674,15 @@ class ApplicationContainer:
     async def _pr_closed_reason(self, run: GraphRun) -> str | None:
         """Reason text when the run's trigger PR is closed/merged, else None.
 
-        Fails open: no PR context, no GitHub integration or an API error all
+        Skipped when the run opted out (``_pr_closed_guard: false``) or was
+        triggered by a "closed" event.  Fails open: no PR context, no GitHub integration or an API error all
         read as "not closed".
         """
+        state = run.state or {}
+        trigger = state.get("trigger_payload") or {}
+        if state.get("_pr_closed_guard") is False or str(trigger.get("action") or "").lower() == "closed":
+            # The trigger skipped the guard (post-merge workflow); so do we.
+            return None
         pr_ref = self._trigger_pr(run)
         if pr_ref is None or self.github is None:
             return None
