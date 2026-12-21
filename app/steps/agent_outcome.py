@@ -50,8 +50,8 @@ RESULT_PROTOCOL = (
     "(a tool or MCP server you needed was unavailable, access was denied, a check you were "
     "asked to pass did not pass). Never report ok for work you did not do.\n"
     "When what stops you is something only a person can fix (a permission or credential "
-    "you lack, such as a token that may not change `.github/workflows/`, or a decision "
-    "that is not yours), report `STEP_STATUS: needs_human: <what the person must do>` "
+    "you lack, such as a token without a scope the change needs, or a decision that is "
+    "not yours), report `STEP_STATUS: needs_human: <what the person must do>` "
     "instead: a retry would fail the same way. Leave your finished work in place and say "
     "where it is (pushed commits, a patch file)."
 )
