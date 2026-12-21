@@ -114,3 +114,12 @@ async def test_github_step_merge():
     assert soft["m"]["ok"] is False
     with pytest.raises(ValueError, match="merge_method"):
         await runner._github_node({**step, "merge_method": "octopus"})({})
+
+
+async def test_an_already_merged_pull_request_counts_as_merged():
+    """A merge step re-run after a restart finds its own merge done: success,
+    not a failure that labels and escalates a merged pull request."""
+    merged = {**pull(title=MAJOR, state="closed"), "merged": True}
+    client = FakeClient(prs={("acme/api", 7): merged})
+    out = await merge_when_green(client, "acme/api", 7, POLICY)
+    assert out["merged"] is True and out["already_merged"] is True and not client.merged
