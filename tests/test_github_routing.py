@@ -702,6 +702,52 @@ async def test_pr_head_dedup_fallback_to_claim_when_no_sha():
     assert len(started) == 1
 
 
+RED_WAIT_RULE = WAIT_RULE.model_copy(update={"name": "fix red", "conclusions": ["failure", "timed_out"],
+                                             "workflow_id": "fix-red"})
+GREEN_WAIT_RULE = WAIT_RULE.model_copy(update={"name": "adapt green", "conclusions": ["success"],
+                                               "workflow_id": "adapt-green"})
+_ALL_GREEN = [
+    {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    {"name": "tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+]
+
+
+async def _two_wait_rules_router(runs):
+    client = FakeClient(check_runs={"abc123": runs}, statuses={})
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [RED_WAIT_RULE.model_dump(), GREEN_WAIT_RULE.model_dump()]}, actor=None)
+    started = []
+
+    async def start_wf(workflow_id, request, subject, info, message_id):
+        started.append(workflow_id)
+        return f"run-{len(started)}"
+
+    return GitHubEventRouter(integ, start_workflow=start_wf), started
+
+
+async def test_green_pr_falls_through_a_red_wait_rule_to_the_next_matching_rule():
+    """A wait rule's conclusions apply to all checks, which matching cannot see:
+    a red-PR rule listed first must not hide the green-PR rule after it."""
+    router, started = await _two_wait_rules_router(_ALL_GREEN)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert started == ["adapt-green"]
+    assert out["outcomes"][0]["rule"] == "adapt green"
+
+
+async def test_red_pr_still_goes_to_the_first_wait_rule():
+    red = [_ALL_GREEN[0], {**_ALL_GREEN[1], "conclusion": "failure"}]
+    router, started = await _two_wait_rules_router(red)
+    await router.accept("check_run", "d-1", _check_run(conclusion="failure"))
+    assert started == ["fix-red"]
+
+
+async def test_pending_checks_do_not_fall_through_to_the_next_rule():
+    router, started = await _two_wait_rules_router(_mixed_checks(still_running=1))
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert started == []
+    assert out["outcomes"][0]["reason"] == "checks still in progress"
+
+
 # ── sweep_wait_for_all_checks ─────────────────────────────────────────────────
 
 _SWEEP_INST_ID = 42
@@ -1053,6 +1099,16 @@ async def test_sweeper_proceeds_only_when_first_match_is_a_wait_rule():
     router, started = await _multi_pr_sweeper(1, rules=[blocker, WAIT_RULE])
     await router.sweep_wait_for_all_checks()
     assert started == []  # event path would hit "blocker" first
+
+
+async def test_sweeper_starts_a_green_pr_through_the_second_wait_rule():
+    router, started = await _sweep_router()
+    await router._github.save_policy(
+        {"rules": [RED_WAIT_RULE.model_dump(), GREEN_WAIT_RULE.model_dump()]}, actor=None,
+    )
+    summary = await router.sweep_wait_for_all_checks()
+    assert [s[0] for s in started] == ["adapt-green"]
+    assert "started=1" in summary and "gate_calls=2" in summary
 
 
 async def test_sweeper_separates_api_errors_from_pending():

@@ -291,6 +291,14 @@ raised otherwise).  When the gate fires, carrier:
    aggregate check), so a PR with a failure still triggers even when the last
    finisher was `skipped` or `neutral`.
 
+**Rule order:** the first matching rule decides, with one exception. A
+`wait_for_all_checks` rule's `conclusions` apply to all of the commit's checks,
+which only the gate fetches, so matching cannot use them. When every check is
+done but none concluded with one of the rule's `conclusions`, the next matching
+rule decides instead. A "fix red PR" rule (`conclusions: [failure]`) listed
+before an "adapt major" rule (`conclusions: [success]`) therefore leaves a
+green major PR to the second rule. Checks still running do not fall through.
+
 **Missing SHA / API error:** both are treated as "skip" (fail-closed).
 
 **Fork PRs:** `check_run` events from fork PRs sometimes carry an empty
@@ -312,7 +320,8 @@ runs a periodic sweeper every `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` seconds
 - lists open PRs, enriches each one (author, update type, labels — identical to
   the event path so rule matching is accurate), and skips PRs where a run already
   exists for the `(repo, PR, head SHA)` key;
-- evaluates the same `wait_for_all_checks` gate;
+- evaluates the same `wait_for_all_checks` gate, falling through to the next
+  matching wait rule on the same terms as the event path;
 - starts a run through the normal path (dedup index prevents duplicates even if
   two replicas run simultaneously).
 
