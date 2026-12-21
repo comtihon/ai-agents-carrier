@@ -745,3 +745,18 @@ def test_a_resumed_attempt_keeps_the_first_attempts_archive_but_its_own_grants(m
     assert conf["extra"]["s3_path"] == "runs/run-1"
     assert "run-1" not in json.dumps({k: v for k, v in conf.items() if k != "extra"})
     assert _build_agent_config(agent, s, run_id="run-2")["extra"]["s3_path"] == "runs/run-2"
+
+
+def test_the_output_protocol_marks_only_required_fields_as_mandatory(monkeypatch):
+    s = _settings()
+    _use(monkeypatch, s)
+    step = {"id": "code", "output_mapping": {"summary": "summary", "head_sha": "head_sha", "delegate": "delegate"},
+            "success_criteria": {"required": []}}
+    prompt = _build_agent_config(_agent(), s, step=step, run_id="run-1")["system_prompt"]
+    assert "MUST include" not in prompt and "- delegate" in prompt and "never fill a field with a placeholder" in prompt
+    step["success_criteria"] = {"required": ["summary"]}
+    prompt = _build_agent_config(_agent(), s, step=step, run_id="run-1")["system_prompt"]
+    assert "MUST include these fields:\n\n- summary" in prompt and "only when they apply" in prompt
+    del step["success_criteria"]
+    prompt = _build_agent_config(_agent(), s, step=step, run_id="run-1")["system_prompt"]
+    assert "MUST include these fields:\n\n- summary\n- head_sha\n- delegate" in prompt

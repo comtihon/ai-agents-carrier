@@ -159,7 +159,15 @@ JobRunner = Callable[[Job, JobAttempt, dict[str, Any], Callable[[str], Awaitable
 
 
 # Fields each category's agent is asked to return. execute_agent_step needs at
-# least one of them present; the rest are optional.
+# least one of them present; only REQUIRED_FIELDS must be there and non-empty.
+# The rest are optional: an agent must not fill `delegate` just to return
+# every field, since a non-empty one blocks the job.
+REQUIRED_FIELDS: dict[str, list[str]] = {
+    "planning": [],
+    "execution": [],
+    "validation": ["verdict"],
+    "integration": [],
+}
 OUTPUT_FIELDS: dict[str, list[str]] = {
     "planning": ["summary", "plan", "delegate"],
     "execution": ["summary", "branch", "head_sha", "artifacts", "delegate"],
@@ -231,7 +239,14 @@ def _help_request(output: dict[str, Any] | None) -> str | None:
         return None
     if isinstance(raw, dict):
         return raw.get("request") or json.dumps(raw, ensure_ascii=False)
-    return str(raw)
+    text = str(raw).strip()
+    # Agents told to return every field write a placeholder when they need nothing.
+    if text.lower().strip(".") in _NO_REQUEST:
+        return None
+    return text
+
+
+_NO_REQUEST = frozenset({"", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"})
 
 
 class JobDag:
@@ -510,6 +525,13 @@ class JobDag:
             self.state.log("messages_unread", job.id, " / ".join(result.unread_messages)[:500])
             return
         ask = _help_request(result.output)
+        if ask and self._is_handoff(job, result.output or {}, ask):
+            # Not blocked: a finished job's note for the jobs that run after it
+            # anyway (e.g. "QA should rerun the tests"). Pass it on; no meta-agent.
+            for nxt in self._downstream(job):
+                nxt.note(f"handoff:{job.id}", ask)
+            self.state.log("handoff", job.id, ask[:300])
+            ask = None
         if ask:
             job.status = "waiting"
             self._situation("needs_help", job, attempt.n, {"request": ask, "output": _truncate(result.output, 4000)})
@@ -519,6 +541,21 @@ class JobDag:
             feedback = output.get("feedback") or output.get("summary") or "validation failed"
             handback = _as_list(output.get("handback_to"))
             self._handback_or_escalate(job, attempt.n, feedback, handback)
+
+    def _downstream(self, job: Job) -> list[Job]:
+        """Jobs still to run that depend on *job*."""
+        return [j for j in self.state.jobs if job.id in j.depends_on and j.status not in ("finished", "cancelled")]
+
+    def _is_handoff(self, job: Job, output: dict[str, Any], ask: str) -> bool:
+        """*ask* is a finished job's hand-off to its downstream jobs, not a request for help.
+
+        An execution or integration job that pushed its work (``head_sha``) and
+        addresses a job that already waits for it is done: the downstream job
+        runs next regardless, so answering the "request" only reruns this job.
+        """
+        if job.category not in ("execution", "integration") or not output.get("head_sha"):
+            return False
+        return any(j.id in ask for j in self._downstream(job))
 
     # ── deterministic coder ⇄ validator loop ────────────────────────────────
 
