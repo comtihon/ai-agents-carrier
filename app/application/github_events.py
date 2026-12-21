@@ -491,3 +491,129 @@ class GitHubEventRouter:
         if claim_key and claim_window and self._claims is not None:
             await self._claims.attach_run(claim_key, run_id)
         return {**outcome, "run_id": run_id, "reason": None}
+
+    async def sweep_wait_for_all_checks(self, *, max_prs_per_pass: int = 200) -> str:
+        """Periodic sweeper: recover PRs whose last check_run webhook was lost.
+
+        For every rule with ``wait_for_all_checks=True``, iterates all GitHub
+        installations and their repositories, lists open PRs, skips any PR
+        whose ``pr_head_dedup_key`` already has a run in the DB, then evaluates
+        ``_check_all_completed`` and starts a run when the gate passes.
+
+        Runs on one replica per tick (claimed via the ScheduleService).  The
+        unique index on ``pr_head_dedup_key`` makes concurrent duplicates
+        harmless — only one insert wins.
+
+        Returns a summary string for the schedule log.
+        """
+        policy = await self._github.policy()
+        if policy is None:
+            return "no policy configured"
+
+        wait_rules = [r for r in policy.rules if r.wait_for_all_checks and r.action == "workflow"]
+        if not wait_rules:
+            return "no wait_for_all_checks rules"
+
+        installations_raw = await self._github.list_installations()
+        if not installations_raw:
+            return "no installations"
+
+        started = 0
+        skipped_existing = 0
+        skipped_pending = 0
+        prs_checked = 0
+
+        for inst in installations_raw:
+            inst_id = inst.get("installation_id")
+            if not inst_id:
+                continue
+            repos: list[str] = inst.get("repositories") or []
+            if not repos:
+                continue
+            try:
+                client = await self._github.client(inst_id)
+            except Exception:
+                logger.warning("sweeper: could not get client for installation %s", inst_id)
+                continue
+
+            for repo in repos:
+                if prs_checked >= max_prs_per_pass:
+                    logger.info(
+                        "sweeper: reached max_prs_per_pass=%d; stopping early "
+                        "(started=%d skipped_existing=%d skipped_pending=%d)",
+                        max_prs_per_pass, started, skipped_existing, skipped_pending,
+                    )
+                    return (
+                        f"started={started} skipped_existing={skipped_existing} "
+                        f"skipped_pending={skipped_pending} prs_checked={prs_checked} "
+                        f"rate_limited=true"
+                    )
+                try:
+                    prs = await client.list_pulls(repo)
+                except GitHubApiError as exc:
+                    logger.warning("sweeper: could not list PRs for %s (%s)", repo, exc)
+                    continue
+
+                prs_checked += len(prs)
+
+                for pr in prs:
+                    pr_number = pr.get("number")
+                    head = pr.get("head") or {}
+                    sha = head.get("sha")
+                    if not pr_number or not sha:
+                        continue
+
+                    # Build a minimal subject for gate evaluation.
+                    subject: dict[str, Any] = {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "sha": sha,
+                        "installation_id": inst_id,
+                        "event": "check_run",
+                        "action": "completed",
+                        "author": (pr.get("user") or {}).get("login"),
+                        "labels": [lb.get("name") for lb in (pr.get("labels") or []) if lb.get("name")],
+                        "branch": head.get("ref"),
+                        "base_branch": (pr.get("base") or {}).get("ref"),
+                        "pr_draft": pr.get("draft", False),
+                        "pr_state": pr.get("state", "open"),
+                    }
+
+                    for rule in wait_rules:
+                        pr_head_key = f"{repo}:{pr_number}:{sha}"
+
+                        # Short-circuit: skip if any run exists for this key.
+                        if self._find_pr_head_run is not None:
+                            try:
+                                if await self._find_pr_head_run(rule.workflow_id, pr_head_key):
+                                    skipped_existing += 1
+                                    continue
+                            except Exception:
+                                logger.warning(
+                                    "sweeper: DB check failed for %s rule '%s'; skipping",
+                                    pr_head_key, rule.name,
+                                )
+                                continue
+
+                        # Evaluate the all-checks gate (fail-closed on API errors).
+                        wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
+                        if wait_outcome is not None:
+                            skipped_pending += 1
+                            continue
+
+                        # Gate passed: start the run via the normal path so
+                        # dedup, claims and policy all apply.
+                        enriched = {**subject, "all_check_runs": all_runs}
+                        result = await self._run_workflow(rule, enriched)
+                        run_id = result.get("run_id")
+                        if run_id:
+                            started += 1
+                            logger.info(
+                                "sweeper: started run %s for %s#%d@%s via rule '%s'",
+                                run_id, repo, pr_number, str(sha)[:12], rule.name,
+                            )
+
+        return (
+            f"started={started} skipped_existing={skipped_existing} "
+            f"skipped_pending={skipped_pending} prs_checked={prs_checked}"
+        )

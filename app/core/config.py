@@ -678,6 +678,12 @@ class Settings(BaseSettings):
     # per repository, pull request (or branch) and commit. 0 disables it.
     github_dedup_window_seconds: int = Field(default=3600, alias="GITHUB_DEDUP_WINDOW_SECONDS")
     github_timeout_seconds: float = Field(default=15.0, alias="GITHUB_TIMEOUT_SECONDS")
+    # Interval in seconds between sweeper passes that recover PRs whose last
+    # check_run webhook was lost or lagged for rules with wait_for_all_checks.
+    # Set to 0 to disable the sweeper entirely.
+    github_wait_checks_sweep_interval_s: int = Field(
+        default=900, ge=0, alias="GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S",
+    )
 
     # --- Helm agent runtime hardening (app.runtime.k8s) ---
     # Charts (fnmatch globs over the chart reference) an agent definition may

@@ -402,6 +402,12 @@ class ApplicationContainer:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+        if self.github is not None and s.github_wait_checks_sweep_interval_s > 0:
+            async def _github_wait_sweep() -> None:
+                summary = await self.github_router().sweep_wait_for_all_checks()
+                logger.info("github wait-checks sweeper: %s", summary)
+
+            self.schedules.register_handler("sys.github_wait_checks_sweep", self._sys_tick(_github_wait_sweep))
 
     def definition_repo_service(self) -> Any:
         """The definition repository service, or None when the feature is off."""
@@ -458,6 +464,7 @@ class ApplicationContainer:
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
             "sys.definition_repo_sync": 60.0,
             "sys.quota_queue": float(max(5, self.settings.quota_queue_tick_seconds)),
+            "sys.github_wait_checks_sweep": float(max(60, self.settings.github_wait_checks_sweep_interval_s)),
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)

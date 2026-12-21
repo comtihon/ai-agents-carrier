@@ -679,3 +679,80 @@ async def test_pr_head_dedup_fallback_to_claim_when_no_sha():
     out2 = await router.accept("check_run", "d-2", _check_run(conclusion="failure", prs=(), branch="staging"))
     assert out2["outcomes"][0]["reason"] == "duplicate"
     assert len(started) == 1
+
+
+# ── sweep_wait_for_all_checks ─────────────────────────────────────────────────
+
+_SWEEP_INST_ID = 42
+_SWEEP_REPO = "acme/api"
+_SWEEP_SHA = "abc123"
+_SWEEP_PR_NUMBER = 7
+
+
+async def _sweep_router(
+    *,
+    check_runs_by_sha=None,
+    statuses=None,
+    pr_head_exists: bool = False,
+):
+    """Router wired for sweeper tests with one installation covering acme/api."""
+    all_done = [
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    ]
+    client = FakeClient(
+        check_runs=check_runs_by_sha if check_runs_by_sha is not None else {_SWEEP_SHA: all_done},
+        statuses=statuses or {},
+    )
+    integ, _, _ = await configured(client=client)
+    # Register one installation with the target repo.
+    await integ.installations.upsert(_SWEEP_INST_ID, {
+        "account": "acme", "repository_selection": "selected",
+        "suspended": False, "repositories": [_SWEEP_REPO],
+    })
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+
+    started = []
+
+    async def start_wf(workflow_id, request, subject, info, message_id):
+        started.append((workflow_id, subject.get("pr_number"), subject.get("sha")))
+        return f"run-{len(started)}"
+
+    # Simulate find_pr_head_run returning True (run exists) or False.
+    async def find_pr_head(graph_id: str, key: str) -> bool:
+        return pr_head_exists
+
+    router = GitHubEventRouter(
+        integ,
+        start_workflow=start_wf,
+        find_pr_head_run=find_pr_head,
+    )
+    return router, started
+
+
+async def test_sweeper_missed_webhook_starts_run():
+    """Sweeper triggers a run for a PR whose last check webhook was lost."""
+    router, started = await _sweep_router()
+    summary = await router.sweep_wait_for_all_checks()
+    assert len(started) == 1
+    assert started[0][1] == _SWEEP_PR_NUMBER
+    assert started[0][2] == _SWEEP_SHA
+    assert "started=1" in summary
+
+
+async def test_sweeper_skips_pr_with_existing_run():
+    """Sweeper skips a PR that already has a run for the (repo, PR, SHA) key."""
+    router, started = await _sweep_router(pr_head_exists=True)
+    summary = await router.sweep_wait_for_all_checks()
+    assert started == []
+    assert "skipped_existing=1" in summary
+
+
+async def test_sweeper_skips_pr_with_checks_still_running():
+    """Sweeper skips a PR where not all check runs have completed."""
+    router, started = await _sweep_router(
+        check_runs_by_sha={_SWEEP_SHA: _mixed_checks(still_running=1)},
+    )
+    summary = await router.sweep_wait_for_all_checks()
+    assert started == []
+    assert "skipped_pending=1" in summary
