@@ -40,8 +40,17 @@ meta-LLM gate, output mapping) is the same as for any agent: see
    sends the task as one `session/prompt`: the main ask (`request`, `task` or
    `prompt` from the input) first, then every other input key as a `##`
    section.
-5. `session/update` notifications stream into the run's progress. Permission
-   requests and questions are answered as below.
+5. `session/update` notifications stream into the run's progress
+   (`_agent_progress_<step>`, flushed every 2 s; the UI's Live view). The
+   agent's text between tool calls, its plan, and one line per tool call:
+   `🔧 <title>: <input>` where the input is the command (or its description)
+   for a terminal tool, the path for a file tool, and the first few
+   `key=value` arguments otherwise. Input that arrives after the call starts
+   (Claude Code streams it) adds a second `🔧` line once. A failed call adds
+   `⚠️ tool failed: <title> — <first line of the error>`. Inputs and errors
+   are redacted (credential shapes, `*TOKEN*=`/`--password`-style values,
+   auth headers, URL passwords) and cut to one line of at most 160/200
+   characters. Permission requests and questions are answered as below.
 6. When the turn ends, messages that the orchestrator queued for the agent
    meanwhile are sent as follow-up turns in the same session (at most 10).
    If the step has an `output_mapping` and the answer contains none of its
