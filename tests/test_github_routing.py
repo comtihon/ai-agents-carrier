@@ -535,21 +535,16 @@ def _mixed_checks(*, still_running=1):
     return runs
 
 
-async def _wait_router(check_runs_by_sha=None):
-    integ, _, _ = await configured()
-    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+async def _wait_router(check_runs_by_sha=None, statuses=None, rule=WAIT_RULE):
+    """Router with a wait_for_all_checks rule and a customisable FakeClient."""
+    client = FakeClient(check_runs=check_runs_by_sha or {}, statuses=statuses or {})
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
     started = []
 
     async def start_wf(workflow_id, request, subject, info, message_id):
         started.append((workflow_id, subject.get("all_check_runs")))
         return f"run-{len(started)}"
-
-    client = FakeClient(check_runs=check_runs_by_sha or {})
-    integ._client = client  # type: ignore[attr-defined]
-
-    from app.infrastructure.github import integration as integ_mod
-    orig_client_factory = integ._client_factory  # type: ignore[attr-defined]
-    integ._client_factory = lambda cfg, inst: client  # type: ignore[attr-defined]
 
     router = GitHubEventRouter(integ, start_workflow=start_wf)
     return router, started
@@ -592,9 +587,95 @@ async def test_wait_for_all_checks_excludes_carrier_own_check():
     assert len(started) == 1
 
 
+async def test_wait_for_all_checks_excludes_carrier_app_slug_automatically():
+    """Carrier's configured App slug (from integration config) is excluded automatically
+    even when not listed in wait_exclude_checks."""
+    # configured() sets app_slug = "carrier-test"
+    runs = [
+        {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        {"name": "carrier-check", "status": "in_progress", "conclusion": None, "app": {"slug": "carrier-test"}},
+    ]
+    # Rule without explicit wait_exclude_checks (empty list).
+    rule_no_exclude = WAIT_RULE.model_copy(update={"wait_exclude_checks": []})
+    router, started = await _wait_router({"abc123": runs}, rule=rule_no_exclude)
+    out = await router.accept("check_run", "d-1", _check_run())
+    # carrier-test matches the configured app slug → excluded automatically
+    assert out["outcomes"][0]["reason"] is None
+    assert len(started) == 1
+
+
 async def test_wait_for_all_checks_no_checks_skips():
     """No check runs reported for the SHA: conservative skip."""
     router, started = await _wait_router({"abc123": []})
     out = await router.accept("check_run", "d-1", _check_run())
     assert out["outcomes"][0]["reason"] == "no checks reported"
     assert started == []
+
+
+async def test_wait_for_all_checks_api_error_skips_fail_closed():
+    """GitHub API error listing check runs → fail closed (skip, not proceed)."""
+    from app.infrastructure.github.client import GitHubApiError
+
+    async def fail_list_check_runs(repo, sha):
+        raise GitHubApiError("HTTP 503 from GitHub", 503)
+
+    client = FakeClient()
+    client.list_check_runs = fail_list_check_runs  # type: ignore[method-assign]
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    started = []
+
+    async def start_wf(*args):
+        started.append(True)
+        return "run-1"
+
+    router = GitHubEventRouter(integ, start_workflow=start_wf)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "api error listing checks"
+    assert started == []
+
+
+async def test_wait_for_all_checks_commit_status_pending_skips():
+    """Combined commit status is pending → gate blocks even when all check runs done."""
+    all_done = [{"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+    pending_status = {"state": "pending", "total_count": 1, "statuses": [{"state": "pending"}]}
+    router, started = await _wait_router({"abc123": all_done}, statuses={"abc123": pending_status})
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "commit status pending"
+    assert started == []
+
+
+async def test_wait_for_all_checks_skipped_last_finisher_triggers_when_failure_present():
+    """Last completing check is 'skipped' but a failure exists → rule with
+    conclusions=[failure] still triggers (aggregate conclusion check)."""
+    runs = [
+        {"name": "lint", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+        {"name": "optional", "status": "completed", "conclusion": "skipped", "app": {"slug": "github-actions"}},
+    ]
+    # Rule that only matches failure.
+    failure_rule = WAIT_RULE.model_copy(update={"name": "fail-only", "conclusions": ["failure"]})
+    router, started = await _wait_router({"abc123": runs}, rule=failure_rule)
+    # Event is a "skipped" last finisher — without the aggregate check the rule
+    # would not trigger; with it, the "failure" on lint qualifies the aggregate.
+    out = await router.accept("check_run", "d-1", _check_run(conclusion="skipped"))
+    assert out["outcomes"][0]["reason"] is None
+    assert len(started) == 1
+
+
+async def test_pr_head_dedup_fallback_to_claim_when_no_sha():
+    """dedupe: pr_head on a branch event (no pr_number) falls back to claim-based dedup."""
+    no_pr_rule = DEDUP_RULE.model_copy(update={"pull_request": None, "conclusions": ["failure"]})
+    started = []
+
+    async def start_wf(workflow_id, request, subject, info, message_id):
+        started.append(True)
+        return "run-1"
+
+    router, _, _ = await _dedup_router(rule=no_pr_rule, start=start_wf)
+    # Branch-only event: no pr_number, so pr_head_key cannot be built
+    out1 = await router.accept("check_run", "d-1", _check_run(conclusion="failure", prs=(), branch="staging"))
+    assert out1["outcomes"][0]["run_id"] == "run-1"
+    # Same event (same sha "abc123", same branch): claim-based dedup blocks it
+    out2 = await router.accept("check_run", "d-2", _check_run(conclusion="failure", prs=(), branch="staging"))
+    assert out2["outcomes"][0]["reason"] == "duplicate"
+    assert len(started) == 1

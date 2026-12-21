@@ -1302,6 +1302,20 @@ class ApplicationContainer:
 
     # ── GitHub events ────────────────────────────────────────────────────────
 
+    async def _has_pr_head_run(self, graph_id: str, pr_head_key: str) -> bool:
+        """True when a run exists in the DB for *(graph_id, pr_head_key)*.
+
+        Used by the GitHub event router to short-circuit before the expensive
+        enrich + list_check_runs calls when the same (repo, PR, SHA) has
+        already been handled.  Runs that ended in ``failed`` / ``cancelled``
+        / ``rejected`` have their key unset by the repository's ``update``
+        method, so they return False and allow a fresh attempt.
+        """
+        if self.run_repository is None:
+            return False
+        run = await self.run_repository.find_by_pr_head_key(graph_id, pr_head_key)
+        return run is not None
+
     def github_router(self):
         """The GitHub event use case, bound to this container's run starter."""
         from app.application.github_events import GitHubEventRouter
@@ -1314,6 +1328,7 @@ class ApplicationContainer:
                 spawn=self._spawn_background,
                 delivery_window_seconds=int(getattr(self.settings, "github_delivery_dedup_seconds", 259200)),
                 default_dedup_seconds=int(getattr(self.settings, "github_dedup_window_seconds", 3600)),
+                find_pr_head_run=self._has_pr_head_run,
             )
             object.__setattr__(self, "_github_router", router)
         return router

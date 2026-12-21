@@ -38,9 +38,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-# Active (non-final) run statuses: a run in one of these is still doing work.
-ACTIVE_STATUSES = frozenset({"running", "waiting_approval", "waiting_agent", "waiting_quota"})
-
 from app.infrastructure.github.events import GREEN_CONCLUSIONS, ISSUE_EVENTS, ROUTED_EVENTS
 from app.infrastructure.github.update_type import MAJOR, UPDATE_TYPES
 
@@ -191,12 +188,18 @@ def matches(rule: Rule, subject: dict[str, Any]) -> bool:
     is_pr = bool(subject.get("pr_number"))
     is_issue = subject.get("event") in ISSUE_EVENTS
     labels = {str(x).lower() for x in subject.get("labels") or []}
+    # For wait_for_all_checks rules the ``conclusions`` filter applies to the
+    # aggregate (any check's conclusion across all check runs of the commit)
+    # rather than to the triggering check run's conclusion.  Skipping the
+    # per-event filter here ensures that even a "skipped" or "neutral" last
+    # finisher can trigger the gate so the aggregate can be evaluated.
+    effective_conclusions = [] if rule.wait_for_all_checks else rule.conclusions
     checks = (
         (rule.events, lambda: _in(subject["event"], rule.events)),
         (rule.actions, lambda: _in(subject.get("action") or "", rule.actions)),
         (rule.repos, lambda: _glob_any(subject.get("repo") or "", rule.repos)),
         (rule.branches, lambda: _glob_any(subject_branch(subject), rule.branches)),
-        (rule.conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
+        (effective_conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
         (rule.authors, lambda: (is_pr or is_issue) and _in(subject_author(subject), rule.authors)),
         (rule.labels, lambda: any(x.lower() in labels for x in rule.labels)),
         (rule.update_types, lambda: is_pr and _in(subject.get("update_type") or MAJOR, rule.update_types)),

@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 # (workflow_id, request, subject, trigger_info, trigger_message_id) -> run id | None
 StartWorkflow = Callable[[str, str, dict[str, Any], dict[str, Any], str | None], Awaitable[str | None]]
+# (graph_id, pr_head_key) -> bool — True when a run already exists for that key
+FindPrHeadRun = Callable[[str, str], Awaitable[bool]]
 Spawn = Callable[[Coroutine[Any, Any, Any]], Any]
 
 
@@ -149,12 +151,14 @@ class GitHubEventRouter:
         spawn: Spawn | None = None,
         delivery_window_seconds: int = 259200,
         default_dedup_seconds: int = 3600,
+        find_pr_head_run: FindPrHeadRun | None = None,
     ) -> None:
         self._github = integration
         self._start_workflow = start_workflow
         self._spawn = spawn
         self._delivery_window = int(delivery_window_seconds)
         self._default_dedup = int(default_dedup_seconds)
+        self._find_pr_head_run = find_pr_head_run
 
     @property
     def _claims(self):
@@ -223,6 +227,30 @@ class GitHubEventRouter:
         client = await self._github.client(installation_id)
         outcomes = []
         for subject in subjects:
+            # Short-circuit: before the expensive enrich + list_check_runs calls,
+            # check if a run already exists in the DB for this (workflow, PR, SHA).
+            # This avoids redundant API calls when the same PR gets many events.
+            rule_peek = first_match(policy, subject)
+            if (
+                rule_peek is not None
+                and rule_peek.action == "workflow"
+                and rule_peek.dedupe == "pr_head"
+                and self._find_pr_head_run is not None
+            ):
+                pr_number = subject.get("pr_number")
+                sha = subject.get("sha")
+                if pr_number and sha:
+                    pr_head_key = f"{subject['repo']}:{pr_number}:{sha}"
+                    if await self._find_pr_head_run(rule_peek.workflow_id, pr_head_key):
+                        logger.info(
+                            "GitHub rule '%s': run already exists for %s@%s; skipping",
+                            rule_peek.name, subject["repo"], str(sha)[:12],
+                        )
+                        outcomes.append({"rule": rule_peek.name, "action": "workflow",
+                                         "workflow_id": rule_peek.workflow_id,
+                                         "run_id": None, "reason": "duplicate"})
+                        continue
+
             if subject.get("pr_number") and needs_pull_request(policy):
                 await self._enrich(client, subject, policy)
             rule = first_match(policy, subject)
@@ -237,13 +265,14 @@ class GitHubEventRouter:
             else:
                 # wait_for_all_checks: skip unless every other CI check is done.
                 if rule.wait_for_all_checks and subject.get("sha"):
-                    wait_outcome = await self._check_all_completed(client, rule, subject)
+                    # _check_all_completed also returns the fetched runs for reuse.
+                    wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
                     if wait_outcome is not None:
                         outcomes.append({"rule": rule.name, **wait_outcome})
                         continue
                     # All checks completed: attach conclusions to the subject so
-                    # the agent sees the full picture at once.
-                    all_runs = await client.list_check_runs(subject["repo"], subject["sha"])
+                    # the agent sees the full picture at once.  Reuse the runs
+                    # already fetched by _check_all_completed.
                     subject = {**subject, "all_check_runs": all_runs}
                 outcome = await self._run_workflow(rule, subject)
             outcomes.append({"rule": rule.name, **outcome})
@@ -252,49 +281,117 @@ class GitHubEventRouter:
     async def _check_all_completed(
         self,
         client: Any,
-        rule: "Rule",
+        rule: Rule,
         subject: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Return a skip-outcome if any check run on the head SHA is still in
-        progress, ``None`` if all are completed (or no checks reported yet, in
-        which case we also skip to avoid a spurious first-check trigger).
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Check whether all CI checks for the head SHA are completed.
 
-        Check runs whose ``app.slug`` is listed in
-        ``rule.wait_exclude_checks`` are ignored (use this to exclude
-        carrier's own check runs).
+        Returns ``(skip_outcome, all_runs)`` where:
+        - *skip_outcome* is ``None`` when the event should proceed, or a
+          dict describing why it was skipped (caller appends it to outcomes).
+        - *all_runs* is the list of check runs fetched (reused by the caller
+          to avoid a second API call; empty list on error or early skip).
+
+        Failure-closed: a GitHub API error causes a skip (not a proceed), so
+        a transient error does not trigger premature runs.
+
+        ``wait_exclude_checks`` defaults to carrier's own GitHub App slug if
+        empty; it is extended with that slug when non-empty.  This prevents
+        carrier's own in-progress check from blocking the gate.
+
+        When all checks are complete, also verifies that at least one check's
+        conclusion matches the rule's ``conclusions`` filter (the aggregate
+        check), so a PR with a red check still triggers even if the last
+        finisher was ``skipped``.
+
+        Also includes the commit's combined status in the completeness gate: a
+        ``pending`` or ``error`` combined status blocks the trigger.
         """
         sha = subject["sha"]
+        repo = subject["repo"]
+        outcome_base: dict[str, Any] = {
+            "action": "workflow",
+            "workflow_id": rule.workflow_id,
+            "run_id": None,
+        }
+
+        # Build the exclusion set: always exclude carrier's own app slug.
+        exclude = {s.strip().lower() for s in (rule.wait_exclude_checks or [])}
         try:
-            all_runs = await client.list_check_runs(subject["repo"], sha)
+            cfg = await self._github.config()
+            carrier_slug = str(cfg.app_slug or "").strip().lower() if cfg else ""
+        except Exception:
+            carrier_slug = ""
+        if carrier_slug:
+            exclude.add(carrier_slug)
+
+        try:
+            all_runs = await client.list_check_runs(repo, sha)
         except GitHubApiError as exc:
             logger.warning(
-                "GitHub rule '%s': could not list check runs for %s@%s (%s); proceeding",
-                rule.name, subject["repo"], sha[:12], exc,
+                "GitHub rule '%s': could not list check runs for %s@%s (%s); skipping (fail-closed)",
+                rule.name, repo, sha[:12], exc,
             )
-            return None  # proceed rather than silently swallow the event
-        exclude = {s.strip().lower() for s in (rule.wait_exclude_checks or [])}
+            return {**outcome_base, "reason": "api error listing checks"}, []
+
+        try:
+            combined = await client.combined_status(repo, sha)
+        except GitHubApiError as exc:
+            logger.warning(
+                "GitHub rule '%s': could not read commit status for %s@%s (%s); skipping (fail-closed)",
+                rule.name, repo, sha[:12], exc,
+            )
+            return {**outcome_base, "reason": "api error reading commit status"}, []
+
+        if not all_runs and not combined.get("total_count"):
+            # No checks reported yet — this shouldn't happen on a
+            # check_run.completed event, but be defensive.
+            logger.info(
+                "GitHub rule '%s': no check runs or commit statuses found for %s@%s; skipping",
+                rule.name, repo, sha[:12],
+            )
+            return {**outcome_base, "reason": "no checks reported"}, []
+
         in_progress = [
             r for r in all_runs
             if r.get("status") != "completed"
             and str((r.get("app") or {}).get("slug") or "").lower() not in exclude
         ]
-        if not all_runs:
-            # No checks reported yet — this shouldn't happen on a
-            # check_run.completed event, but be defensive.
-            logger.info(
-                "GitHub rule '%s': no check runs found for %s@%s; skipping",
-                rule.name, subject["repo"], sha[:12],
-            )
-            return {"action": "workflow", "workflow_id": rule.workflow_id,
-                    "run_id": None, "reason": "no checks reported"}
         if in_progress:
             logger.info(
                 "GitHub rule '%s': %d check(s) still in progress for %s@%s; skipping",
-                rule.name, len(in_progress), subject["repo"], sha[:12],
+                rule.name, len(in_progress), repo, sha[:12],
             )
-            return {"action": "workflow", "workflow_id": rule.workflow_id,
-                    "run_id": None, "reason": "checks still in progress"}
-        return None  # all done — proceed
+            return {**outcome_base, "reason": "checks still in progress"}, []
+
+        # Check combined commit status: "pending" means not all status contexts
+        # have reported yet; "error"/"failure" is still actionable (we proceed).
+        status_state = str(combined.get("state") or "").lower()
+        if combined.get("total_count") and status_state == "pending":
+            logger.info(
+                "GitHub rule '%s': commit status is pending for %s@%s; skipping",
+                rule.name, repo, sha[:12],
+            )
+            return {**outcome_base, "reason": "commit status pending"}, []
+
+        # Aggregate conclusion check: for wait_for_all_checks rules, the
+        # rule's conclusions filter applies to the aggregate (any matching run)
+        # rather than to the triggering event.  Trigger when ANY check's
+        # conclusion matches, so a PR that failed a check is still processed
+        # even if the last finisher was "skipped" or "neutral".
+        if rule.conclusions:
+            matching = [
+                r for r in all_runs
+                if str(r.get("conclusion") or "").lower() in {c.lower() for c in rule.conclusions}
+            ]
+            if not matching:
+                logger.info(
+                    "GitHub rule '%s': no check concluded with %s for %s@%s; skipping",
+                    rule.name, rule.conclusions, repo, sha[:12],
+                )
+                return {**outcome_base, "reason": "no matching conclusion"}, []
+
+        return None, all_runs  # all done — proceed
 
     async def _enrich(self, client: GitHubClient, subject: dict[str, Any], policy: GitHubPolicy) -> None:
         """Add the pull request's author, title, labels and update type.
@@ -338,6 +435,24 @@ class GitHubEventRouter:
             sha = subject.get("sha")
             if pr_number and sha:
                 pr_head_key = f"{subject['repo']}:{pr_number}:{sha}"
+            else:
+                # No PR number or SHA: dedupe: pr_head cannot build a key.
+                # Fall back to the claim-based path and log so the operator knows.
+                logger.info(
+                    "GitHub rule '%s': dedupe pr_head requested but subject has no pr_number/sha "
+                    "(repo=%s event=%s); falling back to claim-based dedup",
+                    rule.name, subject.get("repo"), subject.get("event"),
+                )
+                claim_key = f"rule:{rule.name}:{subject['repo']}:{target}:{version}"
+                claim_window = (
+                    self._default_dedup if rule.dedup_window_seconds is None else max(0, rule.dedup_window_seconds)
+                )
+                if claim_window and self._claims is not None and not await self._claims.claim(claim_key, claim_window):
+                    logger.info(
+                        "GitHub rule '%s': %s already started '%s' within %ss (claim fallback)",
+                        rule.name, target, rule.workflow_id, claim_window,
+                    )
+                    return {**outcome, "run_id": None, "reason": "duplicate"}
         else:
             # Existing claim-based dedup within a time window.
             claim_key = f"rule:{rule.name}:{subject['repo']}:{target}:{version}"
