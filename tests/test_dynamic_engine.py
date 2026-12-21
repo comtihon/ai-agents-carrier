@@ -288,6 +288,32 @@ async def test_a_failure_only_a_person_can_fix_ends_needs_human_without_retry_or
     assert h.job("code").attempts[0].needs_human is True
 
 
+
+async def test_needs_human_without_step_error_uses_the_agents_delegate_request():
+    # Real run: the coder ended needs_human and put its reason in `delegate`;
+    # the PR comment and Slack said only "no reason given".
+    meta = ScriptedMeta(add(_job("code", "execution", "coder")))
+    blocked = JobOutcome(
+        status="failed",
+        error="the agent needs a person: no reason given",
+        needs_human=True,
+        output={"summary": "jsdom 31 needs Node 22", "delegate": "Bump node:20.19.0 to node:22 in cloudbuild-ci.yaml"},
+    )
+    h = Harness(_cfg(), meta, FakeRunner({"code": [blocked]}))
+    assert await h.advance() == "needs_human"
+    question = h.state.needs_human_question or ""
+    assert "Bump node:20.19.0 to node:22 in cloudbuild-ci.yaml" in question
+    assert "no reason given" not in question
+
+
+async def test_needs_human_without_any_reason_falls_back_to_the_summary():
+    meta = ScriptedMeta(add(_job("code", "execution", "coder")))
+    blocked = JobOutcome(status="failed", error="the agent needs a person: no reason given", needs_human=True,
+                         output={"summary": "CI pins Node 20", "delegate": "none"})
+    h = Harness(_cfg(), meta, FakeRunner({"code": [blocked]}))
+    assert await h.advance() == "needs_human"
+    assert "CI pins Node 20" in (h.state.needs_human_question or "")
+
 # ─── going back in the graph ─────────────────────────────────────────────────
 
 
