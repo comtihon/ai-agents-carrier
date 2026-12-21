@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 import logging
 from typing import Any
 
-from app.application.runtime_pools import DEFAULT_GRACE_S, DEFAULT_MEMBER_WAIT_S, assign_member
+from app.application.runtime_pools import DEFAULT_GRACE_S, DEFAULT_MEMBER_WAIT_S, in_quota_member, assign_member
+from app.infrastructure.orchestration.usage_limits import UsageLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +123,30 @@ async def run_pool_agent(*, agent_def: Any, run_id: str, task_key: str, step: di
             )
         except asyncio.CancelledError:
             raise
+        except UsageLimitError:
+            # The member's account is out of quota (recorded on its runner by
+            # the step). Another member's account may not be: move the run
+            # there instead of parking or failing it on the whole pool.
+            pool = await hub.pool_backend.get(agent_def.pool_id)
+            other = None
+            if pool is not None:
+                other = await in_quota_member(
+                    pool, agent_backend=agent_backend, hub=hub, exclude=tried | {member.agent_id},
+                )
+            if other is None:
+                raise
+            logger.info("[step '%s'] pool member %s is out of quota; moving the run to %s",
+                        step["id"], member.agent_id, other.agent_id)
+            sink.add(f"'{member.agent.name or member.agent_id}' is out of quota; moving to another member of the pool")
+            await sink.flush()
+            failed = member.agent_id
+            tried.add(member.agent_id)
+            if agent_task_repository is not None:
+                try:
+                    await agent_task_repository.update_task(task_key, {"status": "working", "acp": None})
+                except Exception:
+                    logger.debug("could not reset task %s", task_key, exc_info=True)
+            continue
         except Exception as exc:
             if hub.is_online(member.runner.id):
                 raise
