@@ -114,7 +114,8 @@ async def merge_when_green(
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """A workflow's ``github`` step ``operation: merge``: wait until the pull
-    request's head commit is green, then merge it with that SHA pinned.
+    request's head commit is green, then merge it with that SHA pinned. A pull
+    request that is already merged counts as merged (``already_merged``).
 
     The guards of the ``auto_merge`` action apply (allowlisted base branch,
     never ``main`` / ``master``, allowlisted author, open, not a draft,
@@ -129,6 +130,11 @@ async def merge_when_green(
     while True:
         pr = await client.get_pull(repo, number)
         head_sha = str((pr.get("head") or {}).get("sha") or "")
+        if pr.get("merged"):
+            # Already merged: the goal is met. Above all a step re-run after a
+            # restart (the merge happened, the step's completion was not yet
+            # saved) must not report a failure and escalate a merged PR.
+            return {**outcome, "merged": True, "already_merged": True, "sha": head_sha or None}
         refusal = pull_refusal(policy.auto_merge, pr) or ("" if head_sha else "no head commit")
         if refusal:
             return {**outcome, "merged": False, "reason": refusal, "sha": head_sha or None}
