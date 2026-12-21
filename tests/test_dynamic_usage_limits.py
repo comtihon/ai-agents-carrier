@@ -179,14 +179,14 @@ async def test_meta_agent_asking_a_human_in_bypass_gets_one_more_turn():
     llm = ScriptedLLM(ask, ask, plan, {"summary": "done", "actions": [finish()]})
     h = Harness(_cfg(automation="bypass"), LlmMetaAgent(llm), FakeRunner())
     assert await h.advance() == "completed"
-    assert "Never use ask_human" in llm.prompts[0]
+    assert "ask_human" not in llm.prompts[0]  # R3: ask_human must not appear in bypass prompt
     assert "Nobody answers in bypass mode" in llm.prompts[2]
 
     # Still asking after that turn: bypass mode escalates to needs_human
     # (the meta-agent could not produce a valid decision; surface as needs_human
     # so the workflow can post a comment and add a label instead of failing).
     h = Harness(_cfg(automation="bypass"), LlmMetaAgent(ScriptedLLM(ask, ask, ask)), FakeRunner())
-    assert await h.advance() == "completed"
+    assert await h.advance() == "needs_human"  # R5: distinct status, not "completed"
     assert h.state.needs_human is True
     assert h.state.needs_human_question is not None
 

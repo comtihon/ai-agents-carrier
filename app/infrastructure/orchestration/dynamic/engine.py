@@ -53,7 +53,7 @@ from app.infrastructure.orchestration.usage_limits import (
 
 logger = logging.getLogger(__name__)
 
-StepStatus = Literal["run", "gate", "completed", "failed"]
+StepStatus = Literal["run", "gate", "completed", "failed", "needs_human"]
 
 # Situations about a job that stopped and waits: the decision must settle that job.
 _BLOCKING = ("question", "live_question", "needs_help", "failure")
@@ -162,9 +162,9 @@ JobRunner = Callable[[Job, JobAttempt, dict[str, Any], Callable[[str], Awaitable
 # least one of them present; the rest are optional.
 OUTPUT_FIELDS: dict[str, list[str]] = {
     "planning": ["summary", "plan", "delegate"],
-    "execution": ["summary", "branch", "artifacts", "delegate"],
+    "execution": ["summary", "branch", "head_sha", "artifacts", "delegate"],
     "validation": ["verdict", "feedback", "handback_to", "summary"],
-    "integration": ["summary", "branch", "conflicts", "delegate"],
+    "integration": ["summary", "branch", "head_sha", "conflicts", "delegate"],
 }
 
 _INSTRUCTIONS: dict[str, str] = {
@@ -177,9 +177,9 @@ _INSTRUCTIONS: dict[str, str] = {
     "execution": (
         "You are an execution job in a multi-agent workflow. Do the work in your brief and only that: "
         "change only what your `owns` list names; other jobs work on the rest in parallel. "
-        "Return `summary` (what you changed and how you checked it), plus `branch` if you pushed code and "
-        "`artifacts` (paths/URLs of files you produced). If you are blocked on missing information, "
-        "return `delegate` with a precise request."
+        "Return `summary` (what you changed and how you checked it), plus `branch` and `head_sha` "
+        "(the commit SHA you pushed) if you pushed code, and `artifacts` (paths/URLs of files you "
+        "produced). If you are blocked on missing information, return `delegate` with a precise request."
     ),
     "validation": (
         "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the "
@@ -299,7 +299,7 @@ class JobDag:
         return self._step
 
     async def _schedule(self, events: list[Event], resolution: dict[str, Any] | None, stopped: bool) -> StepStatus:
-        if self.state.status in ("completed", "failed"):
+        if self.state.status in ("completed", "failed", "needs_human"):
             return self.state.status  # type: ignore[return-value]
         self._load_live()
         for event in events:
@@ -459,6 +459,28 @@ class JobDag:
         job.limit_since, job.limit_waits = None, 0
         self._quota_done(job)
         self.state.log("attempt_finished", job.id, str((result.output or {}).get("summary", ""))[:300])
+        # R7: track head_sha for execution jobs; detect stale reworks (coder pushed nothing new)
+        if job.category == "execution":
+            new_sha = str((result.output or {}).get("head_sha") or "")
+            if new_sha:
+                self.state.job_head_sha[job.id] = new_sha
+                # After a rewind: if a pending validator already reviewed this sha, the coder
+                # made no new commit → no point re-running the validator; escalate instead.
+                for vj in self.state.jobs:
+                    if (vj.category == "validation"
+                            and vj.status == "pending"
+                            and job.id in vj.depends_on
+                            and new_sha == self.state.validator_last_sha.get(vj.id, "")):
+                        self.state.log(
+                            "stale_sha_detected", job.id,
+                            f"sha={new_sha!r} already reviewed by '{vj.id}'; skipping validator re-run",
+                        )
+                        self._needs_human(
+                            f"Execution job '{job.id}' was asked to rework but pushed sha "
+                            f"{new_sha!r}, which validator '{vj.id}' already reviewed — "
+                            f"the coder pushed no new commit. Human intervention required."
+                        )
+                        return
         if result.unread_messages:
             # The agent finished before it could take what it was told: run it
             # again with the messages (they are in its notes).
@@ -489,60 +511,120 @@ class JobDag:
 
         Deterministic (no meta-agent call): the engine rewinds the execution
         job(s) named in *handback*, or — when empty — the execution jobs the
-        validator depends on. Each validator tracks its review rounds; when the
-        budget is exhausted the step ends with ``needs_human`` instead of failing.
+        validator depends on. When no targets are found the step escalates to
+        ``needs_human`` immediately (no last-resort fallback).
 
-        A "review round" is counted here, not at the meta-agent layer.  The
-        validator itself is reset to pending so it re-runs after the coder.
+        Review rounds are counted per execution target (not per validator); when
+        the budget is exhausted the step ends with ``needs_human`` (bypass) or a
+        failure situation for the meta-agent/human (other modes).
+
+        Sibling validators and other dependents of a rewound target are also
+        cascade-reset (``upstream_changed``) so stale PASSes from a previous
+        head are invalidated.
         """
-        # Find the execution jobs to rewind.
+        # R10: build the set of jobs that must not become targets
+        # (the validator itself + everything that transitively depends on it).
+        forbidden = {validator.id} | {d.id for d in self._dependents(validator.id)}
+
+        # Find the execution jobs to rewind, excluding forbidden ones.
         targets: list[Job] = []
         if handback:
             for jid in handback:
+                if jid in forbidden:
+                    continue  # R10: skip validator itself and its dependents
                 job = self.state.job(jid)
                 if job is not None and job.active:
                     targets.append(job)
         if not targets:
-            # Default: execution jobs this validator depends on (direct deps only).
+            # Default: execution jobs this validator directly depends on.
             for jid in validator.depends_on:
+                if jid in forbidden:
+                    continue
                 job = self.state.job(jid)
                 if job is not None and job.active and job.category == "execution":
                     targets.append(job)
         if not targets:
-            # Last resort: all active execution jobs in the DAG.
-            targets = [j for j in self.state.jobs if j.active and j.category == "execution"]
+            # R7 / R11: no targets found → needs_human instead of a last-resort fallback
+            self.state.log(
+                "handback_no_targets", validator.id,
+                f"verdict-fail but no execution targets found; handback_to={handback!r}",
+            )
+            self._needs_human(
+                f"Validator '{validator.id}' returned verdict:fail but no execution targets "
+                f"were found (handback_to was empty and the validator has no execution "
+                f"dependencies). Last feedback:\n{feedback}"
+            )
+            return
 
-        rounds = self.state.review_rounds.get(validator.id, 0) + 1
+        # R14: count review rounds per execution target (not per validator)
+        target_rounds = {t.id: self.state.review_rounds.get(t.id, 0) + 1 for t in targets}
         budget = self.config.limits.max_review_rounds
-        if rounds > budget:
+        over_budget = [tid for tid, r in target_rounds.items() if r > budget]
+
+        if over_budget:
             question = (
-                f"Validator '{validator.id}' has exhausted {budget} review round(s). "
-                f"Last feedback:\n{feedback}"
+                f"Execution job(s) {over_budget} have exhausted {budget} review round(s) "
+                f"with validator '{validator.id}'. Last feedback:\n{feedback}"
             )
             self.state.log(
                 "review_rounds_exhausted", validator.id,
-                f"rounds={rounds} budget={budget}: escalating to needs_human",
+                f"over_budget={over_budget} budget={budget}: "
+                + ("escalating to needs_human" if self.config.automation == "bypass"
+                   else "raising escalation gate"),
             )
-            self._needs_human(question)
+            # R8: in bypass → needs_human; in other modes → failure situation (meta-agent/human)
+            if self.config.automation == "bypass":
+                self._needs_human(question)
+            else:
+                validator.status = "waiting"
+                self._situation("failure", validator, attempt, {
+                    "error": f"review budget exhausted after {budget} round(s): {feedback}",
+                    "attempts": len(validator.attempts),
+                })
             return
 
-        self.state.review_rounds[validator.id] = rounds
+        # R14: commit the updated round counts
+        for t in targets:
+            self.state.review_rounds[t.id] = target_rounds[t.id]
+
+        rounds_text = ", ".join(f"{tid}={r}" for tid, r in target_rounds.items())
         self.state.log(
             "handback", validator.id,
-            f"round {rounds}/{budget}: routing feedback to {[t.id for t in targets]}",
+            f"rounds [{rounds_text}] budget={budget}: routing feedback to {[t.id for t in targets]}",
         )
 
-        # Rewind each execution target with the validator's feedback.
-        note_text = f"[validator:{validator.id}] round {rounds}/{budget}: {feedback}"
+        # R7: record the sha the validator is reviewing now so stale reworks can be detected
         for target in targets:
+            current_sha = self.state.job_head_sha.get(target.id, "")
+            if current_sha:
+                self.state.validator_last_sha[validator.id] = current_sha
+
+        # Rewind each execution target with the validator's feedback.
+        for target in targets:
+            round_n = target_rounds[target.id]
             self._reset(target, "rewind")
-            target.note(f"validator:{validator.id}", f"round {rounds}/{budget}: {feedback}")
+            target.note(f"validator:{validator.id}", f"round {round_n}/{budget}: {feedback}")
+            # R6: cascade-reset every active dependent of this target (sibling validators,
+            # integrators) so stale PASSes from the previous head are invalidated.
+            for dep in self._dependents(target.id):
+                if dep.id == validator.id:
+                    continue  # the validator is reset separately below
+                if dep.status in ("finished", "failed", "skipped", "waiting", "running"):
+                    self._reset(dep, "upstream_changed")
+                    dep.note(
+                        "system",
+                        f"Upstream job '{target.id}' is being redone "
+                        f"(round {round_n}/{budget}): {feedback[:200]}",
+                    )
 
         # Reset the validator itself so it re-runs after the coders finish.
-        # Give it a note about what it reviewed (aids debugging).
         self._reset(validator, "upstream_changed")
-        validator.note("system", f"Rewound to validate again after coder feedback (round {rounds}/{budget}).")
-        # Update depends_on so validator waits for the rewound targets.
+        validator.note(
+            "system",
+            f"Rewound to validate again after coder feedback "
+            f"(round {max(target_rounds.values())}/{budget}).",
+        )
+        # Ensure the validator waits for all rewound targets.
         validator.depends_on = list(dict.fromkeys(
             [*validator.depends_on, *(t.id for t in targets)]
         ))
@@ -565,7 +647,7 @@ class JobDag:
         self.state.finished = True
         self.state.situations.clear()  # prevent another meta-agent call
         self._stop_all()               # cancel any still-running attempts
-        self.state.log("needs_human", None, question[:500])
+        self.state.log("needs_human", None, question)  # R16: full question (capped by DagEvent at 2000)
 
     # ── usage limits ────────────────────────────────────────────────────────
 
@@ -848,6 +930,9 @@ class JobDag:
             return [str(exc)]
         errors += trial._structure_errors()
         kinds = {a.kind for a in decision.actions}
+        # R9: needs_human must be the only action in a decision
+        if "needs_human" in kinds and len(decision.actions) > 1:
+            errors.append("needs_human: must be the only action in a decision")
         if kinds & {"finish", "fail", "needs_human"}:
             return errors
         settled = {jid for a in decision.actions for jid in ([a.job_id] if a.job_id else []) + list(a.job_ids)}
@@ -915,6 +1000,8 @@ class JobDag:
             self.state.rearrangements += 1
         for action in decision.actions:
             getattr(self, f"_do_{action.kind}")(action, created_by)
+            if action.kind == "needs_human":
+                break  # R9: needs_human is terminal; don't apply any subsequent actions
         if self.state.status == "planning" and self.state.jobs:
             self.state.status = "running"
 
@@ -1155,11 +1242,19 @@ class JobDag:
             dep = self.state.job(dep_id)
             if dep is not None and dep.output is not None:
                 upstream[dep_id] = {"agent": dep.agent_id, "category": dep.category, "title": dep.title, "output": _truncate(dep.output)}
+        instructions = _INSTRUCTIONS[job.category]
+        # R13: when re-doing work after validator feedback, remind the coder to push and report head_sha
+        if job.category == "execution" and attempt.reason == "rewind":
+            instructions = instructions + (
+                "\n\nYou are reworking a previous submission. "
+                "Continue from the branch's current state, address the findings in your feedback, "
+                "push your changes, and report the new commit SHA as `head_sha` in your output."
+            )
         payload: dict[str, Any] = {
             "request": self.request,
             "task": job.prompt,
             "job": {"id": job.id, "category": job.category, "title": job.title, "attempt": attempt.n, "owns": job.owns},
-            "instructions": _INSTRUCTIONS[job.category],
+            "instructions": instructions,
         }
         if upstream:
             payload["upstream"] = upstream
@@ -1205,11 +1300,11 @@ class JobDag:
     # ── the end ─────────────────────────────────────────────────────────────
 
     def _finish_or_fail(self) -> StepStatus:
-        # needs_human: surface the question and end without failing.
+        # R5: needs_human is a distinct terminal status, not "completed".
         if self.state.needs_human:
-            self.state.status = "completed"
+            self.state.status = "needs_human"
             self.state.log("completed", None, "needs_human")
-            return "completed"
+            return "needs_human"
         for job in self.state.jobs:
             if job.status != "pending":
                 continue
@@ -1247,6 +1342,7 @@ def result_of(dag: DynamicRunState) -> dict[str, Any]:
     if dag.needs_human:
         out["needs_human"] = True
         out["needs_human_question"] = dag.needs_human_question or ""
+        out["approved"] = False  # R5: needs_human must not look like success
     return out
 
 

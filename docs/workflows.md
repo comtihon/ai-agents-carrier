@@ -273,7 +273,14 @@ also what keeps the steps from running twice.
 
 The `dependabot-fix` pattern: a workflow claims a pull request with a label
 and its gate skips pull requests carrying it. Without a release, a failed run
-leaves the label forever and the pull request is never processed again:
+leaves the label forever and the pull request is never processed again.
+
+Using a `type: dynamic` step (coder + QA agent) adds deterministic
+coder ⇄ validator loops and a `needs_human` escape hatch: when the coder and
+validator cannot reach agreement autonomously, the step ends with
+`status: needs_human` and `approved: false`, the workflow posts the question as
+a PR comment, adds `carrier-needs-human`, and stops — no second generic comment
+is posted, and `release_claim` still fires to return the PR to the pool:
 
 ```yaml
 id: dependabot-fix
@@ -284,9 +291,25 @@ steps:
     operation: add_labels
     labels: [carrier-fixing]
   - id: fix
-    type: claude-agent
-    agent_id: coder
-    output_mapping: {approved: approved}
+    type: dynamic
+    automation: bypass
+    agent_pool:
+      - {agent_id: coder, categories: [execution]}
+      - {agent_id: tester, categories: [validation]}
+    output_mapping: {approved: approved, needs_human: needs_human, needs_human_question: needs_human_question}
+    routes:
+      - when: needs_human
+        next: post_question            # coder ⇄ validator loop exhausted → ask a human
+    next: release_on_approve
+  - id: post_question                  # only reached when needs_human is true
+    type: github
+    operation: comment
+    text: "carrier needs a human decision on this PR:\n\n{needs_human_question}"
+    next: label_needs_human
+  - id: label_needs_human
+    type: github
+    operation: add_labels
+    labels: [carrier-needs-human]
   - id: release_on_approve             # merge workflows refuse PRs still carrying
     type: github                       # carrier-fixing, even when approved
     operation: remove_labels
@@ -308,7 +331,7 @@ on_finish:
     type: github
     operation: comment
     text: "carrier stopped on this PR ({run_status}): {run_error}"
-    when: run_status != "completed" or not approved
+    when: (run_status != "completed" or not approved) and not needs_human
     ignore_errors: true
 ```
 

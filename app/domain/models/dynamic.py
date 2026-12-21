@@ -377,7 +377,7 @@ class DynamicRunState(BaseModel):
     """Everything a dynamic step knows about its run. Persisted on GraphRun.dynamic[step_id]."""
 
     step_id: str
-    status: Literal["planning", "running", "waiting_approval", "completed", "failed"] = "planning"
+    status: Literal["planning", "running", "waiting_approval", "completed", "failed", "needs_human"] = "planning"
     jobs: list[Job] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
     events: list[DagEvent] = Field(default_factory=list)
@@ -407,6 +407,12 @@ class DynamicRunState(BaseModel):
     # The step output includes this so workflows can route to a "help" step.
     needs_human: bool = False
     needs_human_question: str | None = None
+    # Head SHA each execution job last pushed (job_id → sha).
+    # Used by _handback_or_escalate to detect when a rework produced no new commit.
+    job_head_sha: dict[str, str] = Field(default_factory=dict)
+    # Last head SHA each validator reviewed (validator_id → sha).
+    # Set at handback time; compared to job_head_sha after the coder reruns.
+    validator_last_sha: dict[str, str] = Field(default_factory=dict)
     # Legacy counters (before meta-agent rewinds).
     delegations: int = 0
     expanded: bool = False

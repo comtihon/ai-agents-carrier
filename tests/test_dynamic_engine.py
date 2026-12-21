@@ -751,7 +751,7 @@ async def test_verdict_fail_routes_to_handback_to_and_reruns_coder_and_validator
     assert [c[0] for c in runner.calls] == ["code", "qa", "code", "qa"]
     assert h.job("code").attempts[1].reason == "rewind"
     assert any("needs tests" in n for n in runner.payload("code", 2)["notes"])
-    assert h.state.review_rounds == {"qa": 1}
+    assert h.state.review_rounds == {"code": 1}  # R14: keyed by execution target, not validator
     assert meta.kinds() == [["start"], ["phase_done"]]  # no change_request
 
 
@@ -784,6 +784,8 @@ async def test_verdict_fail_in_failed_attempt_is_not_retried():
     assert runner.ran("qa") == 2
     assert runner.ran("code") == 2
     assert h.job("qa").attempts[0].reason != "retry"  # first attempt was not retried
+    # the coder's second attempt received the validator feedback in its notes
+    assert any("MCP upgrade needed" in n for n in runner.payload("code", 2)["notes"])
 
 
 async def test_review_rounds_loop_limit_leads_to_needs_human_in_bypass():
@@ -794,10 +796,10 @@ async def test_review_rounds_loop_limit_leads_to_needs_human_in_bypass():
     # qa always fails: rounds will be exhausted
     runner = FakeRunner({"qa": [F(verdict="fail", feedback="still wrong")] * 10})
     h = Harness(_cfg(automation="bypass", limits={"max_review_rounds": 2}), meta, runner)
-    assert await h.advance() == "completed"
+    assert await h.advance() == "needs_human"  # R5: distinct status, not "completed"
     assert h.state.needs_human is True
-    assert "qa" in (h.state.needs_human_question or "")
-    assert h.state.review_rounds["qa"] == 2
+    assert "code" in (h.state.needs_human_question or "")  # R14: mentions execution target
+    assert h.state.review_rounds["code"] == 2  # R14: keyed by execution target
     # meta was not consulted about the verdict-fail (deterministic engine)
     assert meta.kinds() == [["start"]]
 
@@ -834,19 +836,166 @@ async def test_bypass_mode_meta_repair_failure_routes_to_needs_human():
     runner = FakeRunner({"code": [F(summary="done")]})
     h = Harness(_cfg(automation="bypass"), meta, runner)
     # start → meta fails → needs_human
-    assert await h.advance() == "completed"
+    assert await h.advance() == "needs_human"  # R5: distinct status
     assert h.state.needs_human is True
     assert "cannot decide" in (h.state.needs_human_question or "")
 
 
 async def test_needs_human_in_result_of():
-    """result_of() exposes needs_human when the state has it set."""
+    """result_of() exposes needs_human, approved=False, and status 'needs_human' when set."""
     from app.infrastructure.orchestration.dynamic.engine import result_of
 
-    state = DynamicRunState(step_id="s", needs_human=True, needs_human_question="why?")
+    # R5: distinct status, approved=False
+    state = DynamicRunState(step_id="s", status="needs_human", needs_human=True, needs_human_question="why?")
     out = result_of(state)
-    assert out["needs_human"] is True and out["needs_human_question"] == "why?"
+    assert out["needs_human"] is True
+    assert out["needs_human_question"] == "why?"
+    assert out["approved"] is False
+    assert out["status"] == "needs_human"
 
     state2 = DynamicRunState(step_id="s")
     out2 = result_of(state2)
     assert "needs_human" not in out2
+    assert "approved" not in out2
+
+
+# ─── new tests for R3, R5, R6, R7, R8, R9, R10, R14 ─────────────────────────
+
+
+def test_no_ask_human_in_bypass_prompt():
+    """In bypass mode, ask_human does not appear anywhere in the meta-agent's prompt."""
+    from app.infrastructure.orchestration.dynamic.meta_agent import MetaView, render_view
+
+    cfg_bypass = _cfg(automation="bypass")
+    view = MetaView(request="test", config=cfg_bypass, roster="", dag=DynamicRunState(step_id="x"), situations=[])
+    prompt = render_view(view)
+    assert "ask_human" not in prompt, "ask_human must not appear in bypass prompt"
+    assert "needs_human" in prompt, "needs_human must appear in bypass prompt"
+
+    cfg_plan = _cfg(automation="plan")
+    view2 = MetaView(request="test", config=cfg_plan, roster="", dag=DynamicRunState(step_id="x"), situations=[])
+    prompt2 = render_view(view2)
+    assert "ask_human" in prompt2, "ask_human must appear in non-bypass prompt"
+    assert "needs_human" not in prompt2, "needs_human must not appear in non-bypass prompt"
+
+
+async def test_sibling_validator_reset_on_handback():
+    """When code is rewound, sibling validators that already passed are also cascade-reset (R6)."""
+    # code, qa and qa2 are planned; qa2 fails → code rewound → qa is also reset (cascade)
+    meta = ScriptedMeta(
+        add(
+            _job("code", "execution", "coder"),
+            _job("qa", "validation", "tester", ["code"]),
+            _job("qa2", "validation", "tester", ["code"]),
+        ),
+        finish(),
+    )
+    runner = FakeRunner({
+        "qa": [F(verdict="pass"), F(verdict="pass")],
+        "qa2": [F(verdict="fail", feedback="needs tests", handback_to=["code"]), F(verdict="pass")],
+    })
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    # With cascade-reset: code ran twice, qa ran twice (reset as sibling), qa2 ran twice
+    assert runner.ran("code") == 2
+    assert runner.ran("qa") == 2   # R6: sibling validator was reset
+    assert runner.ran("qa2") == 2
+
+
+async def test_handback_to_self_is_ignored_fallback_to_deps():
+    """When handback_to includes the validator itself, it is filtered out; engine falls back to deps (R10)."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        finish(),
+    )
+    # qa tries to hand back to itself — should be filtered (R10), fallback to code (dep)
+    runner = FakeRunner({"qa": [
+        F(verdict="fail", feedback="needs tests", handback_to=["qa"]),
+        F(verdict="pass"),
+    ]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    # Fallback to code (the dep) instead of qa itself → code ran twice
+    assert runner.ran("code") == 2
+
+
+async def test_unchanged_head_sha_escalates_to_needs_human():
+    """When the coder reports the same head_sha it reported before rewind, escalate to needs_human (R7)."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+    )
+    runner = FakeRunner({
+        "code": [
+            F(summary="v1", head_sha="abc123"),
+            F(summary="v1-rework", head_sha="abc123"),  # same sha! coder pushed nothing
+        ],
+        "qa": [F(verdict="fail", feedback="still wrong")],
+    })
+    h = Harness(_cfg(automation="bypass"), meta, runner)
+    assert await h.advance() == "needs_human"  # R5: distinct status
+    assert h.state.needs_human is True
+    assert "abc123" in (h.state.needs_human_question or "")
+    # qa should not run a second time (coder didn't push anything new)
+    assert runner.ran("qa") == 1
+
+
+async def test_review_rounds_exhaustion_non_bypass_raises_failure_situation():
+    """In non-bypass mode, review round exhaustion raises a failure situation (not needs_human) (R8)."""
+    # meta-agent is consulted for the failure situation and fails the run
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        {"kind": "fail", "text": "review budget exhausted, cannot proceed"},
+    )
+    runner = FakeRunner({"qa": [F(verdict="fail", feedback="still wrong")] * 5})
+    h = Harness(_cfg(automation="auto", limits={"max_review_rounds": 1}), meta, runner)
+    assert await h.advance() == "failed"
+    assert "review budget exhausted" in (h.state.error or "")
+
+
+def test_needs_human_must_be_only_action():
+    """needs_human must be the only action in a decision; mixed decisions are rejected (R9)."""
+    from app.infrastructure.orchestration.dynamic.engine import JobDag
+    from app.domain.models.dynamic import DynamicRunState
+
+    state = DynamicRunState(step_id="x")
+    cfg = _cfg(automation="bypass")
+
+    class DummyMeta:
+        usage: dict = {}
+
+    dag = JobDag(config=cfg, state=state, meta=DummyMeta(), roster="", request="r", run_id="r1")
+    from app.infrastructure.orchestration.dynamic.meta_agent import MetaDecision, MetaAction
+
+    # needs_human alone: valid
+    d1 = MetaDecision(actions=[MetaAction(kind="needs_human", text="help")])
+    errors = dag.validate(d1, [])
+    assert not any("must be the only" in e for e in errors)
+
+    # needs_human + finish: invalid
+    d2 = MetaDecision(actions=[
+        MetaAction(kind="needs_human", text="help"),
+        MetaAction(kind="finish", text="done"),
+    ])
+    errors2 = dag.validate(d2, [])
+    assert any("must be the only" in e for e in errors2)
+
+
+def test_review_rounds_survive_save_load():
+    """review_rounds (per execution target) round-trip through JSON (R14)."""
+    state = DynamicRunState(step_id="x", review_rounds={"code": 2, "code2": 1})
+    raw = state.model_dump(mode="json")
+    loaded = DynamicRunState.model_validate(raw)
+    assert loaded.review_rounds == {"code": 2, "code2": 1}
+
+
+def test_job_head_sha_and_validator_last_sha_survive_save_load():
+    """head SHA tracking fields round-trip through JSON (R7)."""
+    state = DynamicRunState(
+        step_id="x",
+        job_head_sha={"code": "abc123"},
+        validator_last_sha={"qa": "abc123"},
+    )
+    raw = state.model_dump(mode="json")
+    loaded = DynamicRunState.model_validate(raw)
+    assert loaded.job_head_sha == {"code": "abc123"}
+    assert loaded.validator_last_sha == {"qa": "abc123"}
