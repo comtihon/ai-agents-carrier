@@ -54,7 +54,7 @@ def _make_runner(github: FakeGitHub | None, steps: list[dict] | None = None) -> 
     return runner
 
 
-def _build_trigger_node(github: FakeGitHub | None):
+def _build_trigger_node(github: Any, skip_if_pr_closed: bool = True):
     """Build the coroutine returned by _github_trigger_node."""
     from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner
 
@@ -64,7 +64,9 @@ def _build_trigger_node(github: FakeGitHub | None):
     runner._steps = [{"id": "trigger", "type": "github_trigger"}]  # type: ignore[attr-defined]
     runner.id = "wf-test"  # type: ignore[attr-defined]
     runner._render = lambda tmpl, state: tmpl  # type: ignore[attr-defined]
-    return runner._github_trigger_node({"id": "trigger", "type": "github_trigger"})
+    return runner._github_trigger_node(
+        {"id": "trigger", "type": "github_trigger", "skip_if_pr_closed": skip_if_pr_closed}
+    )
 
 
 async def test_trigger_open_pr_passes_through():
@@ -206,6 +208,10 @@ async def test_quota_resume_proceeds_for_open_pr():
         run_repository = _run_repo2
         settings = MagicMock(base_url=None)
         live_runners: dict = {}
+        from app.core.container import ApplicationContainer as _AC
+        _pr_closed_reason = _AC._pr_closed_reason
+        _pr_guard_opted_out = _AC._pr_guard_opted_out
+        _trigger_pr = staticmethod(_AC._trigger_pr)
 
         def runner_for_run(self, r):
             return None  # simulates missing runner → failed path
@@ -454,6 +460,9 @@ async def test_cancel_if_pr_closed_calls_teardown_for_waiting_agent():
     class _Container:
         github = _github
         run_repository = _run_repo
+        _pr_closed_reason = ApplicationContainer._pr_closed_reason
+        _pr_guard_opted_out = ApplicationContainer._pr_guard_opted_out
+        _trigger_pr = staticmethod(ApplicationContainer._trigger_pr)
 
     run = GraphRun(id="r-wa", graph_id="wf", status="waiting_agent")
     run.state = {"trigger_payload": {"repo": "acme/api", "pr_number": "7", "installation_id": "42"}}
@@ -505,6 +514,11 @@ class RecordingGitHub:
 
         return _Client()
 
+
+_OPT_OUT_DEFINITION = {
+    "id": "wf",
+    "steps": [{"id": "trigger", "type": "github_trigger", "skip_if_pr_closed": False}],
+}
 
 _DEFINITION = {
     "id": "wf",
@@ -611,6 +625,108 @@ async def test_quota_resume_persist_failure_reverts_to_waiting_quota():
     assert run.status == "waiting_quota"
     assert "_pr_closed_cancel" not in run.state
     assert github.removed == []
+
+
+async def _resume_with(
+    state_patch: dict, trigger_patch: dict | None = None, definition: dict | None = None
+):
+    github = RecordingGitHub(_pull(state="closed", merged=True))
+    c = _container(github)
+    run = _run(definition=definition)
+    run.state = {**run.state, **state_patch}
+    run.state["trigger_payload"] = {**run.state["trigger_payload"], **(trigger_patch or {})}
+    c.run_repository.claim_quota_resume = AsyncMock(return_value=run)
+    runner = MagicMock()
+    runner.run_in_background = MagicMock()
+    c.runner_for_run = lambda r: runner  # type: ignore[method-assign]
+    c._spawn_background = lambda coro: coro.close()  # type: ignore[method-assign]
+    with patch(
+        "app.infrastructure.orchestration.yaml_graph._pr_closed_teardown", new_callable=AsyncMock
+    ):
+        try:
+            await c._resume_quota_run("r1")
+        except Exception:  # resume of a MagicMock runner may blow up; only status matters
+            pass
+    return run
+
+
+async def test_quota_resume_closed_event_run_not_cancelled():
+    run = await _resume_with({}, {"action": "closed"})
+    assert run.status != "cancelled"
+    assert "_pr_closed_cancel" not in run.state
+
+
+async def test_quota_resume_opted_out_run_not_cancelled():
+    run = await _resume_with({}, definition=_OPT_OUT_DEFINITION)
+    assert run.status != "cancelled"
+    assert "_pr_closed_cancel" not in run.state
+
+
+async def test_quota_resume_default_run_still_cancelled():
+    run = await _resume_with({}, {"action": "opened"})
+    assert run.status == "cancelled"
+
+
+async def test_cancel_if_pr_closed_honours_opt_out():
+    c = _container(RecordingGitHub(_pull(state="closed", merged=True)))
+    run = _run("waiting_agent")
+    run.workflow_definition = _OPT_OUT_DEFINITION
+    assert await c._cancel_if_pr_closed(run, None) is False
+    assert run.status == "waiting_agent"
+
+
+async def _park_then_resume(definition: dict, opted_out: bool):
+    """trigger node -> quota park through stream_graph_to_pause -> quota resume."""
+    from app.infrastructure.orchestration import yaml_graph
+    from app.infrastructure.orchestration.usage_limits import QuotaParked
+
+    github = RecordingGitHub(_pull(state="open", merged=False))  # open at trigger time
+    trigger = _build_trigger_node(github, skip_if_pr_closed=not opted_out)
+    run = _run("running", definition=definition)
+    payload = run.state["trigger_payload"]
+
+    class _Graph:
+        async def astream(self, *a, **k):
+            out = await trigger({"trigger_payload": payload})
+            yield {"trigger": out}
+            raise QuotaParked("k", "agent", "quota")
+
+        async def aget_state(self, config):
+            return MagicMock(values={}, next=(), tasks=[])
+
+    runner = MagicMock()
+    runner.graph = _Graph()
+    runner.steps = definition["steps"]
+    run_repo = AsyncMock()
+    await yaml_graph.stream_graph_to_pause(runner, run, run_repo, {"trigger_payload": payload}, None)
+    assert run.status == "waiting_quota"
+
+    github.pr = _pull(state="closed", merged=True)  # merged while parked
+    c = _container(github)
+    c.run_repository.claim_quota_resume = AsyncMock(return_value=run)
+    resume_runner = MagicMock()
+    resume_runner.run_in_background = MagicMock()
+    c.runner_for_run = lambda r: resume_runner  # type: ignore[method-assign]
+    c._spawn_background = lambda coro: coro.close()  # type: ignore[method-assign]
+    with patch(
+        "app.infrastructure.orchestration.yaml_graph._pr_closed_teardown", new_callable=AsyncMock
+    ):
+        try:
+            await c._resume_quota_run("r1")
+        except Exception:
+            pass
+    return run
+
+
+async def test_opted_out_run_survives_pause_and_quota_resume():
+    run = await _park_then_resume(_OPT_OUT_DEFINITION, opted_out=True)
+    assert run.status != "cancelled"
+    assert "_pr_closed_cancel" not in run.state
+
+
+async def test_default_run_still_cancelled_after_pause_and_quota_resume():
+    run = await _park_then_resume(_DEFINITION, opted_out=False)
+    assert run.status == "cancelled"
 
 
 # ─── runner-less teardown / recovery ─────────────────────────────────────────

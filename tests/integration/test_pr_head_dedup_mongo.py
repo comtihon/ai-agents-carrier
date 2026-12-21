@@ -133,6 +133,20 @@ async def test_script_prefers_running_and_never_flips_running(env):
     assert report["running_untouched"] == ["run-old"]
 
 
+async def test_script_never_cancels_waiting_agent_or_approval(env):
+    repo, db = env
+    script = _load_script()
+    await _seed(repo, db, "agent", "d", "waiting_agent", 20)
+    await _seed(repo, db, "approval", "d", "waiting_approval", 15)
+    await _seed(repo, db, "wait-new", "d", "waiting_quota", 1)
+    report = await script.process(db, apply=True)
+    runs = {d["_id"]: d async for d in db["graph_runs"].find({})}
+    assert runs["agent"]["status"] == "waiting_agent"
+    assert runs["approval"]["status"] == "waiting_approval"
+    assert runs["wait-new"]["status"] == "cancelled"
+    assert report["running_untouched"] == ["approval"]
+
+
 async def test_script_key_conflict_keeps_holder(env):
     repo, db = env
     script = _load_script()
@@ -144,3 +158,25 @@ async def test_script_key_conflict_keeps_holder(env):
     runs = {d["_id"]: d async for d in db["graph_runs"].find({})}
     assert runs["holder"]["status"] == "waiting_quota"
     assert runs["newer"]["status"] == "cancelled"
+
+
+async def test_script_key_conflict_never_cancels_protected_keep(env):
+    repo, db = env
+    script = _load_script()
+    key = pr_head_key("acme/api", "7", "e" * 40)
+    # The key is held by a terminal run outside the group, so the whole group
+    # would be cancelled, including the kept waiting_approval run.
+    await repo.create(_run("holder", key, status="completed"))
+    await _seed(repo, db, "older", "e", "waiting_quota", 10)
+    await _seed(repo, db, "approval", "e", "waiting_approval", 1)
+    await _seed(repo, db, "child", "e", "waiting_quota", 1)
+    await db["graph_runs"].update_one({"_id": "child"}, {"$set": {"parent_run_id": "approval", "user_request": "x"}})
+    await db["quota_locks"].insert_one({"_id": "lock", "queue": [{"run_id": "approval"}, {"run_id": "older"}]})
+    report = await script.process(db, apply=True)
+    runs = {d["_id"]: d async for d in db["graph_runs"].find({})}
+    assert runs["approval"]["status"] == "waiting_approval"
+    assert runs["child"]["status"] == "waiting_quota"
+    assert runs["older"]["status"] == "cancelled"
+    assert "approval" not in report["cancelled"] and "child" not in report["cancelled"]
+    lock = await db["quota_locks"].find_one({"_id": "lock"})
+    assert [e["run_id"] for e in lock["queue"]] == ["approval"]
