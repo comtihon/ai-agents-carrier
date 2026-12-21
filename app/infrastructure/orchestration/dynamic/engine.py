@@ -382,6 +382,17 @@ class JobDag:
                 self._live[job.id] = (attempt.n, event.child_run_id)
             return
         if attempt.status != "running":
+            if (
+                not isinstance(event, LostAttempt)
+                and job.status == "running"
+                and job.last is attempt
+                and attempt.status in ("finished", "failed", "needs_input")
+            ):
+                # The result was mirrored onto the attempt (record_attempt)
+                # but the process stopped before the job was settled. Settle
+                # it now; dropping it would leave a running job with no live
+                # task, and wait() would adopt the same result forever.
+                self._record(job, attempt, event)
             return  # already settled (stopped, or reported twice)
         # Cancelled from outside (shutdown, the workflow task stopped): not the
         # agent's failure, so it costs no retry. Stops decided here never get
