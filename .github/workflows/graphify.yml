@@ -22,7 +22,9 @@ on:
   push:
     branches: [staging]
   pull_request:
-    paths: [.github/workflows/graphify.yml]
+    paths:
+      - .github/workflows/graphify.yml
+      - .github/workflows/graphify-clean.yml
   workflow_dispatch:
     inputs:
       mode:
@@ -42,7 +44,8 @@ permissions:
 
 concurrency:
   # Appends build on each other: queue them instead of cancelling.
-  group: graphify-${{ github.ref }}
+  # Include the mode so a queued clean is not silently cancelled by a push-append.
+  group: graphify-${{ inputs.mode || 'append' }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -69,6 +72,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           mode="${INPUT_MODE:-append}"
+          if [[ "$mode" != "append" && "$mode" != "clean" ]]; then
+            echo "::error::mode must be 'append' or 'clean', got '$mode'"
+            exit 1
+          fi
           version="$(python3 - <<'PY'
           import json, pathlib, re, tomllib
 
