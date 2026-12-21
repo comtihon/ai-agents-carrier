@@ -1393,12 +1393,22 @@ class ApplicationContainer:
         enrich + list_check_runs calls when the same (repo, PR, SHA) has
         already been handled.  The key is permanent: it stays set on terminal runs
         (``failed`` / ``cancelled`` / ``rejected`` too), so this stays True and
-        only a new head SHA gets a new run.
+        only a new head SHA gets a new run. Also True while another run of the
+        workflow for the same pull request (any head) has not finished.
         """
         if self.run_repository is None:
             return False
         run = await self.run_repository.find_by_pr_head_key(graph_id, pr_head_key)
-        return run is not None
+        if run is not None:
+            return True
+        # One run per pull request at a time: a run that pushes to its PR (an
+        # autodev coder) must not start a second run on the head it created.
+        # The new head gets its own run once this one has ended.
+        repo, _, rest = pr_head_key.rpartition(":")[0].rpartition(":")
+        find_active = getattr(self.run_repository, "find_active_for_pr", None)
+        if not repo or find_active is None:
+            return False
+        return await find_active(graph_id, repo, rest) is not None
 
     def github_router(self):
         """The GitHub event use case, bound to this container's run starter."""
