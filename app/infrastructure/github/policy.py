@@ -228,6 +228,17 @@ def matches(rule: Rule, subject: dict[str, Any]) -> bool:
     return all(test() for values, test in checks if values)
 
 
+def could_match(rule: Rule, subject: dict[str, Any]) -> bool:
+    """Whether *rule* may match *subject* once its pull request details are fetched.
+
+    Only the filters a listed pull request cannot answer yet (``update_types``,
+    ``conclusions``) are left out; repo, branch, author, labels and the rest
+    apply as in :func:`matches`. ``False`` means the rule cannot match, so the
+    pull request needs no API call on its behalf.
+    """
+    return matches(rule.model_copy(update={"update_types": [], "conclusions": []}), subject)
+
+
 def first_match(policy: GitHubPolicy, subject: dict[str, Any]) -> Rule | None:
     return next((r for r in policy.rules if matches(r, subject)), None)
 

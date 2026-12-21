@@ -950,6 +950,50 @@ async def test_sweeper_cap_and_rotation_reach_every_pr():
     assert sorted(started) == [1, 2, 3, 4, 5]
 
 
+async def test_sweeper_spends_no_gate_calls_on_prs_no_rule_can_match():
+    """An App installed on every repository of an organisation lists many pull
+    requests the rules are not about. They must not use up the gate budget:
+    in prod 232 open PRs across the org starved the 19 in the rule's repos."""
+    done = [{"name": "t", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+    prs = {("acme/other", i): pull(i, sha=f"other{i}", author="dependabot[bot]") for i in range(1, 6)}
+    prs[("acme/api", 7)] = pull(7, sha="target", author="dependabot[bot]")
+    checks = {f"other{i}": list(done) for i in range(1, 6)}
+    checks["target"] = list(done)
+    client = FakeClient(prs=prs, check_runs=checks)
+    integ, _, _ = await configured(client=client)
+    await integ.installations.upsert(_SWEEP_INST_ID, {
+        "account": "acme", "repository_selection": "all", "suspended": False,
+        "repositories": ["acme/other", "acme/api"],
+    })
+    rule = WAIT_RULE.model_copy(update={"repos": ["acme/api"], "authors": ["dependabot[bot]"]})
+    await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
+    started = []
+
+    async def start(workflow_id, request, subject, info, message_id):
+        started.append((subject["repo"], subject["pr_number"]))
+        return "run-1"
+
+    async def find(graph_id, key):
+        return False
+
+    router = GitHubEventRouter(integ, start_workflow=start, find_pr_head_run=find)
+    summary = await router.sweep_wait_for_all_checks(max_gate_evaluations=2)
+    assert started == [("acme/api", 7)], summary
+    assert "skipped_unmatched=5" in summary and "rate_limited" not in summary
+
+
+def test_could_match_leaves_out_only_what_a_listed_pr_cannot_answer():
+    from app.infrastructure.github.policy import could_match
+
+    rule = WAIT_RULE.model_copy(update={"repos": ["acme/api"], "update_types": ["major"], "labels": ["dependencies"]})
+    listed = {"repo": "acme/api", "pr_number": 7, "event": "check_run", "action": "completed",
+              "base_branch": "staging", "pr_author": "dependabot[bot]", "labels": ["dependencies"]}
+    assert could_match(rule, listed)  # update type unknown until fetched
+    assert not could_match(rule, {**listed, "repo": "acme/other"})
+    assert not could_match(rule, {**listed, "labels": []})
+    assert not could_match(rule.model_copy(update={"branches": ["main"]}), listed)
+
+
 async def test_sweeper_skips_suspended_installation():
     router, started = await _multi_pr_sweeper(2, suspended=True)
     await router.sweep_wait_for_all_checks()
