@@ -25,6 +25,7 @@ import logging
 import re
 import secrets
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -61,6 +62,60 @@ CONTINUE_PROMPT = (
     "You were interrupted by a usage limit before you finished. Continue the task from where "
     "you stopped; do not redo work that is already done."
 )
+
+# Where a step that stopped on its account's usage limit leaves what the next
+# attempt needs to go on (run.state key + step id): the ACP session, the
+# working directory and the workspace archive's run, and the agent's last plan.
+QUOTA_CHECKPOINT_PREFIX = "_quota_checkpoint_"
+# How many progress lines (agent messages, tool calls) the checkpoint keeps.
+CHECKPOINT_RECENT_LINES = 40
+
+
+def quota_checkpoint_key(step_id: str) -> str:
+    """The run.state key of *step_id*'s quota checkpoint."""
+    return f"{QUOTA_CHECKPOINT_PREFIX}{step_id}"
+
+
+def resume_note(checkpoint: dict[str, Any]) -> str:
+    """What a new session is told when its predecessor's session cannot be reloaded.
+
+    The files are already in the working directory (kept on the machine or
+    restored from the workspace archive); the plan and the last progress lines
+    are all that is left of the conversation.
+    """
+    parts = [
+        "## Resumed after a usage limit",
+        "An earlier attempt at this task stopped when the agent's account ran out of quota. "
+        "Its working directory is your current directory: inspect it (e.g. `git status`, "
+        "`git log`, notes or logs it left) and continue from there. Do not redo work that is "
+        "already done or already pushed.",
+    ]
+    plan = str(checkpoint.get("plan") or "").strip()
+    if plan:
+        parts += ["### Its plan when it stopped", plan]
+    recent = [str(line) for line in checkpoint.get("recent") or [] if line]
+    if recent:
+        parts += ["### Its last steps (oldest first)", "\n".join(f"- {line[:500]}" for line in recent)]
+    return "\n\n".join(parts)
+
+
+def usable_checkpoint(
+    checkpoint: dict[str, Any] | None, agent_id: str, runner_id: str | None, acp_agent: str | None,
+) -> dict[str, Any] | None:
+    """What of *checkpoint* this attempt can use; None when nothing.
+
+    A checkpoint of another agent is ignored. The session and the directory
+    belong to the machine (and ACP agent) that ran the earlier attempt: on
+    another one only the plan, the progress and the workspace archive's run
+    are kept.
+    """
+    if not isinstance(checkpoint, dict) or checkpoint.get("agent_id") not in (None, agent_id):
+        return None
+    usable = dict(checkpoint)
+    if usable.get("runner_id") != runner_id or usable.get("acp_agent") != acp_agent:
+        usable.pop("session_id", None)
+        usable.pop("cwd", None)
+    return usable
 
 
 # ─── translation ─────────────────────────────────────────────────────────────
@@ -194,6 +249,9 @@ class _ProgressSink:
         self.context_usage: dict[str, Any] | None = None
         # The last `_claude/rateLimit` meta (status, resetsAt, …) of the turn.
         self.rate_limit: dict[str, Any] | None = None
+        # The last progress lines and plan, for a quota checkpoint.
+        self.recent: deque[str] = deque(maxlen=CHECKPOINT_RECENT_LINES)
+        self.last_plan: str | None = None
         self._last_flush = 0.0
         self._lock = asyncio.Lock()
 
@@ -201,6 +259,9 @@ class _ProgressSink:
         line = line.strip()
         if line:
             self.pending.append(line[:4000])
+            self.recent.append(line[:1000])
+            if line.startswith("plan:"):
+                self.last_plan = line[len("plan:"):].strip()[:4000]
 
     async def maybe_flush(self, force: bool = False) -> None:
         if not force and time.monotonic() - self._last_flush < PROGRESS_FLUSH_S:
@@ -283,14 +344,22 @@ async def run_acp_agent(
     agent_backend: Any = None,
     workflow_id: str | None = None,
     concurrency_backend: Any = None,
+    resume_checkpoint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one agent step over ACP; returns the raw output for _finalize_agent_output.
 
     The agent runs in a pod (``runtime.spawn``) or, with ``default_runtime:
     "runner"``, on a machine connected with acp-web-proxy, which dials carrier
-    (app.application.runners). When the agent runs out of quota the step is
-    parked until the limit resets and then continues in the same session
-    (``session/load`` on a new connection when the old one is gone).
+    (app.application.runners). A transient limit (overloaded, rate limited) is
+    waited out in the session. When the account runs out of quota the step
+    ends with a ``UsageLimitError`` and leaves a checkpoint in run.state
+    (``quota_checkpoint_key``): its session, working directory and plan.
+
+    *resume_checkpoint*: such a checkpoint of an earlier attempt. The step
+    then works in that attempt's directory (the files are still on the
+    machine, or restored from the workspace archive) and reloads its session
+    with ``session/load``; an agent that cannot reload it starts a new session
+    told what the earlier attempt did (``resume_note``).
 
     With a concurrency limit on the agent's runtime (app.application.concurrency)
     the step first waits for a slot, holds it while the agent works, and gives
@@ -442,6 +511,7 @@ async def run_acp_agent(
                 "(it was disconnected in carrier); connect the machine again or pick another agent"
             )
     runner_agent = agent_def.acp_agent or (runner.default_agent if runner else None)
+    checkpoint = usable_checkpoint(resume_checkpoint, agent_def.id, runner.id if runner else None, runner_agent)
     runner_wait_s = float(agent_input.get("runner_wait_s") or getattr(settings, "acp_runner_wait_s", 600))
     cwd: str | None = None
     agent_tz = runner.tz if runner else None
@@ -540,7 +610,14 @@ async def run_acp_agent(
                 # The machine reports its workspace when it connects.
                 runner = await hub.backend.get_runner(runner.id) or runner
             cwd = _session_cwd(agent_def, runner, run_id)
-            if runner is not None and not (agent_def.agent_input or {}).get("acp_cwd"):
+            reused = checkpoint is not None and bool(checkpoint.get("cwd"))
+            if reused:
+                # The earlier attempt's directory: its files are still there. It
+                # stays recorded under that attempt's run only, so cleaning up
+                # this one (a restart closes an in-flight attempt) cannot delete
+                # it; the machine's workspace autoclean removes it in the end.
+                cwd = str(checkpoint["cwd"])
+            if runner is not None and not reused and not (agent_def.agent_input or {}).get("acp_cwd"):
                 # Record the directory so runner_workspaces can remove it when the run ends.
                 # A configured acp_cwd is the user's own directory and is never recorded.
                 _add_ws = getattr(sink.repo, "add_runner_workspace", None)
@@ -631,12 +708,34 @@ async def run_acp_agent(
             "prompt": [{"type": "text", "text": text}],
         }, req_id=prompt_id))
 
+    async def save_checkpoint(now: datetime) -> None:
+        """Leave what the next attempt needs to go on where this one stopped."""
+        earlier = resume_checkpoint if isinstance(resume_checkpoint, dict) else {}
+        record: dict[str, Any] = {
+            "agent_id": agent_def.id,
+            "task_key": task_key,
+            "runner_id": runner.id if runner else None,
+            "acp_agent": runner_agent,
+            "session_id": session_id,
+            "cwd": cwd,
+            # The run whose id names the workspace archive: the first attempt's,
+            # so every attempt restores and uploads the same one.
+            "workspace_run_id": earlier.get("workspace_run_id") or run_id,
+            "workspace_uri": workspace_uri,
+            "plan": sink.last_plan or earlier.get("plan"),
+            "recent": list(sink.recent),
+            "limited_at": _iso(now),
+        }
+        await sink.set_state(quota_checkpoint_key(step_id), record)
+
     async def give_up_quota(limit: LimitInfo, exc: BaseException | None = None) -> NoReturn:
         """The agent's account is out of quota: end the step with a classified ``UsageLimitError``.
 
         The workflow's quota queue decides what happens next (fail, or park the
-        run until the reset). The session is not kept: a resumed step starts a
-        new one, told that it was resumed.
+        run until the reset). What the next attempt needs to go on is left in
+        run.state (``quota_checkpoint_key``); the workspace itself was uploaded
+        by the proxy when the failed turn ended (an ``s3`` addon), and on a
+        runner its directory is kept on the machine.
         """
         from app.infrastructure.orchestration import usage_limits as ul
 
@@ -654,8 +753,10 @@ async def run_acp_agent(
         sink.add(f"⏸ {_limit_words(limit.kind)}" + (f": {limit.message}" if limit.message else ""))
         await sink.flush()
         if agent_task_repository is not None:
-            # Not re-attachable: the next attempt starts a new session.
+            # Not re-attachable as a running turn: the next attempt reloads the
+            # session from the checkpoint instead.
             await agent_task_repository.update_task(task_key, {"status": "limited", "acp": None})
+        await save_checkpoint(now)
         logger.info("[step '%s'] agent '%s' out of quota (%s): %s", step_id, agent_def.id, limit.kind, limit.message)
         raise ul.UsageLimitError(ul.UsageLimit(
             kind=kind, message=limit.message, resets_at=limit.resets_at, resume_at=resume_at, source=source,
@@ -711,6 +812,48 @@ async def run_acp_agent(
         await apply_session_mode()
         # A reloaded session is mid-task: a refused option must not end it.
         await apply_config_options(strict=False)
+
+    async def reload_checkpoint_session(meta: dict[str, Any]) -> bool:
+        """Load the checkpoint's session on ``conn``; False when the agent cannot.
+
+        The load carries this attempt's ``_meta`` (fresh grants: the earlier
+        attempt's were revoked when it ended). A failed load leaves ``conn``
+        usable for a new session.
+        """
+        nonlocal conn, session_id, loading
+        assert conn is not None and checkpoint is not None
+        old = str(checkpoint["session_id"])
+        if not caps.get("loadSession"):
+            sink.add("the agent cannot reload its earlier session (no loadSession); starting a new one")
+            return False
+        loading = True
+        try:
+            await conn.request("session/load", {
+                "sessionId": old,
+                "cwd": await session_cwd(),
+                "mcpServers": session_mcp_servers(),
+                "_meta": meta,
+            }, timeout=900)
+        except AcpMethodError as exc:
+            logger.info("[step '%s'] agent '%s' could not reload session %s: %s", step_id, agent_def.id, old, exc)
+            sink.add(f"earlier session could not be reloaded ({exc}); starting a new one")
+            return False
+        except Exception as exc:  # noqa: BLE001 — a hung or dropped load must not fail the step
+            # The connection may be out of step (a timed-out load, a drop):
+            # a new session goes on a fresh one.
+            logger.warning("[step '%s'] agent '%s': reloading session %s failed: %s", step_id, agent_def.id, old, exc)
+            sink.add(f"earlier session could not be reloaded ({type(exc).__name__}); starting a new one")
+            loading = False
+            await conn.close()
+            conn = await open_connection()
+            return False
+        finally:
+            loading = False
+        session_id = old
+        await apply_session_mode()
+        await apply_config_options(strict=False)
+        sink.add(f"▶ resumed the session that stopped on the usage limit ({old})")
+        return True
 
     async def apply_config_options(*, strict: bool) -> None:
         """Set the agent's configured session options (agent_input.acp_config_options).
@@ -821,24 +964,34 @@ async def run_acp_agent(
                 meta["systemPrompt"] = {"type": "preset", "preset": "claude_code", "append": agent_config["system_prompt"]}
             if cc_options:
                 meta["claudeCode"] = {"options": cc_options}
-            new = await conn.request("session/new", {
-                "cwd": await session_cwd(),
-                "mcpServers": session_mcp_servers(),
-                "_meta": meta,
-            }, timeout=900)
-            session_id = new["sessionId"]
-            await apply_session_mode()
-            await apply_config_options(strict=True)
+            reloaded = False
+            if checkpoint is not None and checkpoint.get("session_id"):
+                # Go on in the earlier attempt's session: it knows what it did.
+                reloaded = await reload_checkpoint_session(meta)
+            if not reloaded:
+                new = await conn.request("session/new", {
+                    "cwd": await session_cwd(),
+                    "mcpServers": session_mcp_servers(),
+                    "_meta": meta,
+                }, timeout=900)
+                session_id = new["sessionId"]
+                await apply_session_mode()
+                await apply_config_options(strict=True)
             if agent_task_repository is not None:
                 await agent_task_repository.save_task({
                     "_id": task_key, "run_id": run_id, "step_id": step_id, "status": "working",
                     "input": input_data, "outputs": [],
                 })
-            first = build_prompt_text(input_data)
-            if prompt_carries_system and agent_config.get("system_prompt"):
-                # For adapters that ignore _meta.systemPrompt: the role travels with the task.
-                first = f"## Your instructions\n{agent_config['system_prompt']}\n\n## Your task\n{first}"
-            await send_prompt(first)
+            if reloaded:
+                await send_prompt(CONTINUE_PROMPT)
+            else:
+                first = build_prompt_text(input_data)
+                if prompt_carries_system and agent_config.get("system_prompt"):
+                    # For adapters that ignore _meta.systemPrompt: the role travels with the task.
+                    first = f"## Your instructions\n{agent_config['system_prompt']}\n\n## Your task\n{first}"
+                if checkpoint is not None:
+                    first = f"{first}\n\n{resume_note(checkpoint)}"
+                await send_prompt(first)
 
         while True:
             assert prompt_future is not None
@@ -910,6 +1063,9 @@ async def run_acp_agent(
             raise RuntimeError(f"[step '{step_id}'] agent turn was cancelled")
         if agent_task_repository is not None:
             await agent_task_repository.update_task(task_key, {"status": "finished"})
+        if resume_checkpoint is not None:
+            # Done: a later visit of this step must not take it for an interrupted one.
+            await sink.set_state(quota_checkpoint_key(step_id), None)
 
         raw: dict[str, Any] = {"result": final_text or "(no output)"}
         if meta_out.get("usage"):

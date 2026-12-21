@@ -33,7 +33,7 @@ from app.infrastructure.persistence.agent_backend import AgentDefinitionBackend
 from app.infrastructure.persistence.mongo import MongoGraphRunRepository
 from app.infrastructure.persistence.runner_backend import InMemoryRunnerBackend
 from app.infrastructure.tools.mcp_client import McpToolsProvider
-from app.steps.acp_executor import CONTINUE_PROMPT, run_acp_agent
+from app.steps.acp_executor import CONTINUE_PROMPT, quota_checkpoint_key, run_acp_agent, usable_checkpoint
 
 
 class MemoryAgents(AgentDefinitionBackend):
@@ -260,6 +260,8 @@ class FakeRunner:
         self.forget_after_limit = False
         self.responses: dict[str, asyncio.Future] = {}  # our own requests to carrier (_carrier/ask)
         self.refuse_config_on_load = False
+        self.load_session = True  # the agent's loadSession capability
+        self.refuse_load = False  # session/load answers an error
         self.upload_result: dict = {"event": "uploaded", "bytes": 10}
         # Answer to _proxy/remove_workspace; None: an older proxy without the method.
         self.remove_result: dict | None = {"removed": True}
@@ -342,10 +344,13 @@ class FakeRunner:
             await reply({"connection_id": cid, "agent": p.get("agent"),
                          **({"workspace": {"dir": ws["dir"], "restore": "restored"}} if ws else {})})
         elif m == "initialize":
-            await reply({"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True}}})
+            await reply({"protocolVersion": 1, "agentCapabilities": {"loadSession": self.load_session, "mcpCapabilities": {"http": True}}})
         elif m == "session/new":
             await reply({"sessionId": "s1"})
         elif m == "session/load":
+            if self.refuse_load:
+                await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "Resource not found"}})
+                return
             await self.emit(cid, _chunk("HISTORY "))
             await reply({})
         elif m == "session/set_config_option":
@@ -371,6 +376,8 @@ class FakeRunner:
                 asyncio.get_running_loop().create_task(ask_then_finish())
                 return
             if step == "limit":
+                await self.emit(cid, {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "plan", "entries": [{"content": "port the shaders", "status": "in_progress"}]}}})
                 await self.emit(cid, _chunk("half done. "))
                 await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": self.LIMIT_ERROR})
                 if self.forget_after_limit:
@@ -425,16 +432,18 @@ SETTINGS = SimpleNamespace(acp_runner_wait_s=5, acp_quota_max_wait_s=86400, acp_
 async def _step(
     runs: Runs | None = None, tasks: Tasks | None = None, acp_agent: str | None = "codex",
     agent_config: dict | None = None, settings: Any = SETTINGS, agent_input: dict | None = None,
+    run_id: str = "run-1", resume_checkpoint: dict | None = None,
 ) -> dict:
     return await run_acp_agent(
+        resume_checkpoint=resume_checkpoint,
         step={"id": "code"},
         agent_def=AgentDefinition(id="laptop-codex", default_runtime="runner", runner_id="rnr-1", protocol="acp", acp_agent=acp_agent,
                                   agent_input=agent_input or {}),
         input_data={"task": "fix it"},
         agent_config=agent_config or {"env_vars": {"SECRET": "x"}, "system_prompt": "be good"},
         runtime=None,
-        run_id="run-1",
-        task_key="run-1_code_0",
+        run_id=run_id,
+        task_key=f"{run_id}_code_0",
         callback_base_url="http://carrier",
         settings=settings,  # type: ignore[arg-type]
         run_repository=runs or Runs(),
@@ -1343,4 +1352,124 @@ async def test_taking_the_slot_back_retries_while_the_lease_store_fails(server, 
         assert leases.docs["runner:rnr-1:codex"]["holders"] == []
     finally:
         set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def _limited_attempt(server, token) -> tuple[Runs, dict]:
+    """A first attempt that stops on the usage limit; its run and checkpoint."""
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    runs = Runs()
+    try:
+        with pytest.raises(UsageLimitError):
+            await _step(runs=runs)
+    finally:
+        await fake.stop()
+    return runs, runs.run.state[quota_checkpoint_key("code")]
+
+
+async def test_a_usage_limit_leaves_a_checkpoint_of_the_session_directory_and_plan(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    assert cp["session_id"] == "s1" and cp["runner_id"] == "rnr-1" and cp["acp_agent"] == "codex"
+    assert cp["cwd"] == "/home/val/carrier-workspaces/run-1"
+    assert cp["workspace_run_id"] == "run-1" and cp["task_key"] == "run-1_code_0"
+    assert "port the shaders" in cp["plan"]
+    assert any("half done" in line for line in cp["recent"])
+
+
+async def test_the_next_attempt_reloads_the_session_in_the_same_directory(server):
+    """A new attempt (a new run) goes on in the stopped session, with fresh grants, where its files are."""
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    runs = Runs()
+    runs.run.id = "run-2"
+    runs.run.state[quota_checkpoint_key("code")] = {"stale": True}
+    try:
+        out = await _step(runs=runs, run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert "session/load" in methods and "session/new" not in methods
+        load = dict(fake.calls)["session/load"]
+        assert load["sessionId"] == "s1"
+        assert load["cwd"] == "/home/val/carrier-workspaces/run-1"
+        assert "carrier" in load["_meta"]
+        assert [p["prompt"][0]["text"] for p in fake.prompts] == [CONTINUE_PROMPT]
+        assert "HISTORY" not in out["result"]
+        # Done: the checkpoint is gone, so a later visit starts normally.
+        assert quota_checkpoint_key("code") not in runs.run.state
+        # The reused directory stays recorded under the first attempt's run only:
+        # cleaning up this one (e.g. after a restart) must not delete it.
+        assert runs.run.runner_workspaces == []
+    finally:
+        await fake.stop()
+
+
+async def test_an_agent_that_cannot_reload_starts_a_new_session_told_what_happened(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    fake.load_session = False
+    await fake.start()
+    try:
+        out = await _step(run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert "session/load" not in methods
+        new = dict(fake.calls)["session/new"]
+        assert new["cwd"] == "/home/val/carrier-workspaces/run-1"
+        first = fake.prompts[0]["prompt"][0]["text"]
+        assert "fix it" in first and "Resumed after a usage limit" in first
+        assert "port the shaders" in first and "half done" in first
+    finally:
+        await fake.stop()
+
+
+async def test_a_refused_reload_falls_back_to_a_new_session(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    fake.refuse_load = True
+    await fake.start()
+    try:
+        out = await _step(run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert methods.index("session/load") < methods.index("session/new")
+        assert "Resumed after a usage limit" in fake.prompts[0]["prompt"][0]["text"]
+    finally:
+        await fake.stop()
+
+
+async def test_a_checkpoint_of_another_machine_keeps_only_the_plan_and_the_archive():
+    cp = {"agent_id": "a", "runner_id": "r", "acp_agent": "codex", "session_id": "s", "cwd": "/w/run-1",
+          "workspace_run_id": "run-1", "plan": "p"}
+    assert usable_checkpoint(cp, "a", "r", "codex") == cp
+    assert usable_checkpoint(cp, "other-agent", "r", "codex") is None
+    moved = usable_checkpoint(cp, "a", "another-machine", "codex")
+    assert moved is not None and "session_id" not in moved and "cwd" not in moved
+    assert moved["workspace_run_id"] == "run-1" and moved["plan"] == "p"
+    assert usable_checkpoint(None, "a", "r", "codex") is None
+
+
+async def test_a_second_limit_keeps_the_first_attempts_directory_session_and_archive(server):
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    runs = Runs()
+    runs.run.id = "run-2"
+    try:
+        with pytest.raises(UsageLimitError):
+            await _step(runs=runs, run_id="run-2", resume_checkpoint=cp)
+        again = runs.run.state[quota_checkpoint_key("code")]
+        assert again["session_id"] == "s1" and again["cwd"] == "/home/val/carrier-workspaces/run-1"
+        assert again["workspace_run_id"] == "run-1" and again["task_key"] == "run-2_code_0"
+    finally:
         await fake.stop()
