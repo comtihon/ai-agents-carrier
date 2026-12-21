@@ -5,9 +5,9 @@ updates issues for workflows: this sends carrier's unhandled exceptions and
 ERROR log records as events to a Sentry project.
 
 carrier holds LLM keys, GitHub/Sentry tokens, KMS ciphertext and grants, so an
-event leaves the process only after :func:`scrub_event`:
+event or trace leaves the process only after scrubbing:
 
-* no PII (``send_default_pii=False``), no request bodies, no local variables;
+* user information, request bodies and local variables are disabled;
 * credential headers, cookies and query strings are dropped from the request;
 * every string in the event (messages, exception values, breadcrumbs, extra,
   tags) goes through the secret masker (the values carrier knows), the
@@ -94,8 +94,7 @@ def scrub_event(event: dict[str, Any], hint: dict[str, Any] | None = None) -> di
                 request.pop(field, None)
             if "headers" in request:
                 request["headers"] = _scrub_headers(request["headers"])
-        # Frame variables are off (include_local_variables=False); drop any
-        # that an integration might still attach.
+        # Frame variables are disabled; drop any that an integration might still attach.
         for exc in (event.get("exception") or {}).get("values") or []:
             frames = ((exc or {}).get("stacktrace") or {}).get("frames") or []
             for frame in frames:
@@ -113,6 +112,20 @@ def scrub_breadcrumb(crumb: dict[str, Any], hint: dict[str, Any] | None = None) 
         return _scrub(crumb)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _scrub_span(span: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any]:
+    """Scrub the name and attributes the SDK lets before_send_span replace."""
+    header_prefix = "http.request.header."
+    try:
+        attributes = {
+            key: value
+            for key, value in span["attributes"].items()
+            if not (key.startswith(header_prefix) and _CREDENTIAL_HEADER.search(key[len(header_prefix):]))
+        }
+        return {**span, "name": _scrub_text(span["name"]), "attributes": _scrub(attributes)}
+    except Exception:  # noqa: BLE001 — None or raising would send the original span
+        return {**span, "name": "[Filtered]", "attributes": {}}
 
 
 def init_error_reporting(settings: Any) -> bool:
@@ -138,23 +151,58 @@ def init_error_reporting(settings: Any) -> bool:
         from sentry_sdk.integrations.logging import LoggingIntegration
         from sentry_sdk.integrations.starlette import StarletteIntegration
 
+        sdk_options: dict[str, Any]
+        if sentry_sdk.VERSION.startswith("2."):
+            logging_integration = LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)
+            sdk_options = {
+                "send_default_pii": False,
+                "include_local_variables": False,
+                "before_send_transaction": scrub_event,
+            }
+        else:
+            logging_integration = LoggingIntegration(
+                breadcrumb_level=logging.INFO,
+                event_level=logging.ERROR,
+                level=None,
+            )
+            sdk_options = {
+                "attach_stacktrace": False,
+                "data_collection": {
+                    "user_info": False,
+                    "http_bodies": [],
+                    "stack_frame_variables": False,
+                    "cookies": {"mode": "off"},
+                    "url_query_params": {"mode": "off"},
+                    "http_headers": {
+                        "request": {
+                            "mode": "denylist",
+                            "terms": ["forwarded", "-ip", "remote-", "via", "-user"],
+                        },
+                    },
+                    "gen_ai": {"inputs": False, "outputs": False},
+                    "mcp": {"inputs": False, "outputs": False},
+                    "graphql": {"document": False, "variables": False},
+                    "database_query_data": False,
+                    "queues": False,
+                },
+                "before_send_span": _scrub_span,
+            }
+
         sentry_sdk.init(
             dsn=dsn,
             environment=(settings.sentry_environment or "production").strip(),
             release=(settings.sentry_release or "").strip() or carrier_version(),
             traces_sample_rate=float(settings.sentry_traces_sample_rate or 0.0),
-            send_default_pii=False,
-            include_local_variables=False,
             max_request_body_size="never",
             auto_enabling_integrations=False,
             integrations=[
                 StarletteIntegration(),
                 FastApiIntegration(),
-                LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+                logging_integration,
             ],
             before_send=scrub_event,
-            before_send_transaction=scrub_event,
             before_breadcrumb=scrub_breadcrumb,
+            **sdk_options,
         )
     except Exception as exc:  # noqa: BLE001 — reporting is optional
         logger.warning("error reporting: Sentry SDK init failed (%s); reporting is off", type(exc).__name__)
