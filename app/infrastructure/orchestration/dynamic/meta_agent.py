@@ -34,7 +34,7 @@ from app.infrastructure.orchestration.dynamic.dispatcher import (
 
 logger = logging.getLogger(__name__)
 
-ActionKind = Literal["add_jobs", "update_job", "rewind", "remove", "answer", "message", "ask_human", "finish", "fail"]
+ActionKind = Literal["add_jobs", "update_job", "rewind", "remove", "answer", "message", "ask_human", "needs_human", "finish", "fail"]
 
 
 class MetaAction(BaseModel):
@@ -113,7 +113,7 @@ actions.
 Job categories (every one is optional; use only what the request needs):
 - planning: information gathering, research, design, breaking the work down.
 - execution: does the actual work (code, modelling, data changes).
-- validation: checks other jobs' results. Its output carries a verdict; a failing verdict comes back to you.
+- validation: checks other jobs' results. Its output carries a verdict; a failed verdict is routed back to the execution jobs deterministically by the engine (you are not asked to decide the rewind).
 - integration: combines the results of parallel executors.
 
 How to orchestrate:
@@ -135,13 +135,20 @@ How to orchestrate:
 - A running agent that asks a question is waiting for your answer: answer it, or rewind/redirect it.
 - You may message running agents (new information, a changed requirement), interrupt them when what they do
   is going wrong, or stop them when their work is no longer needed.
-- Ask a human only for what no agent and no data can tell you.
-- depends_on must form a DAG. Loops happen by rewinding, never with cycles.
+{human_rule}- depends_on must form a DAG. Loops happen by rewinding, never with cycles.
 - Each job prompt is the complete brief for its agent: goal, scope, inputs it will receive, what to output.
 - Keep it lean: the fewest jobs that do the work well. Finish as soon as the request is satisfied.
 """
 
-_ACTIONS = """Actions (a decision is a list of them, applied in order):
+_HUMAN_RULE = "- Ask a human only for what no agent and no data can tell you.\n"
+_BYPASS_RULE = "- Nobody can answer questions during this run: decide yourself; use needs_human only for what no agent and no data can tell you.\n"
+
+
+def _system(bypass: bool) -> str:
+    return _SYSTEM.replace("{human_rule}", _BYPASS_RULE if bypass else _HUMAN_RULE)
+
+
+_ACTIONS_BASE = """Actions (a decision is a list of them, applied in order):
 - {"kind": "add_jobs", "jobs": [{"id": "<slug>", "category": "...", "agent_id": "<from roster>", "title": "...",
    "prompt": "<full brief>", "depends_on": ["<job id>"], "owns": ["..."], "datasources": ["<source id>"]}]}
 - {"kind": "update_job", "job_id": "...", "changes": {"prompt": "...", "agent_id": "...", "depends_on": [...],
@@ -150,21 +157,35 @@ _ACTIONS = """Actions (a decision is a list of them, applied in order):
 - {"kind": "remove", "job_ids": ["..."], "text": "<why>"}
 - {"kind": "answer", "job_id": "...", "text": "<the answer>"}
 - {"kind": "message", "job_id": "...", "text": "...", "interrupt": false, "restart": false}
-   (interrupt: the agent stops its current step to read it; restart: the job starts over)
-- {"kind": "ask_human", "job_id": "<optional>", "text": "<the question>"}
-- {"kind": "finish", "text": "<summary of the result>"}
+   (interrupt: the agent stops its current step to read it; restart: the job starts over)"""
+
+_ASK_HUMAN_ACTION = '- {"kind": "ask_human", "job_id": "<optional>", "text": "<the question>"}'
+_NEEDS_HUMAN_ACTION = '- {"kind": "needs_human", "text": "<question only a human can answer>"}'
+
+_ACTIONS_FOOTER = """- {"kind": "finish", "text": "<summary of the result>"}
 - {"kind": "fail", "text": "<why the request cannot be done>"}
 
 Answer with ONLY a JSON object in a ```json fence:
 {"summary": "<one paragraph: what you decided and why>", "actions": [ ... ]}"""
 
+
+def _action_text(bypass: bool) -> str:
+    """Build the action list shown to the meta-LLM, filtered by automation mode.
+
+    In bypass mode ``ask_human`` is omitted entirely so the model never sees it
+    in the enum, schema, examples or instructions.  In all other modes
+    ``needs_human`` is omitted instead (it is a bypass-only escape hatch).
+    """
+    human_line = _NEEDS_HUMAN_ACTION if bypass else _ASK_HUMAN_ACTION
+    return f"{_ACTIONS_BASE}\n{human_line}\n{_ACTIONS_FOOTER}"
+
 _SITUATIONS = {
     "start": "A new request. Plan it, or start by gathering information.",
     "phase_done": "Nothing is running or waiting. Plan the next phase from the results, or finish.",
-    "change_request": "A validator failed its check.",
     "question": "An agent stopped and asks questions; its job waits for you.",
     "live_question": "A running agent asks a question and is waiting for the answer.",
     "needs_help": "A job asks for information or help; it waits for you.",
+    "change_request": "A validator failed its check (legacy: now routed back to the coder by the engine).",
     "failure": "A job keeps failing; it waits for you.",
     "rejected": "A human rejected your last decision. Decide again, addressing their reason.",
     "human_answer": "A human answered your question.",
@@ -209,11 +230,15 @@ def render_view(view: MetaView) -> str:
     if config.shared_volume is not None:
         context.append(f"All jobs share a volume at {config.shared_volume.mount_point}.")
     if config.automation == "bypass":
-        context.append("Automation is bypass: no human answers. Never use ask_human; decide yourself.")
+        context.append(
+            "Automation is bypass: no human can answer. "
+            "If a decision truly requires a human, use needs_human with a clear question. "
+            "In all other cases: decide yourself."
+        )
     if config.dispatcher_instructions.strip():
         context.append("Author's instructions:\n" + config.dispatcher_instructions.strip())
     situations = "\n".join(
-        f"- {s.kind}{' (job ' + s.job_id + ')' if s.job_id else ''}: {_SITUATIONS[s.kind]}"
+        f"- {s.kind}{' (job ' + s.job_id + ')' if s.job_id else ''}: {_SITUATIONS.get(s.kind, 'Something needs a decision.')}"
         + (f"\n  {_truncate(s.detail, 3000)}" if s.detail else "")
         for s in view.situations
     )
@@ -228,7 +253,7 @@ def render_view(view: MetaView) -> str:
         + ("\n".join(context) + "\n" if context else "")
         + f"\nJob DAG:\n{dag}\n"
         + (f"Removed jobs (ids may not be reused): {removed}\n" if removed else "")
-        + f"\nDecide about:\n{situations}\n\n{_ACTIONS}"
+        + f"\nDecide about:\n{situations}\n\n{_action_text(config.automation == 'bypass')}"
     )
 
 
@@ -239,17 +264,19 @@ class LlmMetaAgent:
         self._llm_call = llm_call
         self.usage: dict[str, int] = {}
 
-    async def _ask(self, user: str) -> str:
-        text, usage = await self._llm_call(_SYSTEM, user)
+    async def _ask(self, user: str, bypass: bool = False) -> str:
+        text, usage = await self._llm_call(_system(bypass), user)
         for k, v in (usage or {}).items():
             self.usage[k] = self.usage.get(k, 0) + int(v or 0)
         return text
 
     async def decide(self, view: MetaView, validate: Validate) -> MetaDecision:
         user = render_view(view)
-        text = await self._ask(user)
+        bypass = view.config.automation == "bypass"
+        text = await self._ask(user, bypass)
         # One repair turn; an answer that only asks a human nobody is there to
         # answer (bypass) gets one more, as a normal turn, instead of failing.
+        # If still invalid after repair, the caller (_consult) routes to needs_human.
         repairs, bypass_turn = 1, False
         while True:
             try:
@@ -262,10 +289,12 @@ class LlmMetaAgent:
             if repairs == 0:
                 if not bypass_turn and any(e.startswith("ask_human: nobody answers") for e in errors):
                     bypass_turn = True
-                    logger.info("meta-agent asked a human in bypass mode; asking it to decide itself")
+                    logger.info("meta-agent used ask_human in bypass mode; asking it to use needs_human instead")
                     text = await self._ask(
-                        user + "\n\nNobody answers in bypass mode: you cannot ask a human. Decide yourself, "
-                        "with your best judgement, and state your assumptions in the summary."
+                        user + "\n\nNobody answers in bypass mode. "
+                        "If you truly need a human, use needs_human with a clear question. "
+                        "Otherwise decide yourself with your best judgement.",
+                        bypass,
                     )
                     continue
                 raise DispatcherError("meta-agent answer still invalid after repair: " + "; ".join(errors))
@@ -277,5 +306,6 @@ class LlmMetaAgent:
                 + _truncate(text, 8000)
                 + "\n\nIt was rejected for these reasons:\n- "
                 + "\n- ".join(errors)
-                + "\n\nAnswer again, fixing every problem."
+                + "\n\nAnswer again, fixing every problem.",
+                bypass,
             )

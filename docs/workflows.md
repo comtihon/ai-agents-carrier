@@ -273,7 +273,14 @@ also what keeps the steps from running twice.
 
 The `dependabot-fix` pattern: a workflow claims a pull request with a label
 and its gate skips pull requests carrying it. Without a release, a failed run
-leaves the label forever and the pull request is never processed again:
+leaves the label forever and the pull request is never processed again.
+
+Using a `type: dynamic` step (coder + QA agent) adds deterministic
+coder ⇄ validator loops and a `needs_human` escape hatch: when the coder and
+validator cannot reach agreement autonomously, the step ends with
+`status: needs_human` and `approved: false`, the workflow posts the question as
+a PR comment, adds `carrier-needs-human`, and stops — no second generic comment
+is posted, and `release_claim` still fires to return the PR to the pool:
 
 ```yaml
 id: dependabot-fix
@@ -287,9 +294,26 @@ steps:
     operation: add_labels
     labels: [carrier-fixing]
   - id: fix
-    type: claude-agent
-    agent_id: coder
-    output_mapping: {approved: approved}
+    type: dynamic
+    automation: bypass
+    agent_pool:
+      - {agent_id: coder, categories: [execution]}
+      - {agent_id: tester, categories: [validation]}
+    output_mapping: {approved: approved, needs_human: needs_human, needs_human_question: needs_human_question}
+    routes:
+      - when: needs_human
+        next: post_question            # coder ⇄ validator loop exhausted → ask a human
+      - when: null                     # default route: a dynamic step with `routes`
+        next: release_on_approve       # ignores `next`, so spell the default out
+  - id: post_question                  # only reached when needs_human is true
+    type: github
+    operation: comment
+    text: "carrier needs a human decision on this PR:\n\n{needs_human_question}"
+    next: label_needs_human
+  - id: label_needs_human
+    type: github
+    operation: add_labels
+    labels: [carrier-needs-human]
   - id: release_on_approve             # merge workflows refuse PRs still carrying
     type: github                       # carrier-fixing, even when approved
     operation: remove_labels
@@ -311,7 +335,7 @@ on_finish:
     type: github
     operation: comment
     text: "carrier stopped on this PR ({run_status}): {run_error}"
-    when: (run_status != "completed" or not approved) and not _pr_closed_cancel
+    when: (run_status != "completed" or not approved) and not needs_human and not _pr_closed_cancel
     ignore_errors: true
 ```
 
@@ -361,6 +385,36 @@ default graph order applies and no rewiring is needed.
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
 this makes a failed run retry by itself: `on_finish` gives the pull request
 back, the reconciler starts the workflow again.
+
+#### Dynamic steps: `output_mapping`, routes and run visibility
+
+A `type: dynamic` step stores its whole result under `output_key` (default the
+step id). `output_mapping` (`{result key: state key}`) additionally lifts
+single keys to top-level state, where routes and `on_finish` conditions can
+read them. The result keys are `approved` (true only when the step completed
+and did not end in `needs_human`), `needs_human` (always a boolean),
+`needs_human_question`, `status`, `summary`, `error` and `jobs`. Mapped state
+keys are declared automatically. A dynamic step may have several `routes`;
+as on `switch` and agent steps, the first matching `when` wins, `next` is not
+consulted once `routes` exist, so end the list with a `when: null` default,
+otherwise no match is an error.
+
+A `needs_human` outcome ends the step cleanly, so the run itself finishes as
+`completed`. To make it visible in the run's state, the UI and the API, map
+`needs_human` (and `needs_human_question`) to top-level keys as above: they are
+part of the run's state next to `approved`.
+
+#### Validator handback and exhaustion in every mode
+
+The coder ⇄ validator handback is deterministic in all automation modes: a
+validator's `verdict: fail` rewinds the execution jobs it names in
+`handback_to` (default: those it depends on) and re-runs the validator, without
+asking the meta-agent or a human, for at most `max_review_rounds` rounds per
+coder. Only the exhaustion situations (rounds used up, no coder to hand back
+to, a rework that pushed no new commit or did not report `head_sha`) differ by
+mode: `bypass` ends the step with `needs_human`; `ask` and `plan` raise a
+`failure` situation, so the run waits on the meta-agent decision and, per the
+mode, its approval.
 
 ### Usage limits and credits: `fail_on_quota`
 
