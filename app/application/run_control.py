@@ -209,18 +209,20 @@ async def terminate_run(
             current = await container.run_repository.get(run_id)
             raise RunControlError(409, f"Run is not active (status: {current.status if current else 'gone'})")
         run = await container.run_repository.get(run_id) or run
-    from app.services.agent_cleanup import cleanup_run_agents
-    await cleanup_run_agents(run_id, container.settings)
-    # Dynamic job attempts run in the background of their step: stop them.
+    # Dynamic job attempts run in the background of their step: stop them first.
     from app.infrastructure.orchestration.dynamic.hub import close_hubs
     close_hubs(run_id)
+    from app.services.agent_cleanup import cleanup_run_agents
+    # Terminate marks the run as failed: do NOT remove the workspace so the user
+    # can retry the run; the proxy's autoclean is the backstop for failed runs.
+    await cleanup_run_agents(run_id, container.settings, run_repository=None)
     # Dynamic job attempts run under child run ids with agents of their own.
     list_children = getattr(container.run_repository, "list_children", None)
     if list_children is not None:
         try:
             for child in await list_children(run_id):
                 if child.status in ("running", "waiting_agent", "waiting_approval", "waiting_quota"):
-                    await cleanup_run_agents(child.id, container.settings)
+                    await cleanup_run_agents(child.id, container.settings, run_repository=container.run_repository)
                     full = await container.run_repository.get(child.id)
                     if full is not None:
                         full.status = "cancelled"
@@ -395,7 +397,7 @@ async def _resume_rejected(
     await on_finish.run_on_finish(runner, run, container.run_repository)
     if run.status in ("cancelled", "rejected"):
         from app.services.agent_cleanup import cleanup_run_agents
-        await cleanup_run_agents(run.id, container.settings)
+        await cleanup_run_agents(run.id, container.settings, run_repository=container.run_repository)
     if run.status in ("completed", "failed", "cancelled", "rejected"):
         container.live_runners.pop(run.id, None)
 

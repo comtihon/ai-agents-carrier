@@ -140,6 +140,58 @@ runners to the new instance: the old one closes their sockets with 4000
 (acp-web-proxy reconnects) and exits, and the new one re-attaches its runner
 steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
 
+### Run directories on the machine
+
+A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
+sets `agent_input.acp_cwd`). Carrier records that directory in the run document
+(`runner_workspaces` field: `{step_id, runner_id, dir, recorded_at}`) and asks
+the machine to delete it via `_proxy/remove_workspace {dir}` on the control
+socket in these cases:
+
+| Trigger | Workspace removed? |
+|---|---|
+| Run completed | Yes |
+| Run cancelled or rejected | Yes |
+| Run deleted (API) when already in a final status | Yes |
+| Dynamic job attempt finished successfully | Yes |
+| Dynamic job attempt cancelled (terminate/cancel-by-terminate) | Yes — attempt ids are fresh UUIDs, never resumed |
+| Run failed (to allow retry / restart-from-step) | **No** |
+| `terminate` API call on a parent run (marks run as failed) | **No** |
+| Run waiting (`waiting_approval`, `waiting_agent`, etc.) | **No** |
+| Dynamic job attempt failed | **No** — may be retried by parent re-dispatch |
+| Dynamic job attempt waiting for approval (`needs_input`) | **No** — still active |
+
+A directory set with `agent_input.acp_cwd` is never removed by carrier.
+
+**Failed and terminated runs:** carrier does **not** remove the workspace
+so a retry or restart-from-step can resume in the same directory. The proxy's
+own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
+directories whose session ended more than a week ago).
+
+**Restart from a completed run:** when `restart-from-step` is called on a
+completed run, the workspace has already been removed on completion. The step
+starts from a fresh workspace on the machine. If the s3 add-on is configured,
+the archived copy is restored before the step starts.
+
+The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
+`workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),
+never a directory a connection still uses, and an older proxy answers "unknown
+method". A machine that is offline when the run ends, or a carrier restart in
+between, leaves the directory to the proxy's own sweep.
+
+> **Warning — `workspace_autoclean_days: 0`:** Setting this to `0` tells
+> acp-web-proxy to delete a run directory the moment its ACP connection
+> closes. Because carrier multi-step and paused (waiting_approval, waiting_agent)
+> runs close and re-open their connection between steps, `0` removes the
+> directory mid-run. Use a value of `1` or more for machines that run carrier
+> workflows.
+
+Retrying a failed run whose directory was already removed (for example by the
+sweep) starts the retried steps in an empty directory (or from the workspace
+archive, with an `s3` addon).
+Files agents write outside the workspace (for example under `/tmp`) are not
+covered.
+
 ### Claude Code and Codex in a container
 
 acp-web-proxy ships two agent images, documented in

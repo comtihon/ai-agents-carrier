@@ -506,9 +506,9 @@ async def agent_progress(
 
     # Append progress message to run state for frontend polling.
     _progress_field = f"_agent_progress_{_step_key}"
-    progress_list: list = list(run.state.get(_progress_field, []))
+    progress_list: list = list((run.state or {}).get(_progress_field, []))
     progress_list.append(body.message)
-    run.state = {**run.state, _progress_field: progress_list}
+    run.state = {**(run.state or {}), _progress_field: progress_list}
     run.touch()
     await container.run_repository.update(run)
 

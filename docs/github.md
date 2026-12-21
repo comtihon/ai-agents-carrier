@@ -234,6 +234,89 @@ auto_merge:
 dependabot_groups: {minor-and-patch: minor}
 ```
 
+### Permanent dedup: `dedupe: pr_head`
+
+For check-run-triggered workflows you usually want **at most one run per commit**,
+regardless of how many `check_run.completed` events GitHub fires for the same PR
+head SHA. Set `dedupe: pr_head` on the rule:
+
+```yaml
+- name: fix dependabot PR
+  events: [check_run]
+  pull_request: true
+  authors: ["dependabot[bot]"]
+  action: workflow
+  workflow_id: dependabot-fix
+  dedupe: pr_head
+```
+
+Carrier stores a `pr_head_dedup_key` on the run record
+(`owner/repo:pr_number:sha40`) and enforces uniqueness with a MongoDB partial
+index.  **This key is never released**, even if the run fails or is cancelled —
+one run per (repo, PR, head SHA) is an absolute guarantee.  A new commit on the
+same PR (new SHA) is a new key and starts a new run normally.  To re-run on the
+same SHA, use the UI's retry/restart button, which reuses the existing run record
+rather than creating a new one.
+
+### Waiting for all CI checks: `wait_for_all_checks`
+
+Pair `dedupe: pr_head` with `wait_for_all_checks: true` to trigger the run only
+when **all other CI checks for the head SHA are complete**:
+
+```yaml
+- name: fix dependabot PR
+  events: [check_run]
+  pull_request: true
+  authors: ["dependabot[bot]"]
+  conclusions: [success, failure, timed_out, cancelled]
+  action: workflow
+  workflow_id: dependabot-fix
+  dedupe: pr_head
+  wait_for_all_checks: true
+  wait_exclude_checks: [carrier-bot]   # your GitHub App slug (auto-added too)
+```
+
+`wait_for_all_checks: true` requires `dedupe: pr_head` (a validation error is
+raised otherwise).  When the gate fires, carrier:
+
+1. Lists all check runs for the head SHA and filters out slugs in
+   `wait_exclude_checks` and the carrier App's own slug.
+2. Checks all individual commit-status contexts (not the aggregate state) for
+   pending entries.
+3. If any check is still in-progress or any status context is pending, the
+   event is skipped (fail-closed).
+4. Verifies that at least one check's conclusion matches `conclusions` (the
+   aggregate check), so a PR with a failure still triggers even when the last
+   finisher was `skipped` or `neutral`.
+
+**Missing SHA / API error:** both are treated as "skip" (fail-closed).
+
+**Fork PRs:** `check_run` events from fork PRs sometimes carry an empty
+`pull_requests` array; carrier logs a warning and skips those events.  The
+periodic sweeper (below) covers them once the PR data is available.
+
+**Known limit:** checks created by chained workflows (e.g. carrier itself)
+may not appear in the check list if they started after the last finisher's
+event.  `wait_exclude_checks` excludes them.
+
+### Sweeper: recovering missed webhooks
+
+GitHub delivers `check_run.completed` webhooks at-least-once but not
+at-exactly-once; a missed final event means the PR is never processed.  Carrier
+runs a periodic sweeper every `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` seconds
+(default 900 s, 0 = off) that:
+
+- iterates all active installations and their repositories;
+- lists open PRs, enriches each one (author, update type, labels — identical to
+  the event path so rule matching is accurate), and skips PRs where a run already
+  exists for the `(repo, PR, head SHA)` key;
+- evaluates the same `wait_for_all_checks` gate;
+- starts a run through the normal path (dedup index prevents duplicates even if
+  two replicas run simultaneously).
+
+`GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS` (default 50) caps the number of
+gate evaluations per pass to stay within GitHub rate limits.
+
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported
 unmergeable; the base branch is in `auto_merge.base_branches` (never `main` or
@@ -356,6 +439,38 @@ a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
 
+**`operation: check_pr_open`** ends the run cleanly when the pull request has
+already been closed or merged.  Use it as a guard step before expensive
+operations so carrier does not do work on a PR that is already gone:
+
+```yaml
+- id: check_open
+  type: github
+  operation: check_pr_open   # repo / number default to the event's PR
+```
+
+If the PR is closed or merged the run ends with `status: cancelled`.
+On-finish `comment` steps are skipped automatically (the `_pr_closed_cancel`
+flag is set in state).  Label-removal steps (`remove_labels`) still run so
+the claim label is released.  `ignore_errors: true` does **not** suppress
+this — the cancellation is intentional.  A GitHub API error while checking
+fails open (warning, step passes), like the trigger guard.
+
+**`github_trigger` PR-state guard.** When a workflow is triggered by a pull
+request event, `github_trigger` makes a fresh GitHub API call to check whether
+the PR is still open before the first step runs.  If it is closed or merged,
+the run ends as `cancelled` without touching the PR.
+
+Two escape hatches are provided for unusual workflows:
+
+- Set `skip_if_pr_closed: false` on the `github_trigger` step to disable the
+  guard entirely (for example, a post-merge cleanup workflow that intentionally
+  reacts to a closed PR).
+- The guard is automatically disabled when the event's `action` field is
+  `"closed"` — a rule whose trigger event is a pull request being closed
+  should run, not be cancelled.  Document this in the routing rule's
+  description so future editors know the skip is intentional.
+
 ### Security: issue text is untrusted
 
 Anyone who may open an issue or comment writes `issue_title`, `issue_body`
@@ -463,6 +578,8 @@ when the credentials override is removed.
 | `GITHUB_DELIVERY_DEDUP_SECONDS` | `259200` | how long a delivery GUID is remembered |
 | `GITHUB_DEDUP_WINDOW_SECONDS` | `3600` | default per-rule run dedup window; 0 = off |
 | `GITHUB_TIMEOUT_SECONDS` | `15` | per-call timeout |
+| `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` | `900` | sweeper interval for `wait_for_all_checks` rules (seconds); 0 = off |
+| `GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS` | `50` | max gate evaluations per sweeper pass (rate-limit guard) |
 | `UI_BASE_URL` | `BASE_URL` | where the setup callback sends the browser back to (`/#github-setup-installed`, `-updated`, `-requested` or `-error`), and the *Create GitHub App* callback (`/#github-app-created` or `-error`); a refusal's reason is logged |
 
 ---

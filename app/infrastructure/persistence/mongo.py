@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
 from pymongo import ReturnDocument
@@ -10,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import Settings
 from app.domain.exceptions import StaleRunWriteError
-from app.domain.models.graph_run import GraphRun
+from app.domain.models.graph_run import GraphRun, RunnerWorkspace
 from app.infrastructure.net.secret_mask import mask_secrets
 
 
@@ -21,6 +24,15 @@ class DuplicateTriggerError(Exception):
         super().__init__(f"workflow '{graph_id}' already has a run for message {trigger_message_id}")
         self.graph_id = graph_id
         self.trigger_message_id = trigger_message_id
+
+
+class DuplicatePrHeadError(Exception):
+    """A run already exists for this workflow + repo + PR + head SHA (``dedupe: pr_head``)."""
+
+    def __init__(self, graph_id: str, pr_head_dedup_key: str) -> None:
+        super().__init__(f"workflow '{graph_id}' already has a run for {pr_head_dedup_key}")
+        self.graph_id = graph_id
+        self.pr_head_dedup_key = pr_head_dedup_key
 
 
 # Fields the run list never draws. This is where the weight sits: step_inputs
@@ -126,6 +138,14 @@ class MongoGraphRunRepository:
             unique=True,
             partialFilterExpression={"trigger_message_id": {"$type": "string"}},
         )
+        # One run per (workflow, repo, PR, head SHA) for rules with
+        # ``dedupe: pr_head``: permanent dedup regardless of time window.
+        await self._collection.create_index(
+            [("graph_id", 1), ("pr_head_dedup_key", 1)],
+            name="uniq_pr_head_dedup",
+            unique=True,
+            partialFilterExpression={"pr_head_dedup_key": {"$type": "string"}},
+        )
         # The takeover sweeper looks for running runs whose lease ran out.
         await self._collection.create_index(
             [("status", 1), ("lease_expires_at", 1)], name="status_lease",
@@ -141,6 +161,8 @@ class MongoGraphRunRepository:
 
         Raises ``DuplicateTriggerError`` when the run carries a
         ``trigger_message_id`` that already started a run of the same workflow.
+        Raises ``DuplicatePrHeadError`` when the run carries a
+        ``pr_head_dedup_key`` that already has a run of the same workflow.
         """
         run.touch()
         try:
@@ -148,6 +170,8 @@ class MongoGraphRunRepository:
         except DuplicateKeyError as exc:
             if run.trigger_message_id:
                 raise DuplicateTriggerError(run.graph_id, run.trigger_message_id) from exc
+            if run.pr_head_dedup_key:
+                raise DuplicatePrHeadError(run.graph_id, run.pr_head_dedup_key) from exc
             raise
 
     async def update(self, run: GraphRun) -> None:
@@ -158,6 +182,11 @@ class MongoGraphRunRepository:
         copy and, if it was executing the run, must stop. The ownership fields
         are not written (see ``OWNERSHIP_FIELDS``). A run that is not stored
         yet is inserted, as the unconditional upsert used to.
+
+        ``pr_head_dedup_key`` is intentionally kept on terminal states so the
+        one-run-per-(repo, PR, SHA) guarantee holds permanently.  A new run is
+        only possible on a new head SHA (or via an explicit manual retry of the
+        same run through the UI/API, which reuses the existing run record).
         """
         run.touch()
         doc = self._to_doc(run)
@@ -177,6 +206,70 @@ class MongoGraphRunRepository:
             except DuplicateKeyError:
                 current = await self._collection.find_one({"_id": run.id}, {"epoch": 1}) or {}
         raise StaleRunWriteError(run.id, run.epoch, (current or {}).get("epoch"))
+
+    async def find_by_pr_head_key(self, graph_id: str, pr_head_dedup_key: str) -> GraphRun | None:
+        """Return an existing run for *(graph_id, pr_head_dedup_key)*, or ``None``.
+
+        Used by the event router and sweeper to short-circuit before expensive
+        API calls when a run already exists for the same (repo, PR, SHA).
+        The key is permanent — it is never unset, even on terminal states —
+        so this returns non-None for completed, failed, and cancelled runs too.
+        A new run is only possible on a different head SHA.
+        """
+        doc = await self._collection.find_one(
+            {"graph_id": graph_id, "pr_head_dedup_key": pr_head_dedup_key},
+            {"_id": 1, "graph_id": 1, "status": 1, "pr_head_dedup_key": 1},
+        )
+        return self._from_doc(doc) if doc is not None else None
+
+    async def add_runner_workspace(self, run_id: str, rec: RunnerWorkspace) -> None:
+        """Append a runner-workspace record if not already present for (runner_id, dir).
+
+        Uses a filtered ``$push`` so it is safe to call concurrently with
+        ``update()`` — this field is excluded from every full-document write.
+        """
+        doc = rec.model_dump(mode="python")
+        # Only push when no existing entry matches (runner_id, dir).
+        await self._collection.update_one(
+            {
+                "_id": run_id,
+                "runner_workspaces": {
+                    "$not": {"$elemMatch": {"runner_id": rec.runner_id, "dir": rec.dir}},
+                },
+            },
+            {"$push": {"runner_workspaces": doc}},
+        )
+
+    async def remove_runner_workspaces(self, run_id: str, pairs: list[tuple[str, str]]) -> None:
+        """Remove runner-workspace records matching *(runner_id, dir)* pairs.
+
+        Uses ``$pull`` — safe to call concurrently with ``update()``.
+        """
+        if not pairs:
+            return
+        conditions = [{"runner_id": rid, "dir": d} for rid, d in pairs]
+        await self._collection.update_one(
+            {"_id": run_id},
+            {"$pull": {"runner_workspaces": {"$or": conditions}}},
+        )
+
+    async def unset_state_keys(self, run_id: str, keys: list[str]) -> None:
+        """Atomically remove specific ``state.<key>`` entries via ``$unset``.
+
+        Keys that contain ``'.'`` cannot be represented as unambiguous MongoDB
+        dotted paths (e.g. ``state.fix-mcp-2.3.0`` would be mis-parsed) and are
+        skipped with a warning.  For those entries the proxy's own periodic
+        ``workspace_autoclean_days`` sweep is the backstop.
+        """
+        safe_keys = [k for k in keys if "." not in k]
+        skipped = set(keys) - set(safe_keys)
+        if skipped:
+            logger.warning("run %s: skipping atomic $unset for state keys containing '.': %s",
+                           run_id, sorted(skipped))
+        if not safe_keys:
+            return
+        unset_doc = {f"state.{k}": "" for k in safe_keys}
+        await self._collection.update_one({"_id": run_id}, {"$unset": unset_doc})
 
     # ── ownership (app.application.run_ownership) ───────────────────────────
 
@@ -580,6 +673,10 @@ class MongoGraphRunRepository:
     def _to_doc(run: GraphRun) -> dict[str, Any]:
         data = run.model_dump(mode="python")
         data["_id"] = data.pop("id")
+        # runner_workspaces is managed exclusively by add_runner_workspace /
+        # remove_runner_workspaces ($push / $pull); a full-document update()
+        # must never clobber it, so we exclude it here.
+        data.pop("runner_workspaces", None)
         # Run documents are what GET /runs hands back: no backend secret value
         # is stored in one. The definition snapshot is left alone -- it is a
         # copy of the stored definition, which a resume rebuilds the graph from.

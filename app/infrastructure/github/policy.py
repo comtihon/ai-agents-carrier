@@ -69,8 +69,20 @@ class Rule(BaseModel):
     action: Literal["workflow", "auto_merge"]
     workflow_id: str = ""
     dedup_window_seconds: int | None = None
+    # "pr_head": one run per (workflow, repo, PR number, head SHA), stored
+    # permanently in the run repository.  Replaces the time-limited claim.
+    # Pair with ``wait_for_all_checks: true`` for check_run-triggered workflows
+    # so the run starts only when all other CI is finished.
+    # "" (default): existing claim-based deduplication within dedup_window_seconds.
+    dedupe: Literal["", "pr_head"] = ""
+    # When True, skip the event unless ALL other CI check runs on the head SHA
+    # are completed (status == "completed").  The last check run's event triggers.
+    # GitHub App slugs listed in ``wait_exclude_checks`` are ignored (use this
+    # to skip carrier's own checks, which may still be in_progress).
+    wait_for_all_checks: bool = False
+    wait_exclude_checks: list[str] = Field(default_factory=list)
 
-    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types")
+    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types", "wait_exclude_checks")
     @classmethod
     def _strip(cls, value: list[str]) -> list[str]:
         return _clean(value)
@@ -89,7 +101,26 @@ class Rule(BaseModel):
         self.workflow_id = self.workflow_id.strip()
         if self.action == "workflow" and not self.workflow_id:
             raise ValueError(f"rule '{self.name}': action workflow needs a workflow_id")
+        if (self.wait_for_all_checks or self.dedupe) and self.action != "workflow":
+            raise ValueError(f"rule '{self.name}': dedupe / wait_for_all_checks apply only to action: workflow")
+        if self.dedupe == "pr_head" and not self._targets_pull_requests():
+            raise ValueError(
+                f"rule '{self.name}': dedupe: pr_head needs a rule that targets pull requests "
+                "(pull_request: true, or events limited to check_run / pull_request)"
+            )
+        if self.wait_for_all_checks and self.dedupe != "pr_head":
+            raise ValueError(
+                f"rule '{self.name}': wait_for_all_checks requires dedupe: pr_head "
+                "(permanent dedup is needed to prevent repeated runs per commit)"
+            )
         return self
+
+    def _targets_pull_requests(self) -> bool:
+        """The rule can only match PR subjects: ``pull_request: true`` or events
+        restricted to ones that carry a PR (check_run, pull_request)."""
+        if self.pull_request is True:
+            return True
+        return bool(self.events) and set(self.events) <= {"check_run", "pull_request"}
 
 
 class AutoMergePolicy(BaseModel):
@@ -176,12 +207,18 @@ def matches(rule: Rule, subject: dict[str, Any]) -> bool:
     is_pr = bool(subject.get("pr_number"))
     is_issue = subject.get("event") in ISSUE_EVENTS
     labels = {str(x).lower() for x in subject.get("labels") or []}
+    # For wait_for_all_checks rules the ``conclusions`` filter applies to the
+    # aggregate (any check's conclusion across all check runs of the commit)
+    # rather than to the triggering check run's conclusion.  Skipping the
+    # per-event filter here ensures that even a "skipped" or "neutral" last
+    # finisher can trigger the gate so the aggregate can be evaluated.
+    effective_conclusions = [] if rule.wait_for_all_checks else rule.conclusions
     checks = (
         (rule.events, lambda: _in(subject["event"], rule.events)),
         (rule.actions, lambda: _in(subject.get("action") or "", rule.actions)),
         (rule.repos, lambda: _glob_any(subject.get("repo") or "", rule.repos)),
         (rule.branches, lambda: _glob_any(subject_branch(subject), rule.branches)),
-        (rule.conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
+        (effective_conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
         (rule.authors, lambda: (is_pr or is_issue) and _in(subject_author(subject), rule.authors)),
         (rule.labels, lambda: any(x.lower() in labels for x in rule.labels)),
         (rule.update_types, lambda: is_pr and _in(subject.get("update_type") or MAJOR, rule.update_types)),
