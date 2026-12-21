@@ -265,9 +265,11 @@ Each step may have a `when`: a condition like a route's (a state key, `!key`
 or a Python expression; a key that is not set reads as `None`). Without one
 the step always runs. Every step runs even when an earlier one failed; a
 failure is logged and recorded but never changes the run's status. Allowed
-step types: `github`, `sentry`, `http_call`, `pubsub_publish`, `python`,
+step types: `github`, `sentry`, `slack` (its actions never wait), `http_call`, `pubsub_publish`, `python`,
 `storage` (nothing that waits for a person or an agent: the run is over).
-Ids share the namespace of `steps`. What ran is recorded in the run's state
+Ids share the namespace of `steps`. Through the management MCP, set them with
+`on_finish_json` on `create_workflow` / `update_workflow`; `get_workflow`
+returns them. What ran is recorded in the run's state
 under `_on_finish` (`{status, steps: {<id>: {status, error?}}}`), which is
 also what keeps the steps from running twice.
 
