@@ -240,11 +240,14 @@ async def test_agent_questions_in_its_result_go_to_the_meta_agent_not_a_human():
 
 
 @pytest.mark.asyncio
-async def test_validator_change_request_rewinds_to_the_researcher_across_child_runs():
+async def test_validator_change_request_rewinds_to_the_coder_deterministically():
+    """verdict:fail rewinds the validator's direct execution dependency (code)
+    without calling the meta-agent; the meta-agent is NOT asked to decide the rewind.
+    After the coder fixes and the validator passes, the meta is called once more
+    for phase_done and sees the feedback as a job note."""
     meta = _meta_llm(
         add(_job("research", "planning", "researcher"), _job("code", "execution", "coder", ["research"]),
             _job("review", "validation", "tester", ["code"])),
-        {"kind": "rewind", "job_ids": ["research"], "text": "find the streaming API"},
         FINISH,
     )
     seen: list[tuple[str, int]] = []
@@ -259,7 +262,11 @@ async def test_validator_change_request_rewinds_to_the_researcher_across_child_r
     with p1, p2, p3:
         await stream_graph_to_pause(runner, run, repo, {"request": "r"})
     assert run.status == "completed", run.state.get("error")
-    assert seen == [("research", 1), ("code", 1), ("review", 1), ("research", 2), ("code", 2), ("review", 2)]
+    # research runs only once: deterministic rewind targets the direct execution dep (code)
+    assert seen == [("research", 1), ("code", 1), ("review", 1), ("code", 2), ("review", 2)]
+    # meta was called twice: once to add jobs, once for phase_done after the second round
+    assert len(meta.prompts) == 2
+    # the phase_done prompt includes the validator's feedback note on the code job
     assert "batch is wrong" in meta.prompts[1]
 
 

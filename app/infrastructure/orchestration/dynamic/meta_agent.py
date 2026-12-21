@@ -213,7 +213,7 @@ def render_view(view: MetaView) -> str:
     if config.automation == "bypass":
         context.append(
             "Automation is bypass: no human can answer. "
-            "NEVER use ask_human. "
+            "Never use ask_human — it is not available in this mode. "
             "If a decision truly requires a human, use needs_human (bypass-only action) with a clear question. "
             "In all other cases: decide yourself."
         )
