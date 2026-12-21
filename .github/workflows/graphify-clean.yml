@@ -1,7 +1,7 @@
-# Daily full rebuild of the graphify code graph with LLM extraction (artifact clean-<version>).
+# Daily full from-scratch rebuild of the graphify code graph (AST only, no LLM; artifact clean-<version>).
 # Carrier's cron workflow dispatches this on staging through the GitHub MCP tool
 # actions_run_trigger, which cannot pass workflow inputs, hence a separate entry point
-# without inputs. Needs the ANTHROPIC_API_KEY repository secret. See graphify.yml.
+# without inputs. See graphify.yml.
 name: graphify-clean
 
 on:
@@ -16,4 +16,3 @@ jobs:
     uses: ./.github/workflows/graphify.yml
     with:
       mode: clean
-    secrets: inherit

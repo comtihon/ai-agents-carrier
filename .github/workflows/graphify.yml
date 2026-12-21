@@ -8,10 +8,9 @@
 #   push to staging          kind "append": restore the newest staging graph (clean or
 #                            append), update it incrementally with tree-sitter AST only
 #                            (no LLM, no API key), upload. First run: AST-only build.
-#   workflow_dispatch        mode "append" as above, or mode "clean": rebuild from scratch
-#                            with LLM semantic extraction (needs the ANTHROPIC_API_KEY
-#                            secret). Skipped (no LLM call, no artifact) when the newest
-#                            clean-* graph of staging was built from the same commit.
+#   workflow_dispatch        mode "append" as above, or mode "clean": full from-scratch
+#                            rebuild (AST only, no LLM). Skipped (no artifact) when the
+#                            newest clean-* graph of staging was built from the same commit.
 #   graphify-clean.yml       calls this with mode "clean"; carrier's daily cron dispatches
 #                            it on staging (no inputs needed).
 #   pull_request (this file) dry run of "append", artifact "pr-<n>-append-<version>", 3 days.
@@ -27,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "append = incremental AST update of the latest graph; clean = full rebuild with LLM"
+        description: "append = incremental AST update of the latest graph; clean = full from-scratch rebuild (no LLM)"
         type: choice
         options: [append, clean]
         default: append
@@ -168,12 +167,8 @@ jobs:
 
       - name: Install graphify
         if: steps.unchanged.outputs.skip != 'true'
-        env:
-          MODE: ${{ steps.meta.outputs.mode }}
         run: |
-          pkg="graphifyy==${GRAPHIFY_VERSION}"
-          if [ "$MODE" = "clean" ]; then pkg="graphifyy[anthropic]==${GRAPHIFY_VERSION}"; fi
-          uv tool install --force "$pkg"
+          uv tool install --force "graphifyy==${GRAPHIFY_VERSION}"
           uv tool dir --bin >> "$GITHUB_PATH"
 
       - name: Restore the newest staging graph
@@ -246,18 +241,14 @@ jobs:
           graphify extract . --code-only
           graphify cluster-only . --no-label
 
-      - name: Rebuild the graph from scratch with LLM extraction
+      - name: Rebuild the graph from scratch (AST only, no LLM)
         if: steps.meta.outputs.mode == 'clean' && steps.unchanged.outputs.skip != 'true'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GRAPHIFY_BACKEND: none
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::error::mode=clean needs the ANTHROPIC_API_KEY repository secret (graphify --backend claude)"
-            exit 1
-          fi
           rm -rf graphify-out
-          graphify extract . --backend claude --force
-          graphify cluster-only . --backend=claude
+          graphify extract . --code-only
+          graphify cluster-only . --no-label
 
       - name: Package
         id: pack
