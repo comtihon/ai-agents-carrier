@@ -568,13 +568,22 @@ class ApplicationContainer:
                     reason = f"PR #{pr_number} in {repo} is {label} — nothing to do"
                     logger.info("run %s: PR closed/merged while parked in quota queue, cancelling: %s", run_id, reason)
                     run.status = "cancelled"
-                    run.state = {**(run.state or {}), "error": reason}
+                    run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
                     run.touch()
                     await self.run_repository.update(run)
-                    runner = self.runner_for_run(run)
-                    if runner is not None:
+                    cancel_runner = self.runner_for_run(run)
+                    if cancel_runner is not None:
                         from app.infrastructure.orchestration.on_finish import run_on_finish
-                        await run_on_finish(runner, run, self.run_repository)
+                        await run_on_finish(cancel_runner, run, self.run_repository)
+                    else:
+                        # No runner available — release any claim label directly
+                        # via a minimal release_claim on_finish so the PR is not
+                        # stuck with the carrier-fixing label forever.
+                        logger.warning(
+                            "run %s: workflow '%s' not available on this replica; "
+                            "on_finish steps (label release) are skipped for the quota-cancel",
+                            run.id, run.graph_id,
+                        )
                     return True  # claimed as waiting_quota; now cancelled, do not re-queue
             except Exception as exc:
                 logger.warning(
@@ -1592,6 +1601,43 @@ class ApplicationContainer:
         except Exception:
             logger.exception("Failed to persist disable of workflow '%s' (%s)", workflow_id, reason)
 
+    async def _cancel_if_pr_closed(self, run: GraphRun, runner: Any) -> bool:
+        """Check if the PR associated with *run* is still open.
+
+        Returns True (and cancels the run + runs on_finish) when the PR has been
+        closed or merged.  Returns False and does nothing when the PR is still
+        open, the run has no PR context, or the GitHub integration is absent.
+        Errors are swallowed so the caller may fall through to the normal path.
+        """
+        trigger = (run.state or {}).get("trigger_payload") or {}
+        pr_number_raw = str(trigger.get("pr_number") or "").strip()
+        repo = str(trigger.get("repo") or "").strip()
+        installation = str(trigger.get("installation_id") or "").strip()
+        if not (pr_number_raw and repo and self.github is not None):
+            return False
+        try:
+            pr_number = int(pr_number_raw)
+            client = await self.github.client_for(installation or None, [repo])
+            pr = await client.get_pull(repo, pr_number)
+            pr_state = str(pr.get("state") or "open").lower()
+            merged = bool(pr.get("merged"))
+            if pr_state != "closed" and not merged:
+                return False
+            label = "merged" if merged else "closed"
+            reason = f"PR #{pr_number} in {repo} is {label} — nothing to do"
+            logger.info("run %s: PR closed/merged during wait, cancelling: %s", run.id, reason)
+            run.status = "cancelled"
+            run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
+            run.touch()
+            await self.run_repository.update(run)
+            if runner is not None:
+                from app.infrastructure.orchestration.on_finish import run_on_finish
+                await run_on_finish(runner, run, self.run_repository)
+            return True
+        except Exception as exc:
+            logger.warning("run %s: could not check PR state on recovery (%s); continuing", run.id, exc)
+            return False
+
     async def _recover_run(self, run: GraphRun) -> None:
         if run.status == "waiting_quota":
             # Parked in a runtime's quota queue: nothing runs it, the queue
@@ -1648,6 +1694,10 @@ class ApplicationContainer:
         config = {"configurable": {"thread_id": run.id}}
 
         if run.status == "waiting_agent":
+            # PR-state guard: if the trigger PR was closed/merged while the agent
+            # was running, cancel now instead of reconnecting or failing.
+            if await self._cancel_if_pr_closed(run, runner):
+                return
             # If the agent URL is known, probe it — the pod may still be running.
             agent_url = run.agent_url
             agent_alive = False
@@ -1700,6 +1750,10 @@ class ApplicationContainer:
             return
 
         if run.status == "waiting_approval":
+            # PR-state guard: if the trigger PR was closed/merged while waiting
+            # for approval, cancel now instead of restoring the checkpoint.
+            if await self._cancel_if_pr_closed(run, runner):
+                return
             # With MongoDB checkpointer the interrupt state is already persisted.
             # Check for a valid checkpoint before falling back to re-execution.
             try:

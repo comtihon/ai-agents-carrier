@@ -307,6 +307,30 @@ async def _cleanup_pvc(run, lease_repo, namespace: str) -> None:
         logger.warning("_cleanup_pvc: run %s: %s", run.id, exc)
 
 
+async def _cancel_child_runs(run: Any, run_repository: Any) -> None:
+    """Cancel open job-kind child runs spawned by dynamic steps of *run*.
+
+    Best effort: errors are logged and swallowed so the caller's teardown
+    path is not interrupted.
+    """
+    try:
+        children = await run_repository.list_open_job_runs(parent_run_id=run.id)
+        for child in children:
+            try:
+                child_run = await run_repository.get(child.id)
+                if child_run is None or child_run.status not in ("running", "waiting_agent", "waiting_approval", "waiting_quota"):
+                    continue
+                child_run.status = "cancelled"
+                child_run.state = {**(child_run.state or {}), "error": "Parent run cancelled (PR closed/merged)"}
+                child_run.touch()
+                await run_repository.update(child_run)
+                logger.info("run %s: cancelled child run %s (PR closed)", run.id, child.id)
+            except Exception:
+                logger.warning("run %s: could not cancel child run %s", run.id, child.id, exc_info=True)
+    except Exception:
+        logger.warning("run %s: _cancel_child_runs failed", run.id, exc_info=True)
+
+
 async def _close_openhands_conversations(runner: YamlGraphRunner, state: dict) -> None:
     if runner._openhands is None:
         return
@@ -722,19 +746,29 @@ async def _stream_graph_to_pause(
         return
     except PrClosedError as exc:
         # The PR was closed or merged before (or while) the run did any work.
-        # End cleanly so on_finish steps still run (releasing claim labels).
+        # End cleanly so on_finish steps still run (releasing claim labels,
+        # but not posting the explain comment — the PR is gone or merged).
         reason = str(exc)
         logger.info("run %s: %s", run.id, reason)
         run.status = "cancelled"
         run.state = await merge_out_of_band_state(
             run_repository, run.id,
-            {**(run.state or {}), "error": reason},
+            {**(run.state or {}), "error": reason, "_pr_closed_cancel": True},
         )
         run.current_step = None
         run.touch()
         await run_repository.update(run)
+        # Cancel dynamic-step child job runs so they do not continue after the
+        # parent is gone (best effort — orphan cleanup also handles this).
+        await _cancel_child_runs(run, run_repository)
         from app.infrastructure.orchestration.on_finish import run_on_finish
         await run_on_finish(runner, run, run_repository)
+        await _close_openhands_conversations(runner, current_state)
+        from app.core.config import get_settings as _get_settings
+        if runner._pvc_lease_repository is not None:
+            await _cleanup_pvc(run, runner._pvc_lease_repository, _get_settings().agent_namespace)
+        from app.services.agent_cleanup import cleanup_run_agents
+        await cleanup_run_agents(run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository)
         return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
@@ -2949,6 +2983,10 @@ class YamlGraphRunner:
         """
         graph_id = self.id
         output_key = step.get("output_key") or "github_event"
+        # By default the guard is active (True).  Workflows that intentionally
+        # react to a PR being closed (e.g. a "post-merge cleanup" rule) must
+        # opt out by setting ``skip_if_pr_closed: false`` on the trigger step.
+        guard_enabled: bool = step.get("skip_if_pr_closed", True) is not False
 
         async def node(state: dict) -> dict:
             payload = state.get("trigger_payload") or {}
@@ -2962,10 +3000,13 @@ class YamlGraphRunner:
 
             # Fresh PR-state guard: a webhook payload can be minutes old by
             # the time the run starts; a PR merged in the meantime wastes work.
+            # Skip when the step opted out, or when the event itself reports
+            # action="closed" — a rule may intentionally react to a close event.
             pr_number_raw = str(payload.get("pr_number") or "").strip()
             repo = str(payload.get("repo") or "").strip()
             installation = str(payload.get("installation_id") or "").strip()
-            if pr_number_raw and repo and self._github is not None:
+            event_action = str(payload.get("action") or "").lower()
+            if guard_enabled and pr_number_raw and repo and self._github is not None and event_action != "closed":
                 try:
                     pr_number = int(pr_number_raw)
                     client = await self._github.client_for(installation or None, [repo])
@@ -3109,8 +3150,6 @@ class YamlGraphRunner:
                     else:
                         # A label that is not there is fine: the goal is "not there".
                         result = {"removed": [lbl for lbl in labels if await client.remove_label(repo, number, lbl)]}
-            except PrClosedError:
-                raise  # always propagate: ends the run cleanly regardless of ignore_errors
             except (GitHubApiError, ValueError) as exc:
                 if step.get("ignore_errors"):
                     return {

@@ -283,6 +283,9 @@ steps:
     type: github
     operation: add_labels
     labels: [carrier-fixing]
+  - id: check_open                     # guard: skip the rest when already merged
+    type: github
+    operation: check_pr_open
   - id: fix
     type: claude-agent
     agent_id: coder
@@ -308,8 +311,26 @@ on_finish:
     type: github
     operation: comment
     text: "carrier stopped on this PR ({run_status}): {run_error}"
-    when: run_status != "completed" or not approved
+    when: (run_status != "completed" or not approved) and not _pr_closed_cancel
     ignore_errors: true
+```
+
+The `check_pr_open` step raises `PrClosedError` and ends the run as `cancelled`
+(without posting the `explain` comment) when the PR was merged or closed before
+the agent begins.  The `_pr_closed_cancel` flag in state lets the `explain` step
+skip posting a comment to a PR that is already gone or merged.
+
+The step JSON for a deployed Mongo `dependabot-fix` definition (insert after
+the `claim` step):
+
+```json
+{"id": "check_open", "type": "github", "operation": "check_pr_open"}
+```
+
+And update the `explain` on_finish step's `when` condition to:
+
+```
+(run_status != "completed" or not approved) and not _pr_closed_cancel
 ```
 
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
