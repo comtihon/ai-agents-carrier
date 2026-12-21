@@ -1402,8 +1402,9 @@ async def test_the_next_attempt_reloads_the_session_in_the_same_directory(server
         assert "HISTORY" not in out["result"]
         # Done: the checkpoint is gone, so a later visit starts normally.
         assert quota_checkpoint_key("code") not in runs.run.state
-        # The directory is recorded for removal when this attempt's run ends.
-        assert [w.dir for w in runs.run.runner_workspaces] == ["/home/val/carrier-workspaces/run-1"]
+        # The reused directory stays recorded under the first attempt's run only:
+        # cleaning up this one (e.g. after a restart) must not delete it.
+        assert runs.run.runner_workspaces == []
     finally:
         await fake.stop()
 

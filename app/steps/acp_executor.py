@@ -610,10 +610,14 @@ async def run_acp_agent(
                 # The machine reports its workspace when it connects.
                 runner = await hub.backend.get_runner(runner.id) or runner
             cwd = _session_cwd(agent_def, runner, run_id)
-            if checkpoint is not None and checkpoint.get("cwd"):
-                # The earlier attempt's directory: its files are still there.
+            reused = checkpoint is not None and bool(checkpoint.get("cwd"))
+            if reused:
+                # The earlier attempt's directory: its files are still there. It
+                # stays recorded under that attempt's run only, so cleaning up
+                # this one (a restart closes an in-flight attempt) cannot delete
+                # it; the machine's workspace autoclean removes it in the end.
                 cwd = str(checkpoint["cwd"])
-            if runner is not None and not (agent_def.agent_input or {}).get("acp_cwd"):
+            if runner is not None and not reused and not (agent_def.agent_input or {}).get("acp_cwd"):
                 # Record the directory so runner_workspaces can remove it when the run ends.
                 # A configured acp_cwd is the user's own directory and is never recorded.
                 _add_ws = getattr(sink.repo, "add_runner_workspace", None)
@@ -816,7 +820,7 @@ async def run_acp_agent(
         attempt's were revoked when it ended). A failed load leaves ``conn``
         usable for a new session.
         """
-        nonlocal session_id, loading
+        nonlocal conn, session_id, loading
         assert conn is not None and checkpoint is not None
         old = str(checkpoint["session_id"])
         if not caps.get("loadSession"):
@@ -833,6 +837,15 @@ async def run_acp_agent(
         except AcpMethodError as exc:
             logger.info("[step '%s'] agent '%s' could not reload session %s: %s", step_id, agent_def.id, old, exc)
             sink.add(f"earlier session could not be reloaded ({exc}); starting a new one")
+            return False
+        except Exception as exc:  # noqa: BLE001 — a hung or dropped load must not fail the step
+            # The connection may be out of step (a timed-out load, a drop):
+            # a new session goes on a fresh one.
+            logger.warning("[step '%s'] agent '%s': reloading session %s failed: %s", step_id, agent_def.id, old, exc)
+            sink.add(f"earlier session could not be reloaded ({type(exc).__name__}); starting a new one")
+            loading = False
+            await conn.close()
+            conn = await open_connection()
             return False
         finally:
             loading = False

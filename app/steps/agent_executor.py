@@ -171,13 +171,16 @@ async def _build_previous_task(
 
 async def _quota_resume_checkpoint(
     state: dict[str, Any], run_repository: Any, run_id: str, step_id: str, task_key: str,
+    agent_task_repository: Any = None,
 ) -> dict[str, Any] | None:
     """The quota checkpoint this attempt of *step_id* goes on from, if any.
 
     A dynamic job's next attempt is a new child run: its job runner passes the
     previous attempt's checkpoint in ``state["_resume_checkpoint"]``. A
     workflow step parked on the quota queue runs again in the same run with
-    the same task key: its own checkpoint is in run.state.
+    the same task key: its own checkpoint is in run.state, used only while
+    that task is still ``limited`` (a finished step's checkpoint can linger in
+    a run.state written back from memory).
     """
     passed = state.get("_resume_checkpoint")
     if isinstance(passed, dict):
@@ -192,9 +195,17 @@ async def _quota_resume_checkpoint(
         logger.debug("run %s: could not read the quota checkpoint of step %s", run_id, step_id, exc_info=True)
         return None
     found = ((run.state or {}) if run is not None else {}).get(quota_checkpoint_key(step_id))
-    if isinstance(found, dict) and found.get("task_key") == task_key:
-        return found
-    return None
+    if not isinstance(found, dict) or found.get("task_key") != task_key:
+        return None
+    if agent_task_repository is not None:
+        try:
+            task = await agent_task_repository.get_task(task_key)
+        except Exception:  # noqa: BLE001 — unknown task state: do not resume blindly
+            logger.debug("task %s: could not read its status", task_key, exc_info=True)
+            return None
+        if (task or {}).get("status") != "limited":
+            return None
+    return found
 
 
 def _build_agent_config(
@@ -209,8 +220,13 @@ def _build_agent_config(
     workflow_brain_write_prefixes: list[str] | None = None,
     brain_namespace: str | None = None,
     workflow_team_id: str | None = None,
+    workspace_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``agent_config`` payload to forward in ``POST /start``.
+
+    *workspace_run_id*: the run whose id fills ``{workflow_id}`` in the ``s3``
+    addon's path, when not *run_id* (an attempt resumed after a usage limit
+    keeps the first attempt's archive). Grants always name *run_id*.
 
     The payload is built from ``agent_def.agent_input`` (which is passed
     through wholesale as ``extra`` and also promoted to top-level fields when
@@ -292,7 +308,7 @@ def _build_agent_config(
         from app.steps.acp_runner_workspace import workspace_path
 
         s3_addon = agent_def.s3_addon
-        s3_path = workspace_path(s3_addon.path, run_id or "", state)
+        s3_path = workspace_path(s3_addon.path, workspace_run_id or run_id or "", state)
         extra["s3_bucket"] = s3_addon.bucket
         extra["s3_path"] = s3_path
 
@@ -1172,12 +1188,14 @@ async def execute_agent_step(
     # An earlier attempt of this step that stopped on its account's usage limit:
     # go on where it stopped (acp_executor), in the same workspace archive.
     resume_checkpoint = (
-        await _quota_resume_checkpoint(state, run_repository, run_id, step_id, task_key)
+        await _quota_resume_checkpoint(state, run_repository, run_id, step_id, task_key, agent_task_repository)
         if agent_def.protocol == "acp" and agent_def.default_runtime != "pool" else None
     )
-    workspace_run_id = str((resume_checkpoint or {}).get("workspace_run_id") or run_id)
+    if resume_checkpoint is not None and resume_checkpoint.get("agent_id") not in (None, agent_def.id):
+        resume_checkpoint = None  # another agent's: nothing of it applies
     agent_config_payload = _build_agent_config(
-        agent_def, settings, step=step, run_id=workspace_run_id, state=state, datasource_grants=datasource_grants,
+        agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
+        workspace_run_id=(resume_checkpoint or {}).get("workspace_run_id"),
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
         brain_namespace=await _effective_brain_namespace(workflow_team_id),
