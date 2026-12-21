@@ -61,6 +61,9 @@ class Rule(BaseModel):
     conclusions: list[str] = Field(default_factory=list)   # success, failure, timed_out, cancelled, ...
     authors: list[str] = Field(default_factory=list)       # see subject_author, e.g. dependabot[bot]
     labels: list[str] = Field(default_factory=list)        # any of these labels on the PR / issue
+    # None of these labels on the PR / issue, e.g. needs_human: a PR a workflow
+    # handed to a person is not picked up again on its next push.
+    exclude_labels: list[str] = Field(default_factory=list)
     update_types: list[str] = Field(default_factory=list)  # patch, minor, major
     pull_request: bool | None = None                       # True: PR subjects only; False: none
     # issues / issue_comment events about a pull request (GitHub sends PR
@@ -82,7 +85,7 @@ class Rule(BaseModel):
     wait_for_all_checks: bool = False
     wait_exclude_checks: list[str] = Field(default_factory=list)
 
-    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "update_types", "wait_exclude_checks")
+    @field_validator("events", "actions", "repos", "branches", "conclusions", "authors", "labels", "exclude_labels", "update_types", "wait_exclude_checks")
     @classmethod
     def _strip(cls, value: list[str]) -> list[str]:
         return _clean(value)
@@ -221,6 +224,7 @@ def matches(rule: Rule, subject: dict[str, Any]) -> bool:
         (effective_conclusions, lambda: _in(subject.get("conclusion") or "", rule.conclusions)),
         (rule.authors, lambda: (is_pr or is_issue) and _in(subject_author(subject), rule.authors)),
         (rule.labels, lambda: any(x.lower() in labels for x in rule.labels)),
+        (rule.exclude_labels, lambda: not any(x.lower() in labels for x in rule.exclude_labels)),
         (rule.update_types, lambda: is_pr and _in(subject.get("update_type") or MAJOR, rule.update_types)),
     )
     if rule.pull_request is not None and rule.pull_request != is_pr:
@@ -248,7 +252,7 @@ def needs_pull_request(policy: GitHubPolicy) -> bool:
     update type, title) that a check event does not carry, so they must be
     fetched."""
     return any(
-        r.enabled and (r.authors or r.labels or r.update_types or r.action == "auto_merge") for r in policy.rules
+        r.enabled and (r.authors or r.labels or r.exclude_labels or r.update_types or r.action == "auto_merge") for r in policy.rules
     )
 
 
