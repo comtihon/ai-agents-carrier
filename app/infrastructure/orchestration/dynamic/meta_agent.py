@@ -135,11 +135,18 @@ How to orchestrate:
 - A running agent that asks a question is waiting for your answer: answer it, or rewind/redirect it.
 - You may message running agents (new information, a changed requirement), interrupt them when what they do
   is going wrong, or stop them when their work is no longer needed.
-- Ask a human only for what no agent and no data can tell you.
-- depends_on must form a DAG. Loops happen by rewinding, never with cycles.
+{human_rule}- depends_on must form a DAG. Loops happen by rewinding, never with cycles.
 - Each job prompt is the complete brief for its agent: goal, scope, inputs it will receive, what to output.
 - Keep it lean: the fewest jobs that do the work well. Finish as soon as the request is satisfied.
 """
+
+_HUMAN_RULE = "- Ask a human only for what no agent and no data can tell you.\n"
+_BYPASS_RULE = "- Nobody can answer questions during this run: decide yourself; use needs_human only for what no agent and no data can tell you.\n"
+
+
+def _system(bypass: bool) -> str:
+    return _SYSTEM.replace("{human_rule}", _BYPASS_RULE if bypass else _HUMAN_RULE)
+
 
 _ACTIONS_BASE = """Actions (a decision is a list of them, applied in order):
 - {"kind": "add_jobs", "jobs": [{"id": "<slug>", "category": "...", "agent_id": "<from roster>", "title": "...",
@@ -178,6 +185,7 @@ _SITUATIONS = {
     "question": "An agent stopped and asks questions; its job waits for you.",
     "live_question": "A running agent asks a question and is waiting for the answer.",
     "needs_help": "A job asks for information or help; it waits for you.",
+    "change_request": "A validator failed its check (legacy: now routed back to the coder by the engine).",
     "failure": "A job keeps failing; it waits for you.",
     "rejected": "A human rejected your last decision. Decide again, addressing their reason.",
     "human_answer": "A human answered your question.",
@@ -230,7 +238,7 @@ def render_view(view: MetaView) -> str:
     if config.dispatcher_instructions.strip():
         context.append("Author's instructions:\n" + config.dispatcher_instructions.strip())
     situations = "\n".join(
-        f"- {s.kind}{' (job ' + s.job_id + ')' if s.job_id else ''}: {_SITUATIONS[s.kind]}"
+        f"- {s.kind}{' (job ' + s.job_id + ')' if s.job_id else ''}: {_SITUATIONS.get(s.kind, 'Something needs a decision.')}"
         + (f"\n  {_truncate(s.detail, 3000)}" if s.detail else "")
         for s in view.situations
     )
@@ -256,15 +264,16 @@ class LlmMetaAgent:
         self._llm_call = llm_call
         self.usage: dict[str, int] = {}
 
-    async def _ask(self, user: str) -> str:
-        text, usage = await self._llm_call(_SYSTEM, user)
+    async def _ask(self, user: str, bypass: bool = False) -> str:
+        text, usage = await self._llm_call(_system(bypass), user)
         for k, v in (usage or {}).items():
             self.usage[k] = self.usage.get(k, 0) + int(v or 0)
         return text
 
     async def decide(self, view: MetaView, validate: Validate) -> MetaDecision:
         user = render_view(view)
-        text = await self._ask(user)
+        bypass = view.config.automation == "bypass"
+        text = await self._ask(user, bypass)
         # One repair turn; an answer that only asks a human nobody is there to
         # answer (bypass) gets one more, as a normal turn, instead of failing.
         # If still invalid after repair, the caller (_consult) routes to needs_human.
@@ -284,7 +293,8 @@ class LlmMetaAgent:
                     text = await self._ask(
                         user + "\n\nNobody answers in bypass mode. "
                         "If you truly need a human, use needs_human with a clear question. "
-                        "Otherwise decide yourself with your best judgement."
+                        "Otherwise decide yourself with your best judgement.",
+                        bypass,
                     )
                     continue
                 raise DispatcherError("meta-agent answer still invalid after repair: " + "; ".join(errors))
@@ -296,5 +306,6 @@ class LlmMetaAgent:
                 + _truncate(text, 8000)
                 + "\n\nIt was rejected for these reasons:\n- "
                 + "\n- ".join(errors)
-                + "\n\nAnswer again, fixing every problem."
+                + "\n\nAnswer again, fixing every problem.",
+                bypass,
             )

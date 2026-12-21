@@ -1709,7 +1709,7 @@ class YamlGraphRunner:
         sg.add_edge(START, step_ids[0])
 
         _MULTI_OUTPUT_TYPES = frozenset(
-            {"switch", "langgraph-agent", "claude-agent", "human_approval"}
+            {"switch", "langgraph-agent", "claude-agent", "human_approval", "dynamic"}
         )
 
         for i, step in enumerate(self._steps):
@@ -1752,8 +1752,8 @@ class YamlGraphRunner:
                 if step_type not in _MULTI_OUTPUT_TYPES and len(routes) > 1:
                     raise ValueError(
                         f"Step '{sid}' (type={step_type}) cannot have more than "
-                        f"1 route; only switch, langgraph-agent, and "
-                        f"claude-agent support multiple routes."
+                        f"1 route; only switch, langgraph-agent, "
+                        f"claude-agent, human_approval and dynamic support multiple routes."
                     )
                 # A direct edge skips the router, so any route carrying
                 # wait_seconds must go through add_conditional_edges to honor it.

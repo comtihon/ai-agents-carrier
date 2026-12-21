@@ -416,3 +416,20 @@ async def test_jobs_have_no_github_repositories_unless_the_step_lists_them():
         await stream_graph_to_pause(runner, run, repo, {"request": "x"})
     assert run.status == "completed", run.state.get("error")
     assert seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_output_mapping_lifts_approved_and_needs_human_to_top_level_state():
+    meta = _meta_llm(add(_job("code", "execution", "coder")), FINISH)
+
+    async def fake_execute(step, state, backend, run_id, cb, **kw):
+        return {"summary": "done"}
+
+    steps = [{**STEPS[0], "automation": "auto", "output_mapping": {"approved": "approved", "needs_human": "needs_human"}}, STEPS[1]]
+    runner, run, repo = await _setup(steps)
+    p1, p2, p3 = _patched(meta, fake_execute)
+    with p1, p2, p3:
+        await stream_graph_to_pause(runner, run, repo, {"request": "r"})
+    assert run.status == "completed", run.state.get("error")
+    assert run.state["approved"] is True and run.state["needs_human"] is False
+    assert run.state["outcome"]["status"] == "completed"

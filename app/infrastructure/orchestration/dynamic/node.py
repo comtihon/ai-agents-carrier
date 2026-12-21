@@ -68,7 +68,32 @@ def state_fields(step: dict[str, Any]) -> dict[str, Any]:
     """State keys a dynamic step writes; LangGraph drops undeclared keys."""
     if step.get("type") != "dynamic":
         return {}
-    return {output_key(step): Any}
+    fields: dict[str, Any] = {output_key(step): Any}
+    mapping = step.get("output_mapping")
+    if isinstance(mapping, dict):
+        for wf_key in mapping.values():
+            fields[str(wf_key)] = Any
+    return fields
+
+
+def lifted_outputs(step: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Top-level state keys of ``output_mapping`` ({result key: state key}).
+
+    ``approved`` is True only for a completed step that did not end in
+    ``needs_human``; ``needs_human`` is always a bool and the question a string,
+    so routes and ``on_finish`` conditions can read them on every outcome.
+    """
+    mapping = step.get("output_mapping")
+    if not isinstance(mapping, dict) or not mapping:
+        return {}
+    needs_human = bool(result.get("needs_human"))
+    source = {
+        "approved": result.get("status") == "completed" and not needs_human,
+        "needs_human": needs_human,
+        "needs_human_question": "",
+        **result,
+    }
+    return {str(wf_key): source.get(src) for src, wf_key in mapping.items()}
 
 
 class _RunStore:
@@ -545,7 +570,8 @@ def make_dynamic_node(runner: "YamlGraphRunner", step: dict[str, Any]):
         drop_hub(run_id, step_id)
         await _let_go_quota(quota, step_id)
         dag = DynamicRunState.model_validate(final["dag"])
-        update: dict[str, Any] = {out_key: result_of(dag)}
+        result = result_of(dag)
+        update: dict[str, Any] = {out_key: result, **lifted_outputs(step, result)}
         approvals = final.get("approvals") or []
         if approvals:
             update["approval_history"] = [*(state.get("approval_history") or []), *approvals]

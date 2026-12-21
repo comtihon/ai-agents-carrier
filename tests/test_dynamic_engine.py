@@ -16,12 +16,12 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from app.domain.models.dynamic import DynamicConfig, DynamicRunState, Job, JobAttempt
+from app.domain.models.dynamic import Decision, DynamicConfig, DynamicRunState, Job, JobAttempt, Situation
 from app.infrastructure.orchestration.dynamic.dispatcher import ProposedJob, validate_jobs
-from app.infrastructure.orchestration.dynamic.engine import AttemptResult, JobOutcome
+from app.infrastructure.orchestration.dynamic.engine import AttemptResult, JobDag, JobOutcome, reset_for_retry
 from app.infrastructure.orchestration.dynamic.graph import build_job_graph, initial_input
 from app.infrastructure.orchestration.dynamic.hub import JobHub
-from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent, MetaDecision, MetaView
+from app.infrastructure.orchestration.dynamic.meta_agent import LlmMetaAgent, MetaAction, MetaDecision, MetaView
 
 
 def _cfg(**over: Any) -> DynamicConfig:
@@ -863,14 +863,47 @@ async def test_needs_human_in_result_of():
 
 
 def test_no_ask_human_in_bypass_prompt():
-    """In bypass mode, ask_human does not appear anywhere in the meta-agent's prompt."""
+    """In bypass mode, nobody is told to ask a human: not in system, user prompt or repair messages."""
     from app.infrastructure.orchestration.dynamic.meta_agent import MetaView, render_view
+
+    def mentions_human_ask(text: str) -> bool:
+        low = text.lower()
+        return "ask a human" in low or "ask_human" in low
 
     cfg_bypass = _cfg(automation="bypass")
     view = MetaView(request="test", config=cfg_bypass, roster="", dag=DynamicRunState(step_id="x"), situations=[])
     prompt = render_view(view)
-    assert "ask_human" not in prompt, "ask_human must not appear in bypass prompt"
+    assert not mentions_human_ask(prompt), "ask_human must not appear in bypass prompt"
     assert "needs_human" in prompt, "needs_human must appear in bypass prompt"
+
+    seen: list[tuple[str, str]] = []
+    answers = iter(['{"summary": "x", "actions": []}', '{"summary": "x", "actions": [{"kind": "finish", "text": "ok"}]}'])
+
+    async def llm(system: str, user: str):
+        seen.append((system, user))
+        return next(answers), None
+
+    import asyncio
+
+    dag = JobDag(config=cfg_bypass, state=DynamicRunState(step_id="x"), meta=LlmMetaAgent(llm), roster="", request="r", run_id="r1")
+    # A blocked job's situation, so validate() produces its own repair wording too.
+    job = Job(id="code", category="execution", agent_id="coder", prompt="p", status="waiting")
+    dag.state.jobs.append(job)
+    sit = [Situation(kind="failure", job_id="code")]
+    asyncio.run(LlmMetaAgent(llm).decide(
+        MetaView("r", cfg_bypass, "", dag.state, sit), lambda d: dag.validate(d, sit) if d.actions else ["the decision has no actions"],
+    ))
+    assert len(seen) == 2
+    for system, user in seen:
+        assert not mentions_human_ask(system) and not mentions_human_ask(user)
+
+    # validate() repair messages are mode specific
+    wrong = MetaDecision(actions=[MetaAction(kind="message", job_id="other", text="hi")])
+    dag.state.jobs.append(Job(id="other", category="execution", agent_id="coder", prompt="p"))
+    errors = dag.validate(wrong, sit)
+    assert errors and not any(mentions_human_ask(e) for e in errors)
+    phase = dag.validate(MetaDecision(actions=[MetaAction(kind="message", job_id="other", text="hi")]), [Situation(kind="phase_done")])
+    assert phase and not any(mentions_human_ask(e) for e in phase)
 
     cfg_plan = _cfg(automation="plan")
     view2 = MetaView(request="test", config=cfg_plan, roster="", dag=DynamicRunState(step_id="x"), situations=[])
@@ -999,3 +1032,133 @@ def test_job_head_sha_and_validator_last_sha_survive_save_load():
     loaded = DynamicRunState.model_validate(raw)
     assert loaded.job_head_sha == {"code": "abc123"}
     assert loaded.validator_last_sha == {"qa": "abc123"}
+
+
+# ─── review fixes: escalation by mode, head_sha, old runs, retry reset ───────
+
+
+async def test_stale_sha_in_non_bypass_raises_a_failure_situation():
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        {"kind": "fail", "text": "giving up"},
+    )
+    runner = FakeRunner({
+        "code": [F(summary="v1", head_sha="abc"), F(summary="v2", head_sha="abc")],
+        "qa": [F(verdict="fail", feedback="wrong")],
+    })
+    h = Harness(_cfg(automation="auto"), meta, runner)
+    assert await h.advance() == "failed"
+    assert not h.state.needs_human
+    assert meta.kinds()[1] == ["failure"] and "abc" in meta.views[1].situations[0].detail["error"]
+
+
+async def test_no_targets_in_non_bypass_raises_a_failure_situation_and_in_bypass_needs_human():
+    def build(mode: str):
+        meta = ScriptedMeta(
+            add(_job("code", "execution", "coder"), _job("qa", "validation", "tester")),
+            {"kind": "fail", "text": "giving up"},
+        )
+        runner = FakeRunner({"qa": [F(verdict="fail", feedback="wrong")]})
+        return meta, Harness(_cfg(automation=mode), meta, runner)
+
+    meta, h = build("auto")
+    assert await h.advance() == "failed"
+    assert meta.kinds()[1] == ["failure"] and not h.state.needs_human
+    meta, h = build("bypass")
+    assert await h.advance() == "needs_human"
+    assert "no execution targets" in (h.state.needs_human_question or "")
+
+
+async def test_rework_without_head_sha_escalates_only_when_one_was_reported_before():
+    def build(mode: str, first: dict):
+        meta = ScriptedMeta(
+            add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+            {"kind": "fail", "text": "giving up"},
+            finish(),
+        )
+        runner = FakeRunner({"code": [F(summary="v1", **first), F(summary="v2")],
+                             "qa": [F(verdict="fail", feedback="wrong"), F(verdict="pass")]})
+        return meta, Harness(_cfg(automation=mode), meta, runner)
+
+    _, h = build("bypass", {"head_sha": "abc"})
+    assert await h.advance() == "needs_human"
+    assert "head_sha" in (h.state.needs_human_question or "")
+    meta, h = build("auto", {"head_sha": "abc"})
+    assert await h.advance() == "failed"
+    assert meta.kinds()[1] == ["failure"]
+    # never reported (not a git repo): the rework proceeds as before
+    meta = ScriptedMeta(add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])), finish())
+    runner = FakeRunner({"qa": [F(verdict="fail", feedback="wrong"), F(verdict="pass")]})
+    h = Harness(_cfg(automation="bypass"), meta, runner)
+    assert await h.advance() == "completed"
+    assert "head_sha" in runner.payload("code", 2)["instructions"]
+
+
+def test_needs_human_closes_open_decisions():
+    state = DynamicRunState(step_id="x")
+    state.decisions.append(Decision(id="d1", kind="plan", summary="old gate"))
+    dag = JobDag(config=_cfg(automation="bypass"), state=state, meta=None, roster="", request="r", run_id="r1")
+    dag._needs_human("q")
+    assert state.open_decisions() == []
+    assert state.decisions[0].approved is False and "needs_human" in state.decisions[0].reason
+
+
+def test_reset_for_retry_clears_needs_human_and_review_tracking():
+    state = DynamicRunState(
+        step_id="x", needs_human=True, needs_human_question="q", status="needs_human", review_rounds={"code": 3},
+        job_head_sha={"code": "a"}, validator_last_sha={"qa": "a"},
+    )
+    out = DynamicRunState.model_validate(reset_for_retry(state.model_dump(mode="json")))
+    assert out.needs_human is False and not out.needs_human_question
+    assert out.review_rounds == {} and out.job_head_sha == {} and out.validator_last_sha == {}
+
+
+async def test_old_run_with_a_persisted_change_request_situation_can_be_consulted():
+    from app.infrastructure.orchestration.dynamic.meta_agent import render_view
+
+    raw = DynamicRunState(step_id="x", situations=[Situation(kind="change_request", job_id="qa", detail={"feedback": "no"})]).model_dump(mode="json")
+    state = DynamicRunState.model_validate(raw)
+    view = MetaView("r", _cfg(automation="auto"), "", state, list(state.situations))
+    assert "change_request (job qa)" in render_view(view)
+
+    async def llm(system, user):
+        return '{"summary": "s", "actions": [{"kind": "finish", "text": "ok"}]}', None
+
+    decision = await LlmMetaAgent(llm).decide(view, lambda d: [])
+    assert decision.actions[0].kind == "finish"
+
+
+async def test_ask_mode_gates_a_rearrangement_after_a_job_failure():
+    """Ported: a meta-agent rewind (now only after failures/needs_help, not verdict fail) still needs approval in ask mode."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
+        {"kind": "rewind", "job_ids": ["code"], "text": "fix it"},
+        finish(),
+    )
+    runner = FakeRunner({"code": [JobOutcome(status="failed", error="crash"), F(summary="v2")]})
+    h = Harness(_cfg(automation="ask", limits={"max_retries": 0}), meta, runner)
+    assert await h.advance() == "gate"                       # plan
+    assert await h.advance({"approved": True}) == "gate"     # rewind
+    assert h.state.open_decisions()[0].kind == "rearrange"
+    assert await h.advance({"approved": True}) == "completed"
+
+
+async def test_meta_rewinds_to_the_researcher_after_a_coder_asks_for_help_and_everything_after_reruns():
+    """Ported: the meta-agent can still rewind further back than the coder (to the researcher)."""
+    def rewind_to_research(view: MetaView) -> dict:
+        s = view.situations[0]
+        assert s.kind == "needs_help" and s.job_id == "code"
+        return {"kind": "rewind", "job_ids": ["research", "code"], "text": "Find out how X streams."}
+
+    meta = ScriptedMeta(
+        add(_job("research", "planning", "researcher"), _job("code", "execution", "coder", ["research"]),
+            _job("review", "validation", "tester", ["code"])),
+        rewind_to_research,
+        finish(),
+    )
+    runner = FakeRunner({"code": [F(summary="stuck", delegate="how does X stream?"), F(summary="v2")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert [c[0] for c in runner.calls] == ["research", "code", "research", "code", "review"]
+    assert "how X streams" in runner.payload("research", 2)["feedback"]
+    assert h.state.rearrangements == 1

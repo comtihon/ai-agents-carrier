@@ -462,6 +462,16 @@ class JobDag:
         # R7: track head_sha for execution jobs; detect stale reworks (coder pushed nothing new)
         if job.category == "execution":
             new_sha = str((result.output or {}).get("head_sha") or "")
+            if not new_sha and attempt.reason == "rewind" and self.state.job_head_sha.get(job.id):
+                # An earlier attempt reported a head_sha, so the repo is git-backed:
+                # a rework that omits it cannot be checked for a new commit.
+                self.state.log("head_sha_missing", job.id, "rework attempt reported no head_sha")
+                self._escalate(
+                    f"Execution job '{job.id}' was asked to rework but did not report `head_sha`, "
+                    f"although an earlier attempt did; cannot verify a new commit was pushed.",
+                    job, attempt.n,
+                )
+                return
             if new_sha:
                 self.state.job_head_sha[job.id] = new_sha
                 # After a rewind: if a pending validator already reviewed this sha, the coder
@@ -475,10 +485,11 @@ class JobDag:
                             "stale_sha_detected", job.id,
                             f"sha={new_sha!r} already reviewed by '{vj.id}'; skipping validator re-run",
                         )
-                        self._needs_human(
+                        self._escalate(
                             f"Execution job '{job.id}' was asked to rework but pushed sha "
                             f"{new_sha!r}, which validator '{vj.id}' already reviewed — "
-                            f"the coder pushed no new commit. Human intervention required."
+                            f"the coder pushed no new commit.",
+                            job, attempt.n,
                         )
                         return
         if result.unread_messages:
@@ -549,10 +560,11 @@ class JobDag:
                 "handback_no_targets", validator.id,
                 f"verdict-fail but no execution targets found; handback_to={handback!r}",
             )
-            self._needs_human(
+            self._escalate(
                 f"Validator '{validator.id}' returned verdict:fail but no execution targets "
                 f"were found (handback_to was empty and the validator has no execution "
-                f"dependencies). Last feedback:\n{feedback}"
+                f"dependencies). Last feedback:\n{feedback}",
+                validator, attempt,
             )
             return
 
@@ -631,6 +643,14 @@ class JobDag:
 
     # ── needs_human (bypass-mode terminal outcome) ────────────────────────────
 
+    def _escalate(self, question: str, job: Job, attempt: int | None) -> None:
+        """Bypass: end the step as needs_human. Other modes: a failure situation for the meta-agent/human."""
+        if self.config.automation == "bypass":
+            self._needs_human(question)
+            return
+        job.status = "waiting"
+        self._situation("failure", job, attempt, {"error": question, "attempts": len(job.attempts)})
+
     def _needs_human(self, question: str) -> None:
         """Finish the step as 'needs_human': surface the question without failing.
 
@@ -642,6 +662,9 @@ class JobDag:
         returns True; ``schedule()`` will call ``_finish_or_fail()`` which
         checks ``needs_human`` first and ends cleanly.
         """
+        # An old gate must not relaunch jobs after the step has ended.
+        for d in self.state.open_decisions():
+            d.resolved, d.approved, d.reason = True, False, "superseded by needs_human"
         self.state.needs_human = True
         self.state.needs_human_question = question
         self.state.finished = True
@@ -930,6 +953,7 @@ class JobDag:
             return [str(exc)]
         errors += trial._structure_errors()
         kinds = {a.kind for a in decision.actions}
+        bypass = self.config.automation == "bypass"
         # R9: needs_human must be the only action in a decision
         if "needs_human" in kinds and len(decision.actions) > 1:
             errors.append("needs_human: must be the only action in a decision")
@@ -942,10 +966,14 @@ class JobDag:
                 if job is not None and job.active:
                     errors.append(
                         f"job {s.job_id!r} waits on its {s.kind.replace('_', ' ')}: "
-                        "answer, rewind, message, remove it or ask a human"
+                        + ("answer, rewind, message, remove it or use needs_human" if bypass
+                           else "answer, rewind, message, remove it or ask a human")
                     )
         if any(s.kind in _PHASE for s in situations) and not kinds & {"add_jobs", "ask_human", "needs_human", "rewind", "update_job"}:
-            errors.append("plan the next jobs (add_jobs), finish, fail, or ask a human")
+            errors.append(
+                "plan the next jobs (add_jobs), finish, fail, or use needs_human" if bypass
+                else "plan the next jobs (add_jobs), finish, fail, or ask a human"
+            )
         return errors
 
     def _check_action(self, a: MetaAction) -> list[str]:
@@ -1248,7 +1276,8 @@ class JobDag:
             instructions = instructions + (
                 "\n\nYou are reworking a previous submission. "
                 "Continue from the branch's current state, address the findings in your feedback, "
-                "push your changes, and report the new commit SHA as `head_sha` in your output."
+                "push your changes, and report the new commit SHA as `head_sha` in your output "
+                "(required: a rework without a new `head_sha` is escalated to a human)."
             )
         payload: dict[str, Any] = {
             "request": self.request,
@@ -1370,6 +1399,8 @@ def reset_for_retry(raw: dict[str, Any]) -> dict[str, Any]:
             ))
     state.situations = [s for s in state.situations if s.kind != "live_question"]
     state.limited = {}
+    state.needs_human, state.needs_human_question = False, None
+    state.review_rounds, state.job_head_sha, state.validator_last_sha = {}, {}, {}
     state.status = "running" if state.jobs else "planning"
     state.finished = False
     state.error = None
