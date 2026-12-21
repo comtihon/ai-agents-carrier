@@ -464,7 +464,9 @@ async def retry_run(
     # Seed the LangGraph checkpoint at the last completed step
     config = _config(run.id)
     if last_done is not None:
-        await runner.graph.aupdate_state(config, accumulated, as_node=last_done)
+        # The checkpoint may still carry the failure that ended the run; the
+        # steps re-run now, so it must not abort the step after them.
+        await runner.graph.aupdate_state(config, {**accumulated, "__failed_step__": None}, as_node=last_done)
         resume_input: Any = None  # resume from checkpoint
     else:
         resume_input = accumulated  # no completed steps — start fresh
@@ -562,7 +564,9 @@ async def restart_from_step(
     # Re-seed LangGraph checkpoint
     config = {"configurable": {"thread_id": run_id}}
     if last_done is not None:
-        await runner.graph.aupdate_state(config, accumulated, as_node=last_done)
+        # The checkpoint may still carry the failure that ended the run; the
+        # steps re-run now, so it must not abort the step after them.
+        await runner.graph.aupdate_state(config, {**accumulated, "__failed_step__": None}, as_node=last_done)
         resume_input: Any = None
     else:
         resume_input = accumulated
