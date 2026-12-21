@@ -365,6 +365,14 @@ def make_job_runner(
                 logger.warning("dynamic job %s attempt %d failed: %s", job.id, attempt.n, exc)
             outcome = JobOutcome(status="failed", error=str(exc))
         runtime_answered.reset(answered_token)
+        if outcome.error != "cancelled" and await _closed_elsewhere(repo, child_id):
+            # Closed from outside while the agent worked (taken over, terminated):
+            # the parent has moved on, so what the agent says now is not the attempt's.
+            logger.warning(
+                "dynamic job %s attempt %d: run %s was closed while its agent worked; its %s outcome is dropped",
+                job.id, attempt.n, child_id, outcome.status,
+            )
+            outcome = JobOutcome(status="failed", error="cancelled")
         if outcome.status == "failed" and outcome.error != "cancelled" and classified is None:
             outcome = await _with_usage_limit(runner, config, job, outcome, failure_text or outcome.error or "", settings)
         await asyncio.shield(_close_child(repo, child, outcome, result, settings, cleanup_run_agents, runner))
@@ -426,6 +434,18 @@ async def _previous_quota_checkpoint(repo: Any, job: Job, attempt: JobAttempt) -
         found = ((child.state or {}) if child is not None else {}).get(quota_checkpoint_key(job.id))
         return found if isinstance(found, dict) else None
     return None
+
+
+async def _closed_elsewhere(repo: Any, child_id: str) -> bool:
+    """Whether the job run *child_id* was cancelled by someone other than its executor."""
+    if repo is None:
+        return False
+    try:
+        fresh = await repo.get(child_id)
+    except Exception:
+        logger.debug("dynamic job run %s: could not re-read its status", child_id, exc_info=True)
+        return False
+    return fresh is not None and fresh.status == "cancelled"
 
 
 async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings, cleanup_run_agents, runner) -> None:

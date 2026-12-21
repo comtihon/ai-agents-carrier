@@ -31,6 +31,7 @@ from app.infrastructure.github.policy import (
     GitHubPolicy,
     Rule,
     checks_state,
+    could_match,
     first_match,
     matches,
     merge_refusal,
@@ -593,7 +594,7 @@ class GitHubEventRouter:
                     continue
                 work.extend((client, inst_id, repo, pr) for pr in prs)
 
-        started = skipped_existing = skipped_pending = api_errors = evals = 0
+        started = skipped_existing = skipped_pending = skipped_unmatched = api_errors = evals = 0
         rate_limited = False
         n = len(work)
         start_at = self._sweep_cursor % n if n else 0
@@ -608,6 +609,29 @@ class GitHubEventRouter:
                 logger.warning("sweeper: PR in %s has no number or head SHA; skipping", repo)
                 continue
             head_key = pr_head_key(repo, pr_number, sha)
+            subject: dict[str, Any] = {
+                "repo": repo,
+                "pr_number": pr_number,
+                "sha": sha,
+                "installation_id": inst_id,
+                "event": "check_run",
+                "action": "completed",
+                "pr_author": (pr.get("user") or {}).get("login"),
+                "labels": [lb.get("name") for lb in (pr.get("labels") or []) if lb.get("name")],
+                "branch": head.get("ref"),
+                "base_branch": (pr.get("base") or {}).get("ref"),
+                "pr_draft": pr.get("draft", False),
+                "pr_state": pr.get("state", "open"),
+                "pr_title": pr.get("title"),
+            }
+            # Pull requests no wait rule can match (another repo, base branch,
+            # author or label) cost no API call: with an App installed on every
+            # repository of an organisation they are most of the list, and
+            # enriching them used up the gate budget before the PRs the rules
+            # are about were reached.
+            if not any(could_match(r, subject) for r in wait_rules):
+                skipped_unmatched += 1
+                continue
 
             # Cheap DB pre-check: nothing to do when every wait rule's
             # workflow already has a run for this key.
@@ -626,21 +650,6 @@ class GitHubEventRouter:
                 self._sweep_cursor = (start_at + offset) % n
                 break
 
-            subject: dict[str, Any] = {
-                "repo": repo,
-                "pr_number": pr_number,
-                "sha": sha,
-                "installation_id": inst_id,
-                "event": "check_run",
-                "action": "completed",
-                "pr_author": (pr.get("user") or {}).get("login"),
-                "labels": [lb.get("name") for lb in (pr.get("labels") or []) if lb.get("name")],
-                "branch": head.get("ref"),
-                "base_branch": (pr.get("base") or {}).get("ref"),
-                "pr_draft": pr.get("draft", False),
-                "pr_state": pr.get("state", "open"),
-                "pr_title": pr.get("title"),
-            }
             if needs_pr:
                 evals += 1
                 await self._enrich(client, subject, policy)
@@ -690,5 +699,6 @@ class GitHubEventRouter:
 
         return (
             f"started={started} skipped_existing={skipped_existing} skipped_pending={skipped_pending} "
+            f"skipped_unmatched={skipped_unmatched} "
             f"api_errors={api_errors} gate_calls={evals}" + (" rate_limited=true" if rate_limited else "")
         )

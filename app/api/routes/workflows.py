@@ -465,7 +465,37 @@ async def _stream_graph(
     input_value: Any,
     base_url: str | None = None,
 ) -> None:
-    """Stream graph execution, updating step statuses in DB after each node."""
+    """Stream graph execution, updating step statuses in DB after each node.
+
+    Executes only while this replica holds the run's lease, as
+    ``stream_graph_to_pause`` does. Without it a run started, resumed, retried
+    or restarted from here had no owner, and once it went a minute without a
+    write the takeover sweeper "recovered" it while it still ran: a second
+    execution, with the first one's agents cut off from their credentials.
+    """
+    from app.application.run_ownership import resolve_ownership
+    from app.domain.exceptions import RunBusyError, RunOwnershipLostError
+
+    ownership = resolve_ownership(runner)
+    if ownership is None:
+        await _stream_graph_unheld(runner, run, container, input_value, base_url)
+        return
+    try:
+        async with ownership.hold(run):
+            await _stream_graph_unheld(runner, run, container, input_value, base_url)
+    except RunBusyError as exc:
+        logger.warning("%s", exc)
+    except RunOwnershipLostError as exc:
+        logger.warning("%s", exc)
+
+
+async def _stream_graph_unheld(
+    runner: YamlGraphRunner,
+    run: GraphRun,
+    container: ApplicationContainer,
+    input_value: Any,
+    base_url: str | None = None,
+) -> None:
     step_ids = [s["id"] for s in runner.steps]
 
     # Bind this run to the runner so node-body helpers
