@@ -180,9 +180,10 @@ class MongoGraphRunRepository:
         are not written (see ``OWNERSHIP_FIELDS``). A run that is not stored
         yet is inserted, as the unconditional upsert used to.
 
-        When the run reaches a terminal error state (``failed``, ``cancelled``,
-        ``rejected``), the ``pr_head_dedup_key`` is unset atomically so that a
-        later retry on the same commit can start a fresh run.
+        ``pr_head_dedup_key`` is intentionally kept on terminal states so the
+        one-run-per-(repo, PR, SHA) guarantee holds permanently.  A new run is
+        only possible on a new head SHA (or via an explicit manual retry of the
+        same run through the UI/API, which reuses the existing run record).
         """
         run.touch()
         doc = self._to_doc(run)
@@ -190,10 +191,6 @@ class MongoGraphRunRepository:
         for name in OWNERSHIP_FIELDS:
             doc.pop(name, None)
         update_op: dict[str, Any] = {"$set": doc}
-        if run.status in ("failed", "cancelled", "rejected"):
-            # Release the dedup slot so the same (repo, PR, SHA) can be retried.
-            doc.pop("pr_head_dedup_key", None)
-            update_op["$unset"] = {"pr_head_dedup_key": ""}
         result = await self._collection.update_one(
             {"_id": run.id, "epoch": _epoch_filter(run.epoch)}, update_op,
         )
@@ -211,11 +208,11 @@ class MongoGraphRunRepository:
     async def find_by_pr_head_key(self, graph_id: str, pr_head_dedup_key: str) -> GraphRun | None:
         """Return an existing run for *(graph_id, pr_head_dedup_key)*, or ``None``.
 
-        Used by the event router to short-circuit before enrichment when a run
-        already exists (active or completed) for the same (repo, PR, SHA).
-        Only completed / active runs count — failed / cancelled / rejected runs
-        have already had their key unset by :meth:`update`, so a new attempt
-        is eligible.
+        Used by the event router and sweeper to short-circuit before expensive
+        API calls when a run already exists for the same (repo, PR, SHA).
+        The key is permanent — it is never unset, even on terminal states —
+        so this returns non-None for completed, failed, and cancelled runs too.
+        A new run is only possible on a different head SHA.
         """
         doc = await self._collection.find_one(
             {"graph_id": graph_id, "pr_head_dedup_key": pr_head_dedup_key},

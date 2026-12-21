@@ -756,3 +756,73 @@ async def test_sweeper_skips_pr_with_checks_still_running():
     summary = await router.sweep_wait_for_all_checks()
     assert started == []
     assert "skipped_pending=1" in summary
+
+
+async def test_sweeper_skips_non_matching_pr_without_api_calls():
+    """Non-matching PR (author filter mismatch) is skipped before any gate API calls."""
+    all_done = [{"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+    # Rule that only matches a specific author.
+    author_rule = WAIT_RULE.model_copy(update={"name": "author-only", "authors": ["specific-bot[bot]"]})
+    client = FakeClient(check_runs={_SWEEP_SHA: all_done})
+    integ, _, _ = await configured(client=client)
+    await integ.installations.upsert(_SWEEP_INST_ID, {
+        "account": "acme", "repository_selection": "selected",
+        "suspended": False, "repositories": [_SWEEP_REPO],
+    })
+    await integ.save_policy({"rules": [author_rule.model_dump()]}, actor=None)
+
+    gate_calls = []
+
+    async def spy_list_check_runs(repo, sha):
+        gate_calls.append((repo, sha))
+        return list(client.check_runs.get(sha, []))
+
+    client.list_check_runs = spy_list_check_runs  # type: ignore[method-assign]
+
+    started = []
+
+    async def start_wf(*args):
+        started.append(True)
+        return "run-1"
+
+    router = GitHubEventRouter(integ, start_workflow=start_wf)
+    summary = await router.sweep_wait_for_all_checks()
+    # The PR author is "dependabot[bot]" (default from pull()), not "specific-bot[bot]".
+    # matches() should reject it before any check-run API calls.
+    assert gate_calls == [], "list_check_runs should not be called for non-matching PR"
+    assert started == []
+
+
+async def test_rule_validation_wait_for_all_checks_requires_dedupe_pr_head():
+    """wait_for_all_checks: true without dedupe: pr_head raises a validation error."""
+    with pytest.raises(ValidationError, match="wait_for_all_checks requires dedupe: pr_head"):
+        Rule(
+            name="bad-rule",
+            events=["check_run"],
+            conclusions=["success"],
+            pull_request=True,
+            action="workflow",
+            workflow_id="some-workflow",
+            wait_for_all_checks=True,
+            dedupe="",  # missing pr_head
+        )
+
+
+async def test_pr_head_key_persists_after_run_cancelled():
+    """pr_head_dedup_key is NOT released when a run is cancelled — one run per SHA ever."""
+    # This exercises the domain model level (GraphRun field persistence).
+    from app.domain.models.graph_run import GraphRun
+
+    run = GraphRun(
+        id="run-id-1",
+        graph_id="dependabot-fix",
+        status="running",
+        user_request="test",
+        pr_head_dedup_key="acme/api:7:abc123",
+    )
+    # Simulate cancellation.
+    run.status = "cancelled"
+    # Key must still be set after cancellation (not released) — one run per SHA.
+    assert run.pr_head_dedup_key == "acme/api:7:abc123", (
+        "pr_head_dedup_key must persist on terminal states to block repeated runs"
+    )

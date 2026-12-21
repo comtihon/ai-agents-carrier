@@ -684,6 +684,11 @@ class Settings(BaseSettings):
     github_wait_checks_sweep_interval_s: int = Field(
         default=900, ge=0, alias="GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S",
     )
+    # Maximum number of _check_all_completed gate evaluations (2+ GitHub API
+    # calls each) per sweeper pass. Keeps the sweeper within rate limits.
+    github_wait_checks_sweep_max_evaluations: int = Field(
+        default=50, ge=1, alias="GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS",
+    )
 
     # --- Helm agent runtime hardening (app.runtime.k8s) ---
     # Charts (fnmatch globs over the chart reference) an agent definition may

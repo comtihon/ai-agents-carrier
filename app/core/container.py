@@ -404,7 +404,10 @@ class ApplicationContainer:
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
         if self.github is not None and s.github_wait_checks_sweep_interval_s > 0:
             async def _github_wait_sweep() -> None:
-                summary = await self.github_router().sweep_wait_for_all_checks()
+                max_evals = int(self.settings.github_wait_checks_sweep_max_evaluations)
+                summary = await self.github_router().sweep_wait_for_all_checks(
+                    max_gate_evaluations=max_evals,
+                )
                 logger.info("github wait-checks sweeper: %s", summary)
 
             self.schedules.register_handler("sys.github_wait_checks_sweep", self._sys_tick(_github_wait_sweep))

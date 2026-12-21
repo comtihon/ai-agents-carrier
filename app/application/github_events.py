@@ -32,6 +32,7 @@ from app.infrastructure.github.policy import (
     Rule,
     checks_state,
     first_match,
+    matches,
     merge_refusal,
     needs_pull_request,
     pull_refusal,
@@ -227,30 +228,6 @@ class GitHubEventRouter:
         client = await self._github.client(installation_id)
         outcomes = []
         for subject in subjects:
-            # Short-circuit: before the expensive enrich + list_check_runs calls,
-            # check if a run already exists in the DB for this (workflow, PR, SHA).
-            # This avoids redundant API calls when the same PR gets many events.
-            rule_peek = first_match(policy, subject)
-            if (
-                rule_peek is not None
-                and rule_peek.action == "workflow"
-                and rule_peek.dedupe == "pr_head"
-                and self._find_pr_head_run is not None
-            ):
-                pr_number = subject.get("pr_number")
-                sha = subject.get("sha")
-                if pr_number and sha:
-                    pr_head_key = f"{subject['repo']}:{pr_number}:{sha}"
-                    if await self._find_pr_head_run(rule_peek.workflow_id, pr_head_key):
-                        logger.info(
-                            "GitHub rule '%s': run already exists for %s@%s; skipping",
-                            rule_peek.name, subject["repo"], str(sha)[:12],
-                        )
-                        outcomes.append({"rule": rule_peek.name, "action": "workflow",
-                                         "workflow_id": rule_peek.workflow_id,
-                                         "run_id": None, "reason": "duplicate"})
-                        continue
-
             if subject.get("pr_number") and needs_pull_request(policy):
                 await self._enrich(client, subject, policy)
             rule = first_match(policy, subject)
@@ -263,8 +240,35 @@ class GitHubEventRouter:
                 else:
                     outcome = await auto_merge(client, subject["repo"], int(subject["pr_number"]), policy)
             else:
+                # Short-circuit: after matching, check the DB for an existing run
+                # for this (workflow, repo, PR, SHA) before the expensive API calls.
+                if rule.dedupe == "pr_head" and self._find_pr_head_run is not None:
+                    pr_number = subject.get("pr_number")
+                    sha = subject.get("sha")
+                    if pr_number and sha:
+                        pr_head_key = f"{subject['repo']}:{pr_number}:{sha}"
+                        if await self._find_pr_head_run(rule.workflow_id, pr_head_key):
+                            logger.info(
+                                "GitHub rule '%s': run already exists for %s@%s; skipping",
+                                rule.name, subject["repo"], str(sha)[:12],
+                            )
+                            outcomes.append({"rule": rule.name, "action": "workflow",
+                                             "workflow_id": rule.workflow_id,
+                                             "run_id": None, "reason": "duplicate"})
+                            continue
+
                 # wait_for_all_checks: skip unless every other CI check is done.
-                if rule.wait_for_all_checks and subject.get("sha"):
+                # Fail closed when no SHA (can't evaluate the gate).
+                if rule.wait_for_all_checks:
+                    if not subject.get("sha"):
+                        logger.info(
+                            "GitHub rule '%s': wait_for_all_checks but no SHA in subject; skipping (fail-closed)",
+                            rule.name,
+                        )
+                        outcomes.append({"rule": rule.name, "action": "workflow",
+                                         "workflow_id": rule.workflow_id, "run_id": None,
+                                         "reason": "no sha for wait_for_all_checks"})
+                        continue
                     # _check_all_completed also returns the fetched runs for reuse.
                     wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
                     if wait_outcome is not None:
@@ -364,15 +368,22 @@ class GitHubEventRouter:
             )
             return {**outcome_base, "reason": "checks still in progress"}, []
 
-        # Check combined commit status: "pending" means not all status contexts
-        # have reported yet; "error"/"failure" is still actionable (we proceed).
-        status_state = str(combined.get("state") or "").lower()
-        if combined.get("total_count") and status_state == "pending":
-            logger.info(
-                "GitHub rule '%s': commit status is pending for %s@%s; skipping",
-                rule.name, repo, sha[:12],
-            )
-            return {**outcome_base, "reason": "commit status pending"}, []
+        # Check combined commit status: any individual context in "pending" state
+        # means not all status contexts have reported yet.  total_count == 0
+        # means no status contexts exist → treat as complete (don't block).
+        # We inspect statuses[] directly to avoid trusting the aggregate "state"
+        # field which can be "pending" even when all contexts are done.
+        if combined.get("total_count"):
+            pending_contexts = [
+                s for s in (combined.get("statuses") or [])
+                if str(s.get("state") or "").lower() == "pending"
+            ]
+            if pending_contexts:
+                logger.info(
+                    "GitHub rule '%s': %d commit status context(s) pending for %s@%s; skipping",
+                    rule.name, len(pending_contexts), repo, sha[:12],
+                )
+                return {**outcome_base, "reason": "commit status pending"}, []
 
         # Aggregate conclusion check: for wait_for_all_checks rules, the
         # rule's conclusions filter applies to the aggregate (any matching run)
@@ -492,13 +503,18 @@ class GitHubEventRouter:
             await self._claims.attach_run(claim_key, run_id)
         return {**outcome, "run_id": run_id, "reason": None}
 
-    async def sweep_wait_for_all_checks(self, *, max_prs_per_pass: int = 200) -> str:
+    async def sweep_wait_for_all_checks(self, *, max_gate_evaluations: int = 50) -> str:
         """Periodic sweeper: recover PRs whose last check_run webhook was lost.
 
-        For every rule with ``wait_for_all_checks=True``, iterates all GitHub
-        installations and their repositories, lists open PRs, skips any PR
+        For every enabled rule with ``wait_for_all_checks=True``, iterates all
+        active GitHub installations and their repositories, lists open PRs,
+        enriches each PR subject (pr_author, update_type, labels, title) the
+        same way the event path does, filters by :func:`matches`, skips any PR
         whose ``pr_head_dedup_key`` already has a run in the DB, then evaluates
         ``_check_all_completed`` and starts a run when the gate passes.
+
+        *max_gate_evaluations* caps the total number of _check_all_completed
+        calls per tick to avoid GitHub rate-limit exhaustion.
 
         Runs on one replica per tick (claimed via the ScheduleService).  The
         unique index on ``pr_head_dedup_key`` makes concurrent duplicates
@@ -510,9 +526,12 @@ class GitHubEventRouter:
         if policy is None:
             return "no policy configured"
 
-        wait_rules = [r for r in policy.rules if r.wait_for_all_checks and r.action == "workflow"]
+        wait_rules = [
+            r for r in policy.rules
+            if r.enabled and r.wait_for_all_checks and r.action == "workflow"
+        ]
         if not wait_rules:
-            return "no wait_for_all_checks rules"
+            return "no enabled wait_for_all_checks rules"
 
         installations_raw = await self._github.list_installations()
         if not installations_raw:
@@ -521,11 +540,14 @@ class GitHubEventRouter:
         started = 0
         skipped_existing = 0
         skipped_pending = 0
-        prs_checked = 0
+        gate_calls = 0
 
         for inst in installations_raw:
             inst_id = inst.get("installation_id")
             if not inst_id:
+                continue
+            if inst.get("suspended"):
+                logger.info("sweeper: installation %s is suspended; skipping", inst_id)
                 continue
             repos: list[str] = inst.get("repositories") or []
             if not repos:
@@ -537,33 +559,27 @@ class GitHubEventRouter:
                 continue
 
             for repo in repos:
-                if prs_checked >= max_prs_per_pass:
-                    logger.info(
-                        "sweeper: reached max_prs_per_pass=%d; stopping early "
-                        "(started=%d skipped_existing=%d skipped_pending=%d)",
-                        max_prs_per_pass, started, skipped_existing, skipped_pending,
-                    )
-                    return (
-                        f"started={started} skipped_existing={skipped_existing} "
-                        f"skipped_pending={skipped_pending} prs_checked={prs_checked} "
-                        f"rate_limited=true"
-                    )
                 try:
                     prs = await client.list_pulls(repo)
                 except GitHubApiError as exc:
                     logger.warning("sweeper: could not list PRs for %s (%s)", repo, exc)
                     continue
 
-                prs_checked += len(prs)
-
                 for pr in prs:
                     pr_number = pr.get("number")
                     head = pr.get("head") or {}
                     sha = head.get("sha")
                     if not pr_number or not sha:
+                        # Fork PRs from check_run events arrive with an empty
+                        # pull_requests array and may have no sha here.
+                        logger.warning(
+                            "sweeper: PR in %s has no number or head SHA; skipping", repo,
+                        )
                         continue
 
-                    # Build a minimal subject for gate evaluation.
+                    # Build subject and enrich it (same as the event path) so
+                    # pr_author, pr_title, update_type and labels are correct
+                    # for rule matching.
                     subject: dict[str, Any] = {
                         "repo": repo,
                         "pr_number": pr_number,
@@ -571,18 +587,25 @@ class GitHubEventRouter:
                         "installation_id": inst_id,
                         "event": "check_run",
                         "action": "completed",
-                        "author": (pr.get("user") or {}).get("login"),
+                        "pr_author": (pr.get("user") or {}).get("login"),
                         "labels": [lb.get("name") for lb in (pr.get("labels") or []) if lb.get("name")],
                         "branch": head.get("ref"),
                         "base_branch": (pr.get("base") or {}).get("ref"),
                         "pr_draft": pr.get("draft", False),
                         "pr_state": pr.get("state", "open"),
+                        "pr_title": pr.get("title"),
                     }
+                    # _enrich updates subject in-place: pr_author, pr_title,
+                    # labels, update_type.  We work on a fresh copy per rule loop.
+                    await self._enrich(client, subject, policy)
 
                     for rule in wait_rules:
+                        if not matches(rule, subject):
+                            continue
+
                         pr_head_key = f"{repo}:{pr_number}:{sha}"
 
-                        # Short-circuit: skip if any run exists for this key.
+                        # Short-circuit: skip if any run already exists for this key.
                         if self._find_pr_head_run is not None:
                             try:
                                 if await self._find_pr_head_run(rule.workflow_id, pr_head_key):
@@ -595,16 +618,36 @@ class GitHubEventRouter:
                                 )
                                 continue
 
+                        # Rate-limit guard.
+                        if gate_calls >= max_gate_evaluations:
+                            logger.info(
+                                "sweeper: reached max_gate_evaluations=%d; stopping early "
+                                "(started=%d skipped_existing=%d skipped_pending=%d)",
+                                max_gate_evaluations, started, skipped_existing, skipped_pending,
+                            )
+                            return (
+                                f"started={started} skipped_existing={skipped_existing} "
+                                f"skipped_pending={skipped_pending} gate_calls={gate_calls} "
+                                f"rate_limited=true"
+                            )
+
                         # Evaluate the all-checks gate (fail-closed on API errors).
+                        gate_calls += 1
                         wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
                         if wait_outcome is not None:
                             skipped_pending += 1
                             continue
 
                         # Gate passed: start the run via the normal path so
-                        # dedup, claims and policy all apply.
-                        enriched = {**subject, "all_check_runs": all_runs}
-                        result = await self._run_workflow(rule, enriched)
+                        # dedup, claims and the unique index all apply.
+                        try:
+                            result = await self._run_workflow(rule, {**subject, "all_check_runs": all_runs})
+                        except Exception:
+                            logger.exception(
+                                "sweeper: _run_workflow failed for %s rule '%s'; continuing",
+                                pr_head_key, rule.name,
+                            )
+                            continue
                         run_id = result.get("run_id")
                         if run_id:
                             started += 1
@@ -615,5 +658,5 @@ class GitHubEventRouter:
 
         return (
             f"started={started} skipped_existing={skipped_existing} "
-            f"skipped_pending={skipped_pending} prs_checked={prs_checked}"
+            f"skipped_pending={skipped_pending} gate_calls={gate_calls}"
         )

@@ -101,6 +101,11 @@ class Rule(BaseModel):
         self.workflow_id = self.workflow_id.strip()
         if self.action == "workflow" and not self.workflow_id:
             raise ValueError(f"rule '{self.name}': action workflow needs a workflow_id")
+        if self.wait_for_all_checks and self.dedupe != "pr_head":
+            raise ValueError(
+                f"rule '{self.name}': wait_for_all_checks requires dedupe: pr_head "
+                "(permanent dedup is needed to prevent repeated runs per commit)"
+            )
         return self
 
 
