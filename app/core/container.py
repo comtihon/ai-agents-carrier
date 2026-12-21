@@ -1724,7 +1724,10 @@ class ApplicationContainer:
         except Exception:
             logger.warning("run %s: child cancel failed during runner-less teardown", run.id, exc_info=True)
         try:
-            await cleanup_run_agents(run.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+            await cleanup_run_agents(
+                run.id, self.settings, warm_pod_repository=self.warm_pod_repository,
+                run_repository=self.run_repository,
+            )
         except Exception:
             logger.warning("run %s: agent cleanup failed during runner-less teardown", run.id, exc_info=True)
         if self.pvc_lease_repository is not None:

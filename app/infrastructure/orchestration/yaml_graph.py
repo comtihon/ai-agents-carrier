@@ -318,8 +318,6 @@ async def _cancel_child_runs(run: Any, run_repository: Any) -> None:
     """
     from app.core.config import get_settings as _get_settings
     from app.services.agent_cleanup import cleanup_run_agents
-    # TODO: pass run_repository to cleanup_run_agents once PR #148
-    # (run_repository kwarg) is merged into this branch.
 
     _close_fn = getattr(run_repository, "close_job_run", None)
     reason = "Parent run cancelled (PR closed/merged)"
@@ -349,7 +347,7 @@ async def _cancel_child_runs(run: Any, run_repository: Any) -> None:
                     await run_repository.update(child_run)
                     logger.info("run %s: cancelled child run %s (PR closed)", run.id, child.id)
             try:
-                await cleanup_run_agents(child.id, settings)
+                await cleanup_run_agents(child.id, settings, run_repository=run_repository)
             except Exception:
                 logger.debug("run %s: child %s agent cleanup failed", run.id, child.id, exc_info=True)
         except Exception:
@@ -388,10 +386,10 @@ async def _pr_closed_teardown(
     if getattr(runner, "_pvc_lease_repository", None) is not None:
         await _cleanup_pvc(run, runner._pvc_lease_repository, settings.agent_namespace)
     # Terminate agent containers / return warm pods.
-    # TODO: pass run_repository once PR #148 (run_repository kwarg) is merged.
     from app.services.agent_cleanup import cleanup_run_agents
     await cleanup_run_agents(
-        run.id, settings, warm_pod_repository=getattr(runner, "_warm_pod_repository", None)
+        run.id, settings, warm_pod_repository=getattr(runner, "_warm_pod_repository", None),
+        run_repository=run_repository,
     )
 
 
