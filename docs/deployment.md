@@ -276,6 +276,17 @@ which still need one replica (or are not guaranteed with more):
 `RUN_OWNERSHIP_ENABLED=false` restores the single-replica behaviour (no
 leases; every incomplete run is resumed at startup).
 
+## Keeping the pod in place (cluster autoscaler)
+
+The chart sets `podAnnotations` to
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` by default, so the
+GKE / cluster autoscaler does not delete the backend pod to scale its node down.
+Each such move restarts the process: runs resume from their last finished
+step, but every agent working at that moment is cancelled and its job starts
+again (a coder or validator can lose many minutes of work). Override
+`podAnnotations` in your values to change or drop it; the node then stays up as
+long as the pod runs on it.
+
 ## One serving instance (instance takeover)
 
 Carrier keeps the runners' sockets and the runs it executes in its own
