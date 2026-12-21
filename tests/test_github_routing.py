@@ -9,7 +9,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport, Request, Response
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
@@ -22,7 +22,9 @@ from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import YamlGraphRegistry
 from app.infrastructure.github import events as ev
 from app.infrastructure.github import update_type as ut
+from app.infrastructure.github.client import GitHubRestClient
 from app.infrastructure.github.policy import AutoMergePolicy, GitHubPolicy, Rule, first_match, matches, merge_refusal
+from app.infrastructure.integrations.github_app import GitHubAppTokenProvider
 from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.persistence.mongo import MongoGraphRunRepository
 from app.infrastructure.tools.mcp_client import McpToolsProvider
@@ -700,6 +702,52 @@ async def test_pr_head_dedup_fallback_to_claim_when_no_sha():
     assert len(started) == 1
 
 
+RED_WAIT_RULE = WAIT_RULE.model_copy(update={"name": "fix red", "conclusions": ["failure", "timed_out"],
+                                             "workflow_id": "fix-red"})
+GREEN_WAIT_RULE = WAIT_RULE.model_copy(update={"name": "adapt green", "conclusions": ["success"],
+                                               "workflow_id": "adapt-green"})
+_ALL_GREEN = [
+    {"name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    {"name": "tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+]
+
+
+async def _two_wait_rules_router(runs):
+    client = FakeClient(check_runs={"abc123": runs}, statuses={})
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [RED_WAIT_RULE.model_dump(), GREEN_WAIT_RULE.model_dump()]}, actor=None)
+    started = []
+
+    async def start_wf(workflow_id, request, subject, info, message_id):
+        started.append(workflow_id)
+        return f"run-{len(started)}"
+
+    return GitHubEventRouter(integ, start_workflow=start_wf), started
+
+
+async def test_green_pr_falls_through_a_red_wait_rule_to_the_next_matching_rule():
+    """A wait rule's conclusions apply to all checks, which matching cannot see:
+    a red-PR rule listed first must not hide the green-PR rule after it."""
+    router, started = await _two_wait_rules_router(_ALL_GREEN)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert started == ["adapt-green"]
+    assert out["outcomes"][0]["rule"] == "adapt green"
+
+
+async def test_red_pr_still_goes_to_the_first_wait_rule():
+    red = [_ALL_GREEN[0], {**_ALL_GREEN[1], "conclusion": "failure"}]
+    router, started = await _two_wait_rules_router(red)
+    await router.accept("check_run", "d-1", _check_run(conclusion="failure"))
+    assert started == ["fix-red"]
+
+
+async def test_pending_checks_do_not_fall_through_to_the_next_rule():
+    router, started = await _two_wait_rules_router(_mixed_checks(still_running=1))
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert started == []
+    assert out["outcomes"][0]["reason"] == "checks still in progress"
+
+
 # ── sweep_wait_for_all_checks ─────────────────────────────────────────────────
 
 _SWEEP_INST_ID = 42
@@ -757,6 +805,51 @@ async def test_sweeper_missed_webhook_starts_run():
     assert started[0][1] == _SWEEP_PR_NUMBER
     assert started[0][2] == _SWEEP_SHA
     assert "started=1" in summary
+
+
+@pytest.mark.parametrize("error_type", [ConnectError, ConnectTimeout])
+async def test_sweeper_continues_after_pr_enrichment_connect_error(
+    error_type: type[ConnectError] | type[ConnectTimeout],
+) -> None:
+    first = pull(number=7, sha="first")
+    second = pull(number=8, sha="second")
+    responses = {
+        "/app/installations/42/access_tokens": Response(
+            201, json={"token": "unit-test-token", "expires_at": "2099-01-01T00:00:00Z"},
+        ),
+        "/repos/acme/api/pulls": Response(200, json=[first, second]),
+        "/repos/acme/api/pulls/8": Response(200, json=second),
+        "/repos/acme/api/commits/second": Response(200, json={"commit": {"message": DEPENDABOT_PATCH_MSG}}),
+        "/repos/acme/api/commits/second/check-runs": Response(200, json={"check_runs": GREEN}),
+        "/repos/acme/api/commits/second/status": Response(200, json=NO_STATUS),
+    }
+
+    requested_paths: list[str] = []
+
+    def handle(request: Request) -> Response:
+        path = request.url.path
+        requested_paths.append(path)
+        if path == "/repos/acme/api/pulls/7":
+            raise error_type("", request=request)
+        return responses[path]
+
+    async def sign(_key_version: str, _digest: bytes) -> bytes:
+        return b"unit-test-signature"
+
+    async with AsyncClient(transport=MockTransport(handle)) as http:
+        provider = GitHubAppTokenProvider("1", "42", None, signer=sign, http=http)
+        integ, _, _ = await configured(client=GitHubRestClient(provider, 42))
+        rule = WAIT_RULE.model_copy(update={"update_types": ["patch"]})
+        await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
+        start = AsyncMock(spec=ApplicationContainer.start_triggered_run, return_value="run-1")
+        router = GitHubEventRouter(integ, start_workflow=start)
+
+        summary = await router.sweep_wait_for_all_checks()
+
+    assert "started=1" in summary
+    assert "/repos/acme/api/pulls/7" in requested_paths
+    start.assert_awaited_once()
+    assert start.await_args.args[2]["pr_number"] == 8
 
 
 async def test_sweeper_skips_pr_with_existing_run():
@@ -1006,6 +1099,16 @@ async def test_sweeper_proceeds_only_when_first_match_is_a_wait_rule():
     router, started = await _multi_pr_sweeper(1, rules=[blocker, WAIT_RULE])
     await router.sweep_wait_for_all_checks()
     assert started == []  # event path would hit "blocker" first
+
+
+async def test_sweeper_starts_a_green_pr_through_the_second_wait_rule():
+    router, started = await _sweep_router()
+    await router._github.save_policy(
+        {"rules": [RED_WAIT_RULE.model_dump(), GREEN_WAIT_RULE.model_dump()]}, actor=None,
+    )
+    summary = await router.sweep_wait_for_all_checks()
+    assert [s[0] for s in started] == ["adapt-green"]
+    assert "started=1" in summary and "gate_calls=2" in summary
 
 
 async def test_sweeper_separates_api_errors_from_pending():
