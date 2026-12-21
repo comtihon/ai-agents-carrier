@@ -65,6 +65,18 @@ def _last_wins(a: Any, b: Any) -> Any:
     return b if b is not None else a
 
 
+def _last_write(a: Any, b: Any) -> Any:
+    """Reducer that keeps the last write, ``None`` included.
+
+    For the failure sentinel: the fail guard clears a stale ``__failed_step__``
+    by writing ``None`` once the step it names succeeds. ``_last_wins`` dropped
+    that write, so the old failure survived and the next step aborted on it.
+    Only the step the sentinel names gets past the guard, so a clear cannot
+    race a sibling's fresh failure in the same superstep.
+    """
+    return b
+
+
 def _coerce_usage_num(value: Any) -> int | float:
     """Coerce a token-usage value to a number; non-numeric values become 0
     instead of raising, so a single malformed field can't crash the reducer."""
@@ -131,7 +143,7 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
         # to record the failure in state instead of raising. Read by the chunk
         # handlers to mark step_statuses["that_step"] = "failed" rather than
         # the default "finished" inferred from a non-empty output dict.
-        "__failed_step__":            Annotated[Any, _last_wins],    # type: ignore[assignment]
+        "__failed_step__":            Annotated[Any, _last_write],    # type: ignore[assignment]
         # {"step": id, "error": msg} of the most recent step that failed but
         # was told to carry on (ignore_errors). Marks that step "failed" in
         # step_statuses without the fail-fast guard stopping the run.
