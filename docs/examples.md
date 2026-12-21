@@ -61,6 +61,11 @@ nightly, on demand, and on any change to `examples/` or `tests/examples/`.
 comment block, has a file name equal to its `id`, and that the data source
 definitions validate.
 
+The Examples workflow uses GitHub-hosted runners by default. If you set the
+`EXAMPLES_RUNNER` repository variable to a self-hosted runner label, update the
+runner to [Actions Runner 2.327.1](https://github.com/actions/runner/releases/tag/v2.327.1)
+or later to run `actions/checkout@v7` on Node.js 24.
+
 ---
 
 ## Sentry issue to fix PR
