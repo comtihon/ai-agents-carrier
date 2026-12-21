@@ -557,6 +557,15 @@ async def run_acp_agent(
             on_notification=on_notification, on_request=on_request,
         )
 
+    # Connections this step opened on the runner, for the run's clean-up
+    # (app.services.agent_cleanup) to stop should the step be abandoned.
+    tracked: set[str] = set()
+
+    def track(c: AcpConnection) -> None:
+        if runner is not None and c.connection_id:
+            tracked.add(c.connection_id)
+            hub.track_connection(run_id, runner.id, c.connection_id)
+
     async def open_connection() -> AcpConnection:
         """A new proxy connection with the agent launched and initialized."""
         nonlocal caps, workspace_restore
@@ -575,6 +584,7 @@ async def run_acp_agent(
         finally:
             if waiting:
                 await sink.set_state(wait_key, None)
+        track(c)
         launch_params: dict[str, Any] = {}
         if runner_agent:
             launch_params["agent"] = runner_agent
@@ -904,6 +914,7 @@ async def run_acp_agent(
             await slot.acquire(force=True)
             # Replay from the start: the turn's text is rebuilt from its updates.
             await conn.connect(last_seq=0)
+            track(conn)
             prompt_future = conn.expect(prompt_id)
         else:
             await slot.acquire()
@@ -1124,6 +1135,9 @@ async def run_acp_agent(
             if agent_url is not None and runner is None:
                 await _terminate(runtime, agent_def, run_id, agent_url)
         finally:
+            if runner is not None:
+                for connection_id in tracked:
+                    hub.untrack_connection(run_id, runner.id, connection_id)
             # Only once the agent is gone does the next run get its runtime.
             if slot.gated:
                 await slot.release()

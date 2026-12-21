@@ -266,6 +266,7 @@ class FakeRunner:
         # Answer to _proxy/remove_workspace; None: an older proxy without the method.
         self.remove_result: dict | None = {"removed": True}
         self.removed: list[str] = []
+        self.closed: list[str] = []  # connections carrier closed (_proxy/close)
 
     async def start(self) -> None:
         self.control = await websockets.connect(self.s.ws, additional_headers={"Authorization": f"Bearer {self.token}"})
@@ -297,6 +298,12 @@ class FakeRunner:
                 await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"connection_id": cid}}))
                 asyncio.create_task(self._data(cid, int(p.get("last_seq") or 0)))
             elif msg.get("method") == "_proxy/close":
+                # acp-web-proxy shuts the connection down and kills its agent.
+                cid = msg["params"]["connection_id"]
+                self.closed.append(cid)
+                conn = self.conns.pop(cid, None)
+                if conn is not None and conn.get("ws") is not None:
+                    await conn["ws"].close()
                 await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}))
             elif msg.get("method") == "_proxy/remove_workspace":
                 if self.remove_result is None:
@@ -361,6 +368,8 @@ class FakeRunner:
         elif m == "session/prompt":
             self.prompts.append(p)
             step = self.script.pop(0) if self.script else "ok"
+            if step == "hang":
+                return  # the agent works on, and on
             if step == "ask":
                 # Ask carrier a question mid-turn, then finish once it answers
                 # (in a task: this frame loop must keep reading the answer).
@@ -536,6 +545,38 @@ async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
     await asyncio.gather(*list(runner_workspaces._background_tasks))
     # spawn_remove_run_workspaces passes workspace_snapshot and hub as keyword args.
     remove.assert_awaited_once_with("run-1", repo, workspace_snapshot=None, hub=None)
+
+
+async def test_cleaning_up_a_run_stops_its_agent_on_the_machine(server, monkeypatch):
+    """A run cleaned up from outside its step (taken over, terminated, a job
+    attempt closed) must stop the agent on the runner, not only revoke its
+    credentials: left alone it worked on blind and its result arrived later."""
+    from app.infrastructure.acp.client import AcpConnectionLost
+    from app.services.agent_cleanup import cleanup_run_agents
+
+    monkeypatch.setattr("app.runtime.k8s.K8sRuntime.terminate_by_run_id", AsyncMock())
+    monkeypatch.setattr("app.runtime.docker.DockerRuntime.terminate_by_run_id", AsyncMock())
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["hang"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step())
+
+        async def prompted() -> bool:
+            return bool(fake.prompts)
+
+        await _until(prompted)
+        (cid,) = fake.conns
+        await cleanup_run_agents("run-1", Settings())
+        assert fake.closed == [cid]
+        # The step learns its agent is gone instead of waiting for its result.
+        with pytest.raises(AcpConnectionLost):
+            await asyncio.wait_for(step, 10)
+        # Nothing of the run is left to stop.
+        await cleanup_run_agents("run-1", Settings())
+        assert fake.closed == [cid]
+    finally:
+        await fake.stop()
 
 
 S3_CONFIG = {"system_prompt": "be good", "extra": {"s3_bucket": "ws-bucket", "s3_path": "runs/run-1/", "workspace_exclude": ["*.jpg"]}}

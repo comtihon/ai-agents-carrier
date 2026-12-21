@@ -471,6 +471,9 @@ class RunnerHub:
         self.backend: Any = None
         # Set by the container: runtime pools and their run assignments (unscoped).
         self.pool_backend: Any = None
+        # run id → (runner id, connection id) of the ACP connections its steps
+        # hold on runners from this process, so a run's clean-up can stop them.
+        self._run_connections: dict[str, set[tuple[str, str]]] = defaultdict(set)
 
     def is_online(self, runner_id: str) -> bool:
         s = self.sessions.get(runner_id)
@@ -598,6 +601,31 @@ class RunnerHub:
             await session.request("_proxy/close", {"connection_id": connection_id}, timeout=10)
         except Exception:
             pass
+
+    def track_connection(self, run_id: str, runner_id: str, connection_id: str) -> None:
+        """Note that a step of *run_id* drives an agent over *connection_id* on *runner_id*."""
+        self._run_connections[run_id].add((runner_id, connection_id))
+
+    def untrack_connection(self, run_id: str, runner_id: str, connection_id: str) -> None:
+        held = self._run_connections.get(run_id)
+        if held is None:
+            return
+        held.discard((runner_id, connection_id))
+        if not held:
+            del self._run_connections[run_id]
+
+    async def close_run_connections(self, run_id: str) -> int:
+        """Stop every agent a step of *run_id* still drives on a runner; returns how many.
+
+        ``_proxy/close`` makes acp-web-proxy shut the connection down and kill
+        its agent. Revoking the run's credentials alone leaves the agent
+        working, blind, on the machine (and its result arriving later).
+        """
+        held = self._run_connections.pop(run_id, set())
+        for runner_id, connection_id in held:
+            logger.info("run %s: stopping its agent on machine %s (connection %s)", run_id, runner_id, connection_id)
+            await self.close_connection(runner_id, connection_id)
+        return len(held)
 
     async def remove_workspace(self, runner_id: str, directory: str) -> dict[str, Any]:
         """Ask a connected runner to delete a finished run's directory under its workspace.
