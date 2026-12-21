@@ -318,6 +318,8 @@ runs a periodic sweeper every `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` seconds
 
 `GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS` (default 50) caps the number of
 gate evaluations per pass to stay within GitHub rate limits.
+If Carrier cannot connect to GitHub to read a PR's details, the sweep uses
+the `major` update-type fallback and continues processing open PRs.
 
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported

@@ -114,13 +114,17 @@ class _Rest:
         self._provider = provider
         self._timeout = timeout_seconds
 
-    async def _send(self, method: str, path: str, token: str, body: Any = None, params: dict | None = None) -> httpx.Response:
+    async def _send(
+        self, method: str, path: str, token: str, what: str, body: Any = None, params: dict | None = None,
+    ) -> httpx.Response:
         client, owned = self._provider.http_client()
         try:
             return await client.request(
                 method, f"{self._provider.api_url}{path}", headers=_headers(token),
                 json=body, params=params, timeout=self._timeout,
             )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise GitHubApiError(f"GitHub {what} failed: {type(exc).__name__}") from exc
         finally:
             if owned:
                 await client.aclose()
@@ -130,7 +134,7 @@ class GitHubAppRestApi(_Rest):
     """:class:`GitHubAppApi` over REST with the App JWT."""
 
     async def _app(self, path: str, what: str, params: dict | None = None) -> Any:
-        resp = await self._send("GET", path, await self._provider.app_jwt(), params=params)
+        resp = await self._send("GET", path, await self._provider.app_jwt(), what, params=params)
         if resp.status_code != 200:
             raise _error(resp, what)
         return resp.json()
@@ -152,11 +156,14 @@ class GitHubAppRestApi(_Rest):
 
     async def list_installation_repositories(self, installation_id: int | str) -> list[str]:
         token = await self._provider.installation_token(installation_id=str(int(installation_id)))
+        what = "listing the installation's repositories"
         names: list[str] = []
         for page in range(1, _MAX_PAGES + 1):
-            resp = await self._send("GET", "/installation/repositories", token, params={"per_page": 100, "page": page})
+            resp = await self._send(
+                "GET", "/installation/repositories", token, what, params={"per_page": 100, "page": page},
+            )
             if resp.status_code != 200:
-                raise _error(resp, "listing the installation's repositories")
+                raise _error(resp, what)
             batch = resp.json().get("repositories") or []
             names.extend(str(r.get("full_name")) for r in batch if r.get("full_name"))
             if len(batch) < 100:
@@ -179,7 +186,7 @@ class GitHubRestClient(_Rest):
         resp = None
         for attempt in range(2):
             token = await self._provider.installation_token(installation_id=self.installation_id)
-            resp = await self._send(method, path, token, body, params)
+            resp = await self._send(method, path, token, what, body, params)
             if resp.status_code != 401 or attempt:
                 break
             self._provider.invalidate(installation_id=self.installation_id)

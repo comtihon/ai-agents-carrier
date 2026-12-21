@@ -9,7 +9,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport, Request, Response
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
@@ -22,7 +22,9 @@ from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import YamlGraphRegistry
 from app.infrastructure.github import events as ev
 from app.infrastructure.github import update_type as ut
+from app.infrastructure.github.client import GitHubRestClient
 from app.infrastructure.github.policy import AutoMergePolicy, GitHubPolicy, Rule, first_match, matches, merge_refusal
+from app.infrastructure.integrations.github_app import GitHubAppTokenProvider
 from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.persistence.mongo import MongoGraphRunRepository
 from app.infrastructure.tools.mcp_client import McpToolsProvider
@@ -757,6 +759,46 @@ async def test_sweeper_missed_webhook_starts_run():
     assert started[0][1] == _SWEEP_PR_NUMBER
     assert started[0][2] == _SWEEP_SHA
     assert "started=1" in summary
+
+
+@pytest.mark.parametrize("error_type", [ConnectError, ConnectTimeout])
+async def test_sweeper_continues_after_pr_enrichment_connect_error(
+    error_type: type[ConnectError] | type[ConnectTimeout],
+) -> None:
+    first = pull(number=7, sha="first")
+    second = pull(number=8, sha="second")
+    responses = {
+        "/app/installations/42/access_tokens": Response(
+            201, json={"token": "unit-test-token", "expires_at": "2099-01-01T00:00:00Z"},
+        ),
+        "/repos/acme/api/pulls": Response(200, json=[first, second]),
+        "/repos/acme/api/pulls/8": Response(200, json=second),
+        "/repos/acme/api/commits/second": Response(200, json={"commit": {"message": DEPENDABOT_PATCH_MSG}}),
+        "/repos/acme/api/commits/second/check-runs": Response(200, json={"check_runs": GREEN}),
+        "/repos/acme/api/commits/second/status": Response(200, json=NO_STATUS),
+    }
+
+    def handle(request: Request) -> Response:
+        if request.url.path == "/repos/acme/api/pulls/7":
+            raise error_type("", request=request)
+        return responses[request.url.path]
+
+    async def sign(_key_version: str, _digest: bytes) -> bytes:
+        return b"unit-test-signature"
+
+    async with AsyncClient(transport=MockTransport(handle)) as http:
+        provider = GitHubAppTokenProvider("1", "42", None, signer=sign, http=http)
+        integ, _, _ = await configured(client=GitHubRestClient(provider, 42))
+        rule = WAIT_RULE.model_copy(update={"update_types": ["patch"]})
+        await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
+        start = AsyncMock(return_value="run-1")
+        router = GitHubEventRouter(integ, start_workflow=start)
+
+        summary = await router.sweep_wait_for_all_checks()
+
+    assert "started=1" in summary
+    start.assert_awaited_once()
+    assert start.await_args.args[2]["pr_number"] == 8
 
 
 async def test_sweeper_skips_pr_with_existing_run():
