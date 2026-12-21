@@ -32,7 +32,7 @@ from app.infrastructure.github.policy import (
     Rule,
     checks_state,
     could_match,
-    first_match,
+    matching_rules,
     matches,
     merge_refusal,
     needs_pull_request,
@@ -152,6 +152,10 @@ async def merge_when_green(
     return {**outcome, "merged": True, "reason": None, "sha": head_sha}
 
 
+# The gate's skip reason when every check is done but none concluded with one
+# of the rule's ``conclusions``: the next matching rule decides.
+NO_MATCHING_CONCLUSION = "no matching conclusion"
+
 class GitHubEventRouter:
     def __init__(
         self,
@@ -240,57 +244,67 @@ class GitHubEventRouter:
         for subject in subjects:
             if subject.get("pr_number") and needs_pull_request(policy):
                 await self._enrich(client, subject, policy)
-            rule = first_match(policy, subject)
-            if rule is None:
+            candidates = matching_rules(policy, subject)
+            if not candidates:
                 outcomes.append({"rule": None, "action": None})
                 continue
-            if rule.action == "auto_merge":
-                if not subject.get("pr_number"):
-                    outcome = {"action": "auto_merge", "merged": False, "reason": "not about a pull request"}
-                else:
-                    outcome = await auto_merge(client, subject["repo"], int(subject["pr_number"]), policy)
-            else:
-                # Short-circuit: after matching, check the DB for an existing run
-                # for this (workflow, repo, PR, SHA) before the expensive API calls.
-                if rule.dedupe == "pr_head" and self._find_pr_head_run is not None:
-                    pr_number = subject.get("pr_number")
-                    sha = subject.get("sha")
-                    if pr_number and sha:
-                        head_key = pr_head_key(subject["repo"], pr_number, sha)
-                        if await self._find_pr_head_run(rule.workflow_id, head_key):
-                            logger.info(
-                                "GitHub rule '%s': run already exists for %s@%s; skipping",
-                                rule.name, subject["repo"], str(sha)[:12],
-                            )
-                            outcomes.append({"rule": rule.name, "action": "workflow",
-                                             "workflow_id": rule.workflow_id,
-                                             "run_id": None, "reason": "duplicate"})
-                            continue
-
-                # wait_for_all_checks: skip unless every other CI check is done.
-                # Fail closed when no SHA (can't evaluate the gate).
-                if rule.wait_for_all_checks:
-                    if not subject.get("sha"):
-                        logger.info(
-                            "GitHub rule '%s': wait_for_all_checks but no SHA in subject; skipping (fail-closed)",
-                            rule.name,
-                        )
-                        outcomes.append({"rule": rule.name, "action": "workflow",
-                                         "workflow_id": rule.workflow_id, "run_id": None,
-                                         "reason": "no sha for wait_for_all_checks"})
-                        continue
-                    # _check_all_completed also returns the fetched runs for reuse.
-                    wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
-                    if wait_outcome is not None:
-                        outcomes.append({"rule": rule.name, **wait_outcome})
-                        continue
-                    # All checks completed: attach conclusions to the subject so
-                    # the agent sees the full picture at once.  Reuse the runs
-                    # already fetched by _check_all_completed.
-                    subject = {**subject, "all_check_runs": all_runs}
-                outcome = await self._run_workflow(rule, subject)
+            for rule in candidates:
+                outcome, try_next = await self._apply_rule(client, policy, rule, subject)
+                if not try_next:
+                    break
             outcomes.append({"rule": rule.name, **outcome})
         return outcomes
+
+    async def _apply_rule(
+        self, client: Any, policy: GitHubPolicy, rule: Rule, subject: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Carry out *rule* for *subject*: ``(outcome, try_next)``.
+
+        ``try_next`` is True only when a ``wait_for_all_checks`` rule's gate
+        found every check done but none with the rule's ``conclusions``: the
+        rule is about another kind of commit (a red-PR rule on a green one),
+        so the next matching rule decides. ``matches`` cannot tell, because
+        such a rule's conclusions apply to all of the commit's checks, which
+        only the gate fetches.
+        """
+        if rule.action == "auto_merge":
+            if not subject.get("pr_number"):
+                return {"action": "auto_merge", "merged": False, "reason": "not about a pull request"}, False
+            return await auto_merge(client, subject["repo"], int(subject["pr_number"]), policy), False
+        # Short-circuit: after matching, check the DB for an existing run
+        # for this (workflow, repo, PR, SHA) before the expensive API calls.
+        if rule.dedupe == "pr_head" and self._find_pr_head_run is not None:
+            pr_number = subject.get("pr_number")
+            sha = subject.get("sha")
+            if pr_number and sha:
+                head_key = pr_head_key(subject["repo"], pr_number, sha)
+                if await self._find_pr_head_run(rule.workflow_id, head_key):
+                    logger.info(
+                        "GitHub rule '%s': run already exists for %s@%s; skipping",
+                        rule.name, subject["repo"], str(sha)[:12],
+                    )
+                    return {"action": "workflow", "workflow_id": rule.workflow_id,
+                            "run_id": None, "reason": "duplicate"}, False
+
+        # wait_for_all_checks: skip unless every other CI check is done.
+        # Fail closed when no SHA (can't evaluate the gate).
+        if rule.wait_for_all_checks:
+            if not subject.get("sha"):
+                logger.info(
+                    "GitHub rule '%s': wait_for_all_checks but no SHA in subject; skipping (fail-closed)",
+                    rule.name,
+                )
+                return {"action": "workflow", "workflow_id": rule.workflow_id, "run_id": None,
+                        "reason": "no sha for wait_for_all_checks"}, False
+            # _check_all_completed also returns the fetched runs for reuse.
+            wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
+            if wait_outcome is not None:
+                return wait_outcome, wait_outcome.get("reason") == NO_MATCHING_CONCLUSION
+            # All checks completed: attach conclusions to the subject so
+            # the agent sees the full picture at once.  Reuse the runs
+            # already fetched by _check_all_completed.
+            subject = {**subject, "all_check_runs": all_runs}
+        return await self._run_workflow(rule, subject), False
 
     async def _check_all_completed(
         self,
@@ -419,7 +433,7 @@ class GitHubEventRouter:
                     "GitHub rule '%s': no check concluded with %s for %s@%s; skipping",
                     rule.name, rule.conclusions, repo, sha[:12],
                 )
-                return {**outcome_base, "reason": "no matching conclusion"}, []
+                return {**outcome_base, "reason": NO_MATCHING_CONCLUSION}, []
 
         return None, all_runs  # all done — proceed
 
@@ -654,30 +668,47 @@ class GitHubEventRouter:
                 evals += 1
                 await self._enrich(client, subject, policy)
 
-            # Same semantics as the event path: the first matching rule decides.
-            rule = first_match(policy, subject)
-            if rule is None or not (rule.wait_for_all_checks and rule.action == "workflow"):
+            # Same semantics as the event path: the first matching rule decides,
+            # unless it is a wait rule whose conclusions no check has (then the
+            # next matching rule does).
+            rule = None
+            all_runs: list[dict[str, Any]] = []
+            existing = budget_spent = False
+            gate_skip: dict[str, Any] | None = None
+            for candidate in matching_rules(policy, subject):
+                if not (candidate.wait_for_all_checks and candidate.action == "workflow"):
+                    break
+                if self._find_pr_head_run is not None:
+                    try:
+                        if await self._find_pr_head_run(candidate.workflow_id, head_key):
+                            existing = True
+                            break
+                    except Exception:
+                        logger.warning("sweeper: DB check failed for %s rule '%s'; skipping", head_key, candidate.name)
+                        break
+                if evals >= max_gate_evaluations:
+                    budget_spent = True
+                    break
+                evals += 1
+                gate_skip, all_runs = await self._check_all_completed(client, candidate, subject)
+                if gate_skip is None:
+                    rule = candidate
+                    break
+                if gate_skip.get("reason") != NO_MATCHING_CONCLUSION:
+                    break
+            if existing:
+                skipped_existing += 1
                 continue
-            if self._find_pr_head_run is not None:
-                try:
-                    if await self._find_pr_head_run(rule.workflow_id, head_key):
-                        skipped_existing += 1
-                        continue
-                except Exception:
-                    logger.warning("sweeper: DB check failed for %s rule '%s'; skipping", head_key, rule.name)
-                    continue
-
-            if evals >= max_gate_evaluations:
+            if budget_spent:
                 rate_limited = True
                 self._sweep_cursor = (start_at + offset) % n
                 break
-            evals += 1
-            wait_outcome, all_runs = await self._check_all_completed(client, rule, subject)
-            if wait_outcome is not None:
-                if str(wait_outcome.get("reason", "")).startswith(("api error", "commit status incomplete")):
-                    api_errors += 1
-                else:
-                    skipped_pending += 1
+            if rule is None:
+                if gate_skip is not None:
+                    if str(gate_skip.get("reason", "")).startswith(("api error", "commit status incomplete")):
+                        api_errors += 1
+                    else:
+                        skipped_pending += 1
                 continue
 
             # Gate passed: start through the normal path so dedup, claims and

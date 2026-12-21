@@ -247,6 +247,13 @@ def first_match(policy: GitHubPolicy, subject: dict[str, Any]) -> Rule | None:
     return next((r for r in policy.rules if matches(r, subject)), None)
 
 
+def matching_rules(policy: GitHubPolicy, subject: dict[str, Any]) -> list[Rule]:
+    """Every rule that matches *subject*, in policy order. The first decides,
+    except a ``wait_for_all_checks`` rule whose gate finds no check with its
+    ``conclusions`` (see ``GitHubEventService._apply_rule``)."""
+    return [r for r in policy.rules if matches(r, subject)]
+
+
 def needs_pull_request(policy: GitHubPolicy) -> bool:
     """Whether any rule looks at pull request details (author, labels,
     update type, title) that a check event does not carry, so they must be
