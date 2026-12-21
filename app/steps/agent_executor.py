@@ -169,6 +169,34 @@ async def _build_previous_task(
     }
 
 
+async def _quota_resume_checkpoint(
+    state: dict[str, Any], run_repository: Any, run_id: str, step_id: str, task_key: str,
+) -> dict[str, Any] | None:
+    """The quota checkpoint this attempt of *step_id* goes on from, if any.
+
+    A dynamic job's next attempt is a new child run: its job runner passes the
+    previous attempt's checkpoint in ``state["_resume_checkpoint"]``. A
+    workflow step parked on the quota queue runs again in the same run with
+    the same task key: its own checkpoint is in run.state.
+    """
+    passed = state.get("_resume_checkpoint")
+    if isinstance(passed, dict):
+        return passed
+    if run_repository is None:
+        return None
+    from app.steps.acp_executor import quota_checkpoint_key
+
+    try:
+        run = await run_repository.get(run_id)
+    except Exception:  # noqa: BLE001 — without the run there is just nothing to resume
+        logger.debug("run %s: could not read the quota checkpoint of step %s", run_id, step_id, exc_info=True)
+        return None
+    found = ((run.state or {}) if run is not None else {}).get(quota_checkpoint_key(step_id))
+    if isinstance(found, dict) and found.get("task_key") == task_key:
+        return found
+    return None
+
+
 def _build_agent_config(
     agent_def: "AgentDefinition",
     settings: "Settings",
@@ -1141,8 +1169,15 @@ async def execute_agent_step(
         local_agent_dir=settings.local_agent_dir,
         local_agent_command=settings.local_agent_command,
     )
+    # An earlier attempt of this step that stopped on its account's usage limit:
+    # go on where it stopped (acp_executor), in the same workspace archive.
+    resume_checkpoint = (
+        await _quota_resume_checkpoint(state, run_repository, run_id, step_id, task_key)
+        if agent_def.protocol == "acp" and agent_def.default_runtime != "pool" else None
+    )
+    workspace_run_id = str((resume_checkpoint or {}).get("workspace_run_id") or run_id)
     agent_config_payload = _build_agent_config(
-        agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
+        agent_def, settings, step=step, run_id=workspace_run_id, state=state, datasource_grants=datasource_grants,
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
         brain_namespace=await _effective_brain_namespace(workflow_team_id),
@@ -1186,7 +1221,9 @@ async def execute_agent_step(
         from app.steps.acp_executor import run_acp_agent
         from app.steps.acp_pool_executor import run_pool_agent
         run_acp = run_pool_agent if agent_def.default_runtime == "pool" else run_acp_agent
+        _resume_kw = {"resume_checkpoint": resume_checkpoint} if resume_checkpoint is not None else {}
         raw_output = await run_acp(
+            **_resume_kw,
             step=step,
             agent_def=agent_def,
             input_data=input_data,

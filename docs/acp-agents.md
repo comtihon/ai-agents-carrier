@@ -342,9 +342,29 @@ When a subscription agent runs out of quota mid-step, the step ends with the
 limit, classified from the adapter's structured signal: the session is closed,
 the concurrency slot freed, and the runner remembers the limit (shown on the
 runner and its pool). The workflow's `fail_on_quota` decides what happens next:
-the run fails, or it is parked in the runtime's queue and the step runs again,
-in a new session told it was resumed, when the quota is back
+the run fails, or it is parked in the runtime's queue and the step runs again
+when the quota is back
 ([usage limits](workflows.md#usage-limits-and-credits-fail_on_quota)).
+
+The stopped step leaves a checkpoint in the run's state
+(`_quota_checkpoint_<step id>`): its ACP session, its working directory, the
+run that names its workspace archive, the agent's last plan and its last
+progress lines. The next attempt (the same step of a parked run, or a dynamic
+job's next attempt, which is a new child run) goes on from it:
+
+- **Files.** On a runner it works in the same directory on the machine, where
+  the files still are. With an `s3` addon it restores and uploads the same
+  archive as the first attempt (`{workflow_id}` in the path stays the first
+  attempt's run); the proxy uploaded it when the stopped turn ended.
+- **Conversation.** It reloads the stopped session with `session/load` (with
+  this attempt's grants) and tells the agent to continue. An agent without
+  `loadSession`, one that refuses the load (e.g. a pod whose session store is
+  gone) or another machine gets a new session whose first prompt has the task
+  plus the earlier attempt's plan and last steps.
+
+A checkpoint from another agent is ignored; one from another machine or ACP
+agent keeps only the plan, the progress and the archive. It is removed when
+the step finishes.
 
 | Kind | Detected from | What carrier does |
 |---|---|---|

@@ -293,6 +293,11 @@ def make_job_runner(
         job_state = dict(payload)
         if payload.get("clarification_context"):
             job_state["_clarification_answers"] = payload["clarification_context"]
+        resume = await _previous_quota_checkpoint(repo, job, attempt)
+        if resume is not None:
+            # The previous attempt stopped on the usage limit: this one goes on
+            # in its session, directory and workspace archive.
+            job_state["_resume_checkpoint"] = resume
 
         outcome: JobOutcome
         result: dict[str, Any] = {}
@@ -383,6 +388,25 @@ async def _with_usage_limit(
         await mark_runner_limited(info, limit)
     logger.info("dynamic job %s (agent %s): usage limit, can resume at %s", job.id, job.agent_id, limit.resume_at.isoformat())
     return outcome.model_copy(update={"usage_limit": limit.to_dict()})
+
+
+async def _previous_quota_checkpoint(repo: Any, job: Job, attempt: JobAttempt) -> dict[str, Any] | None:
+    """The quota checkpoint of *job*'s attempt before *attempt*, when that one stopped on a usage limit."""
+    earlier = [a for a in job.attempts if a.n < attempt.n]
+    if repo is None or not earlier:
+        return None
+    previous = max(earlier, key=lambda a: a.n)
+    if not previous.usage_limit or not previous.child_run_id:
+        return None
+    from app.steps.acp_executor import quota_checkpoint_key
+
+    try:
+        child = await repo.get(previous.child_run_id)
+    except Exception:  # noqa: BLE001 — without it the attempt starts afresh, as before
+        logger.warning("dynamic job %s: could not read attempt %d's run", job.id, previous.n, exc_info=True)
+        return None
+    found = ((child.state or {}) if child is not None else {}).get(quota_checkpoint_key(job.id))
+    return found if isinstance(found, dict) else None
 
 
 async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings, cleanup_run_agents, runner) -> None:
