@@ -46,6 +46,8 @@ class DynamicQuota:
                 self.touched.add(key)  # from before a park: let go of it when done
             if self.fail_on_quota and not lock.limited(now):
                 continue  # a run that does not wait only minds a runtime out of quota
+            if lock.limited(now) and await self.queue.has_capacity(key):
+                continue  # a pool with a member in quota: the step moves to that member
             if not lock.admits(self.run_id, now):
                 out[key] = lock.locked_until if lock.limited(now) else None
         return out

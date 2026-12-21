@@ -342,3 +342,48 @@ async def test_a_job_asking_questions_releases_its_runtime(clock):
     lock = await store.get("agent:coder")
     # The job's agent answered (with a question): the quota is back, the others may go.
     assert lock is not None and lock.active is None and lock.confirmed
+
+
+# ─── pool runtimes: a member in quota outweighs the pool's lock ─────────────
+
+
+async def _pool_locked_quota(fail_on_quota: bool, has_member: bool) -> DynamicQuota:
+    async def capacity(key: str) -> bool:
+        assert key == "pool:eng"
+        return has_member
+
+    queue = QuotaQueue(InMemoryQuotaLockStore(), capacity=capacity)
+    await queue.store.lock("pool:eng", locked_until=NOW + timedelta(days=1), kind="usage_limit",
+                           message="weekly limit", resets_at=None)
+    return DynamicQuota(queue, "12345678-run", "orchestrator", fail_on_quota)
+
+
+@pytest.mark.parametrize("fail_on_quota", [True, False])
+async def test_a_locked_pool_with_a_member_in_quota_does_not_block_jobs(clock, fail_on_quota):
+    """Prod: one pool member's weekly limit locked ``pool:engineering``; every
+    later run failed before launching a job though three members had quota."""
+    quota = await _pool_locked_quota(fail_on_quota, has_member=True)
+    assert await quota.blocked(["pool:eng"]) == {}
+    await quota.queue.admit(run_id="r", key="pool:eng", step_id="code", fail_on_quota=fail_on_quota)
+
+
+async def test_a_locked_pool_without_a_member_in_quota_still_blocks(clock):
+    quota = await _pool_locked_quota(True, has_member=False)
+    assert "pool:eng" in await quota.blocked(["pool:eng"])
+    with pytest.raises(QuotaExceededError):
+        await quota.queue.admit(run_id="r", key="pool:eng", step_id="code", fail_on_quota=True)
+
+
+async def test_capacity_is_asked_only_for_pool_runtimes(clock):
+    asked: list[str] = []
+
+    async def capacity(key: str) -> bool:
+        asked.append(key)
+        return True
+
+    queue = QuotaQueue(InMemoryQuotaLockStore(), capacity=capacity)
+    await queue.store.lock("agent:coder", locked_until=NOW + timedelta(hours=1), kind="usage_limit",
+                           message="spent", resets_at=None)
+    quota = DynamicQuota(queue, "12345678-run", "orchestrator", True)
+    assert "agent:coder" in await quota.blocked(["agent:coder"])
+    assert asked == []
