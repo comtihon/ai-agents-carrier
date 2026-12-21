@@ -778,10 +778,14 @@ async def test_sweeper_continues_after_pr_enrichment_connect_error(
         "/repos/acme/api/commits/second/status": Response(200, json=NO_STATUS),
     }
 
+    requested_paths: list[str] = []
+
     def handle(request: Request) -> Response:
-        if request.url.path == "/repos/acme/api/pulls/7":
+        path = request.url.path
+        requested_paths.append(path)
+        if path == "/repos/acme/api/pulls/7":
             raise error_type("", request=request)
-        return responses[request.url.path]
+        return responses[path]
 
     async def sign(_key_version: str, _digest: bytes) -> bytes:
         return b"unit-test-signature"
@@ -791,12 +795,13 @@ async def test_sweeper_continues_after_pr_enrichment_connect_error(
         integ, _, _ = await configured(client=GitHubRestClient(provider, 42))
         rule = WAIT_RULE.model_copy(update={"update_types": ["patch"]})
         await integ.save_policy({"rules": [rule.model_dump()]}, actor=None)
-        start = AsyncMock(return_value="run-1")
+        start = AsyncMock(spec=ApplicationContainer.start_triggered_run, return_value="run-1")
         router = GitHubEventRouter(integ, start_workflow=start)
 
         summary = await router.sweep_wait_for_all_checks()
 
     assert "started=1" in summary
+    assert "/repos/acme/api/pulls/7" in requested_paths
     start.assert_awaited_once()
     assert start.await_args.args[2]["pr_number"] == 8
 
