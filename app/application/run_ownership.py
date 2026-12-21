@@ -332,6 +332,12 @@ class TakeoverSweeper:
                     "run %s (workflow '%s'): taking over (epoch %d, recovery attempt %d)",
                     run.id, run.graph_id, run.epoch, run.recovery_attempts,
                 )
+                # Whatever of the run still executes in this process lost it:
+                # stop its in-flight dynamic job attempts here, so their late
+                # results do not reach the resumed execution.
+                from app.infrastructure.orchestration.dynamic.hub import close_hubs
+
+                close_hubs(run.id)
                 # The previous owner's job attempts are lost with it: close
                 # them, the resumed dynamic step dispatches them again.
                 for job in await self._repo.list_open_job_runs(parent_run_id=run.id):
