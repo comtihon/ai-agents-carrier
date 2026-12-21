@@ -413,7 +413,8 @@ A job's agent is told its category's fields (`summary`, `branch`, `head_sha`,
 `delegate` means the job is blocked and raises a `needs_help` situation,
 except a placeholder (`none`, `n/a`, …) and a hand-off: an execution or
 integration job that reported `head_sha` and addresses a job that depends on
-it (e.g. "review should rerun the tests") is finished, and its text becomes a
+it, by job id or by the id of the agent that runs it (e.g. "review should rerun
+the tests", "ai-qa: verify CI") is finished, and its text becomes a
 note for those downstream jobs.
 
 A job whose agent reports `needs_human` (a failure only a person can fix: a

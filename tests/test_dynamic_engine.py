@@ -1214,6 +1214,20 @@ async def test_a_finished_coders_handoff_to_its_validator_is_a_note_not_a_reques
     assert any("rerun build, lint and tests" in n for n in runner.payload("review", 1)["notes"])
 
 
+async def test_a_handoff_addressed_to_the_validators_agent_is_a_note_too():
+    """Agents name the agent ("tester: review …") as often as the job id."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
+        finish(),
+    )
+    runner = FakeRunner({"code": [F(summary="done", head_sha="abc123",
+                                    delegate="tester: check the final diff and verify CI on abc123")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert [c[0] for c in runner.calls] == ["code", "review"]
+    assert meta.kinds() == [["start"], ["phase_done"]]
+
+
 async def test_a_blocked_coder_without_a_push_still_asks_for_help():
     meta = ScriptedMeta(
         add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
