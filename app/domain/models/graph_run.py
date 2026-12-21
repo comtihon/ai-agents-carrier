@@ -60,6 +60,21 @@ class RunPause(BaseModel):
         return value
 
 
+class RunnerWorkspace(BaseModel):
+    """Record of a directory on a connected machine (acp-web-proxy runner) used by one step.
+
+    Stored as a top-level array on the run document and managed exclusively
+    via ``MongoGraphRunRepository.add_runner_workspace`` /
+    ``remove_runner_workspaces`` ($push / $pull) so it is never clobbered by
+    full-document ``update()`` writes.
+    """
+
+    step_id: str
+    runner_id: str
+    dir: str
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class GraphRun(BaseModel):
     id: str                          # == LangGraph thread_id
     graph_id: str
@@ -78,6 +93,9 @@ class GraphRun(BaseModel):
     # the workflow is updated or the registry is refreshed.
     workflow_definition: dict[str, Any] | None = None
     state: dict[str, Any] = {}       # latest graph state snapshot
+    # Runner workspace records — managed by add_runner_workspace / remove_runner_workspaces;
+    # update() NEVER writes this field (see MongoGraphRunRepository._to_doc).
+    runner_workspaces: list[RunnerWorkspace] = Field(default_factory=list)
     current_step: str | None = None  # id of the node currently active / paused
     step_statuses: dict[str, str] = {}   # step_id → pending/running/finished/skipped/failed/waiting_clarification/waiting_approval/waiting_quota
     step_inputs: dict[str, Any] = {}    # step_id → state snapshot passed into the node

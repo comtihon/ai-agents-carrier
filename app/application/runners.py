@@ -599,6 +599,19 @@ class RunnerHub:
         except Exception:
             pass
 
+    async def remove_workspace(self, runner_id: str, directory: str) -> dict[str, Any]:
+        """Ask a connected runner to delete a finished run's directory under its workspace.
+
+        acp-web-proxy answers ``{removed: true}`` or ``{removed: false, reason}``
+        (``disabled`` unless the machine set ``workspace_autoclean_days``,
+        ``in use``, ``absent``); an older one fails with "unknown method".
+        """
+        session = self.sessions.get(runner_id)
+        if session is None or session.closed:
+            raise RunnerOffline(f"runner {runner_id} is offline")
+        result = await session.request("_proxy/remove_workspace", {"dir": directory}, timeout=30)
+        return result if isinstance(result, dict) else {}
+
     def opener(self, runner_id: str, *, wait_s: float):
         """A ``SocketOpener`` for ``AcpConnection``."""
 
