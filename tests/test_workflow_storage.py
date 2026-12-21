@@ -207,3 +207,23 @@ async def test_delete_removes_only_the_named_entry():
     await _node(runner, {"id": "d", "action": "delete", "key": "gone"})({})
 
     assert await backend.keys("wf-a") == ["kept"]
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_succeeds_on_restart_clears_its_old_failure():
+    """A run restarted from the step that failed it: once that step succeeds,
+    the next step must run instead of aborting on the old failure sentinel
+    (the sentinel's reducer used to drop the guard's ``None`` clear)."""
+    backend = InMemoryWorkflowStorageBackend()
+    runner = _runner("wf-a", [
+        {"id": "first", "type": "storage", "action": "set", "key": "one", "value": 1, "next": "second"},
+        {"id": "second", "type": "storage", "action": "set", "key": "two", "value": 2},
+    ], backend=backend)
+
+    final = await runner.graph.ainvoke(
+        {"request": "go", "__failed_step__": "first"},
+        {"configurable": {"thread_id": "restart-clears-sentinel"}},
+    )
+
+    assert await backend.get("wf-a", "two") == 2
+    assert not final.get("__failed_step__")
