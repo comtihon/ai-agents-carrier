@@ -209,11 +209,13 @@ async def terminate_run(
             current = await container.run_repository.get(run_id)
             raise RunControlError(409, f"Run is not active (status: {current.status if current else 'gone'})")
         run = await container.run_repository.get(run_id) or run
-    from app.services.agent_cleanup import cleanup_run_agents
-    await cleanup_run_agents(run_id, container.settings, run_repository=container.run_repository)
-    # Dynamic job attempts run in the background of their step: stop them.
+    # Dynamic job attempts run in the background of their step: stop them first
+    # so the ACP connections are closed before we ask the proxy to remove
+    # workspaces (a live connection makes the proxy answer "in use").
     from app.infrastructure.orchestration.dynamic.hub import close_hubs
     close_hubs(run_id)
+    from app.services.agent_cleanup import cleanup_run_agents
+    await cleanup_run_agents(run_id, container.settings, run_repository=container.run_repository)
     # Dynamic job attempts run under child run ids with agents of their own.
     list_children = getattr(container.run_repository, "list_children", None)
     if list_children is not None:

@@ -145,19 +145,31 @@ steps (see [Deployment: one serving instance](deployment.md#one-serving-instance
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
 sets `agent_input.acp_cwd`). Carrier records that directory in the run's state
 (`_runner_workspace_<step_id>` = `{runner_id, dir}`) and, when the run ends
-(completed, failed, cancelled, rejected, terminated or deleted; a dynamic
-job's attempt when it closes), asks the machine to delete it with
-`_proxy/remove_workspace {dir}` on the control socket. A directory set with
-`acp_cwd` is never removed.
+(completed, cancelled, rejected, or deleted; a dynamic job's attempt when it
+closes), asks the machine to delete it with `_proxy/remove_workspace {dir}` on
+the control socket. A directory set with `acp_cwd` is never removed.
+
+**Failed runs:** carrier does **not** remove the workspace when a run fails,
+so a retry or restart-from-step can resume in the same directory. The proxy's
+own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
+directories whose session ended more than a week ago).
 
 The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
 `workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),
 never a directory a connection still uses, and an older proxy answers "unknown
 method". A machine that is offline when the run ends, or a carrier restart in
-between, leaves the directory to the proxy's own sweep (`workspace_autoclean_days: 7`
-deletes directories whose session ended more than a week ago). Retrying a
-failed run after its directory was removed starts the retried steps in an
-empty directory (or from the workspace archive, with an `s3` addon).
+between, leaves the directory to the proxy's own sweep.
+
+> **Warning — `workspace_autoclean_days: 0`:** Setting this to `0` tells
+> acp-web-proxy to delete a run directory the moment its ACP connection
+> closes. Because carrier multi-step and paused (waiting_approval, waiting_agent)
+> runs close and re-open their connection between steps, `0` removes the
+> directory mid-run. Use a value of `1` or more for machines that run carrier
+> workflows.
+
+Retrying a failed run whose directory was already removed (for example by the
+sweep) starts the retried steps in an empty directory (or from the workspace
+archive, with an `s3` addon).
 Files agents write outside the workspace (for example under `/tmp`) are not
 covered.
 

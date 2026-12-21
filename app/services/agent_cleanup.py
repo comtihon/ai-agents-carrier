@@ -42,9 +42,8 @@ async def cleanup_run_agents(
         except Exception:
             logger.debug("run %s: warm pod records cleanup failed", run_id, exc_info=True)
     if run_repository is not None:
-        try:
-            from app.application.runner_workspaces import remove_run_workspaces
+        from app.application.runner_workspaces import spawn_remove_run_workspaces
 
-            await remove_run_workspaces(run_id, run_repository)
-        except Exception:
-            logger.debug("run %s: runner workspace cleanup failed", run_id, exc_info=True)
+        # Fire-and-forget: network calls to each machine must not block the
+        # finalization path (terminate, on_complete, startup recovery).
+        spawn_remove_run_workspaces(run_id, run_repository)

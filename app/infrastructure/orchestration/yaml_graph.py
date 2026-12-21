@@ -867,8 +867,12 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
+        # Do not remove runner workspaces for failed runs: retry_run / restart_from_step
+        # reuse the same run_id and need the directory to still exist. The proxy's
+        # workspace_autoclean_days sweep is the backstop for failed runs.
         await cleanup_run_agents(
-            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository, run_repository=run_repository,
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository,
+            run_repository=run_repository if run.status == "completed" else None,
         )
 
     if run.status == "waiting_agent" and run.current_step:

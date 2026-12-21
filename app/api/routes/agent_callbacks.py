@@ -505,10 +505,16 @@ async def agent_progress(
         return {"run_id": run_id, "status": "sentinel_ignored"}
 
     # Append progress message to run state for frontend polling.
+    # Re-read the run just before writing to pick up concurrent state changes
+    # (e.g. _runner_workspace_* keys written by acp_executor.session_cwd)
+    # so the spread below does not clobber them with the stale copy.
     _progress_field = f"_agent_progress_{_step_key}"
-    progress_list: list = list(run.state.get(_progress_field, []))
+    _fresh = await container.run_repository.get(run_id)
+    if _fresh is not None:
+        run = _fresh
+    progress_list: list = list((run.state or {}).get(_progress_field, []))
     progress_list.append(body.message)
-    run.state = {**run.state, _progress_field: progress_list}
+    run.state = {**(run.state or {}), _progress_field: progress_list}
     run.touch()
     await container.run_repository.update(run)
 
