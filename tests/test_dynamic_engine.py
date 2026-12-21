@@ -278,34 +278,38 @@ async def test_failures_beyond_the_retries_go_to_the_meta_agent():
 # ─── going back in the graph ─────────────────────────────────────────────────
 
 
-async def test_change_request_rewinds_back_to_the_researcher_and_everything_after_reruns():
-    def rewind_to_research(view: MetaView) -> dict:
-        s = view.situations[0]
-        assert s.kind == "change_request" and s.job_id == "review"
-        assert s.detail["feedback"] == "wrong approach, use streaming" and s.detail["suggested_targets"] == ["code"]
-        return {"kind": "rewind", "job_ids": ["research"], "text": "Find out how X streams; the validator rejected the batch approach."}
+async def test_verdict_fail_deterministically_rewinds_handback_target():
+    """validator verdict:fail routes directly to handback_to without consulting the meta-agent.
 
+    Previously the engine raised a change_request situation for the meta-agent to
+    decide on.  Now the engine acts immediately: it rewinds the execution job(s)
+    named in handback_to, resets the validator to pending, and lets the cycle
+    run again.  The meta-agent is never called for the verdict-fail itself.
+    """
     meta = ScriptedMeta(
         add(_job("research", "planning", "researcher"), _job("code", "execution", "coder", ["research"]),
             _job("review", "validation", "tester", ["code"])),
-        rewind_to_research,
         finish(),
     )
     runner = FakeRunner({"review": [F(verdict="fail", feedback="wrong approach, use streaming", handback_to=["code"]), F(verdict="pass")]})
     h = Harness(_cfg(), meta, runner)
     assert await h.advance() == "completed"
-    assert [c[0] for c in runner.calls] == ["research", "code", "review", "research", "code", "review"]
-    assert "how X streams" in runner.payload("research", 2)["feedback"]
-    assert any("Upstream job research is being redone" in n for n in runner.payload("code", 2)["notes"])
-    assert h.job("code").attempts[1].reason == "upstream_changed"
-    assert h.state.rearrangements == 1
+    # research runs once; code and review run twice (one cycle of review round)
+    assert [c[0] for c in runner.calls] == ["research", "code", "review", "code", "review"]
+    # the feedback from the validator is in the coder's note
+    assert any("wrong approach, use streaming" in n for n in runner.payload("code", 2)["notes"])
+    assert h.job("code").attempts[1].reason == "rewind"
+    # meta-agent was not consulted for the verdict-fail
+    assert meta.kinds() == [["start"], ["phase_done"]]
+    assert h.state.rearrangements == 0  # no meta-agent rearrangements
 
 
-async def test_coder_needs_info_meta_adds_a_research_job_and_the_critique_survives():
-    """Validator rejects -> coder rewound -> coder asks for info -> research added -> coder sees both notes."""
+async def test_coder_needs_info_after_deterministic_rewind_meta_adds_research():
+    """validator verdict:fail → engine rewinds code → code asks for help → meta adds research job."""
+    # The validator verdict:fail is handled deterministically (no meta-agent call).
+    # The rewound coder then asks for help: meta-agent reacts to needs_help.
     meta = ScriptedMeta(
         add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
-        {"kind": "rewind", "job_ids": ["code"], "text": "wrong approach, use streaming"},
         [
             add(_job("dig", "planning", "researcher")),
             {"kind": "update_job", "job_id": "code", "changes": {"depends_on": ["dig"]}},
@@ -319,11 +323,12 @@ async def test_coder_needs_info_meta_adds_a_research_job_and_the_critique_surviv
     })
     h = Harness(_cfg(), meta, runner)
     assert await h.advance() == "completed"
-    assert meta.kinds()[2] == ["needs_help"]
+    # meta is called for: start, needs_help (after rewind), phase_done
+    assert meta.kinds()[1] == ["needs_help"]
     assert [c[0] for c in runner.calls] == ["code", "review", "code", "dig", "code", "review"]
     third = runner.payload("code", 3)
     assert third["upstream"]["dig"]["output"] == {"summary": "dig done"}
-    assert any("use streaming" in n for n in third["notes"]) and any("dig's findings" in n for n in third["notes"])
+    assert any("dig's findings" in n for n in third["notes"])
 
 
 async def test_agent_question_is_answered_by_the_meta_agent():
@@ -365,7 +370,10 @@ async def test_live_question_from_a_running_agent_is_answered_while_others_keep_
 
 
 async def test_meta_agent_stops_a_running_agent_it_no_longer_needs():
-    runner = FakeRunner({"check-a": [F(verdict="fail", feedback="the whole approach is wrong")]})
+    """meta-agent can remove a concurrent job during a failure situation (infra error, not verdict-fail)."""
+    # Use a plain infrastructure error (not verdict-fail) so the meta-agent is consulted.
+    # Verdict-fail is now handled deterministically by the engine (no meta-agent call).
+    runner = FakeRunner()
     runner.hold("slow")  # never released: only stopping it ends it
 
     meta = ScriptedMeta(
@@ -373,12 +381,17 @@ async def test_meta_agent_stops_a_running_agent_it_no_longer_needs():
             _job("check-a", "validation", "tester", ["code-a"])),
         [
             {"kind": "remove", "job_ids": ["slow"], "text": "approach abandoned"},
-            {"kind": "rewind", "job_ids": ["code-a"], "text": "use the other approach"},
+            {"kind": "rewind", "job_ids": ["check-a", "code-a"], "text": "use the other approach"},
         ],
         finish(),
     )
-    runner.script["check-a"].append(F(verdict="pass"))
-    h = Harness(_cfg(), meta, runner)
+    # check-a exhausts its retries (max_retries=0 → failure on first attempt)
+    runner.script["check-a"] = [
+        JobOutcome(status="failed", error="infra crash"),
+        F(summary="ok"),
+    ]
+    runner.script["code-a"] = [F(summary="v1"), F(summary="v2")]
+    h = Harness(_cfg(limits={"max_retries": 0}), meta, runner)
     assert await h.advance() == "completed"
     assert ("slow", 1) in runner.cancelled
     assert h.job("slow").status == "removed" and h.job("slow").attempts[0].status == "cancelled"
@@ -451,30 +464,39 @@ async def test_meta_agent_asks_a_human_and_the_answer_reaches_the_job():
 
 
 async def test_ask_mode_gates_plans_and_rearrangements():
+    # verdict:fail is handled deterministically now — no meta-agent rearrangement gate.
+    # In ask mode, only the initial plan needs approval.
     meta = ScriptedMeta(
         add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
-        {"kind": "rewind", "job_ids": ["code"], "text": "fix it"},
         finish(),
     )
     runner = FakeRunner({"review": [F(verdict="fail", feedback="x"), F(verdict="pass")]})
     h = Harness(_cfg(automation="ask"), meta, runner)
-    assert await h.advance() == "gate"                       # plan
-    assert await h.advance({"approved": True}) == "gate"     # rewind
-    assert h.state.open_decisions()[0].kind == "rearrange"
+    assert await h.advance() == "gate"                       # plan approval
     assert await h.advance({"approved": True}) == "completed"
     assert [c[0] for c in runner.calls] == ["code", "review", "code", "review"]
 
 
 async def test_rearrangement_budget_exhaustion_escalates_and_bypass_fails():
-    plan = add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"]))
+    # Test rearrangement budget via a code job failure (infra error, not verdict-fail).
+    # The meta-agent rewinds code twice; the second rewind hits the budget.
+    plan = add(_job("code", "execution", "coder"))
     rewind = {"kind": "rewind", "job_ids": ["code"], "text": "again"}
-    fail = F(verdict="fail", feedback="still red")
+    fail_code = JobOutcome(status="failed", error="infra error")
 
-    h = Harness(_cfg(limits={"max_rearrangements": 1}), ScriptedMeta(plan, rewind, rewind), FakeRunner({"review": [fail, fail]}))
+    h = Harness(
+        _cfg(limits={"max_rearrangements": 1, "max_retries": 0}),
+        ScriptedMeta(plan, rewind, rewind),
+        FakeRunner({"code": [fail_code, fail_code]}),
+    )
     assert await h.advance() == "gate"
     assert h.state.open_decisions()[0].kind == "escalation"
 
-    h = Harness(_cfg(automation="bypass", limits={"max_rearrangements": 1}), ScriptedMeta(plan, rewind, rewind), FakeRunner({"review": [fail, fail]}))
+    h = Harness(
+        _cfg(automation="bypass", limits={"max_rearrangements": 1, "max_retries": 0}),
+        ScriptedMeta(plan, rewind, rewind),
+        FakeRunner({"code": [fail_code, fail_code]}),
+    )
     assert await h.advance() == "failed"
     assert "rearrangement budget" in h.state.error
 
@@ -483,14 +505,17 @@ async def test_rearrangement_budget_exhaustion_escalates_and_bypass_fails():
 
 
 async def test_authored_plan_runs_without_the_meta_agent_until_something_needs_it():
+    # verdict:fail is handled deterministically — the meta-agent is not consulted.
+    # An authored DAG with a validator running against an execution job now
+    # handles verdict:fail entirely within the engine.
     cfg = _cfg(automation="plan", plan=[_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])])
-    meta = ScriptedMeta({"kind": "rewind", "job_ids": ["code"], "text": "rename it"})
+    meta = ScriptedMeta()  # meta-agent not consulted for verdict:fail
     runner = FakeRunner({"review": [F(verdict="fail", feedback="rename it"), F(verdict="pass")]})
     h = Harness(cfg, meta, runner)
     assert await h.advance() == "completed"
     assert [c[0] for c in runner.calls] == ["code", "review", "code", "review"]
     assert {j.created_by for j in h.state.jobs} == {"author"}
-    assert meta.kinds() == [["change_request"]]
+    assert meta.kinds() == []  # engine handled the cycle; meta never called
 
 
 async def test_invalid_authored_plan_fails_the_run():
@@ -608,18 +633,19 @@ async def test_a_decision_that_leaves_a_waiting_job_unsettled_is_rejected():
 
 
 async def test_jobs_planned_in_the_last_round_of_a_schedule_still_start():
-    """A change request settled without rework, then a new phase: its jobs must launch."""
+    """After a verdict:fail cycle completes, meta-agent plans the next phase."""
+    # verdict:fail rewinds code deterministically; after the second review passes,
+    # meta-agent gets phase_done and adds polish.
     meta = ScriptedMeta(
         add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
-        {"kind": "message", "job_id": "review", "text": "noted; the style nit is out of scope"},
         add(_job("polish", "execution", "coder", ["review"])),
         finish(),
     )
-    runner = FakeRunner({"review": [F(verdict="fail", feedback="style nit")]})
+    runner = FakeRunner({"review": [F(verdict="fail", feedback="style nit"), F(verdict="pass")]})
     h = Harness(_cfg(), meta, runner)
     assert await h.advance() == "completed"
-    assert [c[0] for c in runner.calls] == ["code", "review", "polish"]
-    assert meta.kinds() == [["start"], ["change_request"], ["phase_done"], ["phase_done"]]
+    assert [c[0] for c in runner.calls] == ["code", "review", "code", "review", "polish"]
+    assert meta.kinds() == [["start"], ["phase_done"], ["phase_done"]]
 
 
 def test_a_malformed_update_is_rejected_by_validation():
@@ -635,11 +661,14 @@ def test_a_malformed_update_is_rejected_by_validation():
 # ─── messages to running agents ──────────────────────────────────────────────
 
 # While "code" runs, "check" fails on "other": the meta-agent reacts by messaging "code".
+# code and other run in parallel; check validates other.
+# A failure on other (infra error) triggers the meta-agent while code is still running.
 _PARTS = add(_job("code", "execution", "coder"), _job("other", "execution", "coder"), _job("check", "validation", "tester", ["other"]))
 
 
 async def test_an_agent_that_takes_messages_gets_one_mid_run():
     """An ACP-like agent reads its inbox while it works: no new attempt is needed."""
+    # Trigger the meta-agent via a job failure (not verdict-fail) while code is running.
     from app.services import agent_inbox
 
     runner = FakeRunner()
@@ -655,9 +684,17 @@ async def test_an_agent_that_takes_messages_gets_one_mid_run():
         read.extend(m["text"] for m in agent_inbox.take_messages("child-code-1"))
         return F(summary="done with B")
 
-    runner.script["check"] = [F(verdict="fail", feedback="B is missing")]
-    meta = ScriptedMeta(_PARTS, {"kind": "message", "job_id": "code", "text": "also cover B"}, finish())
-    h = Harness(_cfg(), meta, runner)
+    # other fails (infra error) → meta-agent rewinds other AND messages code
+    runner.script["other"] = [JobOutcome(status="failed", error="infra error")]
+    meta = ScriptedMeta(
+        _PARTS,
+        [
+            {"kind": "rewind", "job_ids": ["other"], "text": "try again"},
+            {"kind": "message", "job_id": "code", "text": "also cover B"},
+        ],
+        finish(),
+    )
+    h = Harness(_cfg(limits={"max_retries": 0}), meta, runner)
     h.hub.configure(job_runner=acp_like, deliver_answer=h.hub.deliver_answer)
     task = asyncio.create_task(h.advance())
     await asyncio.wait_for(runner.started["code"].wait(), 5)
@@ -672,10 +709,19 @@ async def test_an_agent_that_takes_messages_gets_one_mid_run():
 
 
 async def test_a_message_the_agent_never_read_runs_the_job_again_with_it():
-    runner = FakeRunner({"check": [F(verdict="fail", feedback="B is missing")]})
+    # Trigger the meta-agent via a job failure (not verdict-fail) while code is running.
+    runner = FakeRunner()
     release = runner.hold("code")
-    meta = ScriptedMeta(_PARTS, {"kind": "message", "job_id": "code", "text": "also cover B"}, finish())
-    h = Harness(_cfg(), meta, runner)
+    runner.script["other"] = [JobOutcome(status="failed", error="infra error")]
+    meta = ScriptedMeta(
+        _PARTS,
+        [
+            {"kind": "rewind", "job_ids": ["other"], "text": "try again"},
+            {"kind": "message", "job_id": "code", "text": "also cover B"},
+        ],
+        finish(),
+    )
+    h = Harness(_cfg(limits={"max_retries": 0}), meta, runner)
     task = asyncio.create_task(h.advance())
     await asyncio.wait_for(runner.started["code"].wait(), 5)
     from app.services import agent_inbox
@@ -688,3 +734,119 @@ async def test_a_message_the_agent_never_read_runs_the_job_again_with_it():
     assert runner.ran("code") == 2
     assert h.job("code").attempts[1].reason == "message"
     assert "also cover B" in runner.payload("code", 2)["feedback"]
+
+
+# ─── deterministic coder ⇄ validator loop ────────────────────────────────────
+
+
+async def test_verdict_fail_routes_to_handback_to_and_reruns_coder_and_validator():
+    """verdict:fail rewinds the execution job in handback_to without meta-agent."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        finish(),
+    )
+    runner = FakeRunner({"qa": [F(verdict="fail", feedback="needs tests", handback_to=["code"]), F(verdict="pass")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert [c[0] for c in runner.calls] == ["code", "qa", "code", "qa"]
+    assert h.job("code").attempts[1].reason == "rewind"
+    assert any("needs tests" in n for n in runner.payload("code", 2)["notes"])
+    assert h.state.review_rounds == {"qa": 1}
+    assert meta.kinds() == [["start"], ["phase_done"]]  # no change_request
+
+
+async def test_verdict_fail_defaults_to_validator_deps_when_no_handback_to():
+    """when handback_to is absent, the engine rewinds the validator's direct execution deps."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        finish(),
+    )
+    runner = FakeRunner({"qa": [F(verdict="fail", feedback="broken"), F(verdict="pass")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert [c[0] for c in runner.calls] == ["code", "qa", "code", "qa"]
+
+
+async def test_verdict_fail_in_failed_attempt_is_not_retried():
+    """A QA agent that returns verdict:fail with status=failed is treated as a review result."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        finish(),
+    )
+    # qa returns status=failed (infra perspective) but output has verdict:fail — the SupplyCommander#17 bug
+    runner = FakeRunner({"qa": [
+        JobOutcome(status="failed", output={"verdict": "fail", "feedback": "MCP upgrade needed"}, error="agent exited 1"),
+        F(verdict="pass"),
+    ]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    # qa ran twice (not three times as a plain retry): once to review, once after coder fixed
+    assert runner.ran("qa") == 2
+    assert runner.ran("code") == 2
+    assert h.job("qa").attempts[0].reason != "retry"  # first attempt was not retried
+
+
+async def test_review_rounds_loop_limit_leads_to_needs_human_in_bypass():
+    """When max_review_rounds is exhausted, the step ends as needs_human (not failed)."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+    )
+    # qa always fails: rounds will be exhausted
+    runner = FakeRunner({"qa": [F(verdict="fail", feedback="still wrong")] * 10})
+    h = Harness(_cfg(automation="bypass", limits={"max_review_rounds": 2}), meta, runner)
+    assert await h.advance() == "completed"
+    assert h.state.needs_human is True
+    assert "qa" in (h.state.needs_human_question or "")
+    assert h.state.review_rounds["qa"] == 2
+    # meta was not consulted about the verdict-fail (deterministic engine)
+    assert meta.kinds() == [["start"]]
+
+
+async def test_infra_error_on_validation_job_still_retried():
+    """A plain infrastructure failure (no verdict:fail in output) is retried normally."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("qa", "validation", "tester", ["code"])),
+        finish(),
+    )
+    runner = FakeRunner({"qa": [
+        JobOutcome(status="failed", error="agent crashed"),   # infra error (no verdict in output)
+        F(verdict="pass"),
+    ]})
+    h = Harness(_cfg(limits={"max_retries": 2}), meta, runner)
+    assert await h.advance() == "completed"
+    # qa retried once after crash, then passed — code not rewound
+    assert runner.ran("qa") == 2
+    assert runner.ran("code") == 1
+    assert h.job("qa").attempts[1].reason == "retry"
+
+
+async def test_bypass_mode_meta_repair_failure_routes_to_needs_human():
+    """In bypass mode, an unrecoverable meta-agent answer ends the step as needs_human."""
+    from app.infrastructure.orchestration.dynamic.engine import JobDag
+    from app.infrastructure.orchestration.dynamic.meta_agent import DispatcherError
+
+    class AlwaysFailsMeta:
+        usage: dict = {}
+        async def decide(self, view, validate):
+            raise DispatcherError("cannot decide: too complex")
+
+    meta = AlwaysFailsMeta()
+    runner = FakeRunner({"code": [F(summary="done")]})
+    h = Harness(_cfg(automation="bypass"), meta, runner)
+    # start → meta fails → needs_human
+    assert await h.advance() == "completed"
+    assert h.state.needs_human is True
+    assert "cannot decide" in (h.state.needs_human_question or "")
+
+
+async def test_needs_human_in_result_of():
+    """result_of() exposes needs_human when the state has it set."""
+    from app.infrastructure.orchestration.dynamic.engine import result_of
+
+    state = DynamicRunState(step_id="s", needs_human=True, needs_human_question="why?")
+    out = result_of(state)
+    assert out["needs_human"] is True and out["needs_human_question"] == "why?"
+
+    state2 = DynamicRunState(step_id="s")
+    out2 = result_of(state2)
+    assert "needs_human" not in out2

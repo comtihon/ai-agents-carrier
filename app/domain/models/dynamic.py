@@ -115,6 +115,9 @@ class DynamicLimits(BaseModel):
     # How many times a human may reject the meta-agent's decision before the run fails.
     max_replans: int = Field(default=2, ge=0, le=10)
     max_parallel: int = Field(default=4, ge=1, le=32)
+    # Maximum deterministic coder ⇄ validator review cycles per validator job.
+    # When exhausted the step finishes with needs_human instead of failing.
+    max_review_rounds: int = Field(default=3, ge=1, le=20)
 
 
 class SharedVolume(BaseModel):
@@ -395,6 +398,15 @@ class DynamicRunState(BaseModel):
     @classmethod
     def _limited_utc(cls, value: dict[str, datetime]) -> dict[str, datetime]:
         return {k: v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v for k, v in value.items()}
+    # Deterministic coder ⇄ validator review rounds per validator job id.
+    # Incremented each time the engine routes a verdict-fail back to the coder
+    # without consulting the meta-agent.
+    review_rounds: dict[str, int] = Field(default_factory=dict)
+    # Set by the engine when no further progress can be made autonomously
+    # (bypass mode loop exhausted, or invalid meta-agent answer after repair).
+    # The step output includes this so workflows can route to a "help" step.
+    needs_human: bool = False
+    needs_human_question: str | None = None
     # Legacy counters (before meta-agent rewinds).
     delegations: int = 0
     expanded: bool = False

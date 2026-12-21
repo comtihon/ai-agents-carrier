@@ -432,6 +432,17 @@ class JobDag:
                     return
                 self._defer(job, attempt, limit)
                 return
+            # A validation job whose output contains a fail verdict is a review
+            # result, not an infrastructure failure.  Route it deterministically
+            # instead of retrying the validator against the same unchanged work.
+            if job.category == "validation" and _verdict_failed(result.output):
+                self._quota_done(job, answered=False)
+                output = result.output or {}
+                feedback = output.get("feedback") or output.get("summary") or result.error or "validation failed"
+                handback = _as_list(output.get("handback_to"))
+                self.state.log("verdict_fail_in_failed_attempt", job.id, str(feedback)[:300])
+                self._handback_or_escalate(job, attempt.n, str(feedback), handback)
+                return
             self._quota_done(job, answered=False)
             self.state.log("attempt_failed", job.id, result.error or "")
             job.limit_since, job.limit_waits = None, 0
@@ -461,10 +472,100 @@ class JobDag:
             return
         if job.category == "validation" and _verdict_failed(result.output):
             output = result.output or {}
-            self._situation("change_request", job, attempt.n, {
-                "feedback": output.get("feedback") or output.get("summary") or "validation failed",
-                "suggested_targets": _as_list(output.get("handback_to")),
-            })
+            feedback = output.get("feedback") or output.get("summary") or "validation failed"
+            handback = _as_list(output.get("handback_to"))
+            self._handback_or_escalate(job, attempt.n, feedback, handback)
+
+    # ── deterministic coder ⇄ validator loop ────────────────────────────────
+
+    def _handback_or_escalate(
+        self,
+        validator: Job,
+        attempt: int,
+        feedback: str,
+        handback: list[str],
+    ) -> None:
+        """Route a validator's verdict-fail back to the execution job(s) that must redo their work.
+
+        Deterministic (no meta-agent call): the engine rewinds the execution
+        job(s) named in *handback*, or — when empty — the execution jobs the
+        validator depends on. Each validator tracks its review rounds; when the
+        budget is exhausted the step ends with ``needs_human`` instead of failing.
+
+        A "review round" is counted here, not at the meta-agent layer.  The
+        validator itself is reset to pending so it re-runs after the coder.
+        """
+        # Find the execution jobs to rewind.
+        targets: list[Job] = []
+        if handback:
+            for jid in handback:
+                job = self.state.job(jid)
+                if job is not None and job.active:
+                    targets.append(job)
+        if not targets:
+            # Default: execution jobs this validator depends on (direct deps only).
+            for jid in validator.depends_on:
+                job = self.state.job(jid)
+                if job is not None and job.active and job.category == "execution":
+                    targets.append(job)
+        if not targets:
+            # Last resort: all active execution jobs in the DAG.
+            targets = [j for j in self.state.jobs if j.active and j.category == "execution"]
+
+        rounds = self.state.review_rounds.get(validator.id, 0) + 1
+        budget = self.config.limits.max_review_rounds
+        if rounds > budget:
+            question = (
+                f"Validator '{validator.id}' has exhausted {budget} review round(s). "
+                f"Last feedback:\n{feedback}"
+            )
+            self.state.log(
+                "review_rounds_exhausted", validator.id,
+                f"rounds={rounds} budget={budget}: escalating to needs_human",
+            )
+            self._needs_human(question)
+            return
+
+        self.state.review_rounds[validator.id] = rounds
+        self.state.log(
+            "handback", validator.id,
+            f"round {rounds}/{budget}: routing feedback to {[t.id for t in targets]}",
+        )
+
+        # Rewind each execution target with the validator's feedback.
+        note_text = f"[validator:{validator.id}] round {rounds}/{budget}: {feedback}"
+        for target in targets:
+            self._reset(target, "rewind")
+            target.note(f"validator:{validator.id}", f"round {rounds}/{budget}: {feedback}")
+
+        # Reset the validator itself so it re-runs after the coders finish.
+        # Give it a note about what it reviewed (aids debugging).
+        self._reset(validator, "upstream_changed")
+        validator.note("system", f"Rewound to validate again after coder feedback (round {rounds}/{budget}).")
+        # Update depends_on so validator waits for the rewound targets.
+        validator.depends_on = list(dict.fromkeys(
+            [*validator.depends_on, *(t.id for t in targets)]
+        ))
+
+    # ── needs_human (bypass-mode terminal outcome) ────────────────────────────
+
+    def _needs_human(self, question: str) -> None:
+        """Finish the step as 'needs_human': surface the question without failing.
+
+        The step output includes ``needs_human: true`` and
+        ``needs_human_question`` so a workflow can route to a help step (e.g.
+        post a PR comment and add a ``carrier-needs-human`` label).
+
+        Sets ``state.finished = True`` so that ``_phase_over()`` immediately
+        returns True; ``schedule()`` will call ``_finish_or_fail()`` which
+        checks ``needs_human`` first and ends cleanly.
+        """
+        self.state.needs_human = True
+        self.state.needs_human_question = question
+        self.state.finished = True
+        self.state.situations.clear()  # prevent another meta-agent call
+        self._stop_all()               # cancel any still-running attempts
+        self.state.log("needs_human", None, question[:500])
 
     # ── usage limits ────────────────────────────────────────────────────────
 
@@ -597,6 +698,18 @@ class JobDag:
         try:
             decision = await self.meta.decide(view, lambda d: self.validate(d, situations))
         except DispatcherError as exc:
+            if self.config.automation == "bypass":
+                # In bypass mode, an unrecoverable meta-agent answer should not
+                # fail the run and discard finished work.  Surface it as
+                # needs_human so the workflow can post a PR comment.
+                question = (
+                    f"The meta-agent could not produce a valid decision after repair.\n"
+                    f"Error: {exc}\n"
+                    f"Situations: {[s.kind for s in situations]}"
+                )
+                self.state.log("meta_repair_failed", None, str(exc)[:500])
+                self._needs_human(question)
+                return
             self._fail(str(exc))
             return
         except QuotaParked:
@@ -735,7 +848,7 @@ class JobDag:
             return [str(exc)]
         errors += trial._structure_errors()
         kinds = {a.kind for a in decision.actions}
-        if kinds & {"finish", "fail"}:
+        if kinds & {"finish", "fail", "needs_human"}:
             return errors
         settled = {jid for a in decision.actions for jid in ([a.job_id] if a.job_id else []) + list(a.job_ids)}
         for s in situations:
@@ -746,7 +859,7 @@ class JobDag:
                         f"job {s.job_id!r} waits on its {s.kind.replace('_', ' ')}: "
                         "answer, rewind, message, remove it or ask a human"
                     )
-        if any(s.kind in _PHASE for s in situations) and not kinds & {"add_jobs", "ask_human", "rewind", "update_job"}:
+        if any(s.kind in _PHASE for s in situations) and not kinds & {"add_jobs", "ask_human", "needs_human", "rewind", "update_job"}:
             errors.append("plan the next jobs (add_jobs), finish, fail, or ask a human")
         return errors
 
@@ -758,10 +871,12 @@ class JobDag:
             return [f"{name}: job_ids is required"]
         if a.kind == "add_jobs" and not a.jobs:
             return ["add_jobs: jobs is empty"]
-        if a.kind in ("answer", "message", "ask_human", "fail") and not a.text.strip():
+        if a.kind in ("answer", "message", "ask_human", "needs_human", "fail") and not a.text.strip():
             return [f"{name}: text is required"]
         if a.kind == "ask_human" and self.config.automation == "bypass":
-            return ["ask_human: nobody answers in bypass mode; decide yourself"]
+            return ["ask_human: nobody answers in bypass mode; use needs_human instead"]
+        if a.kind == "needs_human" and self.config.automation != "bypass":
+            return ["needs_human: only valid in bypass mode"]
         errors = []
         for jid in ([a.job_id] if a.job_id else []) + list(a.job_ids):
             job = self.state.job(jid)
@@ -869,6 +984,10 @@ class JobDag:
             payload={"question": a.text, "job_id": a.job_id},
         ))
         self.state.log("ask_human", a.job_id, a.text)
+
+    def _do_needs_human(self, a: MetaAction, created_by: str) -> None:
+        """Bypass-only terminal action: surface the question without failing the step."""
+        self._needs_human(a.text)
 
     def _do_finish(self, a: MetaAction, created_by: str) -> None:
         for job in self.state.active_jobs():
@@ -1086,6 +1205,11 @@ class JobDag:
     # ── the end ─────────────────────────────────────────────────────────────
 
     def _finish_or_fail(self) -> StepStatus:
+        # needs_human: surface the question and end without failing.
+        if self.state.needs_human:
+            self.state.status = "completed"
+            self.state.log("completed", None, "needs_human")
+            return "completed"
         for job in self.state.jobs:
             if job.status != "pending":
                 continue
@@ -1111,7 +1235,7 @@ class JobDag:
 
 def result_of(dag: DynamicRunState) -> dict[str, Any]:
     """What the dynamic step writes into workflow state."""
-    return {
+    out: dict[str, Any] = {
         "status": dag.status,
         "summary": dag.summary,
         "error": dag.error,
@@ -1120,6 +1244,10 @@ def result_of(dag: DynamicRunState) -> dict[str, Any]:
             for j in dag.jobs if j.status != "removed"
         },
     }
+    if dag.needs_human:
+        out["needs_human"] = True
+        out["needs_human_question"] = dag.needs_human_question or ""
+    return out
 
 
 def reset_for_retry(raw: dict[str, Any]) -> dict[str, Any]:

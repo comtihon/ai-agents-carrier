@@ -34,7 +34,7 @@ from app.infrastructure.orchestration.dynamic.dispatcher import (
 
 logger = logging.getLogger(__name__)
 
-ActionKind = Literal["add_jobs", "update_job", "rewind", "remove", "answer", "message", "ask_human", "finish", "fail"]
+ActionKind = Literal["add_jobs", "update_job", "rewind", "remove", "answer", "message", "ask_human", "needs_human", "finish", "fail"]
 
 
 class MetaAction(BaseModel):
@@ -152,6 +152,8 @@ _ACTIONS = """Actions (a decision is a list of them, applied in order):
 - {"kind": "message", "job_id": "...", "text": "...", "interrupt": false, "restart": false}
    (interrupt: the agent stops its current step to read it; restart: the job starts over)
 - {"kind": "ask_human", "job_id": "<optional>", "text": "<the question>"}
+  (not available in bypass mode — use needs_human instead)
+- {"kind": "needs_human", "text": "<question only a human can answer>"} (bypass mode only)
 - {"kind": "finish", "text": "<summary of the result>"}
 - {"kind": "fail", "text": "<why the request cannot be done>"}
 
@@ -209,7 +211,12 @@ def render_view(view: MetaView) -> str:
     if config.shared_volume is not None:
         context.append(f"All jobs share a volume at {config.shared_volume.mount_point}.")
     if config.automation == "bypass":
-        context.append("Automation is bypass: no human answers. Never use ask_human; decide yourself.")
+        context.append(
+            "Automation is bypass: no human can answer. "
+            "NEVER use ask_human. "
+            "If a decision truly requires a human, use needs_human (bypass-only action) with a clear question. "
+            "In all other cases: decide yourself."
+        )
     if config.dispatcher_instructions.strip():
         context.append("Author's instructions:\n" + config.dispatcher_instructions.strip())
     situations = "\n".join(
@@ -250,6 +257,7 @@ class LlmMetaAgent:
         text = await self._ask(user)
         # One repair turn; an answer that only asks a human nobody is there to
         # answer (bypass) gets one more, as a normal turn, instead of failing.
+        # If still invalid after repair, the caller (_consult) routes to needs_human.
         repairs, bypass_turn = 1, False
         while True:
             try:
@@ -262,10 +270,11 @@ class LlmMetaAgent:
             if repairs == 0:
                 if not bypass_turn and any(e.startswith("ask_human: nobody answers") for e in errors):
                     bypass_turn = True
-                    logger.info("meta-agent asked a human in bypass mode; asking it to decide itself")
+                    logger.info("meta-agent used ask_human in bypass mode; asking it to use needs_human instead")
                     text = await self._ask(
-                        user + "\n\nNobody answers in bypass mode: you cannot ask a human. Decide yourself, "
-                        "with your best judgement, and state your assumptions in the summary."
+                        user + "\n\nNobody answers in bypass mode: you cannot use ask_human. "
+                        "If you truly need a human, use needs_human with a clear question. "
+                        "Otherwise decide yourself with your best judgement."
                     )
                     continue
                 raise DispatcherError("meta-agent answer still invalid after repair: " + "; ".join(errors))
