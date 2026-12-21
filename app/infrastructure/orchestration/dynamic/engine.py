@@ -190,7 +190,9 @@ _INSTRUCTIONS: dict[str, str] = {
         "change only what your `owns` list names; other jobs work on the rest in parallel. "
         "Return `summary` (what you changed and how you checked it), plus `branch` and `head_sha` "
         "(the commit SHA you pushed) if you pushed code, and `artifacts` (paths/URLs of files you "
-        "produced). If you are blocked on missing information, return `delegate` with a precise request."
+        "produced). If you are blocked on missing information, return `delegate` with a precise request. "
+        "Do not use `delegate` to ask for a review or test of finished work: the jobs that depend on yours "
+        "(validation included) start on their own once you finish."
     ),
     "validation": (
         "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the "
@@ -560,12 +562,13 @@ class JobDag:
         """*ask* is a finished job's hand-off to its downstream jobs, not a request for help.
 
         An execution or integration job that pushed its work (``head_sha``) and
-        addresses a job that already waits for it is done: the downstream job
-        runs next regardless, so answering the "request" only reruns this job.
+        addresses a job that already waits for it (by job id, or by the id of
+        the agent that runs it) is done: the downstream job runs next
+        regardless, so answering the "request" only reruns this job.
         """
         if job.category not in ("execution", "integration") or not output.get("head_sha"):
             return False
-        return any(j.id in ask for j in self._downstream(job))
+        return any(j.id in ask or (j.agent_id and j.agent_id in ask) for j in self._downstream(job))
 
     # ── deterministic coder ⇄ validator loop ────────────────────────────────
 
