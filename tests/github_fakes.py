@@ -110,8 +110,10 @@ class FakeClient:
     async def list_check_runs(self, repo, sha):
         return list(self.check_runs.get(sha, []))
 
-    async def combined_status(self, repo, sha):
-        return dict(self.statuses.get(sha, NO_STATUS))
+    async def combined_status(self, repo, sha, *, page=1):
+        full = dict(self.statuses.get(sha, NO_STATUS))
+        full["statuses"] = list(full.get("statuses") or [])[(page - 1) * 100: page * 100]
+        return full
 
     async def merge_pull(self, repo, number, *, sha, method="squash"):
         self.merged.append((repo, number, sha, method))

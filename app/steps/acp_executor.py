@@ -36,6 +36,7 @@ from app.domain.models.runner import AgentLimit
 from app.infrastructure.acp.client import AcpConnection, AcpError, AcpMethodError, to_ws_url
 from app.services import agent_inbox
 from app.steps.acp_limits import LimitInfo, classify_limit
+from app.application.runner_workspaces import workspace_state_key
 from app.steps.acp_runner_workspace import WorkspaceUnavailable, runner_workspace
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -242,7 +243,7 @@ class _ProgressSink:
             logger.debug("recovery_attempts reset failed for run %s", self.run_id, exc_info=True)
 
     async def set_state(self, key: str, value: Any) -> None:
-        """Set (None: remove) one key of run.state right away."""
+        """Set (None: remove) one key of run.state right away (re-read + write)."""
         if self.repo is None:
             return
         async with self._lock:
@@ -539,6 +540,22 @@ async def run_acp_agent(
                 # The machine reports its workspace when it connects.
                 runner = await hub.backend.get_runner(runner.id) or runner
             cwd = _session_cwd(agent_def, runner, run_id)
+            if runner is not None and not (agent_def.agent_input or {}).get("acp_cwd"):
+                # Record the directory so runner_workspaces can remove it when the run ends.
+                # A configured acp_cwd is the user's own directory and is never recorded.
+                _add_ws = getattr(sink.repo, "add_runner_workspace", None)
+                if callable(_add_ws):
+                    try:
+                        from app.domain.models.graph_run import RunnerWorkspace
+                        await _add_ws(sink.run_id, RunnerWorkspace(step_id=step_id, runner_id=runner.id, dir=cwd))
+                    except Exception:
+                        logger.warning(
+                            "run %s: failed to record runner workspace step %s dir %s on machine %s",
+                            sink.run_id, step_id, cwd, runner.id, exc_info=True,
+                        )
+                else:
+                    # Legacy fallback: store in run.state for repos without add_runner_workspace.
+                    await sink.set_state(workspace_state_key(step_id), {"runner_id": runner.id, "dir": cwd})
         return cwd
 
     async def launch_workspace() -> dict[str, Any] | None:
