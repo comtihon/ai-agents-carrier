@@ -24,7 +24,10 @@ from typing import Any
 STATUS_KEY = "step_status"
 STATUS_REASON_KEYS = ("step_error", "step_reason")
 
-FAILED_STATUSES = frozenset({"failed", "failure", "fail", "error", "blocked"})
+# Failures only a person can fix (a missing permission or credential, a
+# decision that is not the agent's): retrying the agent cannot help.
+NEEDS_HUMAN_STATUSES = frozenset({"needs_human", "needs-human", "blocked"})
+FAILED_STATUSES = frozenset({"failed", "failure", "fail", "error"}) | NEEDS_HUMAN_STATUSES
 OK_STATUSES = frozenset({"ok", "success", "succeeded", "done", "completed", "pass", "passed"})
 
 # Stop reasons of an ACP turn that mean the agent did not finish its answer.
@@ -45,13 +48,20 @@ RESULT_PROTOCOL = (
     "Finish your reply with one line saying whether you did what the task asked:\n"
     "`STEP_STATUS: ok`, or `STEP_STATUS: failed: <one-line reason>` when you could not "
     "(a tool or MCP server you needed was unavailable, access was denied, a check you were "
-    "asked to pass did not pass). Never report ok for work you did not do."
+    "asked to pass did not pass). Never report ok for work you did not do.\n"
+    "When what stops you is something only a person can fix (a permission or credential "
+    "you lack, such as a token that may not change `.github/workflows/`, or a decision "
+    "that is not yours), report `STEP_STATUS: needs_human: <what the person must do>` "
+    "instead: a retry would fail the same way. Leave your finished work in place and say "
+    "where it is (pushed commits, a patch file)."
 )
 
 RESULT_PROTOCOL_STRUCTURED = (
     "\n\nAlso include `step_status`: `\"ok\"`, or `\"failed\"` together with `step_error` "
     "(one line) when you could not do what the task asked. Never report ok for work you did "
-    "not do."
+    "not do. When only a person can fix what stops you (a permission or credential you lack, "
+    "a decision that is not yours), use `\"needs_human\"` instead of `\"failed\"`, with "
+    "`step_error` saying what the person must do: a retry would fail the same way."
 )
 
 
@@ -62,10 +72,13 @@ class AgentStepFailed(RuntimeError):
     state (what the UI shows next to the failure); ``reason`` the short cause.
     """
 
-    def __init__(self, message: str, *, reason: str, mapped_result: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, *, reason: str, mapped_result: dict[str, Any] | None = None,
+                 needs_human: bool = False) -> None:
         super().__init__(message)
         self.reason = reason
         self.mapped_result: dict[str, Any] = mapped_result or {}
+        # The agent said only a person can fix this: do not retry it.
+        self.needs_human = needs_human
 
 
 def result_protocol(structured: bool) -> str:
@@ -216,6 +229,8 @@ def deterministic_failure(step: dict[str, Any], raw_output: Any, status: str | N
     stop = raw_output.get("stop_reason")
     if stop in FAILED_STOP_REASONS:
         return f"the agent's turn ended with stop reason '{stop}' before it finished"
+    if status in NEEDS_HUMAN_STATUSES:
+        return f"the agent needs a person: {reason or 'no reason given'}"
     if status in FAILED_STATUSES:
         return f"the agent reported failure: {reason or 'no reason given'}"
     if is_empty_output(raw_output):

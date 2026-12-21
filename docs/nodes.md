@@ -323,7 +323,13 @@ first. The step **fails** when:
 - the agent reported failure itself: every agent step's system prompt ends with
   a *Step result* protocol, and the agent finishes with `STEP_STATUS: ok` or
   `STEP_STATUS: failed: <reason>` (with `output_mapping`: `step_status` and
-  `step_error` in its JSON). The line is stripped from the stored result;
+  `step_error` in its JSON). The line is stripped from the stored result.
+  When only a person can fix what stopped it (a permission or credential it
+  lacks, such as a GitHub token that may not change `.github/workflows/`, or a
+  decision that is not the agent's), the agent reports
+  `STEP_STATUS: needs_human: <what the person must do>` (`step_status:
+  needs_human`; `blocked` counts the same). The step still fails; in a dynamic
+  workflow it ends the run as `needs_human` (see [Workflows](workflows.md));
 - a field `output_mapping` asks for is missing (all are required;
   `success_criteria.required` replaces that list when given);
 - `success_criteria` given as a mapping does not hold:
