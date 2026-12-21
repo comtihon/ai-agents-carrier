@@ -176,6 +176,9 @@ async def process(db: Any, *, apply: bool) -> dict[str, Any]:
                     # the key belongs to a run outside the group (already terminal):
                     # the SHA has had its run — cancel the whole non-running group.
                     group_cancel = [*cancel, keep]
+        # A protected run (waiting_approval etc.) can land here as the former
+        # keep; it must never be cancelled, nor its children / quota entries.
+        group_cancel = [c for c in group_cancel if c.get("status") not in PROTECTED_STATUSES]
         cancel_ids.extend(c["_id"] for c in group_cancel)
         report["cancelled"].extend(str(c["_id"]) for c in group_cancel)
 

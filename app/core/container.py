@@ -1674,13 +1674,14 @@ class ApplicationContainer:
     async def _pr_closed_reason(self, run: GraphRun) -> str | None:
         """Reason text when the run's trigger PR is closed/merged, else None.
 
-        Skipped when the run opted out (``_pr_closed_guard: false``) or was
-        triggered by a "closed" event.  Fails open: no PR context, no GitHub integration or an API error all
+        Skipped when the workflow's github trigger step opts out
+        (``skip_if_pr_closed: false``) or the run was triggered by a "closed"
+        event.  Fails open: no PR context, no GitHub integration or an API error all
         read as "not closed".
         """
         state = run.state or {}
         trigger = state.get("trigger_payload") or {}
-        if state.get("_pr_closed_guard") is False or str(trigger.get("action") or "").lower() == "closed":
+        if self._pr_guard_opted_out(run) or str(trigger.get("action") or "").lower() == "closed":
             # The trigger skipped the guard (post-merge workflow); so do we.
             return None
         pr_ref = self._trigger_pr(run)
@@ -1697,6 +1698,25 @@ class ApplicationContainer:
         if str(pr.get("state") or "open").lower() != "closed" and not merged:
             return None
         return f"PR #{pr_number} in {repo} is {'merged' if merged else 'closed'} — nothing to do"
+
+    def _pr_guard_opted_out(self, run: GraphRun) -> bool:
+        """True when the run's github trigger step sets ``skip_if_pr_closed: false``.
+
+        Read from the run's definition snapshot, else the registry's workflow.
+        """
+        steps: Any = None
+        definition = run.workflow_definition
+        if isinstance(definition, dict):
+            steps = definition.get("steps")
+        else:
+            try:
+                steps = self.yaml_graph_registry.get(run.graph_id).steps
+            except Exception:
+                steps = None
+        return any(
+            isinstance(s, dict) and s.get("type") == "github_trigger" and s.get("skip_if_pr_closed", True) is False
+            for s in (steps if isinstance(steps, list) else [])
+        )
 
     @staticmethod
     def _trigger_pr(run: GraphRun) -> tuple[str, int, str] | None:

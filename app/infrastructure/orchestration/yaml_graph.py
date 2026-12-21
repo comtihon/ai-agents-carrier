@@ -3059,15 +3059,6 @@ class YamlGraphRunner:
             repo = str(payload.get("repo") or "").strip()
             installation = str(payload.get("installation_id") or "").strip()
             event_action = str(payload.get("action") or "").lower()
-            if not guard_enabled or event_action == "closed":
-                # Remember the opt-out: quota resume / restart recovery run the
-                # same guard and must not cancel a post-merge workflow.
-                run_ref = getattr(self, "_current_run", None)
-                run_repo = getattr(self, "_current_run_repository", None)
-                if run_ref is not None and run_repo is not None:
-                    run_ref.state = {**(run_ref.state or {}), "_pr_closed_guard": False}
-                    run_ref.touch()
-                    await run_repo.update(run_ref)
             if guard_enabled and pr_number_raw and repo and self._github is not None and event_action != "closed":
                 try:
                     pr_number = int(pr_number_raw)
