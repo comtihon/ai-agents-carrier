@@ -1317,9 +1317,9 @@ class ApplicationContainer:
 
         Used by the GitHub event router to short-circuit before the expensive
         enrich + list_check_runs calls when the same (repo, PR, SHA) has
-        already been handled.  Runs that ended in ``failed`` / ``cancelled``
-        / ``rejected`` have their key unset by the repository's ``update``
-        method, so they return False and allow a fresh attempt.
+        already been handled.  The key is permanent: it stays set on terminal runs
+        (``failed`` / ``cancelled`` / ``rejected`` too), so this stays True and
+        only a new head SHA gets a new run.
         """
         if self.run_repository is None:
             return False

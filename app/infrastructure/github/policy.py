@@ -101,12 +101,26 @@ class Rule(BaseModel):
         self.workflow_id = self.workflow_id.strip()
         if self.action == "workflow" and not self.workflow_id:
             raise ValueError(f"rule '{self.name}': action workflow needs a workflow_id")
+        if (self.wait_for_all_checks or self.dedupe) and self.action != "workflow":
+            raise ValueError(f"rule '{self.name}': dedupe / wait_for_all_checks apply only to action: workflow")
+        if self.dedupe == "pr_head" and not self._targets_pull_requests():
+            raise ValueError(
+                f"rule '{self.name}': dedupe: pr_head needs a rule that targets pull requests "
+                "(pull_request: true, or events limited to check_run / pull_request)"
+            )
         if self.wait_for_all_checks and self.dedupe != "pr_head":
             raise ValueError(
                 f"rule '{self.name}': wait_for_all_checks requires dedupe: pr_head "
                 "(permanent dedup is needed to prevent repeated runs per commit)"
             )
         return self
+
+    def _targets_pull_requests(self) -> bool:
+        """The rule can only match PR subjects: ``pull_request: true`` or events
+        restricted to ones that carry a PR (check_run, pull_request)."""
+        if self.pull_request is True:
+            return True
+        return bool(self.events) and set(self.events) <= {"check_run", "pull_request"}
 
 
 class AutoMergePolicy(BaseModel):

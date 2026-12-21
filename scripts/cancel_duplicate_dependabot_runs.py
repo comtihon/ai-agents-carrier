@@ -1,8 +1,17 @@
-"""Cancel duplicate waiting_quota runs for the dependabot-fix workflow.
+"""Cancel duplicate non-terminal runs for the dependabot-fix workflow.
 
 Runs accumulated before the ``dedupe: pr_head`` guard was deployed.  For each
 *(repo, PR number, head SHA)* triplet there should be at most one run.  This
-script keeps the newest one and cancels the older duplicates.
+script groups ALL non-terminal runs of the workflow and keeps one per group:
+a ``running`` / ``waiting_agent`` run if there is one (it is active), else the
+newest.  The others are cancelled, except ``running`` runs, which are never
+touched (they are only reported).  Child runs of cancelled runs are cancelled
+too (again skipping ``running`` ones).
+
+With ``--apply`` the kept run also gets ``pr_head_dedup_key`` (same key format
+as the app, ``app.application.github_events.pr_head_key``) so the event path
+and the sweeper do not start another run for the same SHA.  If another run
+already holds the key (unique index), that run is kept instead.
 
 Runs whose key cannot be parsed to a strict (repo, PR, SHA) triplet are left
 untouched — conservative, no-unkown-grouping policy.
@@ -17,10 +26,9 @@ Usage::
     # apply changes
     python scripts/cancel_duplicate_dependabot_runs.py --apply
 
-Settings are read from the application's ``Settings`` class (env vars with the
-``CARRIER_*`` prefix, or a ``.env`` file).  The relevant variables are
-``CARRIER_MONGODB_URI`` (or ``MONGODB_URI``) and
-``CARRIER_MONGODB_DATABASE`` (or ``MONGODB_DATABASE``).
+Settings are read from the application's ``Settings`` class (env vars or a
+``.env`` file).  The relevant variables are ``MONGODB_URI`` and
+``MONGODB_DATABASE``.
 """
 from __future__ import annotations
 
@@ -32,8 +40,11 @@ import sys
 from collections import defaultdict
 from typing import Any
 
+from pymongo.errors import DuplicateKeyError
+
 WORKFLOW_ID = "dependabot-fix"
-CANCEL_STATUS = "waiting_quota"
+TERMINAL_STATUSES = ["completed", "cancelled", "failed", "rejected"]
+ACTIVE_STATUSES = ("running", "waiting_agent")  # preferred as the kept run
 CANCELLED_STATUS = "cancelled"
 
 # Matches pr_head_dedup_key format: "owner/repo:pr_number:sha40"
@@ -60,147 +71,170 @@ def _pr_key(r: dict[str, Any]) -> tuple[str, str, str] | None:
     return None
 
 
-async def run(*, apply: bool) -> None:
-    # Resolve connection settings via the application's Settings class so we
-    # always use the same URI (resolved_mongodb_uri handles SRV etc.) and
-    # database name as the app itself.
-    from app.core.config import Settings
+def plan_group(group: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(keep, cancel, untouched_running)`` for one (repo, PR, SHA) group.
 
-    settings = Settings()
-    uri = settings.resolved_mongodb_uri()
-    db_name = settings.mongodb_database
+    *group* is newest-first.  Keep: the newest ``running`` / ``waiting_agent``
+    run, else the newest run.  Cancel: every other run that is not ``running``.
+    Other ``running`` runs are never flipped; they are returned for reporting.
+    """
+    keep = next((r for r in group if r.get("status") in ACTIVE_STATUSES), group[0])
+    others = [r for r in group if r is not keep]
+    running = [r for r in others if r.get("status") == "running"]
+    cancel = [r for r in others if r.get("status") != "running"]
+    return keep, cancel, running
 
-    from motor.motor_asyncio import AsyncIOMotorClient
 
-    motor_client: Any = AsyncIOMotorClient(uri)
-    db = motor_client[db_name]
+async def _set_key(runs_col: Any, keep: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """Write the dedup key on *keep*.  ``None`` on success, else the run that holds the key."""
+    try:
+        await runs_col.update_one({"_id": keep["_id"]}, {"$set": {"pr_head_dedup_key": key}})
+        return None
+    except DuplicateKeyError:
+        holder = await runs_col.find_one(
+            {"graph_id": WORKFLOW_ID, "pr_head_dedup_key": key}, {"_id": 1, "status": 1},
+        )
+        return holder or {}
+
+
+async def process(db: Any, *, apply: bool) -> dict[str, Any]:
+    """Plan (and with *apply*, execute) the cleanup on *db*.  Returns a report dict."""
+    from app.application.github_events import pr_head_key
+
     runs_col = db["graph_runs"]
     locks_col = db["quota_locks"]
+    report: dict[str, Any] = {"keys_written": [], "cancelled": [], "running_untouched": [], "key_conflicts": []}
 
-    # ------------------------------------------------------------------
-    # 1. Fetch all waiting_quota runs for this workflow.
-    # ------------------------------------------------------------------
     cursor = runs_col.find(
-        {"graph_id": WORKFLOW_ID, "status": CANCEL_STATUS},
-        {
-            "_id": 1,
-            "status": 1,
-            "pr_head_dedup_key": 1,
-            "user_request": 1,
-            "created_at": 1,
-            "parent_run_id": 1,
-        },
+        {"graph_id": WORKFLOW_ID, "status": {"$nin": TERMINAL_STATUSES}},
+        {"_id": 1, "status": 1, "pr_head_dedup_key": 1, "user_request": 1, "created_at": 1, "parent_run_id": 1},
         sort=[("created_at", -1)],
     )
     all_runs: list[dict[str, Any]] = await cursor.to_list(length=None)
-    print(f"Found {len(all_runs)} '{CANCEL_STATUS}' runs for '{WORKFLOW_ID}'")
+    print(f"Found {len(all_runs)} non-terminal runs for '{WORKFLOW_ID}'")
 
-    # ------------------------------------------------------------------
-    # 2. Group strictly by (repo, PR number, head SHA).
-    #    Runs with unparsable keys are left untouched.
-    # ------------------------------------------------------------------
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    unkeyed: list[dict[str, Any]] = []
+    unkeyed = 0
     for r in all_runs:
         k = _pr_key(r)
         if k:
             groups[k].append(r)
         else:
-            unkeyed.append(r)
-
+            unkeyed += 1
     if unkeyed:
-        print(f"  {len(unkeyed)} run(s) have no parseable (repo, PR, SHA) key — left untouched")
+        print(f"  {unkeyed} run(s) have no parseable (repo, PR, SHA) key — left untouched")
 
-    # ------------------------------------------------------------------
-    # 3. Determine which runs to cancel (all but the newest per group).
-    # ------------------------------------------------------------------
     to_cancel: list[dict[str, Any]] = []
-    kept: list[dict[str, Any]] = []
-
-    header = f"{'repo:pr:sha':<58}  {'kept run_id':<26}  dupes"
+    plans: list[tuple[tuple[str, str, str], dict[str, Any], list[dict[str, Any]]]] = []
+    header = f"{'repo:pr:sha':<58}  {'kept run_id':<26}  {'status':<14} cancel running"
     print()
     print(header)
     print("-" * (len(header) + 4))
     for (repo, pr_num, sha), group in sorted(groups.items()):
-        # group is sorted newest-first (created_at DESC from the query).
-        keep = group[0]
-        duplicates = group[1:]
-        kept.append(keep)
-        to_cancel.extend(duplicates)
-        created = keep.get("created_at", "?")
+        keep, cancel, running = plan_group(group)
+        plans.append(((repo, pr_num, sha), keep, cancel))
+        to_cancel.extend(cancel)
+        report["running_untouched"].extend(str(r["_id"]) for r in running)
         key_str = f"{repo}:{pr_num}:{sha[:12]}…"
-        print(
-            f"{key_str:<58}  {str(keep['_id']):<26}  {len(duplicates)}"
-            f"  [{created}]"
-        )
+        print(f"{key_str:<58}  {str(keep['_id']):<26}  {keep.get('status', '?'):<14} {len(cancel):<6} {len(running)}")
 
     print()
-    print(f"Keep : {len(kept)}")
+    print(f"Keep : {len(plans)}")
     print(f"Cancel: {len(to_cancel)}")
-
-    if not to_cancel:
-        print("Nothing to cancel.")
-        motor_client.close()
-        return
-
+    if report["running_untouched"]:
+        print(f"Extra running runs left untouched (stop them manually): {report['running_untouched']}")
     if not apply:
         print("\nDRY RUN — no changes made.  Re-run with --apply to persist.")
-        motor_client.close()
-        return
+        return report
 
-    # ------------------------------------------------------------------
-    # 4. Apply cancellations (status guard included in the filter).
-    # ------------------------------------------------------------------
     now = datetime.datetime.now(datetime.timezone.utc)
-    cancel_ids = [r["_id"] for r in to_cancel]
-    cancel_id_strs = [str(i) for i in cancel_ids]
+    cancel_ids: list[Any] = []
 
-    # 4a. Cancel the duplicate graph runs (status guard prevents double-write).
+    # Key the kept run first (it must hold the key before the others are cancelled).
+    for (repo, pr_num, sha), keep, cancel in plans:
+        key = pr_head_key(repo, pr_num, sha)
+        group_cancel = list(cancel)
+        if keep.get("pr_head_dedup_key") != key:
+            holder = await _set_key(runs_col, keep, key)
+            if holder is None:
+                report["keys_written"].append(key)
+            else:
+                report["key_conflicts"].append({"key": key, "holder": str(holder.get("_id"))})
+                hid = holder.get("_id")
+                in_group = next((c for c in cancel if c["_id"] == hid), None)
+                if keep.get("status") in ACTIVE_STATUSES:
+                    pass  # the active run stays; the holder (if in the group) is cancelled below
+                elif in_group is not None:
+                    # keep the holder instead, cancel the previously kept run
+                    group_cancel = [c for c in cancel if c["_id"] != hid] + [keep]
+                else:
+                    # the key belongs to a run outside the group (already terminal):
+                    # the SHA has had its run — cancel the whole non-running group.
+                    group_cancel = [*cancel, keep]
+        cancel_ids.extend(c["_id"] for c in group_cancel)
+        report["cancelled"].extend(str(c["_id"]) for c in group_cancel)
+
+    # Cancel (status guard: never flips a run that started running meanwhile).
     result = await runs_col.update_many(
-        {"_id": {"$in": cancel_ids}, "status": CANCEL_STATUS},
+        {"_id": {"$in": cancel_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}},
         {"$set": {"status": CANCELLED_STATUS, "updated_at": now}},
     )
     print(f"Cancelled {result.modified_count} run(s) in graph_runs.")
 
-    # 4b. Remove cancelled runs from quota_locks queue entries AND clear them
-    #     as the active probe (mirrors QuotaLockStore.clear_active semantics).
-    queue_result = await locks_col.update_many(
-        {"queue.run_id": {"$in": cancel_id_strs}},
-        {"$pull": {"queue": {"run_id": {"$in": cancel_id_strs}}}},
-    )
-    print(f"Removed queue entries in {queue_result.modified_count} lock document(s).")
-
-    active_result = await locks_col.update_many(
-        {"active.run_id": {"$in": cancel_id_strs}},
-        {"$set": {"active": None, "updated_at": now}},
-    )
-    print(f"Cleared active probe in {active_result.modified_count} lock document(s).")
-
-    # 4c. Cancel child runs (sub-agents spawned by these runs).
-    child_cursor = runs_col.find(
-        {
-            "parent_run_id": {"$in": cancel_id_strs},
-            "status": {"$nin": ["completed", "cancelled", "failed", "rejected"]},
-        },
-        {"_id": 1},
-    )
-    child_docs = await child_cursor.to_list(length=None)
+    # Non-running children of the cancelled runs.
+    parent_ids = [str(i) for i in cancel_ids]
+    child_docs = await runs_col.find(
+        {"parent_run_id": {"$in": parent_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}}, {"_id": 1},
+    ).to_list(length=None)
     child_ids = [d["_id"] for d in child_docs]
     if child_ids:
         child_result = await runs_col.update_many(
-            {"_id": {"$in": child_ids}},
+            {"_id": {"$in": child_ids}, "status": {"$nin": [*TERMINAL_STATUSES, "running"]}},
             {"$set": {"status": CANCELLED_STATUS, "updated_at": now}},
         )
         print(f"Cancelled {child_result.modified_count} child run(s).")
+        report["cancelled"].extend(str(i) for i in child_ids)
     else:
-        print("No active child runs found.")
+        print("No cancellable child runs found.")
 
-    motor_client.close()
+    # Drop parents and children from the quota locks (queue entries and active probe).
+    lock_ids = [str(i) for i in [*cancel_ids, *child_ids]]
+    queue_result = await locks_col.update_many(
+        {"queue.run_id": {"$in": lock_ids}}, {"$pull": {"queue": {"run_id": {"$in": lock_ids}}}},
+    )
+    print(f"Removed queue entries in {queue_result.modified_count} lock document(s).")
+    active_result = await locks_col.update_many(
+        {"active.run_id": {"$in": lock_ids}}, {"$set": {"active": None, "updated_at": now}},
+    )
+    print(f"Cleared active probe in {active_result.modified_count} lock document(s).")
+
+    print(f"pr_head_dedup_key written on {len(report['keys_written'])} run(s):")
+    for k in report["keys_written"]:
+        print(f"  {k}")
+    for c in report["key_conflicts"]:
+        print(f"  key already held: {c['key']} by run {c['holder']}")
+    return report
+
+
+async def run(*, apply: bool) -> None:
+    # Resolve connection settings via the application's Settings class so we
+    # always use the same URI (resolved_mongodb_uri handles OIDC etc.) and
+    # database name as the app itself.
+    from app.core.config import Settings
+
+    settings = Settings()
+    from motor.motor_asyncio import AsyncIOMotorClient
+
+    motor_client: Any = AsyncIOMotorClient(settings.resolved_mongodb_uri())
+    try:
+        await process(motor_client[settings.mongodb_database], apply=apply)
+    finally:
+        motor_client.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Cancel duplicate waiting_quota dependabot-fix runs (dry-run by default).",
+        description="Cancel duplicate non-terminal dependabot-fix runs (dry-run by default).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -208,7 +242,7 @@ def main() -> None:
         "--apply",
         action="store_true",
         default=False,
-        help="Persist the cancellations (default: dry-run)",
+        help="Persist the key and cancellations (default: dry-run)",
     )
     args = parser.parse_args()
 

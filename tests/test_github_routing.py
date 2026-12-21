@@ -456,28 +456,47 @@ async def _dedup_router(rule=DEDUP_RULE, *, start=None):
     return GitHubEventRouter(integ, start_workflow=start or default_start), client, started
 
 
-async def test_pr_head_dedup_multiple_check_events_same_sha_start_one_run():
-    """Different check_run events (different delivery IDs) for the same PR+SHA
-    each call start_workflow; the second one returns None (simulating DB dedup)
-    and the outcome is 'not started', not 'duplicate'."""
-    call_count = 0
+async def test_pr_head_dedup_second_event_same_sha_starts_no_second_run():
+    """With a run-repository-like backend behind start_workflow and the
+    short-circuit lookup, two events for one PR+SHA start exactly one run."""
+    keys: set[str] = set()
+    started = []
 
-    async def counting_start(workflow_id, request, subject, info, message_id):
-        nonlocal call_count
-        call_count += 1
-        # Simulate: first call succeeds, subsequent calls return None (DB dedup).
-        return "run-1" if call_count == 1 else None
+    async def start(workflow_id, request, subject, info, message_id):
+        key = info["_pr_head_dedup_key"]
+        if key in keys:  # the unique index
+            return None
+        keys.add(key)
+        started.append(key)
+        return "run-1"
 
-    router, _, _ = await _dedup_router(start=counting_start)
-    # First event: starts the run.
+    async def find(graph_id, key):
+        return key in keys
+
+    router, _, _ = await _dedup_router(start=start)
+    router._find_pr_head_run = find
     out1 = await router.accept("check_run", "d-1", _check_run())
     assert out1["outcomes"][0]["run_id"] == "run-1"
-    assert out1["outcomes"][0]["reason"] is None
-    # Second event: different delivery but same PR+SHA → start_workflow returns None.
     out2 = await router.accept("check_run", "d-2", _check_run())
     assert out2["outcomes"][0]["run_id"] is None
-    assert out2["outcomes"][0]["reason"] == "not started"
-    assert call_count == 2  # both events called start_workflow; DB rejected the 2nd
+    assert out2["outcomes"][0]["reason"] == "duplicate"
+    assert started == ["acme/api:7:abc123"]
+
+
+async def test_pr_head_dedup_unique_index_race_gives_not_started():
+    """Both events pass the lookup (race); the index rejects the second start."""
+    calls = 0
+
+    async def start(*args):
+        nonlocal calls
+        calls += 1
+        return "run-1" if calls == 1 else None
+
+    router, _, _ = await _dedup_router(start=start)
+    out1 = await router.accept("check_run", "d-1", _check_run())
+    out2 = await router.accept("check_run", "d-2", _check_run())
+    assert out1["outcomes"][0]["run_id"] == "run-1"
+    assert (out2["outcomes"][0]["run_id"], out2["outcomes"][0]["reason"]) == (None, "not started")
 
 
 async def test_pr_head_dedup_new_sha_starts_new_run():
@@ -808,21 +827,167 @@ async def test_rule_validation_wait_for_all_checks_requires_dedupe_pr_head():
         )
 
 
-async def test_pr_head_key_persists_after_run_cancelled():
-    """pr_head_dedup_key is NOT released when a run is cancelled — one run per SHA ever."""
-    # This exercises the domain model level (GraphRun field persistence).
-    from app.domain.models.graph_run import GraphRun
+async def test_event_path_short_circuits_on_existing_key():
+    """An existing run for the key skips before any gate API call or start."""
+    integ, _, client = await configured(client=FakeClient(check_runs={"abc123": list(GREEN)}))
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    gate_calls, started = [], []
 
-    run = GraphRun(
-        id="run-id-1",
-        graph_id="dependabot-fix",
-        status="running",
-        user_request="test",
-        pr_head_dedup_key="acme/api:7:abc123",
+    async def spy(repo, sha):
+        gate_calls.append(sha)
+        return list(GREEN)
+
+    client.list_check_runs = spy  # type: ignore[method-assign]
+
+    async def find(graph_id, key):
+        assert (graph_id, key) == ("dependabot-fix", "acme/api:7:abc123")
+        return True
+
+    async def start(*args):
+        started.append(args)
+        return "run-1"
+
+    router = GitHubEventRouter(integ, start_workflow=start, find_pr_head_run=find)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "duplicate"
+    assert gate_calls == [] and started == []
+
+
+# ── rule validation ───────────────────────────────────────────────────────────
+
+def _rule_kwargs(**kw):
+    base = dict(name="r", events=["check_run"], pull_request=True, action="workflow", workflow_id="wf")
+    return {**base, **kw}
+
+
+def test_rule_dedupe_and_wait_require_workflow_action():
+    with pytest.raises(ValidationError, match="only to action: workflow"):
+        Rule(**_rule_kwargs(action="auto_merge", dedupe="pr_head"))
+    with pytest.raises(ValidationError, match="only to action: workflow"):
+        Rule(**_rule_kwargs(action="auto_merge", wait_for_all_checks=True, dedupe="pr_head"))
+
+
+def test_rule_dedupe_pr_head_requires_pull_request_target():
+    with pytest.raises(ValidationError, match="targets pull requests"):
+        Rule(**_rule_kwargs(events=["push"], pull_request=None, dedupe="pr_head"))
+    with pytest.raises(ValidationError, match="targets pull requests"):
+        Rule(**_rule_kwargs(events=[], pull_request=None, dedupe="pr_head"))
+    Rule(**_rule_kwargs(events=["check_run"], pull_request=None, dedupe="pr_head"))
+    Rule(**_rule_kwargs(events=["push"], pull_request=True, dedupe="pr_head"))
+
+
+# ── commit-status paging ──────────────────────────────────────────────────────
+
+def _status_client(statuses, total=None):
+    ctx = [{"context": f"c{i}", "state": "success"} for i in range(statuses)]
+    return FakeClient(
+        check_runs={"abc123": list(GREEN)},
+        statuses={"abc123": {"state": "success", "total_count": total if total is not None else statuses,
+                             "statuses": ctx}},
     )
-    # Simulate cancellation.
-    run.status = "cancelled"
-    # Key must still be set after cancellation (not released) — one run per SHA.
-    assert run.pr_head_dedup_key == "acme/api:7:abc123", (
-        "pr_head_dedup_key must persist on terminal states to block repeated runs"
-    )
+
+
+async def test_status_paging_reads_every_page_and_sees_late_pending():
+    client = _status_client(150)
+    client.statuses["abc123"]["statuses"][140]["state"] = "pending"  # on page 2
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    router = GitHubEventRouter(integ, start_workflow=AsyncMock(return_value="run-1"))
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "commit status pending"
+
+
+async def test_status_paging_complete_listing_proceeds_and_error_state_counts_complete():
+    client = _status_client(150)
+    client.statuses["abc123"]["statuses"][5]["state"] = "error"
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    router = GitHubEventRouter(integ, start_workflow=AsyncMock(return_value="run-1"))
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["run_id"] == "run-1"
+
+
+async def test_status_paging_incomplete_listing_fails_closed():
+    client = _status_client(100, total=150)  # total says 150 but only 100 are ever served
+    integ, _, _ = await configured(client=client)
+    await integ.save_policy({"rules": [WAIT_RULE.model_dump()]}, actor=None)
+    start = AsyncMock(return_value="run-1")
+    router = GitHubEventRouter(integ, start_workflow=start)
+    out = await router.accept("check_run", "d-1", _check_run())
+    assert out["outcomes"][0]["reason"] == "commit status incomplete"
+    start.assert_not_called()
+
+
+# ── sweeper: cap, rotation, suspended, first-match ───────────────────────────
+
+async def _multi_pr_sweeper(n_prs, *, suspended=False, rules=None):
+    prs = {("acme/api", i): pull(i, sha=f"sha{i}", author="someone") for i in range(1, n_prs + 1)}
+    done = [{"name": "t", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+    client = FakeClient(prs=prs, check_runs={f"sha{i}": list(done) for i in range(1, n_prs + 1)})
+    integ, _, _ = await configured(client=client)
+    await integ.installations.upsert(_SWEEP_INST_ID, {
+        "account": "acme", "repository_selection": "selected", "suspended": suspended, "repositories": [_SWEEP_REPO],
+    })
+    await integ.save_policy({"rules": [r.model_dump() for r in (rules or [WAIT_RULE])]}, actor=None)
+    started = []
+
+    async def start(workflow_id, request, subject, info, message_id):
+        started.append(subject["pr_number"])
+        return f"run-{len(started)}"
+
+    async def find(graph_id, key):
+        return any(key == f"acme/api:{n}:sha{n}" for n in started)
+
+    return GitHubEventRouter(integ, start_workflow=start, find_pr_head_run=find), started
+
+
+async def test_sweeper_cap_and_rotation_reach_every_pr():
+    router, started = await _multi_pr_sweeper(5)
+    s1 = await router.sweep_wait_for_all_checks(max_gate_evaluations=2)
+    assert "rate_limited=true" in s1 and len(started) == 2
+    await router.sweep_wait_for_all_checks(max_gate_evaluations=2)
+    await router.sweep_wait_for_all_checks(max_gate_evaluations=2)
+    assert sorted(started) == [1, 2, 3, 4, 5]
+
+
+async def test_sweeper_skips_suspended_installation():
+    router, started = await _multi_pr_sweeper(2, suspended=True)
+    await router.sweep_wait_for_all_checks()
+    assert started == []
+
+
+async def test_sweeper_proceeds_only_when_first_match_is_a_wait_rule():
+    blocker = Rule(name="blocker", events=["check_run"], pull_request=True, action="workflow",
+                   workflow_id="other-wf")
+    router, started = await _multi_pr_sweeper(1, rules=[blocker, WAIT_RULE])
+    await router.sweep_wait_for_all_checks()
+    assert started == []  # event path would hit "blocker" first
+
+
+async def test_sweeper_separates_api_errors_from_pending():
+    from app.infrastructure.github.client import GitHubApiError
+
+    router, _ = await _multi_pr_sweeper(1)
+    client = await router._github.client(_SWEEP_INST_ID)
+
+    async def boom(repo, sha):
+        raise GitHubApiError("HTTP 503 from GitHub", 503)
+
+    client.list_check_runs = boom  # type: ignore[method-assign]
+    summary = await router.sweep_wait_for_all_checks()
+    assert "api_errors=1" in summary and "skipped_pending=0" in summary
+
+
+def test_cleanup_script_plan_group_keeps_active_else_newest_and_spares_running():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "cancel_duplicate_dependabot_runs.py"
+    spec = importlib.util.spec_from_file_location("cancel_dupes_script", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    w_new, w_old = {"_id": "w1", "status": "waiting_quota"}, {"_id": "w0", "status": "pending"}
+    run_a, run_b = {"_id": "r1", "status": "running"}, {"_id": "r0", "status": "running"}
+    assert script.plan_group([w_new, w_old]) == (w_new, [w_old], [])
+    keep, cancel, running = script.plan_group([w_new, run_a, w_old, run_b])
+    assert keep is run_a and cancel == [w_new, w_old] and running == [run_b]

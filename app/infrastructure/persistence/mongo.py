@@ -190,9 +190,8 @@ class MongoGraphRunRepository:
         doc.pop("_id")
         for name in OWNERSHIP_FIELDS:
             doc.pop(name, None)
-        update_op: dict[str, Any] = {"$set": doc}
         result = await self._collection.update_one(
-            {"_id": run.id, "epoch": _epoch_filter(run.epoch)}, update_op,
+            {"_id": run.id, "epoch": _epoch_filter(run.epoch)}, {"$set": doc},
         )
         if result.matched_count:
             return
