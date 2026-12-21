@@ -29,7 +29,7 @@ def _build_container(run: GraphRun) -> ApplicationContainer:
     settings = Settings()
     repo = AsyncMock(spec=MongoGraphRunRepository)
     repo.get = AsyncMock(return_value=run)
-    repo.update = AsyncMock()
+    repo.update = AsyncMock(side_effect=lambda r: setattr(run, "state", r.state) or None)
     mcp = MagicMock(spec=McpToolsProvider)
     mcp.get_tool = MagicMock(return_value=None)
     mongo_provider = MagicMock()

@@ -19,10 +19,10 @@ name: CI
 
 on:
   pull_request:
-    branches: ["main"]
+    branches: ["main", "staging"]
     types: [opened, synchronize, reopened, labeled]
   push:
-    branches: ["main"]
+    branches: ["main", "staging"]
   workflow_dispatch:
     inputs:
       release:

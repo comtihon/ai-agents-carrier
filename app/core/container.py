@@ -517,7 +517,10 @@ class ApplicationContainer:
         from app.services.agent_cleanup import cleanup_run_agents
 
         try:
-            await cleanup_run_agents(candidate.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+            await cleanup_run_agents(
+                candidate.id, self.settings, warm_pod_repository=self.warm_pod_repository,
+                run_repository=self.run_repository,
+            )
         except Exception:
             logger.debug("job run %s: agent cleanup failed", candidate.id, exc_info=True)
         await self.run_repository.close_job_run(candidate.id, reason)
@@ -1598,7 +1601,9 @@ class ApplicationContainer:
             # step re-dispatches lost attempts when the parent recovers. Close
             # this one and free whatever agent it was holding.
             from app.services.agent_cleanup import cleanup_run_agents
-            await cleanup_run_agents(run.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+            await cleanup_run_agents(
+                run.id, self.settings, warm_pod_repository=self.warm_pod_repository, run_repository=self.run_repository,
+            )
             run.status = "cancelled"
             run.state = {**(run.state or {}), "error": "Backend restarted; the parent run retries this job"}
             run.touch()
