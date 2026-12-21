@@ -243,9 +243,30 @@ class _ProgressSink:
             logger.debug("recovery_attempts reset failed for run %s", self.run_id, exc_info=True)
 
     async def set_state(self, key: str, value: Any) -> None:
-        """Set (None: remove) one key of run.state right away."""
+        """Set (None: remove) one key of run.state right away.
+
+        Uses an atomic partial-update (``set_state_keys`` / ``unset_state_keys``)
+        when the repository supports it so the write does not race with the
+        graph-loop's full-document updates.  Falls back to re-read + full write
+        for repositories that do not yet expose those methods.
+        """
         if self.repo is None:
             return
+        try:
+            if value is None:
+                unset = getattr(self.repo, "unset_state_keys", None)
+                if callable(unset):
+                    await unset(self.run_id, [key])
+                    return
+            else:
+                set_keys = getattr(self.repo, "set_state_keys", None)
+                if callable(set_keys):
+                    await set_keys(self.run_id, {key: value})
+                    return
+        except Exception:
+            logger.debug("atomic state update failed for run %s key %s", self.run_id, key, exc_info=True)
+            return
+        # Fallback: re-read + full write (older repos without partial-update support)
         async with self._lock:
             try:
                 run = await self.repo.get(self.run_id)

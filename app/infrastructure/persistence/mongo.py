@@ -178,6 +178,34 @@ class MongoGraphRunRepository:
                 current = await self._collection.find_one({"_id": run.id}, {"epoch": 1}) or {}
         raise StaleRunWriteError(run.id, run.epoch, (current or {}).get("epoch"))
 
+    async def set_state_keys(self, run_id: str, patch: dict[str, Any]) -> None:
+        """Set specific ``run.state`` sub-keys without rewriting the whole document.
+
+        Uses ``$set: {"state.<key>": value}`` so this write is compatible with
+        concurrent full-document updates — each key is updated independently and
+        a parallel ``update()`` that overwrites the whole ``state`` field wins
+        only for its own keys, not for keys it did not touch.
+        """
+        if not patch:
+            return
+        await self._collection.update_one(
+            {"_id": run_id},
+            {"$set": {f"state.{k}": v for k, v in patch.items()}},
+        )
+
+    async def unset_state_keys(self, run_id: str, keys: list[str]) -> None:
+        """Remove specific ``run.state`` sub-keys without rewriting the whole document.
+
+        Uses ``$unset: {"state.<key>": ""}`` so this write is compatible with
+        concurrent full-document updates.
+        """
+        if not keys:
+            return
+        await self._collection.update_one(
+            {"_id": run_id},
+            {"$unset": {f"state.{k}": "" for k in keys}},
+        )
+
     # ── ownership (app.application.run_ownership) ───────────────────────────
 
     async def acquire_ownership(

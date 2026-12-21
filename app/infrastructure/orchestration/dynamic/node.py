@@ -351,8 +351,13 @@ async def _with_usage_limit(
 async def _close_child(repo, child, outcome: JobOutcome, result: dict, settings, cleanup_run_agents, runner) -> None:
     try:
         # Agents are per attempt: nothing reuses a job's pod.
+        # Only remove the runner workspace when the job attempt finished: a
+        # failed attempt may be retried by the parent's re-dispatch, and a
+        # needs_input attempt is waiting (waiting_approval) so its directory
+        # is still active.
+        _repo_for_ws = repo if outcome.status == "finished" else None
         await cleanup_run_agents(
-            child.id, settings, warm_pod_repository=runner._warm_pod_repository, run_repository=repo,
+            child.id, settings, warm_pod_repository=runner._warm_pod_repository, run_repository=_repo_for_ws,
         )
     except Exception:
         logger.debug("cleanup for job run %s failed", child.id, exc_info=True)

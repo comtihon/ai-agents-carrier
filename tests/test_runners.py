@@ -485,6 +485,7 @@ async def test_a_configured_acp_cwd_is_never_removed(server):
 
 
 async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
+    import asyncio
     import app.application.runner_workspaces as runner_workspaces
     from app.services.agent_cleanup import cleanup_run_agents
 
@@ -494,7 +495,10 @@ async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
     monkeypatch.setattr("app.runtime.docker.DockerRuntime.terminate_by_run_id", AsyncMock())
     repo = Runs()
     await cleanup_run_agents("run-1", Settings(), run_repository=repo)
-    remove.assert_awaited_once_with("run-1", repo)
+    # Workspace removal is fire-and-forget: drain the background task before asserting.
+    await asyncio.gather(*list(runner_workspaces._background_tasks))
+    # spawn_remove_run_workspaces passes hub=None as the third positional arg.
+    remove.assert_awaited_once_with("run-1", repo, None)
 
 
 S3_CONFIG = {"system_prompt": "be good", "extra": {"s3_bucket": "ws-bucket", "s3_path": "runs/run-1/", "workspace_exclude": ["*.jpg"]}}

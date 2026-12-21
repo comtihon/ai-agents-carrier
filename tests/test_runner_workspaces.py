@@ -108,12 +108,8 @@ async def test_remove_clears_state_key_after_removal() -> None:
     run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
     run.state = dict(state)
 
-    # fresh run returned for the state-clear step
-    fresh_run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
-    fresh_run.state = dict(state)
-
     repo = AsyncMock()
-    repo.get = AsyncMock(side_effect=[run, fresh_run])
+    repo.get = AsyncMock(return_value=run)
     repo.update = AsyncMock()
 
     hub = MagicMock()
@@ -121,11 +117,11 @@ async def test_remove_clears_state_key_after_removal() -> None:
 
     await remove_run_workspaces("r1", repo, hub)
 
-    # update should have been called with state that no longer contains the key
-    repo.update.assert_called_once()
-    saved = repo.update.call_args[0][0]
-    assert key not in saved.state
-    assert saved.state.get("other") == "val"
+    # unset_state_keys is used (atomic partial unset) when the repo supports it.
+    # AsyncMock auto-creates the attribute so the unset path is taken.
+    repo.unset_state_keys.assert_called_once_with("r1", [key])
+    # The fallback full-write path must NOT have been taken.
+    repo.update.assert_not_called()
 
 
 async def test_remove_clears_state_key_when_absent() -> None:
@@ -134,11 +130,9 @@ async def test_remove_clears_state_key_when_absent() -> None:
     state = {key: {"runner_id": "r1", "dir": "/workspace/run1"}}
     run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
     run.state = dict(state)
-    fresh_run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
-    fresh_run.state = dict(state)
 
     repo = AsyncMock()
-    repo.get = AsyncMock(side_effect=[run, fresh_run])
+    repo.get = AsyncMock(return_value=run)
     repo.update = AsyncMock()
 
     hub = MagicMock()
@@ -147,9 +141,7 @@ async def test_remove_clears_state_key_when_absent() -> None:
     removed = await remove_run_workspaces("r1", repo, hub)
 
     assert removed == 1
-    repo.update.assert_called_once()
-    saved = repo.update.call_args[0][0]
-    assert key not in saved.state
+    repo.unset_state_keys.assert_called_once_with("r1", [key])
 
 
 # ---------------------------------------------------------------------------
@@ -158,48 +150,66 @@ async def test_remove_clears_state_key_when_absent() -> None:
 
 
 async def test_spawn_is_non_blocking() -> None:
-    """spawn_remove_run_workspaces must return immediately (not await removal)."""
-    completed = asyncio.Event()
+    """spawn_remove_run_workspaces returns immediately; actual removal runs in background."""
+    import app.application.runner_workspaces as rw
 
-    async def _slow_remove(*_args, **_kwargs) -> int:
-        await asyncio.sleep(10)  # would block forever if awaited
-        return 0
+    # Build a minimal in-memory repo with a run that has no workspace state.
+    run = GraphRun(id="r-nb", graph_id="g", user_request="hi", status="completed")
+    run.state = {}
 
-    with patch("app.application.runner_workspaces.remove_run_workspaces", _slow_remove):
-        # Should return in negligible time — not block on the sleep
-        spawn_remove_run_workspaces("run1", AsyncMock(), None)
-        # Give the event loop one tick — the task is scheduled but sleep not done
-        await asyncio.sleep(0)
-        # Still not completed (we did not sleep 10 seconds)
-        assert not completed.is_set()
+    class _FakeRepo:
+        async def get(self, _run_id):
+            return run
+
+        async def update(self, _run):
+            pass
+
+    hub = MagicMock()
+    hub.remove_workspace = AsyncMock(return_value={"removed": True})
+
+    # spawn_remove_run_workspaces must return synchronously.
+    spawn_remove_run_workspaces("r-nb", _FakeRepo(), hub)
+    # At this point the background task exists but has not awaited yet.
+    assert len(rw._background_tasks) >= 1
+    # Drain the background task to avoid warnings.
+    await asyncio.gather(*list(rw._background_tasks))
 
 
 # ---------------------------------------------------------------------------
-# yaml_graph.py path: failed run does NOT remove workspace (issue 1)
+# terminate_run: cleanup is called without run_repository (workspace preserved)
 # ---------------------------------------------------------------------------
 
 
-async def test_cleanup_run_agents_called_without_repo_for_failed() -> None:
-    """cleanup_run_agents must NOT receive run_repository for a failed run so
-    workspace removal is skipped (retry_run / restart_from_step need the dir)."""
-    from app.services.agent_cleanup import cleanup_run_agents
+async def test_terminate_run_does_not_pass_run_repository() -> None:
+    """terminate_run must call cleanup_run_agents with run_repository=None so
+    the workspace is NOT removed — a failed run may be retried."""
+    from app.api.app import create_app
+    from tests.test_graphs_api import _build_container, _build_registry
+    from httpx import ASGITransport, AsyncClient
+
+    container = _build_container(_build_registry())
+    container.run_repository.get = AsyncMock(
+        return_value=GraphRun(id="tid2", graph_id="simple", user_request="hi", status="running")
+    )
 
     captured: dict = {}
 
     async def _mock_cleanup(run_id, settings, warm_pod_repository=None, run_repository=None):
         captured["run_repository"] = run_repository
 
-    with patch("app.services.agent_cleanup.cleanup_run_agents", _mock_cleanup):
-        # Simulate what yaml_graph.py now does for a failed run
-        _run_repository = AsyncMock()
-        _status = "failed"
-        await _mock_cleanup(
-            "run1", MagicMock(),
-            run_repository=_run_repository if _status == "completed" else None,
-        )
+    app = create_app()
+    app.state.container = container
 
-    assert captured["run_repository"] is None, (
-        "run_repository must be None for failed runs so workspace is not removed"
+    with (
+        patch("app.infrastructure.orchestration.dynamic.hub.close_hubs", lambda _: None),
+        patch("app.services.agent_cleanup.cleanup_run_agents", _mock_cleanup),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            resp = await c.post("/api/v1/workflows/runs/tid2/terminate")
+
+    assert resp.status_code == 200
+    assert captured.get("run_repository") is None, (
+        "terminate_run must pass run_repository=None so workspace is not removed"
     )
 
 

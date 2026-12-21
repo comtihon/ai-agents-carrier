@@ -133,11 +133,18 @@ async def remove_run_workspaces(run_id: str, run_repository: Any, hub: Any = Non
     # pass (e.g. server restart recovery) does not resend them.
     if keys_to_clear:
         try:
-            fresh = await run_repository.get(run_id)
-            if fresh is not None and fresh.state:
-                fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_to_clear}
-                fresh.touch()
-                await run_repository.update(fresh)
+            unset = getattr(run_repository, "unset_state_keys", None)
+            if callable(unset):
+                # Atomic partial unset — does not race with concurrent full writes.
+                await unset(run_id, keys_to_clear)
+            else:
+                # Fallback: re-read + write for repos without unset_state_keys.
+                fresh = await run_repository.get(run_id)
+                if fresh is not None and fresh.state:
+                    keys_set = set(keys_to_clear)
+                    fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_set}
+                    fresh.touch()
+                    await run_repository.update(fresh)
         except Exception:  # noqa: BLE001 - state cleanup is optional; never block the caller
             logger.debug("run %s: could not clear workspace state keys", run_id, exc_info=True)
     return removed

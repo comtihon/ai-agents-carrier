@@ -176,6 +176,21 @@ class Repo:
     async def update(self, run):
         self.runs[run.id] = run
 
+    async def set_state_keys(self, run_id: str, patch: dict) -> None:
+        """In-memory partial state update used by acp_executor.set_state."""
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        run.state = {**(run.state or {}), **patch}
+
+    async def unset_state_keys(self, run_id: str, keys: list) -> None:
+        """In-memory partial state unset used by acp_executor.set_state."""
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        if run.state:
+            run.state = {k: v for k, v in run.state.items() if k not in keys}
+
 
 class TaskRepo:
     def __init__(self) -> None:

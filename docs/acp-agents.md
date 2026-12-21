@@ -144,12 +144,24 @@ steps (see [Deployment: one serving instance](deployment.md#one-serving-instance
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
 sets `agent_input.acp_cwd`). Carrier records that directory in the run's state
-(`_runner_workspace_<step_id>` = `{runner_id, dir}`) and, when the run ends
-(completed, cancelled, rejected, or deleted; a dynamic job's attempt when it
-closes), asks the machine to delete it with `_proxy/remove_workspace {dir}` on
-the control socket. A directory set with `acp_cwd` is never removed.
+(`_runner_workspace_<step_id>` = `{runner_id, dir}`) and asks the machine to
+delete it via `_proxy/remove_workspace {dir}` on the control socket in these
+cases:
 
-**Failed runs:** carrier does **not** remove the workspace when a run fails,
+| Trigger | Workspace removed? |
+|---|---|
+| Run completed | Yes |
+| Run cancelled or rejected | Yes |
+| Run deleted (API) when already in a final status | Yes |
+| Dynamic job attempt finished successfully | Yes |
+| Run failed (to allow retry / restart-from-step) | **No** |
+| `terminate` API call (marks run as failed) | **No** |
+| Run waiting (`waiting_approval`, `waiting_agent`, etc.) | **No** |
+| Dynamic job attempt failed or waiting for approval | **No** |
+
+A directory set with `agent_input.acp_cwd` is never removed by carrier.
+
+**Failed and terminated runs:** carrier does **not** remove the workspace
 so a retry or restart-from-step can resume in the same directory. The proxy's
 own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
 directories whose session ended more than a week ago).

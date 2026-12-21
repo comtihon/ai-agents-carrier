@@ -668,6 +668,12 @@ async def _stream_graph_to_pause(
                     run.step_inputs[node_name] = {}
                     if output:
                         run.step_outputs[node_name] = output
+                    # Overlay keys written directly to Mongo outside the LangGraph
+                    # checkpoint (e.g. _runner_workspace_* by acp_executor) so the
+                    # full-document write below does not clobber them.
+                    run.state = await merge_out_of_band_state(
+                        run_repository, run.id, run.state or {}
+                    )
                     run.touch()
                     await run_repository.update(run)
                     continue
@@ -698,6 +704,12 @@ async def _stream_graph_to_pause(
                 # (if that write itself fails — e.g. DocumentTooLarge — the
                 # reset is lost too, which is exactly what we want).
                 run.recovery_attempts = 0
+                # Overlay keys written directly to Mongo outside the LangGraph
+                # checkpoint (e.g. _runner_workspace_* by acp_executor) so the
+                # full-document write below does not clobber them.
+                run.state = await merge_out_of_band_state(
+                    run_repository, run.id, run.state or {}
+                )
                 run.touch()
                 await run_repository.update(run)
                 if _probe_enabled:
@@ -770,8 +782,11 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
+        # Failed runs: do NOT remove the workspace so retry/restart-from-step can
+        # resume in the same directory. The proxy's autoclean is the backstop.
         await cleanup_run_agents(
-            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository, run_repository=run_repository,
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository,
+            run_repository=None,
         )
         return
 
