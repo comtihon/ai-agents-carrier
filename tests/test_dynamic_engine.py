@@ -1185,3 +1185,39 @@ async def test_meta_rewinds_to_the_researcher_after_a_coder_asks_for_help_and_ev
     assert [c[0] for c in runner.calls] == ["research", "code", "research", "code", "review"]
     assert "how X streams" in runner.payload("research", 2)["feedback"]
     assert h.state.rearrangements == 1
+
+
+async def test_a_finished_coders_handoff_to_its_validator_is_a_note_not_a_request_for_help():
+    """A coder that pushed and "delegates" to the QA job that runs next anyway is done: no meta-agent, no rerun."""
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
+        finish(),
+    )
+    runner = FakeRunner({"code": [F(summary="done", head_sha="abc123",
+                                    delegate="review should rerun build, lint and tests on abc123")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert [c[0] for c in runner.calls] == ["code", "review"]
+    assert meta.kinds() == [["start"], ["phase_done"]]
+    assert any("rerun build, lint and tests" in n for n in runner.payload("review", 1)["notes"])
+
+
+async def test_a_blocked_coder_without_a_push_still_asks_for_help():
+    meta = ScriptedMeta(
+        add(_job("code", "execution", "coder"), _job("review", "validation", "tester", ["code"])),
+        {"kind": "answer", "job_id": "code", "text": "use the v2 API"},
+        finish(),
+    )
+    runner = FakeRunner({"code": [F(summary="blocked", delegate="review: which API version should I target?"),
+                                  F(summary="done", head_sha="abc123")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert meta.kinds()[1] == ["needs_help"]
+
+
+async def test_a_placeholder_delegate_is_no_request():
+    meta = ScriptedMeta(add(_job("code", "execution", "coder")), finish())
+    runner = FakeRunner({"code": [F(summary="done", delegate="None")]})
+    h = Harness(_cfg(), meta, runner)
+    assert await h.advance() == "completed"
+    assert meta.kinds() == [["start"], ["phase_done"]]

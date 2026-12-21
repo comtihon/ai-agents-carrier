@@ -404,6 +404,18 @@ A `needs_human` outcome ends the step cleanly, so the run itself finishes as
 `needs_human` (and `needs_human_question`) to top-level keys as above: they are
 part of the run's state next to `approved`.
 
+#### What a job returns, and asking for help
+
+A job's agent is told its category's fields (`summary`, `branch`, `head_sha`,
+`artifacts`, `delegate` for execution jobs; `verdict`, `feedback`,
+`handback_to`, `summary` for validation jobs). Only a validation job's
+`verdict` is required; the rest are returned when they apply. A non-empty
+`delegate` means the job is blocked and raises a `needs_help` situation,
+except a placeholder (`none`, `n/a`, …) and a hand-off: an execution or
+integration job that reported `head_sha` and addresses a job that depends on
+it (e.g. "review should rerun the tests") is finished, and its text becomes a
+note for those downstream jobs.
+
 #### Validator handback and exhaustion in every mode
 
 The coder ⇄ validator handback is deterministic in all automation modes: a
