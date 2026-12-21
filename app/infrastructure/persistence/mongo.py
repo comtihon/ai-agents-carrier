@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
 from pymongo import ReturnDocument
@@ -208,6 +211,24 @@ class MongoGraphRunRepository:
             {"_id": run_id},
             {"$pull": {"runner_workspaces": {"$or": conditions}}},
         )
+
+    async def unset_state_keys(self, run_id: str, keys: list[str]) -> None:
+        """Atomically remove specific ``state.<key>`` entries via ``$unset``.
+
+        Keys that contain ``'.'`` cannot be represented as unambiguous MongoDB
+        dotted paths (e.g. ``state.fix-mcp-2.3.0`` would be mis-parsed) and are
+        skipped with a warning.  For those entries the proxy's own periodic
+        ``workspace_autoclean_days`` sweep is the backstop.
+        """
+        safe_keys = [k for k in keys if "." not in k]
+        skipped = set(keys) - set(safe_keys)
+        if skipped:
+            logger.warning("run %s: skipping atomic $unset for state keys containing '.': %s",
+                           run_id, sorted(skipped))
+        if not safe_keys:
+            return
+        unset_doc = {f"state.{k}": "" for k in safe_keys}
+        await self._collection.update_one({"_id": run_id}, {"$unset": unset_doc})
 
     # ── ownership (app.application.run_ownership) ───────────────────────────
 

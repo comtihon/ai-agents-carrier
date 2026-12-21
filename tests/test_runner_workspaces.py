@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.application.runner_workspaces import (
+    _build_workspace_snapshot,
     _is_safe_workspace_dir,
     _recorded_workspaces_with_keys,
     recorded_workspaces,
@@ -89,6 +90,47 @@ def test_recorded_workspaces_new_field() -> None:
 
 
 # ---------------------------------------------------------------------------
+# _build_workspace_snapshot: combines new field + legacy state
+# ---------------------------------------------------------------------------
+
+
+def test_build_workspace_snapshot_new_field_only() -> None:
+    run = GraphRun(id="r1", graph_id="g", user_request="hi", status="completed")
+    run.runner_workspaces = [RunnerWorkspace(step_id="s1", runner_id="r1", dir="/ws/run1")]
+    snap = _build_workspace_snapshot(run)
+    assert len(snap) == 1
+    assert snap[0].runner_id == "r1" and snap[0].dir == "/ws/run1"
+
+
+def test_build_workspace_snapshot_legacy_state_only() -> None:
+    run = GraphRun(id="r1", graph_id="g", user_request="hi", status="completed")
+    run.state = {workspace_state_key("step1"): {"runner_id": "r2", "dir": "/ws/run2"}}
+    snap = _build_workspace_snapshot(run)
+    assert len(snap) == 1
+    assert snap[0].runner_id == "r2" and snap[0].dir == "/ws/run2"
+    assert snap[0].step_id == "step1"
+
+
+def test_build_workspace_snapshot_deduplicates_overlap() -> None:
+    """When new field and legacy state have the same (runner_id, dir), only one entry is returned."""
+    run = GraphRun(id="r1", graph_id="g", user_request="hi", status="completed")
+    run.runner_workspaces = [RunnerWorkspace(step_id="s1", runner_id="r1", dir="/ws/run1")]
+    run.state = {workspace_state_key("s1"): {"runner_id": "r1", "dir": "/ws/run1"}}
+    snap = _build_workspace_snapshot(run)
+    assert len(snap) == 1
+
+
+def test_build_workspace_snapshot_includes_both_sources() -> None:
+    """Both new field and legacy state entries are included (non-overlapping)."""
+    run = GraphRun(id="r1", graph_id="g", user_request="hi", status="completed")
+    run.runner_workspaces = [RunnerWorkspace(step_id="s1", runner_id="r1", dir="/ws/run1")]
+    run.state = {workspace_state_key("s2"): {"runner_id": "r2", "dir": "/ws/run2"}}
+    snap = _build_workspace_snapshot(run)
+    pairs = {(w.runner_id, w.dir) for w in snap}
+    assert pairs == {("r1", "/ws/run1"), ("r2", "/ws/run2")}
+
+
+# ---------------------------------------------------------------------------
 # remove_run_workspaces: unsafe dir is skipped
 # ---------------------------------------------------------------------------
 
@@ -136,8 +178,8 @@ async def test_remove_clears_new_field_after_removal() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_remove_clears_legacy_state_key_after_removal() -> None:
-    """Legacy _runner_workspace_* state keys are cleared via re-read + update."""
+async def test_remove_clears_legacy_state_key_via_atomic_unset() -> None:
+    """Legacy _runner_workspace_* state keys are cleared via atomic $unset (unset_state_keys)."""
     key = workspace_state_key("step1")
     state = {key: {"runner_id": "r1", "dir": "/workspace/run1"}, "other": "val"}
     run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
@@ -145,21 +187,18 @@ async def test_remove_clears_legacy_state_key_after_removal() -> None:
 
     repo = AsyncMock()
     repo.get = AsyncMock(return_value=run)
-    repo.update = AsyncMock()
-    # No remove_runner_workspaces (legacy repo) — but AsyncMock auto-creates it,
-    # so we need to prevent it from being treated as a "new field" repo.
-    # The key difference: runner_workspaces is empty (new field), so only legacy path runs.
+    repo.unset_state_keys = AsyncMock()
+    # runner_workspaces is empty (new field not used), so only legacy path runs.
 
     hub = MagicMock()
     hub.remove_workspace = AsyncMock(return_value={"removed": True})
 
     await remove_run_workspaces("r1", repo, hub=hub)
 
-    # update should have been called with state that no longer contains the key
-    repo.update.assert_called_once()
-    saved = repo.update.call_args[0][0]
-    assert key not in saved.state
-    assert saved.state.get("other") == "val"
+    # unset_state_keys must be called with the removed legacy key.
+    repo.unset_state_keys.assert_awaited_once_with("r1", [key])
+    # update must NOT be called (atomic path replaced it).
+    repo.update.assert_not_called()
 
 
 async def test_remove_clears_legacy_state_key_when_absent() -> None:
@@ -171,7 +210,7 @@ async def test_remove_clears_legacy_state_key_when_absent() -> None:
 
     repo = AsyncMock()
     repo.get = AsyncMock(return_value=run)
-    repo.update = AsyncMock()
+    repo.unset_state_keys = AsyncMock()
 
     hub = MagicMock()
     hub.remove_workspace = AsyncMock(return_value={"removed": False, "reason": "absent"})
@@ -179,7 +218,32 @@ async def test_remove_clears_legacy_state_key_when_absent() -> None:
     removed = await remove_run_workspaces("r1", repo, hub=hub)
 
     assert removed == 1
-    repo.update.assert_called_once()
+    repo.unset_state_keys.assert_awaited_once_with("r1", [key])
+
+
+async def test_remove_legacy_fallback_when_no_unset_state_keys() -> None:
+    """When repo lacks unset_state_keys, falls back to re-read + update."""
+    key = workspace_state_key("step1")
+    state = {key: {"runner_id": "r1", "dir": "/workspace/run1"}, "other": "val"}
+    run = GraphRun(id="r1", graph_id="g1", user_request="hi", status="completed")
+    run.state = dict(state)
+
+    class _LegacyRepo:
+        async def get(self, _):
+            return run
+
+        async def update(self, r):
+            self.saved = r
+
+    repo = _LegacyRepo()
+
+    hub = MagicMock()
+    hub.remove_workspace = AsyncMock(return_value={"removed": True})
+
+    await remove_run_workspaces("r1", repo, hub=hub)
+
+    assert key not in repo.saved.state
+    assert repo.saved.state.get("other") == "val"
 
 
 # ---------------------------------------------------------------------------

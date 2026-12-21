@@ -154,10 +154,12 @@ socket in these cases:
 | Run cancelled or rejected | Yes |
 | Run deleted (API) when already in a final status | Yes |
 | Dynamic job attempt finished successfully | Yes |
+| Dynamic job attempt cancelled (terminate/cancel-by-terminate) | Yes — attempt ids are fresh UUIDs, never resumed |
 | Run failed (to allow retry / restart-from-step) | **No** |
-| `terminate` API call (marks run as failed) | **No** |
+| `terminate` API call on a parent run (marks run as failed) | **No** |
 | Run waiting (`waiting_approval`, `waiting_agent`, etc.) | **No** |
-| Dynamic job attempt failed or waiting for approval | **No** |
+| Dynamic job attempt failed | **No** — may be retried by parent re-dispatch |
+| Dynamic job attempt waiting for approval (`needs_input`) | **No** — still active |
 
 A directory set with `agent_input.acp_cwd` is never removed by carrier.
 
@@ -165,6 +167,11 @@ A directory set with `agent_input.acp_cwd` is never removed by carrier.
 so a retry or restart-from-step can resume in the same directory. The proxy's
 own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
 directories whose session ended more than a week ago).
+
+**Restart from a completed run:** when `restart-from-step` is called on a
+completed run, the workspace has already been removed on completion. The step
+starts from a fresh workspace on the machine. If the s3 add-on is configured,
+the archived copy is restored before the step starts.
 
 The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
 `workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),

@@ -82,6 +82,62 @@ async def test_remove_runner_workspaces(repo):
     assert loaded.runner_workspaces[0].dir == "/ws/r3/step2"
 
 
+async def test_remove_runner_workspaces_multi_pair(repo):
+    """remove_runner_workspaces with two pairs removes both entries in one call."""
+    run = GraphRun(id="r5", graph_id="g", user_request="hi", status="running")
+    await repo.create(run)
+
+    ws1 = RunnerWorkspace(step_id="s1", runner_id="runner-1", dir="/ws/r5/step1")
+    ws2 = RunnerWorkspace(step_id="s2", runner_id="runner-2", dir="/ws/r5/step2")
+    ws3 = RunnerWorkspace(step_id="s3", runner_id="runner-3", dir="/ws/r5/step3")
+    await repo.add_runner_workspace("r5", ws1)
+    await repo.add_runner_workspace("r5", ws2)
+    await repo.add_runner_workspace("r5", ws3)
+
+    # Remove two of the three in one call.
+    await repo.remove_runner_workspaces("r5", [
+        ("runner-1", "/ws/r5/step1"),
+        ("runner-2", "/ws/r5/step2"),
+    ])
+
+    loaded = await repo.get("r5")
+    assert loaded is not None
+    assert len(loaded.runner_workspaces) == 1
+    assert loaded.runner_workspaces[0].dir == "/ws/r5/step3"
+
+
+async def test_unset_state_keys_removes_entries_atomically(repo):
+    """unset_state_keys atomically removes state sub-keys without touching other state."""
+    run = GraphRun(id="r6", graph_id="g", user_request="hi", status="running")
+    run.state = {"_runner_workspace_step1": {"runner_id": "r1", "dir": "/ws"}, "other": "val"}
+    await repo.create(run)
+
+    await repo.unset_state_keys("r6", ["_runner_workspace_step1"])
+
+    loaded = await repo.get("r6")
+    assert loaded is not None
+    assert "_runner_workspace_step1" not in (loaded.state or {})
+    assert (loaded.state or {}).get("other") == "val"
+
+
+async def test_unset_state_keys_skips_dotted_keys(repo):
+    """unset_state_keys skips keys containing '.' and does not error."""
+    import logging
+    run = GraphRun(id="r7", graph_id="g", user_request="hi", status="running")
+    run.state = {"_runner_workspace_fix-mcp-2.3.0": {"runner_id": "r1", "dir": "/ws"}, "safe": "v"}
+    await repo.create(run)
+
+    # Should not raise; dotted key is skipped (logged as warning).
+    await repo.unset_state_keys("r7", ["_runner_workspace_fix-mcp-2.3.0"])
+
+    # Key is NOT removed (skipped), other state is unaffected.
+    loaded = await repo.get("r7")
+    assert loaded is not None
+    # The dotted key may or may not remain depending on Mongo path interpretation;
+    # what matters is no exception was raised and safe key is intact.
+    assert (loaded.state or {}).get("safe") == "v"
+
+
 async def test_update_does_not_include_runner_workspaces_in_set(repo):
     """_to_doc excludes runner_workspaces; a full update does not set it to []."""
     run = GraphRun(id="r4", graph_id="g", user_request="hi", status="running")

@@ -370,7 +370,7 @@ class FakeRunner:
 
 class Runs:
     def __init__(self) -> None:
-        self.run = SimpleNamespace(id="run-1", state={}, touch=lambda: None)
+        self.run = SimpleNamespace(id="run-1", state={}, touch=lambda: None, runner_workspaces=[])
         self.history: list[dict] = []
 
     async def get(self, run_id):
@@ -378,6 +378,13 @@ class Runs:
 
     async def update(self, run):
         self.history.append(dict(run.state))
+
+    async def add_runner_workspace(self, run_id, rec):
+        self.run.runner_workspaces.append(rec)
+
+    async def remove_runner_workspaces(self, run_id, pairs):
+        keep = {(w.runner_id, w.dir) for w in self.run.runner_workspaces} - set(pairs)
+        self.run.runner_workspaces = [w for w in self.run.runner_workspaces if (w.runner_id, w.dir) in keep]
 
 
 class Tasks:
@@ -445,7 +452,10 @@ async def test_a_finished_run_removes_its_directory_on_the_machine(server):
     try:
         runs = Runs()
         await _step(runs=runs)
-        assert recorded_workspaces(runs.run.state) == [("rnr-1", "/home/val/carrier-workspaces/run-1")]
+        # New path: workspace recorded via add_runner_workspace in runner_workspaces field.
+        assert recorded_workspaces(runs.run) == [("rnr-1", "/home/val/carrier-workspaces/run-1")]
+        # Legacy state path is no longer used when add_runner_workspace is present.
+        assert recorded_workspaces(runs.run.state) == []
         assert await remove_run_workspaces("run-1", runs) == 1
         assert fake.removed == ["/home/val/carrier-workspaces/run-1"]
     finally:

@@ -116,6 +116,33 @@ def _recorded_workspaces_with_keys(state: Any) -> list[tuple[str, str, str]]:
     return _workspaces_from_legacy_state(state)
 
 
+def _build_workspace_snapshot(run: Any) -> list["RunnerWorkspace"]:
+    """Build a full workspace snapshot from both the new field and legacy state keys.
+
+    Use this in ``delete_run`` to capture both sources before the document is
+    deleted, so the background removal task does not need to re-read a
+    no-longer-existing document.
+    """
+    from app.domain.models.graph_run import RunnerWorkspace  # local import to avoid circular
+    seen: set[tuple[str, str]] = set()
+    result: list[RunnerWorkspace] = []
+    # --- new field ---
+    for w in (getattr(run, "runner_workspaces", None) or []):
+        pair = (w.runner_id, w.dir)
+        if pair not in seen:
+            seen.add(pair)
+            result.append(w)
+    # --- legacy state keys ---
+    state = getattr(run, "state", None)
+    for state_key, runner_id, directory in _workspaces_from_legacy_state(state):
+        pair = (runner_id, directory)
+        if pair not in seen:
+            seen.add(pair)
+            step_id = state_key[len(STATE_PREFIX):]
+            result.append(RunnerWorkspace(step_id=step_id, runner_id=runner_id, dir=directory))
+    return result
+
+
 async def remove_run_workspaces(
     run_id: str,
     run_repository: Any,
@@ -218,12 +245,19 @@ async def remove_run_workspaces(
 
     if removed_legacy_keys and run_repository is not None:
         try:
-            fresh = await run_repository.get(run_id)
-            if fresh is not None and fresh.state:
-                keys_set = set(removed_legacy_keys)
-                fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_set}
-                fresh.touch()
-                await run_repository.update(fresh)
+            unset_fn = getattr(run_repository, "unset_state_keys", None)
+            if callable(unset_fn):
+                # Atomic path: $unset state.<key> directly.
+                # Keys containing '.' are skipped by unset_state_keys (logged there).
+                await unset_fn(run_id, removed_legacy_keys)
+            else:
+                # Fallback for repos that pre-date unset_state_keys.
+                fresh = await run_repository.get(run_id)
+                if fresh is not None and fresh.state:
+                    keys_set = set(removed_legacy_keys)
+                    fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_set}
+                    fresh.touch()
+                    await run_repository.update(fresh)
         except Exception:  # noqa: BLE001
             logger.debug("run %s: could not clear legacy workspace state keys", run_id, exc_info=True)
 
