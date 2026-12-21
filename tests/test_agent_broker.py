@@ -732,3 +732,16 @@ async def test_git_credentials_body_passes_the_masking_middleware():
     bodies = [m["body"] for m in sent if m["type"] == "http.response.body"]
     assert token.encode() in bodies[0]       # the helper's body is left alone
     assert token.encode() not in bodies[1]   # a JSON body with the same token would be masked
+
+
+def test_a_resumed_attempt_keeps_the_first_attempts_archive_but_its_own_grants(monkeypatch):
+    from app.domain.models.agent_addon import S3Addon
+
+    s = _settings()
+    _use(monkeypatch, s)
+    agent = AgentDefinition(id="dev", name="Dev", default_runtime="k8s",
+                            addons=[S3Addon(bucket="b", path="runs/{workflow_id}")])
+    conf = _build_agent_config(agent, s, run_id="run-2", workspace_run_id="run-1")
+    assert conf["extra"]["s3_path"] == "runs/run-1"
+    assert "run-1" not in json.dumps({k: v for k, v in conf.items() if k != "extra"})
+    assert _build_agent_config(agent, s, run_id="run-2")["extra"]["s3_path"] == "runs/run-2"

@@ -273,7 +273,9 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
 # rebuild from a graph snapshot would clobber them, so they are re-overlaid.
 # _runner_workspace_: where a step ran on a machine, removed when the run ends
 # (app.application.runner_workspaces); written by the ACP executor, not the graph.
-_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_", "_runner_workspace_")
+# _quota_checkpoint_: where a step that ran out of quota stopped (acp_executor),
+# read when the parked run resumes.
+_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_", "_runner_workspace_", "_quota_checkpoint_")
 
 
 async def merge_out_of_band_state(run_repository, run_id: str, merged: dict) -> dict:
@@ -643,6 +645,9 @@ async def park_run(runner: YamlGraphRunner, run: GraphRun, run_repository: Any, 
     run.current_step = parked.step_id
     if parked.step_id in run.step_statuses or runner.step_by_id(parked.step_id) is not None:
         run.step_statuses[parked.step_id] = "waiting_quota"
+    # The stopped step wrote its quota checkpoint (and progress) straight to the
+    # store: keep them, the resumed step reads the checkpoint.
+    run.state = await merge_out_of_band_state(run_repository, run.id, dict(run.state or {}))
     run.touch()
     try:
         await run_repository.update(run)
