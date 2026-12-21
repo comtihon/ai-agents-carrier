@@ -59,7 +59,7 @@ class GitHubClient(Protocol):
 
     async def list_check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]: ...
 
-    async def combined_status(self, repo: str, sha: str) -> dict[str, Any]: ...
+    async def combined_status(self, repo: str, sha: str, *, page: int = 1) -> dict[str, Any]: ...
 
     async def merge_pull(self, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]: ...
 
@@ -207,8 +207,11 @@ class GitHubRestClient(_Rest):
                 break
         return runs
 
-    async def combined_status(self, repo: str, sha: str) -> dict[str, Any]:
-        return await self._call("GET", f"/repos/{_check_repo(repo)}/commits/{sha}/status", "reading the commit status")
+    async def combined_status(self, repo: str, sha: str, *, page: int = 1) -> dict[str, Any]:
+        return await self._call(
+            "GET", f"/repos/{_check_repo(repo)}/commits/{sha}/status", "reading the commit status",
+            params={"per_page": 100, "page": int(page)},
+        )
 
     async def merge_pull(self, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]:
         # ``sha``: GitHub refuses the merge if the head moved since it was checked.

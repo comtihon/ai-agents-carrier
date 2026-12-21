@@ -124,6 +124,12 @@ class GraphRun(BaseModel):
     # Unique per workflow (Mongo index), so a redelivered message cannot
     # start the same run twice.
     trigger_message_id: str | None = None
+    # Permanent dedup key for check_run-triggered workflows that use
+    # ``dedupe: pr_head``.  Format: ``{repo}:{pr_number}:{sha}``.
+    # Unique per workflow (Mongo index), so only one run can exist for a
+    # given (repo, PR, head SHA) combination regardless of how many
+    # check_run events complete for that commit.
+    pr_head_dedup_key: str | None = None
     last_recovery_at: datetime | None = None
     # Distributed run ownership (app.application.run_ownership). The replica
     # executing the run holds a lease on it: owner_id names that process,

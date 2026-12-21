@@ -27,7 +27,7 @@ from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.orchestration.checkpointer import MongoDBCheckpointSaver
 from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner, stream_graph_to_pause
 from app.infrastructure.persistence.quota_lock_backend import MongoQuotaLockStore
-from app.infrastructure.persistence.mongo import DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
+from app.infrastructure.persistence.mongo import DuplicatePrHeadError, DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
 from app.application.visibility import ReferenceGuard, RunnerLookup, VisibilityScopedBackend, unwrap
 from app.infrastructure.persistence.login_script_store import (
     LoginScriptStore,
@@ -402,6 +402,15 @@ class ApplicationContainer:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+        if self.github is not None and s.github_wait_checks_sweep_interval_s > 0:
+            async def _github_wait_sweep() -> None:
+                max_evals = int(self.settings.github_wait_checks_sweep_max_evaluations)
+                summary = await self.github_router().sweep_wait_for_all_checks(
+                    max_gate_evaluations=max_evals,
+                )
+                logger.info("github wait-checks sweeper: %s", summary)
+
+            self.schedules.register_handler("sys.github_wait_checks_sweep", self._sys_tick(_github_wait_sweep))
 
     def definition_repo_service(self) -> Any:
         """The definition repository service, or None when the feature is off."""
@@ -458,6 +467,7 @@ class ApplicationContainer:
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
             "sys.definition_repo_sync": 60.0,
             "sys.quota_queue": float(max(5, self.settings.quota_queue_tick_seconds)),
+            "sys.github_wait_checks_sweep": float(max(60, self.settings.github_wait_checks_sweep_interval_s)),
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)
@@ -1346,6 +1356,10 @@ class ApplicationContainer:
             return None
 
         now = datetime.datetime.now(datetime.timezone.utc)
+        # ``_pr_head_dedup_key`` is a private internal key passed by the GitHub
+        # event router for rules with ``dedupe: pr_head``; extract it here so it
+        # is not stored in the trigger_info seen by the workflow.
+        pr_head_dedup_key: str | None = trigger_info.pop("_pr_head_dedup_key", None)  # type: ignore[arg-type]
         trigger_info = {**trigger_info, "triggered_at": now.isoformat()}
         thread_id = str(uuid4())
         run = GraphRun(
@@ -1357,11 +1371,17 @@ class ApplicationContainer:
             state={"trigger_payload": payload, "trigger_info": trigger_info},
             step_statuses={s["id"]: "pending" for s in runner.steps},
             trigger_message_id=trigger_message_id,
+            pr_head_dedup_key=pr_head_dedup_key,
         )
         try:
             await self.run_repository.create(run)
         except DuplicateTriggerError:
             logger.warning("%s delivery %s already started workflow '%s'", source, trigger_message_id, workflow_id)
+            return None
+        except DuplicatePrHeadError:
+            logger.info(
+                "%s pr_head dedup: workflow '%s' already has a run for %s", source, workflow_id, pr_head_dedup_key
+            )
             return None
         self.live_runners[thread_id] = runner
         self._start_background_run(
@@ -1370,6 +1390,20 @@ class ApplicationContainer:
         return thread_id
 
     # ── GitHub events ────────────────────────────────────────────────────────
+
+    async def _has_pr_head_run(self, graph_id: str, pr_head_key: str) -> bool:
+        """True when a run exists in the DB for *(graph_id, pr_head_key)*.
+
+        Used by the GitHub event router to short-circuit before the expensive
+        enrich + list_check_runs calls when the same (repo, PR, SHA) has
+        already been handled.  The key is permanent: it stays set on terminal runs
+        (``failed`` / ``cancelled`` / ``rejected`` too), so this stays True and
+        only a new head SHA gets a new run.
+        """
+        if self.run_repository is None:
+            return False
+        run = await self.run_repository.find_by_pr_head_key(graph_id, pr_head_key)
+        return run is not None
 
     def github_router(self):
         """The GitHub event use case, bound to this container's run starter."""
@@ -1383,6 +1417,7 @@ class ApplicationContainer:
                 spawn=self._spawn_background,
                 delivery_window_seconds=int(getattr(self.settings, "github_delivery_dedup_seconds", 259200)),
                 default_dedup_seconds=int(getattr(self.settings, "github_dedup_window_seconds", 3600)),
+                find_pr_head_run=self._has_pr_head_run,
             )
             object.__setattr__(self, "_github_router", router)
         return router
