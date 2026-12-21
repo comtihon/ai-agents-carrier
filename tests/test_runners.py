@@ -497,8 +497,8 @@ async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
     await cleanup_run_agents("run-1", Settings(), run_repository=repo)
     # Workspace removal is fire-and-forget: drain the background task before asserting.
     await asyncio.gather(*list(runner_workspaces._background_tasks))
-    # spawn_remove_run_workspaces passes hub=None as the third positional arg.
-    remove.assert_awaited_once_with("run-1", repo, None)
+    # spawn_remove_run_workspaces passes workspace_snapshot and hub as keyword args.
+    remove.assert_awaited_once_with("run-1", repo, workspace_snapshot=None, hub=None)
 
 
 S3_CONFIG = {"system_prompt": "be good", "extra": {"s3_bucket": "ws-bucket", "s3_path": "runs/run-1/", "workspace_exclude": ["*.jpg"]}}

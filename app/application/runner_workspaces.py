@@ -1,75 +1,84 @@
 """Remove a finished run's directories on connected machines (acp-web-proxy runners).
 
 An ACP step on a runner works in ``<machine workspace>/<run_id>`` (see
-``app.steps.acp_executor._session_cwd``); acp-web-proxy creates that
-directory and, until the run asks, keeps it. The executor records each such
-directory in the run's state under ``_runner_workspace_<step_id>`` =
-``{runner_id, dir}``; when the run ends (``app.services.agent_cleanup``) every
-recorded directory is removed with ``_proxy/remove_workspace`` on the
-machine's control socket.
+``app.steps.acp_executor._session_cwd``); acp-web-proxy creates that directory
+and, until the run asks, keeps it.  The executor records each such directory
+as a ``RunnerWorkspace`` entry in ``GraphRun.runner_workspaces`` via
+``MongoGraphRunRepository.add_runner_workspace``; when the run ends
+(``app.services.agent_cleanup``) every recorded directory is removed with
+``_proxy/remove_workspace`` on the machine's control socket.
+
+Backward compat: runs recorded before the ``runner_workspaces`` field existed
+still have their entries in ``run.state`` under ``_runner_workspace_<step_id>``
+keys.  The removal path reads both sources and drops the legacy state keys on
+success.
 
 Best-effort and never raises: a machine that is offline, runs an older
 acp-web-proxy, or did not enable clean-up (``workspace_autoclean_days: -1``)
-keeps the directory; the proxy's own periodic clean-up is the fallback. A
+keeps the directory; the proxy's own periodic clean-up is the fallback.  A
 directory set with ``agent_input.acp_cwd`` is the user's own and never recorded.
 
-Callers should use ``spawn_remove_run_workspaces`` (fire-and-forget) rather
-than awaiting ``remove_run_workspaces`` directly, so workspace I/O does not
-block the finalization path.
+Callers should use ``spawn_remove_run_workspaces`` (fire-and-forget) rather than
+awaiting ``remove_run_workspaces`` directly, so workspace I/O does not block
+the finalization path.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.domain.models.graph_run import RunnerWorkspace
 
 logger = logging.getLogger(__name__)
 
+# Legacy: runs created before the runner_workspaces field stored entries here.
 STATE_PREFIX = "_runner_workspace_"
 
-# Keep references to background tasks so they are not GC-collected before
-# they finish.
+# Keep references to background tasks so they are not GC-collected before they finish.
 _background_tasks: set[asyncio.Task] = set()
 
 
 def workspace_state_key(step_id: str) -> str:
-    """The run.state key that records the runner directory of step *step_id*."""
+    """Legacy run.state key for step *step_id* (kept for backward-compat read path)."""
     return f"{STATE_PREFIX}{step_id}"
 
 
 def _is_safe_workspace_dir(directory: str) -> bool:
     """Return True if *directory* is safe to pass to remove_workspace (defense in depth).
 
-    Rejects directories whose last path component is ``.`` or ``..``, and any path
-    that contains a ``..`` component (path traversal).
+    Rejects directories whose last path component is ``.`` or ``..``, and any
+    path that contains a ``..`` component (path traversal).
     """
     if not directory or not isinstance(directory, str):
         return False
     parts = [p for p in directory.replace("\\", "/").split("/") if p]
     if not parts:
         return False
-    # Reject ".." anywhere (traversal) or "." as the final name
     if ".." in parts or parts[-1] == ".":
         return False
     return True
 
 
-def recorded_workspaces(state: Any) -> list[tuple[str, str]]:
-    """The distinct ``(runner_id, dir)`` pairs recorded in a run's state."""
-    found: set[tuple[str, str]] = set()
-    if not isinstance(state, dict):
-        return []
-    for key, value in state.items():
-        if not isinstance(key, str) or not key.startswith(STATE_PREFIX) or not isinstance(value, dict):
-            continue
-        runner_id, directory = value.get("runner_id"), value.get("dir")
+def _workspaces_from_new_field(run: Any) -> list[tuple[str, str]]:
+    """Read ``(runner_id, dir)`` pairs from ``run.runner_workspaces`` (new field)."""
+    items = getattr(run, "runner_workspaces", None) or []
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str]] = []
+    for w in items:
+        runner_id = getattr(w, "runner_id", None) or (w.get("runner_id") if isinstance(w, dict) else None)
+        directory = getattr(w, "dir", None) or (w.get("dir") if isinstance(w, dict) else None)
         if isinstance(runner_id, str) and runner_id and isinstance(directory, str) and directory:
-            found.add((runner_id, directory))
-    return sorted(found)
+            pair = (runner_id, directory)
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+    return out
 
 
-def _recorded_workspaces_with_keys(state: Any) -> list[tuple[str, str, str]]:
-    """Like ``recorded_workspaces`` but returns ``(state_key, runner_id, dir)`` triples."""
+def _workspaces_from_legacy_state(state: Any) -> list[tuple[str, str, str]]:
+    """Read ``(state_key, runner_id, dir)`` triples from legacy ``_runner_workspace_*`` state keys."""
     found: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
     if not isinstance(state, dict):
@@ -86,79 +95,159 @@ def _recorded_workspaces_with_keys(state: Any) -> list[tuple[str, str, str]]:
     return sorted(found)
 
 
-async def remove_run_workspaces(run_id: str, run_repository: Any, hub: Any = None) -> int:
-    """Ask the machines that ran *run_id*'s steps to delete its directories; the number removed."""
-    if run_repository is None:
+def recorded_workspaces(run_or_state: Any) -> list[tuple[str, str]]:
+    """All ``(runner_id, dir)`` pairs for a run; supports new field and legacy state."""
+    if isinstance(run_or_state, dict):
+        # Legacy: called with run.state directly
+        return [(rid, d) for _, rid, d in _workspaces_from_legacy_state(run_or_state)]
+    # New: called with the run object
+    pairs: list[tuple[str, str]] = list(_workspaces_from_new_field(run_or_state))
+    state = getattr(run_or_state, "state", None)
+    seen = set(pairs)
+    for _, rid, d in _workspaces_from_legacy_state(state):
+        if (rid, d) not in seen:
+            pairs.append((rid, d))
+            seen.add((rid, d))
+    return pairs
+
+
+def _recorded_workspaces_with_keys(state: Any) -> list[tuple[str, str, str]]:
+    """Legacy helper: ``(state_key, runner_id, dir)`` triples from ``_runner_workspace_*`` state."""
+    return _workspaces_from_legacy_state(state)
+
+
+async def remove_run_workspaces(
+    run_id: str,
+    run_repository: Any,
+    *,
+    workspace_snapshot: list["RunnerWorkspace"] | None = None,
+    hub: Any = None,
+) -> int:
+    """Ask the machines that ran *run_id*'s steps to delete its directories.
+
+    *workspace_snapshot* — if provided, use this list of ``RunnerWorkspace``
+    objects instead of loading the run from *run_repository*.  Pass a snapshot
+    when the run document is about to be deleted (delete_run) so the background
+    task does not re-read a document that may no longer exist.
+
+    Returns the number of directories successfully removed.
+    """
+    if run_repository is None and workspace_snapshot is None:
         return 0
-    try:
-        run = await run_repository.get(run_id)
-    except Exception:  # noqa: BLE001 - clean-up must not fail the caller
-        logger.debug("run %s: could not load the run to remove its runner workspaces", run_id, exc_info=True)
-        return 0
-    workspaces = _recorded_workspaces_with_keys(getattr(run, "state", None))
-    if not workspaces:
-        return 0
+
+    if workspace_snapshot is not None:
+        # Caller provided a snapshot: use it directly (do not read from DB).
+        new_field_pairs = [(w.runner_id, w.dir) for w in workspace_snapshot]
+        legacy_triples: list[tuple[str, str, str]] = []
+        run_for_legacy: Any = None
+    else:
+        try:
+            run_for_legacy = await run_repository.get(run_id)
+        except Exception:  # noqa: BLE001
+            logger.debug("run %s: could not load run to remove workspaces", run_id, exc_info=True)
+            return 0
+        new_field_pairs = _workspaces_from_new_field(run_for_legacy)
+        legacy_triples = _workspaces_from_legacy_state(getattr(run_for_legacy, "state", None))
+
     if hub is None:
         from app.application.runners import get_runner_hub
-
         hub = get_runner_hub()
+
     removed = 0
-    keys_to_clear: list[str] = []
-    for state_key, runner_id, directory in workspaces:
-        # nit: defense-in-depth validation before sending the path to the proxy
+    # Track what was removed for post-cleanup.
+    removed_new_pairs: list[tuple[str, str]] = []
+    removed_legacy_keys: list[str] = []
+
+    # --- new field ---
+    for runner_id, directory in new_field_pairs:
         if not _is_safe_workspace_dir(directory):
-            logger.warning(
-                "run %s: skipping workspace removal for unsafe dir %r on machine %s",
-                run_id, directory, runner_id,
-            )
+            logger.warning("run %s: skipping workspace removal for unsafe dir %r on machine %s",
+                           run_id, directory, runner_id)
             continue
         try:
             result = await hub.remove_workspace(runner_id, directory)
-        except Exception as exc:  # noqa: BLE001 - offline, older proxy or refused: the machine's sweep is the fallback
+        except Exception as exc:  # noqa: BLE001
             logger.info("run %s: workspace %s on machine %s kept: %s", run_id, directory, runner_id, exc)
             continue
         reason = result.get("reason")
         if result.get("removed") or reason == "absent":
             removed += 1
-            keys_to_clear.append(state_key)
+            removed_new_pairs.append((runner_id, directory))
             if reason == "absent":
                 logger.info("run %s: workspace %s on machine %s already absent", run_id, directory, runner_id)
             else:
                 logger.info("run %s: workspace %s on machine %s removed", run_id, directory, runner_id)
         else:
-            logger.info(
-                "run %s: workspace %s on machine %s kept: %s", run_id, directory, runner_id, reason or "not removed"
-            )
-    # Clear successfully-handled keys from the run's state so a later cleanup
-    # pass (e.g. server restart recovery) does not resend them.
-    if keys_to_clear:
+            logger.info("run %s: workspace %s on machine %s kept: %s",
+                        run_id, directory, runner_id, reason or "not removed")
+
+    # --- legacy state keys ---
+    seen_new = {(rid, d) for rid, d in new_field_pairs}
+    for state_key, runner_id, directory in legacy_triples:
+        if (runner_id, directory) in seen_new:
+            continue  # already handled above
+        if not _is_safe_workspace_dir(directory):
+            logger.warning("run %s: skipping legacy workspace removal for unsafe dir %r on machine %s",
+                           run_id, directory, runner_id)
+            continue
         try:
-            unset = getattr(run_repository, "unset_state_keys", None)
-            if callable(unset):
-                # Atomic partial unset — does not race with concurrent full writes.
-                await unset(run_id, keys_to_clear)
+            result = await hub.remove_workspace(runner_id, directory)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("run %s: workspace %s on machine %s kept: %s", run_id, directory, runner_id, exc)
+            continue
+        reason = result.get("reason")
+        if result.get("removed") or reason == "absent":
+            removed += 1
+            removed_legacy_keys.append(state_key)
+            if reason == "absent":
+                logger.info("run %s: legacy workspace %s on machine %s already absent", run_id, directory, runner_id)
             else:
-                # Fallback: re-read + write for repos without unset_state_keys.
-                fresh = await run_repository.get(run_id)
-                if fresh is not None and fresh.state:
-                    keys_set = set(keys_to_clear)
-                    fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_set}
-                    fresh.touch()
-                    await run_repository.update(fresh)
-        except Exception:  # noqa: BLE001 - state cleanup is optional; never block the caller
-            logger.debug("run %s: could not clear workspace state keys", run_id, exc_info=True)
+                logger.info("run %s: legacy workspace %s on machine %s removed", run_id, directory, runner_id)
+        else:
+            logger.info("run %s: legacy workspace %s on machine %s kept: %s",
+                        run_id, directory, runner_id, reason or "not removed")
+
+    # --- clear handled records from the DB ---
+    if removed_new_pairs and run_repository is not None:
+        try:
+            remove_ws = getattr(run_repository, "remove_runner_workspaces", None)
+            if callable(remove_ws):
+                await remove_ws(run_id, removed_new_pairs)
+        except Exception:  # noqa: BLE001
+            logger.debug("run %s: could not clear new workspace records", run_id, exc_info=True)
+
+    if removed_legacy_keys and run_repository is not None:
+        try:
+            fresh = await run_repository.get(run_id)
+            if fresh is not None and fresh.state:
+                keys_set = set(removed_legacy_keys)
+                fresh.state = {k: v for k, v in fresh.state.items() if k not in keys_set}
+                fresh.touch()
+                await run_repository.update(fresh)
+        except Exception:  # noqa: BLE001
+            logger.debug("run %s: could not clear legacy workspace state keys", run_id, exc_info=True)
+
     return removed
 
 
-def spawn_remove_run_workspaces(run_id: str, run_repository: Any, hub: Any = None) -> None:
+def spawn_remove_run_workspaces(
+    run_id: str,
+    run_repository: Any,
+    *,
+    workspace_snapshot: list["RunnerWorkspace"] | None = None,
+    hub: Any = None,
+) -> None:
     """Schedule ``remove_run_workspaces`` as a background asyncio task.
 
-    Callers must use this instead of ``await remove_run_workspaces(...)`` so
-    that network I/O to each machine does not block the finalization path.
+    Pass *workspace_snapshot* when the run document is about to be deleted so
+    the background task does not need to re-read a no-longer-existing document.
+
     The task is kept in ``_background_tasks`` until it completes so it cannot
     be garbage-collected early.
     """
-    task = asyncio.create_task(remove_run_workspaces(run_id, run_repository, hub))
+    task = asyncio.create_task(
+        remove_run_workspaces(run_id, run_repository, workspace_snapshot=workspace_snapshot, hub=hub)
+    )
     _background_tasks.add(task)
 
     def _on_done(t: asyncio.Task) -> None:

@@ -176,20 +176,24 @@ class Repo:
     async def update(self, run):
         self.runs[run.id] = run
 
-    async def set_state_keys(self, run_id: str, patch: dict) -> None:
-        """In-memory partial state update used by acp_executor.set_state."""
+    async def add_runner_workspace(self, run_id: str, rec: Any) -> None:
+        """In-memory add_runner_workspace used by acp_executor workspace recording."""
         run = self.runs.get(run_id)
         if run is None:
             return
-        run.state = {**(run.state or {}), **patch}
+        pair = (rec.runner_id, rec.dir)
+        existing = {(w.runner_id, w.dir) for w in (run.runner_workspaces or [])}
+        if pair not in existing:
+            run.runner_workspaces = list(run.runner_workspaces or []) + [rec]
 
-    async def unset_state_keys(self, run_id: str, keys: list) -> None:
-        """In-memory partial state unset used by acp_executor.set_state."""
+    async def remove_runner_workspaces(self, run_id: str, pairs: list) -> None:
+        """In-memory remove_runner_workspaces."""
         run = self.runs.get(run_id)
         if run is None:
             return
-        if run.state:
-            run.state = {k: v for k, v in run.state.items() if k not in keys}
+        pairs_set = set(pairs)
+        run.runner_workspaces = [w for w in (run.runner_workspaces or [])
+                                  if (w.runner_id, w.dir) not in pairs_set]
 
 
 class TaskRepo:

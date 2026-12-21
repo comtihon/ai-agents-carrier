@@ -143,10 +143,10 @@ steps (see [Deployment: one serving instance](deployment.md#one-serving-instance
 ### Run directories on the machine
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
-sets `agent_input.acp_cwd`). Carrier records that directory in the run's state
-(`_runner_workspace_<step_id>` = `{runner_id, dir}`) and asks the machine to
-delete it via `_proxy/remove_workspace {dir}` on the control socket in these
-cases:
+sets `agent_input.acp_cwd`). Carrier records that directory in the run document
+(`runner_workspaces` field: `{step_id, runner_id, dir, recorded_at}`) and asks
+the machine to delete it via `_proxy/remove_workspace {dir}` on the control
+socket in these cases:
 
 | Trigger | Workspace removed? |
 |---|---|

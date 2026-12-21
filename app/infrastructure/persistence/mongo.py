@@ -10,7 +10,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import Settings
 from app.domain.exceptions import StaleRunWriteError
-from app.domain.models.graph_run import GraphRun
+from app.domain.models.graph_run import GraphRun, RunnerWorkspace
 from app.infrastructure.net.secret_mask import mask_secrets
 
 
@@ -178,32 +178,35 @@ class MongoGraphRunRepository:
                 current = await self._collection.find_one({"_id": run.id}, {"epoch": 1}) or {}
         raise StaleRunWriteError(run.id, run.epoch, (current or {}).get("epoch"))
 
-    async def set_state_keys(self, run_id: str, patch: dict[str, Any]) -> None:
-        """Set specific ``run.state`` sub-keys without rewriting the whole document.
+    async def add_runner_workspace(self, run_id: str, rec: RunnerWorkspace) -> None:
+        """Append a runner-workspace record if not already present for (runner_id, dir).
 
-        Uses ``$set: {"state.<key>": value}`` so this write is compatible with
-        concurrent full-document updates — each key is updated independently and
-        a parallel ``update()`` that overwrites the whole ``state`` field wins
-        only for its own keys, not for keys it did not touch.
+        Uses a filtered ``$push`` so it is safe to call concurrently with
+        ``update()`` — this field is excluded from every full-document write.
         """
-        if not patch:
-            return
+        doc = rec.model_dump(mode="python")
+        # Only push when no existing entry matches (runner_id, dir).
         await self._collection.update_one(
-            {"_id": run_id},
-            {"$set": {f"state.{k}": v for k, v in patch.items()}},
+            {
+                "_id": run_id,
+                "runner_workspaces": {
+                    "$not": {"$elemMatch": {"runner_id": rec.runner_id, "dir": rec.dir}},
+                },
+            },
+            {"$push": {"runner_workspaces": doc}},
         )
 
-    async def unset_state_keys(self, run_id: str, keys: list[str]) -> None:
-        """Remove specific ``run.state`` sub-keys without rewriting the whole document.
+    async def remove_runner_workspaces(self, run_id: str, pairs: list[tuple[str, str]]) -> None:
+        """Remove runner-workspace records matching *(runner_id, dir)* pairs.
 
-        Uses ``$unset: {"state.<key>": ""}`` so this write is compatible with
-        concurrent full-document updates.
+        Uses ``$pull`` — safe to call concurrently with ``update()``.
         """
-        if not keys:
+        if not pairs:
             return
+        conditions = [{"runner_id": rid, "dir": d} for rid, d in pairs]
         await self._collection.update_one(
             {"_id": run_id},
-            {"$unset": {f"state.{k}": "" for k in keys}},
+            {"$pull": {"runner_workspaces": {"$or": conditions}}},
         )
 
     # ── ownership (app.application.run_ownership) ───────────────────────────
@@ -608,6 +611,10 @@ class MongoGraphRunRepository:
     def _to_doc(run: GraphRun) -> dict[str, Any]:
         data = run.model_dump(mode="python")
         data["_id"] = data.pop("id")
+        # runner_workspaces is managed exclusively by add_runner_workspace /
+        # remove_runner_workspaces ($push / $pull); a full-document update()
+        # must never clobber it, so we exclude it here.
+        data.pop("runner_workspaces", None)
         # Run documents are what GET /runs hands back: no backend secret value
         # is stored in one. The definition snapshot is left alone -- it is a
         # copy of the stored definition, which a resume rebuilds the graph from.

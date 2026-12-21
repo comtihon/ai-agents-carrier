@@ -1179,12 +1179,18 @@ async def delete_run(
         raise HTTPException(status_code=404, detail="Run not found")
     await ensure_run_visible(container.workflow_backend, run)
     from app.services.agent_cleanup import cleanup_run_agents
-    # Only remove runner workspaces when the run is already in a terminal state.
-    # Deleting a waiting_quota / running run while it can still resume would
-    # remove the directory it is actively working in.
+    from app.application.runner_workspaces import spawn_remove_run_workspaces
+    # Snapshot workspace records BEFORE deleting the run document so the
+    # background removal task does not re-read a document that is about to
+    # be deleted.  Only remove for terminal-status runs; a live run's directory
+    # is still being written to.
     _FINAL_STATUSES = ("completed", "failed", "cancelled", "rejected")
-    _run_repo_for_ws = container.run_repository if run.status in _FINAL_STATUSES else None
-    await cleanup_run_agents(run_id, container.settings, run_repository=_run_repo_for_ws)
+    if run.status in _FINAL_STATUSES:
+        _ws_snapshot = list(run.runner_workspaces)
+        spawn_remove_run_workspaces(run_id, container.run_repository, workspace_snapshot=_ws_snapshot)
+    # Agent cleanup (k8s/docker, broker grant revocation) — no workspace arg
+    # since workspace removal is handled separately above.
+    await cleanup_run_agents(run_id, container.settings, run_repository=None)
     # Drop the run's download manifest and unpin the streams it held. Without
     # the unpin those streams would keep their retention exemption for good and
     # the sweep would never reclaim them.

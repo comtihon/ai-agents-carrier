@@ -668,12 +668,6 @@ async def _stream_graph_to_pause(
                     run.step_inputs[node_name] = {}
                     if output:
                         run.step_outputs[node_name] = output
-                    # Overlay keys written directly to Mongo outside the LangGraph
-                    # checkpoint (e.g. _runner_workspace_* by acp_executor) so the
-                    # full-document write below does not clobber them.
-                    run.state = await merge_out_of_band_state(
-                        run_repository, run.id, run.state or {}
-                    )
                     run.touch()
                     await run_repository.update(run)
                     continue
@@ -704,12 +698,6 @@ async def _stream_graph_to_pause(
                 # (if that write itself fails — e.g. DocumentTooLarge — the
                 # reset is lost too, which is exactly what we want).
                 run.recovery_attempts = 0
-                # Overlay keys written directly to Mongo outside the LangGraph
-                # checkpoint (e.g. _runner_workspace_* by acp_executor) so the
-                # full-document write below does not clobber them.
-                run.state = await merge_out_of_band_state(
-                    run_repository, run.id, run.state or {}
-                )
                 run.touch()
                 await run_repository.update(run)
                 if _probe_enabled:

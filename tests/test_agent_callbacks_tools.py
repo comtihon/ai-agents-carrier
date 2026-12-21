@@ -29,16 +29,7 @@ def _build_container(run: GraphRun) -> ApplicationContainer:
     settings = Settings()
     repo = AsyncMock(spec=MongoGraphRunRepository)
     repo.get = AsyncMock(return_value=run)
-    repo.update = AsyncMock()
-
-    # set_state_keys must update the in-memory run so tests can check run.state.
-    async def _set_state_keys(run_id: str, patch: dict) -> None:
-        if run.state is None:
-            run.state = {}
-        run.state.update(patch)
-
-    repo.set_state_keys = AsyncMock(side_effect=_set_state_keys)
-
+    repo.update = AsyncMock(side_effect=lambda r: setattr(run, "state", r.state) or None)
     mcp = MagicMock(spec=McpToolsProvider)
     mcp.get_tool = MagicMock(return_value=None)
     mongo_provider = MagicMock()

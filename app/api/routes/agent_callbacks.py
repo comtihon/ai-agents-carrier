@@ -415,22 +415,13 @@ async def agent_progress(
     # (now-static) history.
     _step_key = run.current_step or "_unscoped"
 
-    # For all state writes below: use a targeted ``set_state_keys`` call when
-    # the repository supports it.  This avoids overwriting ``_runner_workspace_*``
-    # keys that acp_executor writes concurrently via atomic partial updates.
-    _set_keys = getattr(container.run_repository, "set_state_keys", None)
-
     # Structured token-update message — store in _live_token_usage, skip progress list
     if body.message.startswith("__token__:"):
         try:
             usage = _json.loads(body.message[len("__token__:"):])
-            _key = f"_live_token_usage_{_step_key}"
-            if callable(_set_keys):
-                await _set_keys(run_id, {_key: usage})
-            else:
-                run.state = {**(run.state or {}), _key: usage}
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {**(run.state or {}), f"_live_token_usage_{_step_key}": usage}
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass  # malformed — fall through to append
         else:
@@ -442,12 +433,9 @@ async def agent_progress(
             servers: list = list(run.state.get("_active_mcp_servers", []))
             if d.get("server"):
                 servers.append(d["server"])
-            if callable(_set_keys):
-                await _set_keys(run_id, {"_active_mcp_servers": servers})
-            else:
-                run.state = {**(run.state or {}), "_active_mcp_servers": servers}
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {**(run.state or {}), "_active_mcp_servers": servers}
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass
         else:
@@ -460,12 +448,9 @@ async def agent_progress(
             srv = d.get("server")
             if srv in servers:
                 servers.remove(srv)
-            if callable(_set_keys):
-                await _set_keys(run_id, {"_active_mcp_servers": servers})
-            else:
-                run.state = {**(run.state or {}), "_active_mcp_servers": servers}
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {**(run.state or {}), "_active_mcp_servers": servers}
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass
         else:
@@ -477,12 +462,9 @@ async def agent_progress(
             tools: list = list(run.state.get("_active_tools", []))
             if d.get("tool"):
                 tools.append(d["tool"])
-            if callable(_set_keys):
-                await _set_keys(run_id, {"_active_tools": tools})
-            else:
-                run.state = {**(run.state or {}), "_active_tools": tools}
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {**(run.state or {}), "_active_tools": tools}
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass
         else:
@@ -495,12 +477,9 @@ async def agent_progress(
             tl = d.get("tool")
             if tl in tools:
                 tools.remove(tl)
-            if callable(_set_keys):
-                await _set_keys(run_id, {"_active_tools": tools})
-            else:
-                run.state = {**(run.state or {}), "_active_tools": tools}
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {**(run.state or {}), "_active_tools": tools}
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass
         else:
@@ -508,16 +487,13 @@ async def agent_progress(
 
     if body.message.startswith("__mcp_clear__:"):
         try:
-            if callable(_set_keys):
-                await _set_keys(run_id, {"_active_mcp_servers": [], "_active_tools": []})
-            else:
-                run.state = {
-                    **(run.state or {}),
-                    "_active_mcp_servers": [],
-                    "_active_tools": [],
-                }
-                run.touch()
-                await container.run_repository.update(run)
+            run.state = {
+                **(run.state or {}),
+                "_active_mcp_servers": [],
+                "_active_tools": [],
+            }
+            run.touch()
+            await container.run_repository.update(run)
         except Exception:
             pass
         else:
@@ -529,17 +505,12 @@ async def agent_progress(
         return {"run_id": run_id, "status": "sentinel_ignored"}
 
     # Append progress message to run state for frontend polling.
-    # Use atomic partial write (set_state_keys) when available so concurrent
-    # _runner_workspace_* updates from acp_executor are not clobbered.
     _progress_field = f"_agent_progress_{_step_key}"
     progress_list: list = list((run.state or {}).get(_progress_field, []))
     progress_list.append(body.message)
-    if callable(_set_keys):
-        await _set_keys(run_id, {_progress_field: progress_list})
-    else:
-        run.state = {**(run.state or {}), _progress_field: progress_list}
-        run.touch()
-        await container.run_repository.update(run)
+    run.state = {**(run.state or {}), _progress_field: progress_list}
+    run.touch()
+    await container.run_repository.update(run)
 
     logger.info("run %s: agent progress: %r", run_id, body.message)
     return {"run_id": run_id, "status": "progress_stored"}

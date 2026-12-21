@@ -243,30 +243,9 @@ class _ProgressSink:
             logger.debug("recovery_attempts reset failed for run %s", self.run_id, exc_info=True)
 
     async def set_state(self, key: str, value: Any) -> None:
-        """Set (None: remove) one key of run.state right away.
-
-        Uses an atomic partial-update (``set_state_keys`` / ``unset_state_keys``)
-        when the repository supports it so the write does not race with the
-        graph-loop's full-document updates.  Falls back to re-read + full write
-        for repositories that do not yet expose those methods.
-        """
+        """Set (None: remove) one key of run.state right away (re-read + write)."""
         if self.repo is None:
             return
-        try:
-            if value is None:
-                unset = getattr(self.repo, "unset_state_keys", None)
-                if callable(unset):
-                    await unset(self.run_id, [key])
-                    return
-            else:
-                set_keys = getattr(self.repo, "set_state_keys", None)
-                if callable(set_keys):
-                    await set_keys(self.run_id, {key: value})
-                    return
-        except Exception:
-            logger.debug("atomic state update failed for run %s key %s", self.run_id, key, exc_info=True)
-            return
-        # Fallback: re-read + full write (older repos without partial-update support)
         async with self._lock:
             try:
                 run = await self.repo.get(self.run_id)
@@ -506,9 +485,21 @@ async def run_acp_agent(
                 runner = await hub.backend.get_runner(runner.id) or runner
             cwd = _session_cwd(agent_def, runner, run_id)
             if runner is not None and not (agent_def.agent_input or {}).get("acp_cwd"):
-                # The run's own directory on the machine: removed when the run ends
-                # (app.application.runner_workspaces). A configured acp_cwd is the user's.
-                await sink.set_state(workspace_state_key(step_id), {"runner_id": runner.id, "dir": cwd})
+                # Record the directory so runner_workspaces can remove it when the run ends.
+                # A configured acp_cwd is the user's own directory and is never recorded.
+                _add_ws = getattr(sink.repo, "add_runner_workspace", None)
+                if callable(_add_ws):
+                    try:
+                        from app.domain.models.graph_run import RunnerWorkspace
+                        await _add_ws(sink.run_id, RunnerWorkspace(step_id=step_id, runner_id=runner.id, dir=cwd))
+                    except Exception:
+                        logger.warning(
+                            "run %s: failed to record runner workspace step %s dir %s on machine %s",
+                            sink.run_id, step_id, cwd, runner.id, exc_info=True,
+                        )
+                else:
+                    # Legacy fallback: store in run.state for repos without add_runner_workspace.
+                    await sink.set_state(workspace_state_key(step_id), {"runner_id": runner.id, "dir": cwd})
         return cwd
 
     async def launch_workspace() -> dict[str, Any] | None:
