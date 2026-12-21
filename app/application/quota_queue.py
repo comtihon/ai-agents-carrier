@@ -49,6 +49,8 @@ MAX_RESUME_FAILURES = 5
 
 Resume = Callable[[str], Awaitable[bool]]
 RunStatus = Callable[[str], Awaitable[str | None]]
+# Whether a pool runtime ("pool:<id>") has a member online and in quota now.
+Capacity = Callable[[str], Awaitable[bool]]
 
 
 class QuotaExceededError(RuntimeError):
@@ -74,8 +76,10 @@ class QuotaQueue:
         *,
         resume: Resume | None = None,
         run_status: RunStatus | None = None,
+        capacity: Capacity | None = None,
     ) -> None:
         self.store = store or InMemoryQuotaLockStore()
+        self._capacity = capacity
         # (key, run_id) → resumes that failed in a row (this process).
         self._failures: dict[tuple[str, str], int] = {}
         # Resumes a parked run (waiting_quota → running, executed in the
@@ -84,11 +88,30 @@ class QuotaQueue:
         # The run's current status (None: gone).
         self._run_status = run_status
 
-    def bind(self, *, resume: Resume | None = None, run_status: RunStatus | None = None) -> None:
+    def bind(
+        self, *, resume: Resume | None = None, run_status: RunStatus | None = None, capacity: Capacity | None = None,
+    ) -> None:
         if resume is not None:
             self._resume = resume
         if run_status is not None:
             self._run_status = run_status
+        if capacity is not None:
+            self._capacity = capacity
+
+    async def has_capacity(self, key: str) -> bool:
+        """A pool runtime's lock does not hold while one of its members is online and in quota.
+
+        A pool's quota is its members' accounts: one member out of quota (and
+        the lock that recorded it) must not stop runs another member can take.
+        Runtimes that are not pools, and any error, answer False.
+        """
+        if self._capacity is None or not key.startswith("pool:"):
+            return False
+        try:
+            return await self._capacity(key)
+        except Exception:
+            logger.debug("capacity of runtime '%s' could not be read", key, exc_info=True)
+            return False
 
     # ─── called by steps ─────────────────────────────────────────────────────
 
@@ -103,6 +126,8 @@ class QuotaQueue:
         lock = await self.store.get(key)
         now = _now()
         if lock is None or lock.admits(run_id or "", now):
+            return
+        if lock.limited(now) and await self.has_capacity(key):
             return
         reason = lock.message or lock.kind
         if fail_on_quota or run_id is None:
