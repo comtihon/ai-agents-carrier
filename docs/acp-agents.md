@@ -140,6 +140,13 @@ runners to the new instance: the old one closes their sockets with 4000
 (acp-web-proxy reconnects) and exits, and the new one re-attaches its runner
 steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
 
+When a run's agents are cleaned up while a step still drives an agent on a
+runner (the run is terminated, a dynamic job attempt is closed because its
+parent was taken over or stopped), carrier sends `_proxy/close
+{connection_id}` on the control socket: the proxy shuts the connection down
+and stops the agent. Revoking the run's credentials alone would leave the
+agent working on without them.
+
 ### Run directories on the machine
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
