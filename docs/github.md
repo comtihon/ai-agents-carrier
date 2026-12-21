@@ -201,6 +201,8 @@ Every filter is optional (empty: any): `events`, `actions`, `repos`
 (`owner/name`, globs), `branches` (a pull request's **base** branch, otherwise
 the event's branch; globs), `conclusions`, `authors` (pull request author),
 `update_types`, `labels` (any of these labels on the pull request or issue),
+`exclude_labels` (none of these labels, e.g. `needs_human` so a pull request
+handed to a person is not picked up again on its next push),
 `pull_request` (`true`: pull request subjects only, `false`: none),
 `on_pull_requests` (issue events about a pull request; default `false`).
 `authors` is the pull request's author, for `issues` the issue's author and
