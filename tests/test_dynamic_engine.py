@@ -276,6 +276,18 @@ async def test_failures_beyond_the_retries_go_to_the_meta_agent():
     assert runner.ran("code") == 3 and h.state.error == "the coder cannot build it"
 
 
+async def test_a_failure_only_a_person_can_fix_ends_needs_human_without_retry_or_meta_agent():
+    meta = ScriptedMeta(add(_job("code", "execution", "coder")))
+    blocked = JobOutcome(status="failed", error="the agent needs a person: grant Workflows write", needs_human=True)
+    runner = FakeRunner({"code": [blocked]})
+    h = Harness(_cfg(limits={"max_retries": 2}), meta, runner)
+    assert await h.advance() == "needs_human"
+    assert runner.ran("code") == 1
+    assert meta.kinds() == [["start"]]  # no failure situation for the meta-agent to work around
+    assert "grant Workflows write" in (h.state.needs_human_question or "")
+    assert h.job("code").attempts[0].needs_human is True
+
+
 # ─── going back in the graph ─────────────────────────────────────────────────
 
 

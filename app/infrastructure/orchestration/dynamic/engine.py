@@ -74,6 +74,9 @@ class JobOutcome(BaseModel):
     # A failure on the runtime's usage limit, as the runner classified it
     # (UsageLimit.to_dict()); None: the engine classifies ``error`` itself.
     usage_limit: dict[str, Any] | None = None
+    # The agent reported a failure only a person can fix (a missing permission
+    # or credential): retrying it would fail the same way.
+    needs_human: bool = False
 
 
 class AttemptResult(JobOutcome):
@@ -429,6 +432,7 @@ class JobDag:
         attempt.output = result.output
         attempt.error = result.error
         attempt.questions = result.questions
+        attempt.needs_human = result.needs_human
         attempt.status = result.status  # type: ignore[assignment]
         self._live.pop(job.id, None)
         self.state.situations = [s for s in self.state.situations if not (s.kind == "live_question" and s.job_id == job.id)]
@@ -472,6 +476,12 @@ class JobDag:
             self._quota_done(job, answered=False)
             self.state.log("attempt_failed", job.id, result.error or "")
             job.limit_since, job.limit_waits = None, 0
+            if result.needs_human:
+                # Neither a retry nor a meta-agent rearrangement can grant a
+                # permission or credential; working around it (dropping the
+                # change, pinning an older version) would hide what is needed.
+                self._needs_human(f"job {job.id}: {result.error or 'the agent needs a person'}")
+                return
             if self._retries_left(job):
                 job.status = "pending"
                 job.pending_reason = "retry"

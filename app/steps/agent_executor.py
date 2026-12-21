@@ -1908,7 +1908,10 @@ async def _finalize_agent_output(
         if _why:
             _failed_mapped = _partial_mapping(step, raw_output)
             _apply_usage_keys(_failed_mapped, step_id, raw_output, None)
-            raise AgentStepFailed(f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped)
+            raise AgentStepFailed(
+                f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped,
+                needs_human=_agent_status in _outcome.NEEDS_HUMAN_STATUSES,
+            )
 
     # --- 5b. Meta-LLM step evaluation ---
     # Run BEFORE output_mapping validation so the quality gate fires even when
