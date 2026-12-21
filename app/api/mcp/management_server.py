@@ -272,6 +272,7 @@ def register_management_tools(
         brain_access: str = "none",
         brain_write_prefixes: list[str] | str | None = None,
         fail_on_quota: bool = True,
+        on_finish_json: str = "",
     ) -> str:
         """Create a new workflow definition and register it immediately.
 
@@ -384,6 +385,13 @@ def register_management_tools(
                 workflow carrying a `cron` or `pubsub` trigger is eligible to fire
                 as soon as it is registered, so one that is not ready yet must be
                 created disabled rather than disabled in a second call.
+            on_finish_json: JSON array of clean-up steps that run once when a
+                run ends (completed, failed, cancelled or rejected), also when the
+                graph halted because a step failed. Types: github, sentry, slack,
+                http_call, pubsub_publish, python, storage. Each may carry `when`
+                (a condition over the final state plus run_status, run_error,
+                failed_step, run_id). Ids must differ from the step ids. Omit for none.
+
 
         Canvas positions are computed from the graph -- a layered left-to-right
         layout where a `parallel` sits centred against its branches and a `join`
@@ -398,7 +406,7 @@ def register_management_tools(
             deps(), workflow_id, name, description, steps_json,
             use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm,
             brain_access=brain_access, brain_write_prefixes=brain_write_prefixes,
-            fail_on_quota=fail_on_quota,
+            fail_on_quota=fail_on_quota, on_finish_json=on_finish_json or None,
         )
 
     async def update_workflow(
@@ -413,6 +421,7 @@ def register_management_tools(
         brain_access: str | None = None,
         brain_write_prefixes: list[str] | str | None = None,
         fail_on_quota: bool | None = None,
+        on_finish_json: str = "",
     ) -> str:
         """Update an existing workflow definition (name, description, steps, enabled).
 
@@ -448,6 +457,14 @@ def register_management_tools(
                 improvement -- new steps are placed automatically either way.
                 Pass True when the rewiring was large enough that the old
                 arrangement no longer describes the graph.
+            on_finish_json: JSON array of clean-up steps that run once when a
+                run ends (completed, failed, cancelled or rejected), also when the
+                graph halted because a step failed. Types: github, sentry, slack,
+                http_call, pubsub_publish, python, storage. Each may carry `when`
+                (a condition over the final state plus run_status, run_error,
+                failed_step, run_id). Ids must differ from the step ids. Replaces the stored
+                ones; omit to keep them, "[]" removes them.
+
         """
         # NOTE: JSON-carrying params are annotated `str`, never `str | None`.
         # FastMCP pre-parses a string argument whenever the annotation is not
@@ -460,6 +477,7 @@ def register_management_tools(
             deps(), workflow_id, name, description, steps_json or None, enabled,
             use_storage, use_meta_llm, relayout=relayout, brain_access=brain_access,
             brain_write_prefixes=brain_write_prefixes, fail_on_quota=fail_on_quota,
+            on_finish_json=on_finish_json or None,
         )
 
     async def delete_workflow(workflow_id: str) -> str:
