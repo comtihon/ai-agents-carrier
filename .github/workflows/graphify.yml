@@ -1,0 +1,290 @@
+# Code knowledge graph (graphify, https://pypi.org/project/graphifyy/) for coding agents.
+#
+# The graph is never committed (graphify-out/ is gitignored). It is published only as
+# a GitHub Actions artifact named <kind>-<version>: one <kind>-<version>.tar.gz holding
+# graphify-out/ (graph.json, GRAPH_REPORT.md, manifest + AST cache for incremental
+# updates, ARTIFACT.json). <version> is the repo version at the built commit.
+#
+#   push to staging          kind "append": restore the newest staging graph (clean or
+#                            append), update it incrementally with tree-sitter AST only
+#                            (no LLM, no API key), upload. First run: AST-only build.
+#   workflow_dispatch        mode "append" as above, or mode "clean": full from-scratch
+#                            rebuild (AST only, no LLM). Skipped (no artifact) when the
+#                            newest clean-* graph of staging was built from the same commit.
+#   graphify-clean.yml       calls this with mode "clean"; carrier's daily cron dispatches
+#                            it on staging (no inputs needed).
+#   pull_request (this file) dry run of "append", artifact "pr-<n>-append-<version>", 3 days.
+#
+# Agents take the newest "clean-*" artifact of a staging run, else the newest "append-*".
+name: graphify
+
+on:
+  push:
+    branches: [staging]
+  pull_request:
+    paths:
+      - .github/workflows/graphify.yml
+      - .github/workflows/graphify-clean.yml
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "append = incremental AST update of the latest graph; clean = full from-scratch rebuild (no LLM)"
+        type: choice
+        options: [append, clean]
+        default: append
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: append
+
+permissions:
+  contents: read
+  actions: read # list and download the previous graph artifact
+
+concurrency:
+  # Appends build on each other: queue them instead of cancelling.
+  # Include the mode so a queued clean is not silently cancelled by a push-append.
+  group: graphify-${{ inputs.mode || 'append' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRAPHIFY_VERSION: "0.9.132"
+  GRAPHIFY_QUERY_LOG_DISABLE: "1"
+  GRAPH_BRANCH: staging
+
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Resolve mode, version and artifact name
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mode="${INPUT_MODE:-append}"
+          if [[ "$mode" != "append" && "$mode" != "clean" ]]; then
+            echo "::error::mode must be 'append' or 'clean', got '$mode'"
+            exit 1
+          fi
+          version="$(python3 - <<'PY'
+          import json, pathlib, re, tomllib
+
+          def toml(name):
+              p = pathlib.Path(name)
+              return tomllib.loads(p.read_text()) if p.is_file() else {}
+
+          v = ""
+          if pathlib.Path("VERSION").is_file():
+              v = pathlib.Path("VERSION").read_text().strip()
+          if not v and pathlib.Path("package.json").is_file():
+              v = json.loads(pathlib.Path("package.json").read_text()).get("version", "")
+          if not v:
+              cargo = toml("Cargo.toml")
+              v = cargo.get("workspace", {}).get("package", {}).get("version") or cargo.get("package", {}).get("version", "")
+          if not v:
+              v = toml("pyproject.toml").get("project", {}).get("version", "")
+          print(re.sub(r"[^0-9A-Za-z._+-]", "_", v or "0.0.0"))
+          PY
+          )"
+          name="${mode}-${version}"
+          retention=30
+          if [ "$EVENT" = "pull_request" ]; then
+            name="pr-${PR_NUMBER}-${name}"
+            retention=3
+          fi
+          {
+            echo "mode=$mode"
+            echo "version=$version"
+            echo "name=$name"
+            echo "retention=$retention"
+          } >> "$GITHUB_OUTPUT"
+          echo "graph artifact: $name"
+
+      - name: Skip the clean rebuild if staging has not changed
+        id: unchanged
+        if: steps.meta.outputs.mode == 'clean'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import io, json, os, tarfile, urllib.error, urllib.request, zipfile
+
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          auth = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+          head = os.environ["HEAD_SHA"]
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def get(url, headers):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
+
+          found = []
+          for page in range(1, 6):
+              url = f"{api}/repos/{os.environ['REPO']}/actions/artifacts?per_page=100&page={page}"
+              batch = json.load(get(url, auth)).get("artifacts", [])
+              found += [
+                  a for a in batch
+                  if not a["expired"]
+                  and a["name"].startswith("clean-")
+                  and (a.get("workflow_run") or {}).get("head_branch") == os.environ["GRAPH_BRANCH"]
+              ]
+              if len(batch) < 100:
+                  break
+          if not found:
+              print("no previous clean graph: rebuilding")
+              out.write("skip=false\n")
+              raise SystemExit(0)
+          art = max(found, key=lambda a: a["created_at"])
+          # The archive URL redirects to blob storage; fetch that without the token.
+          try:
+              urllib.request.build_opener(NoRedirect).open(
+                  urllib.request.Request(art["archive_download_url"], headers=auth), timeout=120)
+              raise SystemExit("expected a redirect to the artifact blob")
+          except urllib.error.HTTPError as e:
+              if e.code not in (301, 302, 303, 307, 308):
+                  raise
+              location = e.headers["Location"]
+          with zipfile.ZipFile(io.BytesIO(get(location, {}).read())) as z:
+              member = next(n for n in z.namelist() if n.endswith(".tar.gz"))
+              with tarfile.open(fileobj=io.BytesIO(z.read(member)), mode="r:gz") as t:
+                  meta = json.load(t.extractfile("graphify-out/ARTIFACT.json"))
+          built = meta.get("sha", "")
+          if built == head:
+              print(f"::notice::No changes since {built}: {art['name']} is already built from this commit, skipping the clean rebuild")
+              out.write("skip=true\n")
+          else:
+              print(f"newest clean graph {art['name']} is from {built or 'an unknown commit'}, staging is at {head}: rebuilding")
+              out.write("skip=false\n")
+          PY
+
+      - name: Install graphify
+        if: steps.unchanged.outputs.skip != 'true'
+        run: |
+          uv tool install --force "graphifyy==${GRAPHIFY_VERSION}"
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      - name: Restore the newest staging graph
+        id: restore
+        if: steps.meta.outputs.mode == 'append'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import io, json, os, sys, tarfile, urllib.error, urllib.request, zipfile
+
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          auth = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def get(url, headers):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
+
+          found = []
+          for page in range(1, 6):
+              url = f"{api}/repos/{os.environ['REPO']}/actions/artifacts?per_page=100&page={page}"
+              batch = json.load(get(url, auth)).get("artifacts", [])
+              found += [
+                  a for a in batch
+                  if not a["expired"]
+                  and a["name"].startswith(("clean-", "append-"))
+                  and (a.get("workflow_run") or {}).get("head_branch") == os.environ["GRAPH_BRANCH"]
+              ]
+              if len(batch) < 100:
+                  break
+          if not found:
+              print("no previous graph artifact: building from scratch")
+              out.write("found=false\n")
+              sys.exit(0)
+          art = max(found, key=lambda a: a["created_at"])
+          print(f"restoring {art['name']} (artifact {art['id']}, {art['created_at']})")
+          # The archive URL redirects to blob storage; fetch that without the token.
+          opener = urllib.request.build_opener(NoRedirect)
+          try:
+              opener.open(urllib.request.Request(art["archive_download_url"], headers=auth), timeout=120)
+              sys.exit("expected a redirect to the artifact blob")
+          except urllib.error.HTTPError as e:
+              if e.code not in (301, 302, 303, 307, 308):
+                  raise
+              location = e.headers["Location"]
+          blob = get(location, {}).read()
+          with zipfile.ZipFile(io.BytesIO(blob)) as z:
+              member = next(n for n in z.namelist() if n.endswith(".tar.gz"))
+              with tarfile.open(fileobj=io.BytesIO(z.read(member)), mode="r:gz") as t:
+                  t.extractall(".", filter="data")
+          out.write(f"found=true\nbase={art['name']}\n")
+          PY
+
+      - name: Update the graph incrementally (AST only, no LLM)
+        if: steps.meta.outputs.mode == 'append' && steps.restore.outputs.found == 'true'
+        env:
+          GRAPHIFY_BACKEND: none
+        run: graphify update . --force
+
+      - name: Build the graph from scratch (AST only, no LLM)
+        if: steps.meta.outputs.mode == 'append' && steps.restore.outputs.found != 'true'
+        env:
+          GRAPHIFY_BACKEND: none
+        run: |
+          graphify extract . --code-only
+          graphify cluster-only . --no-label
+
+      - name: Rebuild the graph from scratch (AST only, no LLM)
+        if: steps.meta.outputs.mode == 'clean' && steps.unchanged.outputs.skip != 'true'
+        env:
+          GRAPHIFY_BACKEND: none
+        run: |
+          rm -rf graphify-out
+          graphify extract . --code-only
+          graphify cluster-only . --no-label
+
+      - name: Package
+        id: pack
+        if: steps.unchanged.outputs.skip != 'true'
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          MODE: ${{ steps.meta.outputs.mode }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BASE: ${{ steps.restore.outputs.base }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          test -s graphify-out/graph.json
+          python3 - <<'PY'
+          import datetime, json, os
+          meta = {k.lower(): os.environ.get(k, "") for k in ("MODE", "VERSION", "SHA", "REF", "BASE")}
+          meta["graphify_version"] = os.environ["GRAPHIFY_VERSION"]
+          meta["built_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          json.dump(meta, open("graphify-out/ARTIFACT.json", "w"), indent=2)
+          PY
+          tar czf "$RUNNER_TEMP/$NAME.tar.gz" graphify-out
+          echo "path=$RUNNER_TEMP/$NAME.tar.gz" >> "$GITHUB_OUTPUT"
+          ls -la "$RUNNER_TEMP/$NAME.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.unchanged.outputs.skip != 'true'
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: ${{ steps.pack.outputs.path }}
+          retention-days: ${{ steps.meta.outputs.retention }}
+          compression-level: 0 # already gzipped
+          if-no-files-found: error
