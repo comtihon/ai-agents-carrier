@@ -116,7 +116,7 @@ other, and they may point at different Sentry organisations.
 | `SENTRY_DSN` | — (off) | DSN of the Sentry project carrier reports to. Empty turns error reporting off. Treated as a secret: masked in logs and outputs, never forwarded to agents, readable from Secret Manager via `SECRET_REFS` |
 | `SENTRY_ENVIRONMENT` | `production` | Sentry environment of the events (`staging`, `home`, …) |
 | `SENTRY_RELEASE` | carrier's version | Release the events are tagged with |
-| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sent as performance traces; `0` sends errors only |
+| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sampled as performance traces when there is no upstream sampling decision. `0` disables performance traces even when an upstream service sampled the request |
 
 The SDK disables collection of user information, request bodies and local
 variables. Error events omit cookies, query strings and credential headers

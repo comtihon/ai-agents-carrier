@@ -188,11 +188,14 @@ def init_error_reporting(settings: Any) -> bool:
                 "before_send_span": _scrub_span,
             }
 
+        sample_rate = float(settings.sentry_traces_sample_rate or 0.0)
         sentry_sdk.init(
             dsn=dsn,
             environment=(settings.sentry_environment or "production").strip(),
             release=(settings.sentry_release or "").strip() or carrier_version(),
-            traces_sample_rate=float(settings.sentry_traces_sample_rate or 0.0),
+            traces_sample_rate=sample_rate,
+            # A zero rate still inherits the upstream sampling decision.
+            traces_sampler=None if sample_rate else lambda _: 0.0,
             max_request_body_size="never",
             auto_enabling_integrations=False,
             integrations=[

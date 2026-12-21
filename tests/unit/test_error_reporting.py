@@ -64,9 +64,9 @@ def test_init_with_dsn_uses_private_defaults(monkeypatch: pytest.MonkeyPatch) ->
     assert kw["before_breadcrumb"] is error_reporting.scrub_breadcrumb
 
 
-@pytest.mark.parametrize("sample_rate", [0.0, 1.0])
+@pytest.mark.parametrize(("sample_rate", "sampled_parent"), [(0.0, False), (0.0, True), (1.0, False)])
 async def test_real_sdk_reports_scrubbed_errors_and_optional_traces(
-    monkeypatch: pytest.MonkeyPatch, sample_rate: float,
+    monkeypatch: pytest.MonkeyPatch, sample_rate: float, sampled_parent: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     envelopes: list[Envelope] = []
@@ -101,13 +101,16 @@ async def test_real_sdk_reports_scrubbed_errors_and_optional_traces(
         try:
             transport = ASGITransport(app=app, raise_app_exceptions=False)
             async with AsyncClient(transport=transport, base_url="http://carrier.test") as http:
+                headers = {
+                    "Cookie": "example=private-cookie-value",
+                    "X-Hub-Signature": "private-signature-value",
+                    "User-Agent": f"test-agent {_SECRET}",
+                }
+                if sampled_parent:
+                    headers["sentry-trace"] = "12345678901234567890123456789012-1234567890123456-1"
                 response = await http.post(
                     "/report?search=private-query-value",
-                    headers={
-                        "Cookie": "example=private-cookie-value",
-                        "X-Hub-Signature": "private-signature-value",
-                        "User-Agent": f"test-agent {_SECRET}",
-                    },
+                    headers=headers,
                     json={"example": "private-body-value"},
                 )
             assert response.status_code == 500
