@@ -34,6 +34,7 @@ from app.steps.agent_start import fire_agent_on_start
 from app.application.runners import RunnerOffline
 from app.core.config import BRAIN_MCP_NAME, DATASOURCES_MCP_NAME
 from app.domain.models.runner import AgentLimit
+from app.infrastructure.net.redact import REDACTED, redact_text, redact_url_params
 from app.infrastructure.acp.client import AcpConnection, AcpError, AcpMethodError, to_ws_url
 from app.services import agent_inbox
 from app.steps.acp_limits import LimitInfo, classify_limit
@@ -246,6 +247,10 @@ class _ProgressSink:
         self.step_id = step_id
         self.pending: list[str] = []
         self.active_tools: dict[str, str] = {}
+        # Per open tool call: its title, and whether its input was shown yet
+        # (Claude Code sends the input in a later tool_call_update).
+        self.tool_titles: dict[str, str] = {}
+        self.tool_detailed: set[str] = set()
         self.context_usage: dict[str, Any] | None = None
         # The last `_claude/rateLimit` meta (status, resetsAt, …) of the turn.
         self.rate_limit: dict[str, Any] | None = None
@@ -1213,6 +1218,95 @@ async def _terminate(runtime: Any, agent_def: Any, run_id: str, agent_url: str) 
         logger.warning("failed to terminate ACP agent at %s", agent_url, exc_info=True)
 
 
+# ─── progress lines for tool calls ───────────────────────────────────────────
+
+TOOL_SUMMARY_MAX = 160
+TOOL_TITLE_MAX = 200
+TOOL_ERROR_MAX = 200
+_PATH_KEYS = ("file_path", "path", "abs_path", "notebook_path", "filePath", "absolute_path")
+_COMMAND_KEYS = ("command", "cmd")
+_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)[A-Za-z0-9_.-]*"
+_SECRET_ASSIGN = re.compile(
+    r"(?i)(\b" + _SECRET_NAME + r"""\s*[=:]\s*|--""" + _SECRET_NAME + r"""[ =])("[^"]*"|'[^']*'|[^\s"',;&|]+)"""
+)
+_AUTH_HEADER = re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]{8,}")
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@")
+
+
+def _redact_progress(text: str) -> str:
+    """*text* safe for run state: known credential shapes, secret-named
+    assignments/flags, auth headers and URL passwords replaced."""
+    text = redact_url_params(redact_text(text))
+    text = _AUTH_HEADER.sub(lambda m: m.group(1) + " " + REDACTED, text)
+    text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + REDACTED, text)
+    return _URL_USERINFO.sub(lambda m: m.group(1) + REDACTED + "@", text)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _one_line(value: Any) -> str:
+    text = str(value).strip()
+    return text.splitlines()[0] if text else ""
+
+
+def _tool_input_summary(kind: Any, raw_input: Any, title: str = "") -> str | None:
+    """A short, redacted, one-line summary of a tool call's input, or None.
+
+    Terminal: the command (else its description). File tools: the path.
+    Anything else: ``key=value`` of the first few scalar arguments. Skipped
+    when the title already says it (Claude Code titles a command `` `cmd` ``).
+    """
+    if not isinstance(raw_input, dict) or not raw_input:
+        return None
+    summary = ""
+    for key in _COMMAND_KEYS:
+        if isinstance(raw_input.get(key), (str, list)) and raw_input[key]:
+            cmd = raw_input[key]
+            summary = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd
+            break
+    if not summary and str(kind or "") == "execute" and isinstance(raw_input.get("description"), str):
+        summary = raw_input["description"]
+    if not summary:
+        for key in _PATH_KEYS:
+            if isinstance(raw_input.get(key), str) and raw_input[key]:
+                summary = raw_input[key]
+                break
+    if not summary:
+        parts = []
+        for key, value in raw_input.items():
+            if isinstance(value, (str, int, float, bool)) and value != "":
+                parts.append(f"{key}={_clip(_one_line(value), 60)}")
+            if len(parts) == 3:
+                break
+        summary = " ".join(parts)
+    # Redact before clipping, so a clipped secret cannot slip past a pattern.
+    summary = _clip(_redact_progress(summary), TOOL_SUMMARY_MAX)
+    if not summary or re.search(r"(^|[\s`])" + re.escape(summary) + r"($|[\s`])", " ".join(_redact_progress(title).split())):
+        return None
+    return summary
+
+
+def _tool_line(title: str, summary: str | None) -> str:
+    return f"🔧 {title}" + (f": {summary}" if summary else "")
+
+
+def _failure_text(content: Any) -> str:
+    """The first line of a failed tool call's text content, redacted and clipped."""
+    blocks = content if isinstance(content, list) else [content] if content else []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        inner = block.get("content") if block.get("type") == "content" else block
+        if isinstance(inner, dict) and inner.get("type") == "text":
+            for line in str(inner.get("text") or "").splitlines():
+                if line.strip():
+                    return _clip(_redact_progress(line.strip()), TOOL_ERROR_MAX)
+    return ""
+
+
 def _apply_update(update: dict[str, Any], sink: _ProgressSink, chunks: list[str], turn_text: list[str]) -> None:
     kind = update.get("sessionUpdate")
     if kind == "agent_message_chunk":
@@ -1230,14 +1324,32 @@ def _apply_update(update: dict[str, Any], sink: _ProgressSink, chunks: list[str]
         title = str(update.get("title") or update.get("kind") or "tool")
         server = ((update.get("_meta") or {}).get("carrier") or {}).get("mcp_server")
         sink.active_tools[call_id] = server or title.split(" ")[0]
-        sink.add(f"🔧 {title}")
+        sink.tool_titles[call_id] = _clip(_redact_progress(title), TOOL_TITLE_MAX)
+        summary = _tool_input_summary(update.get("kind"), update.get("rawInput"), title)
+        if summary is not None:
+            sink.tool_detailed.add(call_id)
+        sink.add(_tool_line(sink.tool_titles[call_id], summary))
     elif kind == "tool_call_update":
         status = update.get("status")
         call_id = str(update.get("toolCallId") or "")
+        previous = sink.tool_titles.get(call_id)
+        if update.get("title"):
+            sink.tool_titles[call_id] = _clip(_redact_progress(str(update["title"])), TOOL_TITLE_MAX)
+        title = sink.tool_titles.get(call_id) or "tool"
+        if call_id not in sink.tool_detailed and (update.get("rawInput") or title != previous):
+            # The input arrived after the tool_call (Claude Code streams it):
+            # show the call again, now with what it runs.
+            summary = _tool_input_summary(update.get("kind"), update.get("rawInput"), title)
+            if summary is not None or (previous is not None and title != previous):
+                sink.tool_detailed.add(call_id)
+                sink.add(_tool_line(title, summary))
         if status in ("completed", "failed"):
             sink.active_tools.pop(call_id, None)
+            sink.tool_titles.pop(call_id, None)
+            sink.tool_detailed.discard(call_id)
             if status == "failed":
-                sink.add(f"⚠️ tool failed: {update.get('title') or call_id}")
+                error = _failure_text(update.get("content"))
+                sink.add(f"⚠️ tool failed: {title}" + (f" — {error}" if error else ""))
     elif kind == "plan":
         entries = update.get("entries") or []
         lines = [f"- [{e.get('status', '')}] {e.get('content', '')}" for e in entries]
