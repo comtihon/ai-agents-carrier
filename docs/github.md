@@ -370,7 +370,8 @@ If the PR is closed or merged the run ends with `status: cancelled`.
 On-finish `comment` steps are skipped automatically (the `_pr_closed_cancel`
 flag is set in state).  Label-removal steps (`remove_labels`) still run so
 the claim label is released.  `ignore_errors: true` does **not** suppress
-this — the cancellation is intentional.
+this — the cancellation is intentional.  A GitHub API error while checking
+fails open (warning, step passes), like the trigger guard.
 
 **`github_trigger` PR-state guard.** When a workflow is triggered by a pull
 request event, `github_trigger` makes a fresh GitHub API call to check whether

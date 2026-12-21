@@ -331,27 +331,27 @@ async def _cancel_child_runs(run: Any, run_repository: Any) -> None:
     settings = _get_settings()
     for child in children:
         try:
-            # Clean up any agent container first so it stops immediately.
-            try:
-                await cleanup_run_agents(child.id, settings)
-            except Exception:
-                logger.debug("run %s: child %s agent cleanup failed", run.id, child.id, exc_info=True)
-            # Atomically cancel and fence (owner sees incremented epoch, discards writes).
+            # Fence first (atomic cancel; the owner sees an incremented epoch
+            # and discards its writes), then stop the agent container, so the
+            # owner cannot restart an agent after it was cleaned up.
             if _close_fn is not None:
                 await _close_fn(child.id, reason)
                 logger.info("run %s: cancelled child run %s via close_job_run (PR closed)", run.id, child.id)
             else:
                 # Fallback for non-Mongo repositories.
                 child_run = await run_repository.get(child.id)
-                if child_run is None or child_run.status not in (
+                if child_run is not None and child_run.status in (
                     "running", "waiting_agent", "waiting_approval", "waiting_quota"
                 ):
-                    continue
-                child_run.status = "cancelled"
-                child_run.state = {**(child_run.state or {}), "error": reason}
-                child_run.touch()
-                await run_repository.update(child_run)
-                logger.info("run %s: cancelled child run %s (PR closed)", run.id, child.id)
+                    child_run.status = "cancelled"
+                    child_run.state = {**(child_run.state or {}), "error": reason}
+                    child_run.touch()
+                    await run_repository.update(child_run)
+                    logger.info("run %s: cancelled child run %s (PR closed)", run.id, child.id)
+            try:
+                await cleanup_run_agents(child.id, settings)
+            except Exception:
+                logger.debug("run %s: child %s agent cleanup failed", run.id, child.id, exc_info=True)
         except Exception:
             logger.warning("run %s: could not cancel child run %s", run.id, child.id, exc_info=True)
 
@@ -3176,15 +3176,27 @@ class YamlGraphRunner:
                     # Verify the pull request is still open.  Raises
                     # PrClosedError when it is closed or merged so the run
                     # ends cleanly without further work or labelling.
-                    pr = await client.get_pull(repo, number)
-                    pr_state = str(pr.get("state") or "open").lower()
-                    merged = bool(pr.get("merged"))
-                    if pr_state == "closed" or merged:
-                        label = "merged" if merged else "closed"
-                        raise PrClosedError(
-                            f"PR #{number} in {repo} is {label} — nothing to do"
+                    # An API error fails OPEN (warning, step passes), like the
+                    # github_trigger guard: a GitHub blip must not stop work.
+                    try:
+                        pr = await client.get_pull(repo, number)
+                    except Exception as exc:  # noqa: BLE001 - fail open
+                        logger.warning(
+                            "[%s] step '%s': could not verify PR state for %s#%s (%s); continuing",
+                            graph_id, step_id, repo, number, exc,
                         )
-                    result = {"state": pr_state, "merged": merged}
+                        pr = None
+                    if pr is None:
+                        result = {"state": "unknown", "merged": False, "checked": False}
+                    else:
+                        pr_state = str(pr.get("state") or "open").lower()
+                        merged = bool(pr.get("merged"))
+                        if pr_state == "closed" or merged:
+                            label = "merged" if merged else "closed"
+                            raise PrClosedError(
+                                f"PR #{number} in {repo} is {label} — nothing to do"
+                            )
+                        result = {"state": pr_state, "merged": merged}
                 elif operation == "get_issue":
                     result = await client.get_issue(repo, number)
                 elif operation == "comment":

@@ -329,6 +329,23 @@ for workflows that want explicit control:
 (run_status != "completed" or not approved) and not _pr_closed_cancel
 ```
 
+Limits of the automatic comment skip: only `github` `comment` on_finish steps
+are skipped.  Other step types that can post to the PR (`python`, `http_call`,
+`sentry`, `pubsub`) are not recognised, since carrier cannot tell what they
+do; give those `when: not _pr_closed_cancel` yourself.
+
+`check_pr_open` fails open: when GitHub cannot be reached the step logs a
+warning and passes (result `{state: "unknown", checked: false}`), the same as
+the `github_trigger` guard.  Only a PR positively known to be closed/merged
+cancels the run.
+
+When a run ends without its workflow being available (definition missing after
+a restart, or on the replica resuming a quota wait), `on_finish` cannot run.
+Carrier then releases the claim label directly.  The labels come from the
+`remove_labels` steps of the run's stored definition's `on_finish` (templated
+labels are skipped); only if none are found does it fall back to
+`carrier-fixing`.
+
 The step JSON for a deployed Mongo `dependabot-fix` definition (insert
 **before** the `claim` step):
 
