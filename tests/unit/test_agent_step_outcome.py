@@ -133,6 +133,27 @@ async def test_agent_reporting_failure_in_prose_fails_the_step(monkeypatch):
     assert info.value.mapped_result["push_out"].startswith("MCP server github failed")
 
 
+async def test_agent_needing_a_person_fails_the_step_marked_needs_human(monkeypatch):
+    text = "Pushed the code.\nSTEP_STATUS: needs_human: grant the app Workflows write or push ci.yml by hand"
+    with pytest.raises(AgentStepFailed, match="needs a person: grant the app Workflows write") as info:
+        await _execute({"id": "push", "output_key": "push_out"}, {"result": text}, monkeypatch)
+    assert info.value.needs_human is True
+
+
+async def test_plain_failure_is_not_marked_needs_human(monkeypatch):
+    with pytest.raises(AgentStepFailed) as info:
+        await _execute({"id": "push", "output_key": "push_out"}, {"result": MCP_FAILED_PROSE}, monkeypatch)
+    assert info.value.needs_human is False
+
+
+def test_result_protocol_offers_needs_human():
+    assert "STEP_STATUS: needs_human:" in oc.result_protocol(False)
+    assert '"needs_human"' in oc.result_protocol(True)
+    _, status, reason = oc.extract_status({"step_status": "needs_human", "step_error": "grant X"})
+    assert status in oc.NEEDS_HUMAN_STATUSES and "needs a person: grant X" in oc.deterministic_failure(
+        {"id": "s"}, {"result": "x"}, status, reason)
+
+
 async def test_refused_turn_fails_the_step(monkeypatch):
     with pytest.raises(AgentStepFailed, match="refusal"):
         await _execute({"id": "s", "output_key": "o"}, {"result": "I can't help", "stop_reason": "refusal"}, monkeypatch)

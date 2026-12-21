@@ -416,6 +416,15 @@ integration job that reported `head_sha` and addresses a job that depends on
 it (e.g. "review should rerun the tests") is finished, and its text becomes a
 note for those downstream jobs.
 
+A job whose agent reports `needs_human` (a failure only a person can fix: a
+missing permission or credential, a decision that is not the agent's) is not
+retried and does not go to the meta-agent: in every automation mode the step
+ends with `needs_human`, and the agent's reason becomes
+`needs_human_question`. A retry would hit the same wall, and a workaround the
+meta-agent might pick (leave the change out, pin an older version) would hide
+what is needed. A workflow that labels the PR on `needs_human` (e.g.
+`carrier-needs-human`) hands it to a person this way.
+
 #### Validator handback and exhaustion in every mode
 
 The coder ⇄ validator handback is deterministic in all automation modes: a

@@ -175,6 +175,7 @@ class _RunStore:
                 attempt.output = result.output
                 attempt.error = result.error
                 attempt.questions = result.questions
+                attempt.needs_human = result.needs_human
                 attempt.finished_at = datetime.now(timezone.utc)
             await self._write(state.model_dump(mode="json"))
 
@@ -189,7 +190,7 @@ class _RunStore:
             return None
         return AttemptResult(
             status=attempt.status, output=attempt.output, error=attempt.error, questions=attempt.questions,
-            job_id=job_id, attempt=n, child_run_id=attempt.child_run_id,
+            needs_human=attempt.needs_human, job_id=job_id, attempt=n, child_run_id=attempt.child_run_id,
         )
 
     async def _write(self, data: dict[str, Any]) -> None:
@@ -349,7 +350,9 @@ def make_job_runner(
             outcome = JobOutcome(status="failed", error=f"quality gate rejected the output: {exc.reason}", output=exc.mapped_result or None)
         except AgentStepFailed as exc:
             failure_text = limit_text(exc)
-            outcome = JobOutcome(status="failed", error=exc.reason, output=exc.mapped_result or None)
+            outcome = JobOutcome(
+                status="failed", error=exc.reason, output=exc.mapped_result or None, needs_human=exc.needs_human,
+            )
         except asyncio.CancelledError:
             runtime_answered.reset(answered_token)
             outcome = JobOutcome(status="failed", error="cancelled")

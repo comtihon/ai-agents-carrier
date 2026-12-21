@@ -248,6 +248,8 @@ class JobAttempt(BaseModel):
     # The attempt stopped on its runtime's usage limit (UsageLimit.to_dict());
     # such an attempt is not counted against the job's retries.
     usage_limit: dict[str, Any] | None = None
+    # The agent said only a person can fix the failure: it was not retried.
+    needs_human: bool = False
 
 
 class JobNote(BaseModel):
