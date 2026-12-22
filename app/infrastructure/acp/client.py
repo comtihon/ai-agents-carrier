@@ -22,7 +22,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import websockets
+from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 logger = logging.getLogger(__name__)
@@ -130,7 +130,13 @@ class AcpConnection:
             headers["Acp-Connection-Id"] = self.connection_id
             headers["Acp-Last-Seq"] = str(self.received)
         try:
-            ws = await websockets.connect(self.url, additional_headers=headers, max_size=self._max_size, ping_interval=20, ping_timeout=60)
+            ws = await connect(
+                self.url,
+                additional_headers=headers,
+                max_size=self._max_size,
+                ping_interval=20,
+                ping_timeout=60,
+            )
         except InvalidStatus as exc:
             status = exc.response.status_code
             if status in (401, 403, 404):
