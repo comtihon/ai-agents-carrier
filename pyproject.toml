@@ -50,7 +50,7 @@ dependencies = [
   # Embedded V8 for the login script (AUTH_LOGIN_SCRIPT); no node binary needed
   "mini-racer>=0.14.0,<1.0.0",
   # Opt-in error reporting (SENTRY_DSN); app.infrastructure.error_reporting
-  "sentry-sdk[fastapi]>=2.30.0,<3.0.0"
+  "sentry-sdk>=2.30.0,<4.0.0"
 ]
 
 [project.optional-dependencies]

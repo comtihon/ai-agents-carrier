@@ -118,19 +118,21 @@ other, and they may point at different Sentry organisations.
 | `SENTRY_DSN` | — (off) | DSN of the Sentry project carrier reports to. Empty turns error reporting off. Treated as a secret: masked in logs and outputs, never forwarded to agents, readable from Secret Manager via `SECRET_REFS` |
 | `SENTRY_ENVIRONMENT` | `production` | Sentry environment of the events (`staging`, `home`, …) |
 | `SENTRY_RELEASE` | carrier's version | Release the events are tagged with |
-| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sent as performance traces; `0` sends errors only |
+| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sampled as performance traces when there is no upstream sampling decision. `0` disables performance traces even when an upstream service sampled the request |
 
-What leaves the process: events are sent without PII (`send_default_pii`
-off), without request bodies, cookies or query strings, without local
-variables, and with credential headers (`Authorization`, `Cookie`, API key /
-token / signature headers) removed. Every string of an event, breadcrumbs
-included, is passed through the same secret masker as logs and run outputs
-(every secret value carrier knows becomes `****`) and through the
-credential-shape redactor. Only the FastAPI/Starlette and logging
-integrations are enabled; the SDK's auto-enabled ones (HTTP clients, MongoDB,
-LangChain) stay off, so prompts, queries and outbound requests are not
-collected. A DSN that fails to initialise logs a warning and leaves reporting
-off; it never stops carrier from starting.
+The SDK disables collection of user information, request bodies and local
+variables. Error events omit cookies, query strings and credential headers
+such as `Authorization`, `Cookie`, API keys and signatures. With Sentry SDK
+3.x, sampled requests are sent as spans. Carrier also disables cookie and
+query parameter collection for those spans and removes credential headers.
+Carrier scrubs event strings, breadcrumbs, span names and span attributes
+with its credential-shape redactor and the same secret masker used for logs
+and run outputs. Every known secret value becomes `****`.
+If you send spans to a self-hosted Sentry instance, use Sentry 26.4.2 or
+newer. Carrier explicitly enables the FastAPI, Starlette and standard-library
+logging integrations and disables auto-detection of integrations such as
+HTTPX, MongoDB and LangChain. A DSN that fails to initialise logs a warning
+and lets carrier start with reporting off.
 
 ## Docker runtime — private registry auth
 
