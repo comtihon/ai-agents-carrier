@@ -1,0 +1,138 @@
+# API
+
+```
+# Workflows
+GET    /api/v1/workflows                      list workflows
+POST   /api/v1/workflows                      create workflow
+GET    /api/v1/workflows/{id}                 get workflow
+PUT    /api/v1/workflows/{id}                 update workflow
+DELETE /api/v1/workflows/{id}                 delete workflow
+POST   /api/v1/workflows/{id}/duplicate       copy it: body {name?} or {}; new id, enabled false, no pack marker (201)
+GET    /api/v1/step-types                     step types the caller may use: {step_types: [{type, label, integration, trigger, ...}]}
+
+# Runs
+POST   /api/v1/workflows/runs                 start a run
+GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
+GET    /api/v1/workflows/runs/{id}            get run status
+GET    /api/v1/workflows/runs/{id}/trace      get LangSmith / token trace
+POST   /api/v1/workflows/runs/{id}/approve    approve a paused run
+POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
+
+# Agents
+GET    /api/v1/agents                         list registered agents
+POST   /api/v1/agents                         register an agent
+GET    /api/v1/agents/{id}                    get agent definition
+PUT    /api/v1/agents/{id}                    update agent definition
+DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
+GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
+POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
+
+# Scripts (Python script library)
+GET    /api/v1/scripts                        list scripts
+POST   /api/v1/scripts                        create script (409 on name clash; `overwrite: true` to replace)
+GET    /api/v1/scripts/{id}                   get script
+PUT    /api/v1/scripts/{id}                   update script
+DELETE /api/v1/scripts/{id}                   delete script
+
+# Data sources
+GET    /api/v1/datasources                    list data sources
+POST   /api/v1/datasources                    create data source
+GET    /api/v1/datasources/{id}               get data source definition
+PUT    /api/v1/datasources/{id}               update data source definition
+DELETE /api/v1/datasources/{id}               delete data source definition
+GET    /api/v1/events                         list events
+POST   /api/v1/events                         create event (409 on a duplicate name)
+GET    /api/v1/events/{id}                    get event definition
+PUT    /api/v1/events/{id}                    update event definition
+DELETE /api/v1/events/{id}                    delete event definition
+ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
+
+# Data-source deletion approvals
+GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
+GET    /api/v1/approvals/pending/count        badge count for the dock rail
+GET    /api/v1/approvals/history              past decisions on one workflow+source+operation, plus the streak
+GET    /api/v1/approvals/{id}                 one case
+POST   /api/v1/approvals/{id}/decide          approve or reject; resumes the run waiting on it
+POST   /api/v1/approvals/{id}/veto            cancel an autonomous decision inside its veto window
+POST   /api/v1/datasources/try-operation      dry-run one operation; a destructive one previews and refuses
+                                              until the retry carries confirm_destructive
+
+# Agent callbacks (called by running agent containers)
+POST   /api/v1/runs/{id}/agent/output         deliver result, resume run
+POST   /api/v1/runs/{id}/agent/progress       send progress / token update
+POST   /api/v1/runs/{id}/agent/question       ask a clarifying question
+GET    /api/v1/runs/{id}/agent/input          long-poll for answer to question
+POST   /api/v1/runs/{id}/agent/reply          submit answer (from UI)
+
+# Config
+GET    /api/v1/llm/config/keys                list forwardable credential key names
+GET    /api/v1/llm/providers                  list configured LLM providers
+
+# Triggers
+POST   /api/v1/webhooks/{workflow-id}         HTTP webhook trigger
+POST   /api/v1/sentry/webhook             Sentry integration webhook (Sentry-Hook-Signature HMAC)
+POST   /api/v1/integrations/github/events GitHub App webhook (X-Hub-Signature-256 HMAC, deduped by X-GitHub-Delivery)
+GET    /api/v1/integrations/github/setup  GitHub App setup URL: GitHub's redirect after an install (signed state)
+GET    /api/v1/integrations/github/manifest/callback  GitHub's redirect after "Create GitHub App" (KMS-sealed single-use state)
+
+# Integrations
+GET    /api/v1/integrations/mcp/access-presets  MCP servers, their allowed_tools ceiling, access-level presets and the GitHub App's permission names (any user; no secrets)
+GET    /api/v1/integrations/sentry            effective Sentry settings, their source and status (super admin; no secret values)
+PUT    /api/v1/integrations/sentry            store a UI override, used instead of the deployment's (super admin)
+DELETE /api/v1/integrations/sentry            remove the override: the deployment's settings apply again (super admin)
+GET    /api/v1/integrations/github            effective GitHub App settings, source and status (super admin; no secret values)
+PUT    /api/v1/integrations/github            store a UI override (super admin)
+DELETE /api/v1/integrations/github            remove the override (super admin)
+POST   /api/v1/integrations/github/test       connection test: GET /app with the App JWT, list installations (super admin)
+GET    /api/v1/integrations/github/install-url  GitHub's install page with a signed single-use state (super admin)
+POST   /api/v1/integrations/github/manifest   "Create GitHub App": the App manifest and GitHub's page to POST it to (super admin)
+GET    /api/v1/integrations/github/installations             connected installations (super admin)
+POST   /api/v1/integrations/github/installations/{id}/refresh  re-read one from GitHub (super admin)
+DELETE /api/v1/integrations/github/installations/{id}        stop acting on one (super admin)
+GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards (super admin)
+PUT    /api/v1/integrations/github/policy     store them (super admin)
+GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
+GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
+GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
+PUT    /api/v1/integrations/gbrain/teams/{id} store a team's UI override (super admin)
+DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS entry, else the global brain, applies (super admin)
+PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
+DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
+POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
+GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
+POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
+
+# Definition repositories (super admin; see definition-repos.md)
+GET    /api/v1/definition-repos               list, with sync status (no secrets)
+POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
+GET    /api/v1/definition-repos/{id}          one, with status and pre-authorised runners
+PUT    /api/v1/definition-repos/{id}          change settings; secrets left out are kept
+DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are deleted (runners revoked) or detached
+POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
+POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
+POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
+
+# Approval callbacks (no auth)
+POST   /api/v1/callbacks/{run-id}/approve
+POST   /api/v1/callbacks/{run-id}/reject
+
+# Caller
+GET    /api/v1/me                             {sub, name, is_admin, is_super_admin, auth_enabled,
+                                               team: {id, name, role} | null}
+
+# Teams and users (see "Teams" below for who may call what)
+GET    /api/v1/teams                          super admin: all; others: own team or []
+POST   /api/v1/teams                          {name}                      super admin
+PUT    /api/v1/teams/{id}                     {name}                      super admin
+DELETE /api/v1/teams/{id}                     409 while resources are shared with it
+PUT    /api/v1/teams/{id}/members/{sub}       optional {role: member|admin}
+DELETE /api/v1/teams/{id}/members/{sub}
+GET    /api/v1/users                          super admin: all; team admin: own team + users in no team
+
+# Grants on datasources, agents, workflows (owner, team admin of its team, or super admin)
+GET    /api/v1/{datasources|agents|workflows}/{id}/grants
+GET    /api/v1/{datasources|agents|workflows}/{id}/grants/candidates   {users: [...], workflows: [...]}
+POST   /api/v1/{datasources|agents|workflows}/{id}/grants   {grantee_type: user|workflow, grantee_id, access: read|read_write}
+DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
+```

@@ -2,7 +2,7 @@
 
 > **Historical.** This is the build specification the backend was started from;
 > it used to be the body of `AGENTS.md`. The working rules for agents now live
-> in [`../AGENTS.md`](../AGENTS.md). Parts of this spec no longer match the
+> in [`AGENTS.md`](https://github.com/comtihon/ai-agents-carrier/blob/main/AGENTS.md). Parts of this spec no longer match the
 > code, and the code wins:
 >
 > - The Helm chart is in `helm/`, not `.helm/`; workflow definitions live in

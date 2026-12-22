@@ -1,0 +1,51 @@
+site_name: AI Agents Carrier
+site_description: Workflow orchestration backend that puts AI coding agents to work on your engineering events.
+repo_url: https://github.com/comtihon/ai-agents-carrier
+edit_uri: edit/main/docs/
+docs_dir: docs
+
+theme:
+  name: material
+  logo: images/carrier-logo.png
+  favicon: images/favicon.png
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+  - pymdownx.highlight
+
+nav:
+  - Overview: index.md
+  - Getting started: getting-started.md
+  - Configuration: configuration.md
+  - Building workflows:
+      - Workflows: workflows.md
+      - Node reference: nodes.md
+      - Example workflows: examples.md
+      - Agents: agents.md
+      - ACP agents and runners: acp-agents.md
+      - Runtime pools: agent-pools.md
+      - Data sources: data-sources.md
+      - Events: events.md
+  - Integrations:
+      - MCP integrations: mcp-integrations.md
+      - Sentry: sentry.md
+      - Set up GitHub (step by step): github-setup.md
+      - GitHub: github.md
+      - Shared memory (gbrain): gbrain.md
+      - Integration workflow packs: integration-packs.md
+      - Definition repositories: definition-repos.md
+      - Add-ons: add-ons.md
+  - Access control: access-control.md
+  - Deployment (Helm): deployment.md
+  - API reference: api.md
+  - Architecture (historical): architecture.md

@@ -1,0 +1,1088 @@
+# Node reference
+
+Every step type the engine supports, grouped by what it is for. For how steps
+connect, how templates work and how failures propagate, read
+[Workflows](workflows.md) first.
+
+The fields every step shares (`id`, `type`, `name`, `description`, `when`,
+`next`, `routes`, `output_key`, `max_loops`) are described in
+[Common step fields](workflows.md#common-step-fields) and are not repeated in
+the tables below. "Templated" means `{key}` placeholders are filled from state.
+
+| Group | Types |
+|---|---|
+| [Triggers](#triggers) | `cron`, `http`, `pubsub`, `sentry_trigger` |
+| [AI and agents](#ai-and-agents) | `llm`, `langgraph-agent`, `claude-agent`, `dynamic`, `execute` |
+| [Tools and integrations](#tools-and-integrations) | `mcp`, `http_call`, `slack`, `sentry`, `pubsub_publish`, `gbrain_*` |
+| [Data](#data) | `data_source`, `combined_datasource`, `python`, `data`, `storage` |
+| [Control flow](#control-flow) | `switch`, `parallel`, `join`, `proceed_or`, `workflow` |
+| [Human in the loop](#human-in-the-loop) | `human_approval`, `ask_context` |
+| [Removed](#removed-types) | `llm_structured` |
+
+The editor in carrier-bridge shows these as: Cron Trigger, HTTP Trigger,
+Pub/Sub Trigger, Sentry Issue, LLM, Agent, Execute, MCP Tool, HTTP Call, Slack,
+Sentry Action, Python, Data, Combined Datasource, Storage, Switch, Parallel,
+Join (And), Proceed (Or), Sub-Workflow, Approval and Ask Context.
+
+---
+
+## Triggers
+
+A trigger step is the first step of a workflow. When its event happens, carrier
+starts a run and puts the event into state. When the run reaches the trigger
+step, the step copies that into `output_key`. A run started by hand passes
+through with an empty payload, so the workflow stays testable from the UI.
+
+`http`, `pubsub` and `sentry_trigger` also set `request` to the JSON of the
+payload when the run has no request of its own.
+
+### `cron` — scheduled trigger {#cron}
+
+Starts a run on a schedule.
+
+```yaml
+- id: trigger
+  type: cron
+  schedule: "0 9 * * 1-5"          # 09:00 on weekdays
+  timezone: Europe/Berlin
+  request_template: "Daily digest for {date}"
+  misfire: skip                    # skip (default) | catch_up_once
+  max_pending: 1
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `schedule` | yes | — | 5-field cron expression. A step without one is not registered. |
+| `timezone` | no | `UTC` | IANA zone the expression is read in. An unknown zone falls back to UTC with a warning. |
+| `request_template` | no | `Scheduled run of <workflow id>` | The run's `request`. Only `{now}` (ISO timestamp) and `{date}` (`YYYY-MM-DD`) are replaced. |
+| `misfire` | no | `skip` | A fire more than `misfire_grace_s` late: `skip` drops it, `catch_up_once` runs it once. |
+| `misfire_grace_s` | no | `CRON_MISFIRE_GRACE_S` | How late a fire may start and still count as on time. |
+| `max_pending` | no | `1` | Skip a fire while this many runs started by this step are still running or waiting; `0` = no limit. |
+| `output_key` | no | `trigger_info` | Where the trigger metadata goes. |
+
+**Writes:** `{triggered_at, type: "cron"}` under `output_key`.
+
+The schedule is stored in MongoDB (`schedules`) and shared by every carrier
+replica: each fire starts exactly one run, whichever replicas are up. Saving
+the workflow reschedules it, disabling it stops the fires, and switching it
+back on starts from the next fire time (no catch-up of the time it was off).
+Fires missed while carrier was down collapse into the latest one. Each run
+carries `trigger_message_id` `cron:<workflow>:<step>:<fire time>` and
+`trigger_info.scheduled_at`; a fire re-run after a replica died mid-fire starts
+no second run.
+
+**Gotchas:** name the time zone for any "09:00 local" schedule; a fixed UTC hour
+is an hour off for half the year where DST applies.
+
+### `http` — webhook trigger {#http}
+
+Starts a run when something posts to `POST /api/v1/webhooks/{workflow_id}`.
+
+```yaml
+- id: trigger
+  type: http
+  auth_mode: hmac                     # hmac | bearer | any
+  signature_header: X-Hub-Signature-256
+  output_key: webhook
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `auth_mode` | no | `hmac` | `hmac`: HMAC-SHA256 of the raw body. `bearer`: `Authorization: Bearer <token>`. `any`: either. |
+| `webhook_secret` | for `hmac` | `WEBHOOK_SECRET` | HMAC key for this workflow. |
+| `signature_header` | no | `X-Webhook-Signature` | Header that carries the signature, as bare hex or `sha256=<hex>`. |
+| `bearer_token` | for `bearer` | — | Token the caller must send. |
+| `output_key` | no | `trigger_payload` | Where the request body goes. |
+
+**Writes:** the parsed JSON body under `output_key`. A body that is not JSON
+arrives as `{"raw": "<text>"}`. A top-level `request` field in the body becomes
+the run's `request`; otherwise the whole body, as JSON, does.
+
+**Gotchas:** the endpoint answers `503` when the configured mode has no secret
+or token, and `403` on a bad signature. It checks that the workflow is enabled
+only after authentication. `webhook_secret` and `bearer_token` are stored in
+the workflow definition in plain text; prefer the global `WEBHOOK_SECRET` when
+one secret is enough. Only the first `http` step of a workflow is read.
+
+### `pubsub` — Google Cloud Pub/Sub trigger {#pubsub}
+
+Starts a run for each message on a Pub/Sub topic.
+
+```yaml
+- id: trigger
+  type: pubsub
+  topic: orders                       # short name, or projects/<p>/topics/orders
+  output_key: event                   # downstream steps template {event.order_id}
+  schema:                             # optional; non-matching events never start a run
+    type: object
+    required: [order_id]
+    properties:
+      order_id: { type: string }
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `topic` | yes, unless `event` gives it | — | Topic short name (resolved against `project_id` or `PUBSUB_PROJECT_ID`) or full path. |
+| `event` | no | — | Id of a pre-configured [event](events.md) that supplies topic, schema and subscription. Step fields override it. `datasource` is the older spelling and still works. |
+| `subscription` | no | created on first use | An existing subscription to pull from. |
+| `schema` | no | — | JSON Schema. Messages that do not match start no run. |
+| `project_id` | no | `PUBSUB_PROJECT_ID` | Project for a short topic name. |
+| `ack_deadline_seconds` | no | `PUBSUB_ACK_DEADLINE_SECONDS` | Ack deadline of a subscription carrier creates. |
+| `max_messages` | no | `PUBSUB_MAX_MESSAGES` | Flow control for the pull. |
+| `request_template` | no | the message body as JSON | The run's `request`. Only `{now}` and `{date}` are replaced. |
+| `output_key` | no | `trigger_payload` | Where the decoded message body goes. |
+
+**Writes:** the decoded body under `output_key`, and `trigger_info` with topic,
+subscription, message id, publish time, attributes, `triggered_at` and
+`step_id`.
+
+**Subscriptions.** When `subscription` is left out, the backend creates one
+(`{PUBSUB_SUBSCRIPTION_PREFIX}{workflow-id}-{step-id}`) on first use and saves it
+back into the events — as an update to the event the step named, or as a new
+`pubsub-<topic>` event — so the next workflow can reuse it.
+
+**Several workflows on one topic.** Every workflow that triggers on a topic gets
+every event:
+
+- Steps without a `subscription` each get their own, which is Pub/Sub's own fan-out.
+- Steps that name the same subscription (typically by sharing an event) share
+  one streaming pull, and one message starts a run for each of them. Each
+  step's own `schema` still applies.
+- Backend replicas compete on purpose: an event starts one run cluster-wide,
+  not one per pod.
+
+**When a trigger goes away.** Saving a workflow syncs its registrations, so
+deleting a `pubsub` node (or the whole workflow) stops the pull. Once a
+subscription has no trigger step left anywhere, the backend deletes it — but
+only if it created it. Set `PUBSUB_DELETE_ORPHANED_SUBSCRIPTIONS=false` to keep
+them. Shutdown never deletes anything.
+
+**Gotchas:** requires `PUBSUB_ENABLED=true` and `PUBSUB_PROJECT_ID`; the service
+account needs `roles/pubsub.subscriber`, plus `roles/pubsub.editor` if carrier
+creates subscriptions. Messages that fail schema validation are acked and
+dropped; set `PUBSUB_DROP_INVALID_MESSAGES=false` to nack them instead. The
+message is acked once the run is saved, not when it finishes; a redelivered
+message that already started a run of this workflow starts no second one.
+
+### `sentry_trigger` — Sentry issue trigger {#sentry_trigger}
+
+Starts a run when Sentry reports a matching issue. Fields, deduplication and
+the shape of `{sentry_issue}` are documented in
+[Sentry: `sentry_trigger`](sentry.md#sentry_trigger-sentry-issue-trigger).
+
+```yaml
+- id: trigger
+  type: sentry_trigger
+  actions: [created]
+  projects: [backend]
+  levels: [error, fatal]
+```
+
+**Writes:** the normalized issue under `output_key` (default `sentry_issue`),
+and the delivery metadata under `trigger_info`.
+
+---
+
+## AI and agents
+
+### `llm` — one LLM call {#llm}
+
+One prompt, one answer, no tools. Use it to plan, classify, summarise or write
+text between other steps.
+
+```yaml
+- id: plan
+  type: llm
+  system_prompt: "You are a planning assistant. Answer with a numbered plan."
+  user_template: "Ticket {ticket.key}: {ticket.summary}\n\n{ticket.description}"
+  model: claude-sonnet-4-5          # optional override
+  output_key: plan
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `system_prompt` | no | `""` | System message. Not templated. |
+| `user_template` | no | `{request}` | User message. Templated. |
+| `llm_provider` | no | backend default | Provider override (a configured LLM integration). |
+| `model` | no | backend default | Model override. |
+| `stream` | no | — | State key holding a `data_source` result to read. |
+| `stream_mode` | no | `sample` | `sample`: add the record count and the first few records to the prompt. `map_reduce`: run the prompt per chunk of records, then once over the answers. |
+| `sample_records` | no | `5` | Records shown in `sample` mode. |
+| `chunk_items`, `chunk_bytes`, `max_chunks` | no | `STREAM_CHUNK_ITEMS`, `STREAM_CHUNK_BYTES`, `STREAM_MAX_CHUNKS` | Chunking in `map_reduce` mode. |
+| `chunk_template` | no | built-in | Per-chunk prompt; gets `{chunk}`, `{chunk_index}`, `{total_items}` and state. |
+| `reduce_template` | no | built-in | Combining prompt; gets `{parts}`, `{total_items}` and state. |
+| `output_key` | no | step id | Where the answer goes. |
+
+**Writes:** the model's text under `output_key`.
+
+**Failure:** an error is stored as `{"error": "..."}` under `output_key` and the
+run continues.
+
+**Gotchas:** the answer is a string, even if you ask for JSON. Parse it in a
+`python` step, or use an agent step with `output_mapping` when you need fields.
+`map_reduce` costs one call per chunk plus one, and the combining pass sees the
+answers, not the records. Reducing the data in a `python` step first is cheaper
+and exact.
+
+### `langgraph-agent` / `claude-agent` — agent step {#agent}
+
+Runs a registered agent on a task and waits for its result. The agent can use
+tools (MCP servers, data sources, GitHub, gbrain) and can run for a long time;
+the run is suspended (`waiting_agent`) and checkpointed while it works. The two
+type names behave the same. Agents, runtimes, runners and pools are described
+in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
+
+```yaml
+- id: fix
+  type: claude-agent
+  agent_id: bugfixer                 # must exist in /api/v1/agents
+  input_mapping:                     # state key -> key the agent sees
+    request: task
+    sentry_issue: issue
+  output_mapping:                    # key the agent returns -> state key
+    pr_url: pr_url
+    summary: fix_summary
+  success_criteria: "A pull request URL is returned and the fix has a test."
+  github_repositories: [acme/backend]
+  runtime: {kind: docker}
+  routes:
+    - {when: pr_url, next: link}
+    - {next: notify_failure}
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `agent_id` | yes | — | The agent definition to run. Agents granted to the workflow count. |
+| `input_mapping` | no | whole state | `{state_key: agent_key}`. Only the listed keys are sent, renamed. |
+| `output_mapping` | no | — | `{agent_key: state_key}`. Lifts fields from the agent's result into state. Also tells the agent which fields it must return. |
+| `output_key` | no | — | Where the agent's `result` goes when there is no `output_mapping`. |
+| `runtime` | no | agent's default | Where this use of the agent runs: `{kind: default \| local \| docker \| k8s}`, `{kind: runner, runner_id, acp_agent}` or `{kind: pool, pool_id}`. |
+| `runtime_override` | no | — | Older form of `runtime`: `local`, `docker` or `k8s`. |
+| `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
+| `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
+| `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
+| `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
+| `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
+| `model`, `reasoning_effort`, `acp_config_options` | no | agent's | ACP agents only: session options for this step (see below). Templated; a value that renders empty is dropped. |
+| `success_criteria` | no | — | A mapping checked without an LLM (`required`, `equals`, `matches`, optional `llm` text for the meta-LLM), or plain text for the meta-LLM only. See *Step outcome*. |
+| `fail_criteria` | no | — | Text for the meta-LLM quality gate. |
+| `brain_write_prefixes` | no | — | A list, or one placeholder such as `"{item.slug_prefixes}"`: narrows this visit's gbrain grant to those prefixes. |
+| `ignore_errors` | no | `false` | On failure store `{error, ok: false}` under `output_key` (or the step id) and continue. |
+| `on_start_publish` | no | — | A Pub/Sub message (same fields as [`pubsub_publish`](#pubsub_publish)) sent when the agent actually starts, after any concurrency queue. A failed publish is logged, not fatal. |
+| `image` / `image_override` | no | agent's image | Container image, `docker` runtime only. |
+| `health_timeout` | no | agent's | Seconds to wait for a spawned agent to become healthy (`local`, `docker`). |
+| `pvc_mount_point`, `pvc_name`, `pvc_ttl` | no | —, `pvc-<run id>`, `1h` | Mount a run-scoped volume (k8s). |
+| `slack_notifications`, `slack_channel`, `slack_payload` | no | — | Slack add-on on the step: post the agent's questions to Slack and read answers from the thread. |
+| `routes` | no | — | Up to any number of routes, evaluated after `output_mapping` is merged. |
+
+**What the agent receives.** One user message built from the mapped input: the
+value of `request`, `task` or `prompt` first, then every other key as a
+`## key` section, unless `user_template` is set: then the rendered template is
+the whole task. The agent's own system prompt comes from its definition;
+`system_prompt` is not read on agent steps.
+
+**Model and reasoning effort per step (ACP agents).** An ACP agent's session
+options can be chosen per step without touching the agent's default:
+
+```yaml
+- id: model
+  type: claude-agent
+  agent_id: box-codex              # an ACP agent (codex-acp on a runner)
+  model: gpt-6-sol                 # session/set_config_option model
+  reasoning_effort: "{mode[effort]}"   # rendered from state
+  acp_config_options:              # any other configId the adapter offers
+    fast-mode: "off"
+```
+
+They are laid over the agent's `agent_input.acp_config_options` (the step wins
+per configId) and set with `session/set_config_option` before the first prompt,
+and again when a parked session is reloaded. The ids are the adapter's: codex-acp
+offers `model`, `reasoning_effort`, `mode`, `collaboration_mode` and
+`fast-mode`, and lists the accepted values in the `configOptions` of its
+`session/new` reply. An adapter that refuses an option, or setting these on an
+agent that is not ACP, fails the step before any prompt.
+
+**Writes:**
+
+- With `output_mapping`: each mapped field under its state key. If the agent
+  returned none of the fields, the step fails ("returned unstructured output").
+- Else with `output_key`: the agent's `result` under `output_key`.
+- Else: every key the agent returned, merged into state.
+
+Plus bookkeeping the UI reads: token usage, progress, the meta-LLM verdict
+(`_meta_llm_result`) and the workspace report.
+
+**Step outcome.** Carrier decides whether the step succeeded without an LLM
+first. The step **fails** when:
+
+- the agent could not be spawned, its runner stayed offline, the ACP turn
+  errored, was cancelled, ran out of quota, or ended with stop reason
+  `refusal`, `max_tokens` or `max_turn_requests`;
+- the agent produced no output (an empty reply or `(no output)`);
+- the agent reported failure itself: every agent step's system prompt ends with
+  a *Step result* protocol, and the agent finishes with `STEP_STATUS: ok` or
+  `STEP_STATUS: failed: <reason>` (with `output_mapping`: `step_status` and
+  `step_error` in its JSON). The line is stripped from the stored result.
+  When only a person can fix what stopped it (a permission or credential it
+  lacks, such as a token without a scope the change needs, or a
+  decision that is not the agent's), the agent reports
+  `STEP_STATUS: needs_human: <what the person must do>` (`step_status:
+  needs_human`; `blocked` counts the same). The step still fails; in a dynamic
+  workflow it ends the run as `needs_human` (see [Workflows](workflows.md));
+- a field `output_mapping` asks for is missing (all are required;
+  `success_criteria.required` replaces that list when given);
+- `success_criteria` given as a mapping does not hold:
+
+```yaml
+  success_criteria:
+    required: [pr_url, summary]      # present and non-empty
+    equals: {state: open}            # strings compare case-insensitively
+    matches: {pr_url: "/pull/\\d+$"}  # regex searched in the value's text
+    llm: "a PR that fixes the bug"   # optional, given to the meta-LLM only
+```
+
+Keys name fields of the agent's output; `result` is the reply text of an agent
+without structured output. Unknown keys or a bad regex fail the workflow at
+load.
+
+**Quality gate.** Then, when the workflow has `use_meta_llm: true` and a
+provider is configured (`META_LLM_PROVIDER` / `META_LLM_MODEL`), a small LLM
+checks the result against the task and your criteria text. Without a provider
+it passes everything, so the outcome rests on the checks above. A rejection
+fails the step and shows the reason next to what the agent produced. If the
+gate itself errors, the result passes.
+
+**Questions.** An agent that cannot continue asks a question. The run pauses
+(`waiting_approval`, step `waiting_clarification`); the answer is sent to the
+agent, which runs again with it.
+
+**Failure:** any of the above fails the step and the run: later steps are
+skipped, and a run whose last step failed ends `failed`. `ignore_errors: true`
+turns them into `{"error": "...", "ok": false}` under `output_key` (the step id
+when unset) and the run goes on; the step is still marked `failed` and the run
+ends `completed` with `outcome: completed_with_errors` (see
+[Run status and outcome](workflows.md#run-status-and-outcome)). Cancelling the
+run still stops it.
+
+**Gotchas:** there is no wall-clock limit on an agent step. Agent steps are not
+counted by the loop guard. When `output_mapping` is set, `output_key` is not
+written; use one or the other. A loop back to the same agent step passes the
+previous attempt as `previous_task`.
+
+### `dynamic` — a team of agents planned by a meta-agent {#dynamic}
+
+Runs a DAG of jobs, each one agent doing one part of the work. A meta-agent
+plans the jobs from the request, picks an agent from the pool for each, and
+reacts when a job asks a question, fails, or a validator asks for changes. Use
+it when the work does not have a fixed shape.
+
+```yaml
+- id: build
+  type: dynamic
+  request_template: "Implement {ticket.key}: {ticket.summary}"
+  automation: plan                     # ask | plan | auto | bypass
+  agent_pool:
+    - {agent_id: planner, categories: [planning]}
+    - {agent_id: engineer, max_instances: 3, categories: [execution, integration]}
+    - {agent_id: reviewer, categories: [validation]}
+  jobs:
+    validation: {min: 1, max: 2}
+  repo:
+    url: https://github.com/acme/backend
+    base_branch: main
+    verify: ["make test"]
+  limits: {max_total_jobs: 20, max_parallel: 3}
+  output_key: build_result
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). |
+| `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
+| `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
+| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`). When set, the meta-agent does not plan; it only reacts to events. |
+| `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
+| `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
+| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4). |
+| `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
+| `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
+| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
+| `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
+| `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
+| `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
+| `output_key` | no | step id | Where the result goes. |
+
+**Writes:** `{status, summary, error, jobs}` under `output_key`, where `jobs`
+maps each job id to its category, agent, status and output. Decisions a person
+made are appended to `approval_history`.
+
+**Pausing:** a decision that needs a person pauses the run at the step
+(`waiting_approval`) with Approve / Reject; jobs already running keep running.
+With the Slack add-on fields on the step (`slack_notifications`,
+`slack_channel`, `slack_payload`), open decisions are also posted to Slack.
+Rejecting a decision is an instruction to the meta-agent, not the end of the
+run.
+
+**Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+A job attempt that hits its runtime's usage limit fails the step when the
+workflow has `fail_on_quota: true` (the default). Otherwise it is not a
+failure: the job waits for the quota and runs again, without using a retry or
+asking the meta-agent ([usage limits](workflows.md#usage-limits-and-credits-fail_on_quota)).
+
+**Gotchas:** each job attempt runs as a child run, through the same code as an
+agent step, so runtimes, add-ons and the quality gate apply. The step is
+validated on save: an empty pool, a job slot no pool agent may fill, or an
+inconsistent `plan` is refused.
+
+### `execute` — run a coding task in OpenHands {#execute}
+
+Sends instructions to an OpenHands instance working on a repository. Needs
+OpenHands configured on the backend.
+
+```yaml
+- id: implement
+  type: execute
+  when: approved
+  repo_template: "{repo}"
+  branch_template: "fix/{ticket.key}"
+  instructions_template: "Implement {ticket.key} per the plan:\n{plan}"
+  output_key: implementation
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `repo_template` | no | `{repo}` | Repository. Templated. |
+| `instructions_template` | no | `{plan}` | Task. Templated. |
+| `branch_template` | no | — | Branch. Templated. |
+| `conversation_id` | no | — | Name to share one OpenHands conversation across several `execute` steps. |
+| `stop_on_failure` | no | `false` | `true`: an error fails the run at once. |
+| `output_key` | no | `<id>_result` | Where the result goes. |
+
+**Writes:** the OpenHands result under `output_key`. The conversation id is kept
+so a restarted run resumes the same conversation.
+
+**Failure:** by default the error is stored under `output_key` and the step
+marks itself failed, so the run stops at the next step. Without OpenHands
+configured, the step writes `"OpenHands not configured"` and the run goes on.
+
+---
+
+## Tools and integrations
+
+### `mcp` — call one MCP tool {#mcp}
+
+Calls a tool of a configured MCP integration directly, without an LLM.
+
+```yaml
+- id: fetch_issue
+  type: mcp
+  tool: jira_get_issue
+  tool_input:
+    issue_key: "{ticket_key}"
+  output_key: issue_text
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `tool` | yes | — | Tool name, as exposed by the MCP integrations (see [MCP integrations](mcp-integrations.md)). |
+| `tool_input` | no | `{}` | Arguments. Each value is rendered as a string template. |
+| `output_key` | no | — | Where the tool's text output goes. |
+
+**Writes:** the tool's output as text under `output_key`. Text attachments are
+decoded; binary ones become a placeholder. The text is cut at 4,000 characters.
+
+**Failure:** an unknown tool or a tool error is stored (under `output_key`, else
+`error`) and the run stops at the next step.
+
+**Gotchas:** every argument is sent as a string; a placeholder for a missing key
+sends an empty string (logged as a warning). For structured or long output, use
+an agent step or a `data_source`.
+
+### `http_call` — outbound HTTP request {#http_call}
+
+```yaml
+- id: create_ticket
+  type: http_call
+  url: "https://api.example.com/issues"
+  method: POST
+  headers:
+    X-Request-Source: carrier
+  body:
+    title: "{summary}"
+    labels: "{labels}"            # a whole-placeholder list is sent as a list
+  output_key: ticket
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `url` | yes | — | Templated. |
+| `method` | no | `GET` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. |
+| `headers` | no | `{}` | Values templated. |
+| `body` | no | — | JSON body, templated deeply. Not sent for `GET`, `DELETE`, `HEAD`. |
+| `auth` | no | — | `service_identity`: add the service's own OAuth2 bearer token. Only sent to hosts allowed for it. |
+| `auth_identity` | no | default identity | Which configured service identity to use. |
+| `ignore_http_errors` | no | `false` | `true`: keep a 4xx/5xx response instead of failing. |
+| `output_key` | no | step id | Where the response goes. |
+
+**Writes:** `{status, body}` under `output_key`; `body` is the response text with
+secrets redacted.
+
+**Failure:** an HTTP status of 400 or more fails the run, unless
+`ignore_http_errors` is set. A blocked target (metadata server, private
+address not in `EGRESS_ALLOWED_INTERNAL_HOSTS`) fails the run. Other errors
+(connection refused, timeout) are stored as `{"error": "..."}` and the run goes
+on.
+
+**Gotchas:** the timeout is 60 seconds. Explicit `headers` win over the
+injected service token. Do not put tokens in a workflow definition; use a
+[data source](data-sources.md) for authenticated APIs.
+
+### `slack` — post to or read from a chat provider {#slack}
+
+One step type for every chat provider: `provider` names an implementation
+registered in `app.infrastructure.messaging` (`slack` today).
+
+```yaml
+- id: read_commands
+  type: slack
+  action: history
+  channel: "C0123456789"
+  oldest: "{window_start_ts}"
+  limit: 200
+  output_key: slack_messages
+  ignore_errors: true
+
+- id: confirm
+  type: slack
+  action: reply
+  channel: "C0123456789"
+  items: overrides.confirmations   # state path to a list of {thread_id, text}
+  skip_if_replied: true
+  output_key: confirmed
+
+- id: warn_owner
+  type: slack
+  action: dm
+  user_id: "{owner_slack_id}"
+  text: "{board_warning}"
+  output_key: dm
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `action` | no | `post` | `post`, `reply`, `history`, `thread`, `dm` or `delete`. |
+| `provider` | no | `slack` | Messaging provider. |
+| `channel` | all but `dm` | — | Channel id. Templated. |
+| `text` | `post`, `reply`, `dm` | — | Message body. Templated. |
+| `thread_id` | `reply`, `thread` | — | Root message id (Slack `ts`). Templated. |
+| `user_id` | `dm` | — | Recipient; the DM channel is opened for you. |
+| `message_id` | `delete` | — | Message to delete. |
+| `oldest`, `limit` | no | — | `history` window. |
+| `items` | no | — | `reply` only: a state path (not a template) to a list of `{thread_id, text}`, posted in one step. |
+| `skip_if_replied` | no | `false` | `reply` only: read the thread first and skip a reply whose text is already there. |
+| `unfurl` | no | `false` | Show link and media previews. |
+| `ignore_errors` | no | `false` | Store the error (or `[]` for `history`/`thread`) and continue. |
+| `output_key` | no | step id | Where the result goes. |
+
+**Writes:** `post`, `dm`, `delete`: `{message_id, channel}` (plus `user_id` or
+`deleted`). A batch `reply`: `{posted, skipped, posted_count, skipped_count}`.
+`history` / `thread`: a list of `{id, channel, text, author, thread_id}`, with
+Slack's own `ts` / `user` / `thread_ts` names added.
+
+**Failure:** an error is stored and the run stops at the next step, unless
+`ignore_errors` is set.
+
+**Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
+credential never lives in a workflow, and errors are scrubbed of it.
+
+### `sentry` — one operation on one Sentry issue {#sentry}
+
+Reads or updates a Sentry issue with the integration's credentials:
+`get_issue`, `get_latest_event`, `update_status`, `assign`, `comment` or
+`link_pr`. Fields and output are documented in
+[Sentry: `sentry`](sentry.md#sentry-one-operation-on-one-sentry-issue).
+
+```yaml
+- id: link
+  type: sentry
+  operation: link_pr
+  pr_url: "{pr_url}"
+  status: resolvedInNextRelease
+```
+
+**Writes:** `{ok, operation, issue_id, result}` under `output_key` (default the
+step id). **Failure:** a Sentry error fails the run unless `ignore_errors` is
+set. An unknown `operation` makes the workflow fail to load.
+
+### `pubsub_publish` — publish a Pub/Sub message {#pubsub_publish}
+
+```yaml
+- id: notify
+  type: pubsub_publish
+  topic: "service.builds.finished"
+  data:
+    repo: "{repo}"
+    status: "{result.status}"
+  attributes:
+    source: carrier
+  output_key: published
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `topic` | yes | — | Short name (resolved against `project_id` / `PUBSUB_PROJECT_ID`) or `projects/<p>/topics/<t>`. Templated. |
+| `project_id` | no | `PUBSUB_PROJECT_ID` | Project for a short name. |
+| `data` | no | — | A dict or list (JSON-encoded) or a string. Templated. |
+| `attributes` | no | `{}` | String attributes. Templated. |
+| `timeout_seconds` | no | `30` | Publish timeout. |
+| `ignore_errors` | no | `false` | Store the error and continue. |
+| `output_key` | no | step id | Where the result goes. |
+
+**Writes:** `{message_id, topic}`.
+
+**Failure:** the error is stored and the run stops at the next step, unless
+`ignore_errors` is set.
+
+**Gotchas:** publishing is closed by default. The resolved topic must match a
+glob in `PUBSUB_PUBLISH_ALLOWED_TOPICS` (full path or short name); an empty
+setting fails every publish. The service account needs
+`roles/pubsub.publisher`.
+
+---
+
+### `gbrain_*` — gbrain maintenance (integration steps) {#gbrain}
+
+`gbrain_events` (trigger), `gbrain_maintenance`, `gbrain_call` and
+`gbrain_next_item` drive a gbrain brain running with carrier as its executor.
+They are offered (`GET /api/v1/step-types`) only while the workflow's team has
+an active gbrain brain and only to integration admins. Fields and behaviour:
+[gbrain executor mode](gbrain.md#executor-mode-carrier-runs-gbrains-maintenance).
+
+## Data
+
+### `data_source` — call one data source operation {#data_source}
+
+Invokes an operation of a registered [data source](data-sources.md). The
+operations it depends on run first, so the step passes only the operation's own
+params.
+
+```yaml
+- id: fetch_repos
+  type: data_source
+  source: github
+  operation: list_repos
+  params:
+    owner: "{repo_owner}"
+  limit: 500
+  output_key: repos
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `source` | yes | — | Data source id. Sources granted to the workflow count. |
+| `operation` | yes | — | Operation name. |
+| `params` | no | `{}` | Operation inputs. Templated deeply. |
+| `limit` | no | all | Cap on records. Unset walks every page. |
+| `result_mode` | no | `auto` | `auto`: leave a stream reference in state. `ram`: load the records into state; fails past `STREAM_READ_ALL_MAX_BYTES`. |
+| `output_key` | no | step id | Where the result goes. |
+
+**Writes:** a reference to the result stream (record count, size, a preview),
+not the records. Read the records with:
+
+- a `python` step with `stream: <key>` — `records()` iterates them one at a time;
+- an `llm` step with `stream: <key>` — a sample or map-reduce;
+- another `data_source` — a param that resolves to the reference fans out, one
+  call per record;
+- `result_mode: ram` when you need values inline (a route condition, an
+  `http_call` body).
+
+**Destructive operations** (a `DELETE`, or one marked `destructive`) are
+previewed first and held for approval. The run waits at `waiting_approval`. See
+[Deletion approvals](data-sources.md#deletion-approvals). A refused deletion
+writes `{skipped: true, reason, approval_case_id, affected_rows}`.
+
+**Failure:** errors (including "not found" and "not permitted") are stored as
+`{"error": "..."}` and the run goes on. Check for it in a route or a later step.
+
+### `combined_datasource` — fetch and filter in one step {#combined_datasource}
+
+Ordered `parts`, each a `data_source` part, a `python` part, or a nested
+`combined_datasource`. Parts run in the order listed; any mix is allowed.
+
+```yaml
+- id: invoice_candidates
+  type: combined_datasource
+  output_key: invoice_candidates
+  output: get_classification        # optional; default = last part
+  parts:
+    - {id: fetch_at, type: data_source, source: crm-projects,
+       operation: list_projects_operations, params: {status: [10], page_size: 50}}
+    - {id: sel_at, type: python, script_id: invoice-candidates-select, stream: fetch_at}
+    - {id: cand, type: python,
+       code: "output = {'project_ids': sorted(set(parts['sel_at']['ids']))}"}
+    - {id: get_classification, type: data_source, source: crm-order-details,
+       operation: get_order_details, params: {id: "{cand[project_ids]}"}}
+```
+
+| Field | Where | Meaning |
+|---|---|---|
+| `parts` | step | The ordered parts. Each has an `id` and a `type`. |
+| `output` | step | Part id whose output becomes the step output. Default: the last part. |
+| `output_key` | step | Default: step id. |
+| `source`, `operation`, `params`, `limit`, `result_mode` | `data_source` part | As on a `data_source` step. |
+| `concurrency` | `data_source` part | Parallel calls when a param loops over a list. |
+| `for_each` | `data_source` part | A template or list of mappings; one call per element, each merged over `params`. |
+| `fail_on_error`, `include_errors` | `data_source` part | Make per-element errors fatal, or keep them as `{param, error}` records. |
+| `code` / `script_id`, `stream` | `python` part | As on a `python` step; `parts["<id>"]` reads earlier parts. |
+
+- A part sees workflow state plus every earlier part's output by id:
+  `{cand[project_ids]}` in params, `parts["sel_at"]` in python (a data source
+  output named that way is loaded as a list; `stream: <part id>` gives
+  `records()` instead).
+- A data source param that resolves to a list (or a whole `{part}` naming a
+  list stream) where the operation does not declare that param `array` is a
+  loop: one call per element, results collected into one stream of
+  `{"<param>": element, "result": ...}`. `for_each` records are
+  `{"params": element, "result": ...}`.
+- Every part's output is written to `runs/<run_id>/<step>.<part>.md`; only the
+  chosen output becomes the step output. The run API's step entry carries
+  `parts` (status, `duration_ms`, `records`, `calls`, `error_count`, `errors`).
+- Validated on save: unknown, forward or self part references, missing
+  `source` / `operation` / script, unknown data sources, operations or scripts,
+  and destructive operations (use a `data_source` step for those).
+
+**Failure:** a failing part fails the step, keeps the trace up to the failure,
+and the run stops at the next step.
+
+### `python` — run a script {#python}
+
+Runs Python with `state` in scope; whatever the script assigns to `output` is
+the step's result. Either inline `code` or a library script (`script_id`). When
+both are present the library copy wins. See
+[Script library](workflows.md#script-library).
+
+```yaml
+- id: transform
+  type: python
+  code: |
+    output = [i["value"] for i in state["items"] if i.get("value")]
+  output_key: values
+
+- id: count_errors
+  type: python
+  script_id: count-errors
+  stream: logs                    # a data_source result
+  timeout_seconds: 60
+  output_key: error_count
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `code` | one of | — | Inline script. |
+| `script_id` | one of | — | Library script id. |
+| `stream` | no | — | State key holding a `data_source` result; the script gets `records()`, `stream_records` and `stream_truncated`. |
+| `sandbox` | no | `true` | Run isolated. `false` runs inside the backend process and needs ADMIN. |
+| `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
+| `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
+| `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
+| `workspace` | no | — | `{bucket, path, exclude}`: restore the run's workspace archive (the one agents' `s3` add-on uses) into the sandbox and upload it again if a file changed. `docker` / `k8s` only. |
+| `output_key` | no | step id | Where `output` goes. |
+
+**Writes:** the value of `output` under `output_key`. With `workspace`, a report
+under `_workspace_<step id>`.
+
+**Failure:** an exception (or a timeout) is stored as `{"error": "..."}` and the
+run goes on.
+
+**Sandbox.** The script gets `state` as JSON and returns `output` as JSON, so
+both must be JSON-serialisable. It has no network, no environment, no installed
+packages beyond the standard library, and no file access.
+
+| runtime  | isolation |
+|----------|-----------|
+| `local`  | child `python -I -S` process under a seccomp-bpf allow-list: the kernel refuses `openat`, `socket`, `execve`, `clone` and everything outside a compute-only syscall set. Plus empty environment, no site-packages, throw-away cwd, CPU and memory limits, wall-clock timeout. |
+| `docker` | throw-away container: networking disabled, read-only rootfs, no inherited env, memory limit, all capabilities dropped. |
+| `k8s`    | one-shot pod: service-account token unmounted, read-only rootfs, resource limits, deleted after the run. |
+
+The seccomp filter is mandatory: if it cannot be installed (a non-x86_64 host, a
+kernel without `CONFIG_SECCOMP_FILTER`), the sandbox refuses to run the script.
+Because of it, a sandboxed `python` step needs only WRITE on every runtime,
+`local` included. Only `sandbox: false` needs ADMIN (when
+`AUTH_ENFORCE_PERMISSIONS` is on). Use `sandbox: false` only for trusted
+infrastructure code: it can read the backend's environment and credentials.
+
+Sandbox defaults come from `SCRIPT_SANDBOX_IMAGE`, `SCRIPT_SANDBOX_TIMEOUT` and
+`SCRIPT_SANDBOX_MEMORY_MB`.
+
+### `data` — offer data for download {#data}
+
+Names values in state so a person can download them from the run afterwards. It
+changes nothing in state.
+
+```yaml
+- id: export
+  type: data
+  selections:
+    - {name: open-invoices, from: invoices, format: csv}
+    - {name: raw, from: state.fetch_repos, format: jsonl}
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `selections` | yes | — | List of `{name, from, format}`. `from` is a state path (`invoices`, `state.invoices`, `a.b[0]`). `format`: `jsonl` (default), `json` or `csv`. |
+
+**Writes:** nothing to state. Each selection becomes an entry in the run's
+download list. A `data_source` result is not copied; its stream is kept longer
+(`data_artifact_ttl_seconds`).
+
+**Failure:** never fails a run. A missing path, a bad selection or a missing
+backend is logged as a warning and skipped.
+
+### `storage` — this workflow's own key/value store {#storage}
+
+Keeps small values between runs: "which alerts did I already send", a cursor,
+a last-seen timestamp. Needs `use_storage: true` on the workflow.
+
+```yaml
+- id: load_seen
+  type: storage
+  action: get
+  key: seen-alerts
+  output_key: seen
+
+- id: save_seen
+  type: storage
+  action: set
+  key: seen-alerts
+  value: "{new_seen}"            # a whole placeholder keeps the list a list
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `action` | no | `get` | `get`, `set`, `delete` or `keys`. |
+| `key` | all but `keys` | — | Entry name. Templated. |
+| `value` | `set` | — | Any JSON. Templated deeply. At most 512 KB. |
+| `output_key` | no | step id | Where the result goes. |
+
+**Writes:** `get`: the value, or `null` if the key does not exist. `set`:
+`{key, saved: true}`. `delete`: `{key, deleted: true}`. `keys`: a list of keys.
+
+**Failure:** storage switched off, a missing key name, an unknown action or a
+value over the limit fails the step and stops the run at the next step.
+
+**Gotchas:** a step can only reach its own workflow's entries; the owner is not
+configurable.
+
+---
+
+## Control flow
+
+### `switch` — branch on state {#switch}
+
+Does nothing but route. Conditions are evaluated in order; the first true one
+wins. See [Routing](workflows.md#routing-routes-and-switch) for the condition
+syntax.
+
+```yaml
+- id: router
+  type: switch
+  routes:
+    - {when: "severity == 'critical'", next: page_oncall}
+    - {when: approved, next: deploy}
+    - {next: report}               # default
+```
+
+**Writes:** nothing. **Failure:** no matching route and no default fails the run.
+
+### `parallel` — fan out {#parallel}
+
+Starts every step in `targets` at once.
+
+```yaml
+- id: fan_out
+  type: parallel
+  targets: [lint, test, security_scan]
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `targets` | yes | next step | Step ids to start. |
+| `max_parallel` | no | — | Accepted, but not enforced: all targets start together. |
+
+Branches that write the same state key overwrite each other. Give each branch
+its own `output_key`. Close the branches with a `join` or a `proceed_or`.
+
+### `join` — wait for all branches {#join}
+
+An AND fan-in: runs once, after all incoming branches.
+
+```yaml
+- id: fan_in
+  type: join
+  failure_policy: and
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `failure_policy` | no | `and` | `and`: a failed branch fails the join. `or`: carry on past a failed branch. |
+| `max_timeout` | no | — | Accepted, but not enforced at the moment. |
+
+**Writes:** nothing on success.
+
+### `proceed_or` — continue on the first branch {#proceed_or}
+
+An OR fan-in: the first branch to arrive continues; every later arrival is
+routed to the end, so the steps after it run exactly once.
+
+```yaml
+- id: first_answer
+  type: proceed_or
+  next: summarise
+```
+
+- A failure that arrives before any branch won fails the run.
+- A failure that arrives after a branch won is discarded.
+- A step that records its error in state instead of failing (an `llm` or
+  `python` step, for example) counts as a normal arrival and can win. Check its
+  output downstream if that matters.
+- It changes what runs, not when: LangGraph steps are synchronous across
+  branches, so the steps after it still wait while another branch is busy.
+
+### `workflow` — start another workflow {#workflow}
+
+Starts a run of another workflow and goes on without waiting for it.
+
+```yaml
+- id: spawn_child
+  type: workflow
+  workflow_id: notify-owners
+  input_template: "Owners of {repo}: {owners}"
+  output_key: child
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `workflow_id` | yes | — | The workflow to start. |
+| `input_template` | no | `{request}` | The child's `request`. Templated. |
+| `output_key` | no | `<id>_result` | Where the result goes. |
+
+**Writes:** `{child_run_id, workflow_id, status: "started"}`.
+
+**Failure:** an unknown or disabled child workflow is stored as
+`{"error": "..."}` and the run goes on.
+
+**Gotchas:** the child gets only `request`, not the parent's state, and the
+parent does not see the child's result. Pass data through the request, or use
+storage, a data source or Pub/Sub between them.
+
+---
+
+## Human in the loop
+
+### `human_approval` — wait for approve or reject {#human_approval}
+
+Pauses the run (`waiting_approval`) until someone approves or rejects it in the
+UI, in Slack, through the REST API or through the callback URLs.
+
+```yaml
+- id: approve
+  type: human_approval
+  interrupt_payload:                    # what the approver sees
+    plan: "{plan}"
+    repo: "{repo}"
+  notify:                               # optional HTTP notification
+    url: "https://hooks.example.com/approval"
+    payload:
+      text: "Approval needed: {plan}"
+      approve_url: "{approve_url}"
+      reject_url: "{reject_url}"
+  routes:
+    - {when: approved, next: implement}
+    - {next: report_rejection}
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `interrupt_payload` | no | `{plan: "{plan}"}` | Key/value pairs shown to the approver. Values templated. |
+| `notify` | no | — | HTTP notification when the run pauses: `url` (required), `method` (default `POST`), `headers`, `auth` (`bearer` with `token`, or `basic` with `username` / `password`), `payload`. Templated, with `{run_id}`, `{approve_url}` and `{reject_url}` added. |
+| `output_key` | no | `approved` | Where the boolean decision goes. Use distinct keys for several approvals. |
+| `routes` | no | — | May have several routes. |
+
+**Writes:** `output_key` (true or false), `reject_reason`, and a record appended
+to `approval_history` (who, when, source, reason). Corrections sent with the
+approval (`POST .../approve` with `{"corrections": {...}}`) are merged into
+state, so a reviewer can edit a value before the run goes on.
+
+**Resume:**
+
+```
+POST /api/v1/workflows/runs/{run_id}/approve   body: {"corrections": {...}}   (authenticated)
+POST /api/v1/workflows/runs/{run_id}/reject    body: {"reason": "..."}         (authenticated)
+POST /api/v1/callbacks/{run_id}/approve        (no auth: the run id is the secret)
+POST /api/v1/callbacks/{run_id}/reject         body: {"reason": "..."}
+```
+
+**Approval in Slack.** Point `notify` at Slack's `chat.postMessage`. Reference
+the bot token as `{slack_bot_token}` in `headers` or `auth` instead of storing
+it; it is filled in only for requests to slack.com. `{slack_approvals_channel}`
+is filled from `SLACK_APPROVALS_CHANNEL`. Include `{approve_url}` and
+`{reject_url}` in the text, or your own buttons in `blocks`.
+
+```yaml
+notify:
+  url: https://slack.com/api/chat.postMessage
+  auth: {type: bearer, token: "{slack_bot_token}"}
+  payload:
+    channel: "{slack_approvals_channel}"
+    text: "Approve the plan for {repo}?\n{plan}"
+```
+
+**Gotchas:** rejecting does not stop the run by itself. The steps after the
+approval still run unless they are guarded with `when: approved` or a route.
+A run rejected through the API or the UI (`POST /api/v1/workflows/runs/{id}/reject`, an approval callback link or the Slack
+button) ends as `rejected`; a run resumed with `approved: false` any other way
+ends as `completed`. On a loop back to the
+same approval, the decision key is reset to false before the run waits again.
+
+### `ask_context` — ask questions and wait for answers {#ask_context}
+
+Pauses the run and shows questions to a person. The answers are stored in
+state.
+
+```yaml
+- id: clarify
+  type: ask_context
+  questions:
+    - "Which environment should {service} be deployed to?"
+    - "Is a maintenance window needed?"
+  output_key: answers
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `questions` | one of | — | List of questions. Templated. |
+| `questions_key` | one of | — | State key holding the questions (a list, or a string with one question per line), for example the output of an `llm` step. |
+| `slack_channel`, `slack_payload` | no | `SLACK_APPROVALS_CHANNEL` | Where the questions are posted in Slack. |
+| `output_key` | no | `<id>_answers` | Where the answers go. |
+
+**Writes:** the answers under `output_key`, keyed by question index
+(`{"0": "...", "1": "..."}`).
+
+**Gotchas:** the run shows `waiting_approval` with the step in
+`waiting_clarification`. When Slack is configured, the questions are posted
+and replies in the thread are read as answers; a second round in the same run
+goes into the same thread.
+
+---
+
+## Removed types
+
+### `llm_structured` {#llm_structured}
+
+Removed. It ran a whole tool-calling loop inside one graph node, so nothing in
+it was checkpointed: a restart mid-loop replayed every tool call. A workflow
+that still has an `llm_structured` step fails to load with a message naming the
+step. Use `langgraph-agent` / `claude-agent` for tool-using work (its
+`output_mapping` replaces the old `output` schema), or a plain `llm` step when
+one call is enough.
