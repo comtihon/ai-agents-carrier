@@ -57,7 +57,6 @@ USER 10001:10001
 
 EXPOSE 8000
 
-# Older supported Uvicorn releases select the legacy WebSocket backend in auto mode.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--ws", "websockets-sansio"]
 
 # ---------------------------------------------------------------------------

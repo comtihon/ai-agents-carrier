@@ -240,6 +240,30 @@ async def _runner(s: Server, owner: str = "alice", **over: Any) -> tuple[Runner,
     return r, "rnr-1.sekret"
 
 
+async def test_runner_accepts_latin1_websocket_header(server: Server) -> None:
+    _, token = await _runner(server)
+    path = "/api/v1/acp/runners/connect"
+    headers = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{server.port}\r\n"
+        "Connection: Upgrade\r\n"
+        "Upgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        "X-Runner-Name: caf\xe9\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    try:
+        writer.write(headers.encode("latin-1"))
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2)
+        assert response.startswith(b"HTTP/1.1 101 "), response
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 def _chunk(text: str) -> dict:
     return {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
         "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}}
