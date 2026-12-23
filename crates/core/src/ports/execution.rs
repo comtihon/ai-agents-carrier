@@ -42,6 +42,40 @@ pub struct ScriptRequest {
 #[async_trait]
 pub trait ScriptRunner: Send + Sync {
     async fn run(&self, request: ScriptRequest) -> Result<Value>;
+
+    /// Like [`Self::run`] for a request with a `workspace`
+    /// ([`ScriptWorkspace::to_value`]): also returns what happened to it.
+    async fn run_in_workspace(&self, request: ScriptRequest) -> Result<ScriptOutput> {
+        let _ = request;
+        Err(crate::Error::Unavailable("this script runner has no workspaces".into()))
+    }
+}
+
+/// Pre-signed access to one workspace archive.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ScriptWorkspace {
+    pub download_url: String,
+    pub upload_url: String,
+    pub upload_headers: std::collections::BTreeMap<String, String>,
+    /// Globs of paths that are neither compared nor uploaded.
+    pub exclude: Vec<String>,
+    /// Where the archive is, for people; never a signed URL.
+    #[serde(skip_serializing)]
+    pub uri: String,
+}
+
+impl ScriptWorkspace {
+    /// The value of [`ScriptRequest::workspace`].
+    pub fn to_value(&self) -> Value {
+        crate::json!(self)
+    }
+}
+
+pub struct ScriptOutput {
+    pub output: Value,
+    /// `{restore, files, changes, uploaded, bytes}`.
+    pub workspace: Object,
 }
 
 /// Tools of the configured MCP servers.
@@ -75,6 +109,29 @@ pub trait DataSources: Send + Sync {
     async fn preview(&self, call: DataSourceCall) -> Result<Value>;
     /// Records of a stream reference as JSON lines.
     async fn records(&self, reference: &Value) -> Result<ByteStream>;
+    /// What is known about an operation without calling it, as `workflow_id`
+    /// sees it. [`crate::Error::NotFound`] for an unknown source or operation,
+    /// [`crate::Error::Forbidden`] when the workflow may not call it.
+    async fn describe(&self, source: &str, operation: &str, workflow_id: &str) -> Result<OperationInfo> {
+        let _ = workflow_id;
+        Err(crate::Error::Unavailable(format!("operation '{operation}' of data source '{source}' cannot be described")))
+    }
+}
+
+/// Facts about one operation of a data source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OperationInfo {
+    pub source_name: String,
+    /// Upper-case HTTP verb, or what stands for it.
+    pub method: String,
+    /// Deletes, or is marked `destructive`: needs an approval.
+    pub destructive: bool,
+    /// Writes values computed by model-written code (tier-2 sheet binding).
+    pub generated_write: bool,
+    /// Parameters declared `array`: a list value is one argument, not a loop.
+    pub array_params: Vec<String>,
+    /// Byte ceiling of one result of this source.
+    pub max_result_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

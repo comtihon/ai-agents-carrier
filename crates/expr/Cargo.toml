@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Templates and route conditions of carrier workflows"
 
 [dependencies]
+carrier-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

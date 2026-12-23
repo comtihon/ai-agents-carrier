@@ -6,6 +6,7 @@
 //! outside; adapters live in their own crates. Nothing here does I/O.
 
 pub mod error;
+pub mod interrupt;
 pub mod model;
 pub mod ports;
 pub mod step;

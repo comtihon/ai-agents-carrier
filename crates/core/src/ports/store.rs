@@ -6,7 +6,11 @@ use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 
 use crate::model::{Document, Run, RunStatus, RunnerWorkspace};
-use crate::{Object, Result, Value};
+use crate::{Error, Object, Result, Value};
+
+fn unsupported<T>(operation: &str) -> Result<T> {
+    Err(Error::Unavailable(format!("{operation} is not supported by this store")))
+}
 
 /// Storage of one definition type. One generic implementation per database
 /// replaces a hand-written backend per type.
@@ -92,6 +96,33 @@ pub trait RunStore: Send + Sync {
     async fn remove_workspaces(&self, id: &str, dirs: &[(String, String)]) -> Result<()>;
     /// Delete finished runs of a workflow beyond the newest `keep`; their ids.
     async fn prune(&self, workflow_id: &str, keep: u32) -> Result<Vec<String>>;
+
+    /// Remove top-level entries of the state in one step. A key is taken
+    /// literally: `a.b` names the entry `a.b`, never `b` inside `a`. Absent
+    /// keys are ignored; [`crate::Error::NotFound`] when the run is.
+    async fn unset_state(&self, id: &str, keys: &[String]) -> Result<()> {
+        let _ = (id, keys);
+        unsupported("removing state keys")
+    }
+    /// The newest unfinished run, whatever it waits for, whose top-level state
+    /// entry `key` (taken literally) equals the scalar `value`.
+    async fn find_waiting_by_state(&self, key: &str, value: &Value) -> Result<Option<Run>> {
+        let _ = (key, value);
+        unsupported("finding a run by its state")
+    }
+    /// Unfinished runs whose `trigger_message_id` starts with `prefix`.
+    async fn count_active_triggered(&self, workflow_id: &str, prefix: &str) -> Result<u64> {
+        let _ = (workflow_id, prefix);
+        unsupported("counting triggered runs")
+    }
+    /// End an unfinished run whoever holds it: its epoch goes up, so the
+    /// holder's next write fails, and nobody owns it any more. `error` becomes
+    /// `state.error`. `None` when it had already ended or does not exist;
+    /// [`crate::Error::Invalid`] when `status` is not a final one.
+    async fn finish(&self, id: &str, status: RunStatus, error: Option<&str>) -> Result<Option<Run>> {
+        let _ = (id, status, error);
+        unsupported("ending a run in one step")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +130,16 @@ pub struct Lease {
     pub key: String,
     pub holder: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// A holder or waiter with what is known about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaseInfo {
+    pub lease: Lease,
+    /// Since when it holds the permit, or waits for one.
+    pub since: DateTime<Utc>,
+    /// See [`LeaseStore::annotate`].
+    pub details: Object,
 }
 
 /// Named, expiring, first-come first-served permits shared by all replicas.
@@ -113,6 +154,32 @@ pub trait LeaseStore: Send + Sync {
     async fn release(&self, key: &str, holder: &str) -> Result<()>;
     /// Current holders, then the queue in order.
     async fn inspect(&self, key: &str) -> Result<(Vec<Lease>, Vec<Lease>)>;
+
+    /// Take a permit even past the limit, leaving the queue: for work that is
+    /// already executing and registers again after a restart. Whoever asks with
+    /// [`Self::acquire`] then waits until enough permits are free. A permit
+    /// already held is renewed.
+    async fn acquire_over(&self, key: &str, holder: &str, ttl: Duration) -> Result<()> {
+        let _ = (key, holder, ttl);
+        unsupported("taking a permit over the limit")
+    }
+    /// Set `details` (run, step, ...) on the entry of a holder or waiter; other
+    /// details stay. They move with it from the queue to the permit and end
+    /// with it. [`crate::Error::NotFound`] when it has no live entry.
+    async fn annotate(&self, key: &str, holder: &str, details: Object) -> Result<()> {
+        let _ = (key, holder, details);
+        unsupported("describing a lease")
+    }
+    /// [`Self::inspect`] with everything known about each entry.
+    async fn inspect_detailed(&self, key: &str) -> Result<(Vec<LeaseInfo>, Vec<LeaseInfo>)> {
+        let _ = key;
+        unsupported("inspecting leases in detail")
+    }
+    /// Keys starting with `prefix` that have live holders or waiters, sorted.
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let _ = prefix;
+        unsupported("listing lease keys")
+    }
 }
 
 /// Small values by `(namespace, key)`: workflow storage, settings, sealed
@@ -131,6 +198,13 @@ pub trait KeyValueStore: Send + Sync {
 
 pub type ByteStream = BoxStream<'static, Result<Vec<u8>>>;
 
+/// What a signed URL allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedMethod {
+    Get,
+    Put,
+}
+
 /// Large objects: step outputs, data source streams, workspace archives.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
@@ -139,6 +213,44 @@ pub trait BlobStore: Send + Sync {
     async fn read(&self, key: &str) -> Result<ByteStream>;
     async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
     async fn delete_prefix(&self, prefix: &str) -> Result<()>;
-    /// Delete objects under `prefix` last written before `before`; how many.
+    /// Delete objects under `prefix` last written before `before`, except
+    /// pinned ones; how many.
     async fn delete_older(&self, prefix: &str, before: DateTime<Utc>) -> Result<u64>;
+
+    /// Keep an object from [`Self::delete_older`] until `until`. Replaces an
+    /// earlier pin, so a moment that has passed unpins. Writing the object
+    /// again ends the pin. [`crate::Error::NotFound`] when the object is gone.
+    async fn pin(&self, key: &str, until: DateTime<Utc>) -> Result<()> {
+        let _ = (key, until);
+        unsupported("pinning a stored object")
+    }
+    /// A URL that lets anybody read or write this one object for `ttl` (at most
+    /// seven days); `None` where the backend has no such thing. An `Err` means
+    /// it has, but carrier may not sign.
+    ///
+    /// `content_type`: for `Get` the type the object is served with, for `Put`
+    /// the `content-type` header the upload must send. Whether the object
+    /// exists is not checked.
+    async fn signed_url(
+        &self,
+        key: &str,
+        method: SignedMethod,
+        ttl: Duration,
+        content_type: Option<&str>,
+    ) -> Result<Option<String>> {
+        let _ = (key, method, ttl, content_type);
+        unsupported("signing a URL of a stored object")
+    }
+    /// [`Self::signed_url`] for reading, which makes a browser save the object
+    /// as `filename`. A backend that cannot name files signs a plain URL.
+    async fn signed_download_url(
+        &self,
+        key: &str,
+        filename: &str,
+        content_type: &str,
+        ttl: Duration,
+    ) -> Result<Option<String>> {
+        let _ = filename;
+        self.signed_url(key, SignedMethod::Get, ttl, Some(content_type)).await
+    }
 }

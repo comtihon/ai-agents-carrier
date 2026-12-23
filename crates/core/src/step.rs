@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use carrier_graph::Node;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,7 @@ pub struct BuildContext<'a> {
 ///
 /// Register implementations in the registry of `carrier-workflow`; nothing
 /// else in the code base may match on a type name.
+#[async_trait]
 pub trait StepType: Send + Sync {
     fn info(&self) -> StepTypeInfo;
 
@@ -124,7 +126,43 @@ pub trait StepType: Send + Sync {
         Traits::default()
     }
 
+    /// State keys the step reads without naming them in its config (a `github`
+    /// step defaults to the trigger's event); `None` = it may read any key.
+    /// Stored outputs behind these keys are resolved before it runs.
+    fn implicit_reads(&self, step: &Step, workflow: &WorkflowDefinition) -> Option<Vec<String>> {
+        let _ = (step, workflow);
+        (!self.traits().reads_all_state).then(Vec::new)
+    }
+
     /// Parse and validate `step`; called on save and on load, so a mistake is
     /// reported before a run starts. The node owns everything it needs.
     fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>>;
+
+    /// Why only a caller with ADMIN may save `step`; `None` when WRITE is
+    /// enough. Checked on every path that stores a definition.
+    fn admin_only(&self, step: &Step) -> Option<String> {
+        let _ = step;
+        None
+    }
+
+    /// Code written on the step itself that belongs in the script library.
+    /// Saving a workflow stores it there and sets the step's `script_id`.
+    fn inline_script(&self, step: &Step) -> Option<String> {
+        let _ = step;
+        None
+    }
+
+    /// Problems only a lookup can find (an unknown script or data source).
+    /// Checked on save after [`Self::build`] succeeded, never on load.
+    async fn check_references(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Vec<String>> {
+        let _ = (step, ctx);
+        Ok(Vec::new())
+    }
+}
+
+/// Whether an earlier execution of this visit may have left effects behind: it
+/// was cut off, failed and is retried, or suspended. [`carrier_graph::NodeContext::visit`]
+/// cannot tell, because a retried run counts visits from one again.
+pub fn is_replay(ctx: &carrier_graph::NodeContext) -> bool {
+    ctx.recovered || ctx.attempt > 1 || ctx.resume.is_some()
 }
