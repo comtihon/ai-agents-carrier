@@ -1,6 +1,8 @@
 //! Carrier's own housekeeping as workflows: visible, editable, and switched
 //! off like any other.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use carrier_core::{Result, Value};
 
@@ -24,7 +26,12 @@ const FILES: [&str; 11] = [
 
 /// The housekeeping workflows for the jobs this deployment has. One whose job
 /// is missing is left out until there is such a job.
-pub fn system_pack(jobs: &MaintenanceJobs) -> Result<Pack> {
+///
+/// `intervals`: how often some of the jobs run, by job name, in place of what
+/// their file says. Zero switches the workflow off. Like the rest of a pack
+/// this counts when a workflow is first created or reset; afterwards the stored
+/// workflow is what people changed it to.
+pub fn system_pack(jobs: &MaintenanceJobs, intervals: &[(&str, Duration)]) -> Result<Pack> {
     let available: Vec<&str> = jobs.list().map(|(name, _)| name).collect();
     let runs_available_jobs = |workflow: &PackWorkflow| {
         let named = workflow.definition.steps.iter().filter_map(|s| s.config.get("job").and_then(Value::as_str));
@@ -36,7 +43,26 @@ pub fn system_pack(jobs: &MaintenanceJobs) -> Result<Pack> {
         tracing::warn!(job, "no system workflow runs this maintenance job");
     }
     workflows.retain(runs_available_jobs);
+    for (job, interval) in intervals {
+        for workflow in workflows.iter_mut().filter(|w| runs_job(w, job)) {
+            set_interval(workflow, *interval);
+        }
+    }
     Ok(Pack { integration: SYSTEM.to_owned(), workflows, agents: Vec::new() })
+}
+
+fn runs_job(workflow: &PackWorkflow, job: &str) -> bool {
+    workflow.definition.steps.iter().any(|step| step.config.get("job").and_then(Value::as_str) == Some(job))
+}
+
+fn set_interval(workflow: &mut PackWorkflow, interval: Duration) {
+    if interval.is_zero() {
+        workflow.enabled = false;
+        return;
+    }
+    for step in workflow.definition.steps.iter_mut().filter(|step| step.config.contains_key("every")) {
+        step.config.insert("every".into(), format!("{}s", interval.as_secs().max(1)).into());
+    }
 }
 
 /// Always there, for the whole carrier.

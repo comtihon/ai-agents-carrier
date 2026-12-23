@@ -77,10 +77,7 @@ impl DataRef {
             origin => format!(" from {origin}"),
         };
         let tail = if self.truncated { ", truncated (incomplete)" } else { "" };
-        format!(
-            "<data stream{origin}: {what}, {}{tail}; not inlined — read it in chunks>",
-            human_bytes(self.bytes)
-        )
+        format!("<data stream{origin}: {what}, {}{tail}; not inlined — read it in chunks>", human_bytes(self.bytes))
     }
 }
 

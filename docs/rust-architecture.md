@@ -44,7 +44,10 @@ Dependencies point downwards only.
    `carrier_core::Error`, never sentinels in state. No `unwrap`, `expect`,
    `panic!` or `todo!` in production code (denied by lint).
 7. **Suspend, never wait.** A step that needs a person, an agent callback or
-   quota returns `NodeOutcome::Suspend`; it holds no task while waiting.
+   quota returns `NodeOutcome::Suspend`; one that has to look again later (CI
+   checks, a busy lock, a free slot) returns `NodeOutcome::Again` with the time
+   and its scratch. Neither holds a task while waiting, and both survive a
+   restart. Keep deadlines in the scratch.
 8. **Crates take their own typed config** in constructors; only `carrier-server`
    reads `carrier-config`.
 9. **Wire compatibility is tested** against JSON taken from the Python code,

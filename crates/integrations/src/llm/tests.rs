@@ -290,3 +290,19 @@ async fn providers_are_found_by_name_then_default_then_key() {
         })
     );
 }
+
+#[test]
+fn a_declaration_becomes_an_endpoint() {
+    let endpoint = |more: Value| {
+        let mut declared = json!({"name": "open-router", "base_url": "https://o/v1", "default_model": "m"});
+        declared.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        LlmEndpoint::from(&serde_json::from_value::<LlmIntegration>(declared).unwrap())
+    };
+    let plain = endpoint(json!({}));
+    assert_eq!((plain.api, plain.credential), (LlmApi::OpenAi, LlmCredential::Key("OPEN_ROUTER_API_KEY".into())));
+    assert_eq!(plain.allowed_models, ["*"]);
+    let anthropic = endpoint(json!({"base_url": "https://api.anthropic.com", "api_key_env": "K"}));
+    assert_eq!((anthropic.api, anthropic.credential), (LlmApi::Anthropic, LlmCredential::Key("K".into())));
+    let google = endpoint(json!({"auth": "google_adc", "api_style": "anthropic"}));
+    assert_eq!((google.api, google.credential), (LlmApi::Anthropic, LlmCredential::GoogleAdc));
+}

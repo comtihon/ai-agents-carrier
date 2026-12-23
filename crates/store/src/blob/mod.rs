@@ -11,7 +11,7 @@ mod pin;
 use carrier_core::{Error, Result};
 
 pub use directory::DirectoryBlobStore;
-pub use gcs::{GcsBlobStore, GcsConfig, GcsUrlSigner, SignRequest};
+pub use gcs::{GcsBlobStore, GcsConfig, GcsUrlSigner, GcsWorkspaces, SignRequest};
 
 fn is_plain(segment: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');

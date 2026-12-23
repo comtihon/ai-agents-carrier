@@ -12,6 +12,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use super::*;
 use crate::github::fixture::Hub;
 use crate::testing::{clients, object, Secrets};
+use carrier_core::integrations::{McpAuth, McpBroker, McpIntegration, McpTransport};
+use carrier_core::secret::Secret;
 
 /// An MCP server over HTTP that remembers what it was sent.
 pub struct FakeServer {
@@ -80,8 +82,8 @@ impl FakeServer {
         seen.iter().filter(|(_, m)| m["method"] == method).map(|(a, m)| (a.clone(), m["params"].clone())).collect()
     }
 
-    pub fn transport(&self) -> McpTransport {
-        McpTransport::Http { url: format!("{}/mcp", self.server.uri()) }
+    pub fn url(&self) -> String {
+        format!("{}/mcp", self.server.uri())
     }
 }
 
@@ -114,17 +116,14 @@ impl FakeState {
     }
 }
 
-pub fn server(name: &str, transport: McpTransport) -> McpServer {
-    McpServer {
-        name: name.into(),
-        enabled: true,
-        transport,
-        auth: McpAuth::None,
-        eager: true,
-        brokered: true,
-        allowed_tools: None,
-        git_read: false,
-    }
+/// An open server agents reach only through the broker.
+pub fn server(name: &str, url: impl Into<String>) -> McpIntegration {
+    McpIntegration { url: Some(url.into()), auth: McpAuth::None, broker: McpBroker::Proxy, ..McpIntegration::new(name) }
+}
+
+/// [`server`] with a bearer token under the configuration name `key`.
+fn keyed(name: &str, url: String, key: &str) -> McpIntegration {
+    McpIntegration { auth: McpAuth::Bearer, api_key_env: Some(key.into()), ..server(name, url) }
 }
 
 pub fn deps(github: Option<&Hub>) -> McpDeps {
@@ -132,7 +131,7 @@ pub fn deps(github: Option<&Hub>) -> McpDeps {
     McpDeps { http: clients().trusted, secrets: Arc::new(secrets), github: github.map(|hub| hub.github.clone()) }
 }
 
-fn servers(list: Vec<McpServer>) -> McpServers {
+fn servers(list: Vec<McpIntegration>) -> McpServers {
     McpServers::new(list, deps(None))
 }
 
@@ -145,13 +144,11 @@ async fn tools_are_listed_and_called_with_the_key_of_their_server() {
     for events in [false, true] {
         let tracker = FakeServer::with(&["search", "read"], events).await;
         let other = FakeServer::with(&["read", "write"], events).await;
-        let key = McpAuth::Bearer(Some(ApiKey::Named("TRACKER_TOKEN".into())));
-        let unreachable = McpTransport::Http { url: "http://127.0.0.1:1/mcp".into() };
         let registry = McpRegistry::new(servers(vec![
-            McpServer { enabled: false, ..server("off", other.transport()) },
-            server("down", unreachable),
-            McpServer { auth: key, ..server("tracker", tracker.transport()) },
-            server("other", other.transport()),
+            McpIntegration { enabled: false, ..server("off", other.url()) },
+            server("down", "http://127.0.0.1:1/mcp"),
+            keyed("tracker", tracker.url(), "TRACKER_TOKEN"),
+            server("other", other.url()),
         ]));
         assert_eq!(names(&registry).await, ["search", "read", "write"], "a server that is down hides no other");
         assert_eq!(registry.server_of("read").as_deref(), Some("tracker"), "the first server wins");
@@ -170,7 +167,7 @@ async fn tools_are_listed_and_called_with_the_key_of_their_server() {
 #[tokio::test]
 async fn refreshing_replaces_the_tools_of_one_server() {
     let own = FakeServer::start(&["old", "kept"]).await;
-    let registry = McpRegistry::new(servers(vec![McpServer { eager: false, ..server("own", own.transport()) }]));
+    let registry = McpRegistry::new(servers(vec![McpIntegration { eager_start: false, ..server("own", own.url()) }]));
     assert!(names(&registry).await.is_empty(), "not loaded before it is asked for");
     registry.refresh("own").await.unwrap();
     assert_eq!(names(&registry).await, ["old", "kept"]);
@@ -188,7 +185,7 @@ async fn refreshing_replaces_the_tools_of_one_server() {
 async fn a_server_that_was_down_at_first_is_tried_again() {
     let late = FakeServer::start(&["search"]).await;
     late.refuse(1, 503);
-    let registry = McpRegistry::new(servers(vec![server("late", late.transport())]));
+    let registry = McpRegistry::new(servers(vec![server("late", late.url())]));
     assert!(names(&registry).await.is_empty());
     assert!(names(&registry).await.is_empty(), "not at every step");
     tokio::time::pause();
@@ -201,7 +198,7 @@ async fn a_server_that_was_down_at_first_is_tried_again() {
 async fn a_revoked_installation_token_is_replaced_once() {
     let hub = Hub::start().await;
     let fake = FakeServer::start(&["get_file"]).await;
-    let github = McpServer { auth: McpAuth::GitHubApp, ..server("github", fake.transport()) };
+    let github = McpIntegration { auth: McpAuth::GithubApp, ..server("github", fake.url()) };
     let servers = McpServers::new(vec![github], deps(Some(&hub)));
     let upstream = servers.get("github").unwrap();
     let mints = || async { hub.api.calls("POST /app/installations/42/access_tokens").await.len() };
@@ -217,7 +214,7 @@ async fn a_revoked_installation_token_is_replaced_once() {
 
 #[tokio::test]
 async fn unsupported_and_failing_servers_say_so() {
-    let old = servers(vec![server("old", McpTransport::Sse { url: "http://x".into() })]);
+    let old = servers(vec![McpIntegration { transport: McpTransport::Sse, ..server("old", "http://x") }]);
     let error = old.get("old").unwrap().list_tools(&Narrowing::default()).await.unwrap_err();
     assert!(error.to_string().contains("'sse' transport, which is not supported"), "{error}");
 
@@ -226,23 +223,24 @@ async fn unsupported_and_failing_servers_say_so() {
     assert!(error.to_string().contains("stdio MCP server 'jira' is not running"), "{error}");
 
     let fake = FakeServer::start(&["broken"]).await;
-    let registry = McpRegistry::new(servers(vec![server("fake", fake.transport())]));
+    let registry = McpRegistry::new(servers(vec![server("fake", fake.url())]));
     registry.load().await;
     let result = registry.call("broken", Object::new()).await.unwrap();
     assert_eq!(result["isError"], true, "a failed tool is a result");
 }
 
-fn stdio(command: &str, args: &[&str]) -> McpServer {
-    let transport = McpTransport::Stdio {
-        command: command.into(),
+fn stdio(command: &str, args: &[&str]) -> McpIntegration {
+    McpIntegration {
+        transport: McpTransport::Stdio,
+        command: Some(command.into()),
         args: args.iter().map(|a| (*a).to_owned()).collect(),
-        env: BTreeMap::from([("SITE".into(), "https://x".into())]),
+        env: BTreeMap::from([("SITE".into(), Secret::new("https://x"))]),
         env_from_config: BTreeMap::from([
             ("JIRA_API_TOKEN".into(), "TRACKER_TOKEN".into()),
             ("UNSET".into(), "NOT_CONFIGURED".into()),
         ]),
-    };
-    server("jira", transport)
+        ..McpIntegration::new("jira")
+    }
 }
 
 /// The child process of the next test, not a test.
@@ -291,18 +289,15 @@ async fn a_stdio_server_keeps_running_and_sees_no_secret_of_carrier() {
 
 #[tokio::test]
 async fn the_picker_shows_what_is_complete() {
-    let http = || McpTransport::Http { url: "https://mcp.example/mcp".into() };
-    let bearer = |key| McpAuth::Bearer(key);
-    let named = |name: &str| bearer(Some(ApiKey::Named(name.into())));
-    let empty = McpTransport::Http { url: String::new() };
+    let http = || "https://mcp.example/mcp".to_owned();
     let servers = servers(vec![
         server("open", http()),
-        McpServer { auth: named("TRACKER_TOKEN"), ..server("tracker", http()) },
-        McpServer { auth: named("NOT_CONFIGURED"), ..server("keyless", http()) },
-        McpServer { auth: bearer(None), ..server("undeclared", http()) },
-        McpServer { auth: McpAuth::GitHubApp, ..server("github", http()) },
-        McpServer { enabled: false, ..stdio("uvx", &[]) },
-        server("empty", empty),
+        keyed("tracker", http(), "TRACKER_TOKEN"),
+        keyed("keyless", http(), "NOT_CONFIGURED"),
+        McpIntegration { auth: McpAuth::Bearer, ..server("undeclared", http()) },
+        McpIntegration { auth: McpAuth::GithubApp, ..server("github", http()) },
+        McpIntegration { enabled: false, ..stdio("uvx", &[]) },
+        server("empty", ""),
         server("datasources", http()),
     ]);
     let found: Vec<_> = candidates(&servers).await.into_iter().map(|c| (c.name, c.configured)).collect();
@@ -323,9 +318,9 @@ async fn the_picker_shows_what_is_complete() {
 #[tokio::test]
 async fn the_access_catalogue_names_levels_but_no_address() {
     let hub = Hub::start().await;
-    let http = || McpTransport::Http { url: "https://mcp.example/mcp".into() };
-    let github = McpServer {
-        auth: McpAuth::GitHubApp,
+    let http = || "https://mcp.example/mcp".to_owned();
+    let github = McpIntegration {
+        auth: McpAuth::GithubApp,
         allowed_tools: Some(vec!["get_*".into()]),
         git_read: true,
         ..server("github", http())

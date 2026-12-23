@@ -29,9 +29,7 @@ impl RunHandle {
     /// value that arrives just before its step suspends is held until it does.
     pub async fn resume(&self, node: impl Into<String>, value: Value) -> Result<(), ResumeError> {
         let (ack, mut acked) = oneshot::channel();
-        self.deliveries
-            .send(Delivery { node: node.into(), value, ack })
-            .map_err(|_| ResumeError::NotExecuting)?;
+        self.deliveries.send(Delivery { node: node.into(), value, ack }).map_err(|_| ResumeError::NotExecuting)?;
         // A value sent while the execution drops its inbox can stay in the
         // channel, its `ack` alive, for as long as this handle exists. So watch
         // the channel as well; every ack is sent before it closes.

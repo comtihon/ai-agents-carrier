@@ -70,7 +70,7 @@ impl McpRegistry {
     pub async fn load(&self) {
         let loaded = self.loaded();
         let missing: Vec<_> =
-            self.servers.usable().filter(|u| u.server.eager && !loaded.contains_key(&u.server.name)).collect();
+            self.servers.usable().filter(|u| u.server.eager_start && !loaded.contains_key(&u.server.name)).collect();
         if missing.is_empty() {
             return;
         }

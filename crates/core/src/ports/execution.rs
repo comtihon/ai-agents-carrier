@@ -93,7 +93,13 @@ pub trait Messaging: Send + Sync {
     /// Post to a channel, or into a thread; the message id.
     async fn post(&self, channel: &str, thread: Option<&str>, body: Value) -> Result<String>;
     async fn open_dm(&self, user_id: &str) -> Result<String>;
-    async fn history(&self, channel: &str, thread: Option<&str>, oldest: Option<&str>, limit: u32) -> Result<Vec<Value>>;
+    async fn history(
+        &self,
+        channel: &str,
+        thread: Option<&str>,
+        oldest: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Value>>;
     async fn update(&self, channel: &str, message_id: &str, body: Value) -> Result<()>;
     async fn delete(&self, channel: &str, message_id: &str) -> Result<()>;
 }

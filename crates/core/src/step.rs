@@ -161,8 +161,8 @@ pub trait StepType: Send + Sync {
 }
 
 /// Whether an earlier execution of this visit may have left effects behind: it
-/// was cut off, failed and is retried, or suspended. [`carrier_graph::NodeContext::visit`]
+/// was cut off, failed and is retried, suspended, or asked to run again. [`carrier_graph::NodeContext::visit`]
 /// cannot tell, because a retried run counts visits from one again.
 pub fn is_replay(ctx: &carrier_graph::NodeContext) -> bool {
-    ctx.recovered || ctx.attempt > 1 || ctx.resume.is_some()
+    ctx.recovered || ctx.attempt > 1 || ctx.resume.is_some() || ctx.scratch.is_some()
 }

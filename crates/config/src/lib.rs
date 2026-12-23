@@ -14,11 +14,10 @@
 
 mod env;
 mod reader;
-mod secret;
 mod secrets;
 pub mod settings;
 
+pub use carrier_core::secret::Secret;
 pub use env::{environment, Vars};
-pub use secret::Secret;
 pub use secrets::{FetchSecret, SecretRef, Secrets};
 pub use settings::Settings;

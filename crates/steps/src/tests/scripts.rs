@@ -128,9 +128,8 @@ async fn inline_code_is_kept_in_the_library() {
 async fn racing_captures_leave_one_owner() {
     let library = library(&MemoryStore::new());
     let owners = ["ann", "bob"].map(|id| Ownership { owner_id: Some(id.into()), ..Ownership::default() });
-    let [ann, bob] = [&owners[0], &owners[1]].map(|owner| {
-        library.capture(InlineScript { key: "k", name: "n", description: "", code: "output = 1", owner })
-    });
+    let [ann, bob] = [&owners[0], &owners[1]]
+        .map(|owner| library.capture(InlineScript { key: "k", name: "n", description: "", code: "output = 1", owner }));
     let (ann, bob) = tokio::join!(ann, bob);
     assert!(ann.is_ok() != bob.is_ok(), "{ann:?} {bob:?}");
     let winner = if ann.is_ok() { &owners[0] } else { &owners[1] };

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ pub struct NodeContext {
     pub attempt: u32,
     /// The value [`crate::Engine::resume`] delivered, when continuing a suspension.
     pub resume: Option<Value>,
-    /// What the node stored when it suspended.
+    /// What the node stored when it suspended or asked to run again.
     pub scratch: Option<Value>,
     /// An earlier execution of this attempt was cut off before it was
     /// committed: the process died, the run was stopped, or another branch
@@ -61,6 +62,15 @@ pub enum NodeOutcome {
     /// The step waits for something outside the process. `scratch` comes back
     /// in [`NodeContext::scratch`] together with the resume value.
     Suspend { interrupt: Interrupt, update: State, scratch: Option<Value> },
+    /// The step is not finished: run it again after `after`, in the same visit
+    /// and attempt, holding no task until then. For polling something that
+    /// takes minutes or hours. The time is stored, so a restart neither
+    /// shortens nor repeats the wait.
+    ///
+    /// `scratch` comes back in [`NodeContext::scratch`]; a resume value does
+    /// not come back, so keep what is still needed of it. Do not use `null`:
+    /// it reads as no scratch, and the step would seem to start anew.
+    Again { after: Duration, update: State, scratch: Value },
 }
 
 impl NodeOutcome {
@@ -72,6 +82,11 @@ impl NodeOutcome {
     /// A successful step that writes one key.
     pub fn set(key: impl Into<String>, value: impl Into<Value>) -> Self {
         Self::Done(State::from_iter([(key.into(), value.into())]))
+    }
+
+    /// Run the step again after `after`, changing no state.
+    pub fn again(after: Duration, scratch: Value) -> Self {
+        Self::Again { after, update: State::new(), scratch }
     }
 
     pub fn suspend(interrupt: Interrupt) -> Self {
@@ -109,7 +124,7 @@ impl NodeError {
 /// One step of a graph.
 ///
 /// `run` may be called again for the same visit after a crash, a transient
-/// error or a suspension, so external effects must be idempotent or guarded
+/// error, a suspension or [`NodeOutcome::Again`], so external effects must be idempotent or guarded
 /// through [`NodeContext::scratch`].
 #[async_trait]
 pub trait Node: Send + Sync {

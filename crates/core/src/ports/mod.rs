@@ -19,13 +19,19 @@ mod streams;
 
 pub use access::AccessPolicy;
 pub use agent::{AgentOutput, AgentRuntime, AgentTask, Launched};
-pub use coding::{CodingService, CodingTask};
-pub use execution::{DataSourceCall, DataSources, MaintenanceJob, McpTools, Messaging, OperationInfo, RunStarter, ScriptOutput, ScriptRequest, ScriptRunner, ScriptWorkspace, SecretSource, StartRun};
+pub use coding::{CodingPace, CodingService, CodingTask};
+pub use execution::{
+    DataSourceCall, DataSources, MaintenanceJob, McpTools, Messaging, OperationInfo, RunStarter, ScriptOutput,
+    ScriptRequest, ScriptRunner, ScriptWorkspace, SecretSource, StartRun,
+};
 pub use identity::{ServiceIdentity, WorkspaceArchives};
 pub use lifecycle::{RunListener, RunResumer};
 pub use llm::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, LlmProvider, ToolCall, ToolSpec, Usage};
 pub use notify::{ChatAddon, Notifier, Suspension};
 pub use publish::{full_topic, glob_match, PublishRequest, PublishSpec, Publisher, TopicPolicy};
 pub use scripts::{InlineScript, ScriptCapture};
-pub use store::{BlobStore, ByteStream, KeyValueStore, Lease, LeaseInfo, LeaseStore, Repository, RunFilter, RunGroup, RunStore, RunSummary, SignedMethod};
+pub use store::{
+    BlobStore, ByteStream, KeyValueStore, Lease, LeaseInfo, LeaseStore, Repository, RunFilter, RunGroup, RunStore,
+    RunSummary, SignedMethod, Versioned,
+};
 pub use streams::{DataStreams, RecordStream, StreamOrigin, StreamRetention};

@@ -1,5 +1,5 @@
 use super::*;
-use crate::github::fixture::{pull, running, with, Hub, REPO};
+use crate::github::fixture::{check, pull, running, with, Hub, REPO};
 use crate::testing::{build, context, done, fatal, run};
 
 fn payload() -> Value {
@@ -162,16 +162,47 @@ async fn merges_what_is_green_and_allowed() {
     assert_eq!(hub.merges().await.len(), 1);
 }
 
+/// The scratch of a merge step that asked to look again after `seconds`.
+fn later(outcome: Result<NodeOutcome, NodeError>, seconds: f64) -> Value {
+    let Ok(NodeOutcome::Again { after, update, scratch }) = outcome else { panic!("not waiting: {outcome:?}") };
+    assert!(update.is_empty());
+    assert!((after.as_secs_f64() - seconds).abs() < 1.0, "{after:?}");
+    scratch
+}
+
 #[tokio::test]
-async fn a_repeated_merge_step_keeps_its_deadline() {
+async fn a_merge_looks_again_until_the_checks_are_green() {
     let hub = Hub::start().await;
     hub.policy(json!({"auto_merge": {"base_branches": ["staging"]}})).await;
     hub.checks("abc123", json!([running("t")]));
-    let past = json!(Utc::now().timestamp_millis() - 1);
-    let again = NodeContext { recovered: true, ..context(payload()) };
-    hub.effects.record(&EffectKey::of(&again, "merge-deadline"), past).await.unwrap();
+    let node = node(&hub, merge(json!({"wait_seconds": 1800, "poll_seconds": 45})));
+    let first = later(run(&node, payload()).await, 45.0);
+    // The pull request stays the one it began with, whatever the state says now.
+    let look = |state, scratch: &Value| NodeContext { scratch: Some(scratch.clone()), ..context(state) };
+    let second = later(node.run(look(json!({}), &first)).await, 45.0);
+    assert_eq!(first, second, "the deadline does not move");
+    hub.checks("abc123", json!([check("t", "success")]));
+    let update = done(node.run(look(json!({}), &second)).await);
+    assert_eq!(
+        update["step"],
+        json!({"ok": true, "operation": "merge", "repo": "acme/api", "number": 7, "result": {
+            "action": "merge", "repo": "acme/api", "pr_number": 7, "merged": true, "sha": "abc123", "reason": null}})
+    );
+    assert_eq!(hub.merges().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_merge_gives_up_at_its_stored_deadline() {
+    let hub = Hub::start().await;
+    hub.policy(json!({"auto_merge": {"base_branches": ["staging"]}})).await;
+    hub.checks("abc123", json!([running("t")]));
     let node = node(&hub, merge(json!({"wait_seconds": 1800})));
-    let error = fatal(node.run(again).await);
+    let mut scratch = later(run(&node, payload()).await, 30.0);
+    // The last look is at the deadline, not a whole poll later.
+    scratch["until"] = json!(Utc::now() + Duration::from_secs(10));
+    later(node.run(NodeContext { scratch: Some(scratch.clone()), ..context(payload()) }).await, 10.0);
+    scratch["until"] = json!(Utc::now() - Duration::from_secs(1));
+    let error = fatal(node.run(NodeContext { scratch: Some(scratch), ..context(payload()) }).await);
     assert!(error.contains("checks not green after 1800 s: check 't' is still in_progress"), "{error}");
 }
 

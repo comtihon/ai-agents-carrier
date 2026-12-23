@@ -3,6 +3,13 @@
 //! A step suspends with [`Waiting::suspend`] and reads the answer with
 //! [`Resume::of`] when it runs again. The run service maps the kind to a run
 //! status; nothing else needs to know which step type is waiting.
+//!
+//! A step that nobody will continue, because it polls (CI checks, a busy lock,
+//! a free slot), does not suspend: it returns
+//! [`NodeOutcome::Again`] and runs again after that time with its scratch. The
+//! run and the step stay `running`, the visit is not counted again, and the
+//! `when` guard is not evaluated again. [`crate::step::is_replay`] holds then:
+//! effects of the earlier executions exist.
 
 use carrier_graph::{Interrupt, NodeContext, NodeError, NodeOutcome};
 use serde::{Deserialize, Serialize};
@@ -35,7 +42,9 @@ pub enum Waiting {
         rejection_continues: bool,
     },
     Questions(Vec<String>),
-    Agent { agent_url: String },
+    Agent {
+        agent_url: String,
+    },
     Quota(RunPause),
 }
 
@@ -72,12 +81,10 @@ impl Waiting {
                 let stored = ApprovalPayload::deserialize(payload).map_err(broken)?;
                 Ok(Self::Approval { payload: stored.payload, rejection_continues: stored.rejection_continues })
             }
-            kind::ASK_CONTEXT => {
-                Vec::<String>::deserialize(&payload["questions"]).map(Self::Questions).map_err(broken)
+            kind::ASK_CONTEXT => Vec::<String>::deserialize(&payload["questions"]).map(Self::Questions).map_err(broken),
+            kind::AGENT => {
+                String::deserialize(&payload["agent_url"]).map(|agent_url| Self::Agent { agent_url }).map_err(broken)
             }
-            kind::AGENT => String::deserialize(&payload["agent_url"])
-                .map(|agent_url| Self::Agent { agent_url })
-                .map_err(broken),
             kind::QUOTA => RunPause::deserialize(payload).map(Self::Quota).map_err(broken),
             other => Err(Error::Internal(format!("unknown interrupt kind '{other}'"))),
         }
@@ -155,11 +162,17 @@ pub struct Decision {
 pub enum Resume {
     Decision(Decision),
     /// Answers by question index: `{"0": "yes"}`.
-    Answers { answers: Object },
-    AgentOutput { output: Object },
+    Answers {
+        answers: Object,
+    },
+    AgentOutput {
+        output: Object,
+    },
     /// The agent gave up. The compiler's step wrapper fails the step with this;
     /// a node never sees it.
-    AgentFailed { error: String },
+    AgentFailed {
+        error: String,
+    },
     QuotaAvailable,
 }
 

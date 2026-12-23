@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::ports::{
@@ -7,7 +8,7 @@ use carrier_core::ports::{
 };
 use carrier_core::step::StepType;
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_graph::{NodeContext, NodeError, NodeOutcome};
+use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::{HttpClient, HttpOptions};
 use carrier_store::MemoryStore;
 use wiremock::matchers::{body_json, header, method, path};
@@ -204,6 +205,8 @@ async fn a_sub_workflow_is_started_once_and_not_waited_for() {
 struct Coder {
     log: Mutex<Vec<String>>,
     broken: bool,
+    /// What the next looks find; afterwards the task is done.
+    looks: Mutex<Vec<Result<Option<Value>>>>,
 }
 
 #[async_trait]
@@ -222,6 +225,14 @@ impl CodingService for Coder {
         }
     }
 
+    async fn look(&self, conversation: &str, task: &CodingTask) -> Result<Option<Value>> {
+        let next = self.looks.lock().unwrap().pop();
+        match next {
+            Some(found) => found,
+            None => self.wait(conversation, task).await.map(Some),
+        }
+    }
+
     async fn close(&self, conversation: &str) -> Result<()> {
         self.log.lock().unwrap().push(format!("close {conversation}"));
         Ok(())
@@ -234,13 +245,13 @@ async fn a_coding_task_keeps_its_conversation() {
     let kind = Execute::new(Some(Arc::clone(&coder) as _), effects());
     let node = build(&kind, json!({"conversation_id": "main"})).unwrap();
     let state = json!({"repo": "r", "plan": "p"});
-    let NodeOutcome::Done(update) = node.run(context(state.clone())).await.unwrap() else { panic!() };
+    let NodeOutcome::Done(update) = to_the_end(&node, context(state.clone())).await.unwrap() else { panic!() };
     assert_eq!(
         Value::from(update.clone()),
         json!({"s_result": {"pr": 1}, "_openhands_conv_s": "c1", "_conv_map": {"main": "c1"}})
     );
     // After a crash the step waits for the task it already gave out.
-    node.run(NodeContext { recovered: true, ..context(state) }).await.unwrap();
+    to_the_end(&node, NodeContext { recovered: true, ..context(state) }).await.unwrap();
     assert_eq!(*coder.log.lock().unwrap(), ["start r p", "wait c1", "wait c1"]);
 
     let run = json!({"id": "run-1", "graph_id": "wf", "status": "completed", "state": update});
@@ -250,13 +261,64 @@ async fn a_coding_task_keeps_its_conversation() {
     let off = Execute::new(None, effects());
     assert_eq!(done(&off, json!({}), json!({})).await["s_result"], "OpenHands not configured");
     let broken = Execute::new(Some(Arc::new(Coder { broken: true, ..Coder::default() })), effects());
-    assert_eq!(failed(&broken, json!({}), json!({})).await.0["s_result"]["error"], "agent failed");
-    let strict = run_strict(&broken).await;
+    let node = build(&broken, json!({})).unwrap();
+    let NodeOutcome::Failed { update, .. } = to_the_end(&node, context(json!({}))).await.unwrap() else { panic!() };
+    assert_eq!(update["s_result"]["error"], "agent failed");
+    let strict = to_the_end(&build(&broken, json!({"stop_on_failure": true})).unwrap(), context(json!({}))).await;
     assert_eq!(strict, Err(NodeError::Fatal("agent failed".into())));
 }
 
-async fn run_strict(kind: &Execute) -> crate::outcome::Outcome {
-    run(kind, json!({"id": "t", "stop_on_failure": true}), json!({})).await
+#[tokio::test]
+async fn a_working_conversation_holds_no_task() {
+    let blip = || Err(Error::Unavailable("503".into()));
+    let node_with = |looks: Vec<Result<Option<Value>>>| {
+        let coder = Arc::new(Coder { looks: Mutex::new(looks), ..Coder::default() });
+        (build(&Execute::new(Some(Arc::clone(&coder) as _), effects()), json!({})).unwrap(), coder)
+    };
+    let state = json!({"repo": "r", "plan": "p"});
+    let look = |scratch: &Option<Value>| NodeContext { scratch: scratch.clone(), ..context(state.clone()) };
+    let asleep = |outcome: crate::outcome::Outcome| {
+        let Ok(NodeOutcome::Again { after, scratch, .. }) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(after, Duration::from_secs(10));
+        Some(scratch)
+    };
+
+    let (node, coder) = node_with(vec![blip(), Ok(None)]);
+    let first = asleep(node.run(look(&None)).await);
+    assert_eq!(*coder.log.lock().unwrap(), ["start r p"]);
+    let working = asleep(node.run(look(&first)).await);
+    assert_eq!(working, first);
+    let second = asleep(node.run(look(&working)).await);
+    assert_eq!(second.as_ref().unwrap()["failures"], 1);
+    let NodeOutcome::Done(update) = node.run(look(&second)).await.unwrap() else { panic!() };
+    assert_eq!((&update["s_result"], &update["_openhands_conv_s"]), (&json!({"pr": 1}), &json!("c1")));
+    assert_eq!(*coder.log.lock().unwrap(), ["start r p", "wait c1"], "the task is given out once");
+
+    // It takes too long.
+    let (node, _) = node_with(vec![Ok(None)]);
+    let mut late = first.clone().unwrap();
+    late["until"] = json!("2020-01-01T00:00:00Z");
+    let outcome = node.run(look(&Some(late))).await.unwrap();
+    let NodeOutcome::Failed { error, .. } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(error, "OpenHands conversation c1 did not finish within 3600s");
+
+    // The service stays away.
+    let (node, _) = node_with(vec![blip()]);
+    let mut lost = first.unwrap();
+    lost["failures"] = json!(5);
+    assert!(matches!(node.run(look(&Some(lost))).await, Ok(NodeOutcome::Failed { .. })));
+}
+
+/// Run a node again and again, as the engine does, without the pauses.
+async fn to_the_end(node: &Arc<dyn Node>, mut ctx: NodeContext) -> crate::outcome::Outcome {
+    loop {
+        match node.run(ctx.clone()).await {
+            Ok(NodeOutcome::Again { scratch, .. }) => {
+                ctx = NodeContext { scratch: Some(scratch), recovered: false, ..ctx };
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 #[tokio::test]

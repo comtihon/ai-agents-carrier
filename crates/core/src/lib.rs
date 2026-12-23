@@ -6,9 +6,13 @@
 //! outside; adapters live in their own crates. Nothing here does I/O.
 
 pub mod error;
+pub mod integrations;
 pub mod interrupt;
+pub mod live;
 pub mod model;
 pub mod ports;
+pub mod schema;
+pub mod secret;
 pub mod step;
 
 pub use error::{Error, Result};

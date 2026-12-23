@@ -7,5 +7,6 @@ mod durability;
 mod failures;
 mod races;
 mod routing;
+mod sleeping;
 mod support;
 mod suspension;

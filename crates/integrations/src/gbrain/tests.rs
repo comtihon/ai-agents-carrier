@@ -9,7 +9,7 @@ use carrier_core::model::WorkflowDefinition;
 use carrier_core::ports::{KeyValueStore, MaintenanceJob, Repository};
 use carrier_core::step::StepType;
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_graph::NodeOutcome;
+use carrier_graph::{NodeContext, NodeOutcome};
 use carrier_net::EgressPolicy;
 use chrono::Utc;
 use futures::FutureExt;
@@ -21,7 +21,9 @@ use crate::mcp::{respond, McpService};
 use crate::shared::secrets::SecretInput;
 use crate::shared::settings::IntegrationDoc;
 use crate::shared::signature;
-use crate::testing::{build, clients, done, fatal, object, run, vault, workflow, MemoryKv, MemoryRepo, Starter};
+use crate::testing::{
+    build, clients, context, done, fatal, object, run, vault, workflow, MemoryKv, MemoryRepo, Starter,
+};
 
 /// A gbrain that implements the executor contract, with its token endpoint.
 struct Fake {
@@ -439,6 +441,39 @@ async fn a_teams_settings_are_worthless_to_another_team() {
 }
 
 #[tokio::test]
+async fn an_unusable_team_entry_is_left_out_and_a_global_one_is_an_error() {
+    let fake = Fake::start().await;
+    let oauth = |change: fn(&mut OAuthClient)| {
+        let mut entry = fake.oauth(TokenAuthMethod::ClientSecretBasic);
+        if let BrainAuth::ClientCredentials(client) = &mut entry.auth {
+            change(client);
+        }
+        entry
+    };
+    let slow = BrainDeployment { timeout: Duration::from_secs(121), ..fake.deployment("k") };
+    for (entry, usable) in [
+        (oauth(|_| {}), true),
+        (oauth(|client| client.client_id = " ".into()), false),
+        (oauth(|client| client.token_url = "ftp://x".into()), false),
+        (oauth(|client| client.scope = "s".repeat(513)), false),
+        (slow, false),
+    ] {
+        let teams = [("t-p".to_owned(), entry)].into();
+        let setup = setup(BrainsConfig { teams, ..config(None) });
+        assert_eq!(setup.brains.any_configured().await, usable);
+    }
+    let deps = BrainDeps {
+        settings: None,
+        teams: Arc::new(MemoryRepo::<Team>::default()),
+        vault: vault(&[]),
+        clients: clients(),
+        egress: EgressPolicy::default(),
+    };
+    let error = Brains::new(config(Some(oauth(|client| client.client_id.clear()))), deps).err().unwrap();
+    assert!(error.to_string().contains("client_id"), "{error}");
+}
+
+#[tokio::test]
 async fn any_brain_counts_as_configured() {
     let fake = Fake::start().await;
     let empty = setup(config(None));
@@ -457,7 +492,11 @@ async fn maintenance_runs_until_done_and_waits_out_a_busy_brain() {
     *fake.state.busy.lock().unwrap() = 1;
     let step = json!({"id": "sync", "type": "gbrain_maintenance", "phase": "sync", "source_id": "{src}"});
     let node = build(&BrainMaintenanceStep::new(setup.brains.clone()), step, json!([])).unwrap();
-    let update = done(run(&node, json!({"src": "repo-1"})).await);
+    let state = json!({"src": "repo-1"});
+    let Ok(NodeOutcome::Again { after, scratch, .. }) = run(&node, state.clone()).await else { panic!("not busy") };
+    // What gbrain asked for, but at least half a second.
+    assert_eq!(after, Duration::from_millis(500));
+    let update = done(node.run(NodeContext { scratch: Some(scratch), ..context(state) }).await);
     assert_eq!(
         update["sync"],
         json!({
@@ -473,6 +512,30 @@ async fn maintenance_runs_until_done_and_waits_out_a_busy_brain() {
     assert!(calls.iter().all(|c| c["source_id"] == "repo-1" && !c.contains_key("max_usd")));
     let seen = fake.state.calls.lock().unwrap();
     assert!(seen.iter().all(|call| call.3 == "run-1"), "gbrain's audit log names the run");
+}
+
+/// The batches done before the lock was taken are kept, and a brain that stays
+/// busy is given up.
+#[tokio::test]
+async fn a_busy_brain_is_asked_again_with_the_progress_so_far() {
+    let fake = Fake::start().await;
+    let setup = setup(config(Some(fake.deployment("k"))));
+    let step = json!({"id": "s", "type": "gbrain_maintenance", "phase": "sync"});
+    let node = build(&BrainMaintenanceStep::new(setup.brains.clone()), step, json!([])).unwrap();
+    let progress = json!({"busy": 0, "outcome": {
+        "phase": "sync", "done": false, "batches": 2, "cursor": "c2", "spent_usd": 0.8, "busy_waits": 0,
+        "stats": {"processed": 20, "written": 0, "skipped": 0, "errors": 0}, "stopped": null}});
+    let look = |scratch: Value| node.run(NodeContext { scratch: Some(scratch), ..context(json!({})) });
+    *fake.state.busy.lock().unwrap() = 21;
+    let mut scratch = progress;
+    for waits in 1..=20 {
+        let Ok(NodeOutcome::Again { scratch: next, .. }) = look(scratch).await else { panic!("not busy") };
+        assert_eq!((&next["busy"], &next["outcome"]["batches"]), (&json!(waits), &json!(2)));
+        scratch = next;
+    }
+    assert!(fatal(look(scratch.clone()).await).contains("maintenance_busy"));
+    let update = done(look(scratch).await);
+    assert_eq!((&update["s"]["batches"], &update["s"]["busy_waits"]), (&json!(3), &json!(20)));
 }
 
 #[tokio::test]

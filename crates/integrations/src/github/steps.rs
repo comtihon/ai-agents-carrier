@@ -10,9 +10,8 @@ use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_steps::triggers::{EventTrigger, TRIGGER_PAYLOAD};
 use carrier_steps::{EffectKey, Effects};
-use chrono::Utc;
-use serde::Deserialize;
-use tokio::time::Instant;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::merge::{self, Merge};
@@ -30,6 +29,8 @@ const TRIGGER: EventTrigger =
     });
 /// Longest wait for checks: a merge step must not hold a run for days.
 const MAX_MERGE_WAIT: Duration = Duration::from_secs(7200);
+/// Shortest time between two looks at the checks.
+const MIN_POLL: Duration = Duration::from_secs(1);
 
 /// `github_trigger`: publishes the event a routing rule started the run for.
 ///
@@ -189,6 +190,7 @@ impl StepType for GitHubStep {
 }
 
 /// What a step acts on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Subject {
     repo: String,
     number: String,
@@ -199,6 +201,8 @@ enum Done {
     Result(Value),
     /// The pull request is over: end the run.
     Cancel(String),
+    /// Look again after this time, with this scratch.
+    Later(Duration, Value),
 }
 
 impl GitHubNode {
@@ -251,8 +255,8 @@ impl GitHubNode {
                 json!({"removed": removed})
             }
             Operation::Merge => {
-                let merge = self.merge(ctx, &client, &repo, number);
-                self.effects.once(&EffectKey::of(ctx, "merge"), merge).await?
+                let waiting = self.merge_wait(ctx, subject, number)?;
+                return self.merge(state, &client, &repo, &waiting).await;
             }
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
@@ -282,10 +286,10 @@ impl GitHubNode {
         Ok(Duration::from_secs_f64(seconds.clamp(0.0, MAX_MERGE_WAIT.as_secs_f64())))
     }
 
-    /// Wait until the head commit is green, then merge it. The deadline is
-    /// stored, so a restarted step does not wait from the beginning.
-    async fn merge(&self, ctx: &NodeContext, client: &Installation, repo: &Repo, number: u64) -> Result<Value> {
-        let method = match render(self.config.merge_method.as_ref(), &ctx.state).as_str() {
+    /// Merge once the head commit is green. While checks are pending the step
+    /// asks to be run again, holding no task.
+    async fn merge(&self, state: &Object, client: &Installation, repo: &Repo, waiting: &MergeWait) -> Result<Done> {
+        let method = match render(self.config.merge_method.as_ref(), state).as_str() {
             "" => None,
             "merge" => Some(MergeMethod::Merge),
             "squash" => Some(MergeMethod::Squash),
@@ -297,41 +301,53 @@ impl GitHubNode {
                 )))
             }
         };
-        let wait = self.seconds("wait_seconds", self.config.wait_seconds.as_ref(), &ctx.state, 1800.0)?;
-        let every = self.seconds("poll_seconds", self.config.poll_seconds.as_ref(), &ctx.state, 30.0)?;
-        let deadline = Instant::now() + self.remaining(ctx, wait).await?;
+        let every = self.seconds("poll_seconds", self.config.poll_seconds.as_ref(), state, 30.0)?;
         let policy = self.github.policy().await?.auto_merge;
-        loop {
-            let why = match merge::poll(client, repo, number, &policy, method).await? {
-                Merge::Merged { sha, already } => {
-                    let mut result = json!({
-                        "action": "merge", "repo": repo.as_str(), "pr_number": number, "merged": true, "sha": sha,
-                    });
-                    result[if already { "already_merged" } else { "reason" }] =
-                        if already { json!(true) } else { Value::Null };
-                    return Ok(result);
-                }
-                Merge::Refused(why) => return Err(Error::Conflict(format!("not merged: {why}"))),
-                Merge::Pending(why) => why,
-            };
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let waited = wait.as_secs();
-                return Err(Error::Conflict(format!("not merged: checks not green after {waited} s: {why}")));
+        let number = waiting.number;
+        let why = match merge::poll(client, repo, number, &policy, method).await? {
+            Merge::Merged { sha, already } => {
+                let mut result = json!({
+                    "action": "merge", "repo": repo.as_str(), "pr_number": number, "merged": true, "sha": sha,
+                });
+                result[if already { "already_merged" } else { "reason" }] =
+                    if already { json!(true) } else { Value::Null };
+                return Ok(Done::Result(result));
             }
-            tokio::time::sleep(every.min(left).max(Duration::from_secs(1))).await;
+            Merge::Refused(why) => return Err(Error::Conflict(format!("not merged: {why}"))),
+            Merge::Pending(why) => why,
+        };
+        let left = (waiting.until - Utc::now()).to_std().unwrap_or_default();
+        if left.is_zero() {
+            let waited = waiting.seconds;
+            return Err(Error::Conflict(format!("not merged: checks not green after {waited} s: {why}")));
         }
+        Ok(Done::Later(every.min(left).max(MIN_POLL), json!(waiting)))
     }
 
-    async fn remaining(&self, ctx: &NodeContext, wait: Duration) -> Result<Duration> {
-        let key = EffectKey::of(ctx, "merge-deadline");
-        let now = Utc::now().timestamp_millis();
-        if let Some(until) = self.effects.recall(&key).await?.and_then(|v| v.as_i64()) {
-            return Ok(Duration::from_millis(u64::try_from(until - now).unwrap_or_default()));
+    /// The wait the step is in, or a new one that begins now.
+    fn merge_wait(&self, ctx: &NodeContext, subject: &Subject, number: u64) -> Result<MergeWait> {
+        if let Some(waiting) = MergeWait::of(ctx) {
+            return Ok(waiting);
         }
-        let until = now + i64::try_from(wait.as_millis()).unwrap_or(i64::MAX / 2);
-        self.effects.record(&key, json!(until)).await?;
-        Ok(wait)
+        let wait = self.seconds("wait_seconds", self.config.wait_seconds.as_ref(), &ctx.state, 1800.0)?;
+        Ok(MergeWait { until: Utc::now() + wait, seconds: wait.as_secs(), subject: subject.clone(), number })
+    }
+}
+
+/// Scratch of a merge step between two looks. The pull request is part of it:
+/// a parallel step that changes the state must not redirect the merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MergeWait {
+    until: DateTime<Utc>,
+    /// The whole wait, for the message.
+    seconds: u64,
+    subject: Subject,
+    number: u64,
+}
+
+impl MergeWait {
+    fn of(ctx: &NodeContext) -> Option<Self> {
+        Self::deserialize(ctx.scratch.as_ref()?).ok()
     }
 }
 
@@ -343,9 +359,10 @@ impl Node for GitHubNode {
             // The pull request is gone; labels are still cleaned up.
             return Ok(NodeOutcome::Skipped);
         }
-        let subject = self.subject(&ctx.state);
+        let subject = MergeWait::of(&ctx).map_or_else(|| self.subject(&ctx.state), |waiting| waiting.subject);
         let result = match self.act(&ctx, &subject).await {
             Ok(Done::Cancel(reason)) => return Err(NodeError::CancelRun(reason)),
+            Ok(Done::Later(after, scratch)) => return Ok(NodeOutcome::again(after, scratch)),
             Ok(Done::Result(result)) => Ok(result),
             Err(error) => Err(error),
         };

@@ -12,6 +12,7 @@ conformance!(
     definitions_are_stored_whole,
     insert_refuses_a_taken_id,
     replace_if_compares_and_swaps,
+    a_version_is_replaced_once,
     find_matches_fields,
     unique_names_are_enforced,
     repositories_of_one_type_share_data,
@@ -117,6 +118,32 @@ async fn replace_if_compares_and_swaps(store: Store) {
     assert!(!items.replace_if(&next, "changed_at", &json!(null)).await.unwrap());
     assert!(items.replace_if(&next, "changed_at", &json!(first)).await.unwrap());
     assert!(items.replace_if(&item("c", 3), "changed_at", &json!(null)).await.unwrap());
+}
+
+async fn a_version_is_replaced_once(store: Store) {
+    let items = store.repository::<Item>();
+    assert!(items.get_versioned("a").await.unwrap().is_none());
+    items.insert(&item("a", 0)).await.unwrap();
+    let read = items.get_versioned("a").await.unwrap().unwrap();
+    assert_eq!(read.item, item("a", 0));
+    let results = at_once(8, |i| {
+        let (items, version) = (store.repository::<Item>(), read.version.clone());
+        async move { items.replace_version(&item("a", 1 + i as u32), &version).await.unwrap() }.boxed()
+    })
+    .await;
+    assert_eq!(results.iter().filter(|replaced| **replaced).count(), 1);
+
+    // Every kind of write makes a new version, also one that changes nothing.
+    let version = || async { items.get_versioned("a").await.unwrap().unwrap().version };
+    let before = version().await;
+    items.put(&item("a", 1)).await.unwrap();
+    let put = version().await;
+    assert!(items.replace_if(&item("a", 1), "version", &json!(1)).await.unwrap());
+    for outdated in [&before, &put, &json!(null)] {
+        assert!(!items.replace_version(&item("a", 9), outdated).await.unwrap());
+    }
+    items.delete("a").await.unwrap();
+    assert!(!items.replace_version(&item("a", 9), &json!(null)).await.unwrap());
 }
 
 async fn find_matches_fields(store: Store) {

@@ -55,7 +55,7 @@ impl McpBroker {
     /// Check a request to `server`; answer its messages with
     /// [`crate::mcp::respond`] on the session.
     pub async fn admit(&self, server: &str, sender: &Sender<'_>) -> Result<McpSession> {
-        let upstream = self.servers.get(server).filter(|u| u.server.brokered);
+        let upstream = self.servers.get(server).filter(|u| u.server.brokered());
         let covers = |grant: &carrier_auth::grants::AgentGrant| upstream.is_some() && grant.mcp.contains_key(server);
         let sender = self.gate.admit("mcp", server, sender, &covers, "server not granted").await?;
         let upstream = upstream.cloned().ok_or_else(|| Error::Forbidden(FORBIDDEN.into()))?;
@@ -78,7 +78,7 @@ impl McpBroker {
         if sender.identity == UNVERIFIED {
             return refuse("denied: unverified sender", Error::Forbidden(FORBIDDEN.into()));
         }
-        if !upstream.server.offers_git() {
+        if !upstream.server.git_read_enabled() {
             return refuse("denied: git_read off", Error::NotFound("Not found".into()));
         }
         let options = sender.grant.mcp_opts.get(server).cloned().unwrap_or_default();

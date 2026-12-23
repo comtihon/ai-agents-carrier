@@ -78,9 +78,11 @@ impl StepNode {
     }
 
     /// Whether the guard, a state key, is unset or falsy. Only that key is
-    /// loaded: what a skipped step would read may be large.
+    /// loaded: what a skipped step would read may be large. A step that has
+    /// begun its work is not skipped any more.
     async fn skips(&self, ctx: &NodeContext) -> Result<bool, NodeError> {
-        let Some(key) = self.when.as_ref().filter(|_| ctx.resume.is_none()) else { return Ok(false) };
+        let begun = ctx.resume.is_some() || ctx.scratch.is_some();
+        let Some(key) = self.when.as_ref().filter(|_| !begun) else { return Ok(false) };
         let Some(value) = ctx.state.get(key) else { return Ok(true) };
         Ok(match (&self.outputs, OutputRef::of(value)) {
             (Some(outputs), Some(reference)) => !truthy(&outputs.value(&reference).await?),
@@ -168,6 +170,9 @@ impl StepNode {
                 interrupt.payload = masker().mask_known(interrupt.payload);
                 let scratch = scratch.map(|scratch| masker().mask_known(scratch));
                 NodeOutcome::Suspend { interrupt, update: finish(update).await?, scratch }
+            }
+            NodeOutcome::Again { after, update, scratch } => {
+                NodeOutcome::Again { after, update: finish(update).await?, scratch: masker().mask_known(scratch) }
             }
         })
     }

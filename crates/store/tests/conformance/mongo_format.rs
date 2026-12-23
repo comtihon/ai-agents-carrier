@@ -102,9 +102,15 @@ async fn reads_and_writes_existing_definitions() {
         let read = workflows.get("w").await.unwrap().unwrap();
         assert_eq!((read.id.as_str(), read.created_at), ("w", moment()));
         assert_eq!(read.steps[0].config["position"], json!({"x": 1.5, "y": 2}));
-        workflows.put(&read).await.unwrap();
+        // Written by another version, so without a mark.
+        let found = workflows.get_versioned("w").await.unwrap().unwrap();
+        assert!(workflows.replace_version(&read, &found.version).await.unwrap());
+        assert!(!workflows.replace_version(&read, &found.version).await.unwrap());
         let written = stored(&database, "workflow_definitions", "w").await;
         assert!(!written.contains_key("id"));
+        // Models do not know the mark of a version, so no API shows it.
+        assert!(written.contains_key("_rev"));
+        assert!(serde_json::to_value(workflows.get("w").await.unwrap()).unwrap().get("_rev").is_none());
         assert_eq!((&written["created_at"], &written["updated_at"]), (&at.into(), &at.into()));
         let grant = written.get_array("grants").unwrap()[0].as_document().unwrap();
         assert_eq!(grant["granted_at"], at.into());

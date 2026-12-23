@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_core::interrupt::Waiting;
+use carrier_core::live::is_live;
 use carrier_core::model::{Run, RunStatus, StepStatus, WaitingTransition};
 use carrier_core::ports::RunStore;
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_expr::truthy;
 use carrier_graph::{Checkpoint, EngineError, Event, Observer, StepResult, Target};
 use chrono::Utc;
 
@@ -20,18 +20,6 @@ use crate::outputs::input_snapshot;
 
 /// Pseudo step in `step_outputs` with what a paused run waits for.
 pub(super) const INTERRUPT: &str = "__interrupt__";
-
-/// State keys written straight to the document while a step runs (progress,
-/// workspaces, live token counts). The checkpoint does not know them, so they
-/// are carried over instead of being erased by the next commit.
-const OUT_OF_BAND: [&str; 6] = [
-    "_agent_progress_",
-    "_runner_workspace_",
-    "_quota_checkpoint_",
-    "_live_token_usage_",
-    "_pending_question",
-    on_finish::RECORD,
-];
 
 /// Writes one run on behalf of the execution that holds `epoch`.
 #[derive(Clone)]
@@ -81,11 +69,12 @@ pub(super) fn fail_step(run: &mut Run, step_id: &str, error: &str) {
     }
 }
 
-/// The checkpoint's state plus what was written past it.
+/// The checkpoint's state plus what was written past it: live keys of running
+/// steps and the `on_finish` record. A key that is null was taken back.
 fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
+    let past = |key: &str, value: &Value| !value.is_null() && (is_live(key) || key == on_finish::RECORD);
     let mut state = checkpoint.clone();
-    let kept = stored.iter().filter(|(key, value)| OUT_OF_BAND.iter().any(|p| key.starts_with(p)) && truthy(value));
-    state.extend(kept.map(|(k, v)| (k.clone(), v.clone())));
+    state.extend(stored.iter().filter(|(k, v)| past(k, v)).map(|(k, v)| (k.clone(), v.clone())));
     state
 }
 
@@ -126,7 +115,11 @@ impl Projection {
     fn apply_event(&self, run: &mut Run, checkpoint: &Checkpoint, event: &Event) {
         let visit = |node: &str| checkpoint.visits.get(node).copied().unwrap_or_default();
         match event {
-            Event::Started { node, visit, attempt } => {
+            // Another look of a step that never stopped running for clients.
+            Event::Started { node, woken: true, .. } => {
+                run.step_statuses.insert(node.clone(), StepStatus::Running);
+            }
+            Event::Started { node, visit, attempt, woken: false } => {
                 run.step_statuses.insert(node.clone(), StepStatus::Running);
                 run.current_step = Some(node.clone());
                 if let Some(step) = self.steps.get(node) {
@@ -143,6 +136,12 @@ impl Projection {
             Event::Finished { node, result, update } => finish_step(run, node, result, update),
             Event::Retrying { node, attempt, at, error } => {
                 tracing::info!(run = %run.id, step = %node, attempt, %at, %error, "step will be retried");
+            }
+            Event::Sleeping { node, until } => {
+                tracing::debug!(run = %run.id, step = %node, %until, "step looks again later");
+                run.step_statuses.insert(node.clone(), StepStatus::Running);
+                // It works: the run does not crash its server in a loop.
+                run.recovery_attempts = 0;
             }
             Event::Suspended { node, interrupt } => {
                 let Ok(waiting) = Waiting::from_interrupt(interrupt) else { return };

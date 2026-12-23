@@ -15,7 +15,7 @@ use super::brain::Brain;
 use super::brains::{BrainRef, Brains};
 use super::client::BrainCall;
 use super::events::Trigger;
-use super::maintenance::{Phase, DEFAULT_MAX_BATCHES};
+use super::maintenance::{Pass, Phase, Progress as PhaseProgress, DEFAULT_MAX_BATCHES};
 use crate::shared::json::text;
 use crate::shared::signature::idempotency_key;
 use crate::shared::steps::{flag, render, text_field, Recorder};
@@ -184,14 +184,16 @@ impl Node for MaintenanceNode {
         let phase = render(self.config.phase.as_ref(), &ctx.state);
         let brain = self.caller.brain(&ctx.state).await;
         let id = brain.as_ref().ok().map(|b| b.id().to_owned());
-        let work = async {
-            let outcome = self.phase(&ctx)?.run(&brain?.client().await?, self.caller.options(&ctx)).await?;
-            match json!(outcome) {
+        let progress = ctx.scratch.as_ref().and_then(|s| PhaseProgress::deserialize(s).ok());
+        let work = async { self.phase(&ctx)?.run(&brain?.client().await?, self.caller.options(&ctx), progress).await };
+        let result = match work.await {
+            Ok(Pass::Busy(after, progress)) => return Ok(NodeOutcome::again(after, json!(progress))),
+            Ok(Pass::Ended(outcome)) => match json!(outcome) {
                 Value::Object(fields) => Ok(fields),
                 _ => Err(Error::internal("an outcome is an object")),
-            }
+            },
+            Err(error) => Err(error),
         };
-        let result = work.await;
         self.caller.finish(&ctx, ("phase", &phase), id.as_deref(), result)
     }
 }

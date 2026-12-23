@@ -60,6 +60,20 @@ pub fn ask() -> Arc<dyn Node> {
     })
 }
 
+/// Looks `times` times, `pause` apart, then stores what it saw of itself:
+/// `[visit, attempt, recovered]`, and one mark per look in `<node>_looks`.
+pub fn poll(times: i64, pause: Duration) -> Arc<dyn Node> {
+    step(move |ctx| async move {
+        let looks = ctx.scratch.as_ref().and_then(|s| s["looks"].as_i64()).unwrap_or(0) + 1;
+        let update = State::from_iter([(format!("{}_looks", ctx.node), json!(looks))]);
+        if looks < times {
+            return Ok(NodeOutcome::Again { after: pause, update, scratch: json!({ "looks": looks }) });
+        }
+        let seen = json!([ctx.visit, ctx.attempt, ctx.recovered]);
+        Ok(NodeOutcome::Done(update.into_iter().chain([(ctx.node, seen)]).collect()))
+    })
+}
+
 /// Records a failure, the way a step without an exception fails.
 pub fn failing() -> Arc<dyn Node> {
     step(|_| async { Ok(NodeOutcome::Failed { update: State::new(), error: "boom".into() }) })
@@ -145,10 +159,12 @@ impl Journal {
 impl Observer for Journal {
     async fn on_commit(&self, _: &Checkpoint, events: &[Event]) -> Result<(), EngineError> {
         let lines = events.iter().map(|event| match event {
-            Event::Started { node, visit, attempt } => format!("start {node} {visit}.{attempt}"),
+            Event::Started { node, visit, attempt, woken: false } => format!("start {node} {visit}.{attempt}"),
+            Event::Started { node, visit, attempt, woken: true } => format!("wake {node} {visit}.{attempt}"),
             Event::Finished { node, result, .. } => format!("finish {node} {result:?}"),
             Event::Retrying { node, attempt, error, .. } => format!("retry {node} {attempt} {error}"),
             Event::Suspended { node, interrupt } => format!("suspend {node} {}", interrupt.kind),
+            Event::Sleeping { node, .. } => format!("sleep {node}"),
             Event::Resumed { node } => format!("resume {node}"),
             Event::Routed { from, to, reason, .. } => format!("route {from} {to:?} {reason}"),
             Event::Superseded { node } => format!("superseded {node}"),

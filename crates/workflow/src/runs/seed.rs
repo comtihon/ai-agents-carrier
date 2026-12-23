@@ -5,6 +5,7 @@
 //! engine did when it continued a run.
 
 use carrier_core::interrupt::Waiting;
+use carrier_core::live::is_live;
 use carrier_core::model::{Run, RunPause, RunStatus, StepStatus};
 use carrier_core::step::Step;
 use carrier_core::{Object, Value};
@@ -33,7 +34,9 @@ pub(super) fn rebuilt_state(run: &Run, steps: &[Step]) -> Object {
         }
     }
     for (key, value) in &run.state {
-        let internal = key.starts_with('_') || matches!(key.as_str(), "trigger_payload" | "trigger_info");
+        // Live keys stay in the document; a copy here would outlive them.
+        let internal =
+            (key.starts_with('_') && !is_live(key)) || matches!(key.as_str(), "trigger_payload" | "trigger_info");
         if internal && !value.is_null() && !state.contains_key(key) {
             state.insert(key.clone(), value.clone());
         }
@@ -106,12 +109,19 @@ pub(super) fn suspended_checkpoint(run: &Run, steps: &[Step], step: &str, waitin
 }
 
 /// Make the branches of an ended run that did not fail themselves start their
-/// step afresh: the agents and approvals they waited for ended with the run.
+/// step afresh: the agents and approvals they waited for ended with the run,
+/// and a deadline a polling step keeps has passed. Only the delay of a route
+/// goes on.
 pub(super) fn rewind(mut checkpoint: Checkpoint) -> Checkpoint {
     checkpoint.seq += 1;
     checkpoint.visits.clear();
     for token in &mut checkpoint.tokens {
-        if !matches!(token.status, TokenStatus::Delayed { .. } | TokenStatus::Failed { .. }) {
+        let kept = match token.status {
+            TokenStatus::Delayed { .. } => !token.admitted,
+            TokenStatus::Failed { .. } => true,
+            _ => false,
+        };
+        if !kept {
             token.status = TokenStatus::Ready;
             token.resume = None;
             token.scratch = None;

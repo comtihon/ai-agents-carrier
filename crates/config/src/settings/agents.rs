@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::documents::{AgentTool, McpIntegration};
+use super::documents::AgentTool;
+use super::McpIntegration;
 use crate::reader::settings;
-use crate::secret::Secret;
+use crate::Secret;
 
 settings! {
     /// Starting agents and hearing back from them.

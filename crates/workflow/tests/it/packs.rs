@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::model::{AgentDefinition, Caller, Permission, RunStatus, Visibility, WorkflowDefinition};
@@ -153,7 +154,7 @@ fn every_system_workflow_builds_and_fires() {
     let jobs = Arc::new(jobs(&SYSTEM_JOBS));
     registry.register(Arc::new(MaintenanceStep::new(Arc::clone(&jobs)))).unwrap();
     let compiler = carrier_workflow::Compiler::new(Arc::new(registry), None);
-    let pack = system_pack(&jobs).unwrap();
+    let pack = system_pack(&jobs, &[]).unwrap();
     let mut named = Vec::new();
     for item in &pack.workflows {
         assert!(item.enabled && item.definition.keep_runs.is_some_and(|keep| keep <= 10), "{}", item.default_key);
@@ -167,8 +168,21 @@ fn every_system_workflow_builds_and_fires() {
     named.sort_unstable();
     assert_eq!(named, SYSTEM_JOBS);
 
-    let some = system_pack(&self::jobs(&["streams.sweep"])).unwrap();
+    let some = system_pack(&self::jobs(&["streams.sweep"]), &[]).unwrap();
     assert_eq!(some.workflows.len(), 1);
+}
+
+#[test]
+fn a_deployment_sets_the_first_interval_of_housekeeping() {
+    let every = |pack: &Pack| {
+        let trigger = &pack.workflows[0].definition.steps[0];
+        (pack.workflows[0].enabled, trigger.config["every"].as_str().unwrap().to_owned())
+    };
+    let jobs = jobs(&["streams.sweep"]);
+    let pack =
+        |seconds| system_pack(&jobs, &[("streams.sweep", Duration::from_secs(seconds)), ("absent", Duration::ZERO)]);
+    assert_eq!(every(&pack(90).unwrap()), (true, "90s".into()));
+    assert_eq!(every(&pack(0).unwrap()), (false, "1h".into()));
 }
 
 #[tokio::test]
@@ -331,7 +345,7 @@ async fn the_system_integration_is_always_there() {
         values: Arc::new(world.store.key_values()),
         access: Arc::new(TestAccess),
     };
-    let pack = system_pack(&jobs(&["streams.sweep"])).unwrap();
+    let pack = system_pack(&jobs(&["streams.sweep"]), &[]).unwrap();
     let system = Integration { scopes: Arc::new(SystemIntegration), pack: Some(pack) };
     let service = IntegrationWorkflows::new(deps, vec![system]);
     assert_eq!(service.seed().await, ["system-data-streams"]);

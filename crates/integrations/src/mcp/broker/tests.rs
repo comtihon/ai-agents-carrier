@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use carrier_auth::grants::GrantKey;
 use carrier_auth::identity::jwk_thumbprint;
+use carrier_core::integrations::{McpAuth, McpBroker as McpBrokerMode, McpIntegration};
 use carrier_core::Object;
 use carrier_net::jws;
 use chrono::Utc;
@@ -12,8 +13,8 @@ use super::*;
 use crate::github::fixture::Hub;
 use crate::llm::{LlmApi, LlmClients, LlmCredential, LlmEndpoint};
 use crate::mcp::tests::{deps, server, FakeServer};
-use crate::mcp::{McpAuth, McpServer, McpServers, McpService, McpTransport};
-use crate::testing::{clients, object, Api, MemoryRepo, Secrets};
+use crate::mcp::{McpServers, McpService};
+use crate::testing::{clients, object, Api, MemoryKv, MemoryRepo, Secrets};
 
 const URL: &str = "https://carrier.example/mcp/proxy/github/git-credentials";
 
@@ -53,7 +54,8 @@ fn grants() -> Arc<GrantAuthority> {
 }
 
 fn gate(grants: &Arc<GrantAuthority>, required: bool) -> Gate {
-    Gate::new(grants.clone(), Arc::new(SenderCheck::new(required, None, Duration::from_secs(120))))
+    let nonces = Arc::new(MemoryKv::default());
+    Gate::new(grants.clone(), Arc::new(SenderCheck::new(required, None, Duration::from_secs(120), nonces)))
 }
 
 fn sender(authorization: &str) -> Sender<'_> {
@@ -77,8 +79,10 @@ fn status<T>(result: Result<T>) -> u16 {
 
 /// `servers`: name and whether agents reach it through the broker.
 fn broker(gate: Gate, servers: &[(&str, bool)], fake: &FakeServer) -> McpBroker {
-    let list =
-        servers.iter().map(|(name, brokered)| McpServer { brokered: *brokered, ..server(name, fake.transport()) });
+    let list = servers.iter().map(|(name, brokered)| McpIntegration {
+        broker: if *brokered { McpBrokerMode::Proxy } else { McpBrokerMode::Direct },
+        ..server(name, fake.url())
+    });
     McpBroker::new(gate, McpServers::new(list.collect(), deps(None)), Duration::from_secs(60))
 }
 
@@ -114,10 +118,10 @@ async fn agents_see_and_call_only_granted_tools() {
     let hub = Hub::start().await;
     let fake = FakeServer::start(&["get_file", "push_files", "create_pull_request", "get_secret"]).await;
     let grants = grants();
-    let github = McpServer {
-        auth: McpAuth::GitHubApp,
+    let github = McpIntegration {
+        auth: McpAuth::GithubApp,
         allowed_tools: Some(vec!["get_*".into(), "create_pull_request".into()]),
-        ..server("github", fake.transport())
+        ..server("github", fake.url())
     };
     let servers = McpServers::new(vec![github], deps(Some(&hub)));
     let proxy = McpBroker::new(gate(&grants, false), servers, Duration::from_secs(60));
@@ -206,10 +210,10 @@ impl Git {
     }
 
     async fn ask(&self, options: Value, cnf: Object, proven: bool) -> Result<GitCredentials> {
-        let github = McpServer {
-            auth: McpAuth::GitHubApp,
+        let github = McpIntegration {
+            auth: McpAuth::GithubApp,
             git_read: self.git_read,
-            ..server("github", McpTransport::Http { url: "https://unused.example".into() })
+            ..server("github", "https://unused.example")
         };
         let servers = McpServers::new(vec![github], deps(Some(&self.hub)));
         let proxy = McpBroker::new(gate(&self.grants, false), servers, Duration::ZERO);

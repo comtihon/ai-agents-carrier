@@ -138,7 +138,7 @@ for 30 s, and never reveals the URL or key. `/health` is unchanged.
 | `GBRAIN_WRITE_NAMESPACE` | `carrier` | slug namespace for agent writes |
 | `GBRAIN_TIMEOUT_SECONDS` | `15` | per-call timeout |
 | `GBRAIN_MAINTENANCE_TIMEOUT_SECONDS` | `90` | per-call timeout of the gbrain workflow steps; gbrain works on one maintenance slice for up to ~60 s |
-| `GBRAIN_TEAMS` | `{}` | team brains: JSON object keyed by team id or exact team name, each `{"url", "api_key", "tool_prefix", "write_namespace", "timeout_seconds"}` (`url` required); secret, never forwarded to agents |
+| `GBRAIN_TEAMS` | `{}` | team brains: JSON object keyed by team id or exact team name, each `{"url", "api_key", "tool_prefix", "write_namespace", "timeout_seconds", "auth", "wake_secret"}` (`url` required; `auth`: client credentials, see below); secret, never forwarded to agents |
 | `GBRAIN_WRITE_PREFIXES_ALLOWED` | empty | comma-separated slug prefixes workflows may grant with `brain_write_prefixes`, e.g. `kb/initiatives/` |
 | `BRAIN_GRANT_SIGNING_KEY` | falls back to the datasource grant key | signs `/mcp/brain` grants; secret |
 | `BRAIN_GRANT_TTL_SECONDS` | `86400` | grant lifetime (= revocation window) |

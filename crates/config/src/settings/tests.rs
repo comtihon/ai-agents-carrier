@@ -240,3 +240,34 @@ async fn documents_resolve_their_secrets_by_name() {
     let anthropic = s.llm.integration("a").unwrap();
     assert_eq!((anthropic.api_key_name().as_str(), anthropic.api_style()), ("K", ApiStyle::Anthropic));
 }
+
+#[test]
+fn team_brains_take_every_documented_key() {
+    let teams = r#"{
+        "t1": {"url": "https://b1", "api_key": "k\n", "tool_prefix": "x_", "write_namespace": "kb", "timeout_seconds": 5,
+               "wake_secret": "w"},
+        "Team Two": {"url": "https://b2", "auth": {"type": "client_credentials", "token_url": "https://t",
+                     "client_id": "c", "client_secret": "s", "scope": "read write",
+                     "auth_method": "client_secret_post"}},
+        "t3": {"url": "https://b3", "auth": {}}}"#;
+    let s = settings(&[("GBRAIN_TEAMS", teams)]);
+    let secret = |text: &str| Some(Secret::new(text));
+    let one = &s.brain.teams["t1"];
+    assert_eq!((&one.api_key, &one.wake_secret), (&secret("k"), &secret("w")));
+    assert_eq!((one.tool_prefix.as_deref(), one.write_namespace.as_deref()), (Some("x_"), Some("kb")));
+    assert_eq!((one.timeout_seconds, one.auth.kind), (Some(5.0), BrainAuthType::ApiKey));
+    let expected = BrainTeamAuth {
+        kind: BrainAuthType::ClientCredentials,
+        token_url: "https://t".into(),
+        client_id: "c".into(),
+        client_secret: secret("s"),
+        scope: "read write".into(),
+        auth_method: BrainTokenMethod::ClientSecretPost,
+    };
+    assert_eq!(s.brain.teams["Team Two"].auth, expected);
+    assert_eq!(s.brain.teams["t3"].auth, BrainTeamAuth::default());
+
+    let unknown = r#"{"t": {"url": "https://b", "auth": {"type": "basic"}}}"#;
+    let error = try_settings(&[("GBRAIN_TEAMS", unknown)]).unwrap_err().to_string();
+    assert!(error.contains("GBRAIN_TEAMS") && error.contains("client_credentials"), "{error}");
+}

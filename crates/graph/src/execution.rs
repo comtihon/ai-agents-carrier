@@ -1,19 +1,19 @@
+mod waiting;
+
 use std::collections::HashMap;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use serde_json::Value;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::control::Delivery;
-use crate::engine::deliver;
 use crate::{
-    Checkpoint, Edges, Engine, EngineError, Event, Inbox, Interrupt, JoinPolicy, NodeContext, NodeError, NodeKind,
-    NodeOutcome, Progress, State, StepFailure, StepResult, Suspended, Target, Token, TokenStatus,
+    Checkpoint, Edges, Engine, EngineError, Event, Inbox, JoinPolicy, NodeContext, NodeError, NodeKind, NodeOutcome,
+    Progress, State, StepFailure, StepResult, Target, TokenStatus,
 };
 
 type StepOutput = (u64, Result<NodeOutcome, NodeError>);
@@ -251,13 +251,18 @@ impl<'e> Execution<'e> {
         }
         token.admitted = true;
         token.status = TokenStatus::Running;
-        self.events.push(Event::Started { node: token.node.clone(), visit: *visits, attempt: token.attempt });
+        self.events.push(Event::Started {
+            node: token.node.clone(),
+            visit: *visits,
+            attempt: token.attempt,
+            woken: token.woken(),
+        });
         Ok(())
     }
 
     async fn save_entries(&self, ids: &[u64]) -> Result<(), EngineError> {
         for token in self.checkpoint.tokens.iter().filter(|t| ids.contains(&t.id)) {
-            if token.resume.is_none() && token.attempt == 1 {
+            if token.resume.is_none() && token.attempt == 1 && !token.woken() {
                 let Checkpoint { run_id, state, .. } = &self.checkpoint;
                 self.engine.store.save_entry(run_id, &token.node, state).await?;
             }
@@ -306,6 +311,10 @@ impl<'e> Execution<'e> {
                 self.suspend(id, &node, interrupt, update, scratch).await?;
                 return Ok(None);
             }
+            Ok(NodeOutcome::Again { after, update, scratch }) => {
+                self.sleep(id, &node, after, update, scratch).await?;
+                return Ok(None);
+            }
             Err(NodeError::CancelRun(reason)) => {
                 self.halt_steps().await;
                 self.checkpoint.tokens.clear();
@@ -340,47 +349,6 @@ impl<'e> Execution<'e> {
     fn finished(&mut self, node: &str, result: StepResult, update: State) {
         self.engine.reducer.merge(&mut self.checkpoint.state, update.clone());
         self.events.push(Event::Finished { node: node.to_owned(), result, update });
-    }
-
-    async fn suspend(
-        &mut self,
-        id: u64,
-        node: &str,
-        interrupt: Interrupt,
-        update: State,
-        scratch: Option<Value>,
-    ) -> Result<(), EngineError> {
-        self.engine.reducer.merge(&mut self.checkpoint.state, update);
-        if let Some(token) = self.checkpoint.token_mut(id) {
-            token.status = TokenStatus::Suspended { interrupt: interrupt.clone() };
-            token.attempt = 1;
-            token.resume = None;
-            token.recovered = false;
-            token.scratch = scratch;
-        }
-        self.events.push(Event::Suspended { node: node.to_owned(), interrupt });
-        self.commit().await?;
-        if let Some(index) = self.early.iter().position(|d| d.node == node) {
-            let delivery = self.early.remove(index);
-            self.accept(delivery).await?;
-        }
-        Ok(())
-    }
-
-    fn schedule_retry(&mut self, id: u64, node: &str, error: &NodeError) -> bool {
-        let NodeError::Transient(message) = error else { return false };
-        let Some(policy) = self.engine.graph.node(node).map(|s| s.retry) else { return false };
-        let Some(token) = self.checkpoint.token_mut(id) else { return false };
-        if token.attempt >= policy.max_attempts {
-            return false;
-        }
-        let at = after(policy.backoff(token.attempt));
-        token.attempt += 1;
-        token.recovered = false;
-        token.status = TokenStatus::Delayed { until: at };
-        let (attempt, error) = (token.attempt, message.clone());
-        self.events.push(Event::Retrying { node: node.to_owned(), attempt, at, error });
-        true
     }
 
     /// Replace the token at `node` by tokens at its successors.
@@ -449,66 +417,6 @@ impl<'e> Execution<'e> {
         self.tasks.shutdown().await;
         self.running.clear();
         self.checkpoint.interrupt_running();
-    }
-
-    // ── waiting ─────────────────────────────────────────────────────────
-
-    async fn accept(&mut self, delivery: Delivery) -> Result<(), EngineError> {
-        let Delivery { node, value, ack } = delivery;
-        if self.may_suspend(&node) && !self.checkpoint.suspended().any(|(token, _)| token.node == node) {
-            self.early.push(Delivery { node, value, ack });
-            return Ok(());
-        }
-        let delivered = deliver(&mut self.checkpoint, &node, value);
-        if delivered {
-            self.events.push(Event::Resumed { node });
-            self.commit().await?;
-        }
-        // The caller may have gone; the value is committed either way.
-        let _ = ack.send(delivered);
-        Ok(())
-    }
-
-    /// A step at `node` has started and not finished: it may yet suspend.
-    fn may_suspend(&self, node: &str) -> bool {
-        let started = |t: &Token| match t.status {
-            TokenStatus::Running => true,
-            TokenStatus::Delayed { .. } => t.attempt > 1,
-            _ => false,
-        };
-        self.checkpoint.tokens.iter().any(|t| t.node == node && started(t))
-    }
-
-    /// `node` finished without suspending: nobody will take these values.
-    fn reject_early(&mut self, node: &str) {
-        if self.may_suspend(node) {
-            return;
-        }
-        let (rejected, kept) = std::mem::take(&mut self.early).into_iter().partition::<Vec<_>, _>(|d| d.node == node);
-        self.early = kept;
-        for Delivery { ack, .. } in rejected {
-            let _ = ack.send(false);
-        }
-    }
-
-    fn next_wake(&self) -> Option<DateTime<Utc>> {
-        self.checkpoint
-            .tokens
-            .iter()
-            .filter_map(|t| match t.status {
-                TokenStatus::Delayed { until } => Some(until),
-                _ => None,
-            })
-            .min()
-    }
-
-    fn paused(&self) -> Progress {
-        let waiting = self
-            .checkpoint
-            .suspended()
-            .map(|(token, interrupt)| Suspended { node: token.node.clone(), interrupt: interrupt.clone() })
-            .collect();
-        Progress::Paused { waiting, state: self.checkpoint.state.clone() }
     }
 }
 

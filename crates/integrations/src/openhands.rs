@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carrier_core::ports::{CodingService, CodingTask};
+use carrier_core::ports::{CodingPace, CodingService, CodingTask};
 use carrier_core::{json, Error, Result, Value};
 use carrier_net::HttpClient;
 use reqwest::Method;
@@ -89,7 +89,7 @@ impl OpenHands {
             match self.find(path, id).await {
                 Ok(Some(item)) if done(&item) => return Ok(item),
                 Ok(Some(_)) => failures = 0,
-                Ok(None) => return Err(Error::Upstream(format!("OpenHands {what} {id} not found"))),
+                Ok(None) => return Err(unknown(what, id)),
                 Err(error) if error.is_transient() && failures < TOLERATED_FAILURES => failures += 1,
                 Err(error) => return Err(error),
             }
@@ -133,6 +133,31 @@ fn ended(conversation: &Value) -> bool {
     matches!(conversation["execution_status"].as_str(), Some("finished" | "error" | "stuck"))
 }
 
+fn unknown(what: &str, id: &str) -> Error {
+    Error::Upstream(format!("OpenHands {what} {id} not found"))
+}
+
+/// What the step stores of a conversation that ended.
+fn outcome(id: &str, conversation: &Value, task: &CodingTask) -> Value {
+    json!({
+        "conversation_id": id,
+        "execution_status": conversation["execution_status"],
+        "conversation_url": conversation["conversation_url"],
+        "selected_repository": task.repo,
+        "selected_branch": task.branch,
+    })
+}
+
+fn mock_result(task: &CodingTask) -> Value {
+    let name = || format!("feature/openhands-{}", cut(&task.repo.replace('/', "-"), 20));
+    json!({
+        "status": "success",
+        "branch": task.branch.clone().filter(|b| !b.is_empty()).unwrap_or_else(name),
+        "summary": format!("Mock execution completed for '{}'.", task.repo),
+        "mock": true,
+    })
+}
+
 #[async_trait]
 impl CodingService for OpenHands {
     async fn start(&self, task: &CodingTask) -> Result<String> {
@@ -166,22 +191,24 @@ impl CodingService for OpenHands {
 
     async fn wait(&self, conversation_id: &str, task: &CodingTask) -> Result<Value> {
         if self.config.mock {
-            let name = || format!("feature/openhands-{}", cut(&task.repo.replace('/', "-"), 20));
-            return Ok(json!({
-                "status": "success",
-                "branch": task.branch.clone().filter(|b| !b.is_empty()).unwrap_or_else(name),
-                "summary": format!("Mock execution completed for '{}'.", task.repo),
-                "mock": true,
-            }));
+            return Ok(mock_result(task));
         }
         let conversation = self.poll("conversation", CONVERSATIONS, conversation_id, ended).await?;
-        Ok(json!({
-            "conversation_id": conversation_id,
-            "execution_status": conversation["execution_status"],
-            "conversation_url": conversation["conversation_url"],
-            "selected_repository": task.repo,
-            "selected_branch": task.branch,
-        }))
+        Ok(outcome(conversation_id, &conversation, task))
+    }
+
+    async fn look(&self, conversation_id: &str, task: &CodingTask) -> Result<Option<Value>> {
+        if self.config.mock {
+            return Ok(Some(mock_result(task)));
+        }
+        let conversation = self.find(CONVERSATIONS, conversation_id).await?;
+        let conversation = conversation.ok_or_else(|| unknown("conversation", conversation_id))?;
+        Ok(ended(&conversation).then(|| outcome(conversation_id, &conversation, task)))
+    }
+
+    fn pace(&self) -> CodingPace {
+        let poll = if self.config.mock { Duration::ZERO } else { self.config.poll_interval };
+        CodingPace { poll, limit: self.config.task_timeout }
     }
 
     async fn close(&self, conversation_id: &str) -> Result<()> {
@@ -246,6 +273,7 @@ mod tests {
             "conversation_id": "c-1", "execution_status": "finished", "conversation_url": "u",
             "selected_repository": "acme/api", "selected_branch": "dev"})
         );
+        assert_eq!(service.look(&id, &task()).await.unwrap().unwrap()["execution_status"], "finished");
         service.close(&id).await.unwrap();
         service.close("gone").await.unwrap();
         let text = "Before doing anything else, clone repository `acme/api` on branch `dev` into a sub-directory of \
@@ -280,7 +308,9 @@ mod tests {
         assert!(service.start(&task()).await.unwrap_err().to_string().contains("no sandbox"));
         api.on(&format!("GET {CONVERSATIONS}"), 200, json!([]));
         assert!(service.wait("c", &task()).await.unwrap_err().to_string().contains("not found"));
+        assert!(service.look("c", &task()).await.unwrap_err().to_string().contains("not found"));
         api.on(&format!("GET {CONVERSATIONS}"), 200, json!([{"execution_status": "running"}]));
+        assert_eq!(service.look("c", &task()).await, Ok(None));
         assert!(service.wait("c", &task()).await.unwrap_err().to_string().contains("did not finish"));
         api.on(&format!("GET {CONVERSATIONS}"), 500, json!({}));
         assert!(service.wait("c", &task()).await.unwrap_err().is_transient());

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use carrier_core::model::WorkflowDefinition;
-use carrier_core::ports::Repository;
+use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 use tokio::fs;
@@ -164,6 +164,21 @@ impl Repository<WorkflowDefinition> for WorkflowFiles {
             Err(e) => Err(failed(&path)(e)),
         }
     }
+
+    /// The version is the whole content, with the time of the file.
+    async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<WorkflowDefinition>>> {
+        let Some(item) = self.get(id).await? else { return Ok(None) };
+        let version = serde_json::to_value(&item).map_err(Error::internal)?;
+        Ok(Some(Versioned { item, version }))
+    }
+
+    async fn replace_version(&self, item: &WorkflowDefinition, version: &Value) -> Result<bool> {
+        let _writing = self.writing.lock().await;
+        if self.get_versioned(&item.id).await?.is_none_or(|stored| stored.version != *version) {
+            return Ok(false);
+        }
+        self.save(item).await.map(|()| true)
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +256,10 @@ mod tests {
         assert!(files.replace_if(&renamed, "name", &json!("My Workflow")).await.unwrap());
         assert!(!files.replace_if(&definition("none"), "name", &json!("x")).await.unwrap());
         assert_eq!(files.list().await.unwrap()[0].name, "New");
+        let read = files.get_versioned("w").await.unwrap().unwrap();
+        let again = WorkflowDefinition { name: "Again".into(), ..read.item };
+        assert!(files.replace_version(&again, &read.version).await.unwrap());
+        assert!(!files.replace_version(&again, &read.version).await.unwrap());
         assert!(files.delete("w").await.unwrap());
         assert!(files.list().await.unwrap().is_empty());
     }

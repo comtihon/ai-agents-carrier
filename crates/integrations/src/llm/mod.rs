@@ -12,6 +12,7 @@ mod transport;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use carrier_core::integrations::{ApiStyle, LlmAuth, LlmIntegration};
 use carrier_core::ports::{ChatRequest, ChatResponse, Llm, LlmProvider, SecretSource};
 use carrier_core::{Error, Result};
 use carrier_net::egress::check_google_target;
@@ -52,7 +53,8 @@ impl LlmCredential {
     }
 }
 
-/// One configured provider.
+/// One provider ready to be called: a declared [`LlmIntegration`] or a
+/// [native](Self::native) one, which needs no declaration.
 #[derive(Debug, Clone)]
 pub struct LlmEndpoint {
     /// What steps name in `llm_provider`; case is ignored.
@@ -67,6 +69,25 @@ pub struct LlmEndpoint {
     pub credential: LlmCredential,
     /// Globs of the models agents may ask for through the broker; empty = all.
     pub allowed_models: Vec<String>,
+}
+
+impl From<&LlmIntegration> for LlmEndpoint {
+    fn from(declared: &LlmIntegration) -> Self {
+        Self {
+            name: declared.name.clone(),
+            base_url: declared.base_url.clone(),
+            default_model: declared.default_model.clone(),
+            api: match declared.api_style() {
+                ApiStyle::Anthropic => LlmApi::Anthropic,
+                ApiStyle::OpenAi | ApiStyle::Auto => LlmApi::OpenAi,
+            },
+            credential: match declared.auth {
+                LlmAuth::ApiKey => LlmCredential::Key(declared.api_key_name()),
+                LlmAuth::GoogleAdc => LlmCredential::GoogleAdc,
+            },
+            allowed_models: declared.allowed_models.clone(),
+        }
+    }
 }
 
 impl LlmEndpoint {
@@ -136,7 +157,7 @@ pub struct LlmProvidersView {
 }
 
 impl Llms {
-    /// `configured` is `LLM_INTEGRATIONS`; a native provider is found after
+    /// `configured` comes from `LLM_INTEGRATIONS`; a native provider is found after
     /// them, when its API key is among `native_keys`. `default` is
     /// `LLM_PROVIDER`.
     pub fn new(

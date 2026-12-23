@@ -97,8 +97,13 @@ pub enum Caller {
     /// when authentication is switched off. Sees and may change everything.
     System,
     /// The static management API key: no person behind it, public resources only.
-    ApiKey { permissions: BTreeSet<Permission> },
-    User { subject: Subject, permissions: BTreeSet<Permission> },
+    ApiKey {
+        permissions: BTreeSet<Permission>,
+    },
+    User {
+        subject: Subject,
+        permissions: BTreeSet<Permission>,
+    },
 }
 
 impl Caller {

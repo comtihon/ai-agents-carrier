@@ -14,7 +14,8 @@ pub enum TokenStatus {
     Ready,
     /// Started; found in this status on load, the process died meanwhile.
     Running,
-    /// Starts at `until`: a route's delay or a retry back-off.
+    /// Starts at `until`: a route's delay, a retry back-off or
+    /// [`crate::NodeOutcome::Again`].
     Delayed { until: DateTime<Utc> },
     /// Waits for [`crate::Engine::resume`].
     Suspended { interrupt: Interrupt },
@@ -61,6 +62,14 @@ pub struct Token {
     pub scratch: Option<Value>,
     #[serde(default)]
     pub recovered: bool,
+}
+
+impl Token {
+    /// The step goes on after a [`crate::NodeOutcome::Again`]. A suspended step
+    /// has scratch too, but starts again only with a value.
+    pub(crate) fn woken(&self) -> bool {
+        self.scratch.is_some() && self.resume.is_none()
+    }
 }
 
 /// The complete, self-sufficient position of a run.

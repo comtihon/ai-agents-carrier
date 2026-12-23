@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::documents::ServiceIdentity;
 use crate::reader::settings;
-use crate::secret::Secret;
+use crate::Secret;
 
 settings! {
     /// Validation of users' access tokens. Off: everyone may do everything.

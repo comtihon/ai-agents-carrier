@@ -15,13 +15,16 @@ use url::Url;
 
 pub use access::{Authorization, LoginScript, OAuth, SecretsBackend, SecretsConfig, ServiceAuth};
 pub use agents::{AgentGrants, Agents, Mcp, Quota, Runners, ScriptSandbox};
+pub use carrier_core::integrations::{
+    ApiStyle, LlmAuth, LlmIntegration, McpAuth, McpBroker, McpIntegration, McpTransport, McpUrlFrom,
+};
 pub use data::{
     Approvals, DataSources, MongoAuth, MongoDb, SecretStorage, SheetsCompute, StepOutputs, StreamBackend, Streams,
     WorkflowBackend,
 };
 pub use documents::{
-    AgentTool, AgentToolCli, AgentToolEnv, AgentToolHook, ApiStyle, BrainTeam, LlmAuth, LlmIntegration, McpAuth,
-    McpBroker, McpIntegration, McpTransport, McpUrlFrom, ServiceIdentity,
+    AgentTool, AgentToolCli, AgentToolEnv, AgentToolHook, BrainAuthType, BrainTeam, BrainTeamAuth, BrainTokenMethod,
+    ServiceIdentity,
 };
 pub use integrations::{
     normalize_write_prefix, Brain, DefinitionRepos, GitHub, GoogleWorkspace, Llm, OpenHands, PubSub, Sentry, Slack,
@@ -29,7 +32,7 @@ pub use integrations::{
 pub use server::{App, ErrorReporting, InstanceTakeover, RunOwnership, Schedules};
 
 use crate::reader::Reader;
-use crate::secret::Secret;
+use crate::Secret;
 
 /// The built-in server that offers registered data sources to agents. Reached
 /// only with a scoped grant, never by an `mcp` addon.
@@ -235,24 +238,12 @@ impl Settings {
     /// the declared ones, which win over a built-in one of the same name.
     pub fn mcp_integrations(&self) -> Vec<McpIntegration> {
         let bridge = McpIntegration {
-            name: DATASOURCES_MCP.into(),
             enabled: self.mcp.datasources_enabled,
-            transport: McpTransport::StreamableHttp,
-            url: None,
             auth: if self.mcp.datasources_api_key.is_some() { McpAuth::Bearer } else { McpAuth::None },
             api_key: self.mcp.datasources_api_key.clone(),
-            api_key_env: None,
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            env_from_config: BTreeMap::new(),
-            prestart_http: true,
             eager_start: false,
             url_from: McpUrlFrom::SelfDatasources,
-            agent_url: None,
-            broker: McpBroker::Auto,
-            allowed_tools: None,
-            git_read: false,
+            ..McpIntegration::new(DATASOURCES_MCP)
         };
         let mut all = vec![bridge];
         for declared in &self.mcp.declared {

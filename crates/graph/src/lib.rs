@@ -9,6 +9,8 @@
 //!   (at-least-once), flagged with [`NodeContext::recovered`];
 //! * **human in the loop**: a node returns [`NodeOutcome::Suspend`]; the run
 //!   pauses with nothing in memory until [`Engine::resume`] delivers a value;
+//! * **timed wait**: a node returns [`NodeOutcome::Again`] and is run again at
+//!   the stored time, whichever process executes the run by then;
 //! * **retry**: a failed token stays in the checkpoint; [`Engine::retry`]
 //!   continues from it, [`Engine::restart_from`] goes back to an earlier step;
 //! * **fencing**: commits compare-and-swap on the sequence number, so two

@@ -11,7 +11,8 @@
 //! no prompts, no system or user configuration, checks of received objects.
 //! The host is resolved and checked like any outbound request and the
 //! connection pinned to the checked address, so that DNS cannot change in
-//! between. A token travels in an environment variable, never on the command
+//! between. git ignores settings it does not know, so a git too old for these
+//! is refused. A token travels in an environment variable, never on the command
 //! line or in the URL; host keys must match the configured ones.
 
 use std::collections::BTreeMap;
@@ -25,12 +26,21 @@ use carrier_core::{Error, Result};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 
 use super::model::RepoProblem;
 use super::target::{check_ref, is_commit, Scheme, Target, PROTOCOLS};
 use crate::shared::json::cut;
 
 const NULL_DEVICE: &str = if cfg!(windows) { "nul" } else { "/dev/null" };
+/// Major and minor version of git.
+pub(super) type Version = (u32, u32);
+/// The first git that reads settings from `GIT_CONFIG_COUNT`.
+const READS_SETTINGS: Version = (2, 31);
+/// The first git that knows `http.curloptResolve`.
+const PINS_HTTPS: Version = (2, 37);
+/// Of the installed git, which does not change while carrier runs.
+static INSTALLED: OnceCell<Version> = OnceCell::const_new();
 const FETCHED: &str = "refs/carrier/fetched";
 const MAX_OUTPUT: usize = 64 << 20;
 const MAX_ERROR: usize = 600;
@@ -105,7 +115,14 @@ fn quoted(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', r"'\''"))
 }
 
+/// `git version 2.39.3 (Apple Git-146)`.
+pub(super) fn parse_version(text: &str) -> Option<Version> {
+    let mut parts = text.trim().strip_prefix("git version ")?.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 impl Session {
+    /// Fails when the installed git would ignore the protections above.
     pub async fn open(
         target: Target,
         credentials: Credentials,
@@ -121,8 +138,31 @@ impl Session {
             write_private(&dir.path().join("id_key"), &format!("{}\n", private_key.trim())).map_err(temporary)?;
         }
         let session = Self { dir, target, credentials, pinned, timeout };
+        session.check_version(*INSTALLED.get_or_try_init(|| session.version()).await?)?;
         session.git(&["init", "-q", "--bare", &session.path("repo.git")], Call::default()).await?;
         Ok(session)
+    }
+
+    async fn version(&self) -> Result<Version> {
+        let output = self.git(&["--version"], Call::default()).await?;
+        let text = String::from_utf8_lossy(&output);
+        parse_version(&text)
+            .ok_or_else(|| Error::Unavailable(format!("cannot tell the version of git from '{}'", cut(&text, 80))))
+    }
+
+    /// Whether a git of this version connects only where it is told to.
+    pub(super) fn check_version(&self, installed: Version) -> Result<()> {
+        let pins_https = self.target.scheme == Scheme::Https && self.pinned.is_some();
+        let needed = if pins_https { PINS_HTTPS } else { READS_SETTINGS };
+        if installed >= needed {
+            return Ok(());
+        }
+        let ((major, minor), (needs_major, needs_minor)) = (installed, needed);
+        Err(Error::Unavailable(format!(
+            "git {major}.{minor} is too old to connect safely to '{}': it cannot be held to the checked address; \
+             install git {needs_major}.{needs_minor} or newer in the carrier image",
+            self.target.host
+        )))
     }
 
     fn path(&self, name: &str) -> String {

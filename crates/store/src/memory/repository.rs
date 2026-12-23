@@ -2,12 +2,12 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 use carrier_core::model::Document as Model;
-use carrier_core::ports::Repository;
+use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{Object, Result, Value};
 use mongodb::bson::Document;
 
 use super::{lock, Documents, Shared};
-use crate::codec::{to_document, to_model, to_models};
+use crate::codec::{is_version, to_model, to_models, to_new_version, to_versioned};
 use crate::indexes::unique_fields;
 use crate::query::Condition;
 use crate::{already_exists, not_unique};
@@ -21,6 +21,15 @@ pub struct MemoryRepository<T> {
 impl<T: Model> MemoryRepository<T> {
     pub(super) fn new(documents: Shared<Documents>) -> Self {
         Self { documents, model: PhantomData }
+    }
+
+    fn replace_where(&self, item: &T, condition: &Condition) -> Result<bool> {
+        let new = to_new_version(item)?;
+        let mut documents = lock(&self.documents);
+        if !documents.get(item.id()).is_some_and(|stored| condition.matches(stored)) {
+            return Ok(false);
+        }
+        store(&mut documents, item, new).map(|()| true)
     }
 }
 
@@ -54,7 +63,7 @@ impl<T: Model> Repository<T> for MemoryRepository<T> {
     }
 
     async fn insert(&self, item: &T) -> Result<()> {
-        let new = to_document(item)?;
+        let new = to_new_version(item)?;
         let mut documents = lock(&self.documents);
         if documents.contains_key(item.id()) {
             return Err(already_exists(item));
@@ -63,21 +72,24 @@ impl<T: Model> Repository<T> for MemoryRepository<T> {
     }
 
     async fn put(&self, item: &T) -> Result<()> {
-        let new = to_document(item)?;
+        let new = to_new_version(item)?;
         store(&mut lock(&self.documents), item, new)
     }
 
     async fn replace_if(&self, item: &T, field: &str, expected: &Value) -> Result<bool> {
-        let condition = Condition::new(field, expected)?;
-        let new = to_document(item)?;
-        let mut documents = lock(&self.documents);
-        if !documents.get(item.id()).is_some_and(|stored| condition.matches(stored)) {
-            return Ok(false);
-        }
-        store(&mut documents, item, new).map(|()| true)
+        self.replace_where(item, &Condition::new(field, expected)?)
     }
 
     async fn delete(&self, id: &str) -> Result<bool> {
         Ok(lock(&self.documents).remove(id).is_some())
+    }
+
+    async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<T>>> {
+        let found = lock(&self.documents).get(id).cloned();
+        found.map(to_versioned).transpose()
+    }
+
+    async fn replace_version(&self, item: &T, version: &Value) -> Result<bool> {
+        self.replace_where(item, &is_version(version)?)
     }
 }

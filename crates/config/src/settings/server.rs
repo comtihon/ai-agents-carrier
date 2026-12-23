@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::reader::settings;
-use crate::secret::Secret;
+use crate::Secret;
 
 settings! {
     /// The process itself and its public addresses.

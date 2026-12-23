@@ -1,4 +1,5 @@
 mod signing;
+mod workspaces;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use super::pin::{self, Pin};
 use super::{check_delete_prefix, check_key, check_prefix, gone};
 
 pub use signing::{GcsUrlSigner, SignRequest};
+pub use workspaces::GcsWorkspaces;
 
 const ENDPOINT: &str = "https://storage.googleapis.com";
 const SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";

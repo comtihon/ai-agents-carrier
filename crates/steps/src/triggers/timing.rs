@@ -17,7 +17,11 @@ const MAX_COALESCE: usize = 10_000;
 /// The times of a schedule. [`fmt::Display`] changes when they do.
 #[derive(Debug, Clone)]
 pub enum Timing {
-    Cron { expression: String, cron: Box<Cron>, zone: Tz },
+    Cron {
+        expression: String,
+        cron: Box<Cron>,
+        zone: Tz,
+    },
     /// A fixed distance between fires.
     Every(TimeDelta),
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use carrier_core::model::Document;
 use carrier_core::ports::Repository;
+use carrier_core::schema::mismatch;
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -285,37 +286,11 @@ fn type_name(value: &Value) -> &'static str {
     }
 }
 
-fn has_type(value: &Value, expected: &str) -> bool {
-    match expected {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "boolean" => value.is_boolean(),
-        _ => true,
-    }
-}
-
 /// Check top-level type, required keys and property types of a message, like
 /// data sources check their responses. Nothing else of JSON Schema counts.
 pub(super) fn check_payload(payload: &Value, schema: &Object) -> Result<()> {
-    let refuse = |what: String| Err(Error::Invalid(format!("event payload {what}")));
-    if let Some(expected) = schema.get("type").and_then(Value::as_str).filter(|t| !has_type(payload, t)) {
-        return refuse(format!("is {}, expected {expected}", type_name(payload)));
+    match mismatch(payload, schema, type_name) {
+        Some(why) => Err(Error::Invalid(format!("event payload {why}"))),
+        None => Ok(()),
     }
-    let Value::Object(payload) = payload else { return Ok(()) };
-    let required = schema.get("required").and_then(Value::as_array);
-    if let Some(key) = required.into_iter().flatten().filter_map(Value::as_str).find(|k| !payload.contains_key(*k)) {
-        return refuse(format!("is missing required key '{key}'"));
-    }
-    for (key, spec) in schema.get("properties").and_then(Value::as_object).into_iter().flatten() {
-        let (Some(value), Some(expected)) = (payload.get(key), spec.get("type").and_then(Value::as_str)) else {
-            continue;
-        };
-        if !value.is_null() && !has_type(value, expected) {
-            return refuse(format!("key '{key}' is {}, expected {expected}", type_name(value)));
-        }
-    }
-    Ok(())
 }

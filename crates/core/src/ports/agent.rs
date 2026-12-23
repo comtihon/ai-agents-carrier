@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +45,10 @@ pub enum Launched {
     Detached { agent_url: String },
     /// The agent needs a person's answer; continue with `resume_from`.
     Question { questions: Vec<String>, resume_from: Value },
+    /// Nothing can be done before `after`: a machine, a free slot or the agent
+    /// itself is waited for. Hold nothing until then, and call
+    /// [`AgentRuntime::look`] again. The runtime keeps where it is itself.
+    Again { after: Duration },
 }
 
 /// Somewhere agents run. Implementations start what is needed, keep it
@@ -55,6 +61,15 @@ pub trait AgentRuntime: Send + Sync {
     /// Do the work, or start it. [`crate::Error::Exhausted`] when the runtime is
     /// out of quota. Must stop the agent when `cancel` fires.
     async fn launch(&self, task: AgentTask, cancel: CancellationToken) -> Result<Launched>;
+
+    /// Go on with a task that [`Self::launch`] had already, as far as that is
+    /// possible without its prompt, tools and credentials: `task` may lack
+    /// them. `None` asks for a whole [`Self::launch`]. Cheap, as it is called
+    /// every few seconds while a task waits.
+    async fn look(&self, task: AgentTask, cancel: CancellationToken) -> Result<Option<Launched>> {
+        let _ = (task, cancel);
+        Ok(None)
+    }
 
     /// Whether the detached agent of a run still answers.
     async fn is_alive(&self, agent_url: &str) -> bool;

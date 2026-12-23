@@ -15,7 +15,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use super::ENDPOINT;
 
 /// The longest Google accepts.
-const MAX_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(super) const MAX_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const ALGORITHM: &str = "GOOG4-RSA-SHA256";
 const IN_QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 const IN_PATH: &AsciiSet = &IN_QUERY.remove(b'/');

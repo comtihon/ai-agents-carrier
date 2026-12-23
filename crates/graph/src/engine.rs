@@ -30,6 +30,8 @@ pub enum Event {
         node: String,
         visit: u32,
         attempt: u32,
+        /// The step goes on after [`Event::Sleeping`]: the same visit.
+        woken: bool,
     },
     Finished {
         node: String,
@@ -45,6 +47,11 @@ pub enum Event {
     Suspended {
         node: String,
         interrupt: Interrupt,
+    },
+    /// The step runs again at `until`; it has not finished.
+    Sleeping {
+        node: String,
+        until: DateTime<Utc>,
     },
     Resumed {
         node: String,

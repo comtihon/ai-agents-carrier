@@ -1,10 +1,11 @@
 //! What the editor may offer: servers and their access levels. Never a URL,
 //! a key or a token.
 
+use carrier_core::integrations::McpAuth;
 use carrier_core::{json, Value};
 use serde::Serialize;
 
-use super::servers::{McpAuth, McpServers, McpTransport};
+use super::servers::McpServers;
 use crate::github::GitHub;
 
 /// Granted per operation by `datasource` add-ons, not as a whole.
@@ -34,19 +35,11 @@ pub async fn candidates(servers: &McpServers) -> Vec<Candidate> {
     let mut found = Vec::new();
     for upstream in servers.all().iter().filter(|u| u.server.name != DATASOURCES) {
         let server = &upstream.server;
-        let authenticated = match (&server.transport, &server.auth) {
-            (McpTransport::Stdio { .. }, _) | (_, McpAuth::None) => true,
-            (_, McpAuth::Bearer(key)) => upstream.key(key.as_ref()).await.is_ok_and(|k| k.is_some()),
-            (_, McpAuth::GitHubApp) => match upstream.github() {
-                Ok(github) => github.can_mint_tokens().await,
-                Err(_) => false,
-            },
-        };
         found.push(Candidate {
             name: server.name.clone(),
             enabled: server.enabled,
-            transport: server.transport_name(),
-            configured: server.complete() && authenticated,
+            transport: server.transport.as_str(),
+            configured: upstream.configured().await,
         });
     }
     found
@@ -75,7 +68,7 @@ pub async fn access_catalogue(
     let mut integrations = Vec::new();
     let mut has_github = false;
     for server in servers.all().iter().map(|u| &u.server).filter(|s| s.name != DATASOURCES && s.name != BRAIN) {
-        let presets = if server.auth == McpAuth::GitHubApp {
+        let presets = if server.auth == McpAuth::GithubApp {
             has_github = true;
             github_presets(server.allowed_tools.as_deref())
         } else {
@@ -84,11 +77,11 @@ pub async fn access_catalogue(
         integrations.push(json!({
             "name": server.name,
             "enabled": server.enabled,
-            "auth": server.auth_name(),
-            "transport": server.transport_name(),
-            "brokered": server.brokered,
+            "auth": server.auth.as_str(),
+            "transport": server.transport.as_str(),
+            "brokered": server.brokered(),
             "allowed_tools": server.allowed_tools,
-            "git_read": server.offers_git(),
+            "git_read": server.git_read_enabled(),
             "presets": presets,
         }));
     }

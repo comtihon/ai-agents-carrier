@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::documents::{BrainTeam, LlmIntegration};
+use super::documents::BrainTeam;
+use super::LlmIntegration;
 use crate::reader::{settings, Reader};
-use crate::secret::Secret;
+use crate::Secret;
 
 settings! {
     Slack {

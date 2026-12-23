@@ -339,3 +339,37 @@ async fn state_written_past_the_checkpoint_survives_the_next_commit() {
     assert_eq!(run.state["_agent_progress_slow"], json!({"turn": 3}));
     assert!(!run.state.contains_key("stray") && !run.state.contains_key("_pending_question"));
 }
+
+/// A person's reply, and what else a working agent keeps on the document, must
+/// not be erased by the commits of a parallel step.
+#[tokio::test]
+async fn live_keys_of_one_step_survive_the_commits_of_another() {
+    let world = World::new();
+    let id = world
+        .start(json!([
+            {"id": "fan", "type": "parallel", "targets": ["code", "x"]},
+            {"id": "code", "type": "agent", "next": "in"},
+            {"id": "x", "type": "work", "block": true},
+            {"id": "y", "type": "work", "block": true, "next": "in"},
+            {"id": "in", "type": "join"},
+        ]))
+        .await;
+    eventually("x runs", || async { world.script.count("x") == 1 }).await;
+    let written: Vec<(String, Value)> = carrier_core::live::ALL
+        .iter()
+        .map(|key| (if key.ends_with('_') { format!("{key}code") } else { (*key).to_owned() }, json!([])))
+        .chain([("_pending_answer".to_owned(), json!("yes"))])
+        .collect();
+    let fields = written.iter().map(|(key, value)| (format!("state.{key}"), value.clone())).collect();
+    world.store.runs().patch(&id, fields).await.unwrap();
+    // `x` ends and `y` starts: commits that know nothing of these keys.
+    world.script.gate.add_permits(1);
+    eventually("y runs", || async { world.script.count("y") == 1 }).await;
+    let state = world.get(&id).await.state;
+    assert_eq!(state["_pending_answer"], "yes");
+    for (key, _) in &written {
+        assert!(state.contains_key(key), "{key} was erased");
+    }
+    world.script.gate.add_permits(1);
+    world.settled(&id).await;
+}

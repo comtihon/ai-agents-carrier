@@ -13,6 +13,8 @@ pub mod pubsub;
 pub mod repos;
 pub mod sentry;
 pub mod shared;
+#[cfg(test)]
+mod shipped_tests;
 pub mod slack;
 #[cfg(test)]
 mod testing;

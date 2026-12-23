@@ -106,6 +106,15 @@ pub trait Owned: Document {
         false
     }
 
+    /// Take over from `stored` what says where the definition comes from:
+    /// which integration, pack or repository. Only carrier decides that, so it
+    /// is applied to whatever anybody else saves. A new definition (`None`) has
+    /// no origin. `written_back`: its repository already has the change, so
+    /// the source it carries is the new one.
+    fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        let _ = (stored, written_back);
+    }
+
     /// Every definition this one uses, each once.
     fn references(&self) -> Vec<Reference> {
         Vec::new()
@@ -215,6 +224,20 @@ impl Owned for WorkflowDefinition {
         self.readonly
     }
 
+    /// An integration's workflow stays one, and so visible to its
+    /// administrators only, when its integration steps are edited out.
+    fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        self.managed_by = stored.and_then(|s| s.managed_by.clone());
+        self.default_key = stored.and_then(|s| s.default_key.clone());
+        self.pack_version = stored.and_then(|s| s.pack_version.clone());
+        if !written_back {
+            self.source = stored.and_then(|s| s.source.clone());
+        }
+        if let Some(integration) = stored.and_then(Owned::integration).filter(|i| !i.is_empty()) {
+            self.integration = Some(integration.to_owned());
+        }
+    }
+
     fn references(&self) -> Vec<Reference> {
         step_references(self.steps.iter().chain(&self.on_finish))
     }
@@ -242,6 +265,12 @@ impl Owned for AgentDefinition {
 
     fn builtin(&self) -> bool {
         self.builtin
+    }
+
+    fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        if !written_back {
+            self.source = stored.and_then(|s| s.source.clone());
+        }
     }
 
     fn references(&self) -> Vec<Reference> {

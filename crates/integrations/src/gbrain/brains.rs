@@ -141,13 +141,14 @@ impl Brains {
     pub fn new(mut config: BrainsConfig, deps: BrainDeps) -> Result<Self> {
         let global = config.global.take().filter(|d| !d.url.trim().is_empty());
         let global = global.map(BrainDeployment::checked).transpose()?;
-        let teams = std::mem::take(&mut config.teams).into_iter().filter_map(|(team, entry)| match entry.checked() {
-            Ok(entry) => Some((team, entry)),
-            Err(error) => {
-                tracing::warn!(team, %error, "the GBRAIN_TEAMS entry is ignored");
-                None
-            }
-        });
+        let teams =
+            std::mem::take(&mut config.teams).into_iter().filter_map(|(team, entry)| match entry.checked_team() {
+                Ok(entry) => Some((team, entry)),
+                Err(error) => {
+                    tracing::warn!(team, %error, "the GBRAIN_TEAMS entry is ignored");
+                    None
+                }
+            });
         config.teams = teams.collect();
         if config.maintenance_timeout.is_zero() {
             config.maintenance_timeout = Duration::from_secs(90);

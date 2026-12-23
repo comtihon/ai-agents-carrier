@@ -137,7 +137,7 @@ pub(crate) async fn execute(run: &Run, steps: Vec<FinishStep>, mut state: Object
 }
 
 async fn run_step(run_id: &str, step: &FinishStep, state: &Object) -> (Object, Option<String>) {
-    let ctx = NodeContext {
+    let mut ctx = NodeContext {
         run_id: run_id.to_owned(),
         node: step.id.clone(),
         state: Arc::new(state.clone()),
@@ -148,11 +148,24 @@ async fn run_step(run_id: &str, step: &FinishStep, state: &Object) -> (Object, O
         recovered: false,
         cancel: CancellationToken::new(),
     };
-    match step.node.run(ctx).await {
+    let outcome = loop {
+        match step.node.run(ctx.clone()).await {
+            // There is no checkpoint to store the time in, so wait here.
+            Ok(NodeOutcome::Again { after, update, scratch }) => {
+                let mut state = (*ctx.state).clone();
+                StateReducer.merge(&mut state, update);
+                ctx.state = Arc::new(state);
+                ctx.scratch = Some(scratch);
+                tokio::time::sleep(after).await;
+            }
+            outcome => break outcome,
+        }
+    };
+    match outcome {
         Ok(NodeOutcome::Done(update)) => (update, None),
         Ok(NodeOutcome::Skipped) => (Object::new(), None),
         Ok(NodeOutcome::Failed { update, error } | NodeOutcome::SoftFailed { update, error }) => (update, Some(error)),
-        Ok(NodeOutcome::Suspend { .. }) => {
+        Ok(NodeOutcome::Suspend { .. } | NodeOutcome::Again { .. }) => {
             (Object::new(), Some("the step waits for something, which on_finish steps cannot".to_owned()))
         }
         Err(error) => (Object::new(), Some(error.to_string())),

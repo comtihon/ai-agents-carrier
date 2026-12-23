@@ -55,6 +55,8 @@ enum Behaviour {
     Approval,
     Questions,
     Agent,
+    /// Looks `looks` times, `pause_ms` apart; writes how often it looked.
+    Poll,
 }
 
 struct Scripted {
@@ -103,6 +105,16 @@ impl ScriptedNode {
         self.step.config.get(field).and_then(Value::as_str).map(str::to_owned)
     }
 
+    fn poll(&self, ctx: &NodeContext) -> NodeOutcome {
+        let number = |field: &str| self.step.config.get(field).and_then(Value::as_u64).unwrap_or(1);
+        let looks = ctx.scratch.as_ref().and_then(Value::as_u64).unwrap_or_default() + 1;
+        let update = Object::from_iter([(self.step.id.clone(), json!(looks))]);
+        if looks == number("looks") {
+            return NodeOutcome::Done(update);
+        }
+        NodeOutcome::Again { after: Duration::from_millis(number("pause_ms")), update, scratch: json!(looks) }
+    }
+
     async fn work(&self, ctx: &NodeContext) -> Result<NodeOutcome, NodeError> {
         if self.step.config.contains_key("block") {
             self.script.gate.acquire().await.unwrap().forget();
@@ -143,6 +155,7 @@ impl Node for ScriptedNode {
         let key = self.step.output_key_or_id().to_owned();
         match (self.behaviour, Resume::of(&ctx)?) {
             (Behaviour::Work, _) => self.work(&ctx).await,
+            (Behaviour::Poll, _) => Ok(self.poll(&ctx)),
             (Behaviour::Approval, Some(Resume::Decision(decision))) => {
                 let mut update = decision.corrections;
                 update.insert(key, decision.approved.into());
@@ -178,6 +191,7 @@ pub fn registry(script: &Arc<Script>) -> StepRegistry {
     add("human_approval", Behaviour::Approval, waits, None);
     add("ask_context", Behaviour::Questions, waits, None);
     add("agent", Behaviour::Agent, waits, None);
+    add("poll", Behaviour::Poll, Traits { on_finish: true, ..plain }, None);
     registry.register(Arc::new(CRON)).unwrap();
     registry
 }

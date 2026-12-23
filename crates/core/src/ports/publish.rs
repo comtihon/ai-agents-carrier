@@ -100,9 +100,9 @@ pub fn full_topic(topic: &str, project_id: Option<&str>) -> Result<String> {
     if topic.starts_with("projects/") {
         return match topic.split('/').collect::<Vec<_>>()[..] {
             ["projects", project, "topics", name] if !project.is_empty() && !name.is_empty() => Ok(topic.to_owned()),
-            _ => Err(Error::Invalid(format!(
-                "invalid Pub/Sub topic path '{topic}' (expected projects/<p>/topics/<t>)"
-            ))),
+            _ => {
+                Err(Error::Invalid(format!("invalid Pub/Sub topic path '{topic}' (expected projects/<p>/topics/<t>)")))
+            }
         };
     }
     if topic.contains('/') {

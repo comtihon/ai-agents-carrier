@@ -3,7 +3,7 @@
 use carrier_core::model::{AgentProtocol, Visibility};
 use carrier_core::Error;
 
-use super::super::git::{Credentials, File, Session};
+use super::super::git::{parse_version, Credentials, File, Session};
 use super::super::parser::{parse, runner_id, Definitions};
 use super::super::target::{check_ref, Scheme, Target};
 use super::*;
@@ -327,4 +327,31 @@ fn runner_ids_equal_those_of_earlier_versions() {
     // sha256("market:dc1")
     let expected = &crate::shared::signature::hex(&carrier_net::jws::sha256("market:dc1"))[..10];
     assert_eq!(runner_id("market", "dc1"), format!("rnr-{expected}"));
+}
+
+#[tokio::test]
+async fn a_git_that_would_ignore_the_checked_address_is_refused() {
+    for (text, version) in [
+        ("git version 2.54.0.windows.1\n", Some((2, 54))),
+        ("git version 2.39.3 (Apple Git-146)", Some((2, 39))),
+        ("git version 3.0-rc1", Some((3, 0))),
+        ("git", None),
+        ("git version unknown", None),
+    ] {
+        assert_eq!(parse_version(text), version, "{text}");
+    }
+    let open = |url: &str, pinned: Option<&str>| {
+        let target = Target::parse(url).unwrap();
+        Session::open(target, Credentials::None, pinned.map(str::to_owned), Duration::from_secs(30))
+    };
+    let https = open("https://git.example/r.git", Some("192.0.2.7")).await.unwrap();
+    let ssh = open("ssh://git@git.example/r.git", Some("192.0.2.7")).await.unwrap();
+    let unpinned = open("https://git.example/r.git", None).await.unwrap();
+    for (version, expected) in
+        [((2, 30), [false; 3]), ((2, 36), [false, true, true]), ((2, 37), [true; 3]), ((3, 0), [true; 3])]
+    {
+        assert_eq!([&https, &ssh, &unpinned].map(|s| s.check_version(version).is_ok()), expected, "{version:?}");
+    }
+    let error = https.check_version((2, 36)).unwrap_err();
+    assert!(matches!(&error, Error::Unavailable(m) if m.contains("git.example") && m.contains("2.37")), "{error}");
 }

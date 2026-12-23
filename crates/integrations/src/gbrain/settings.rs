@@ -91,7 +91,23 @@ impl BrainDeployment {
         if self.timeout.is_zero() {
             self.timeout = Duration::from_secs_f64(DEFAULT_TIMEOUT);
         }
+        if let BrainAuth::ClientCredentials(client) = &mut self.auth {
+            // The deployment may name any host, unlike the UI.
+            client.token_url = client.token_url.trim().to_owned();
+            if !["https://", "http://"].iter().any(|scheme| client.token_url.starts_with(scheme)) {
+                return Err(Error::Invalid("auth: client_credentials needs an http(s) token_url".into()));
+            }
+            client.client_id = check_client_id(&client.client_id)?;
+            client.scope = check_scope(&client.scope)?;
+        }
         Ok(self)
+    }
+
+    /// Like [`Self::checked`]; a team's time limit has the bounds of the UI.
+    pub(super) fn checked_team(self) -> Result<Self> {
+        let checked = self.checked()?;
+        check_timeout(checked.timeout.as_secs_f64())?;
+        Ok(checked)
     }
 
     /// The secrets it sets.
@@ -151,17 +167,27 @@ impl AuthSettings {
     /// Authentication typed into the UI.
     pub fn checked(self, egress: &EgressPolicy) -> Result<Self> {
         let Self::ClientCredentials { token_url, client_id, scope, auth_method } = self else { return Ok(self) };
-        let client_id = client_id.trim().to_owned();
-        if client_id.is_empty() || client_id.len() > 256 {
-            return Err(Error::Invalid("auth: client_credentials needs a client_id".into()));
-        }
-        let scope = scope.split_whitespace().collect::<Vec<_>>().join(" ");
-        if scope.len() > 512 {
-            return Err(Error::Invalid("auth scope: at most 512 characters".into()));
-        }
+        let client_id = check_client_id(&client_id)?;
+        let scope = check_scope(&scope)?;
         let token_url = check_url("auth token_url", &token_url, egress)?;
         Ok(Self::ClientCredentials { token_url, client_id, scope, auth_method })
     }
+}
+
+fn check_client_id(id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 256 {
+        return Err(Error::Invalid("auth: client_credentials needs a client_id".into()));
+    }
+    Ok(id.to_owned())
+}
+
+fn check_scope(scope: &str) -> Result<String> {
+    let scope = scope.split_whitespace().collect::<Vec<_>>().join(" ");
+    if scope.len() > 512 {
+        return Err(Error::Invalid("auth scope: at most 512 characters".into()));
+    }
+    Ok(scope)
 }
 
 /// `auth.type` of a settings request.

@@ -10,7 +10,7 @@ use carrier_core::Value;
 use serde::de::DeserializeOwned;
 
 use crate::env::Vars;
-use crate::secret::Secret;
+use crate::Secret;
 
 pub(crate) struct Reader<'a> {
     vars: &'a Vars,

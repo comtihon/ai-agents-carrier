@@ -10,9 +10,12 @@ mod decode;
 mod encode;
 
 use carrier_core::model::Document as Model;
+use carrier_core::ports::Versioned;
 use carrier_core::{Error, Result, Value};
 use mongodb::bson::{Bson, Document};
 use serde::Serialize;
+
+use crate::query::Condition;
 
 pub(crate) use decode::{from_document, to_json};
 
@@ -40,8 +43,32 @@ pub(crate) fn to_document<T: Model>(item: &T) -> Result<Document> {
     }
 }
 
+/// Field of a stored definition that every write of this crate gives a new
+/// value. It is no part of any model, so it never reaches the API. Other
+/// carrier versions ignore it and drop it when they write.
+const REVISION: &str = "_rev";
+
+/// [`to_document`] as a new version of the stored definition.
+pub(crate) fn to_new_version<T: Model>(item: &T) -> Result<Document> {
+    let mut document = to_document(item)?;
+    document.insert(REVISION, uuid::Uuid::new_v4().simple().to_string());
+    Ok(document)
+}
+
+/// Read a stored definition together with the mark of its version.
+pub(crate) fn to_versioned<T: Model>(document: Document) -> Result<Versioned<T>> {
+    let version = document.get(REVISION).cloned().map_or(Value::Null, to_json);
+    Ok(Versioned { item: to_model(document)?, version })
+}
+
+/// Holds while the stored definition is of `version`.
+pub(crate) fn is_version(version: &Value) -> Result<Condition> {
+    Condition::new(REVISION, version)
+}
+
 /// Read a stored definition. The error names the document.
-pub(crate) fn to_model<T: Model>(document: Document) -> Result<T> {
+pub(crate) fn to_model<T: Model>(mut document: Document) -> Result<T> {
+    document.remove(REVISION);
     let id = document.get_str("_id").unwrap_or_default().to_owned();
     from_document(document).map_err(|e| Error::Internal(format!("stored {} '{id}' cannot be read: {e}", T::KIND)))
 }

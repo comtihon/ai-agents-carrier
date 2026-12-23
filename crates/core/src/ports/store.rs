@@ -12,6 +12,14 @@ fn unsupported<T>(operation: &str) -> Result<T> {
     Err(Error::Unavailable(format!("{operation} is not supported by this store")))
 }
 
+/// A stored item with the mark of the version that was read.
+#[derive(Debug, Clone)]
+pub struct Versioned<T> {
+    pub item: T,
+    /// Meaningful only to the store it came from; never shown to anybody.
+    pub version: Value,
+}
+
 /// Storage of one definition type. One generic implementation per database
 /// replaces a hand-written backend per type.
 #[async_trait]
@@ -28,6 +36,19 @@ pub trait Repository<T: Document>: Send + Sync {
     async fn replace_if(&self, item: &T, field: &str, expected: &Value) -> Result<bool>;
     /// Whether it existed.
     async fn delete(&self, id: &str) -> Result<bool>;
+
+    /// [`Self::get`], for a change that must not undo anybody else's: write it
+    /// with [`Self::replace_version`].
+    async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<T>>> {
+        let _ = id;
+        unsupported("reading a definition for a safe change")
+    }
+    /// Replace only while the stored document is the version read; false when
+    /// anything wrote it since, whatever it wrote, or it is gone.
+    async fn replace_version(&self, item: &T, version: &Value) -> Result<bool> {
+        let _ = (item, version);
+        unsupported("replacing one version of a definition")
+    }
 }
 
 #[derive(Debug, Clone, Default)]

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use carrier_core::{json, Error, Object, Result, Value};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::client::{BrainCall, BrainClient, BrainError};
 use crate::shared::json::text;
@@ -31,7 +31,7 @@ pub(super) struct Phase {
 }
 
 /// Why it ended before gbrain was done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Stopped {
     MaxUsd,
@@ -40,7 +40,7 @@ pub(super) enum Stopped {
     NoCursor,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stats {
     pub processed: i64,
     pub written: i64,
@@ -48,7 +48,7 @@ pub(super) struct Stats {
     pub errors: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Outcome {
     pub phase: String,
     pub done: bool,
@@ -58,6 +58,22 @@ pub(super) struct Outcome {
     pub spent_usd: f64,
     pub busy_waits: u32,
     pub stopped: Option<Stopped>,
+}
+
+/// How far a phase got when it stopped asking.
+#[derive(Debug)]
+pub(super) enum Pass {
+    Ended(Outcome),
+    /// gbrain's cycle lock is held: go on after this time.
+    Busy(Duration, Progress),
+}
+
+/// Scratch of the step while it waits for the lock.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Progress {
+    outcome: Outcome,
+    /// Refusals of the current batch in a row.
+    busy: u32,
 }
 
 impl Outcome {
@@ -99,11 +115,11 @@ impl Phase {
         .collect()
     }
 
-    /// Ask for batch after batch. A run that is resumed repeats the batches
-    /// with the same keys, so gbrain does no work twice.
-    pub async fn run(&self, client: &BrainClient, options: BrainCall<'_>) -> Result<Outcome> {
-        let mut outcome = Outcome { phase: self.phase.clone(), ..Outcome::default() };
-        let mut busy = 0;
+    /// Ask for batch after batch, going on from `progress`. A step that was cut
+    /// off repeats batches with the same keys, so gbrain does no work twice.
+    pub async fn run(&self, client: &BrainClient, options: BrainCall<'_>, progress: Option<Progress>) -> Result<Pass> {
+        let Progress { mut outcome, mut busy } = progress.unwrap_or_default();
+        outcome.phase.clone_from(&self.phase);
         loop {
             if self.max_usd.is_some_and(|max| outcome.spent_usd >= max) {
                 outcome.stopped = Some(Stopped::MaxUsd);
@@ -113,8 +129,7 @@ impl Phase {
                 Err(error) if error.code.as_deref() == Some("maintenance_busy") && busy < MAX_BUSY_RETRIES => {
                     busy += 1;
                     outcome.busy_waits += 1;
-                    tokio::time::sleep(busy_wait(&error)).await;
-                    continue;
+                    return Ok(Pass::Busy(busy_wait(&error), Progress { outcome, busy }));
                 }
                 result => result?,
             };
@@ -137,7 +152,7 @@ impl Phase {
                 break;
             }
         }
-        Ok(outcome)
+        Ok(Pass::Ended(outcome))
     }
 }
 

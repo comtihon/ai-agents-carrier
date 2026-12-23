@@ -16,7 +16,7 @@ pub use http::HttpSession;
 pub use protocol::{call_tool, list_tools, Rpc};
 pub use registry::McpRegistry;
 pub use serve::{respond, McpService};
-pub use servers::{ApiKey, McpAuth, McpDeps, McpServer, McpServers, McpTransport, Narrowing, Upstream};
+pub use servers::{McpDeps, McpServers, Narrowing, Upstream};
 
 #[cfg(test)]
 mod tests;

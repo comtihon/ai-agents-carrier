@@ -1,3 +1,5 @@
+//! Secrets held in memory.
+
 use std::fmt;
 
 use serde::{Deserialize, Deserializer};
@@ -14,6 +16,7 @@ impl Secret {
         Self(value.as_ref().trim().to_owned())
     }
 
+    /// The value itself.
     pub fn expose(&self) -> &str {
         &self.0
     }
