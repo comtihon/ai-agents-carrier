@@ -1,0 +1,49 @@
+//! A durable workflow graph engine.
+//!
+//! A [`Graph`] is a validated set of nodes and edges. An [`Engine`] executes it
+//! as a set of **tokens**, one per active branch. Every transition of a token
+//! is committed to a [`Checkpointer`] before its effects become visible, so a
+//! run can always be continued by another process from its last committed step:
+//!
+//! * **restart**: a token that was `Running` when the process died runs again
+//!   (at-least-once), flagged with [`NodeContext::recovered`];
+//! * **human in the loop**: a node returns [`NodeOutcome::Suspend`]; the run
+//!   pauses with nothing in memory until [`Engine::resume`] delivers a value;
+//! * **retry**: a failed token stays in the checkpoint; [`Engine::retry`]
+//!   continues from it, [`Engine::restart_from`] goes back to an earlier step;
+//! * **fencing**: commits compare-and-swap on the sequence number, so two
+//!   processes can never both advance one run.
+//!
+//! The crate knows nothing about workflows, agents or databases.
+
+mod checkpoint;
+mod engine;
+mod error;
+mod graph;
+mod memory;
+mod node;
+
+pub use checkpoint::{Checkpoint, Checkpointer, StoreError, Token, TokenStatus};
+pub use engine::{control, Command, Engine, Event, Inbox, NullObserver, Observer, Progress, ResumeError, RunHandle, StepResult, Suspended};
+pub use error::{EngineError, StepFailure};
+pub use graph::{BuildError, Edges, FixedRouter, Graph, GraphBuilder, JoinPolicy, NodeKind, NodeSpec, RetryPolicy, Route, Router, Target};
+pub use memory::MemoryCheckpointer;
+pub use node::{Interrupt, Node, NodeContext, NodeError, NodeOutcome};
+
+/// Run state: a flat JSON object every node reads from and writes to.
+pub type State = serde_json::Map<String, serde_json::Value>;
+
+/// Merges a node's update into the state. The default overwrites key by key.
+pub trait Reducer: Send + Sync {
+    fn merge(&self, state: &mut State, update: State);
+}
+
+/// Last write wins for every key.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Overwrite;
+
+impl Reducer for Overwrite {
+    fn merge(&self, state: &mut State, update: State) {
+        state.extend(update);
+    }
+}

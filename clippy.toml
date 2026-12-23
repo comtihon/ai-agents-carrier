@@ -1,0 +1,4 @@
+# Tests may assert with unwrap/expect/panic; production code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

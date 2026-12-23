@@ -1,0 +1,140 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Interrupt, State};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TokenStatus {
+    /// May start as soon as the scheduler looks (fan-ins wait for siblings).
+    Ready,
+    /// Started; found in this status on load, the process died meanwhile.
+    Running,
+    /// Starts at `until`: a route's delay or a retry back-off.
+    Delayed { until: DateTime<Utc> },
+    /// Waits for [`crate::Engine::resume`].
+    Suspended { interrupt: Interrupt },
+    /// The step that failed the run; [`crate::Engine::retry`] continues here.
+    Failed { error: String },
+}
+
+/// One active branch of a run: the node it stands at and how far it got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Token {
+    pub id: u64,
+    pub node: String,
+    #[serde(flatten)]
+    pub status: TokenStatus,
+    pub attempt: u32,
+    /// Fan-outs this branch comes from, outermost first. Branches of one
+    /// fan-out share its id until they are joined.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub forks: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<Value>,
+    #[serde(default)]
+    pub recovered: bool,
+}
+
+/// The complete, self-sufficient position of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub run_id: String,
+    /// Goes up by one with every commit; the compare-and-swap fence.
+    pub seq: u64,
+    pub state: State,
+    pub tokens: Vec<Token>,
+    pub visits: BTreeMap<String, u32>,
+    /// First-wins fan-ins already passed, as `(node, fork)`.
+    #[serde(default)]
+    pub latches: BTreeSet<(String, u64)>,
+    pub next_id: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Checkpoint {
+    /// A run about to start (or re-seeded) at `node`.
+    pub fn at(run_id: impl Into<String>, node: Option<&str>, state: State) -> Self {
+        let mut checkpoint = Self {
+            run_id: run_id.into(),
+            seq: 0,
+            state,
+            tokens: Vec::new(),
+            visits: BTreeMap::new(),
+            latches: BTreeSet::new(),
+            next_id: 1,
+            updated_at: Utc::now(),
+        };
+        if let Some(node) = node {
+            checkpoint.spawn(node, BTreeSet::new());
+        }
+        checkpoint
+    }
+
+    pub(crate) fn fresh_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub(crate) fn spawn(&mut self, node: &str, forks: BTreeSet<u64>) -> &mut Token {
+        let id = self.fresh_id();
+        let index = self.tokens.len();
+        self.tokens.push(Token {
+            id,
+            node: node.to_owned(),
+            status: TokenStatus::Ready,
+            attempt: 1,
+            forks,
+            resume: None,
+            scratch: None,
+            recovered: false,
+        });
+        &mut self.tokens[index]
+    }
+
+    pub(crate) fn token_mut(&mut self, id: u64) -> Option<&mut Token> {
+        self.tokens.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The suspended steps, in the order they were reached.
+    pub fn suspended(&self) -> impl Iterator<Item = (&Token, &Interrupt)> {
+        self.tokens.iter().filter_map(|t| match &t.status {
+            TokenStatus::Suspended { interrupt } => Some((t, interrupt)),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Another process advanced the run; the caller must stop executing it.
+    #[error("run '{run_id}' was advanced by another process (at seq {seq})")]
+    Stale { run_id: String, seq: u64 },
+    #[error("checkpoint store: {0}")]
+    Backend(String),
+}
+
+/// Where checkpoints live. Implementations must make `commit` atomic.
+#[async_trait]
+pub trait Checkpointer: Send + Sync {
+    async fn load(&self, run_id: &str) -> Result<Option<Checkpoint>, StoreError>;
+
+    /// Store `checkpoint` if the stored sequence number is `checkpoint.seq - 1`
+    /// (or nothing is stored and it is 1); [`StoreError::Stale`] otherwise.
+    async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StoreError>;
+
+    /// Remember the state `node` starts from, for [`crate::Engine::restart_from`].
+    /// Only the latest entry per node is needed.
+    async fn save_entry(&self, run_id: &str, node: &str, state: &State) -> Result<(), StoreError>;
+
+    async fn load_entry(&self, run_id: &str, node: &str) -> Result<Option<State>, StoreError>;
+
+    async fn delete(&self, run_id: &str) -> Result<(), StoreError>;
+}

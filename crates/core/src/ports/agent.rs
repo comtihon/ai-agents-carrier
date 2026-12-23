@@ -1,0 +1,70 @@
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use super::Usage;
+use crate::model::{AgentDefinition, RunnerWorkspace, RuntimeKind};
+use crate::{Object, Result, Value};
+
+/// One piece of work for one agent, independent of where the agent runs.
+#[derive(Debug, Clone)]
+pub struct AgentTask {
+    pub run_id: String,
+    pub step_id: String,
+    pub agent: AgentDefinition,
+    /// The user message.
+    pub prompt: String,
+    pub system_prompt: String,
+    /// Per-step settings (`model`, `reasoning_effort`, `env_vars`, …) after
+    /// templating and after merging over the agent's own.
+    pub options: Object,
+    /// MCP servers in ACP `session/new` form, credentials already brokered.
+    pub mcp_servers: Vec<Value>,
+    pub env: Vec<(String, String)>,
+    /// What an earlier attempt left to continue from (session id, directory).
+    pub resume_from: Option<Value>,
+}
+
+/// What an agent produced.
+#[derive(Debug, Clone, Default)]
+pub struct AgentOutput {
+    pub text: String,
+    /// Fields of a structured answer, if any.
+    pub fields: Object,
+    pub usage: Usage,
+    pub workspace: Option<RunnerWorkspace>,
+}
+
+/// The result of handing a task to a runtime.
+#[derive(Debug, Clone)]
+pub enum Launched {
+    /// The runtime waited for the agent (ACP sessions).
+    Finished(AgentOutput),
+    /// The agent will call back (`POST /runs/{id}/agent/output`): suspend.
+    Detached { agent_url: String },
+    /// The agent needs a person's answer; continue with `resume_from`.
+    Question { questions: Vec<String>, resume_from: Value },
+}
+
+/// Somewhere agents run. Implementations start what is needed, keep it
+/// healthy and clean it up; the agent step does not know which one it uses.
+/// A model server started by carrier will be another implementation.
+#[async_trait]
+pub trait AgentRuntime: Send + Sync {
+    fn kind(&self) -> RuntimeKind;
+
+    /// Do the work, or start it. [`crate::Error::Exhausted`] when the runtime is
+    /// out of quota. Must stop the agent when `cancel` fires.
+    async fn launch(&self, task: AgentTask, cancel: CancellationToken) -> Result<Launched>;
+
+    /// Whether the detached agent of a run still answers.
+    async fn is_alive(&self, agent_url: &str) -> bool;
+
+    /// Stop and remove everything started for a run. Idempotent.
+    async fn cleanup(&self, run_id: &str) -> Result<()>;
+
+    /// Remove leftovers whose run is gone or expired (volumes, warm pods).
+    /// Called by the `maintenance` step of a system workflow.
+    async fn collect_garbage(&self) -> Result<u32> {
+        Ok(0)
+    }
+}

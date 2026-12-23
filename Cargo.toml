@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license-file = "LICENSE"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+carrier-agents = { path = "crates/agents" }
+carrier-auth = { path = "crates/auth" }
+carrier-config = { path = "crates/config" }
+carrier-core = { path = "crates/core" }
+carrier-datasources = { path = "crates/datasources" }
+carrier-expr = { path = "crates/expr" }
+carrier-graph = { path = "crates/graph" }
+carrier-integrations = { path = "crates/integrations" }
+carrier-net = { path = "crates/net" }
+carrier-steps = { path = "crates/steps" }
+carrier-store = { path = "crates/store" }
+carrier-workflow = { path = "crates/workflow" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+
+# Dependencies carry no debug info: smaller builds.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

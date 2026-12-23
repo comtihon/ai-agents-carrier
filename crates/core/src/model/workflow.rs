@@ -1,0 +1,107 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::{Document, Ownership};
+use crate::step::Step;
+use crate::Object;
+
+/// Shared company memory (gbrain) level. What a step gets is the lower of its
+/// agent's and its workflow's. Anything unknown reads as `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainAccess {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+impl<'de> Deserialize<'de> for BrainAccess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str().map(|s| s.trim().to_lowercase()).as_deref() {
+            Some("read") => Self::Read,
+            Some("write") => Self::Write,
+            _ => Self::None,
+        })
+    }
+}
+
+/// The definition repository an item is synced from.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemSource {
+    pub repo_id: String,
+    pub repo_name: String,
+    pub path: String,
+    pub commit: String,
+    pub mode: String,
+    pub blob: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// Steps run once when a run ends, whatever its status.
+    #[serde(default)]
+    pub on_finish: Vec<Step>,
+    #[serde(default)]
+    pub ui: Object,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "yes")]
+    pub use_meta_llm: bool,
+    #[serde(default = "yes")]
+    pub fail_on_quota: bool,
+    #[serde(default)]
+    pub use_storage: bool,
+    #[serde(default)]
+    pub brain_access: BrainAccess,
+    #[serde(default)]
+    pub brain_write_prefixes: Vec<String>,
+    /// Keep only this many finished runs; for workflows that tick often.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_runs: Option<u32>,
+    #[serde(default)]
+    pub integration: Option<String>,
+    #[serde(default)]
+    pub managed_by: Option<String>,
+    #[serde(default)]
+    pub default_key: Option<String>,
+    #[serde(default)]
+    pub pack_version: Option<String>,
+    #[serde(default)]
+    pub source: Option<ItemSource>,
+    #[serde(flatten)]
+    pub ownership: Ownership,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl WorkflowDefinition {
+    pub fn step(&self, id: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+}
+
+impl Document for WorkflowDefinition {
+    const COLLECTION: &'static str = "workflow_definitions";
+    const KIND: &'static str = "workflow";
+    fn id(&self) -> &str {
+        &self.id
+    }
+}

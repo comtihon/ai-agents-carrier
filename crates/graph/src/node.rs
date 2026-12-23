@@ -1,0 +1,112 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{State, StepFailure};
+
+/// What a suspended node waits for. `kind` is the caller's vocabulary
+/// (`approval`, `agent`, `quota`, ...); `payload` is shown to whoever resumes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Interrupt {
+    pub kind: String,
+    pub payload: Value,
+}
+
+impl Interrupt {
+    pub fn new(kind: impl Into<String>, payload: Value) -> Self {
+        Self { kind: kind.into(), payload }
+    }
+}
+
+/// Everything a node may know about the execution it is part of.
+#[derive(Debug, Clone)]
+pub struct NodeContext {
+    pub run_id: String,
+    pub node: String,
+    /// Snapshot of the state when the step started.
+    pub state: Arc<State>,
+    /// How many times this step has started in the run, this one included.
+    pub visit: u32,
+    /// 1 for the first try of this visit; higher after a transient error.
+    pub attempt: u32,
+    /// The value [`crate::Engine::resume`] delivered, when continuing a suspension.
+    pub resume: Option<Value>,
+    /// What the node stored when it suspended.
+    pub scratch: Option<Value>,
+    /// The process executing this step died before the step was committed.
+    pub recovered: bool,
+    /// Cancelled when the run is stopped; long-running nodes must watch it.
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeOutcome {
+    /// The step succeeded; the update is merged into the state.
+    Done(State),
+    /// The step decided not to run (a falsy `when` guard).
+    Skipped,
+    /// The step failed and recorded it. Only a fan-in, or the step itself via
+    /// a loop-back route, may follow; anything else fails the run.
+    Failed { update: State, error: String },
+    /// The step failed but the run carries on (`ignore_errors`).
+    SoftFailed { update: State, error: String },
+    /// The step waits for something outside the process. `scratch` comes back
+    /// in [`NodeContext::scratch`] together with the resume value.
+    Suspend { interrupt: Interrupt, update: State, scratch: Option<Value> },
+}
+
+impl NodeOutcome {
+    /// A successful step that changes nothing.
+    pub fn done() -> Self {
+        Self::Done(State::new())
+    }
+
+    /// A successful step that writes one key.
+    pub fn set(key: impl Into<String>, value: impl Into<Value>) -> Self {
+        Self::Done(State::from_iter([(key.into(), value.into())]))
+    }
+
+    pub fn suspend(interrupt: Interrupt) -> Self {
+        Self::Suspend { interrupt, update: State::new(), scratch: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NodeError {
+    /// Worth another try under the node's [`crate::RetryPolicy`].
+    #[error("{0}")]
+    Transient(String),
+    /// Fails the run at this step.
+    #[error("{0}")]
+    Fatal(String),
+    /// Ends the run as cancelled, not failed: its subject is gone.
+    #[error("{0}")]
+    CancelRun(String),
+}
+
+impl NodeError {
+    pub fn fatal(error: impl std::fmt::Display) -> Self {
+        Self::Fatal(error.to_string())
+    }
+
+    pub fn transient(error: impl std::fmt::Display) -> Self {
+        Self::Transient(error.to_string())
+    }
+
+    pub(crate) fn at(&self, node: &str) -> StepFailure {
+        StepFailure { node: node.to_owned(), error: self.to_string() }
+    }
+}
+
+/// One step of a graph.
+///
+/// `run` may be called again for the same visit after a crash, a transient
+/// error or a suspension, so external effects must be idempotent or guarded
+/// through [`NodeContext::scratch`].
+#[async_trait]
+pub trait Node: Send + Sync {
+    async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError>;
+}
