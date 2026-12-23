@@ -16,17 +16,24 @@
 //!
 //! The crate knows nothing about workflows, agents or databases.
 
+mod branches;
 mod checkpoint;
+mod control;
 mod engine;
 mod error;
+mod execution;
 mod graph;
 mod memory;
 mod node;
 
-pub use checkpoint::{Checkpoint, Checkpointer, StoreError, Token, TokenStatus};
-pub use engine::{control, Command, Engine, Event, Inbox, NullObserver, Observer, Progress, ResumeError, RunHandle, StepResult, Suspended};
+pub use checkpoint::{Checkpoint, Checkpointer, Fork, LostRace, StoreError, Token, TokenStatus};
+pub use control::{control, Inbox, ResumeError, RunHandle};
+pub use engine::{Command, Engine, Event, NullObserver, Observer, Progress, StepResult, Suspended};
 pub use error::{EngineError, StepFailure};
-pub use graph::{BuildError, Edges, FixedRouter, Graph, GraphBuilder, JoinPolicy, NodeKind, NodeSpec, RetryPolicy, Route, Router, Target};
+pub use graph::{
+    BuildError, Edges, FixedRouter, Graph, GraphBuilder, JoinPolicy, NodeKind, NodeSpec, RetryPolicy, Route, Router,
+    Target,
+};
 pub use memory::MemoryCheckpointer;
 pub use node::{Interrupt, Node, NodeContext, NodeError, NodeOutcome};
 

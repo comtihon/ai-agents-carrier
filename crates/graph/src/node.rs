@@ -36,9 +36,13 @@ pub struct NodeContext {
     pub resume: Option<Value>,
     /// What the node stored when it suspended.
     pub scratch: Option<Value>,
-    /// The process executing this step died before the step was committed.
+    /// An earlier execution of this attempt was cut off before it was
+    /// committed: the process died, the run was stopped, or another branch
+    /// failed it. Effects of that execution may exist.
     pub recovered: bool,
-    /// Cancelled when the run is stopped; long-running nodes must watch it.
+    /// Cancelled when the run stops, fails or is taken over by another process.
+    /// The step's own future is dropped right after, so this only matters to
+    /// work it handed to other tasks or threads.
     pub cancel: CancellationToken,
 }
 
@@ -46,7 +50,8 @@ pub struct NodeContext {
 pub enum NodeOutcome {
     /// The step succeeded; the update is merged into the state.
     Done(State),
-    /// The step decided not to run (a falsy `when` guard).
+    /// The step decided not to run (a falsy `when` guard); not counted as a
+    /// visit.
     Skipped,
     /// The step failed and recorded it. Only a fan-in, or the step itself via
     /// a loop-back route, may follow; anything else fails the run.

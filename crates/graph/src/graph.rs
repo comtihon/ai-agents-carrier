@@ -47,14 +47,18 @@ impl Router for FixedRouter {
 
 pub enum Edges {
     To(Target),
-    /// Start every target at once, each as its own branch.
+    /// Start every target at once, each as its own branch. A target listed
+    /// twice starts once.
     FanOut(Vec<Target>),
     /// `targets` lists every destination the router may return.
-    Conditional { router: Arc<dyn Router>, targets: Vec<Target> },
+    Conditional {
+        router: Arc<dyn Router>,
+        targets: Vec<Target>,
+    },
 }
 
 impl Edges {
-    fn targets(&self) -> &[Target] {
+    pub(crate) fn targets(&self) -> &[Target] {
         match self {
             Self::To(target) => std::slice::from_ref(target),
             Self::FanOut(targets) | Self::Conditional { targets, .. } => targets,
@@ -140,12 +144,18 @@ impl GraphBuilder {
     }
 
     /// Validate the graph. `entry: None` is only right for an empty graph.
-    pub fn build(self, entry: Option<&str>) -> Result<Graph, BuildError> {
+    pub fn build(mut self, entry: Option<&str>) -> Result<Graph, BuildError> {
         if let Some(id) = self.duplicate {
             return Err(BuildError::Duplicate(id));
         }
         if let Some(entry) = entry.filter(|e| !self.nodes.contains_key(*e)) {
             return Err(BuildError::UnknownEntry(entry.to_owned()));
+        }
+        for spec in self.nodes.values_mut() {
+            if let Edges::FanOut(targets) = &mut spec.edges {
+                let mut seen = HashSet::new();
+                targets.retain(|target| seen.insert(target.clone()));
+            }
         }
         for (id, spec) in &self.nodes {
             if matches!(&spec.edges, Edges::FanOut(targets) if targets.is_empty()) {
@@ -159,40 +169,14 @@ impl GraphBuilder {
                 }
             }
         }
-        let reachable = reachability(&self.nodes);
-        Ok(Graph { entry: entry.map(str::to_owned), nodes: self.nodes, reachable })
+        Ok(Graph { entry: entry.map(str::to_owned), nodes: self.nodes })
     }
-}
-
-/// For every node, the nodes a branch standing at it may still get to.
-fn reachability(nodes: &BTreeMap<String, NodeSpec>) -> BTreeMap<String, BTreeSet<String>> {
-    nodes
-        .keys()
-        .map(|start| {
-            let mut seen = BTreeSet::new();
-            let mut stack = vec![start];
-            let mut expanded = HashSet::new();
-            while let Some(id) = stack.pop() {
-                if !expanded.insert(id) {
-                    continue;
-                }
-                for target in nodes.get(id).map_or(&[][..], |s| s.edges.targets()) {
-                    if let Target::Node(to) = target {
-                        seen.insert(to.clone());
-                        stack.push(to);
-                    }
-                }
-            }
-            (start.clone(), seen)
-        })
-        .collect()
 }
 
 /// A validated, immutable graph.
 pub struct Graph {
     entry: Option<String>,
     nodes: BTreeMap<String, NodeSpec>,
-    reachable: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Graph {
@@ -208,7 +192,23 @@ impl Graph {
         self.nodes.get(id)
     }
 
-    pub(crate) fn reaches(&self, from: &str, to: &str) -> bool {
-        self.reachable.get(from).is_some_and(|set| set.contains(to))
+    /// The nodes a branch standing at `from` may still get to, when nothing
+    /// passes the nodes in `barriers` (they are reached, but not left).
+    pub(crate) fn reachable<'g>(&'g self, from: &'g str, barriers: &BTreeSet<&str>) -> BTreeSet<&'g str> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if barriers.contains(id) {
+                continue;
+            }
+            for target in self.nodes.get(id).map_or(&[][..], |s| s.edges.targets()) {
+                if let Target::Node(to) = target {
+                    if seen.insert(to.as_str()) {
+                        stack.push(to);
+                    }
+                }
+            }
+        }
+        seen
     }
 }

@@ -22,6 +22,22 @@ pub enum TokenStatus {
     Failed { error: String },
 }
 
+/// One pass through a fan-out. Ids grow, so the outermost fork sorts first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Fork {
+    pub id: u64,
+    /// The node that fanned out.
+    pub node: String,
+}
+
+/// A first-wins fan-in that another branch passed first. The branch ends when
+/// it gets there, unless it goes through `fan_out` again: that is a new race.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LostRace {
+    pub fan_in: String,
+    pub fan_out: String,
+}
+
 /// One active branch of a run: the node it stands at and how far it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Token {
@@ -30,10 +46,15 @@ pub struct Token {
     #[serde(flatten)]
     pub status: TokenStatus,
     pub attempt: u32,
-    /// Fan-outs this branch comes from, outermost first. Branches of one
-    /// fan-out share its id until they are joined.
+    /// The step has started before: a fan-in must not wait or race again.
+    #[serde(default)]
+    pub admitted: bool,
+    /// Fan-outs this branch comes from. Branches of one fan-out share its fork
+    /// until they are joined.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub forks: BTreeSet<u64>,
+    pub forks: BTreeSet<Fork>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub lost: BTreeSet<LostRace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,9 +72,9 @@ pub struct Checkpoint {
     pub state: State,
     pub tokens: Vec<Token>,
     pub visits: BTreeMap<String, u32>,
-    /// First-wins fan-ins already passed, as `(node, fork)`.
-    #[serde(default)]
-    pub latches: BTreeSet<(String, u64)>,
+    /// Why a step cancelled the run ([`crate::NodeError::CancelRun`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<String>,
     pub next_id: u64,
     pub updated_at: DateTime<Utc>,
 }
@@ -67,12 +88,12 @@ impl Checkpoint {
             state,
             tokens: Vec::new(),
             visits: BTreeMap::new(),
-            latches: BTreeSet::new(),
+            cancelled: None,
             next_id: 1,
             updated_at: Utc::now(),
         };
         if let Some(node) = node {
-            checkpoint.spawn(node, BTreeSet::new());
+            checkpoint.spawn(node);
         }
         checkpoint
     }
@@ -83,7 +104,7 @@ impl Checkpoint {
         id
     }
 
-    pub(crate) fn spawn(&mut self, node: &str, forks: BTreeSet<u64>) -> &mut Token {
+    pub(crate) fn spawn(&mut self, node: &str) -> &mut Token {
         let id = self.fresh_id();
         let index = self.tokens.len();
         self.tokens.push(Token {
@@ -91,7 +112,9 @@ impl Checkpoint {
             node: node.to_owned(),
             status: TokenStatus::Ready,
             attempt: 1,
-            forks,
+            admitted: false,
+            forks: BTreeSet::new(),
+            lost: BTreeSet::new(),
             resume: None,
             scratch: None,
             recovered: false,
@@ -99,8 +122,22 @@ impl Checkpoint {
         &mut self.tokens[index]
     }
 
+    pub(crate) fn token(&self, id: u64) -> Option<&Token> {
+        self.tokens.iter().find(|t| t.id == id)
+    }
+
     pub(crate) fn token_mut(&mut self, id: u64) -> Option<&mut Token> {
         self.tokens.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Whoever executed the running steps is gone or has aborted them.
+    pub(crate) fn interrupt_running(&mut self) {
+        for token in &mut self.tokens {
+            if token.status == TokenStatus::Running {
+                token.status = TokenStatus::Ready;
+                token.recovered = true;
+            }
+        }
     }
 
     /// The suspended steps, in the order they were reached.
