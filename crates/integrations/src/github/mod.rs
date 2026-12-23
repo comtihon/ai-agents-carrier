@@ -1,0 +1,41 @@
+//! GitHub: carrier as a GitHub App.
+//!
+//! [`GitHub`] holds the App's settings and connected installations;
+//! [`Router`] turns webhook deliveries into runs and merges as the
+//! [`policy`] says; the `github` and `github_trigger` step types let workflows
+//! act on issues and pull requests. Two housekeeping jobs start what a lost
+//! webhook or a failed run left behind.
+
+pub mod api;
+mod config;
+pub mod events;
+#[cfg(test)]
+pub(crate) mod fixture;
+mod gate;
+pub mod installations;
+pub mod manifest;
+mod merge;
+pub mod policy;
+mod pull_guard;
+mod reconcile;
+mod router;
+pub mod settings;
+mod setup;
+mod steps;
+mod sweep;
+mod tokens;
+pub mod update_type;
+
+pub use api::{Installation as InstallationClient, Repo};
+pub use installations::{GitHubInstallation, InstallationView};
+pub use pull_guard::closed_pull_request;
+pub use reconcile::ReconcileJob;
+pub use router::{Accepted, Outcome, Router, RouterConfig};
+pub use settings::{GitHub, GitHubDeployment, GitHubDeps, GitHubSettingsRequest};
+pub use setup::{CreatedApp, SetupQuery, SetupStatus};
+pub use steps::{GitHubStep, GitHubTrigger};
+pub use sweep::WaitChecksJob;
+pub use tokens::Permissions;
+
+/// Key-value namespace of deliveries, rule claims, install states and cursors.
+const NAMESPACE: &str = "github_claims";

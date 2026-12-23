@@ -1,0 +1,186 @@
+//! MCP servers for agents: filtered tools, carrier's credentials.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use carrier_core::ports::glob_match;
+use carrier_core::{Error, Object, Result, Value};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
+use crate::github::Permissions;
+use crate::mcp::serve::{failed_call, McpService};
+use crate::mcp::servers::{McpServers, Narrowing, Upstream};
+use crate::shared::json::{string_list, text};
+
+/// The tools of each server, and when they were read.
+type ToolLists = Arc<Mutex<HashMap<String, (Vec<Value>, Instant)>>>;
+
+/// `/mcp/proxy/<server>` without its HTTP part.
+pub struct McpBroker {
+    gate: Gate,
+    servers: McpServers,
+    cache_for: Duration,
+    tools: ToolLists,
+}
+
+/// The answer to a git credential helper. Not a textual type on purpose:
+/// masking of responses would replace the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GitCredentials(pub String);
+
+impl GitCredentials {
+    /// `Content-Type` of the answer, which must also say `Cache-Control: no-store`.
+    pub const CONTENT_TYPE: &'static str = "application/x-git-credentials";
+}
+
+/// One agent's access to one server for one request.
+pub struct McpSession {
+    upstream: Arc<Upstream>,
+    sender: Admitted,
+    cache_for: Duration,
+    tools: ToolLists,
+}
+
+impl McpBroker {
+    /// `cache_for` is how long the tool list of a server is kept
+    /// (`MCP_PROXY_TOOLS_CACHE_SECONDS`).
+    pub fn new(gate: Gate, servers: McpServers, cache_for: Duration) -> Self {
+        Self { gate, servers, cache_for, tools: Arc::default() }
+    }
+
+    /// Check a request to `server`; answer its messages with
+    /// [`crate::mcp::respond`] on the session.
+    pub async fn admit(&self, server: &str, sender: &Sender<'_>) -> Result<McpSession> {
+        let upstream = self.servers.get(server).filter(|u| u.server.brokered);
+        let covers = |grant: &carrier_auth::grants::AgentGrant| upstream.is_some() && grant.mcp.contains_key(server);
+        let sender = self.gate.admit("mcp", server, sender, &covers, "server not granted").await?;
+        let upstream = upstream.cloned().ok_or_else(|| Error::Forbidden(FORBIDDEN.into()))?;
+        Ok(McpSession { upstream, sender, cache_for: self.cache_for, tools: Arc::clone(&self.tools) })
+    }
+
+    /// `POST /mcp/proxy/<server>/git-credentials`: a token that can only read
+    /// the contents of the repositories the step lists.
+    ///
+    /// A bare grant is never enough, even where unverified senders are let in
+    /// otherwise: the caller must prove to be the agent the grant is bound to.
+    pub async fn git_credentials(&self, server: &str, sender: &Sender<'_>) -> Result<GitCredentials> {
+        let McpSession { upstream, sender, .. } = self.admit(server, sender).await?;
+        let audit = Audit::new("git", server);
+        let log = |outcome: &str| audit.log(Some(&sender), "read-token", outcome, None);
+        let refuse = |outcome: &str, error: Error| {
+            log(outcome);
+            Err(error)
+        };
+        if sender.identity == UNVERIFIED {
+            return refuse("denied: unverified sender", Error::Forbidden(FORBIDDEN.into()));
+        }
+        if !upstream.server.offers_git() {
+            return refuse("denied: git_read off", Error::NotFound("Not found".into()));
+        }
+        let options = sender.grant.mcp_opts.get(server).cloned().unwrap_or_default();
+        let withheld = options.get("git_read") == Some(&Value::Bool(false));
+        let readable = match options.get("permissions") {
+            None | Some(Value::Null) => true,
+            Some(limits) => matches!(limits["contents"].as_str(), Some("read" | "write")),
+        };
+        if withheld || !readable {
+            let error = Error::Forbidden("Read-only git access is not granted to this agent".into());
+            return refuse("denied: git_read not granted", error);
+        }
+        let repositories = options.get("repositories").map(string_list).unwrap_or_default();
+        if repositories.is_empty() {
+            let error = Error::Forbidden("This step lists no github_repositories".into());
+            return refuse("denied: no repositories", error);
+        }
+        let permissions = Permissions::from([("contents".to_owned(), "read".to_owned())]);
+        let token = async { upstream.github()?.installation_token(&repositories, &permissions).await };
+        match token.await {
+            Ok(token) => {
+                log("ok");
+                Ok(GitCredentials(format!("username=x-access-token\npassword={token}\n")))
+            }
+            Err(error) => {
+                tracing::warn!(server, %error, "minting a git token failed");
+                refuse("error", Error::Upstream("Could not mint a GitHub token".into()))
+            }
+        }
+    }
+}
+
+impl McpSession {
+    fn allowed(&self, tool: &str) -> bool {
+        let server = &self.upstream.server;
+        let ceiling = server.allowed_tools.as_ref();
+        ceiling.is_none_or(|globs| globs.iter().any(|glob| glob_match(glob, tool)))
+            && self.sender.grant.tool_allowed(&server.name, tool)
+    }
+
+    /// The limits the grant puts on the installation token.
+    fn narrowing(&self) -> Result<Narrowing> {
+        let Some(options) = self.sender.grant.mcp_opts.get(&self.upstream.server.name) else {
+            return Ok(Narrowing::default());
+        };
+        let permissions = match options.get("permissions") {
+            None | Some(Value::Null) => Permissions::new(),
+            Some(Value::Object(limits)) if !limits.is_empty() => {
+                limits.iter().map(|(name, level)| (name.clone(), text(level))).collect()
+            }
+            // "No limit" must not be what is left of an unreadable one.
+            Some(_) => return Err(Error::Forbidden("this grant leaves no GitHub permission".into())),
+        };
+        let repositories = options.get("repositories").map(string_list).unwrap_or_default();
+        Ok(Narrowing { repositories, permissions })
+    }
+}
+
+#[async_trait]
+impl McpService for McpSession {
+    fn name(&self) -> &str {
+        "carrier-mcp-proxy"
+    }
+
+    async fn list_tools(&self) -> Result<Vec<Value>> {
+        let name = &self.upstream.server.name;
+        // Held while loading: agents that start together ask once.
+        let mut cache = self.tools.lock().await;
+        let tools = match cache.get(name).filter(|(_, until)| Instant::now() < *until) {
+            Some((tools, _)) => tools.clone(),
+            None => {
+                let tools = self.upstream.list_tools(&self.narrowing()?).await.map_err(|error| {
+                    tracing::warn!(server = name, %error, "listing tools for an agent failed");
+                    Error::Upstream("upstream MCP call failed".into())
+                })?;
+                cache.insert(name.clone(), (tools.clone(), Instant::now() + self.cache_for));
+                tools
+            }
+        };
+        drop(cache);
+        Ok(tools.into_iter().filter(|tool| self.allowed(&text(&tool["name"]))).collect())
+    }
+
+    async fn call_tool(&self, tool: &str, arguments: Object) -> Result<Value> {
+        let audit = Audit::new("mcp", &self.upstream.server.name);
+        let log = |outcome: &str| audit.log(Some(&self.sender), tool, outcome, None);
+        if !self.allowed(tool) {
+            log("denied");
+            return Ok(failed_call(&format!("tool '{tool}' is not granted to this agent")));
+        }
+        let called = async { self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await };
+        match called.await {
+            Ok(result) => {
+                log(if result["isError"] == true { "error" } else { "ok" });
+                Ok(result)
+            }
+            Err(error) => {
+                log("error");
+                // Its text may show what the agent must not see.
+                tracing::warn!(server = self.upstream.server.name, tool, %error, "a tool call for an agent failed");
+                Err(Error::Upstream("upstream MCP call failed".into()))
+            }
+        }
+    }
+}
