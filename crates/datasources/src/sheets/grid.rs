@@ -26,7 +26,11 @@ pub(crate) fn column_letter(index: usize) -> String {
 pub(crate) fn a1_range(title: &str, start: &str, end: &str) -> String {
     let bare = title.chars().any(|c| c != '_') && title.chars().all(|c| c == '_' || c.is_alphanumeric());
     let title = if bare { title.to_owned() } else { format!("'{}'", title.replace('\'', "''")) };
-    if end.is_empty() { format!("{title}!{start}") } else { format!("{title}!{start}:{end}") }
+    if end.is_empty() {
+        format!("{title}!{start}")
+    } else {
+        format!("{title}!{start}:{end}")
+    }
 }
 
 /// Hash of the header row, order included: a binding turns a column into a
@@ -112,11 +116,12 @@ fn as_number(value: &Value) -> Option<f64> {
 }
 
 fn compare(left: &Value, op: FilterOp, right: &Value) -> bool {
-    let ordered = |by_number: fn(&f64, &f64) -> bool, by_text: fn(&String, &String) -> bool| {
-        match (as_number(left), as_number(right)) {
-            (Some(l), Some(r)) => by_number(&l, &r),
-            _ => by_text(&as_text(left), &as_text(right)),
-        }
+    let ordered = |by_number: fn(&f64, &f64) -> bool, by_text: fn(&String, &String) -> bool| match (
+        as_number(left),
+        as_number(right),
+    ) {
+        (Some(l), Some(r)) => by_number(&l, &r),
+        _ => by_text(&as_text(left), &as_text(right)),
     };
     match op {
         FilterOp::Eq => same(left, right),
@@ -198,8 +203,12 @@ mod tests {
             assert_eq!(column_letter(index), letters);
         }
         for (title, expected) in [
-            ("Projects", "Projects!A1:Z"), ("Q1_2026", "Q1_2026!A1:Z"), ("My Tab", "'My Tab'!A1:Z"),
-            ("Bob's", "'Bob''s'!A1:Z"), ("Übersicht", "Übersicht!A1:Z"), ("_", "'_'!A1:Z"),
+            ("Projects", "Projects!A1:Z"),
+            ("Q1_2026", "Q1_2026!A1:Z"),
+            ("My Tab", "'My Tab'!A1:Z"),
+            ("Bob's", "'Bob''s'!A1:Z"),
+            ("Übersicht", "Übersicht!A1:Z"),
+            ("_", "'_'!A1:Z"),
         ] {
             assert_eq!(a1_range(title, "A1", "Z"), expected);
         }
@@ -209,9 +218,12 @@ mod tests {
     fn ragged_rows_are_padded_and_surplus_cells_dropped() {
         let headers = names(&["a", "b", "c"]);
         let records = to_records(&grid(json!([[1, 2, 3], ["x"], [], [1, 2, 3, 4]])), &headers);
-        assert_eq!(json!(records), json!([
-            {"a": 1, "b": 2, "c": 3}, {"a": "x", "b": "", "c": ""}, {"a": "", "b": "", "c": ""}, {"a": 1, "b": 2, "c": 3},
-        ]));
+        assert_eq!(
+            json!(records),
+            json!([
+                {"a": 1, "b": 2, "c": 3}, {"a": "x", "b": "", "c": ""}, {"a": "", "b": "", "c": ""}, {"a": 1, "b": 2, "c": 3},
+            ])
+        );
         assert_eq!(json!(project(records, &names(&["c"]))[0]), json!({"c": 3}));
     }
 
@@ -232,15 +244,26 @@ mod tests {
         let record = record.as_object().unwrap();
         let inputs = json!({"state.min": "5"});
         let check = |filter: Value| {
-            matches(record, &serde_json::from_value(filter).unwrap(), inputs.as_object().unwrap()).map_err(|e| e.to_string())
+            matches(record, &serde_json::from_value(filter).unwrap(), inputs.as_object().unwrap())
+                .map_err(|e| e.to_string())
         };
-        let one = |column: &str, op: &str, value: Value| json!({"clauses": [{"column": column, "op": op, "value": value}]});
+        let one =
+            |column: &str, op: &str, value: Value| json!({"clauses": [{"column": column, "op": op, "value": value}]});
         for (column, op, literal, expected) in [
-            ("status", "eq", json!("open"), true), ("status", "ne", json!("open"), false), ("hours", "eq", json!("6"), true),
-            ("hours", "gt", json!("5"), true), ("hours", "lt", json!("50"), true), ("hours", "gte", json!(6), true),
-            ("status", "lte", json!("p"), true), ("done", "eq", json!("TRUE"), true), ("none", "eq", json!(""), true),
-            ("status", "in", json!(["open", "x"]), true), ("hours", "in", json!(["6"]), true), ("status", "in", json!([]), false),
-            ("tags", "contains", json!("b"), true), ("tags", "contains", json!("z"), false),
+            ("status", "eq", json!("open"), true),
+            ("status", "ne", json!("open"), false),
+            ("hours", "eq", json!("6"), true),
+            ("hours", "gt", json!("5"), true),
+            ("hours", "lt", json!("50"), true),
+            ("hours", "gte", json!(6), true),
+            ("status", "lte", json!("p"), true),
+            ("done", "eq", json!("TRUE"), true),
+            ("none", "eq", json!(""), true),
+            ("status", "in", json!(["open", "x"]), true),
+            ("hours", "in", json!(["6"]), true),
+            ("status", "in", json!([]), false),
+            ("tags", "contains", json!("b"), true),
+            ("tags", "contains", json!("z"), false),
         ] {
             assert_eq!(check(one(column, op, json!({"literal": literal}))), Ok(expected), "{column} {op}");
         }

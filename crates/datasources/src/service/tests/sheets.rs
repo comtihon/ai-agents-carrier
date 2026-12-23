@@ -39,7 +39,10 @@ async fn a_binding_is_an_operation_as_long_as_it_exists() {
     assert!(text(service.create_binding(&ada, "sheets", &broken).await).starts_with("binding.read"));
 
     let listed = json!(service.bindings(&ada, "sheets").await.unwrap());
-    assert_eq!((&listed[0]["compiled_operation"], &listed[0]["compute_status"]["generated"]), (&json!("b"), &json!(false)));
+    assert_eq!(
+        (&listed[0]["compiled_operation"], &listed[0]["compute_status"]["generated"]),
+        (&json!("b"), &json!(false))
+    );
     let shown = service.preview_binding(&ada, "sheets", "b", PreviewInput::default()).await.unwrap();
     assert_eq!((&json!(shown)["status"], &json!(shown)["rows"]), (&json!("ok"), &json!(3)));
 
@@ -66,7 +69,10 @@ async fn a_write_preview_shows_the_cells_and_writes_nothing() {
     world.service.create_binding(&admin("ada"), "sheets", &binding_json(write)).await.unwrap();
     let state = json!({"state": {"item": {"id": 2, "status": "open"}}});
     let shown = json!(world.service.preview_binding(&admin("ada"), "sheets", "b", body(state)).await.unwrap());
-    assert_eq!((&shown["status"], &shown["row_number"], &shown["range"]), (&json!("ready"), &json!(3), &json!("Projects!B3")));
+    assert_eq!(
+        (&shown["status"], &shown["row_number"], &shown["range"]),
+        (&json!("ready"), &json!(3), &json!("Projects!B3"))
+    );
     assert_eq!(shown["changes"].as_array().unwrap().len(), 1);
     assert!(seen(&server).await.iter().all(|r| r.method == "GET"));
 }
@@ -86,7 +92,10 @@ async fn generated_code_runs_only_after_a_person_activates_it() {
     let request = || CompileRequest { instruction: Some("count the rows".into()), ..CompileRequest::default() };
     assert!(matches!(service.compile(&writer, "sheets", "b", request()).await, Err(Error::Forbidden(_))));
     let done = json!(service.compile(&ada, "sheets", "b", request()).await.unwrap());
-    assert_eq!((&done["status"], &done["attempts"], &done["compute"]["activated"]), (&json!("ok"), &json!(1), &json!(false)));
+    assert_eq!(
+        (&done["status"], &done["attempts"], &done["compute"]["activated"]),
+        (&json!("ok"), &json!(1), &json!(false))
+    );
     let run = || async {
         let source = Arc::new(world.stored("sheets").await);
         service.parts.executor.execute_value(&source, "b", Object::new(), None, None).await
@@ -175,4 +184,38 @@ async fn probing_a_spreadsheet_that_cannot_be_read_is_an_answer() {
     let bad = body::<SheetProbeRequest>(json!({"file_id": "f1", "source_id": "sheets", "sheet": "Gone"}));
     assert_eq!(json!(world.service.probe_sheet(&admin("ada"), &bad).await.unwrap())["status"], "error");
     assert!(matches!(world.service.probe_sheet(&admin("ada"), &probe("f1", "none")).await, Err(Error::NotFound(_))));
+}
+
+/// Compiling takes a while; what others do meanwhile is not undone.
+#[tokio::test]
+async fn code_is_stored_only_on_the_binding_it_was_made_for() {
+    let world = Setup::default().build();
+    let (ada, service) = (admin("ada"), &world.service);
+    let base = json!({"id": "crm", "base_url": "https://sheets.googleapis.com"});
+    world.put(base).await;
+    service
+        .create_binding(&ada, "crm", &binding_json(json!({"operation": "read", "read": {"columns": ["id"]}})))
+        .await
+        .unwrap();
+    let read = world.stored("crm").await;
+    let mut made = read.bindings[0].clone();
+    made.resolution.instruction = Some("made".into());
+
+    service.update(&ada, "crm", body(json!({"name": "Renamed"}))).await.unwrap();
+    service
+        .create_binding(
+            &ada,
+            "crm",
+            &binding_json(json!({"name": "other", "operation": "read", "read": {"columns": ["id"]}})),
+        )
+        .await
+        .unwrap();
+    service.store_binding(&ada, &read, made.clone()).await.unwrap();
+    let stored = world.stored("crm").await;
+    assert_eq!((stored.name.as_str(), stored.bindings.len()), ("Renamed", 2));
+    assert_eq!(stored.bindings[0].resolution.instruction.as_deref(), Some("made"));
+
+    // By now somebody else's.
+    let late = service.store_binding(&ada, &read, made).await;
+    assert!(matches!(&late, Err(Error::Conflict(why)) if why.contains("changed by someone else")), "{late:?}");
 }

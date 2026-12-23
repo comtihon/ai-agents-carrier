@@ -181,7 +181,12 @@ impl AgentTools {
     pub async fn call(&self, grant: Option<&DatasourceGrant>, tool: &str, arguments: Object) -> Result<ToolAnswer> {
         let Some((source, operation)) = self.tools(grant).await?.remove(tool) else {
             if let Some(DatasourceGrant { envelope, .. }) = grant {
-                tracing::warn!(run = envelope.run_id, agent = envelope.agent_id, tool, "ungranted data source tool refused");
+                tracing::warn!(
+                    run = envelope.run_id,
+                    agent = envelope.agent_id,
+                    tool,
+                    "ungranted data source tool refused"
+                );
                 return Err(Error::Forbidden(format!("Operation not granted: {tool}")));
             }
             return Err(Error::NotFound(format!("Unknown tool: {tool}")));

@@ -75,9 +75,9 @@ impl<'de> Deserialize<'de> for TaggedValue {
             (Some(_), Some(_)) => Err(D::Error::custom("a value carries either 'from' or 'literal', not both")),
             (Some(value), None) => Ok(Self::Literal(value)),
             (None, Some(path)) => Ok(Self::From(path)),
-            (None, None) => Err(D::Error::custom(
-                "a value must be {\"literal\": <value>} or {\"from\": \"state.<path>\"}",
-            )),
+            (None, None) => {
+                Err(D::Error::custom("a value must be {\"literal\": <value>} or {\"from\": \"state.<path>\"}"))
+            }
         }
     }
 }

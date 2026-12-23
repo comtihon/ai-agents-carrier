@@ -94,9 +94,10 @@ pub(crate) fn build(
     let headers = &binding.schema.headers;
     let mut placed: Vec<(usize, &str, Value, Action)> = Vec::new();
     for name in write.columns.keys() {
-        let at = headers.iter().position(|h| h == name).ok_or_else(|| {
-            Error::Invalid(format!("write names column '{name}', which the sheet does not have"))
-        })?;
+        let at = headers
+            .iter()
+            .position(|h| h == name)
+            .ok_or_else(|| Error::Invalid(format!("write names column '{name}', which the sheet does not have")))?;
         let (value, action) = decide(write, values.get(name));
         placed.push((at, name, value, action));
     }
@@ -148,7 +149,12 @@ fn append(title: &str, placed: Vec<(usize, &str, Value, Action)>) -> Result<Buil
     for (at, name, value, action) in placed {
         let value = if action == Action::Skip { blank() } else { value };
         row[at] = value.clone();
-        cells.push(cell(a1_range(title, &format!("{}<new row>", column_letter(at)), ""), Some(name), value, Action::Write));
+        cells.push(cell(
+            a1_range(title, &format!("{}<new row>", column_letter(at)), ""),
+            Some(name),
+            value,
+            Action::Write,
+        ));
     }
     Ok(Built { payload: Payload::Append(row), cells })
 }
@@ -177,7 +183,8 @@ mod tests {
         let binding: SheetBinding = serde_json::from_value(json!({
             "name": "w", "document": {"file_id": "f", "sheet": "My Tab"}, "operation": "write",
             "schema": {"headers": ["id", "status", "owner", "notes"]}, "write": spec,
-        })).unwrap();
+        }))
+        .unwrap();
         let spec = binding.write.clone().unwrap();
         let built = build(&binding, &spec, mode, values.as_object().unwrap(), row).map_err(|e| e.to_string())?;
         let payload = match built.payload {
@@ -195,14 +202,23 @@ mod tests {
     #[test]
     fn neighbours_share_a_range_and_a_skip_splits_it() {
         let spec = json!({"columns": columns(&["id", "status", "owner"])});
-        let (payload, _) = write(spec.clone(), WriteMode::UpdateByKey, json!({"id": 1, "status": "x", "owner": "y"}), Some(7)).unwrap();
+        let (payload, _) =
+            write(spec.clone(), WriteMode::UpdateByKey, json!({"id": 1, "status": "x", "owner": "y"}), Some(7))
+                .unwrap();
         assert_eq!(payload, json!([{"range": "'My Tab'!A7:C7", "values": [[1, "x", "y"]]}]));
-        let (payload, cells) = write(spec, WriteMode::UpdateByKey, json!({"id": 1, "status": null, "owner": "y"}), Some(7)).unwrap();
-        assert_eq!(payload, json!([{"range": "'My Tab'!A7", "values": [[1]]}, {"range": "'My Tab'!C7", "values": [["y"]]}]));
+        let (payload, cells) =
+            write(spec, WriteMode::UpdateByKey, json!({"id": 1, "status": null, "owner": "y"}), Some(7)).unwrap();
+        assert_eq!(
+            payload,
+            json!([{"range": "'My Tab'!A7", "values": [[1]]}, {"range": "'My Tab'!C7", "values": [["y"]]}])
+        );
         assert_eq!(cells[1], "'My Tab'!B7 null Skip");
         let gap = json!({"columns": columns(&["id", "notes"]), "blank_policy": "clear"});
         let (payload, _) = write(gap, WriteMode::UpdateByKey, json!({"id": 1, "notes": ""}), Some(2)).unwrap();
-        assert_eq!(payload, json!([{"range": "'My Tab'!A2", "values": [[1]]}, {"range": "'My Tab'!D2", "values": [[""]]}]));
+        assert_eq!(
+            payload,
+            json!([{"range": "'My Tab'!A2", "values": [[1]]}, {"range": "'My Tab'!D2", "values": [[""]]}])
+        );
     }
 
     #[test]
@@ -216,7 +232,9 @@ mod tests {
     #[test]
     fn a_write_does_not_guess() {
         let spec = json!({"columns": columns(&["status"])});
-        assert!(write(spec, WriteMode::UpdateByKey, json!({"status": "x"}), None).unwrap_err().contains("no sheet row"));
+        assert!(write(spec, WriteMode::UpdateByKey, json!({"status": "x"}), None)
+            .unwrap_err()
+            .contains("no sheet row"));
         let gone = json!({"columns": columns(&["gone"])});
         assert!(write(gone, WriteMode::UpdateByKey, json!({}), Some(1)).unwrap_err().contains("'gone'"));
     }

@@ -20,11 +20,17 @@ async fn an_agent_sees_and_calls_what_it_was_granted() {
     let grant = granted(&["list"]);
     let listed = tools.list(Some(&grant)).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!((listed[0].name.as_str(), listed[0].description.as_str()), ("ds_crm_list", "CRM — list [GET · READ]. All rows Customers"));
+    assert_eq!(
+        (listed[0].name.as_str(), listed[0].description.as_str()),
+        ("ds_crm_list", "CRM — list [GET · READ]. All rows Customers")
+    );
     let all = tools.list(None).await.unwrap();
     let drop = all.iter().find(|t| t.name == "ds_crm_drop").unwrap();
     assert!(drop.description.starts_with("CRM — drop [DELETE · WRITE]."));
-    assert_eq!(drop.input_schema, json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}));
+    assert_eq!(
+        drop.input_schema,
+        json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
+    );
     assert!(tools.list(Some(&granted(&[]))).await.unwrap().is_empty());
 
     let rows = tools.call(Some(&grant), "ds_crm_list", Object::new()).await.unwrap();
@@ -40,7 +46,8 @@ async fn a_destructive_tool_waits_for_a_decision() {
         let world = Setup { approve, ..Setup::default() }.build();
         world.put(crm_source(&server, json!({}))).await;
         world.store.runs().create(&Run::new("r1", "w1", "go")).await.unwrap();
-        let answer = world.tools().call(Some(&granted(&["drop"])), "ds_crm_drop", object(json!({"id": "7"}))).await.unwrap();
+        let answer =
+            world.tools().call(Some(&granted(&["drop"])), "ds_crm_drop", object(json!({"id": "7"}))).await.unwrap();
         let expected = if approve {
             json!({"done": "/rows/7"})
         } else {
@@ -70,7 +77,9 @@ async fn large_and_binary_results_are_not_dumped_on_an_agent() {
     world.put(crm_source(&server, json!({ "operations": operations }))).await;
     let tools = world.tools();
     let call = |name: &'static str| tools.call(None, name, Object::new());
-    let ToolAnswer::Image { metadata, mime_type, data_base64 } = call("ds_crm_png").await.unwrap() else { panic!("an image") };
+    let ToolAnswer::Image { metadata, mime_type, data_base64 } = call("ds_crm_png").await.unwrap() else {
+        panic!("an image")
+    };
     assert_eq!((mime_type.as_str(), data_base64.len(), &metadata["bytes"]), ("image/png", 120_000, &json!(90_000)));
     let ToolAnswer::Json(pdf) = call("ds_crm_pdf").await.unwrap() else { panic!("JSON") };
     assert!(pdf.get("data_base64").is_none() && pdf["note"].as_str().unwrap().starts_with("binary content"));
@@ -122,8 +131,14 @@ async fn a_workflow_calls_what_its_scope_and_grants_allow() {
     world.workflow(json!({"id": "file", "visibility": "public"})).await;
     let sources = world.workflow_sources();
     for (workflow, operation, allowed) in [
-        ("own", "list", true), ("own", "drop", true), ("reader", "list", true), ("reader", "drop", false),
-        ("other", "list", false), ("file", "list", true), ("deleted", "list", false), ("", "list", false),
+        ("own", "list", true),
+        ("own", "drop", true),
+        ("reader", "list", true),
+        ("reader", "drop", false),
+        ("other", "list", false),
+        ("file", "list", true),
+        ("deleted", "list", false),
+        ("", "list", false),
     ] {
         assert_eq!(sources.call(call(workflow, operation, true)).await.is_ok(), allowed, "{workflow} {operation}");
         assert_eq!(sources.preview(call(workflow, operation, true)).await.is_ok(), allowed, "{workflow} {operation}");

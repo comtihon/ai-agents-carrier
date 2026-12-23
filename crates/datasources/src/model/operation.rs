@@ -51,7 +51,13 @@ pub struct ParamSpec {
 impl ParamSpec {
     /// A required string parameter.
     pub fn string(name: impl Into<String>) -> Self {
-        Self { name: name.into(), kind: ParamType::String, required: true, description: String::new(), default: Value::Null }
+        Self {
+            name: name.into(),
+            kind: ParamType::String,
+            required: true,
+            description: String::new(),
+            default: Value::Null,
+        }
     }
 }
 
@@ -213,7 +219,11 @@ impl OperationDefinition {
 
     /// Upper-case verb.
     pub fn verb(&self) -> String {
-        if self.method.is_empty() { get() } else { self.method.to_uppercase() }
+        if self.method.is_empty() {
+            get()
+        } else {
+            self.method.to_uppercase()
+        }
     }
 
     /// Whether loose parameters travel in the query string.

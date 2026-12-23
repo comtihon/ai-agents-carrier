@@ -1,13 +1,19 @@
+use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::ports::KeyValueStore;
 use carrier_core::{Error, Object, Result, Value};
 use carrier_net::jws::{self, Jws, VerifyingKey};
 use chrono::Utc;
 
 use super::refused;
-use crate::cache::ExpiringMap;
 
 const TYP: &str = "carrier-proof+jwt";
+/// Namespace of the nonces seen.
+const NONCES: &str = "proof_nonces";
+/// The clocks of replicas and database may differ by this much before a nonce
+/// is forgotten while its proof still counts as fresh somewhere.
+const CLOCK_MARGIN: Duration = Duration::from_secs(60);
 
 /// The RFC 7638 thumbprint of a public P-256 key.
 pub fn jwk_thumbprint(jwk: &Object) -> Result<String> {
@@ -48,9 +54,12 @@ pub struct SignedRequest<'a> {
 
 /// Verifies DPoP-style request proofs: an ES256 JWS with the public key in its
 /// header over method, URL, time, a nonce and the hash of the bearer token.
+///
+/// Nonces are remembered in a store all replicas share: a proof seen by one
+/// is no good for another.
 pub struct ProofVerifier {
     max_age: Duration,
-    seen: ExpiringMap<String, ()>,
+    nonces: Arc<dyn KeyValueStore>,
 }
 
 fn without_query(url: &str) -> &str {
@@ -58,13 +67,47 @@ fn without_query(url: &str) -> &str {
 }
 
 impl ProofVerifier {
-    pub fn new(max_age: Duration) -> Self {
-        Self { max_age, seen: ExpiringMap::new(50_000) }
+    pub fn new(max_age: Duration, nonces: Arc<dyn KeyValueStore>) -> Self {
+        Self { max_age, nonces }
     }
 
     /// The thumbprint of the key that signed `proof`; `trusted` says whether
-    /// it is an expected one. A proof is accepted once.
-    pub fn verify(&self, proof: &str, request: &SignedRequest<'_>, trusted: impl Fn(&str) -> bool) -> Result<String> {
+    /// it is an expected one. A proof is accepted once. Without the store
+    /// nobody knows whether it is the first time, so then none is accepted.
+    ///
+    /// Asks the store once, and only about a proof that is right otherwise.
+    pub async fn verify(
+        &self,
+        proof: &str,
+        request: &SignedRequest<'_>,
+        trusted: impl Fn(&str) -> bool,
+    ) -> Result<String> {
+        let (thumbprint, nonce) = self.check(proof, request, trusted)?;
+        // Per key, so that one machine cannot use up another's nonces. Hashed,
+        // because the client chooses the length.
+        let key = jws::encode(jws::sha256(format!("{thumbprint}:{nonce}")));
+        // A proof is fresh from `iat - max_age` to `iat + max_age`.
+        let fresh = self.max_age * 2 + CLOCK_MARGIN;
+        let first = self.nonces.set_once(NONCES, &key, Value::Null, Some(fresh)).await;
+        let first = first.map_err(|error| {
+            tracing::error!(%error, "cannot tell whether a request proof was used before; refusing it");
+            Error::Unavailable("the request proof cannot be checked right now, try again".into())
+        })?;
+        if first {
+            Ok(thumbprint)
+        } else {
+            Err(refused("proof replayed"))
+        }
+    }
+
+    /// Everything about a proof but whether it is new: the key's thumbprint and
+    /// the nonce.
+    fn check(
+        &self,
+        proof: &str,
+        request: &SignedRequest<'_>,
+        trusted: impl Fn(&str) -> bool,
+    ) -> Result<(String, String)> {
         let proof = Jws::parse(proof).ok_or_else(|| refused("malformed proof"))?;
         if proof.header_str("typ") != Some(TYP) || proof.header_str("alg") != Some("ES256") {
             return Err(refused("proof must be an ES256 carrier-proof+jwt"));
@@ -92,13 +135,9 @@ impl ProofVerifier {
             return Err(refused("proof is for another grant"));
         }
         let nonce = text("jti");
-        // Per key, so that one machine cannot use up another's nonces.
-        let seen = format!("{thumbprint}:{nonce}");
-        // From `iat - max_age` to `iat + max_age`, in whole seconds.
-        let fresh = self.max_age * 2 + Duration::from_secs(2);
-        if nonce.is_empty() || self.seen.get_or_insert(seen, (), fresh).is_some() {
-            return Err(refused("proof replayed"));
+        if nonce.is_empty() {
+            return Err(refused("proof has no nonce, so it could be replayed"));
         }
-        Ok(thumbprint)
+        Ok((thumbprint, nonce.to_owned()))
     }
 }

@@ -36,7 +36,11 @@ pub(crate) enum Outcome {
     Questions(Vec<Question>),
     Done(Box<Generated>),
     /// Out of attempts, or the model is unreachable.
-    Failed { error: String, code: Option<String>, attempts: u32 },
+    Failed {
+        error: String,
+        code: Option<String>,
+        attempts: u32,
+    },
 }
 
 #[derive(Default, Deserialize)]

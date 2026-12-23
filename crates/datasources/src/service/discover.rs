@@ -64,7 +64,12 @@ impl DataSourceService {
 
     /// `POST /datasources/schema/fetch`: the operations a specification at
     /// `schema_url` describes. Nothing is stored.
-    pub async fn fetch_schema(&self, schema_url: &str, kind: SourceKind, auth: Option<&Value>) -> Result<Specification> {
+    pub async fn fetch_schema(
+        &self,
+        schema_url: &str,
+        kind: SourceKind,
+        auth: Option<&Value>,
+    ) -> Result<Specification> {
         let auth = self.auth(auth, schema_url).await?;
         discovery::fetch_schema(&self.parts.client, &self.parts.credentials, schema_url, kind, &auth).await
     }

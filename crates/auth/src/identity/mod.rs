@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::ports::KeyValueStore;
 use carrier_core::{Error, Object, Result, Value};
 use serde::Deserialize;
 
@@ -68,9 +69,14 @@ pub struct SenderCheck {
 
 impl SenderCheck {
     /// `pods` is `None` outside Kubernetes. `proof_max_age` bounds how far a
-    /// runner's clock may be off.
-    pub fn new(required: bool, pods: Option<Arc<PodVerifier>>, proof_max_age: Duration) -> Self {
-        Self { required, pods, proofs: ProofVerifier::new(proof_max_age) }
+    /// runner's clock may be off. `nonces` must be shared by all replicas.
+    pub fn new(
+        required: bool,
+        pods: Option<Arc<PodVerifier>>,
+        proof_max_age: Duration,
+        nonces: Arc<dyn KeyValueStore>,
+    ) -> Self {
+        Self { required, pods, proofs: ProofVerifier::new(proof_max_age, nonces) }
     }
 
     /// Who sent the request, for logs: `pod:<namespace>/<name>`,
@@ -97,9 +103,8 @@ impl SenderCheck {
             Some(Binding::Runner { runners }) => match request.proof {
                 Some(proof) => {
                     let signed = SignedRequest { token: request.token, method: request.method, url: request.url };
-                    let thumbprint = self
-                        .proofs
-                        .verify(proof, &signed, |key| runners.values().flatten().any(|t| !t.is_empty() && t == key))?;
+                    let known = |key: &str| runners.values().flatten().any(|t| !t.is_empty() && t == key);
+                    let thumbprint = self.proofs.verify(proof, &signed, known).await?;
                     let runner = runners.iter().find(|(_, t)| t.as_ref() == Some(&thumbprint));
                     Ok(format!("runner:{}", runner.map_or("?", |(id, _)| id)))
                 }

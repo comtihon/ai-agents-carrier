@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_core::model::{
-    Caller, GrantAccess, GranteeType, Owned, Ownership, Reference, ResourceKind, Standing, Visibility,
+    Caller, Grant, GrantAccess, GranteeType, Owned, Ownership, Reference, ResourceKind, Standing, Visibility,
 };
 use carrier_core::ports::Repository;
 use carrier_core::{Error, Result};
 
+use super::scoped::{Scoped, MAX_RACES};
 use crate::directory::Directory;
 use crate::visibility::{breadth, can_see, granted, team_of, visibility_name};
 
@@ -89,12 +90,19 @@ impl<T: Owned> Source for Stored<T> {
     }
 
     async fn forget_workflow(&self, workflow_id: &str) -> Result<()> {
-        for mut item in self.0.list().await? {
-            let grants = &mut item.ownership_mut().grants;
-            let before = grants.len();
-            grants.retain(|g| g.grantee_type != GranteeType::Workflow || g.grantee_id != workflow_id);
-            if grants.len() != before {
-                self.0.put(&item).await?;
+        let theirs = |g: &Grant| g.grantee_type == GranteeType::Workflow && g.grantee_id == workflow_id;
+        let holds = |item: &T| item.ownership().grants.iter().any(theirs);
+        for item in self.0.list().await?.iter().filter(|item| holds(item)) {
+            let mut races = 0;
+            while let Some(mut found) = self.0.get_versioned(item.id()).await?.filter(|found| holds(&found.item)) {
+                found.item.ownership_mut().grants.retain(|g| !theirs(g));
+                if self.0.replace_version(&found.item, &found.version).await? {
+                    break;
+                }
+                races += 1;
+                if races == MAX_RACES {
+                    return Err(Scoped::<T>::too_many_races(item.id()));
+                }
             }
         }
         Ok(())

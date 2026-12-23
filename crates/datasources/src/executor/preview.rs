@@ -9,8 +9,8 @@ use super::plan::{self, Plan};
 use super::{Executor, Run};
 use crate::model::{DataSourceDefinition, OperationDefinition, ParamType};
 use crate::params;
-use crate::risk::{ChangeKind, DestructivePlan};
 use crate::records::iterate;
+use crate::risk::{ChangeKind, DestructivePlan};
 use crate::template::{search, Scope};
 
 /// Requests and values an approver is shown; the count is exact regardless.

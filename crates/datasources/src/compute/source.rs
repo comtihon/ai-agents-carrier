@@ -20,13 +20,39 @@ const PARSER_STACK: usize = 256 * 1024 * 1024;
 /// Reflection and code execution. `getattr` would defeat the rule on
 /// attribute names.
 const DENIED_NAMES: [&str; 20] = [
-    "eval", "exec", "compile", "__import__", "globals", "locals", "vars", "getattr", "setattr", "delattr", "open", "input",
-    "breakpoint", "memoryview", "exit", "quit", "help", "dir", "super", "type",
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
+    "open",
+    "input",
+    "breakpoint",
+    "memoryview",
+    "exit",
+    "quit",
+    "help",
+    "dir",
+    "super",
+    "type",
 ];
 
 /// Attributes that lead to a stack frame, and from there to the module.
 const DENIED_ATTRIBUTES: [&str; 10] = [
-    "f_globals", "f_locals", "f_builtins", "f_back", "f_code", "gi_frame", "cr_frame", "ag_frame", "tb_frame",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_back",
+    "f_code",
+    "gi_frame",
+    "cr_frame",
+    "ag_frame",
+    "tb_frame",
     "func_globals",
 ];
 
@@ -80,7 +106,11 @@ fn check_entry_point(body: &[Stmt], gate: &Gate<'_>) -> Result<()> {
                     return refuse(format!("'{ENTRY}' is defined more than once"));
                 }
             }
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::Import(_) | Stmt::ImportFrom(_) | Stmt::Assign(_)
+            Stmt::FunctionDef(_)
+            | Stmt::ClassDef(_)
+            | Stmt::Import(_)
+            | Stmt::ImportFrom(_)
+            | Stmt::Assign(_)
             | Stmt::AnnAssign(_) => {}
             other => {
                 return refuse(format!(
@@ -315,12 +345,19 @@ def transform(records, params):
     #[test]
     fn a_denied_name_has_no_place_to_hide() {
         for line in [
-            "sorted(records, key=eval)", "x = lambda a=open: a", "x = [y for y in records if vars]", "x = f'{getattr}'",
-            "x = {**globals()}", "x = f'{1:{exec}}'", "x = [i async for i in dir]",
+            "sorted(records, key=eval)",
+            "x = lambda a=open: a",
+            "x = [y for y in records if vars]",
+            "x = f'{getattr}'",
+            "x = {**globals()}",
+            "x = f'{1:{exec}}'",
+            "x = [i async for i in dir]",
         ] {
             assert!(validate(&body(line)).is_err(), "{line}");
         }
-        for line in ["with open('x') as f: pass", "def f(a=type): pass", "x: compile = 1", "try: pass\n    except eval: pass"] {
+        for line in
+            ["with open('x') as f: pass", "def f(a=type): pass", "x: compile = 1", "try: pass\n    except eval: pass"]
+        {
             assert!(validate(&body(line)).is_err(), "{line}");
         }
     }

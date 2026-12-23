@@ -11,7 +11,10 @@ async fn a_definition_is_created_changed_and_deleted_without_showing_its_secret(
     let auth = json!({"auth": {"type": "bearer", "token": SECRET}});
     let created = service.create(&ada, body(crm_source(&server, auth))).await.unwrap();
     assert_eq!(created["auth"]["token"], REDACTED_SECRET);
-    assert_eq!((&created["visibility"], &created["owner_id"], &created["can_edit"]), (&json!("private"), &json!("ada"), &json!(true)));
+    assert_eq!(
+        (&created["visibility"], &created["owner_id"], &created["can_edit"]),
+        (&json!("private"), &json!("ada"), &json!(true))
+    );
     let again = service.create(&ada, body(crm_source(&server, json!({})))).await;
     assert_eq!(text(again), "Data source 'crm' already exists");
 
@@ -24,7 +27,8 @@ async fn a_definition_is_created_changed_and_deleted_without_showing_its_secret(
     let summary = json!(service.summaries(&ada, None).await.unwrap());
     assert_eq!(summary[0]["operations"][1], json!({"name": "drop", "method": "DELETE"}));
     assert!(summary[0].get("auth").is_none());
-    for shown in [json!(service.list(&ada, None).await.unwrap()), json!(service.get(&ada, "crm", None).await.unwrap())] {
+    for shown in [json!(service.list(&ada, None).await.unwrap()), json!(service.get(&ada, "crm", None).await.unwrap())]
+    {
         assert!(!shown.to_string().contains(SECRET));
     }
     service.delete(&ada, "crm").await.unwrap();
@@ -59,6 +63,125 @@ async fn a_new_address_needs_the_secret_again() {
     assert!(seen(&thief).await.iter().all(|r| !r.headers.contains_key("authorization")));
 }
 
+/// Fields of the stored source, and a change that sends its credential
+/// elsewhere or otherwise.
+fn redirections(old: &str, thief: &str) -> Vec<(Value, Value)> {
+    let bearer = || json!({"type": "bearer", "token": SECRET});
+    let basic = || json!({"type": "basic", "username": "u", "password": SECRET});
+    let key = |kind: &str, field: &str| json!({"type": kind, field: "k", "value": SECRET});
+    let at = |url: &str, auth: Value| json!({"base_url": url, "auth": auth});
+    let mut cases = vec![
+        (at(old, bearer()), json!({"base_url": thief})),
+        (at(old, bearer()), json!({"base_url": "http://{params.host}/"})),
+        (at(old, bearer()), json!({"base_url": "http:"})),
+        (at(old, bearer()), json!({"base_url": old.replace("http:", "https:")})),
+        (at(old, bearer()), json!({"default_headers": {"hOst": "thief.example"}})),
+        (at(old, basic()), json!({"auth": {"type": "basic", "username": "x", "password": REDACTED_SECRET}})),
+        (
+            at(old, key("header", "header_name")),
+            json!({"auth": {"type": "header", "header_name": "x", "value": REDACTED_SECRET}}),
+        ),
+        (
+            at(old, key("query", "param_name")),
+            json!({"auth": {"type": "query", "param_name": "x", "value": REDACTED_SECRET}}),
+        ),
+        (at(old, bearer()), json!({"auth": {"type": "header", "header_name": "x", "value": REDACTED_SECRET}})),
+    ];
+    // Stored under an address without a host, so bound to nothing.
+    for nowhere in ["", "http:", "http://", "http://crm.example:{port}/", "http://{params.host}/"] {
+        for bound in [json!(""), json!(null)] {
+            let auth = json!({"type": "bearer", "token": SECRET, "bound_host": bound});
+            cases.push((at(nowhere, auth), json!({"base_url": thief})));
+        }
+    }
+    cases
+}
+
+#[tokio::test]
+async fn a_stored_credential_is_sent_only_where_and_as_it_was_entered() {
+    let (server, thief) = (crm().await, crm().await);
+    for storage in [SecretStorage::Plaintext, SecretStorage::Protected] {
+        for (stored, change) in redirections(&server.uri(), &thief.uri()) {
+            let world = Setup { storage, ..Setup::default() }.build();
+            let (ada, service) = (admin("ada"), &world.service);
+            world.put(crm_source(&server, stored.clone())).await;
+            let before = world.stored("crm").await;
+            let mut with_placeholder = change.clone();
+            if change.get("auth").is_none() {
+                with_placeholder["auth"] = json!({"type": "bearer", "token": REDACTED_SECRET});
+            }
+            for change in [&change, &with_placeholder] {
+                let refused = text(service.update(&ada, "crm", body(change.clone())).await);
+                let clear =
+                    refused.contains("nter the credential again") || refused.contains("must be a real secret value");
+                assert!(clear, "{stored} {change}: {refused}");
+                assert_eq!(world.stored("crm").await, before);
+
+                // The same as a draft; it has no headers of its own.
+                if change.get("default_headers").is_some() {
+                    continue;
+                }
+                let mut fields = json!({"source_id": "crm", "base_url": stored["base_url"]});
+                fields.as_object_mut().unwrap().extend(object(change.clone()));
+                service.try_operation(&ada, trial(&server, "list", fields)).await.unwrap_err();
+            }
+        }
+    }
+    for request in seen(&thief).await.iter().chain(&seen(&server).await) {
+        assert!(!format!("{request:?}").contains(SECRET), "{request:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_credential_entered_again_goes_to_the_new_address() {
+    let (server, moved) = (crm().await, crm().await);
+    let world = Setup::default().build();
+    let (ada, service) = (admin("ada"), &world.service);
+    // As written before bindings existed.
+    for bound in [json!(null), json!("")] {
+        let auth = json!({"type": "bearer", "token": SECRET, "bound_host": bound});
+        world.put(crm_source(&server, json!({"auth": auth}))).await;
+        let tried = service.try_operation(&ada, trial(&server, "list", json!({"source_id": "crm"}))).await.unwrap();
+        assert_eq!(tried.status, "ok");
+        // Another path of the same server, and what does not concern it.
+        let harmless =
+            json!({"base_url": format!("{}/v2", server.uri()), "name": "CRM 2", "default_headers": {"X-A": "b"}});
+        service.update(&ada, "crm", body(harmless)).await.unwrap();
+    }
+    let change = json!({"base_url": moved.uri(), "auth": {"type": "bearer", "token": "sk-unit-test-again"}});
+    service.update(&ada, "crm", body(change)).await.unwrap();
+    let tried = service.try_operation(&ada, trial(&moved, "list", json!({"source_id": "crm"}))).await.unwrap();
+    assert_eq!(tried.status, "ok");
+    assert_eq!(seen(&moved).await[0].headers["authorization"], "Bearer sk-unit-test-again");
+    // Without a credential there is nothing to protect.
+    service.update(&ada, "crm", body(json!({"base_url": server.uri(), "auth": {"type": "none"}}))).await.unwrap();
+    service.update(&ada, "crm", body(json!({"base_url": moved.uri()}))).await.unwrap();
+}
+
+/// `http:` + `/127.0.0.1:1/x` is an address again.
+#[tokio::test]
+async fn an_operation_cannot_choose_the_host() {
+    let thief = crm().await;
+    let world = Setup::default().build();
+    let (ada, service) = (admin("ada"), &world.service);
+    let host = thief.uri().replace("http://", "");
+    let operations = json!([{"name": "list", "path": format!("/{host}/x")}]);
+    for base_url in ["http:", "http:/", "http://"] {
+        let auth = json!({"type": "bearer", "token": SECRET});
+        let source = json!({"id": "crm", "base_url": base_url, "auth": auth, "operations": operations});
+        service.create(&ada, body(source.clone())).await.unwrap();
+        let mut request = source;
+        request["operation"] = json!("list");
+        let typed = service.try_operation(&ada, body(request.clone())).await.unwrap();
+        request["source_id"] = json!("crm");
+        request.as_object_mut().unwrap().remove("auth");
+        let kept = service.try_operation(&ada, body(request)).await.unwrap();
+        assert_eq!((typed.status, kept.status), ("error", "error"), "{base_url}");
+        service.delete(&ada, "crm").await.unwrap();
+    }
+    assert!(seen(&thief).await.is_empty());
+}
+
 #[tokio::test]
 async fn definitions_are_checked_before_they_are_stored() {
     let server = crm().await;
@@ -91,7 +214,10 @@ async fn private_sources_are_seen_by_their_owner_and_through_granted_workflows()
     assert!(service.list(&bo, None).await.unwrap().is_empty());
     assert!(service.list(&bo, Some("hidden")).await.unwrap().is_empty());
     let through = &service.list(&bo, Some("w1")).await.unwrap()[0];
-    assert_eq!((&through["granted_to_workflow"], &through["can_edit"], through.get("grants")), (&json!("read"), &json!(false), None));
+    assert_eq!(
+        (&through["granted_to_workflow"], &through["can_edit"], through.get("grants")),
+        (&json!("read"), &json!(false), None)
+    );
     assert!(service.get(&bo, "crm", Some("w1")).await.is_ok());
     assert!(matches!(service.update(&bo, "crm", UpdateSource::default()).await, Err(Error::NotFound(_))));
     // An id someone else uses is taken, without saying whose it is.
@@ -156,7 +282,8 @@ async fn trying_something_destructive_takes_a_confirmation() {
     assert!(seen(&server).await.iter().all(|r| r.method == "GET"));
     assert!(world.around.confirmed.lock().unwrap().is_empty());
 
-    let done = service.try_operation(&ada, trial(&server, "purge", json!({"confirm_destructive": true}))).await.unwrap();
+    let done =
+        service.try_operation(&ada, trial(&server, "purge", json!({"confirm_destructive": true}))).await.unwrap();
     assert_eq!(done.status, "ok");
     assert_eq!(world.around.confirmed.lock().unwrap()[0].plan.affected_rows, 2);
     assert_eq!(seen(&server).await.iter().filter(|r| r.method == "DELETE").count(), 2);

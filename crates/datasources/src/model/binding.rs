@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::binding_parts::{BindingResolution, ComputeSpec, ReadSpec, SheetDocument, SheetSchema, TaggedValue, WriteSpec};
+use super::binding_parts::{
+    BindingResolution, ComputeSpec, ReadSpec, SheetDocument, SheetSchema, TaggedValue, WriteSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,13 +109,17 @@ impl SheetBinding {
         let mut found: Vec<(String, &str)> = Vec::new();
         if let Some(read) = &self.read {
             found.extend(read.columns.iter().map(|c| ("read.columns".to_owned(), c.as_str())));
-            found.extend(read.key_column.iter().filter(|c| !c.is_empty()).map(|c| ("read.key_column".to_owned(), c.as_str())));
+            found.extend(
+                read.key_column.iter().filter(|c| !c.is_empty()).map(|c| ("read.key_column".to_owned(), c.as_str())),
+            );
             if let Some(filter) = &read.filter {
                 filter.walk("read.filter", &mut |at, clause| found.push((format!("{at}.column"), &clause.column)));
             }
         }
         if let Some(write) = &self.write {
-            found.extend(write.key_column.iter().filter(|c| !c.is_empty()).map(|c| ("write.key_column".to_owned(), c.as_str())));
+            found.extend(
+                write.key_column.iter().filter(|c| !c.is_empty()).map(|c| ("write.key_column".to_owned(), c.as_str())),
+            );
             found.extend(write.columns.keys().map(|c| ("write.columns".to_owned(), c.as_str())));
         }
         found

@@ -26,8 +26,8 @@ use crate::compute::ComputePolicy;
 use crate::credentials::Credentials;
 use crate::model::{DataSourceDefinition, OperationDefinition};
 use crate::params;
-use crate::source::{Adapters, Call, Cut, Fetched};
 use crate::records::{iterate, load};
+use crate::source::{Adapters, Call, Cut, Fetched};
 use crate::template::{references, search, Reference, Scope, PARAMS};
 
 /// Calls in flight when an operation runs once per upstream record.
@@ -163,11 +163,8 @@ impl Executor {
                 return Ok(Output::Value(crate::sheets::run(self, source, binding, params).await?));
             }
             let plan = Plan::new(source, operation)?;
-            let mut run = Run {
-                source,
-                scope: Scope::new(params::prepare(&plan.operations(), params)?),
-                lists: BTreeMap::new(),
-            };
+            let mut run =
+                Run { source, scope: Scope::new(params::prepare(&plan.operations(), params)?), lists: BTreeMap::new() };
             let limit = limit.filter(|limit| *limit > 0);
             self.resolve_upstream(&plan, &mut run).await?;
             let resolved = self.run(&run, plan::find(source, operation)?, limit, true).await?;

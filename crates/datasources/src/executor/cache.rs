@@ -26,7 +26,8 @@ pub(super) fn key(call: &Call) -> String {
     let inputs = match source.cache.key_template.as_deref().filter(|t| !t.is_empty()) {
         Some(template) => Value::String(plain(&call.scope.render_text(template))),
         None => {
-            let params: Object = op.params.iter().filter_map(|p| Some((p.name.clone(), call.scope.param(&p.name)?.clone()))).collect();
+            let params: Object =
+                op.params.iter().filter_map(|p| Some((p.name.clone(), call.scope.param(&p.name)?.clone()))).collect();
             let bound: Object =
                 references(op).iter().map(|r| (format!("{}.{}", r.head, r.path), call.scope.resolve(r))).collect();
             json!([params, bound])

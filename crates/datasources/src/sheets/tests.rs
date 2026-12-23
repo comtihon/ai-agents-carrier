@@ -11,7 +11,8 @@ use crate::testing::{bench, binding_json, object, projects, seen, source, spread
 fn stored(server: &MockServer, binding: Value) -> Arc<DataSourceDefinition> {
     let mut binding: SheetBinding = serde_json::from_value(binding_json(binding)).unwrap();
     binding.schema.fingerprint = header_fingerprint(&binding.schema.headers);
-    let mut source = DataSourceDefinition::clone(&source(&server.uri(), json!({"operations": google_sheets_operations()})));
+    let mut source =
+        DataSourceDefinition::clone(&source(&server.uri(), json!({"operations": google_sheets_operations()})));
     set_bindings(&mut source, vec![binding]);
     Arc::new(source)
 }
@@ -30,7 +31,11 @@ async fn reads_find_rows_by_header() {
     let by_key = json!({"mode": "row_by_key", "columns": ["id", "status"], "key_column": "id", "key_value": {"from": "state.id"}});
     let open = json!({"columns": ["id", "owner"], "filter": {"clauses": [{"column": "status", "op": "eq", "value": {"literal": "open"}}]}});
     for (read, params, expected) in [
-        (json!({"columns": ["id", "owner"], "limit": 2}), json!({}), json!([{"id": 1, "owner": "ada"}, {"id": 2, "owner": ""}])),
+        (
+            json!({"columns": ["id", "owner"], "limit": 2}),
+            json!({}),
+            json!([{"id": 1, "owner": "ada"}, {"id": 2, "owner": ""}]),
+        ),
         (open, json!({}), json!([{"id": 1, "owner": "ada"}, {"id": "3", "owner": "bo"}])),
         (by_key.clone(), json!({"id": "2"}), json!({"id": 2, "status": "closed"})),
         (by_key, json!({"id": 9}), json!(null)),
@@ -61,7 +66,10 @@ async fn an_update_writes_only_the_named_cell_of_the_row_found() {
     assert!(writes(&server).await.is_empty(), "a preview writes nothing");
 
     let result = run(&source, params).await.unwrap();
-    assert_eq!((&result["status"], &result["row_number"], &result["cells_written"]), (&json!("ok"), &json!(3), &json!(1)));
+    assert_eq!(
+        (&result["status"], &result["row_number"], &result["cells_written"]),
+        (&json!("ok"), &json!(3), &json!(1))
+    );
     assert_eq!(result["cells"][0]["before"], json!("closed"));
     let written = writes(&server).await;
     assert_eq!(written.len(), 1);

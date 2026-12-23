@@ -18,7 +18,7 @@ mod workflow;
 
 use std::sync::Arc;
 
-use carrier_auth::access::{Catalog, ScopeRequest, Scoped};
+use carrier_auth::access::{Catalog, Scoped};
 use carrier_auth::directory::Directory;
 use carrier_core::model::{Caller, Permission};
 use carrier_core::ports::{LlmProvider, OperationInfo, Repository};
@@ -88,14 +88,8 @@ impl DataSourceService {
         &self.scoped
     }
 
-    /// Save a changed definition and tell everyone who caches tools.
-    async fn save(&self, caller: &Caller, source: DataSourceDefinition, scope: &ScopeRequest) -> Result<DataSourceDefinition> {
-        let saved = self.scoped.update(caller, source, scope).await?;
-        self.changed().await;
-        Ok(saved)
-    }
-
-    /// The definition is stored already, so a failure here is only logged.
+    /// Tell everyone who caches tools. The definition is stored already, so a
+    /// failure here is only logged.
     async fn changed(&self) {
         if let Some(listener) = &self.parts.listener {
             if let Err(error) = listener.sources_changed().await {

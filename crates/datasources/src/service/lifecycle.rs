@@ -18,9 +18,7 @@ use super::{binding_of, DataSourceService};
 use crate::compute::{
     cache_key, content_hash, fixture_records, generate, hash, script_id, Outcome, Question, Runner, SIGNATURE,
 };
-use crate::model::{
-    Author, BindingKind, BindingTier, ComputeSpec, DataSourceDefinition, GoldenFixture, SheetBinding,
-};
+use crate::model::{Author, BindingKind, BindingTier, ComputeSpec, DataSourceDefinition, GoldenFixture, SheetBinding};
 use crate::sheets::{self, SheetProbe};
 use crate::text::py_repr;
 
@@ -46,9 +44,19 @@ pub struct CompileRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CompileReply {
     /// Nothing was stored: the answers are to be sent with the next call.
-    Needs { binding: String, needs: Vec<Question>, instruction: String, answers: BTreeMap<String, String> },
+    Needs {
+        binding: String,
+        needs: Vec<Question>,
+        instruction: String,
+        answers: BTreeMap<String, String>,
+    },
     /// The stored code answers the same request and still passes its test.
-    Cached { binding: String, compute: Box<ComputeStatus>, code: String, needs: Vec<Question> },
+    Cached {
+        binding: String,
+        compute: Box<ComputeStatus>,
+        code: String,
+        needs: Vec<Question>,
+    },
     /// Stored, switched off.
     Ok {
         binding: String,
@@ -60,7 +68,12 @@ pub enum CompileReply {
         attempts: u32,
         needs: Vec<Question>,
     },
-    Error { binding: String, error: String, code: Option<String>, attempts: u32 },
+    Error {
+        binding: String,
+        error: String,
+        code: Option<String>,
+        attempts: u32,
+    },
 }
 
 /// Outcome of the other changes to generated code.
@@ -175,13 +188,14 @@ impl DataSourceService {
         probed.map_err(|e| Error::Invalid(format!("Could not probe that spreadsheet: {e}")))
     }
 
-    async fn store(&self, caller: &Caller, source: DataSourceDefinition, binding: SheetBinding) -> Result<SheetBinding> {
-        let name = binding.name.clone();
-        self.replace_binding(caller, source, &name, binding).await
-    }
-
     /// `POST …/bindings/{name}/compile`: have a model write the computation.
-    pub async fn compile(&self, caller: &Caller, id: &str, name: &str, request: CompileRequest) -> Result<CompileReply> {
+    pub async fn compile(
+        &self,
+        caller: &Caller,
+        id: &str,
+        name: &str,
+        request: CompileRequest,
+    ) -> Result<CompileReply> {
         require_author(caller, "a generated sheet transform")?;
         let (source, mut binding) = self.to_change(caller, id, name).await?;
         let policy = self.parts.executor.compute_policy().clone();
@@ -219,7 +233,7 @@ impl DataSourceService {
                     binding.document.sheet,
                     headers_now(&probe)
                 );
-                self.store(caller, source, binding).await?;
+                self.store_binding(caller, &source, binding).await?;
                 return refuse(message);
             }
             binding.schema.headers.clone_from(&probe.headers);
@@ -233,7 +247,9 @@ impl DataSourceService {
             // The key proves that the request is the same, not that the code
             // still computes the same.
             if let Err(error) = self.runner().verify_golden(&binding, &request.params).await {
-                return Err(self.failed_test(caller, source, binding, "the golden fixture stopped reproducing", error).await?);
+                return Err(self
+                    .failed_test(caller, source, binding, "the golden fixture stopped reproducing", error)
+                    .await?);
             }
             let compute = Box::new(ComputeStatus::of(&binding));
             return Ok(CompileReply::Cached { binding: name.to_owned(), compute, code, needs: Vec::new() });
@@ -265,8 +281,13 @@ impl DataSourceService {
         // Switched off, even when the code it replaces was on: approval of
         // that code says nothing about this one.
         binding.compute = Some(generated.compute);
-        let stored = self.store(caller, source, binding).await?;
-        tracing::info!(binding = name, source = id, attempts = generated.attempts, "sheet transform compiled, switched off");
+        let stored = self.store_binding(caller, &source, binding).await?;
+        tracing::info!(
+            binding = name,
+            source = id,
+            attempts = generated.attempts,
+            "sheet transform compiled, switched off"
+        );
         Ok(CompileReply::Ok {
             binding: name.to_owned(),
             compute: Box::new(ComputeStatus::of(&stored)),
@@ -290,7 +311,7 @@ impl DataSourceService {
     ) -> Result<Error> {
         if matches!(error, Error::Invalid(_)) {
             stop(&mut binding, &format!("{what}: {error}"));
-            self.store(caller, source, binding).await?;
+            self.store_binding(caller, &source, binding).await?;
         }
         Ok(error)
     }
@@ -316,7 +337,14 @@ impl DataSourceService {
 
     /// `PUT …/bindings/{name}/code`: replace the code by hand. It has to pass
     /// what generated code has to pass.
-    pub async fn edit_code(&self, caller: &Caller, id: &str, name: &str, code: &str, params: &Object) -> Result<LifecycleReply> {
+    pub async fn edit_code(
+        &self,
+        caller: &Caller,
+        id: &str,
+        name: &str,
+        code: &str,
+        params: &Object,
+    ) -> Result<LifecycleReply> {
         require_author(caller, "an edited sheet transform")?;
         let (source, mut binding) = self.to_change(caller, id, name).await?;
         if binding.compute.is_none() {
@@ -347,7 +375,7 @@ impl DataSourceService {
         golden.output = output.clone();
         golden.verified_at = Some(Utc::now());
         binding.resolution.golden = Some(golden);
-        let stored = self.store(caller, source, binding).await?;
+        let stored = self.store_binding(caller, &source, binding).await?;
         tracing::info!(binding = name, source = id, "sheet transform edited by hand, switched off");
         Ok(LifecycleReply::Ok {
             binding: name.to_owned(),
@@ -367,11 +395,13 @@ impl DataSourceService {
         let output = match self.runner().verify_golden(&binding, &Object::new()).await {
             Ok(output) => output,
             Err(error) => {
-                return Err(self.failed_test(caller, source, binding, "verification failed at activation", error).await?);
+                return Err(self
+                    .failed_test(caller, source, binding, "verification failed at activation", error)
+                    .await?);
             }
         };
         verified(&mut binding, true);
-        let stored = self.store(caller, source, binding).await?;
+        let stored = self.store_binding(caller, &source, binding).await?;
         tracing::info!(binding = name, source = id, "sheet transform activated");
         Ok(Self::done(&stored, Some(output)))
     }
@@ -394,7 +424,7 @@ impl DataSourceService {
             match self.runner().verify_golden(&binding, &Object::new()).await {
                 Ok(output) => {
                     verified(&mut binding, false);
-                    let stored = self.store(caller, source, binding).await?;
+                    let stored = self.store_binding(caller, &source, binding).await?;
                     return Ok(Self::done(&stored, Some(output)));
                 }
                 Err(Error::Invalid(why)) => {
@@ -405,7 +435,7 @@ impl DataSourceService {
             }
         };
         stop(&mut binding, &reason);
-        let stored = self.store(caller, source, binding).await?;
+        let stored = self.store_binding(caller, &source, binding).await?;
         Ok(LifecycleReply::Stale { binding: name.to_owned(), error, compute: Box::new(ComputeStatus::of(&stored)) })
     }
 
@@ -415,7 +445,7 @@ impl DataSourceService {
         let (source, mut binding) = self.to_change(caller, id, name).await?;
         compute_of(&mut binding)?;
         stop(&mut binding, if reason.is_empty() { "marked stale manually" } else { reason });
-        let stored = self.store(caller, source, binding).await?;
+        let stored = self.store_binding(caller, &source, binding).await?;
         tracing::info!(binding = name, source = id, reason, "sheet transform marked stale");
         Ok(Self::done(&stored, None))
     }

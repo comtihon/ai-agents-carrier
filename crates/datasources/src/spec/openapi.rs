@@ -103,7 +103,8 @@ impl<'a> Reader<'a> {
         let same = |a: &Value, b: &Value| text(a, "name") == text(b, "name") && text(a, "in") == text(b, "in");
         let kept = shared.iter().filter(|s| !own.iter().any(|o| same(o, s)));
         let all: Vec<&Value> = kept.chain(&own).collect();
-        let addressed: Vec<&Value> = all.iter().copied().filter(|p| matches!(text(p, "in"), "path" | "query")).collect();
+        let addressed: Vec<&Value> =
+            all.iter().copied().filter(|p| matches!(text(p, "in"), "path" | "query")).collect();
 
         let mut params: Vec<ParamSpec> = addressed
             .iter()
@@ -258,7 +259,12 @@ components:
         let parent = &found[0]["response_schema"]["properties"]["parent"];
         assert_eq!(parent, &json!({"type": "object", "description": "recursive reference to Pet"}));
         assert_eq!(
-            found[2]["params"].as_array().unwrap().iter().map(|p| json!([p["name"], p["type"], p["required"]])).collect::<Value>(),
+            found[2]["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| json!([p["name"], p["type"], p["required"]]))
+                .collect::<Value>(),
             json!([["name", "string", true], ["tags", "array", false], ["parent", "object", false]])
         );
         assert_eq!(super::super::parse(PETS.as_bytes(), "x", 2).unwrap().operations.len(), 2);
@@ -279,7 +285,12 @@ components:
         assert_eq!(found[0]["name"], "get_root");
         assert_eq!(found[0]["response_schema"], json!({"type": "array"}));
         assert_eq!(found[1]["path"], "/x?q={params.q}");
-        let params: Value = found[1]["params"].as_array().unwrap().iter().map(|p| json!([p["name"], p["type"], p["required"]])).collect();
+        let params: Value = found[1]["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| json!([p["name"], p["type"], p["required"]]))
+            .collect();
         assert_eq!(params, json!([["q", "boolean", true], ["body", "array", true]]));
     }
 

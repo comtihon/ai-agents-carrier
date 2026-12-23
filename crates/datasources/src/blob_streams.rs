@@ -249,7 +249,10 @@ mod tests {
         assert_eq!(reference.preview.len(), 3);
         assert_eq!(reference.preview[0]["text"].as_str().unwrap().chars().count(), 201);
         let state = reference.to_state();
-        assert_eq!((&state["__stream__"], &state["shape"], &state["source_id"]), (&json!(1), &json!("list"), &json!("crm")));
+        assert_eq!(
+            (&state["__stream__"], &state["shape"], &state["source_id"]),
+            (&json!(1), &json!("list"), &json!("crm"))
+        );
         assert!(reference.id.starts_with("ds_") && DataRef::of(&state).is_some());
     }
 

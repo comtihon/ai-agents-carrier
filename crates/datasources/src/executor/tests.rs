@@ -39,12 +39,15 @@ async fn a_value_of_one_operation_reaches_the_next_and_shared_ones_run_once() {
         path => ok(json!({"path": path, "badges": r.q("badges")})),
     })
     .await;
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "user", "path": "/users/{params.id}", "params": [{"name": "id"}]},
-        {"name": "org", "path": "/orgs/{user.org.id}"},
-        {"name": "badges", "path": "/users/{user.id}/badges"},
-        {"name": "report", "path": "/reports/{org.name}", "query_params": {"badges": "{badges.count}"}},
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "user", "path": "/users/{params.id}", "params": [{"name": "id"}]},
+            {"name": "org", "path": "/orgs/{user.org.id}"},
+            {"name": "badges", "path": "/users/{user.id}/badges"},
+            {"name": "report", "path": "/reports/{org.name}", "query_params": {"badges": "{badges.count}"}},
+        ]}),
+    );
     let report = value(&bench(), &source, "report", json!({"id": "7"})).await.unwrap();
     assert_eq!(report, json!({"path": "/reports/o", "badges": "2"}));
     let paths: Vec<String> = seen(&server).await.into_iter().map(|r| r.path).collect();
@@ -59,10 +62,13 @@ async fn an_upstream_list_runs_the_operation_once_per_record_in_order() {
         path => ok(json!({"path": path})),
     })
     .await;
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "users", "path": "/users"}, {"name": "orders", "path": "/users/{users.id}/orders"},
-        {"name": "pairs", "path": "/{users.id}/{orders.id}"},
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "users", "path": "/users"}, {"name": "orders", "path": "/users/{users.id}/orders"},
+            {"name": "pairs", "path": "/{users.id}/{orders.id}"},
+        ]}),
+    );
     let bench = bench();
     let result = value(&bench, &source, "orders", json!({})).await.unwrap();
     let expected: Vec<Value> =
@@ -76,10 +82,13 @@ async fn an_upstream_list_runs_the_operation_once_per_record_in_order() {
 #[tokio::test]
 async fn a_call_that_cannot_work_makes_no_request() {
     let server = api(|_| ok(json!({}))).await;
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "a", "path": "/{params.x}", "params": [{"name": "x"}, {"name": "n", "type": "number", "required": false}]},
-        {"name": "b", "path": "/b/{a.id}"},
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "a", "path": "/{params.x}", "params": [{"name": "x"}, {"name": "n", "type": "number", "required": false}]},
+            {"name": "b", "path": "/b/{a.id}"},
+        ]}),
+    );
     let bench = bench();
     for (op, params, expected) in [
         ("gone", json!({}), "gone"),
@@ -98,10 +107,18 @@ async fn a_call_that_cannot_work_makes_no_request() {
 #[tokio::test]
 async fn path_values_cannot_change_the_address() {
     let server = api(|r| ok(json!(r.path))).await;
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "get", "path": "/v1/items/{params.id}/x", "params": [{"name": "id"}]},
-    ]}));
-    for (id, path) in [("a/b", "/v1/items/a%2Fb/x"), ("a?b#c", "/v1/items/a%3Fb%23c/x"), ("%2e%2e", "/v1/items/%252e%252e/x"), ("A-1_~", "/v1/items/A-1_~/x")] {
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "get", "path": "/v1/items/{params.id}/x", "params": [{"name": "id"}]},
+        ]}),
+    );
+    for (id, path) in [
+        ("a/b", "/v1/items/a%2Fb/x"),
+        ("a?b#c", "/v1/items/a%3Fb%23c/x"),
+        ("%2e%2e", "/v1/items/%252e%252e/x"),
+        ("A-1_~", "/v1/items/A-1_~/x"),
+    ] {
         assert_eq!(value(&bench(), &source, "get", json!({"id": id})).await.unwrap(), json!(path));
     }
 }
@@ -113,10 +130,13 @@ async fn parameters_travel_where_the_verb_carries_them() {
         {"name": "q"}, {"name": "size", "type": "number", "required": false, "default": 20},
         {"name": "dry", "type": "boolean", "required": false}, {"name": "tag", "required": false},
     ]);
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "read", "path": "/", "params": params, "query_params": {"label": "{params.tag}"}},
-        {"name": "write", "method": "POST", "path": "/", "params": params, "query_params": {"dry_run": "{params.dry}"}},
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "read", "path": "/", "params": params, "query_params": {"label": "{params.tag}"}},
+            {"name": "write", "method": "POST", "path": "/", "params": params, "query_params": {"dry_run": "{params.dry}"}},
+        ]}),
+    );
     let bench = bench();
     for (op, given, query, body) in [
         ("read", json!({"q": "a b"}), json!({"q": "a b", "size": "20"}), json!(null)),
@@ -158,10 +178,13 @@ async fn every_way_to_page_collects_every_record() {
             "type": "offset", "param": "pagination.skip", "size_param": "pagination.limit", "page_size": 2, "items_path": "items"}},
     ]});
     let http = source(&server.uri(), http);
-    let graphql = source(&format!("{}/graphql", server.uri()), json!({"kind": "graphql", "operations": [
-        {"name": "rows", "query": "query($page: P) { rows }", "variables": {"kind": "x"}, "mapping": "data.rows",
-         "paginate": {"type": "offset", "param": "page.offset"}},
-    ]}));
+    let graphql = source(
+        &format!("{}/graphql", server.uri()),
+        json!({"kind": "graphql", "operations": [
+            {"name": "rows", "query": "query($page: P) { rows }", "variables": {"kind": "x"}, "mapping": "data.rows",
+             "paginate": {"type": "offset", "param": "page.offset"}},
+        ]}),
+    );
     for (source, op) in
         [(&http, "offset"), (&http, "page"), (&http, "django"), (&http, "cursor"), (&http, "body"), (&graphql, "rows")]
     {
@@ -185,13 +208,17 @@ async fn an_incomplete_result_says_so() {
     let server = api(|r| ok(json!(items((number(r, "page").max(1) - 1) * 2, 2, 100)))).await;
     let paged = json!({"type": "page", "param": "page", "max_pages": 3});
     let source_with = |max: i64| {
-        source(&server.uri(), json!({"max_result_bytes": max, "operations": [{"name": "list", "path": "/", "paginate": paged}]}))
+        source(
+            &server.uri(),
+            json!({"max_result_bytes": max, "operations": [{"name": "list", "path": "/", "paginate": paged}]}),
+        )
     };
     let bench = bench();
     let run = |source: Source| {
         let executor = bench.executor.clone();
         async move {
-            let Output::Stream(reference) = executor.execute(&source, "list", object(json!({})), None).await.unwrap() else {
+            let Output::Stream(reference) = executor.execute(&source, "list", object(json!({})), None).await.unwrap()
+            else {
                 panic!("a stream")
             };
             reference
@@ -206,10 +233,16 @@ async fn an_incomplete_result_says_so() {
 #[tokio::test]
 async fn a_result_is_a_reference_whatever_its_size() {
     let server = api(|r| if r.path == "/one" { ok(json!({"id": 1})) } else { ok(json!([{"id": 1}])) }).await;
-    let source = source(&server.uri(), json!({"operations": [{"name": "one", "path": "/one"}, {"name": "list", "path": "/list"}]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [{"name": "one", "path": "/one"}, {"name": "list", "path": "/list"}]}),
+    );
     let bench = bench();
-    for (op, shape, whole) in [("one", DataShape::Value, json!({"id": 1})), ("list", DataShape::List, json!([{"id": 1}]))] {
-        let Output::Stream(reference) = bench.executor.execute(&source, op, object(json!({})), None).await.unwrap() else {
+    for (op, shape, whole) in
+        [("one", DataShape::Value, json!({"id": 1})), ("list", DataShape::List, json!([{"id": 1}]))]
+    {
+        let Output::Stream(reference) = bench.executor.execute(&source, op, object(json!({})), None).await.unwrap()
+        else {
             panic!("a stream")
         };
         assert_eq!((reference.shape, reference.items, reference.operation.as_str()), (shape, 1, op));
@@ -231,9 +264,12 @@ async fn a_document_over_the_ceiling_is_refused_not_cut() {
 #[tokio::test]
 async fn the_cache_lives_as_long_as_its_time_and_its_stream() {
     let server = api(|r| ok(json!([{"q": r.q("q")}]))).await;
-    let source = source(&server.uri(), json!({
-        "cache": {"ttl_seconds": 60}, "operations": [{"name": "list", "path": "/", "params": [{"name": "q"}]}],
-    }));
+    let source = source(
+        &server.uri(),
+        json!({
+            "cache": {"ttl_seconds": 60}, "operations": [{"name": "list", "path": "/", "params": [{"name": "q"}]}],
+        }),
+    );
     let bench = bench();
     let count = || async { seen(&server).await.len() };
     let get = |q: &'static str| value(&bench, &source, "list", json!({ "q": q }));
@@ -258,26 +294,44 @@ async fn the_cache_lives_as_long_as_its_time_and_its_stream() {
 
 #[tokio::test]
 async fn only_failures_that_may_pass_are_retried() {
-    for (status, attempts, op_attempts, expected) in [(503, 3, None, 3), (429, 2, None, 2), (400, 3, None, 1), (404, 3, None, 1), (503, 3, Some(1), 1)] {
+    for (status, attempts, op_attempts, expected) in
+        [(503, 3, None, 3), (429, 2, None, 2), (400, 3, None, 1), (404, 3, None, 1), (503, 3, Some(1), 1)]
+    {
         let server = api(move |_| ResponseTemplate::new(status)).await;
         let retries = op_attempts.map(|n| json!({"attempts": n, "backoff": 0}));
-        let source = source(&server.uri(), json!({
-            "retries": {"attempts": attempts, "backoff": 0}, "operations": [{"name": "get", "path": "/", "retries": retries}],
-        }));
+        let source = source(
+            &server.uri(),
+            json!({
+                "retries": {"attempts": attempts, "backoff": 0}, "operations": [{"name": "get", "path": "/", "retries": retries}],
+            }),
+        );
         let error = refused(&bench(), &source, "get", json!({})).await;
         assert!(error.contains(&status.to_string()), "{error}");
         assert_eq!(seen(&server).await.len(), expected, "{status}");
     }
     let calls = AtomicUsize::new(0);
-    let server = api(move |_| if calls.fetch_add(1, Ordering::SeqCst) == 0 { ResponseTemplate::new(502) } else { ok(json!({"ok": true})) }).await;
-    let source = source(&server.uri(), json!({"retries": {"attempts": 2, "backoff": 0}, "operations": [{"name": "get", "path": "/"}]}));
+    let server = api(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            ResponseTemplate::new(502)
+        } else {
+            ok(json!({"ok": true}))
+        }
+    })
+    .await;
+    let source = source(
+        &server.uri(),
+        json!({"retries": {"attempts": 2, "backoff": 0}, "operations": [{"name": "get", "path": "/"}]}),
+    );
     assert_eq!(value(&bench(), &source, "get", json!({})).await.unwrap(), json!({"ok": true}));
 }
 
 #[tokio::test]
 async fn a_failed_page_leaves_no_stream_behind() {
     let server = api(|r| if number(r, "page") == 1 { ok(json!([1])) } else { ResponseTemplate::new(500) }).await;
-    let source = source(&server.uri(), json!({"operations": [{"name": "list", "path": "/", "paginate": {"type": "page", "param": "page"}}]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [{"name": "list", "path": "/", "paginate": {"type": "page", "param": "page"}}]}),
+    );
     let bench = bench();
     assert!(refused(&bench, &source, "list", json!({})).await.contains("500"));
     assert_eq!(bench.streams.len(), 0);
@@ -291,10 +345,13 @@ async fn a_key_in_the_query_string_is_sent_and_never_shown() {
         _ => ResponseTemplate::new(403),
     })
     .await;
-    let source = source(&server.uri(), json!({
-        "auth": {"type": "query", "param_name": "key", "value": secret},
-        "operations": [{"name": "echo", "path": "/echo", "params": [{"name": "key", "required": false}]}, {"name": "fail", "path": "/fail"}],
-    }));
+    let source = source(
+        &server.uri(),
+        json!({
+            "auth": {"type": "query", "param_name": "key", "value": secret},
+            "operations": [{"name": "echo", "path": "/echo", "params": [{"name": "key", "required": false}]}, {"name": "fail", "path": "/fail"}],
+        }),
+    );
     let bench = bench();
     // A parameter of the same name does not replace the credential.
     let echoed = value(&bench, &source, "echo", json!({"key": "mine"})).await.unwrap().to_string();
@@ -306,9 +363,12 @@ async fn a_key_in_the_query_string_is_sent_and_never_shown() {
 #[tokio::test]
 async fn a_stored_secret_does_not_follow_a_changed_address() {
     let server = api(|_| ok(json!({}))).await;
-    let source = source(&server.uri(), json!({
-        "auth": {"type": "bearer", "token": "sk-unit-test-moved", "bound_host": "api.example"}, "operations": [{"name": "get", "path": "/"}],
-    }));
+    let source = source(
+        &server.uri(),
+        json!({
+            "auth": {"type": "bearer", "token": "sk-unit-test-moved", "bound_host": "api.example"}, "operations": [{"name": "get", "path": "/"}],
+        }),
+    );
     assert!(refused(&bench(), &source, "get", json!({})).await.contains("was entered for api.example"));
     assert!(seen(&server).await.is_empty());
 }
@@ -326,7 +386,10 @@ async fn binary_responses_become_one_record() {
     let source = source(&server.uri(), json!({"operations": [op("png"), op("text"), op("empty"), op("html")]}));
     let bench = bench();
     let picture = value(&bench, &source, "png", json!({})).await.unwrap();
-    assert_eq!((&picture["content_type"], &picture["bytes"], &picture["data_base64"]), (&json!("image/png"), &json!(2), &json!("iVA=")));
+    assert_eq!(
+        (&picture["content_type"], &picture["bytes"], &picture["data_base64"]),
+        (&json!("image/png"), &json!(2), &json!("iVA="))
+    );
     assert_eq!(value(&bench, &source, "text", json!({})).await.unwrap(), json!({"a": 1}));
     assert_eq!(value(&bench, &source, "empty", json!({})).await.unwrap(), json!(null));
     assert!(refused(&bench, &source, "html", json!({})).await.contains("is not JSON"));
@@ -341,12 +404,15 @@ async fn answers_are_checked_and_mapped() {
         op
     };
     let schema = |fields: Value| json!({"response_schema": fields});
-    let source = source(&server.uri(), json!({"operations": [
-        op("mapped", json!({"mapping": "items[].{key: id}"})),
-        op("valid", schema(json!({"type": "object", "required": ["items"]}))),
-        op("missing", schema(json!({"type": "object", "required": ["rows"]}))),
-        op("typed", schema(json!({"properties": {"total": {"type": "integer"}}}))),
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            op("mapped", json!({"mapping": "items[].{key: id}"})),
+            op("valid", schema(json!({"type": "object", "required": ["items"]}))),
+            op("missing", schema(json!({"type": "object", "required": ["rows"]}))),
+            op("typed", schema(json!({"properties": {"total": {"type": "integer"}}}))),
+        ]}),
+    );
     let bench = bench();
     assert_eq!(value(&bench, &source, "mapped", json!({})).await.unwrap(), json!([{"key": 1}]));
     assert!(value(&bench, &source, "valid", json!({})).await.is_ok());
@@ -357,11 +423,14 @@ async fn answers_are_checked_and_mapped() {
 #[tokio::test]
 async fn a_preview_resolves_the_targets_without_the_call() {
     let server = api(|_| ok(json!(items(0, 25, 25)))).await;
-    let source = source(&server.uri(), json!({"operations": [
-        {"name": "old", "path": "/rows"},
-        {"name": "purge", "method": "DELETE", "path": "/rows/{old.id}"},
-        {"name": "drop", "method": "DELETE", "path": "/rows/{params.id}", "params": [{"name": "id"}, {"name": "ids", "type": "array", "required": false}]},
-    ]}));
+    let source = source(
+        &server.uri(),
+        json!({"operations": [
+            {"name": "old", "path": "/rows"},
+            {"name": "purge", "method": "DELETE", "path": "/rows/{old.id}"},
+            {"name": "drop", "method": "DELETE", "path": "/rows/{params.id}", "params": [{"name": "id"}, {"name": "ids", "type": "array", "required": false}]},
+        ]}),
+    );
     let bench = bench();
     let plan = bench.executor.preview(&source, "purge", object(json!({}))).await.unwrap();
     assert_eq!((plan.affected_rows, plan.targets.len(), plan.sample.len()), (25, 20, 20));

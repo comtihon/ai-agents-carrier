@@ -25,7 +25,13 @@ async fn warehouse(statement: &'static str, bytes: &'static str, total: usize) -
     .await
 }
 
-async fn run(server: &MockServer, settings: Value, op: Value, params: Value, limit: Option<u64>) -> Result<Value, Error> {
+async fn run(
+    server: &MockServer,
+    settings: Value,
+    op: Value,
+    params: Value,
+    limit: Option<u64>,
+) -> Result<Value, Error> {
     let mut op = op;
     op["name"] = json!("spend");
     let source = source("", json!({"kind": "bigquery", "bigquery": settings, "operations": [op]}));

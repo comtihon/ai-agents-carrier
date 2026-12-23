@@ -78,8 +78,8 @@ impl DataSources for WorkflowSources {
     }
 
     async fn records(&self, reference: &Value) -> Result<ByteStream> {
-        let reference = DataRef::of(reference)
-            .ok_or_else(|| Error::Invalid("not a reference to a data source result".into()))?;
+        let reference =
+            DataRef::of(reference).ok_or_else(|| Error::Invalid("not a reference to a data source result".into()))?;
         self.executor.streams().read(&reference).await
     }
 

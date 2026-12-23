@@ -49,6 +49,10 @@ impl Device {
     }
 }
 
+fn nonces() -> Arc<dyn KeyValueStore> {
+    Arc::new(carrier_store::memory::MemoryKeyValueStore::default())
+}
+
 fn object(value: Value) -> Object {
     serde_json::from_value(value).unwrap()
 }
@@ -64,16 +68,16 @@ fn why<T: std::fmt::Debug>(result: Result<T>) -> String {
     }
 }
 
-#[test]
-fn agrees_with_the_python_implementation_on_thumbprints_and_proofs() {
+#[tokio::test]
+async fn agrees_with_the_python_implementation_on_thumbprints_and_proofs() {
     let vectors = vectors();
     let expected = vectors["device"]["thumbprint"].as_str().unwrap();
     assert_eq!(jwk_thumbprint(&object(vectors["device"]["jwk"].clone())).unwrap(), expected);
     // Made in 2023.
-    let verifier = ProofVerifier::new(Duration::from_secs(100 * 365 * 24 * 3600));
+    let verifier = ProofVerifier::new(Duration::from_secs(100 * 365 * 24 * 3600), nonces());
     let request = SignedRequest { token: "grant", method: "POST", url: URL };
     let proof = joined(&vectors["proof"]);
-    assert_eq!(verifier.verify(&proof, &request, |t| t == expected).unwrap(), expected);
+    assert_eq!(verifier.verify(&proof, &request, |t| t == expected).await.unwrap(), expected);
 }
 
 #[test]
@@ -102,7 +106,7 @@ fn only_public_p256_keys_are_device_keys() {
 #[tokio::test]
 async fn a_runner_proves_each_request_with_its_device_key() {
     let device = Device::new();
-    let check = SenderCheck::new(true, None, MAX_AGE);
+    let check = SenderCheck::new(true, None, MAX_AGE, nonces());
     let proof = device.proof(json!({}));
     assert_eq!(check.check(&device.cnf(), presented(Some(&proof), None)).await.unwrap(), "runner:r1");
     assert_eq!(why(check.check(&device.cnf(), presented(Some(&proof), None)).await), "proof replayed");
@@ -134,7 +138,7 @@ async fn a_wrong_proof_is_refused_even_where_none_is_required() {
         (device.proof(json!({"jti": ""})), "replayed"),
     ];
     for required in [true, false] {
-        let check = SenderCheck::new(required, None, MAX_AGE);
+        let check = SenderCheck::new(required, None, MAX_AGE, nonces());
         for (proof, expected) in &cases {
             let error = why(check.check(&device.cnf(), presented(Some(proof), None)).await);
             assert!(error.contains(expected), "{error} / {expected}");
@@ -150,14 +154,73 @@ async fn a_missing_proof_passes_only_where_none_is_required() {
         (pod, "this grant needs the agent pod's identity token"),
         (Object::new(), "this grant is not bound to a verifiable agent identity"),
     ] {
-        let lenient = SenderCheck::new(false, None, MAX_AGE);
+        let lenient = SenderCheck::new(false, None, MAX_AGE, nonces());
         assert_eq!(lenient.check(&cnf, presented(None, None)).await.unwrap(), "unverified");
-        let strict = SenderCheck::new(true, None, MAX_AGE);
+        let strict = SenderCheck::new(true, None, MAX_AGE, nonces());
         assert_eq!(why(strict.check(&cnf, presented(None, None)).await), expected);
     }
     let unknown = object(json!({"kind": "passport"}));
-    let lenient = SenderCheck::new(false, None, MAX_AGE);
+    let lenient = SenderCheck::new(false, None, MAX_AGE, nonces());
     assert!(why(lenient.check(&unknown, presented(None, None)).await).contains("unknown sender binding"));
+}
+
+#[tokio::test]
+async fn a_proof_is_no_good_for_another_replica() {
+    let device = Device::new();
+    let shared = nonces();
+    let [one, other] = [(); 2].map(|()| SenderCheck::new(true, None, MAX_AGE, shared.clone()));
+    let proof = device.proof(json!({}));
+    one.check(&device.cnf(), presented(Some(&proof), None)).await.unwrap();
+    assert_eq!(why(other.check(&device.cnf(), presented(Some(&proof), None)).await), "proof replayed");
+    // Its nonce says nothing about another machine's.
+    let nonce = json!({"jti": "same"});
+    let second = Device::new();
+    one.check(&device.cnf(), presented(Some(&device.proof(nonce.clone())), None)).await.unwrap();
+    one.check(&second.cnf(), presented(Some(&second.proof(nonce)), None)).await.unwrap();
+}
+
+/// Answers `set_once` with `answer`; records the calls. Nothing else is asked.
+struct Recorder {
+    answer: Result<bool>,
+    calls: Mutex<Vec<(String, Option<Duration>)>>,
+}
+
+#[async_trait]
+impl KeyValueStore for Recorder {
+    async fn set_once(&self, _: &str, key: &str, _: Value, ttl: Option<Duration>) -> Result<bool> {
+        self.calls.lock().unwrap().push((key.into(), ttl));
+        self.answer.clone()
+    }
+    async fn get(&self, _: &str, _: &str) -> Result<Option<Value>> {
+        panic!("a second round trip")
+    }
+    async fn set(&self, _: &str, _: &str, _: Value, _: Option<Duration>) -> Result<()> {
+        panic!("a second round trip")
+    }
+    async fn take(&self, _: &str, _: &str) -> Result<Option<Value>> {
+        panic!("a second round trip")
+    }
+    async fn delete(&self, _: &str, _: &str) -> Result<bool> {
+        panic!("a second round trip")
+    }
+    async fn keys(&self, _: &str) -> Result<Vec<String>> {
+        panic!("a second round trip")
+    }
+}
+
+#[tokio::test]
+async fn without_the_store_no_proof_is_accepted() {
+    let device = Device::new();
+    for required in [true, false] {
+        let down = Err(Error::Unavailable("mongodb://user:pw@db is down".into()));
+        let store = Arc::new(Recorder { answer: down, calls: Mutex::default() });
+        let check = SenderCheck::new(required, None, MAX_AGE, store.clone());
+        let error = check.check(&device.cnf(), presented(Some(&device.proof(json!({}))), None)).await.unwrap_err();
+        assert!(matches!(&error, Error::Unavailable(why) if !why.contains("mongodb")), "{error}");
+        // A wrong one does not even get there.
+        check.check(&device.cnf(), presented(Some(&device.proof(json!({"ath": "x"}))), None)).await.unwrap_err();
+        assert_eq!(store.calls.lock().unwrap().len(), 1);
+    }
 }
 
 struct Cluster {
@@ -204,7 +267,7 @@ fn cluster(review: ReviewedToken) -> Arc<Cluster> {
 async fn a_pod_proves_itself_with_its_service_account_token() {
     let api = cluster(review());
     let pods = Arc::new(PodVerifier::new(api.clone(), "carrier", &[" sha256:good ".into(), String::new()]));
-    let check = SenderCheck::new(true, Some(pods.clone()), MAX_AGE);
+    let check = SenderCheck::new(true, Some(pods.clone()), MAX_AGE, nonces());
     let cnf = object(json!({"kind": "pod", "namespace": "ns", "release": "rel"}));
     for _ in 0..3 {
         assert_eq!(check.check(&cnf, presented(None, Some("sa"))).await.unwrap(), "pod:ns/pod-1");
@@ -298,18 +361,20 @@ fn the_public_url_is_the_one_the_client_addressed() {
     assert_eq!(url(&forwarded), "https://pub.example/mcp/proxy/x");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_nonce_is_remembered_for_as_long_as_its_proof_is_fresh() {
     let device = Device::new();
     let request = SignedRequest { token: "grant", method: "POST", url: URL };
-    // `iat` counts whole seconds, so a proof of "now" is up to a second old
-    // and one is fresh for a second even with no allowance at all.
-    for max_age in [Duration::ZERO, Duration::from_secs(60)] {
-        let verifier = ProofVerifier::new(max_age);
-        let proof = device.proof(json!({"iat": Utc::now().timestamp() + max_age.as_secs() as i64}));
-        // May be stale already when the second has just changed.
-        let _ = verifier.verify(&proof, &request, |_| true);
-        tokio::time::advance(max_age * 2 + Duration::from_millis(900)).await;
-        assert!(verifier.verify(&proof, &request, |_| true).is_err(), "{max_age:?}");
-    }
+    let max_age = Duration::from_secs(60);
+    let store = Arc::new(Recorder { answer: Ok(true), calls: Mutex::default() });
+    let verifier = ProofVerifier::new(max_age, store.clone());
+    // From the fastest clock that is accepted: fresh for twice the allowance.
+    let ahead = Utc::now().timestamp() + max_age.as_secs() as i64;
+    let proof = device.proof(json!({"iat": ahead, "jti": "n".repeat(100_000)}));
+    verifier.verify(&proof, &request, |_| true).await.unwrap();
+    let calls = store.calls.lock().unwrap();
+    let (key, ttl) = &calls[0];
+    // `iat` counts whole seconds.
+    assert!(ttl.unwrap() >= max_age * 2 + Duration::from_secs(2), "{ttl:?}");
+    assert_eq!(key.len(), 43, "a client cannot make carrier store long keys");
 }

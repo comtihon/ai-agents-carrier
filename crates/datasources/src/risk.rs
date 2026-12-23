@@ -84,7 +84,11 @@ pub enum ChangeKind {
 
 impl ChangeKind {
     pub(crate) fn of(op: &OperationDefinition) -> Self {
-        if op.verb() == "DELETE" { Self::Delete } else { Self::Write }
+        if op.verb() == "DELETE" {
+            Self::Delete
+        } else {
+            Self::Write
+        }
     }
 }
 

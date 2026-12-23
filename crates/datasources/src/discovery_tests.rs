@@ -23,13 +23,23 @@ async fn a_probe_tells_the_address_from_the_credential() {
     for (path, auth, url_status, auth_status, error) in [
         ("/open", DataSourceAuth::None, UrlStatus::Ok, AuthStatus::Skipped, None),
         ("/missing", DataSourceAuth::None, UrlStatus::Ok, AuthStatus::Skipped, None),
-        ("/closed", DataSourceAuth::None, UrlStatus::Unauthorized, AuthStatus::Skipped, Some("Server requires authentication")),
+        (
+            "/closed",
+            DataSourceAuth::None,
+            UrlStatus::Unauthorized,
+            AuthStatus::Skipped,
+            Some("Server requires authentication"),
+        ),
         ("/closed", bearer(), UrlStatus::Ok, AuthStatus::Ok, None),
         ("/never", bearer(), UrlStatus::Unauthorized, AuthStatus::Failed, Some("Credentials rejected (401)")),
     ] {
         let url = format!("{}{path}", server.uri());
         let found = probe(&client(), &credentials, &url, SourceKind::Http, &auth).await;
-        assert_eq!((found.url_status, found.auth_status, found.error.as_deref()), (url_status, auth_status, error), "{path}");
+        assert_eq!(
+            (found.url_status, found.auth_status, found.error.as_deref()),
+            (url_status, auth_status, error),
+            "{path}"
+        );
     }
     let gone = probe(&client(), &credentials, "http://127.0.0.1:9/", SourceKind::Http, &DataSourceAuth::None).await;
     assert_eq!(gone.url_status, UrlStatus::Unreachable);
@@ -57,7 +67,9 @@ async fn schemas_are_fetched_from_endpoints_and_files() {
     .await;
     let fetch = |path: &str, kind: SourceKind| {
         let url = format!("{}{path}", server.uri());
-        async move { fetch_schema(&client(), &credentials(SecretStorage::Plaintext), &url, kind, &DataSourceAuth::None).await }
+        async move {
+            fetch_schema(&client(), &credentials(SecretStorage::Plaintext), &url, kind, &DataSourceAuth::None).await
+        }
     };
     assert_eq!(fetch("/openapi.json", SourceKind::Http).await.unwrap().operations[0].name, "lista");
     assert_eq!(fetch("/schema.graphql", SourceKind::Graphql).await.unwrap().operations.len(), 1);
@@ -80,7 +92,8 @@ async fn a_drive_link_is_checked_as_the_service_account() {
         _ => ResponseTemplate::new(404),
     })
     .await;
-    let files = GoogleFiles::new(client(), Arc::new(credentials(SecretStorage::Plaintext))).with_endpoint(&server.uri());
+    let files =
+        GoogleFiles::new(client(), Arc::new(credentials(SecretStorage::Plaintext))).with_endpoint(&server.uri());
     let link = |id: &str| format!("https://docs.google.com/spreadsheets/d/{id}/edit");
     let found = files.resolve(&link("sheet")).await;
     assert_eq!((found.status, found.name.as_deref(), found.can_edit), (FileStatus::Ok, Some("Plan"), Some(true)));

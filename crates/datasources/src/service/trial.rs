@@ -3,13 +3,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use carrier_auth::access::{operation_denied, Resource};
-use carrier_auth::visibility::{can_edit, can_see_natively, caller_grant};
+use carrier_auth::visibility::{caller_grant, can_edit, can_see_natively};
 use carrier_core::model::{Caller, Owned};
 use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole};
 use carrier_core::{Error, Object, Result, Value};
 
 use super::{describe, ApprovalRequest, DataSourceService};
-use crate::credentials::stored_auth;
+use crate::credentials::{check_kept, stored_auth};
 use crate::model::{CachePolicy, DataSourceDefinition, OperationDefinition, SourceKind};
 use crate::risk::{is_destructive, operation_writes, DestructivePlan};
 use crate::sample::editor_sample;
@@ -88,7 +88,12 @@ fn raw(op: &OperationDefinition) -> OperationDefinition {
 /// What a grant of the stored source covers. An operation the caller changed
 /// is judged by what it does, not by the draft's own `destructive: false`,
 /// also when it would only run as an input of the one tried.
-fn check_grant(caller: &Caller, stored: &DataSourceDefinition, draft: &DataSourceDefinition, operation: &str) -> Result<()> {
+fn check_grant(
+    caller: &Caller,
+    stored: &DataSourceDefinition,
+    draft: &DataSourceDefinition,
+    operation: &str,
+) -> Result<()> {
     let standing = stored.standing();
     if can_edit(caller, standing) || can_see_natively(caller, standing) {
         return Ok(());
@@ -118,6 +123,9 @@ impl DataSourceService {
             (Some(raw), kept) => self.parts.credentials.accept(raw, &draft.base_url, kept.as_ref()).await?,
             (None, kept) => kept.unwrap_or_default(),
         };
+        if let Some(stored) = &stored {
+            check_kept(stored, &draft)?;
+        }
         self.parts.credentials.check_principal(&draft.auth)?;
         draft.operations = request.operations;
         draft.timeout_seconds = request.timeout_seconds;

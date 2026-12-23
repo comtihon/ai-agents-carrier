@@ -15,6 +15,7 @@ use crate::sheets::LibraryScript;
 use crate::testing::{api, client, credentials, object, ok, seen, FakeLlm, MemoryStreams, Scripts};
 
 mod agents;
+mod send_check;
 mod sheets;
 mod sources;
 
@@ -34,7 +35,12 @@ impl Approvals for Around {
     async fn ask(&self, request: ApprovalRequest) -> Result<Verdict> {
         self.asked.lock().unwrap().push(request);
         let status = if self.approve { "approved" } else { "rejected" };
-        Ok(Verdict { case_id: "case-1".into(), approved: self.approve, status: status.into(), reason: "because".into() })
+        Ok(Verdict {
+            case_id: "case-1".into(),
+            approved: self.approve,
+            status: status.into(),
+            reason: "because".into(),
+        })
     }
 
     async fn record_confirmed(&self, request: ApprovalRequest, _: &Caller) -> Result<()> {
@@ -89,14 +95,20 @@ impl World {
     }
 
     async fn workflow(&self, fields: Value) {
-        let mut workflow: WorkflowDefinition = serde_json::from_value(json!({"id": fields["id"], "name": "w"})).unwrap();
+        let mut workflow: WorkflowDefinition =
+            serde_json::from_value(json!({"id": fields["id"], "name": "w"})).unwrap();
         workflow.ownership = serde_json::from_value(fields).unwrap();
         self.store.repository::<WorkflowDefinition>().put(&workflow).await.unwrap();
     }
 
     fn tools(&self) -> AgentTools {
         let parts = &self.service.parts;
-        AgentTools::new(parts.stored.clone(), parts.executor.clone(), parts.approvals.clone(), Arc::new(self.store.runs()))
+        AgentTools::new(
+            parts.stored.clone(),
+            parts.executor.clone(),
+            parts.approvals.clone(),
+            Arc::new(self.store.runs()),
+        )
     }
 
     fn workflow_sources(&self) -> WorkflowSources {

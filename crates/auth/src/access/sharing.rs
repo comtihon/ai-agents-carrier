@@ -1,12 +1,13 @@
 //! Opening a definition to a user or a workflow its visibility leaves out.
 
 use carrier_core::model::{Caller, Grant, GrantAccess, GranteeType, Owned, ResourceKind, Visibility};
+use carrier_core::ports::Versioned;
 use carrier_core::{Error, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::catalog::Resource;
-use super::scoped::Scoped;
+use super::scoped::{Scoped, MAX_RACES};
 use crate::visibility::{can_change_visibility, can_see, team_of};
 
 /// Who is to get what access.
@@ -47,12 +48,12 @@ pub struct Candidates {
 /// may not grant further. Revoking takes effect with the next save or run that
 /// relied on the grant.
 impl<T: Owned> Scoped<T> {
-    async fn to_share(&self, caller: &Caller, id: &str) -> Result<T> {
+    async fn to_share(&self, caller: &Caller, id: &str) -> Result<Versioned<T>> {
         if !T::RESOURCE.grantable() {
             return Err(Error::Invalid("Only datasource, agent, workflow can be granted".into()));
         }
-        let item = self.get(caller, id).await?;
-        let label = T::RESOURCE.label();
+        let opened = self.open(caller, id).await?;
+        let (item, label) = (&opened.item, T::RESOURCE.label());
         if !can_change_visibility(caller, item.standing()) {
             return Err(Error::Forbidden(format!(
                 "Only the owner of {label} '{id}', an admin of its team, or a super admin may share it"
@@ -61,16 +62,27 @@ impl<T: Owned> Scoped<T> {
         if item.readonly() {
             return Err(Error::Invalid(format!("{} '{id}' is read-only and cannot be shared", T::RESOURCE.title())));
         }
-        Ok(item)
+        Ok(opened)
     }
 
     pub async fn grants(&self, caller: &Caller, id: &str) -> Result<Vec<Grant>> {
-        Ok(std::mem::take(&mut self.to_share(caller, id).await?.ownership_mut().grants))
+        Ok(std::mem::take(&mut self.to_share(caller, id).await?.item.ownership_mut().grants))
     }
 
     /// Grant access, or change the access of someone who has a grant.
     pub async fn grant(&self, caller: &Caller, id: &str, request: &GrantRequest) -> Result<Grant> {
-        let mut item = self.to_share(caller, id).await?;
+        for _ in 0..MAX_RACES {
+            let opened = self.to_share(caller, id).await?;
+            if let Some(grant) = self.try_grant(caller, opened, request).await? {
+                return Ok(grant);
+            }
+        }
+        Err(Self::too_many_races(id))
+    }
+
+    /// `None` when someone else changed the definition meanwhile.
+    async fn try_grant(&self, caller: &Caller, opened: Versioned<T>, request: &GrantRequest) -> Result<Option<Grant>> {
+        let Versioned { mut item, version } = opened;
         let label = T::RESOURCE.label();
         let grantee = request.grantee_id.trim();
         if grantee.is_empty() {
@@ -109,8 +121,7 @@ impl<T: Owned> Scoped<T> {
         };
         grants.retain(|g| !same(g));
         grants.push(grant.clone());
-        self.stored.put(&item).await?;
-        Ok(grant)
+        Ok(self.stored.replace_version(&item, &version).await?.then_some(grant))
     }
 
     /// The grantee's display name, if they need a grant at all.
@@ -143,13 +154,17 @@ impl<T: Owned> Scoped<T> {
 
     /// Take back one grant; returns it.
     pub async fn revoke(&self, caller: &Caller, id: &str, grant_id: &str) -> Result<Grant> {
-        let mut item = self.to_share(caller, id).await?;
-        let grants = &mut item.ownership_mut().grants;
-        let at = grants.iter().position(|g| g.id == grant_id);
-        let at = at.ok_or_else(|| Error::NotFound(format!("Grant '{grant_id}' not found")))?;
-        let grant = grants.remove(at);
-        self.stored.put(&item).await?;
-        Ok(grant)
+        for _ in 0..MAX_RACES {
+            let Versioned { mut item, version } = self.to_share(caller, id).await?;
+            let grants = &mut item.ownership_mut().grants;
+            let at = grants.iter().position(|g| g.id == grant_id);
+            let at = at.ok_or_else(|| Error::NotFound(format!("Grant '{grant_id}' not found")))?;
+            let grant = grants.remove(at);
+            if self.stored.replace_version(&item, &version).await? {
+                return Ok(grant);
+            }
+        }
+        Err(Self::too_many_races(id))
     }
 
     /// The grant of one grantee.
@@ -167,7 +182,7 @@ impl<T: Owned> Scoped<T> {
     /// Whom the caller could grant it to. A workflow they cannot see is not
     /// listed; it can still be granted to by id.
     pub async fn grant_candidates(&self, caller: &Caller, id: &str) -> Result<Candidates> {
-        let resource = Resource::of(&self.to_share(caller, id).await?);
+        let resource = Resource::of(&self.to_share(caller, id).await?.item);
         let mut found = Candidates::default();
         if let Some(directory) = self.catalog.directory() {
             let team = team_of(&resource.ownership);

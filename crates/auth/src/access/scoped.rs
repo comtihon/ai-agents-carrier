@@ -1,7 +1,8 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use carrier_core::model::{Caller, GrantAccess, GranteeType, Owned, Ownership, ResourceKind, Standing, Visibility};
-use carrier_core::ports::Repository;
+use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{Error, Object, Result, Value};
 use chrono::Utc;
 use serde::Serialize;
@@ -63,12 +64,16 @@ impl CallerFields {
     }
 }
 
+/// How often a change starts again because others were faster.
+pub(super) const MAX_RACES: u32 = 50;
+
 /// Stored definitions of one type as one caller may see and change them.
 ///
 /// Every surface goes through this, so none can disagree about access. Reads
 /// hide what the caller may not see. Writes set the owner of a new definition
-/// and keep that of a stored one, never change grants, and check what the
-/// definition uses and what uses it.
+/// and keep that of a stored one, never change grants or where the definition
+/// comes from, and check what the definition uses and what uses it. A write
+/// replaces exactly the version these checks were made on.
 pub struct Scoped<T: Owned> {
     pub(super) stored: Arc<dyn Repository<T>>,
     pub(super) catalog: Arc<Catalog>,
@@ -89,6 +94,17 @@ impl<T: Owned> Scoped<T> {
 
     pub(super) fn missing(id: &str) -> Error {
         Error::NotFound(format!("{} '{id}' not found", T::RESOURCE.title()))
+    }
+
+    pub(super) fn too_many_races(id: &str) -> Error {
+        let title = T::RESOURCE.title();
+        Error::Conflict(format!("{title} '{id}' is being changed by too many others; try again"))
+    }
+
+    /// [`Self::get`], to be changed.
+    pub(super) async fn open(&self, caller: &Caller, id: &str) -> Result<Versioned<T>> {
+        let found = self.stored.get_versioned(id).await?;
+        found.filter(|f| can_see(caller, f.item.standing())).ok_or_else(|| Self::missing(id))
     }
 
     pub async fn list(&self, caller: &Caller) -> Result<Vec<T>> {
@@ -128,11 +144,11 @@ impl<T: Owned> Scoped<T> {
     }
 
     /// Save a new definition, or replace one the caller may edit.
-    pub async fn create(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
+    pub async fn create(&self, caller: &Caller, mut item: T, scope: &ScopeRequest) -> Result<T> {
         let id = item.id().to_owned();
         let taken = || Error::Conflict(format!("The id '{id}' is already taken; choose another"));
-        let stored = self.stored.get(&id).await?;
-        let Some(stored) = stored else {
+        let Some(stored) = self.stored.get_versioned(&id).await? else {
+            Self::keep_origin(caller, &mut item, None, false);
             let item = self.prepared(caller, item, None, scope).await?;
             return match self.stored.insert(&item).await {
                 Ok(()) => Ok(item),
@@ -141,30 +157,103 @@ impl<T: Owned> Scoped<T> {
             };
         };
         // Whose it is stays unsaid.
-        if !can_see(caller, stored.standing()) {
+        if !can_see(caller, stored.item.standing()) {
             return Err(taken());
         }
-        Self::check_changeable(caller, &stored)?;
-        Self::check_editable(caller, &stored)?;
-        self.replace(caller, item, &stored, scope).await
+        Self::check_changeable(caller, &stored.item)?;
+        Self::check_editable(caller, &stored.item)?;
+        self.overwrite(caller, item, stored, scope, false).await
     }
 
-    /// Replace a stored definition.
+    /// Replace a stored definition with one that was made without looking at
+    /// it. [`Error::Conflict`] when someone else changes the content in the
+    /// meantime. A change of the stored definition is for [`Self::edit`].
     pub async fn update(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
-        let stored = self.get(caller, item.id()).await?;
-        Self::check_changeable(caller, &stored)?;
-        // The admins of its team may change who sees it, and nothing else.
-        let only_scope = can_change_visibility(caller, stored.standing()) && same_content(&stored, &item)?;
-        if !only_scope {
-            Self::check_editable(caller, &stored)?;
-        }
-        self.replace(caller, item, &stored, scope).await
+        let stored = self.open(caller, item.id()).await?;
+        self.overwrite(caller, item, stored, scope, false).await
     }
 
-    async fn replace(&self, caller: &Caller, item: T, stored: &T, scope: &ScopeRequest) -> Result<T> {
+    /// [`Self::update`] with a change that was already written to the
+    /// repository the definition comes from, or whose repository is gone. The
+    /// `source` in `item` is stored as it is, so it must be carrier's own
+    /// finding and never what a client sent.
+    pub async fn update_written_back(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
+        let stored = self.open(caller, item.id()).await?;
+        self.overwrite(caller, item, stored, scope, true).await
+    }
+
+    /// Change a stored definition without losing anybody else's change:
+    /// `change` turns what is stored into what is to be stored, and runs again
+    /// on the newer definition when someone was faster. It must therefore
+    /// decide everything on its argument, and may be repeated.
+    pub async fn edit<F, C>(&self, caller: &Caller, id: &str, scope: &ScopeRequest, change: F) -> Result<T>
+    where
+        F: Fn(T) -> C + Send + Sync,
+        C: Future<Output = Result<T>> + Send,
+    {
+        for _ in 0..MAX_RACES {
+            let stored = self.open(caller, id).await?;
+            Self::check_changeable(caller, &stored.item)?;
+            let item = change(stored.item.clone()).await?;
+            if let Some(saved) = self.replace(caller, item, &stored, scope, false).await? {
+                return Ok(saved);
+            }
+        }
+        Err(Self::too_many_races(id))
+    }
+
+    async fn overwrite(
+        &self,
+        caller: &Caller,
+        item: T,
+        mut stored: Versioned<T>,
+        scope: &ScopeRequest,
+        written_back: bool,
+    ) -> Result<T> {
+        let id = item.id();
+        for _ in 0..MAX_RACES {
+            if let Some(saved) = self.replace(caller, item.clone(), &stored, scope, written_back).await? {
+                return Ok(saved);
+            }
+            let now = self.open(caller, id).await?;
+            if !same_content(&stored.item, &now.item)? {
+                return Err(Error::Conflict(format!(
+                    "{} '{id}' was changed by someone else at the same moment; load it again and repeat your change",
+                    T::RESOURCE.title()
+                )));
+            }
+            // Only its grants or its visibility: decide again on these.
+            stored = now;
+        }
+        Err(Self::too_many_races(id))
+    }
+
+    /// Check `item` against the version `stored` and replace that version.
+    /// `None` when it is outdated.
+    async fn replace(
+        &self,
+        caller: &Caller,
+        mut item: T,
+        stored: &Versioned<T>,
+        scope: &ScopeRequest,
+        written_back: bool,
+    ) -> Result<Option<T>> {
+        let Versioned { item: stored, version } = stored;
+        Self::check_changeable(caller, stored)?;
+        Self::keep_origin(caller, &mut item, Some(stored), written_back);
+        // The admins of its team may change who sees it, and nothing else.
+        let only_scope = can_change_visibility(caller, stored.standing()) && same_content(stored, &item)?;
+        if !only_scope {
+            Self::check_editable(caller, stored)?;
+        }
         let item = self.prepared(caller, item, Some(stored), scope).await?;
-        self.stored.put(&item).await?;
-        Ok(item)
+        Ok(self.stored.replace_version(&item, version).await?.then_some(item))
+    }
+
+    fn keep_origin(caller: &Caller, item: &mut T, stored: Option<&T>, written_back: bool) {
+        if !matches!(caller, Caller::System) {
+            item.keep_origin(stored, written_back);
+        }
     }
 
     /// Refuse what is not up to any person: carrier's own definitions, and

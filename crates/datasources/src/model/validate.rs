@@ -109,7 +109,10 @@ mod tests {
     #[test]
     fn unresolvable_operations_are_refused_by_name() {
         for (operations, expected) in [
-            (json!([{"name": "a", "path": "/{b.x}"}, {"name": "b", "path": "/{a.x}"}]), "Cyclic operation dependencies: a, b"),
+            (
+                json!([{"name": "a", "path": "/{b.x}"}, {"name": "b", "path": "/{a.x}"}]),
+                "Cyclic operation dependencies: a, b",
+            ),
             (json!([{"name": "a", "path": "/{a.x}"}]), "Operation 'a' references itself"),
             (json!([{"name": "a", "path": "/{gone.x}"}]), "Operation 'a' references unknown operation 'gone'"),
             (json!([{"name": "a", "path": "/{params.x[0]}"}]), "Operation 'a' references unknown param 'x'"),
@@ -117,10 +120,16 @@ mod tests {
         ] {
             assert_eq!(check("http", operations), Err(expected.to_owned()));
         }
-        assert_eq!(check("http", json!([
-            {"name": "a", "path": "/{params.x.y}", "params": [{"name": "x"}]}, {"name": "b", "path": "/{a.id}"},
-            {"name": "c", "path": "/{a.id}/{b.id}"},
-        ])), Ok(()));
+        assert_eq!(
+            check(
+                "http",
+                json!([
+                    {"name": "a", "path": "/{params.x.y}", "params": [{"name": "x"}]}, {"name": "b", "path": "/{a.id}"},
+                    {"name": "c", "path": "/{a.id}/{b.id}"},
+                ])
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -130,7 +139,9 @@ mod tests {
         assert!(check("http", op("GET", nested.clone())).unwrap_err().contains("nested path"));
         assert_eq!(check("http", op("POST", nested.clone())), Ok(()));
         assert_eq!(check("graphql", op("POST", nested)), Ok(()));
-        assert!(check("http", op("GET", json!({"type": "cursor", "param": "after"}))).unwrap_err().contains("cursor_path"));
+        assert!(check("http", op("GET", json!({"type": "cursor", "param": "after"})))
+            .unwrap_err()
+            .contains("cursor_path"));
         let forced = json!({"type": "page", "param": "page", "location": "query"});
         assert!(check("graphql", op("POST", forced)).unwrap_err().contains("variables"));
     }

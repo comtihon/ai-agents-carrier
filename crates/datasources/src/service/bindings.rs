@@ -121,18 +121,26 @@ fn parse(raw: &Value) -> Result<SheetBinding> {
 }
 
 impl DataSourceService {
-    /// Store the bindings of a source together with the operations they
-    /// compile to.
-    pub(super) async fn save_bindings(
+    /// Store what `change` makes of the bindings of a source, together with
+    /// the operations they compile to.
+    async fn edit_bindings(
         &self,
         caller: &Caller,
-        mut source: DataSourceDefinition,
-        bindings: Vec<SheetBinding>,
+        id: &str,
+        change: impl Fn(&DataSourceDefinition) -> Result<Vec<SheetBinding>> + Send + Sync,
     ) -> Result<DataSourceDefinition> {
-        validate_bindings(&bindings)?;
-        set_bindings(&mut source, bindings);
-        validate_operations(&source)?;
-        let saved = self.save(caller, source, &ScopeRequest::default()).await?;
+        let compiled = |mut source: DataSourceDefinition| {
+            let bindings = change(&source)?;
+            validate_bindings(&bindings)?;
+            set_bindings(&mut source, bindings);
+            validate_operations(&source)?;
+            Ok(source)
+        };
+        let saved = self
+            .scoped
+            .edit(caller, id, &ScopeRequest::default(), |source| std::future::ready(compiled(source)))
+            .await?;
+        self.changed().await;
         if let Some(shelf) = &self.parts.shelf {
             for script in library() {
                 let id = script.id;
@@ -157,40 +165,36 @@ impl DataSourceService {
 
     /// `POST /datasources/{id}/bindings`.
     pub async fn create_binding(&self, caller: &Caller, id: &str, raw: &Value) -> Result<SheetBinding> {
-        let source = self.scoped.get(caller, id).await?;
-        let binding = adopt(parse(raw)?, None);
-        let name = binding.name.clone();
-        if source.binding(&name).is_some() {
-            return Err(Error::Conflict(format!("Binding '{name}' already exists on '{id}'")));
-        }
-        self.add_binding(caller, source, binding).await
+        let sent = parse(raw)?;
+        let name = &sent.name;
+        let change = |source: &DataSourceDefinition| {
+            if source.binding(name).is_some() {
+                return Err(Error::Conflict(format!("Binding '{name}' already exists on '{id}'")));
+            }
+            Self::with_binding(source, name, sent.clone())
+        };
+        Ok(binding_of(&self.edit_bindings(caller, id, change).await?, name)?.clone())
     }
 
     /// `PUT /datasources/{id}/bindings/{name}`. Another name in the body
     /// renames the binding and its operation.
     pub async fn update_binding(&self, caller: &Caller, id: &str, name: &str, raw: &Value) -> Result<SheetBinding> {
-        let source = self.scoped.get(caller, id).await?;
-        let stored = binding_of(&source, name)?;
-        let binding = adopt(parse(raw)?, Some(stored));
-        if binding.name != name {
-            if source.binding(&binding.name).is_some() {
-                return Err(Error::Conflict(format!("Binding '{}' already exists", binding.name)));
+        let sent = parse(raw)?;
+        let change = |source: &DataSourceDefinition| {
+            binding_of(source, name)?;
+            if sent.name != name && source.binding(&sent.name).is_some() {
+                return Err(Error::Conflict(format!("Binding '{}' already exists", sent.name)));
             }
-            Self::check_free(&source, &binding.name)?;
-        }
-        self.replace_binding(caller, source.clone(), name, binding).await
+            Self::with_binding(source, name, sent.clone())
+        };
+        Ok(binding_of(&self.edit_bindings(caller, id, change).await?, &sent.name)?.clone())
     }
 
     /// Create the binding or replace the one of its name.
     pub async fn put_binding(&self, caller: &Caller, id: &str, raw: &Value) -> Result<SheetBinding> {
-        let source = self.scoped.get(caller, id).await?;
-        let binding = parse(raw)?;
-        let stored = source.binding(&binding.name).cloned();
-        let binding = adopt(binding, stored.as_ref());
-        match stored {
-            Some(stored) => self.replace_binding(caller, source, &stored.name, binding).await,
-            None => self.add_binding(caller, source, binding).await,
-        }
+        let sent = parse(raw)?;
+        let change = |source: &DataSourceDefinition| Self::with_binding(source, &sent.name, sent.clone());
+        Ok(binding_of(&self.edit_bindings(caller, id, change).await?, &sent.name)?.clone())
     }
 
     fn check_free(source: &DataSourceDefinition, name: &str) -> Result<()> {
@@ -203,39 +207,70 @@ impl DataSourceService {
         )))
     }
 
-    async fn add_binding(&self, caller: &Caller, source: DataSourceDefinition, binding: SheetBinding) -> Result<SheetBinding> {
-        Self::check_free(&source, &binding.name)?;
-        let name = binding.name.clone();
-        let bindings = source.bindings.iter().cloned().chain([binding]).collect();
-        Ok(binding_of(&self.save_bindings(caller, source, bindings).await?, &name)?.clone())
+    /// The bindings of `source` with `sent` in the place of the one called
+    /// `name`, or at the end when there is none.
+    fn with_binding(source: &DataSourceDefinition, name: &str, sent: SheetBinding) -> Result<Vec<SheetBinding>> {
+        let at = source.bindings.iter().position(|b| b.name == name);
+        if at.is_none() || sent.name != name {
+            Self::check_free(source, &sent.name)?;
+        }
+        let mut bindings = source.bindings.clone();
+        match at {
+            Some(at) => bindings[at] = adopt(sent, Some(&source.bindings[at])),
+            None => bindings.push(adopt(sent, None)),
+        }
+        Ok(bindings)
     }
 
-    /// Store `binding` in the place of the one called `name`.
-    pub(super) async fn replace_binding(
+    /// Store `binding`, which was made from `read` over some time.
+    /// [`Error::Conflict`] when somebody else changed that binding meanwhile;
+    /// other changes of the source are kept.
+    pub(super) async fn store_binding(
         &self,
         caller: &Caller,
-        source: DataSourceDefinition,
-        name: &str,
+        read: &DataSourceDefinition,
         binding: SheetBinding,
     ) -> Result<SheetBinding> {
-        let renamed = binding.name.clone();
-        let swap = |b: &SheetBinding| if b.name == name { binding.clone() } else { b.clone() };
-        let bindings = source.bindings.iter().map(swap).collect();
-        Ok(binding_of(&self.save_bindings(caller, source, bindings).await?, &renamed)?.clone())
+        let (id, name) = (&read.id, &binding.name);
+        // Every save of the source sets the time anew.
+        let content = |source: &DataSourceDefinition| {
+            source.binding(name).cloned().map(|mut binding| {
+                binding.resolution.compiled_at = None;
+                binding
+            })
+        };
+        let change = |source: &DataSourceDefinition| {
+            if content(source) != content(read) {
+                return Err(Error::Conflict(format!(
+                    "Binding '{name}' of '{id}' was changed by someone else at the same moment; load it again and \
+                     repeat your change"
+                )));
+            }
+            let swap = |b: &SheetBinding| if b.name == *name { binding.clone() } else { b.clone() };
+            Ok(source.bindings.iter().map(swap).collect())
+        };
+        Ok(binding_of(&self.edit_bindings(caller, id, change).await?, name)?.clone())
     }
 
     /// `DELETE /datasources/{id}/bindings/{name}`, with its operation.
     pub async fn delete_binding(&self, caller: &Caller, id: &str, name: &str) -> Result<()> {
-        let source = self.scoped.get(caller, id).await?;
-        binding_of(&source, name)?;
-        let bindings = source.bindings.iter().filter(|b| b.name != name).cloned().collect();
-        self.save_bindings(caller, source, bindings).await?;
+        let change = |source: &DataSourceDefinition| {
+            binding_of(source, name)?;
+            Ok(source.bindings.iter().filter(|b| b.name != name).cloned().collect())
+        };
+        self.edit_bindings(caller, id, change).await?;
         Ok(())
     }
 
     /// `POST /datasources/{id}/bindings/{name}/preview`. The sheet is read: the
     /// row and the values before a write come from it.
-    pub async fn preview_binding(&self, caller: &Caller, id: &str, name: &str, input: PreviewInput) -> Result<BindingPreview> {
+    pub async fn preview_binding(
+        &self,
+        caller: &Caller,
+        id: &str,
+        name: &str,
+        input: PreviewInput,
+    ) -> Result<BindingPreview> {
         let source = Arc::new(self.scoped.get(caller, id).await?);
         let binding = binding_of(&source, name)?;
         self.parts.credentials.check_principal(&source.auth)?;

@@ -82,7 +82,8 @@ pub(crate) fn check_reads(sql: &str, op: &str) -> Result<()> {
 /// (`t.update`) is a column.
 fn forbidden(words: &str) -> Option<&'static str> {
     const WORDS: [&str; 12] = [
-        "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DROP", "ALTER", "CREATE", "GRANT", "REVOKE", "EXPORT", "LOAD",
+        "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DROP", "ALTER", "CREATE", "GRANT", "REVOKE", "EXPORT",
+        "LOAD",
     ];
     let tokens: Vec<&str> = words
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
@@ -156,7 +157,11 @@ fn scalar(field: &Value, value: &Value) -> Value {
         "FLOAT" | "FLOAT64" => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n)),
         "BOOLEAN" | "BOOL" => Some(json!(text.eq_ignore_ascii_case("true"))),
         "TIMESTAMP" => text.parse::<i64>().ok().and_then(DateTime::from_timestamp_micros).map(|at| {
-            let format = if at.timestamp_subsec_micros() == 0 { "%Y-%m-%d %H:%M:%S+00:00" } else { "%Y-%m-%d %H:%M:%S%.6f+00:00" };
+            let format = if at.timestamp_subsec_micros() == 0 {
+                "%Y-%m-%d %H:%M:%S+00:00"
+            } else {
+                "%Y-%m-%d %H:%M:%S%.6f+00:00"
+            };
             json!(at.format(format).to_string())
         }),
         "DATETIME" => Some(json!(text.replacen('T', " ", 1))),
@@ -173,9 +178,15 @@ mod tests {
     #[test]
     fn only_reads_pass_the_text_check() {
         for sql in [
-            "SELECT 1", "  -- note\n(select a from b)", "WITH x AS (SELECT 1) SELECT * FROM x", "SELECT 'insert' AS label",
-            "SELECT * FROM t WHERE s = 'deleted; DROP TABLE x'", "SELECT t.update FROM `my-project.drop.create` t",
-            "/* DELETE */ SELECT updated_at # drop\nFROM t", "SELECT \"it\\\"s DROP\"", "SELECT '''a 'DROP' b'''",
+            "SELECT 1",
+            "  -- note\n(select a from b)",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT 'insert' AS label",
+            "SELECT * FROM t WHERE s = 'deleted; DROP TABLE x'",
+            "SELECT t.update FROM `my-project.drop.create` t",
+            "/* DELETE */ SELECT updated_at # drop\nFROM t",
+            "SELECT \"it\\\"s DROP\"",
+            "SELECT '''a 'DROP' b'''",
         ] {
             assert_eq!(check_reads(sql, "op"), Ok(()), "{sql}");
         }
@@ -199,16 +210,26 @@ mod tests {
         let mut nested = field("who", "RECORD");
         nested["fields"] = json!([field("id", "INTEGER")]);
         let fields = [
-            field("n", "INTEGER"), field("f", "FLOAT"), field("b", "BOOLEAN"), field("d", "NUMERIC"), field("t", "TIMESTAMP"),
-            field("dt", "DATETIME"), field("none", "STRING"), tags, nested,
+            field("n", "INTEGER"),
+            field("f", "FLOAT"),
+            field("b", "BOOLEAN"),
+            field("d", "NUMERIC"),
+            field("t", "TIMESTAMP"),
+            field("dt", "DATETIME"),
+            field("none", "STRING"),
+            tags,
+            nested,
         ];
         let row = json!({"f": [
             {"v": "42"}, {"v": "1.5"}, {"v": "true"}, {"v": "10.250"}, {"v": "1767225600000000"}, {"v": "2026-01-01T10:00:00"},
             {"v": null}, {"v": [{"v": "a"}, {"v": "b"}]}, {"v": {"f": [{"v": "7"}]}},
         ]});
-        assert_eq!(record(&fields, &row), json!({
-            "n": 42, "f": 1.5, "b": true, "d": "10.250", "t": "2026-01-01 00:00:00+00:00", "dt": "2026-01-01 10:00:00",
-            "none": null, "tags": ["a", "b"], "who": {"id": 7},
-        }));
+        assert_eq!(
+            record(&fields, &row),
+            json!({
+                "n": 42, "f": 1.5, "b": true, "d": "10.250", "t": "2026-01-01 00:00:00+00:00", "dt": "2026-01-01 10:00:00",
+                "none": null, "tags": ["a", "b"], "who": {"id": 7},
+            })
+        );
     }
 }

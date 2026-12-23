@@ -15,6 +15,7 @@ use super::*;
 use crate::testing::{api_key, directory, member, super_admin, user, workflow};
 
 mod grants;
+mod races;
 mod references;
 mod scoped;
 

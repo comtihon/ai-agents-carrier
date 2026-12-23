@@ -29,6 +29,12 @@ fn normalize(host: &str) -> String {
     host.trim().trim_end_matches('.').trim_start_matches('[').trim_end_matches(']').to_lowercase()
 }
 
+/// Whether `name` is one a cloud gives its metadata server.
+pub(crate) fn is_metadata_name(name: &str) -> bool {
+    let name = normalize(name);
+    METADATA_HOSTS.contains(&name.as_str()) || (name.starts_with("metadata.") && name.ends_with(".internal"))
+}
+
 /// Whether `host` equals a pattern or is a subdomain of it. A leading `.` or
 /// `*.` in a pattern is accepted and ignored.
 pub fn host_matches<S: AsRef<str>>(host: &str, patterns: &[S]) -> bool {
@@ -131,9 +137,7 @@ impl EgressPolicy {
                 if name.is_empty() {
                     return Err(Error::Forbidden("request URL has no host".into()));
                 }
-                if METADATA_HOSTS.contains(&name.as_str())
-                    || (name.starts_with("metadata.") && name.ends_with(".internal"))
-                {
+                if is_metadata_name(&name) {
                     return Err(Error::Forbidden(format!("requests to the metadata server ({name}) are not allowed")));
                 }
                 Ok(())

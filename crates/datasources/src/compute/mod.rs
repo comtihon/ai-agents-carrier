@@ -183,7 +183,8 @@ impl<'a> Runner<'a> {
             ));
         }
         if compute.stale {
-            let why = if compute.stale_reason.is_empty() { String::new() } else { format!(" ({})", compute.stale_reason) };
+            let why =
+                if compute.stale_reason.is_empty() { String::new() } else { format!(" ({})", compute.stale_reason) };
             return refused(format!(
                 "binding '{name}' is marked stale{why}. Re-test it and confirm the result before it runs again."
             ));

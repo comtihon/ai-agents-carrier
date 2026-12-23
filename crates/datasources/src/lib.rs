@@ -26,14 +26,14 @@ mod text;
 pub use blob_streams::{BlobStreams, StreamSweep};
 pub use compute::{ComputePolicy, Question};
 pub use credentials::{
-    CredentialPolicy, Credentials, GoogleAccess, SecretStorage, SecretVault, WorkspaceAccount,
-    REDACTED_SECRET, WORKSPACE_SCOPES,
+    CredentialPolicy, Credentials, GoogleAccess, SecretStorage, SecretVault, WorkspaceAccount, REDACTED_SECRET,
+    WORKSPACE_SCOPES,
 };
 pub use discovery::{AuthStatus, Probe, UrlStatus, MAX_SPEC_BYTES};
 pub use executor::{Executor, Output};
 pub use risk::{is_destructive, operation_writes, ChangeKind, DestructivePlan};
 pub use sheets::{
-    google_sheets_operations, google_sheets_template, header_fingerprint, library, Action, Cell, FileStatus, GoogleFiles, LibraryScript,
-    NamedRange, PlanStatus, ResolvedFile, SheetProbe, SheetTab,
+    google_sheets_operations, google_sheets_template, header_fingerprint, library, Action, Cell, FileStatus,
+    GoogleFiles, LibraryScript, NamedRange, PlanStatus, ResolvedFile, SheetProbe, SheetTab,
 };
 pub use spec::{ImportedOperation, SpecKind, Specification};

@@ -8,7 +8,7 @@ use carrier_core::{Error, Object, Result, Value};
 
 use super::bindings::adopt;
 use super::{require_admin, DataSourceService};
-use crate::credentials::stored_auth;
+use crate::credentials::{check_kept, stored_auth};
 use crate::model::{
     validate_bindings, validate_operations, BigQuerySpec, CachePolicy, DataSourceDefinition, OperationDefinition,
     PubSubSpec, RetryPolicy, SheetBinding, SourceKind,
@@ -125,8 +125,32 @@ impl DataSourceService {
 
     /// `PUT /datasources/{id}`.
     pub async fn update(&self, caller: &Caller, id: &str, body: UpdateSource) -> Result<Object> {
+        let scope = ScopeRequest { visibility: body.visibility, team_id: body.team_id.clone() };
+        let saved = self.change(caller, id, &scope, |_| body.clone()).await?;
+        self.view(caller, &saved).await
+    }
+
+    /// Apply what `body` makes of the stored definition, on the version it was
+    /// made of: a credential must not be kept for an address that someone else
+    /// just replaced.
+    pub(super) async fn change(
+        &self,
+        caller: &Caller,
+        id: &str,
+        scope: &ScopeRequest,
+        body: impl Fn(&DataSourceDefinition) -> UpdateSource + Send + Sync,
+    ) -> Result<DataSourceDefinition> {
         require_admin(caller)?;
-        let stored = self.scoped.get(caller, id).await?;
+        let changed = |stored: DataSourceDefinition| {
+            let body = body(&stored);
+            self.merged(stored, body)
+        };
+        let saved = self.scoped.edit(caller, id, scope, changed).await?;
+        self.changed().await;
+        Ok(saved)
+    }
+
+    async fn merged(&self, stored: DataSourceDefinition, body: UpdateSource) -> Result<DataSourceDefinition> {
         let mut next = stored.clone();
         set(&mut next.name, body.name);
         set(&mut next.kind, body.kind);
@@ -147,10 +171,17 @@ impl DataSourceService {
             Some(raw) => self.parts.credentials.accept(raw, &next.base_url, Some(&kept)).await?,
             None => kept,
         };
+        check_kept(&stored, &next)?;
         // Compiled again even when only `operations` was sent: that list
         // replaces the compiled ones too.
         let bindings = match body.bindings {
-            Some(sent) => sent.into_iter().map(|b| { let old = stored.binding(&b.name); adopt(b, old) }).collect(),
+            Some(sent) => sent
+                .into_iter()
+                .map(|b| {
+                    let old = stored.binding(&b.name);
+                    adopt(b, old)
+                })
+                .collect(),
             None => next.bindings.clone(),
         };
         if !(bindings.is_empty() && next.bindings.is_empty()) {
@@ -159,9 +190,7 @@ impl DataSourceService {
         }
         self.check(&next).await?;
         self.parts.credentials.protect(&mut next.auth, &next.base_url).await?;
-        let scope = ScopeRequest { visibility: body.visibility, team_id: body.team_id };
-        let saved = self.save(caller, next, &scope).await?;
-        self.view(caller, &saved).await
+        Ok(next)
     }
 
     /// `DELETE /datasources/{id}`.

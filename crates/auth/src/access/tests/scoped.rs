@@ -238,3 +238,75 @@ async fn a_save_cannot_claim_what_only_carrier_decides() {
     let own = WorkflowDefinition { integration: Some("github".into()), ..workflow("own", json!([])) };
     s.workflows.create(&super_admin("sue"), own, &UNSAID).await.unwrap();
 }
+
+#[tokio::test]
+async fn where_a_definition_comes_from_is_not_the_callers_to_say() {
+    let s = setup().await;
+    let origin =
+        |commit: &str| json!({"repo_id": "r", "repo_name": "R", "path": "w.yaml", "commit": commit, "blob": commit});
+    let marks = json!({"managed_by": "integration:x", "default_key": "k", "pack_version": "2", "source": origin("c1")});
+    let marked = |fields: &Value| -> WorkflowDefinition {
+        let mut item = serde_json::to_value(workflow("w", json!([]))).unwrap();
+        item.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(item).unwrap()
+    };
+    let shown = |item: &WorkflowDefinition| {
+        let item = serde_json::to_value(item).unwrap();
+        let mut shown = json!({});
+        for name in ["managed_by", "default_key", "pack_version", "source"] {
+            shown[name] = item[name].clone();
+        }
+        shown
+    };
+    let none = json!({"managed_by": null, "default_key": null, "pack_version": null, "source": null});
+
+    // A new one, a copy for example, has no origin.
+    let copy = WorkflowDefinition { id: "copy".into(), ..marked(&marks) };
+    assert_eq!(shown(&s.workflows.create(&ann(), copy, &UNSAID).await.unwrap()), none);
+
+    s.workflows.create(&Caller::System, marked(&marks), &scope(Public)).await.unwrap();
+    let stored = shown(&s.workflows.get(&ann(), "w").await.unwrap());
+    let forged = json!({
+        "managed_by": null, "default_key": "other", "pack_version": "9",
+        "source": {"repo_id": "other", "path": "w.yaml", "commit": "c9"},
+    });
+    for change in [&none, &forged] {
+        for caller in [ann(), api_key(), super_admin("sue")] {
+            assert_eq!(shown(&s.workflows.update(&caller, marked(change), &UNSAID).await.unwrap()), stored);
+            assert_eq!(shown(&s.workflows.create(&caller, marked(change), &UNSAID).await.unwrap()), stored);
+        }
+    }
+    // A newer commit of the same file is a claim too, unless carrier pushed it.
+    let pushed = || marked(&json!({"source": origin("c2")}));
+    assert_eq!(shown(&s.workflows.update(&ann(), pushed(), &UNSAID).await.unwrap()), stored);
+    let saved = s.workflows.update_written_back(&ann(), pushed(), &UNSAID).await.unwrap();
+    assert_eq!((&shown(&saved)["source"], &saved.managed_by), (&json!(pushed().source), &Some("integration:x".into())));
+    // Carrier itself detaches it.
+    assert_eq!(shown(&s.workflows.update(&Caller::System, marked(&none), &UNSAID).await.unwrap()), none);
+
+    let synced: AgentDefinition = serde_json::from_value(json!({"id": "a", "source": origin("c1")})).unwrap();
+    s.agents.create(&Caller::System, synced.clone(), &scope(Public)).await.unwrap();
+    assert_eq!(s.agents.update(&ann(), agent("a"), &UNSAID).await.unwrap().source, synced.source);
+}
+
+/// Its integration steps may be edited out; it still acts with its rights.
+#[tokio::test]
+async fn an_integrations_workflow_stays_one() {
+    let s = setup().await;
+    let own = WorkflowDefinition { integration: Some("github".into()), ..workflow("w", json!([])) };
+    s.workflows.create(&Caller::System, own, &UNSAID).await.unwrap();
+    let saved = s.workflows.update(&super_admin("sue"), workflow("w", json!([])), &UNSAID).await.unwrap();
+    assert_eq!(saved.integration.as_deref(), Some("github"));
+}
+
+/// The form of a team admin does not send the marks back; that is no change.
+#[tokio::test]
+async fn a_team_admin_may_share_a_synced_definition() {
+    let s = setup().await;
+    let source = json!({"repo_id": "r", "path": "a.yaml", "commit": "c"});
+    let stored = AgentDefinition { source: serde_json::from_value(source).unwrap(), ..agent("a") };
+    let red = ScopeRequest { visibility: Some(Team), team_id: Some("red".into()) };
+    s.agents.create(&Caller::System, stored, &red).await.unwrap();
+    let saved = s.agents.update(&lead(), agent("a"), &scope(Public)).await.unwrap();
+    assert!(saved.source.is_some() && saved.ownership.visibility == Public);
+}

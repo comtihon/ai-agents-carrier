@@ -59,16 +59,21 @@ impl Session {
     async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<Value>) -> Result<Value> {
         let failed = |why: String| Error::Upstream(format!("bigquery operation '{}' failed: {why}", self.operation));
         let tokens = self.credentials.google().own.as_ref().ok_or_else(|| {
-            Error::Unavailable("bigquery data sources need Google credentials on this backend; none are configured".into())
+            Error::Unavailable(
+                "bigquery data sources need Google credentials on this backend; none are configured".into(),
+            )
         })?;
         let token = tokens.token(&[CLOUD_PLATFORM]).await?;
         let url = format!("{}/projects/{}/{path}", self.endpoint, self.project);
-        let mut request = self.client.request(method, &url).bearer_auth(token).query(query).timeout(Duration::from_secs(60));
+        let mut request =
+            self.client.request(method, &url).bearer_auth(token).query(query).timeout(Duration::from_secs(60));
         if let Some(body) = body {
             request = request.json(&body);
         }
         let response = self.client.send(request).await.map_err(|e| match e {
-            Error::Unavailable(why) => Error::Unavailable(format!("bigquery operation '{}' failed: {why}", self.operation)),
+            Error::Unavailable(why) => {
+                Error::Unavailable(format!("bigquery operation '{}' failed: {why}", self.operation))
+            }
             other => other,
         })?;
         let status = response.status();
@@ -170,7 +175,8 @@ impl BigQuery {
                 statement.unwrap_or("unknown")
             )));
         }
-        let scan = plan.pointer("/statistics/query/totalBytesProcessed").or(plan.pointer("/statistics/totalBytesProcessed"));
+        let scan =
+            plan.pointer("/statistics/query/totalBytesProcessed").or(plan.pointer("/statistics/totalBytesProcessed"));
         match integer(scan) {
             Some(bytes) if bytes > max_bytes => {
                 let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);

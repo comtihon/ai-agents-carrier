@@ -13,9 +13,8 @@ pub(super) struct GraphQl;
 impl Protocol for GraphQl {
     fn build(&self, client: &HttpClient, call: &Call, arguments: Arguments) -> Result<RequestBuilder> {
         let query = call.scope.render_text(call.op.query.as_deref().unwrap_or_default());
-        let mut variables: carrier_core::Object = call.op.variables.iter().flatten()
-            .map(|(name, value)| (name.clone(), call.scope.render(value)))
-            .collect();
+        let mut variables: carrier_core::Object =
+            call.op.variables.iter().flatten().map(|(name, value)| (name.clone(), call.scope.render(value))).collect();
         for (path, value) in arguments.page {
             set_path(&mut variables, &path, value);
         }

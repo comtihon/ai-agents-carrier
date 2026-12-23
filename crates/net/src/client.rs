@@ -11,6 +11,7 @@ use reqwest::redirect;
 use url::Url;
 
 use crate::egress::EgressPolicy;
+use crate::proxy::ProxyRules;
 
 /// Transport settings of an [`HttpClient`]; per-request timeouts go on the
 /// `RequestBuilder`.
@@ -71,13 +72,29 @@ impl HttpClient {
     /// A client without the egress policy, for endpoints named by the
     /// deployment's configuration (identity provider, Kubernetes API, Google
     /// metadata server). Never use it for a URL that comes from a definition.
+    ///
+    /// Public hosts are reached through the proxy the environment names
+    /// (`HTTPS_PROXY` and so on). Metadata servers and anything inside the
+    /// cluster or a private network never are.
     pub fn trusted(options: HttpOptions) -> Result<Self> {
+        Self::trusted_through(ProxyRules::from_lookup(|name| std::env::var(name).ok())?, options)
+    }
+
+    fn trusted_through(proxies: ProxyRules, options: HttpOptions) -> Result<Self> {
         let redirects = match options.max_redirects {
             // `limited(0)` would turn a redirect into an error.
             0 => redirect::Policy::none(),
             max => redirect::Policy::limited(max),
         };
-        Ok(Self { inner: build(&options, |b| b.redirect(redirects))?, guard: None })
+        let inner = build(&options, |b| {
+            // Also keeps reqwest from reading the environment itself.
+            let direct = b.redirect(redirects).no_proxy();
+            if proxies.is_empty() {
+                return direct;
+            }
+            direct.proxy(reqwest::Proxy::custom(move |target| proxies.proxy_for(target)))
+        })?;
+        Ok(Self { inner, guard: None })
     }
 
     pub(crate) fn guarded(policy: EgressPolicy, options: HttpOptions, lookup: Arc<dyn Lookup>) -> Result<Self> {
@@ -379,6 +396,30 @@ mod tests {
         let (port, _) = server("HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n").await;
         let trusted = HttpClient::trusted(HttpOptions::default()).unwrap();
         assert_eq!(get(&trusted, &format!("http://127.0.0.1:{port}/")).await.unwrap().status(), 302);
+    }
+
+    #[tokio::test]
+    async fn only_public_hosts_are_reached_through_the_proxy() {
+        let (port, proxied) = server(OK).await;
+        let (internal, direct) = server(
+            "HTTP/1.1 302 Found\r\nLocation: http://idp.example/2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let rules =
+            ProxyRules::from_lookup(|name| (name == "HTTP_PROXY").then(|| format!("http://u:p@127.0.0.1:{port}")));
+        let options = HttpOptions { max_redirects: 1, ..HttpOptions::default() };
+        let c = HttpClient::trusted_through(rules.unwrap(), options).unwrap();
+
+        get(&c, "http://idp.example/1").await.unwrap();
+        let head = proxied.lock().unwrap()[0].clone();
+        assert!(head.starts_with("GET http://idp.example/1 "), "{head}");
+        assert!(head.to_lowercase().contains("proxy-authorization: basic dtpw"), "{head}");
+
+        // Decided anew for the target of a redirect.
+        get(&c, &format!("http://127.0.0.1:{internal}/token")).await.unwrap();
+        let head = direct.lock().unwrap()[0].clone();
+        assert!(head.starts_with("GET /token ") && !head.to_lowercase().contains("proxy-auth"), "{head}");
+        assert_eq!(proxied.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -1,4 +1,7 @@
-use carrier_core::model::{Caller, Document};
+use std::sync::{Mutex, PoisonError};
+
+use carrier_auth::access::ScopeRequest;
+use carrier_core::model::Caller;
 use carrier_core::{Error, Result};
 
 use super::{DataSourceService, UpdateSource};
@@ -40,16 +43,25 @@ impl DataSourceService {
 
     /// Add operations, leaving those whose names are taken as they are.
     pub async fn extend(&self, caller: &Caller, id: &str, operations: Vec<OperationDefinition>) -> Result<Extended> {
-        let source = self.scoped.get(caller, id).await?;
-        let (taken, fresh): (Vec<_>, Vec<_>) =
-            operations.into_iter().partition(|op| source.operation(&op.name).is_some());
-        let names = |ops: &[OperationDefinition]| ops.iter().map(|op| op.name.clone()).collect();
-        let done = Extended { added: names(&fresh), skipped: names(&taken) };
-        if !fresh.is_empty() {
-            let operations = source.operations.iter().cloned().chain(fresh).collect();
-            let change = UpdateSource { operations: Some(operations), ..UpdateSource::default() };
-            self.update(caller, source.id(), change).await?;
+        let split = |source: &DataSourceDefinition| {
+            let (taken, fresh): (Vec<_>, Vec<_>) =
+                operations.iter().cloned().partition(|op| source.operation(&op.name).is_some());
+            let names = |ops: &[OperationDefinition]| ops.iter().map(|op| op.name.clone()).collect();
+            (Extended { added: names(&fresh), skipped: names(&taken) }, fresh)
+        };
+        let (done, fresh) = split(&self.scoped.get(caller, id).await?);
+        if fresh.is_empty() {
+            return Ok(done);
         }
-        Ok(done)
+        // Decided again on the version that is replaced.
+        let done = Mutex::new(done);
+        let body = |source: &DataSourceDefinition| {
+            let (now, fresh) = split(source);
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = now;
+            let operations = source.operations.iter().cloned().chain(fresh).collect();
+            UpdateSource { operations: Some(operations), ..UpdateSource::default() }
+        };
+        self.change(caller, id, &ScopeRequest::default(), body).await?;
+        Ok(done.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 }

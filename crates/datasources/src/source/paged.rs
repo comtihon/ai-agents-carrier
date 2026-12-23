@@ -6,11 +6,12 @@ use futures::{stream, StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use carrier_core::{json, Error, Result, Value};
+use carrier_net::binding::same_origin;
 use carrier_net::HttpClient;
 
 use super::{user_agent, Call, Cut, Fetched, SourceAdapter};
 use crate::credentials::{stored_auth, Credentials};
-use crate::model::DataSourceDefinition;
+use crate::model::{DataSourceAuth, DataSourceDefinition};
 use crate::paginate::{pager, Pager};
 use crate::response::{check_schema, read, RequestError};
 use crate::template::search;
@@ -59,6 +60,25 @@ fn headers(source: &DataSourceDefinition, credential: Option<(String, String)>) 
     Ok(headers)
 }
 
+/// Refuse a request that carries a credential to another server than the one
+/// `base_url` names, which is where the credential was checked against. An
+/// address like `https:` names none, but does with a path behind it.
+fn on_server(source: &DataSourceDefinition, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    let (client, request) = request.build_split();
+    let request = request.map_err(|error| {
+        // The cause; the error itself would quote the URL.
+        let why = std::error::Error::source(&error).map_or_else(|| "malformed".to_owned(), ToString::to_string);
+        Error::Invalid(format!("data source '{}': the request cannot be built: {why}", source.id))
+    })?;
+    if source.auth == DataSourceAuth::None || same_origin(&source.base_url, request.url().as_str()) {
+        return Ok(reqwest::RequestBuilder::from_parts(client, request));
+    }
+    Err(Error::Forbidden(format!(
+        "data source '{}' does not send its credential: the request goes to another server than its base_url names",
+        source.id
+    )))
+}
+
 impl<P: Protocol> Shared<P> {
     async fn once(&self, call: &Call, page: &[(String, Value)]) -> Result<Value, RequestError> {
         let source = &call.source;
@@ -66,6 +86,7 @@ impl<P: Protocol> Shared<P> {
         let arguments = Arguments { page: page.to_vec(), credential: attached.query };
         let timeout = Duration::try_from_secs_f64(source.timeout_seconds).unwrap_or(Duration::from_secs(30));
         let request = self.protocol.build(&self.client, call, arguments)?;
+        let request = on_server(source, request)?;
         let request = request.headers(headers(source, attached.header)?).timeout(timeout);
         let response = self.client.send(request).await.map_err(|error| match error {
             Error::Unavailable(why) => {

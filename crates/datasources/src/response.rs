@@ -205,15 +205,26 @@ mod tests {
         assert_eq!(check(json!({"id": 1, "tags": null})), Ok(()));
         assert_eq!(check(json!([])).unwrap_err(), "Operation 'get' response is list, expected object");
         assert_eq!(check(json!({})).unwrap_err(), "Operation 'get' response is missing required key 'id'");
-        assert_eq!(check(json!({"id": 1.5})).unwrap_err(), "Operation 'get' response key 'id' is float, expected integer");
-        assert_eq!(check(json!({"id": 1, "tags": "a"})).unwrap_err(), "Operation 'get' response key 'tags' is str, expected array");
+        assert_eq!(
+            check(json!({"id": 1.5})).unwrap_err(),
+            "Operation 'get' response key 'id' is float, expected integer"
+        );
+        assert_eq!(
+            check(json!({"id": 1, "tags": "a"})).unwrap_err(),
+            "Operation 'get' response key 'tags' is str, expected array"
+        );
     }
 
     #[test]
     fn tells_binary_from_loosely_labelled_json() {
         for (media_type, expected) in [
-            ("", false), ("text/plain", false), ("application/json", false), ("application/graphql-response+json", false),
-            ("image/png", true), ("application/pdf", true), ("application/octet-stream", true),
+            ("", false),
+            ("text/plain", false),
+            ("application/json", false),
+            ("application/graphql-response+json", false),
+            ("image/png", true),
+            ("application/pdf", true),
+            ("application/octet-stream", true),
         ] {
             assert_eq!(is_binary(media_type), expected, "{media_type}");
         }

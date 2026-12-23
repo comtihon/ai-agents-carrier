@@ -59,9 +59,7 @@ pub fn validate_binding(binding: &SheetBinding) -> Result<()> {
         return refuse("document.file_id is required");
     }
     if binding.document.sheet.is_empty() {
-        return refuse(
-            "document.sheet (the tab title) is required — it is how the Sheets values API addresses a tab",
-        );
+        return refuse("document.sheet (the tab title) is required — it is how the Sheets values API addresses a tab");
     }
     validate_headers(binding)?;
     validate_compute(binding)?;
@@ -166,7 +164,9 @@ fn validate_filter(group: &FilterGroup) -> Result<()> {
         match clause {
             Clause::Group(nested) => validate_filter(nested)?,
             Clause::One(one) => {
-                if one.op == FilterOp::In && matches!(&one.value, TaggedValue::Literal(v) if !matches!(v, Value::Array(_))) {
+                if one.op == FilterOp::In
+                    && matches!(&one.value, TaggedValue::Literal(v) if !matches!(v, Value::Array(_)))
+                {
                     return refuse(format!(
                         "filter on '{}' uses 'in', so its literal value must be a list",
                         one.column
@@ -185,9 +185,7 @@ fn validate_write(write: &WriteSpec) -> Result<()> {
             return refuse("write.cells is required for mode 'set_cells'");
         }
         if !write.columns.is_empty() {
-            return refuse(
-                "write.columns does not apply to mode 'set_cells' — name the ranges in write.cells instead",
-            );
+            return refuse("write.columns does not apply to mode 'set_cells' — name the ranges in write.cells instead");
         }
     } else {
         if write.columns.is_empty() {
@@ -214,9 +212,7 @@ fn validate_write(write: &WriteSpec) -> Result<()> {
             ));
         }
     } else if !is_blank(write.key_column.as_ref()) || write.key_value.is_some() {
-        return refuse(format!(
-            "write.key_column / write.key_value only apply to mode 'update_by_key', not '{mode}'"
-        ));
+        return refuse(format!("write.key_column / write.key_value only apply to mode 'update_by_key', not '{mode}'"));
     }
     if write.allow_formulas && write.value_input_option != InputOption::UserEntered {
         return refuse(

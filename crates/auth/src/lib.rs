@@ -26,6 +26,8 @@ pub mod teams;
 pub mod visibility;
 
 #[cfg(test)]
+mod send_check;
+#[cfg(test)]
 mod testing;
 
 pub use authenticate::{bearer, secrets_match, Authenticator};

@@ -14,35 +14,28 @@ pub fn url_host(url: &str) -> String {
     host.map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned()).unwrap_or_default()
 }
 
-/// The stored version of a definition that holds a secret.
-#[derive(Debug, Clone, Copy)]
-pub struct StoredBinding<'a> {
-    /// Whether the secret being saved is the stored one.
-    pub same_secret: bool,
-    pub bound_host: Option<&'a str>,
-    pub base_url: &'a str,
+/// Whether both URLs lead to the same server: scheme, host and port. Never
+/// true for one that names no host.
+///
+/// This is the limit within which a stored secret may move. The path is no
+/// part of it: every operation of a definition chooses its own.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| Url::parse(url.trim()).ok().filter(Url::has_host).map(|u| u.origin());
+    origin(a).is_some_and(|a| a.is_tuple() && Some(a) == origin(b))
 }
 
-/// The host a secret is bound to when it is saved: an unchanged secret keeps
-/// its binding even if `base_url` moved, a new one binds to the new address.
-pub fn bound_host_on_save(base_url: &str, stored: Option<StoredBinding<'_>>) -> String {
-    match stored {
-        Some(s) if s.same_secret => match s.bound_host {
-            Some(host) if !host.is_empty() => host.to_owned(),
-            _ => url_host(s.base_url),
-        },
-        _ => url_host(base_url),
-    }
-}
-
-/// Refuse to send a stored secret to a host other than its binding. No
-/// binding means it was never saved: the caller typed the secret themselves.
+/// Refuse to send a stored secret to a host other than its binding.
+///
+/// `None`: it was never saved, the caller typed it for this URL. An empty
+/// binding is that of an address without a host; it allows nothing, because
+/// the next edit could turn it into any address.
 pub fn check_secret_target(bound_host: Option<&str>, url: &str) -> Result<()> {
-    let Some(bound) = bound_host.filter(|b| !b.is_empty()) else { return Ok(()) };
+    let Some(bound) = bound_host else { return Ok(()) };
     let host = url_host(url);
-    if host == bound.to_lowercase() {
+    if !host.is_empty() && host == bound.to_lowercase() {
         return Ok(());
     }
+    let bound = if bound.is_empty() { "an address without a host" } else { bound };
     let target = if host.is_empty() { "an unparsable URL" } else { &host };
     Err(Error::Forbidden(format!(
         "this data source's credential was entered for {bound}; it is not sent to {target}. Enter the credential \
@@ -56,23 +49,36 @@ mod tests {
 
     #[test]
     fn a_stored_secret_stays_on_its_host() {
-        let bound = bound_host_on_save("https://API.lexoffice.io/v1", None);
+        let bound = url_host("https://API.lexoffice.io/v1");
         assert_eq!(bound, "api.lexoffice.io");
-        let stored =
-            StoredBinding { same_secret: true, bound_host: Some(&bound), base_url: "https://api.lexoffice.io/v1" };
-        let moved = bound_host_on_save("https://attacker.example", Some(stored));
-        assert_eq!(moved, "api.lexoffice.io");
-        assert!(check_secret_target(Some(&moved), "https://attacker.example").is_err());
-        assert!(check_secret_target(Some(&moved), "not a url").is_err());
-
-        let fresh = bound_host_on_save("https://other.example", Some(StoredBinding { same_secret: false, ..stored }));
-        assert_eq!(fresh, "other.example");
-        assert!(check_secret_target(Some(&fresh), "https://other.example/x").is_ok());
+        for (bound, url, allowed) in [
+            (Some(bound.as_str()), "https://api.lexoffice.io/v2", true),
+            (Some("API.lexoffice.io"), "https://api.lexoffice.io", true),
+            (Some(&bound), "https://attacker.example", false),
+            (Some(&bound), "https://api.lexoffice.io.attacker.example", false),
+            (Some(&bound), "not a url", false),
+            (Some(""), "https://attacker.example", false),
+            (Some(""), "https:", false),
+            (None, "https://typed.example", true),
+        ] {
+            assert_eq!(check_secret_target(bound, url).is_ok(), allowed, "{bound:?} {url}");
+        }
     }
 
     #[test]
-    fn a_document_without_a_binding_binds_to_its_stored_host() {
-        let stored = StoredBinding { same_secret: true, bound_host: None, base_url: "https://api.hubapi.com" };
-        assert_eq!(bound_host_on_save("https://attacker.example", Some(stored)), "api.hubapi.com");
+    fn an_origin_is_scheme_host_and_port() {
+        for (a, b, same) in [
+            ("https://a.example/v1", "https://A.example:443/v2?x=1", true),
+            ("https://a.example", "http://a.example", false),
+            ("https://a.example", "https://a.example:8443", false),
+            ("https://a.example", "https://a.example@b.example", false),
+            ("https://a.example", "https://b.a.example", false),
+            ("https:", "https:/a.example", false),
+            ("https:", "https:", false),
+            ("", "", false),
+            ("data:x", "data:x", false),
+        ] {
+            assert_eq!(same_origin(a, b), same, "{a} {b}");
+        }
     }
 }

@@ -169,7 +169,11 @@ pub(crate) fn compile(binding: &SheetBinding) -> OperationDefinition {
         op.description = describe_write(binding, write);
         op.destructive = Some(true);
         let appends = write.mode == WriteMode::AppendRow;
-        op.path = Some(if appends { format!("{values}/{}:append", table_range(binding)) } else { format!("{values}:batchUpdate") });
+        op.path = Some(if appends {
+            format!("{values}/{}:append", table_range(binding))
+        } else {
+            format!("{values}:batchUpdate")
+        });
         if appends || write.on_missing == OnMissingWrite::Append {
             op.retries = Some(RetryPolicy { attempts: 1, ..RetryPolicy::default() });
         }
@@ -208,8 +212,11 @@ mod tests {
     #[test]
     fn state_paths_become_usable_param_names() {
         for (path, expected) in [
-            ("state.project.id", "project_id"), ("$.state.Owner Name", "owner_name"), ("$.a-b", "a_b"),
-            ("state.2026.total", "v_2026_total"), ("state.!!", "value"),
+            ("state.project.id", "project_id"),
+            ("$.state.Owner Name", "owner_name"),
+            ("$.a-b", "a_b"),
+            ("state.2026.total", "v_2026_total"),
+            ("state.!!", "value"),
         ] {
             assert_eq!(param_name(path), expected);
         }

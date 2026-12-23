@@ -22,7 +22,9 @@ pub struct SecretRefs {
 impl SecretRefs {
     /// Whether any reference stands in for a literal secret.
     pub fn is_set(&self) -> bool {
-        [&self.from_config, &self.secret_ref, &self.secret_enc].into_iter().any(|r| r.as_deref().is_some_and(|r| !r.is_empty()))
+        [&self.from_config, &self.secret_ref, &self.secret_enc]
+            .into_iter()
+            .any(|r| r.as_deref().is_some_and(|r| !r.is_empty()))
     }
 }
 
@@ -114,6 +116,17 @@ impl DataSourceAuth {
             Self::None | Self::ServiceIdentity { .. } | Self::Google { .. } => return None,
         };
         Some(SecretSlot { field, value, refs })
+    }
+
+    /// Whether `other` sends a secret the same way: same type, and the same
+    /// user, header or argument name.
+    pub fn sends_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Basic { username: a, .. }, Self::Basic { username: b, .. })
+            | (Self::Header { header_name: a, .. }, Self::Header { header_name: b, .. })
+            | (Self::Query { param_name: a, .. }, Self::Query { param_name: b, .. }) => a == b,
+            _ => self.kind() == other.kind(),
+        }
     }
 
     /// Mutable access to the secret value and its references.

@@ -22,8 +22,7 @@ pub(crate) struct Reference {
 impl Reference {
     /// Whether this is `{params.<name>}` or a path into that parameter.
     pub fn uses_param(&self, name: &str) -> bool {
-        self.head == PARAMS
-            && (self.path == name || self.path.split(['.', '[']).next().unwrap_or_default() == name)
+        self.head == PARAMS && (self.path == name || self.path.split(['.', '[']).next().unwrap_or_default() == name)
     }
 
     /// Last segment of the path, which names a fan-out element.
@@ -270,10 +269,13 @@ mod tests {
             "n": "{params.n}", "s": "n={params.n}!", "ids": " {params.ids} ", "deep": ["{params.o.a.b}"],
             "up": "{get_user.items[].id}", "gone": "{params.none}", "text": "<{params.none}>", "raw": "{ query { a } }",
         }));
-        assert_eq!(rendered, json!({
-            "n": 5, "s": "n=5!", "ids": [1, 2], "deep": ["x"], "up": [1, 2], "gone": null, "text": "<>",
-            "raw": "{ query { a } }",
-        }));
+        assert_eq!(
+            rendered,
+            json!({
+                "n": 5, "s": "n=5!", "ids": [1, 2], "deep": ["x"], "up": [1, 2], "gone": null, "text": "<>",
+                "raw": "{ query { a } }",
+            })
+        );
     }
 
     #[test]
@@ -281,7 +283,8 @@ mod tests {
         let op: OperationDefinition = serde_json::from_value(json!({
             "name": "x", "path": "/{params.owner}/{list_repos.items[].name}", "query": "query { a(id: {params.id}) }",
             "variables": {"{params.key}": [{"v": "{other.v}"}]}, "query_params": {"q": "{params.q.sub}"},
-        })).unwrap();
+        }))
+        .unwrap();
         let found: Vec<String> = references(&op).into_iter().map(|r| format!("{}|{}", r.head, r.path)).collect();
         // Keys of `variables` are not rendered, so only its values count.
         assert_eq!(found, ["list_repos|items[].name", "other|v", "params|id", "params|owner", "params|q.sub"]);

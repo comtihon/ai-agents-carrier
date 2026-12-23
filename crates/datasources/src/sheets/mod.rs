@@ -21,11 +21,11 @@ use carrier_core::{json, Error, Object, Result, Value};
 pub use self::build::{Action, Cell};
 pub(crate) use self::compile::{params_from_state, set_bindings};
 pub use self::google::{FileStatus, GoogleFiles, ResolvedFile};
-pub(crate) use self::grid::{to_records, project};
 pub use self::grid::header_fingerprint;
+pub(crate) use self::grid::{project, to_records};
 pub use self::library::{library, LibraryScript};
-pub use self::probe::{NamedRange, SheetProbe, SheetTab};
 pub(crate) use self::probe::probe;
+pub use self::probe::{NamedRange, SheetProbe, SheetTab};
 pub(crate) use self::read::read;
 pub use self::template::{google_sheets_operations, google_sheets_template};
 pub use self::write::PlanStatus;
@@ -56,7 +56,12 @@ struct Table {
 }
 
 /// Call one raw Sheets operation of `source`.
-async fn call(executor: &Executor, source: &Arc<DataSourceDefinition>, operation: &str, params: Value) -> Result<Value> {
+async fn call(
+    executor: &Executor,
+    source: &Arc<DataSourceDefinition>,
+    operation: &str,
+    params: Value,
+) -> Result<Value> {
     if source.operation(operation).is_none() {
         return Err(Error::Invalid(format!(
             "data source '{}' has no '{operation}' operation — a binding needs the Google Sheets operations on the same \
@@ -95,7 +100,11 @@ impl<'a> Session<'a> {
             }
         }
         if !missing.is_empty() {
-            return Err(Error::Invalid(format!("binding '{}' needs value(s) for {}", binding.name, missing.join(", "))));
+            return Err(Error::Invalid(format!(
+                "binding '{}' needs value(s) for {}",
+                binding.name,
+                missing.join(", ")
+            )));
         }
         Ok(Self { executor, source, binding, inputs, params })
     }

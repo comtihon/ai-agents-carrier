@@ -181,7 +181,11 @@ impl DataSourceDefinition {
 
     /// `name`, or the id of an unnamed source.
     pub fn display_name(&self) -> &str {
-        if self.name.is_empty() { &self.id } else { &self.name }
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
     }
 
     /// Byte ceiling of one result; `None` when switched off.

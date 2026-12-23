@@ -32,7 +32,8 @@ impl<'a> Plan<'a> {
         }
         let mut levels = Vec::new();
         while !upstream.is_empty() {
-            let ready: BTreeSet<&str> = upstream.iter().filter(|(_, up)| up.is_empty()).map(|(name, _)| *name).collect();
+            let ready: BTreeSet<&str> =
+                upstream.iter().filter(|(_, up)| up.is_empty()).map(|(name, _)| *name).collect();
             if ready.is_empty() {
                 let names: Vec<_> = upstream.into_keys().collect();
                 return Err(Error::Invalid(format!("Cyclic operation dependencies: {}", names.join(", "))));

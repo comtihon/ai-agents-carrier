@@ -139,8 +139,11 @@ pub(crate) async fn probe(
     };
     if matches!(status, 401 | 403) {
         result.url_status = UrlStatus::Unauthorized;
-        let rejected =
-            if anonymous { "Server requires authentication".into() } else { format!("Credentials rejected ({status})") };
+        let rejected = if anonymous {
+            "Server requires authentication".into()
+        } else {
+            format!("Credentials rejected ({status})")
+        };
         result.error = Some(auth_error.unwrap_or(rejected));
         return result;
     }
@@ -180,8 +183,7 @@ pub(crate) async fn fetch_schema(
             return Ok(found);
         }
     }
-    let response =
-        request.get(url).await.map_err(|e| Error::Invalid(format!("Could not fetch the schema: {e}")))?;
+    let response = request.get(url).await.map_err(|e| Error::Invalid(format!("Could not fetch the schema: {e}")))?;
     let status = response.status();
     if !status.is_success() {
         let why = if matches!(status.as_u16(), 401 | 403) { "authentication required" } else { "request failed" };

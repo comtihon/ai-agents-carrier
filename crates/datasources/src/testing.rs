@@ -19,8 +19,7 @@ use carrier_net::HttpClient;
 
 use crate::compute::ComputePolicy;
 use crate::credentials::{
-    CredentialPolicy, Credentials, GoogleAccess, SecretStorage, SecretVault, WorkspaceAccount,
-    WORKSPACE_SCOPES,
+    CredentialPolicy, Credentials, GoogleAccess, SecretStorage, SecretVault, WorkspaceAccount, WORKSPACE_SCOPES,
 };
 use crate::executor::Executor;
 use crate::model::DataSourceDefinition;
@@ -87,10 +86,7 @@ pub(crate) fn credentials(storage: SecretStorage) -> Credentials {
             scopes: WORKSPACE_SCOPES.map(str::to_owned).to_vec(),
         }),
     };
-    let policy = CredentialPolicy {
-        storage,
-        host_bindings: [bound("CRM_TOKEN"), bound("crm-ref")].into(),
-    };
+    let policy = CredentialPolicy { storage, host_bindings: [bound("CRM_TOKEN"), bound("crm-ref")].into() };
     Credentials::new(Arc::new(Identities), Arc::new(FakeVault), google, policy)
 }
 

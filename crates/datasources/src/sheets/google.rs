@@ -133,7 +133,9 @@ impl GoogleFiles {
         if let Some(other) = other {
             return Err((
                 FileStatus::WrongType,
-                format!("That link points at {other}, not a Google Sheet. Open the spreadsheet and copy its URL instead."),
+                format!(
+                    "That link points at {other}, not a Google Sheet. Open the spreadsheet and copy its URL instead."
+                ),
             ));
         }
 
@@ -160,7 +162,8 @@ impl GoogleFiles {
                 ),
             ));
         }
-        let body = response.text().await.map_err(|e| failed(Error::Upstream(e.without_url().to_string()).to_string()))?;
+        let body =
+            response.text().await.map_err(|e| failed(Error::Upstream(e.without_url().to_string()).to_string()))?;
         if status >= 400 {
             return Err(failed(format!("Drive API returned {status}: {}", clip(&body, 500))));
         }

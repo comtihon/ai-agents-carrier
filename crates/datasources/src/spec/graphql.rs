@@ -221,7 +221,8 @@ impl Schema {
 
     /// Fill in the kinds of the types fields refer to by name.
     fn link(&mut self) -> std::result::Result<(), String> {
-        let kinds: std::collections::HashMap<String, Kind> = self.types.iter().map(|t| (t.name.clone(), t.kind)).collect();
+        let kinds: std::collections::HashMap<String, Kind> =
+            self.types.iter().map(|t| (t.name.clone(), t.kind)).collect();
         let fields = self.types.iter_mut().flat_map(|t| &mut t.fields);
         for ty in fields.flat_map(|f| f.args.iter_mut().map(|a| &mut a.ty).chain([&mut f.ty])) {
             let mut inner = ty;
@@ -248,7 +249,11 @@ impl Schema {
     fn operation(&self, verb: &str, field: &Field, names: &mut Names) -> ImportedOperation {
         let join = |render: fn(&Argument) -> String| {
             let args: Vec<String> = field.args.iter().map(render).collect();
-            if args.is_empty() { String::new() } else { format!("({})", args.join(", ")) }
+            if args.is_empty() {
+                String::new()
+            } else {
+                format!("({})", args.join(", "))
+            }
         };
         let declared = join(|a| format!("${}: {}", a.name, a.ty.render()));
         let used = join(|a| format!("{0}: ${0}", a.name));
@@ -327,17 +332,20 @@ scalar Date
         assert!(looks_like_schema(SDL));
         let schema = Schema::parse(SDL).unwrap();
         let found = json!(schema.operations(10, true));
-        assert_eq!(found[0], json!({
-            "name": "projects", "method": "POST",
-            "query": "query projects($first: Int, $ids: [ID!]!, $filter: Filter) { projects(first: $first, ids: $ids, filter: $filter) { id name state extra } }",
-            "variables": {"first": "{params.first}", "ids": "{params.ids}", "filter": "{params.filter}"},
-            "params": json!([
-                ParamSpec { kind: ParamType::Number, required: false, ..ParamSpec::string("first".to_owned()) },
-                ParamSpec { kind: ParamType::Array, required: true, ..ParamSpec::string("ids".to_owned()) },
-                ParamSpec { kind: ParamType::Object, required: false, ..ParamSpec::string("filter".to_owned()) },
-            ]),
-            "response_schema": null, "mapping": null, "summary": "All projects",
-        }));
+        assert_eq!(
+            found[0],
+            json!({
+                "name": "projects", "method": "POST",
+                "query": "query projects($first: Int, $ids: [ID!]!, $filter: Filter) { projects(first: $first, ids: $ids, filter: $filter) { id name state extra } }",
+                "variables": {"first": "{params.first}", "ids": "{params.ids}", "filter": "{params.filter}"},
+                "params": json!([
+                    ParamSpec { kind: ParamType::Number, required: false, ..ParamSpec::string("first".to_owned()) },
+                    ParamSpec { kind: ParamType::Array, required: true, ..ParamSpec::string("ids".to_owned()) },
+                    ParamSpec { kind: ParamType::Object, required: false, ..ParamSpec::string("filter".to_owned()) },
+                ]),
+                "response_schema": null, "mapping": null, "summary": "All projects",
+            })
+        );
         assert_eq!(found[1]["query"], "query version { version }");
         assert_eq!(found[2]["query"], "mutation drop($id: ID!) { drop(id: $id) }");
         assert_eq!(found[3]["name"], "version_");

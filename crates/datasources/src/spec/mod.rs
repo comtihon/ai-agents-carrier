@@ -102,7 +102,8 @@ pub(crate) fn parse(raw: &[u8], source: &str, limit: usize) -> Result<Specificat
     if text.trim().is_empty() {
         return Err(invalid("Specification is empty"));
     }
-    let specification = |kind, base_url, operations| Specification { kind, source: source.to_owned(), base_url, operations };
+    let specification =
+        |kind, base_url, operations| Specification { kind, source: source.to_owned(), base_url, operations };
     let document = load(text).unwrap_or_default();
     let versioned = document.get("openapi").is_some() || document.get("swagger").is_some();
     if versioned && document.get("paths").is_some_and(Value::is_object) {
