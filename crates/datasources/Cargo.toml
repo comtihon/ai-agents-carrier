@@ -9,15 +9,33 @@ description = "Data source definitions and executor"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+carrier-auth.workspace = true
 carrier-core.workspace = true
+carrier-expr.workspace = true
+carrier-net.workspace = true
 chrono.workspace = true
 futures.workspace = true
+graphql-parser.workspace = true
+jmespath.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustpython-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
+serde_path_to_error.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["codec", "io", "rt"] }
 tracing.workspace = true
-carrier-net.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+carrier-store.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true
