@@ -10,14 +10,29 @@ description = "MongoDB, in-memory and blob implementations of the storage ports"
 [dependencies]
 async-trait.workspace = true
 carrier-core.workspace = true
+carrier-graph.workspace = true
+carrier-net.workspace = true
 chrono.workspace = true
 futures.workspace = true
+mongodb.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+# Checkpointed numbers must come back bit for bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_norway.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
-carrier-graph.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+mongodb.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true
