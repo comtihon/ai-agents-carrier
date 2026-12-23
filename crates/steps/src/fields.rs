@@ -23,24 +23,29 @@ pub fn keyword<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned + Defau
     }
 }
 
-/// A positive whole number; zero, negative and unreadable values mean "no limit".
-pub fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    let number = match Value::deserialize(d)? {
+/// A number, also one written as text.
+pub fn as_number(value: &Value) -> Option<f64> {
+    let number = match value {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     };
-    Ok(number.filter(|n| *n >= 1.0).map(|n| n as u64))
+    number.filter(|n| n.is_finite())
+}
+
+/// [`as_number`]; unreadable values mean "not set".
+pub fn number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(as_number(&Value::deserialize(d)?))
+}
+
+/// A positive whole number; zero, negative and unreadable values mean "no limit".
+pub fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(number(d)?.filter(|n| *n >= 1.0).map(|n| n as u64))
 }
 
 /// A positive number of seconds.
 pub fn seconds<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-    let number = match Value::deserialize(d)? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    };
-    Ok(number.filter(|n| n.is_finite() && *n > 0.0))
+    Ok(number(d)?.filter(|n| *n > 0.0))
 }
 
 /// Off unless switched on.

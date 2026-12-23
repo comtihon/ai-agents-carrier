@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use carrier_core::model::DataRef;
 use carrier_core::{json, Object, Value};
 
+use crate::compute::canonical;
 use crate::source::Call;
 use crate::template::references;
 use crate::text::plain;
@@ -31,7 +32,7 @@ pub(super) fn key(call: &Call) -> String {
             json!([params, bound])
         }
     };
-    json!([source.id, source.updated_at, op.name, inputs, call.limit]).to_string()
+    canonical(&json!([source.id, source.updated_at, op.name, inputs, call.limit]))
 }
 
 impl Cache {

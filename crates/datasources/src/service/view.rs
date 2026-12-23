@@ -54,7 +54,7 @@ fn redact(auth: &mut Object) {
     }
     for field in ["from_config", "secret_ref", "secret_enc", "bound_host"] {
         if auth.get(field).is_some_and(Value::is_null) {
-            auth.remove(field);
+            auth.shift_remove(field);
         }
     }
 }
@@ -90,7 +90,7 @@ impl DataSourceService {
         let fields = CallerFields::of(caller, source.standing(), teams);
         shown.extend(object(serde_json::to_value(fields).map_err(Error::internal)?)?);
         if !can_change_visibility(caller, source.standing()) {
-            shown.remove("grants");
+            shown.shift_remove("grants");
         }
         if let Some(access) = workflow_grant(source, workflow_id) {
             shown.insert("granted_to_workflow".into(), serde_json::to_value(access).map_err(Error::internal)?);

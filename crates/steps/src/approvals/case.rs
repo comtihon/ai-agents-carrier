@@ -229,10 +229,10 @@ impl ApprovalCase {
         let mut response = json!(self);
         if let Value::Object(fields) = &mut response {
             fields.insert("summary".into(), self.summary_line().into());
-            fields.remove("held");
+            fields.shift_remove("held");
             if summary {
                 for bulky in ["params", "targets", "affected_sample", "details"] {
-                    fields.remove(bulky);
+                    fields.shift_remove(bulky);
                 }
             }
         }

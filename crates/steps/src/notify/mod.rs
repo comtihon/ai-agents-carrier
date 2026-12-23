@@ -83,7 +83,7 @@ impl SuspensionNotifier {
     /// The state templates of a message see. The bot token is never in it.
     fn context(&self, at: Suspension<'_>) -> Object {
         let mut context = at.state.clone();
-        context.remove("slack_bot_token");
+        context.shift_remove("slack_bot_token");
         context.insert("run_id".into(), at.run_id.into());
         let channel = self.config.approvals_channel.clone().unwrap_or_default();
         context.entry("slack_approvals_channel").or_insert(channel.into());

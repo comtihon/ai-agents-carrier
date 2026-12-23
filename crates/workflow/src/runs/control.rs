@@ -239,5 +239,5 @@ fn begin_again(run: &mut Run) {
     run.pause = None;
     run.waiting_transition = None;
     run.recovery_attempts = 0;
-    run.state.remove("error");
+    run.state.shift_remove("error");
 }

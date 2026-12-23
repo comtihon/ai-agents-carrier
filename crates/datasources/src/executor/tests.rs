@@ -242,14 +242,18 @@ async fn the_cache_lives_as_long_as_its_time_and_its_stream() {
     assert_eq!(count().await, 1);
     assert_eq!(get("b").await.unwrap(), json!([{"q": "b"}]));
     assert_eq!(count().await, 2);
+    for q in [json!({"x": 1, "y": 2}), json!({"y": 2, "x": 1})] {
+        value(&bench, &source, "list", json!({ "q": q })).await.unwrap();
+        assert_eq!(count().await, 3, "the order of fields makes no other call");
+    }
     bench.streams.sweep();
     assert_eq!(get("a").await.unwrap(), json!([{"q": "a"}]));
-    assert_eq!(count().await, 3);
+    assert_eq!(count().await, 4);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
     get("a").await.unwrap();
-    assert_eq!(count().await, 4);
+    assert_eq!(count().await, 5);
 }
 
 #[tokio::test]

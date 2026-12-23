@@ -27,7 +27,6 @@ serde_json.workspace = true
 serde_norway.workspace = true
 serde_path_to_error.workspace = true
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["codec", "io", "rt"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -35,6 +34,7 @@ uuid.workspace = true
 [dev-dependencies]
 carrier-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
 wiremock.workspace = true
 
 [lints]

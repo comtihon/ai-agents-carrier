@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::interrupt::{Decision, Resume};
-use carrier_core::model::{RunStatus, WorkflowDefinition};
+use carrier_core::model::{Caller, RunStatus, Subject, WorkflowDefinition};
 use carrier_core::ports::{KeyValueStore, MaintenanceJob, OperationInfo, Repository, RunResumer};
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_datasources::service::{ApprovalRequest, Approvals, Verdict};
+use carrier_datasources::DestructivePlan;
 use carrier_graph::{NodeContext, NodeOutcome};
 use carrier_store::MemoryStore;
 use chrono::{TimeDelta, Utc};
@@ -435,4 +437,56 @@ fn stored_cases_of_every_age_are_read() {
     {
         assert_eq!(DecisionSource::named(name), expected);
     }
+}
+
+fn tool_call(run_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        source_id: "crm".into(),
+        operation: "delete".into(),
+        info: OperationInfo { method: "DELETE".into(), source_name: "CRM".into(), ..OperationInfo::default() },
+        params: object(json!({"id": 7})),
+        plan: DestructivePlan {
+            affected_rows: 2,
+            targets: vec!["DELETE https://crm/7".into()],
+            sample: vec![json!("7")],
+            change_kind: carrier_datasources::ChangeKind::Write,
+            details: Object::new(),
+            rows_label: "row 7".into(),
+        },
+        workflow_id: "wf".into(),
+        run_id: run_id.into(),
+        agent_id: "agent".into(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_waits_for_the_answer() {
+    let f = fixture([]).await;
+    let by = Reviewer { name: "Ann".into(), ..Reviewer::default() };
+    for (approved, status) in [(true, "approved"), (false, "rejected")] {
+        let answer = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let case = f.cases.find(object(json!({"status": "pending"}))).await.unwrap().remove(0);
+            assert_eq!((case.surface, case.change_kind, case.affected_rows), (Surface::Mcp, ChangeKind::Write, 2));
+            assert_eq!((case.agent_id.as_str(), case.endpoint.as_str()), ("agent", "DELETE https://crm/7"));
+            f.service.decide(&case.id, approved, &by, "because").await.unwrap().unwrap().id
+        };
+        let approvals: &dyn Approvals = &*f.service;
+        let (verdict, case_id) = tokio::join!(approvals.ask(tool_call("run-1")), answer);
+        let expected = Verdict { case_id, approved, status: status.into(), reason: "because".into() };
+        assert_eq!(verdict.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_try_run_names_who_confirmed() {
+    let f = fixture([]).await;
+    let (id, email) = ("u1".to_owned(), Some("ann@example.com".to_owned()));
+    let subject = Subject { id, name: None, email, is_super_admin: false, team: None, roles: Default::default() };
+    let approvals: &dyn Approvals = &*f.service;
+    let caller = Caller::User { subject, permissions: Default::default() };
+    approvals.record_confirmed(tool_call("run-1"), &caller).await.unwrap();
+    let case = f.only_case().await;
+    assert_eq!((case.surface, case.status), (Surface::TryRun, CaseStatus::Approved));
+    assert_eq!((case.decided_by_id.as_str(), case.decided_by_name.as_str()), ("u1", "ann@example.com"));
 }

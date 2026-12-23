@@ -299,15 +299,26 @@ fn trigger_settings_are_lenient_about_empty_fields() {
     let cron = |fields| CronConfig::of(&step(&CRON, fields));
     let config = cron(json!({"schedule": "", "timezone": null, "misfire_grace_s": "30", "misfire": "catch_up_once"}));
     let config = config.unwrap();
-    assert_eq!((config.schedule.clone(), config.misfire, config.max_pending), (None, Misfire::CatchUpOnce, 1));
-    assert_eq!(config.misfire_grace_s, Some(30.0));
+    assert!(config.timing.is_none());
+    assert_eq!((config.misfire, config.max_pending), (Misfire::CatchUpOnce, 1));
+    assert_eq!(config.misfire_grace, Some(chrono::TimeDelta::seconds(30)));
+    assert_eq!(cron(json!({"max_pending": "0", "misfire_grace_s": 0})).unwrap().max_pending, 0);
     let now = "2026-12-01T10:00:00Z".parse().unwrap();
     assert_eq!(config.request("wf", now), "Scheduled run of wf");
     assert_eq!(
         cron(json!({"request_template": "Report {date} {x}"})).unwrap().request("wf", now),
         "Report 2026-12-01 {x}"
     );
-    assert!(cron(json!({"misfire": "always"})).is_err());
+    for bad in [
+        json!({"misfire": "always"}),
+        json!({"schedule": "often"}),
+        json!({"schedule": "61 * * * *"}),
+        json!({"every": "0.2s"}),
+        json!({"schedule": "0 9 * * *", "every": "5m"}),
+    ] {
+        assert!(cron(bad.clone()).is_err(), "{bad}");
+    }
+    assert_eq!(cron(json!({"every": "5m"})).unwrap().timing.unwrap().to_string(), "every 300s");
 
     let http = HttpTriggerConfig::of(&step(&HTTP, json!({"auth_mode": "Bearer", "signature_header": ""}))).unwrap();
     assert_eq!((http.auth_mode, http.signature_header()), (HttpAuthMode::Bearer, "X-Webhook-Signature"));

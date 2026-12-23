@@ -20,16 +20,18 @@ tracing.workspace = true
 carrier-expr.workspace = true
 carrier-graph.workspace = true
 carrier-net.workspace = true
-chrono-tz.workspace = true
-croner.workspace = true
+carrier-steps.workspace = true
 ring.workspace = true
 serde_norway.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+carrier-datasources.workspace = true
 carrier-store.workspace = true
+mongodb.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

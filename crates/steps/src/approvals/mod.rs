@@ -6,6 +6,7 @@ mod announce;
 mod case;
 mod desk;
 mod service;
+mod tool_calls;
 
 #[cfg(test)]
 mod tests;

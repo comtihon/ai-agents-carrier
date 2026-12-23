@@ -76,7 +76,7 @@ impl WorkflowFiles {
         if let Some(fields) = fields.as_object_mut() {
             // The file's own times count; `readonly` is this store's setting.
             for name in ["created_at", "updated_at"] {
-                fields.remove(name);
+                fields.shift_remove(name);
             }
             fields.retain(|_, value| !value.is_null());
         }
@@ -230,6 +230,9 @@ mod tests {
         files.insert(&original).await.unwrap();
         let read = files.get("w").await.unwrap().unwrap();
         let times = (read.created_at, read.updated_at);
+        let text = std::fs::read_to_string(directory.path().join("w.yaml")).unwrap();
+        let places = ["\nname:", "\nsteps:", "\non_finish:"].map(|field| text.find(field).unwrap());
+        assert!(text.starts_with("id:") && places.is_sorted(), "fields keep their order for version control: {text}");
         assert_eq!(read, WorkflowDefinition { created_at: times.0, updated_at: times.1, ..original.clone() });
         assert!(matches!(files.insert(&original).await, Err(Error::Conflict(_))));
 

@@ -97,7 +97,7 @@ fn answer(value: Value) -> ToolAnswer {
     let (mime_type, data_base64) = (mime_type.to_owned(), data.to_owned());
     let mut metadata = value;
     if let Some(fields) = metadata.as_object_mut() {
-        fields.remove("data_base64");
+        fields.shift_remove("data_base64");
     }
     if mime_type.starts_with("image/") {
         return ToolAnswer::Image { metadata, mime_type, data_base64 };

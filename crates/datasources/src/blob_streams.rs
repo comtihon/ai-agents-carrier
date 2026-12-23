@@ -207,9 +207,10 @@ impl MaintenanceJob for StreamSweep {
 mod tests {
     use carrier_core::model::DataShape;
     use carrier_core::ports::SignedMethod;
+    use carrier_store::blob::DirectoryBlobStore;
     use carrier_store::memory::MemoryBlobStore;
-    use futures::TryStreamExt;
     use chrono::DateTime;
+    use futures::TryStreamExt;
 
     use super::*;
 
@@ -310,6 +311,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let sweep = StreamSweep::new(blobs, retention(Duration::ZERO, Duration::MAX));
         assert_eq!(sweep.run(Object::new()).await.unwrap(), json!({"deleted": 0}));
+    }
+
+    #[tokio::test]
+    async fn a_pin_file_of_carrier_1_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(DirectoryBlobStore::new(directory.path()));
+        let streams = BlobStreams::new(blobs.clone(), StreamRetention::default());
+        let kept = streams.write(origin(None), records(vec![json!(1)])).await.unwrap();
+        let swept = streams.write(origin(None), records(vec![json!(2)])).await.unwrap();
+        std::fs::write(directory.path().join(format!("{}.pin", kept.id)), "").unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sweep = StreamSweep::new(blobs, retention(Duration::ZERO, DAY));
+        assert_eq!(sweep.run(Object::new()).await.unwrap(), json!({"deleted": 1}));
+        assert_eq!(text(&streams, &kept).await, "1\n");
+        assert!(streams.read(&swept).await.is_err());
     }
 
     /// Signs whatever it is asked to, as object storage does.

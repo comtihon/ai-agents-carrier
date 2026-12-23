@@ -9,11 +9,21 @@ use serde::Serialize;
 use super::normalize::{check_ids, normalize_edges};
 use crate::compile::Compiler;
 use crate::on_finish;
-use crate::scheduler::{schedules_of, Schedule};
+use crate::scheduler::Schedule;
 
-/// Why a stored workflow cannot be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The workflow cannot be started.
+    Error,
+    /// It can, but does something else than under the version that stored it.
+    Notice,
+}
+
+/// What somebody should know about a stored workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
+    pub severity: Severity,
     pub workflow_id: String,
     /// `None` when it concerns the workflow as a whole.
     pub step_id: Option<String>,
@@ -41,7 +51,6 @@ impl Definitions {
         self.compiler.compile(workflow)?;
         on_finish::validate(self.compiler.registry(), workflow)?;
         on_finish::build(&self.compiler, workflow)?;
-        schedules_of(workflow)?;
         self.check_references(workflow).await?;
         self.capture_scripts(workflow).await;
         normalize_edges(&mut workflow.steps);
@@ -49,25 +58,33 @@ impl Definitions {
     }
 
     /// Everything that keeps stored workflows from being started, switched off
-    /// ones included. Run it before pointing this version at a database
-    /// another one wrote: conditions and settings are checked more strictly.
+    /// ones included, and what will behave differently. Run it before pointing
+    /// this version at a database carrier 1.x wrote: conditions and settings
+    /// are checked more strictly, and `cron` counts days in the standard way.
     pub async fn check_stored(&self, workflows: &dyn Repository<WorkflowDefinition>) -> Result<Vec<Problem>> {
         let mut problems = Vec::new();
         for workflow in workflows.list().await? {
             problems.extend(self.problems(&workflow).await);
+            // A schedule that is wrong is among the problems already.
+            for schedule in workflow.steps.iter().filter_map(|step| Schedule::of(&workflow.id, step).ok()?) {
+                problems.extend(schedule.config.moved_days().into_iter().map(|message| Problem {
+                    severity: Severity::Notice,
+                    workflow_id: workflow.id.clone(),
+                    step_id: Some(schedule.step_id.clone()),
+                    message,
+                }));
+            }
         }
         Ok(problems)
     }
 
-    /// All problems of one definition, not only the first.
+    /// Everything that keeps one definition from being started, not only the
+    /// first problem.
     pub async fn problems(&self, workflow: &WorkflowDefinition) -> Vec<Problem> {
         let mut found: Vec<(Option<String>, Error)> = Vec::new();
         found.extend(check_ids(&workflow.id, &mut workflow.steps.clone()).err().map(|e| (None, e)));
         let of_steps = self.compiler.step_problems(workflow).into_iter();
         found.extend(of_steps.chain(on_finish::step_problems(&self.compiler, workflow)).map(|(id, e)| (Some(id), e)));
-        for step in &workflow.steps {
-            found.extend(Schedule::of(&workflow.id, step).err().map(|e| (Some(step.id.clone()), e)));
-        }
         found.extend(on_finish::validate(self.compiler.registry(), workflow).err().map(|e| (None, e)));
         if found.is_empty() {
             found.extend(self.compiler.compile(workflow).err().map(|e| (None, e)));
@@ -82,7 +99,8 @@ impl Definitions {
         }
         let mut problems: Vec<Problem> = Vec::new();
         for (step_id, error) in found {
-            let problem = Problem { workflow_id: workflow.id.clone(), step_id, message: error.to_string() };
+            let (severity, workflow_id) = (Severity::Error, workflow.id.clone());
+            let problem = Problem { severity, workflow_id, step_id, message: error.to_string() };
             if !problems.iter().any(|p| p.message == problem.message && p.step_id == problem.step_id) {
                 problems.push(problem);
             }

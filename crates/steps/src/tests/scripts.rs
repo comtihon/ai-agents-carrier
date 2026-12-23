@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
-use carrier_core::model::Ownership;
-use carrier_core::ports::Repository;
+use carrier_core::model::{Owned, Ownership, ResourceKind};
+use carrier_core::ports::{InlineScript, Repository, ScriptCapture};
 use carrier_core::step::{BuildContext, StepType};
 use carrier_core::{json, Error};
+use carrier_datasources::service::ScriptShelf;
+use carrier_datasources::LibraryScript;
 use carrier_store::MemoryStore;
 
 use crate::scripts::{slugify, ScriptDefinition};
@@ -104,16 +106,61 @@ async fn inline_code_is_kept_in_the_library() {
     assert_eq!(kind.inline_script(&step(&kind, json!({}))), None);
 
     let library = library(&store);
+    let capture = async |name: &str, code: &str, owner: &Ownership| {
+        library.capture(InlineScript { key: "WF load", name, description: "Loads", code, owner }).await
+    };
     let owned = |id: &str| Ownership { owner_id: Some(id.into()), ..Ownership::default() };
-    library.capture("wf-load", "Load", "Loads", "output = 1", &owned("ann")).await.unwrap();
-    for code in ["output = 1", "output = 2"] {
-        let refused = library.capture("wf-load", "Load", "Loads", code, &owned("bob")).await;
+    assert_eq!(capture("Load", "output = 1", &owned("ann")).await.unwrap(), "wf-load");
+    for (code, owner) in [("output = 1", owned("bob")), ("output = 2", owned("bob")), ("x", Ownership::default())] {
+        let refused = capture("Load", code, &owner).await;
         assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
     }
     let created = library.find("wf-load").await.unwrap().unwrap();
-    library.capture("wf-load", "Load all", "Loads", "output = 3", &owned("ann")).await.unwrap();
+    assert_eq!(created.code, "output = 1");
+    capture("Load all", "output = 3", &owned("ann")).await.unwrap();
     let script = library.find("wf-load").await.unwrap().unwrap();
     assert_eq!((script.code.as_str(), script.name.as_str()), ("output = 3", "Load all"));
     assert_eq!((script.created_at, script.ownership), (created.created_at, owned("ann")));
     assert_eq!((slugify(" My Flow-Clean_up "), slugify("  ?? ")), ("my-flow-clean-up".into(), "script".into()));
+}
+
+#[tokio::test]
+async fn racing_captures_leave_one_owner() {
+    let library = library(&MemoryStore::new());
+    let owners = ["ann", "bob"].map(|id| Ownership { owner_id: Some(id.into()), ..Ownership::default() });
+    let [ann, bob] = [&owners[0], &owners[1]].map(|owner| {
+        library.capture(InlineScript { key: "k", name: "n", description: "", code: "output = 1", owner })
+    });
+    let (ann, bob) = tokio::join!(ann, bob);
+    assert!(ann.is_ok() != bob.is_ok(), "{ann:?} {bob:?}");
+    let winner = if ann.is_ok() { &owners[0] } else { &owners[1] };
+    assert_eq!(&library.find("k").await.unwrap().unwrap().ownership, winner);
+}
+
+#[tokio::test]
+async fn carrier_publishes_scripts_that_belong_to_nobody() {
+    let store = store_with("sheets-rows", "old").await;
+    let library = library(&store);
+    let script = |id, code: &str| LibraryScript { id, name: "Rows", description: "d", code: code.into() };
+    library.put(script("sheets-rows", "new")).await.unwrap();
+    let published = library.find("sheets-rows").await.unwrap().unwrap();
+    assert_eq!((published.code.as_str(), &published.ownership), ("new", &Ownership::default()));
+    library.put(script("sheets-rows", "new")).await.unwrap();
+    assert_eq!(library.find("sheets-rows").await.unwrap().unwrap(), published);
+
+    let owner = Ownership { owner_id: Some("ann".into()), ..Ownership::default() };
+    let taken = InlineScript { key: "taken", name: "n", description: "", code: "mine", owner: &owner };
+    library.capture(taken).await.unwrap();
+    assert!(matches!(library.put(script("taken", "x")).await, Err(Error::Forbidden(_))));
+}
+
+#[test]
+fn scripts_are_owned() {
+    let now = chrono::Utc::now();
+    let mut script = ScriptDefinition { name: "n".into(), ..ScriptDefinition::default() };
+    script.stamp(None, now);
+    let mut saved = script.clone();
+    saved.stamp(Some(&script), now + chrono::TimeDelta::hours(1));
+    assert_eq!((saved.created_at, saved.updated_at), (Some(now), Some(now + chrono::TimeDelta::hours(1))));
+    assert_eq!((saved.standing().kind, Owned::name(&saved)), (ResourceKind::Script, "n"));
 }

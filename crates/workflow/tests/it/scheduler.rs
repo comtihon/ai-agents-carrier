@@ -65,7 +65,7 @@ fn local_times_follow_daylight_saving() {
     for (cron, after, next) in cases {
         let schedule = schedule(cron.clone());
         assert_eq!(schedule.id(), "cron:csm:trigger");
-        assert_eq!(schedule.next_after(at(after)), Some(at(next)), "{cron}");
+        assert_eq!(schedule.timing.next_after(at(after)), Some(at(next)), "{cron}");
     }
     let request = schedule(json!({"request_template": "Report {date} {other}"})).request(at("2026-07-15T10:00:00Z"));
     assert_eq!(request, "Report 2026-07-15 {other}");

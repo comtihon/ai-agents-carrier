@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{Caller, Permission};
-use carrier_core::ports::{InlineScript, ScriptCapture};
+use carrier_core::ports::{InlineScript, Repository, ScriptCapture};
 use carrier_core::{json, Error, Result, Value};
-use carrier_workflow::definition::{declared_edges, graph_view, implicit_edges, normalize_edges};
+use carrier_workflow::definition::{declared_edges, graph_view, implicit_edges, normalize_edges, Severity};
 use carrier_workflow::Definitions;
 
 use crate::support::{steps, user, workflow, World};
@@ -171,4 +171,23 @@ async fn every_problem_of_every_stored_workflow_is_reported() {
     assert_eq!(found, [&bad[..], &[("twice", None)]].concat(), "{problems:?}");
     let old = problems.iter().find(|p| p.step_id.as_deref() == Some("old")).unwrap();
     assert!(old.message.contains("removed step type"));
+}
+
+#[tokio::test]
+async fn stored_schedules_that_moved_are_noticed() {
+    let world = World::new();
+    let cron = |id: &str, schedule: &str| json!({"id": id, "type": "cron", "schedule": schedule});
+    let days = [cron("week", "0 9 * * 1-5"), cron("names", "0 9 * * mon-fri"), cron("both", "0 9 1 * mon")];
+    let other = [json!({"id": "often", "type": "cron", "every": "5m"}), json!({"id": "w", "type": "work"})];
+    let steps = [&days[..], &other[..]].concat();
+    world.save(json!({"id": "wf", "steps": steps})).await;
+    let definitions = Definitions::new(world.compiler.clone(), None);
+    let workflows = world.store.repository::<carrier_core::model::WorkflowDefinition>();
+    let problems = definitions.check_stored(&workflows).await.unwrap();
+    let found: Vec<_> = problems.iter().map(|p| (p.severity, p.step_id.as_deref())).collect();
+    assert_eq!(found, [(Severity::Notice, Some("week")), (Severity::Notice, Some("both"))], "{problems:?}");
+    assert_eq!(serde_json::to_value(&problems[0]).unwrap()["severity"], "notice");
+    assert!(problems[0].message.contains("Tue,Wed,Thu,Fri,Sat"), "{problems:?}");
+    let workflow = workflows.get("wf").await.unwrap().unwrap();
+    assert!(definitions.problems(&workflow).await.is_empty());
 }

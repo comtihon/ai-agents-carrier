@@ -86,8 +86,8 @@ pub(crate) fn step_problems(compiler: &Compiler, workflow: &WorkflowDefinition) 
 /// The state the steps see: the run's final state plus how it ended.
 pub(crate) fn finish_state(run: &Run, failed_step: Option<&str>) -> Object {
     let mut state = run.state.clone();
-    state.remove("__step_error__");
-    state.remove("__failed_step__");
+    state.shift_remove("__step_error__");
+    state.shift_remove("__failed_step__");
     let error = state.get("error").filter(|e| !e.is_null()).map(carrier_expr::python_str).unwrap_or_default();
     state.insert("run_status".into(), json!(run.status));
     state.insert("run_error".into(), error.into());

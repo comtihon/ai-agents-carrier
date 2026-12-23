@@ -11,15 +11,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use carrier_core::model::{RunStatus, WorkflowDefinition};
-use carrier_core::ports::{KeyValueStore, LeaseStore, Repository, RunFilter, RunStarter, RunStore, StartRun};
+use carrier_core::model::WorkflowDefinition;
+use carrier_core::ports::{KeyValueStore, LeaseStore, Repository, RunStarter, RunStore, StartRun};
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_steps::triggers::Misfire;
 use chrono::{DateTime, SecondsFormat, SubsecRound, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::jitter;
-pub use spec::{schedules_of, Misfire, Schedule};
+use spec::schedule_id;
+pub use spec::{schedules_of, Schedule};
 
 /// Key-value namespace of [`Plan`]s, by schedule id.
 const PLANS: &str = "schedules";
@@ -29,8 +31,6 @@ const CLAIM_TTL: Duration = Duration::from_secs(120);
 const MAX_ATTEMPTS: u32 = 3;
 /// How often definitions changed on other replicas are looked for.
 const REFRESH_EVERY: TimeDelta = TimeDelta::seconds(30);
-/// Unfinished runs looked at for `max_pending`.
-const PENDING_LIMIT: u32 = 200;
 
 pub struct SchedulerDeps {
     pub workflows: Arc<dyn Repository<WorkflowDefinition>>,
@@ -118,7 +118,7 @@ impl Scheduler {
     /// Make a schedule due at once, e.g. because the system it polls called.
     /// Its later fires keep their times. False when there is no such schedule.
     pub async fn fire_soon(&self, workflow_id: &str, step_id: &str) -> Result<bool> {
-        let id = format!("cron:{workflow_id}:{step_id}");
+        let id = schedule_id(workflow_id, step_id);
         let Some(mut plan) = self.plan(&id).await? else { return Ok(false) };
         let now = Utc::now().trunc_subsecs(0);
         if plan.inflight.is_none() && plan.next_fire_at.is_none_or(|at| at > now) {
@@ -175,7 +175,7 @@ impl Scheduler {
         for (id, (schedule, due)) in &mut schedules {
             *due = match self.plan(id).await? {
                 Some(plan) if plan.inflight.is_some() => Some(now),
-                Some(plan) if plan.fingerprint == schedule.fingerprint => plan.next_fire_at,
+                Some(plan) if plan.fingerprint == schedule.timing.to_string() => plan.next_fire_at,
                 previous => self.plan_anew(id, schedule, previous, now).await?,
             };
         }
@@ -191,9 +191,9 @@ impl Scheduler {
         previous: Option<Plan>,
         now: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>> {
-        let next_fire_at = schedule.next_after(now);
+        let next_fire_at = schedule.timing.next_after(now);
         let (last_fire_at, last_result) = previous.map(|p| (p.last_fire_at, p.last_result)).unwrap_or_default();
-        let fingerprint = schedule.fingerprint.clone();
+        let fingerprint = schedule.timing.to_string();
         self.store(id, &Plan { fingerprint, next_fire_at, inflight: None, last_fire_at, last_result }).await?;
         Ok(next_fire_at)
     }
@@ -226,7 +226,7 @@ impl Scheduler {
             self.set_due(id, None);
             return Ok(None);
         };
-        if plan.inflight.is_none() && plan.fingerprint != schedule.fingerprint {
+        if plan.inflight.is_none() && plan.fingerprint != schedule.timing.to_string() {
             let due = self.plan_anew(id, schedule, Some(plan), now).await?;
             self.set_due(id, due);
             return Ok(None);
@@ -270,11 +270,11 @@ impl Scheduler {
             return None;
         }
         let planned = plan.next_fire_at.filter(|at| *at <= now)?;
-        let (fire_at, next) = schedule.coalesce(planned, now);
+        let (fire_at, next) = schedule.timing.coalesce(planned, now);
         plan.next_fire_at = next;
         let default_grace = TimeDelta::from_std(self.config.misfire_grace).unwrap_or(TimeDelta::MAX);
-        let grace = schedule.misfire_grace.unwrap_or(default_grace);
-        if now - fire_at > grace && schedule.misfire == Misfire::Skip {
+        let grace = schedule.config.misfire_grace.unwrap_or(default_grace);
+        if now - fire_at > grace && schedule.config.misfire == Misfire::Skip {
             tracing::warn!(schedule = %id, %fire_at, "missed a fire (misfire=skip)");
             plan.last_result = Some("skipped: misfire".into());
             return None;
@@ -296,9 +296,10 @@ impl Scheduler {
         now: DateTime<Utc>,
     ) -> Result<std::result::Result<String, String>> {
         let id = schedule.id();
-        if schedule.max_pending > 0 {
-            let pending = self.unfinished(schedule, &format!("{id}:")).await?;
-            if pending >= schedule.max_pending as usize {
+        let max_pending = u64::from(schedule.config.max_pending);
+        if max_pending > 0 {
+            let pending = self.deps.runs.count_active_triggered(&schedule.workflow_id, &format!("{id}:")).await?;
+            if pending >= max_pending {
                 return Ok(Err(format!("{pending} earlier run(s) still running or waiting")));
             }
         }
@@ -319,17 +320,5 @@ impl Scheduler {
             Err(Error::Conflict(reason)) => Ok(Err(reason)),
             Err(error) => Err(error),
         }
-    }
-
-    async fn unfinished(&self, schedule: &Schedule, key_prefix: &str) -> Result<usize> {
-        let filter = RunFilter {
-            workflow_ids: Some(vec![schedule.workflow_id.clone()]),
-            statuses: RunStatus::INCOMPLETE.to_vec(),
-            limit: PENDING_LIMIT,
-            ..RunFilter::default()
-        };
-        let (runs, _) = self.deps.runs.list(&filter).await?;
-        let of_this_step = |key: &String| key.starts_with(key_prefix);
-        Ok(runs.iter().filter(|r| r.trigger_message_id.as_ref().is_some_and(of_this_step)).count())
     }
 }

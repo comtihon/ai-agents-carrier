@@ -1,10 +1,16 @@
 use std::sync::Arc;
 
-use carrier_core::model::{Document, Ownership};
-use carrier_core::ports::Repository;
-use carrier_core::{Error, Result};
+use async_trait::async_trait;
+use carrier_core::model::{Document, Owned, Ownership, ResourceKind};
+use carrier_core::ports::{InlineScript, Repository, ScriptCapture};
+use carrier_core::{json, Error, Result};
+use carrier_datasources::service::ScriptShelf;
+use carrier_datasources::LibraryScript;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Saves of one script that may get in each other's way before giving up.
+const SAVE_ATTEMPTS: usize = 4;
 
 /// A Python script `python` steps refer to by `script_id`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -27,6 +33,27 @@ impl Document for ScriptDefinition {
 
     fn id(&self) -> &str {
         &self.id
+    }
+}
+
+impl Owned for ScriptDefinition {
+    const RESOURCE: ResourceKind = ResourceKind::Script;
+
+    fn ownership(&self) -> &Ownership {
+        &self.ownership
+    }
+
+    fn ownership_mut(&mut self) -> &mut Ownership {
+        &mut self.ownership
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stamp(&mut self, stored: Option<&Self>, now: DateTime<Utc>) {
+        self.created_at = stored.and_then(|s| s.created_at).or(Some(now));
+        self.updated_at = Some(now);
     }
 }
 
@@ -65,31 +92,74 @@ impl ScriptLibrary {
         script.map(|s| s.code).ok_or_else(|| Error::NotFound(format!("Script '{id}' not found in the library")))
     }
 
-    /// Create or update the script a step's inline code is kept as. `id` comes
-    /// from names people choose, so it may already be somebody else's: that
-    /// script is refused, not overwritten.
-    pub async fn capture(&self, id: &str, name: &str, description: &str, code: &str, owner: &Ownership) -> Result<()> {
-        let mut script = ScriptDefinition {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            description: Some(description.to_owned()),
-            code: code.to_owned(),
-            ownership: owner.clone(),
+    /// Create the script, or replace the one with its id, whose owner,
+    /// visibility and creation date stay. `may_replace` refuses to; it is asked
+    /// about the script that is then replaced, whatever else happens to it
+    /// meanwhile.
+    async fn save(
+        &self,
+        mut script: ScriptDefinition,
+        may_replace: impl Fn(&Ownership) -> bool + Send + Sync,
+    ) -> Result<()> {
+        for _ in 0..SAVE_ATTEMPTS {
+            let now = Utc::now();
+            let Some(stored) = self.find(&script.id).await? else {
+                script.stamp(None, now);
+                match self.scripts.insert(&script).await {
+                    Err(Error::Conflict(_)) => continue,
+                    result => return result,
+                }
+            };
+            if !may_replace(&stored.ownership) {
+                return Err(Error::Forbidden(format!("script '{}' belongs to somebody else", script.id)));
+            }
+            let content = |s: &ScriptDefinition| (s.code.clone(), s.name.clone(), s.description.clone());
+            if content(&stored) == content(&script) {
+                return Ok(());
+            }
+            script.stamp(Some(&stored), now);
+            let owner = json!(stored.ownership.owner_id);
+            script.ownership = stored.ownership;
+            if self.scripts.replace_if(&script, "owner_id", &owner).await? {
+                return Ok(());
+            }
+        }
+        Err(Error::Conflict(format!("script '{}' is being changed by others; save again", script.id)))
+    }
+}
+
+#[async_trait]
+impl ScriptCapture for ScriptLibrary {
+    /// The id comes from names people choose, so it may already be somebody
+    /// else's: that script is refused, not overwritten. One without an owner
+    /// is everybody's.
+    async fn capture(&self, script: InlineScript<'_>) -> Result<String> {
+        let id = slugify(script.key);
+        let owner = script.owner.owner_id.as_ref();
+        let definition = ScriptDefinition {
+            id: id.clone(),
+            name: script.name.to_owned(),
+            description: Some(script.description.to_owned()),
+            code: script.code.to_owned(),
+            ownership: script.owner.clone(),
             ..ScriptDefinition::default()
         };
-        let now = Utc::now();
-        script.updated_at = Some(now);
-        script.created_at = Some(now);
-        let Some(existing) = self.find(&script.id).await? else { return self.scripts.insert(&script).await };
-        let theirs = existing.ownership.owner_id.as_ref();
-        if theirs.is_some() && theirs != script.ownership.owner_id.as_ref() {
-            return Err(Error::Forbidden(format!("script '{}' belongs to somebody else", script.id)));
-        }
-        if existing.code == script.code && existing.name == script.name {
-            return Ok(());
-        }
-        script.created_at = existing.created_at;
-        script.ownership = existing.ownership;
-        self.scripts.put(&script).await
+        self.save(definition, |theirs| theirs.owner_id.is_none() || theirs.owner_id.as_ref() == owner).await?;
+        Ok(id)
+    }
+}
+
+/// Scripts carrier publishes belong to nobody.
+#[async_trait]
+impl ScriptShelf for ScriptLibrary {
+    async fn put(&self, script: LibraryScript) -> Result<()> {
+        let definition = ScriptDefinition {
+            id: script.id.to_owned(),
+            name: script.name.to_owned(),
+            description: Some(script.description.to_owned()),
+            code: script.code,
+            ..ScriptDefinition::default()
+        };
+        self.save(definition, |theirs| theirs.owner_id.is_none()).await
     }
 }

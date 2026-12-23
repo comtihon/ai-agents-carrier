@@ -3,7 +3,9 @@
 
 mod cron;
 mod http;
+mod moved_days;
 mod pubsub;
+mod timing;
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 pub use cron::{CronConfig, Misfire, CRON};
 pub use http::{HttpAuthMode, HttpTriggerConfig, HTTP};
 pub use pubsub::{PubsubConfig, PUBSUB};
+pub use timing::Timing;
 
 /// State key the starter of a run puts the event into.
 pub const TRIGGER_PAYLOAD: &str = "trigger_payload";

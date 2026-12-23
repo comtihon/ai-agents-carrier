@@ -11,6 +11,7 @@ use carrier_core::ports::{
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
+use carrier_steps::triggers::CRON;
 use carrier_store::memory::MemoryBlobStore;
 use carrier_store::MemoryStore;
 use carrier_workflow::outputs::{OutputLimits, StepOutputs};
@@ -54,7 +55,6 @@ enum Behaviour {
     Approval,
     Questions,
     Agent,
-    Trigger,
 }
 
 struct Scripted {
@@ -143,7 +143,6 @@ impl Node for ScriptedNode {
         let key = self.step.output_key_or_id().to_owned();
         match (self.behaviour, Resume::of(&ctx)?) {
             (Behaviour::Work, _) => self.work(&ctx).await,
-            (Behaviour::Trigger, _) => Ok(NodeOutcome::done()),
             (Behaviour::Approval, Some(Resume::Decision(decision))) => {
                 let mut update = decision.corrections;
                 update.insert(key, decision.approved.into());
@@ -179,7 +178,7 @@ pub fn registry(script: &Arc<Script>) -> StepRegistry {
     add("human_approval", Behaviour::Approval, waits, None);
     add("ask_context", Behaviour::Questions, waits, None);
     add("agent", Behaviour::Agent, waits, None);
-    add("cron", Behaviour::Trigger, Traits { trigger: true, uncounted: true, ..plain }, None);
+    registry.register(Arc::new(CRON)).unwrap();
     registry
 }
 

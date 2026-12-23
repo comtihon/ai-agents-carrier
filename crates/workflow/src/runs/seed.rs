@@ -44,7 +44,7 @@ pub(super) fn rebuilt_state(run: &Run, steps: &[Step]) -> Object {
 
 pub(super) fn drop_per_attempt(state: &mut Object) {
     for key in PER_ATTEMPT.iter().chain(&[VISIT_COUNTS]) {
-        state.remove(*key);
+        state.shift_remove(*key);
     }
 }
 
