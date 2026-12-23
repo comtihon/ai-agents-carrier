@@ -1,0 +1,19 @@
+default_key: data-streams
+pack_version: "1"
+name: "Data stream retention"
+description: >-
+  Deletes stored data source results that are past their retention.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 1h
+    request_template: "Data stream retention"
+    next: run
+  - id: run
+    type: maintenance
+    job: streams.sweep
+    output_key: result
+    next: END

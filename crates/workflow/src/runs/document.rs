@@ -1,0 +1,259 @@
+//! Keeps the run document, which clients read, in step with the checkpoint.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use carrier_core::interrupt::Waiting;
+use carrier_core::model::{Run, RunStatus, StepStatus, WaitingTransition};
+use carrier_core::ports::RunStore;
+use carrier_core::step::Step;
+use carrier_core::{json, Error, Object, Result, Value};
+use carrier_expr::truthy;
+use carrier_graph::{Checkpoint, EngineError, Event, Observer, StepResult, Target};
+use chrono::Utc;
+
+use super::mailbox::Mailbox;
+use crate::definition::END_MARKER;
+use crate::on_finish;
+use crate::outputs::input_snapshot;
+
+/// Pseudo step in `step_outputs` with what a paused run waits for.
+pub(super) const INTERRUPT: &str = "__interrupt__";
+
+/// State keys written straight to the document while a step runs (progress,
+/// workspaces, live token counts). The checkpoint does not know them, so they
+/// are carried over instead of being erased by the next commit.
+const OUT_OF_BAND: [&str; 6] = [
+    "_agent_progress_",
+    "_runner_workspace_",
+    "_quota_checkpoint_",
+    "_live_token_usage_",
+    "_pending_question",
+    on_finish::RECORD,
+];
+
+/// Writes one run on behalf of the execution that holds `epoch`.
+#[derive(Clone)]
+pub(super) struct RunWriter {
+    pub(super) store: Arc<dyn RunStore>,
+    pub(super) run_id: String,
+    pub(super) epoch: u64,
+}
+
+impl RunWriter {
+    pub(super) fn new(store: Arc<dyn RunStore>, run: &Run) -> Self {
+        Self { store, run_id: run.id.clone(), epoch: run.epoch }
+    }
+
+    /// Change the stored run. [`Error::Conflict`] when someone else has taken
+    /// it over since.
+    pub(super) async fn edit(&self, change: impl FnOnce(&mut Run) + Send) -> Result<Run> {
+        let mut run = self.store.get(&self.run_id).await?.ok_or_else(|| Error::NotFound("Run not found".into()))?;
+        if run.epoch != self.epoch {
+            return Err(Error::Conflict(format!("run '{}' was taken over by another execution", self.run_id)));
+        }
+        change(&mut run);
+        run.updated_at = Utc::now();
+        self.store.update(&run).await?;
+        Ok(run)
+    }
+}
+
+/// Every step of a definition, not started.
+pub(super) fn pending(steps: &[Step]) -> BTreeMap<String, StepStatus> {
+    steps.iter().map(|s| (s.id.clone(), StepStatus::Pending)).collect()
+}
+
+pub(super) fn is_open(status: StepStatus) -> bool {
+    matches!(
+        status,
+        StepStatus::Running | StepStatus::WaitingApproval | StepStatus::WaitingClarification | StepStatus::WaitingQuota
+    )
+}
+
+/// Record that `step_id` failed with `error`, keeping what it had written.
+pub(super) fn fail_step(run: &mut Run, step_id: &str, error: &str) {
+    run.step_statuses.insert(step_id.to_owned(), StepStatus::Failed);
+    let output = run.step_outputs.entry(step_id.to_owned()).or_insert_with(|| json!({}));
+    if let Some(output) = output.as_object_mut() {
+        output.insert("error".into(), error.into());
+    }
+}
+
+/// The checkpoint's state plus what was written past it.
+fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
+    let mut state = checkpoint.clone();
+    let kept = stored.iter().filter(|(key, value)| OUT_OF_BAND.iter().any(|p| key.starts_with(p)) && truthy(value));
+    state.extend(kept.map(|(k, v)| (k.clone(), v.clone())));
+    state
+}
+
+pub(super) struct Projection {
+    writer: RunWriter,
+    steps: BTreeMap<String, Step>,
+    mailbox: Mailbox,
+}
+
+impl Projection {
+    pub(super) fn new(writer: RunWriter, steps: &[Step], mailbox: Mailbox) -> Self {
+        Self { writer, steps: steps.iter().map(|s| (s.id.clone(), s.clone())).collect(), mailbox }
+    }
+
+    fn apply(&self, run: &mut Run, checkpoint: &Checkpoint, events: &[Event]) {
+        for event in events {
+            self.apply_event(run, checkpoint, event);
+        }
+        // A commit whose events were lost in a crash leaves steps that look
+        // busy although no branch stands at them.
+        let active: HashSet<&str> = checkpoint.tokens.iter().map(|t| t.node.as_str()).collect();
+        let gone = if checkpoint.cancelled.is_some() { StepStatus::Skipped } else { StepStatus::Finished };
+        for (step, status) in &mut run.step_statuses {
+            if is_open(*status) && !active.contains(step.as_str()) {
+                *status = gone;
+            }
+        }
+        let waiting = checkpoint.suspended().filter_map(|(_, i)| Waiting::from_interrupt(i).ok());
+        let interrupts: Vec<Value> = waiting.map(|w| json!({ "value": w.payload() })).collect();
+        if interrupts.is_empty() {
+            run.step_outputs.remove(INTERRUPT);
+        } else {
+            run.step_outputs.insert(INTERRUPT.into(), interrupts.into());
+        }
+        run.state = merged_state(&checkpoint.state, &run.state);
+    }
+
+    fn apply_event(&self, run: &mut Run, checkpoint: &Checkpoint, event: &Event) {
+        let visit = |node: &str| checkpoint.visits.get(node).copied().unwrap_or_default();
+        match event {
+            Event::Started { node, visit, attempt } => {
+                run.step_statuses.insert(node.clone(), StepStatus::Running);
+                run.current_step = Some(node.clone());
+                if let Some(step) = self.steps.get(node) {
+                    let snapshot = input_snapshot(step, &checkpoint.state);
+                    run.step_inputs.insert(node.clone(), Value::Object(snapshot));
+                }
+                if *attempt == 1 {
+                    run.routing_log.push(log_entry("node_start", node, "", "", *visit));
+                }
+                if run.waiting_transition.as_ref().is_some_and(|w| w.target == *node) {
+                    run.waiting_transition = None;
+                }
+            }
+            Event::Finished { node, result, update } => finish_step(run, node, result, update),
+            Event::Retrying { node, attempt, at, error } => {
+                tracing::info!(run = %run.id, step = %node, attempt, %at, %error, "step will be retried");
+            }
+            Event::Suspended { node, interrupt } => {
+                let Ok(waiting) = Waiting::from_interrupt(interrupt) else { return };
+                run.step_statuses.insert(node.clone(), waiting.step_status());
+                show_waiting(run, &waiting);
+            }
+            Event::Resumed { node } => {
+                run.step_statuses.insert(node.clone(), StepStatus::Running);
+                if run.pause.as_ref().is_some_and(|p| p.step_id == *node) {
+                    run.pause = None;
+                }
+            }
+            Event::Routed { from, to, reason, starts_at } => {
+                let target = match to {
+                    Target::Node(id) => id.as_str(),
+                    Target::End => END_MARKER,
+                };
+                run.routing_log.push(log_entry("route", from, target, reason, visit(from)));
+                if let Some(at) = starts_at {
+                    let now = Utc::now();
+                    run.waiting_transition = Some(WaitingTransition {
+                        source: from.clone(),
+                        target: target.to_owned(),
+                        wait_seconds: (*at - now).as_seconds_f64().max(0.0).round(),
+                        started_at: now,
+                    });
+                }
+            }
+            Event::Superseded { node } => {
+                tracing::debug!(run = %run.id, step = %node, "a later branch ended at the first-wins step");
+            }
+            Event::Cancelled { node, .. } => {
+                run.step_statuses.insert(node.clone(), StepStatus::Skipped);
+            }
+        }
+    }
+}
+
+fn finish_step(run: &mut Run, node: &str, result: &StepResult, update: &Object) {
+    let mut output = update.clone();
+    let status = match result {
+        StepResult::Done => StepStatus::Finished,
+        StepResult::Skipped => StepStatus::Skipped,
+        StepResult::Failed(error) => {
+            output.entry("error").or_insert_with(|| error.clone().into());
+            StepStatus::Failed
+        }
+        StepResult::SoftFailed(error) => {
+            output.insert("__step_error__".into(), json!({ "step": node, "error": error }));
+            StepStatus::Failed
+        }
+    };
+    run.step_statuses.insert(node.to_owned(), status);
+    run.step_outputs.insert(node.to_owned(), Value::Object(output));
+    // Progress was made: the run does not crash its server in a loop.
+    run.recovery_attempts = 0;
+}
+
+fn log_entry(event: &str, node: &str, target: &str, condition: &str, iteration: u32) -> Value {
+    json!({
+        "ts": Utc::now(), "event": event, "node": node, "target": target, "condition": condition,
+        "iteration": iteration,
+    })
+}
+
+#[async_trait]
+impl Observer for Projection {
+    async fn on_commit(&self, checkpoint: &Checkpoint, events: &[Event]) -> Result<(), EngineError> {
+        let failed = |e: Error| EngineError::Observer(e.to_string());
+        self.writer.edit(|run| self.apply(run, checkpoint, events)).await.map_err(failed)?;
+        for event in events {
+            if let Event::Resumed { node } = event {
+                self.mailbox.remove(&self.writer.run_id, node).await.map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn show_waiting(run: &mut Run, waiting: &Waiting) {
+    match waiting {
+        Waiting::Agent { agent_url } => run.agent_url = Some(agent_url.clone()),
+        Waiting::Quota(pause) => run.pause = Some(pause.clone()),
+        Waiting::Approval { .. } | Waiting::Questions(_) => {}
+    }
+}
+
+/// Fields of a paused run: the most urgent of what it waits for decides.
+pub(super) fn show_paused(run: &mut Run, waiting: &[(String, Waiting)]) {
+    let urgency = |waiting: &Waiting| match waiting {
+        Waiting::Approval { .. } | Waiting::Questions(_) => 0,
+        Waiting::Agent { .. } => 1,
+        Waiting::Quota(_) => 2,
+    };
+    for (step, waiting) in waiting {
+        run.step_statuses.insert(step.clone(), waiting.step_status());
+        show_waiting(run, waiting);
+    }
+    if let Some((step, first)) = waiting.iter().min_by_key(|(_, w)| urgency(w)) {
+        run.status = first.run_status();
+        run.current_step = Some(step.clone());
+    }
+}
+
+/// Fields of a run that is over.
+pub(super) fn show_ended(run: &mut Run, status: RunStatus, error: Option<&str>) {
+    run.status = status;
+    run.current_step = None;
+    run.waiting_transition = None;
+    run.pause = None;
+    if let Some(error) = error {
+        run.state.insert("error".into(), error.into());
+    }
+}

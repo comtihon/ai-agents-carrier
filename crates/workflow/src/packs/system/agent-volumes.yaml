@@ -1,0 +1,19 @@
+default_key: agent-volumes
+pack_version: "1"
+name: "Agent volumes"
+description: >-
+  Deletes workspace volumes whose lease ran out.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 5m
+    request_template: "Agent volumes"
+    next: run
+  - id: run
+    type: maintenance
+    job: agents.volumes
+    output_key: result
+    next: END

@@ -1,0 +1,322 @@
+//! Workflows that come with integrations.
+//!
+//! An integration may bring step types of its own, whose workflows only its
+//! administrators see, and a pack of default workflows. Each default workflow
+//! is created once per scope; afterwards it belongs to its administrators,
+//! who can edit, disable or delete it, and get it back with
+//! [`IntegrationWorkflows::recreate`].
+
+mod catalogue;
+mod pack;
+mod scopes;
+mod system;
+
+use std::sync::Arc;
+
+use carrier_core::model::{AgentDefinition, Caller, Permission, Visibility, WorkflowDefinition};
+use carrier_core::ports::{AccessPolicy, KeyValueStore, Repository};
+use carrier_core::{json, Error, Result};
+use chrono::Utc;
+use serde::Serialize;
+use uuid::Uuid;
+
+pub use pack::{Pack, PackDefinition, PackWorkflow};
+pub use scopes::{IntegrationScopes, GLOBAL};
+pub use system::{system_pack, SystemIntegration};
+
+use crate::registry::StepRegistry;
+
+/// Key-value namespace of "this default workflow was created here once".
+const SEEDED: &str = "integration_packs";
+
+pub struct Integration {
+    pub scopes: Arc<dyn IntegrationScopes>,
+    pub pack: Option<Pack>,
+}
+
+pub struct IntegrationDeps {
+    pub registry: Arc<StepRegistry>,
+    pub workflows: Arc<dyn Repository<WorkflowDefinition>>,
+    pub agents: Arc<dyn Repository<AgentDefinition>>,
+    pub values: Arc<dyn KeyValueStore>,
+    pub access: Arc<dyn AccessPolicy>,
+}
+
+/// How a default workflow compares to its pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultState {
+    Missing,
+    Modified,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DefaultWorkflow {
+    pub default_key: String,
+    pub workflow_id: Option<String>,
+    pub state: DefaultState,
+    pub enabled: bool,
+    pub name: String,
+    pub description: String,
+    pub pack_version: String,
+    pub installed_version: Option<String>,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Recreated {
+    /// Existed and were reset.
+    pub recreated: Vec<String>,
+    pub created: Vec<String>,
+}
+
+/// Creates, lists and restores the workflows of integrations.
+pub struct IntegrationWorkflows {
+    deps: IntegrationDeps,
+    integrations: Vec<Integration>,
+}
+
+fn workflow_id(integration: &str, key: &str, scope: &str) -> String {
+    let base = format!("{integration}-{key}");
+    if scope == GLOBAL {
+        base
+    } else {
+        format!("{base}--{scope}")
+    }
+}
+
+fn state_of(pack: &Pack, workflow: &PackWorkflow, stored: Option<&WorkflowDefinition>) -> DefaultState {
+    let ours = |s: &&WorkflowDefinition| {
+        s.managed_by.as_ref() == Some(&pack.managed_by()) && s.default_key.as_ref() == Some(&workflow.default_key)
+    };
+    match stored.filter(ours) {
+        None => DefaultState::Missing,
+        Some(stored) => {
+            let same_version = stored.pack_version.as_ref() == Some(&workflow.pack_version);
+            if same_version && workflow.definition.is_in(stored) {
+                DefaultState::Default
+            } else {
+                DefaultState::Modified
+            }
+        }
+    }
+}
+
+/// The workflow as its pack has it. An existing one keeps its switch, its
+/// grants and its age.
+fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&WorkflowDefinition>) -> WorkflowDefinition {
+    let definition = workflow.definition.clone();
+    let team = (scope != GLOBAL).then(|| scope.to_owned());
+    let mut ownership = stored.map(|s| s.ownership.clone()).unwrap_or_default();
+    ownership.visibility = if team.is_some() { Visibility::Team } else { Visibility::Public };
+    ownership.team_id = team;
+    WorkflowDefinition {
+        id: workflow_id(&pack.integration, &workflow.default_key, scope),
+        name: definition.name,
+        description: definition.description,
+        steps: definition.steps,
+        on_finish: definition.on_finish,
+        ui: workflow.ui.clone(),
+        readonly: false,
+        enabled: stored.map_or(workflow.enabled, |s| s.enabled),
+        use_meta_llm: definition.use_meta_llm,
+        fail_on_quota: true,
+        use_storage: definition.use_storage,
+        brain_access: definition.brain_access,
+        brain_write_prefixes: definition.brain_write_prefixes,
+        keep_runs: definition.keep_runs,
+        integration: Some(pack.integration.clone()),
+        managed_by: Some(pack.managed_by()),
+        default_key: Some(workflow.default_key.clone()),
+        pack_version: Some(workflow.pack_version.clone()),
+        source: None,
+        ownership,
+        created_at: stored.map_or_else(Utc::now, |s| s.created_at),
+        updated_at: Utc::now(),
+    }
+}
+
+impl IntegrationWorkflows {
+    pub fn new(deps: IntegrationDeps, integrations: Vec<Integration>) -> Self {
+        Self { deps, integrations }
+    }
+
+    fn integration(&self, name: &str) -> Result<&Integration> {
+        let found = self.integrations.iter().find(|i| i.scopes.name() == name);
+        found.ok_or_else(|| Error::NotFound(format!("Unknown integration '{name}'")))
+    }
+
+    fn require_manager(&self, caller: &Caller, integration: &str) -> Result<()> {
+        if self.deps.access.can_manage_integration(caller, integration) {
+            return Ok(());
+        }
+        Err(Error::Forbidden(format!("Only administrators of the {integration} integration may manage its workflows")))
+    }
+
+    async fn locate(&self, name: &str, team_id: Option<&str>) -> Result<(&Pack, String)> {
+        let integration = self.integration(name)?;
+        let no_pack = || Error::NotFound(format!("the {name} integration has no default workflows on this carrier"));
+        let pack = integration.pack.as_ref().ok_or_else(no_pack)?;
+        let scopes = &integration.scopes;
+        let scope = scopes.configured_scope(team_id).await?.ok_or_else(|| {
+            let place = team_id.map_or("this carrier".to_owned(), |id| format!("team {id} ({})", scopes.team_hint()));
+            Error::Conflict(format!("the {} integration is not configured for {place}", scopes.label()))
+        })?;
+        Ok((pack, scope))
+    }
+
+    /// The default workflows of an integration in one scope and their state.
+    pub async fn defaults(&self, caller: &Caller, name: &str, team_id: Option<&str>) -> Result<Vec<DefaultWorkflow>> {
+        self.integration(name)?;
+        self.require_manager(caller, name)?;
+        let (pack, scope) = self.locate(name, team_id).await?;
+        let mut rows = Vec::with_capacity(pack.workflows.len());
+        for workflow in &pack.workflows {
+            let stored = self.deps.workflows.get(&workflow_id(name, &workflow.default_key, &scope)).await?;
+            let state = state_of(pack, workflow, stored.as_ref());
+            let stored = stored.filter(|_| state != DefaultState::Missing);
+            rows.push(DefaultWorkflow {
+                default_key: workflow.default_key.clone(),
+                state,
+                enabled: stored.as_ref().is_some_and(|s| s.enabled),
+                name: workflow.definition.name.clone(),
+                description: workflow.definition.description.clone(),
+                pack_version: workflow.pack_version.clone(),
+                installed_version: stored.as_ref().and_then(|s| s.pack_version.clone()),
+                workflow_id: stored.map(|s| s.id),
+                scope: scope.clone(),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Reset every default workflow of a scope and create missing ones.
+    pub async fn recreate(&self, caller: &Caller, name: &str, team_id: Option<&str>) -> Result<Recreated> {
+        self.integration(name)?;
+        self.require_manager(caller, name)?;
+        let (pack, scope) = self.locate(name, team_id).await?;
+        self.ensure_agents(pack).await?;
+        let mut result = Recreated::default();
+        for workflow in &pack.workflows {
+            self.mark_seeded(pack, workflow, &scope).await?;
+            let id = workflow_id(name, &workflow.default_key, &scope);
+            let stored = self.deps.workflows.get(&id).await?;
+            if !self.may_write(pack, stored.as_ref()) {
+                continue;
+            }
+            let fresh = build(pack, workflow, &scope, stored.as_ref());
+            if stored.is_some() {
+                self.deps.workflows.put(&fresh).await?;
+                result.recreated.push(id);
+            } else {
+                self.deps.workflows.insert(&fresh).await?;
+                result.created.push(id);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Create default workflows that were never created where their
+    /// integration is configured. Call at start-up and after an integration
+    /// was configured. Best effort: problems are logged. Returns the new ids.
+    pub async fn seed(&self) -> Vec<String> {
+        let mut created = Vec::new();
+        for Integration { scopes, pack } in &self.integrations {
+            let Some(pack) = pack else { continue };
+            let places = scopes.all_scopes().await.unwrap_or_else(|error| {
+                tracing::warn!(integration = scopes.name(), %error, "where the integration is configured is unknown");
+                Vec::new()
+            });
+            for scope in places {
+                match self.seed_scope(pack, &scope).await {
+                    Ok(ids) => created.extend(ids),
+                    Err(error) => {
+                        tracing::error!(integration = scopes.name(), scope, %error, "creating default workflows failed");
+                    }
+                }
+            }
+        }
+        created
+    }
+
+    async fn seed_scope(&self, pack: &Pack, scope: &str) -> Result<Vec<String>> {
+        let mut created = Vec::new();
+        for workflow in &pack.workflows {
+            if !self.mark_seeded(pack, workflow, scope).await? {
+                continue;
+            }
+            if created.is_empty() {
+                self.ensure_agents(pack).await?;
+            }
+            let fresh = build(pack, workflow, scope, None);
+            match self.deps.workflows.insert(&fresh).await {
+                Ok(()) => created.push(fresh.id),
+                // There already; a user's workflow may have the id.
+                Err(Error::Conflict(_)) => {}
+                Err(error) => {
+                    self.deps.values.delete(SEEDED, &seed_key(pack, workflow, scope)).await?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Whether this is the first time.
+    async fn mark_seeded(&self, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
+        let marker = json!({ "pack_version": workflow.pack_version, "at": Utc::now() });
+        self.deps.values.set_once(SEEDED, &seed_key(pack, workflow, scope), marker, None).await
+    }
+
+    fn may_write(&self, pack: &Pack, stored: Option<&WorkflowDefinition>) -> bool {
+        let Some(foreign) = stored.filter(|s| s.managed_by.as_ref() != Some(&pack.managed_by())) else { return true };
+        tracing::warn!(workflow = %foreign.id, "exists and is not managed by its integration's pack; left alone");
+        false
+    }
+
+    async fn ensure_agents(&self, pack: &Pack) -> Result<()> {
+        for agent in &pack.agents {
+            match self.deps.agents.insert(agent).await {
+                // Never overwritten: an administrator chose its runtime.
+                Ok(()) | Err(Error::Conflict(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// A copy the caller owns: switched off, and no longer managed by a pack,
+    /// so that recreating never touches it.
+    pub async fn duplicate(&self, caller: &Caller, id: &str, name: Option<&str>) -> Result<WorkflowDefinition> {
+        caller.require(Permission::Write)?;
+        let source = self.deps.workflows.get(id).await?.filter(|w| self.deps.access.can_see(caller, w));
+        let source = source.ok_or_else(|| Error::NotFound(format!("Workflow '{id}' not found")))?;
+        let base: String = source.id.split("--").next().unwrap_or_default().chars().take(80).collect();
+        let suffix: String = Uuid::new_v4().simple().to_string().chars().take(6).collect();
+        let original = if source.name.is_empty() { &source.id } else { &source.name };
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let mut copy = WorkflowDefinition {
+            id: format!("{base}-copy-{suffix}"),
+            name: name.map_or_else(|| format!("{original} (copy)"), str::to_owned),
+            enabled: false,
+            readonly: false,
+            managed_by: None,
+            default_key: None,
+            pack_version: None,
+            source: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            ..source
+        };
+        copy.ownership.grants.clear();
+        copy.ownership.owner_id = caller.subject().map(|s| s.id.clone());
+        copy.ownership.owner_name = caller.subject().and_then(|s| s.name.clone());
+        self.deps.workflows.insert(&copy).await?;
+        Ok(copy)
+    }
+}
+
+fn seed_key(pack: &Pack, workflow: &PackWorkflow, scope: &str) -> String {
+    format!("{}:{scope}:{}", pack.integration, workflow.default_key)
+}
