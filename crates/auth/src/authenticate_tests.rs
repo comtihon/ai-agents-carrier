@@ -48,7 +48,7 @@ async fn setup(enforce: bool, script: Option<&str>) -> Setup {
     let config = OidcConfig { issuer: Some(server.url()), ..OidcConfig::default() };
     let tokens = TokenValidator::new(HttpClient::trusted(HttpOptions::default()).unwrap(), config).unwrap();
     let directory = directory(&MemoryStore::new());
-    let login = LoginConfig { script: script.map(str::to_owned), timeout: Duration::from_secs(5) };
+    let login = LoginConfig { script: script.map(str::to_owned), timeout: Duration::from_secs(5), worker: None };
     let login = LoginService::new(login, None, Some(directory.clone()), policy.clone()).await.unwrap();
     let auth = Authenticator::new(Some(tokens), policy, Some(directory.clone()), Some(Arc::new(login)), Some(KEY));
     Setup { _server: server, directory, auth }

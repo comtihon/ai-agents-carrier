@@ -35,6 +35,9 @@ settings! {
         /// Window in which a rule starts one run per commit. 0: no limit.
         dedup_window: Duration = seconds("GITHUB_DEDUP_WINDOW_SECONDS", 3600.0, 0.0),
         timeout: Duration = seconds("GITHUB_TIMEOUT_SECONDS", 15.0, 0.001),
+        /// How often the `github.wait_checks` job runs, at most every 60 s.
+        /// 0: never.
+        wait_checks_interval: Duration = seconds("GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S", 900.0, 0.0),
         /// Pull requests one pass of the `github.wait_checks` job evaluates.
         wait_checks_max_evaluations: u32 = number("GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS", 50, 1..=u32::MAX),
     }

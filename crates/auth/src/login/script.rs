@@ -1,15 +1,19 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use boa_engine::{js_string, Context, JsError, JsValue, Script, Source};
 use carrier_core::{Error, Result, Value};
 use futures::task::noop_waker;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Semaphore};
 
 use super::decision::LoginDecision;
+use super::worker;
 
 /// Limits the engine enforces itself; the wall clock is checked on top.
 const MAX_LOOP_ITERATIONS: u64 = 1_000_000;
@@ -19,8 +23,8 @@ const MAX_STACK_VALUES: usize = 64 * 1024;
 const THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// Instructions between two looks at the clock.
 const BUDGET: u32 = 4096;
-/// A script stuck where it cannot be interrupted keeps its thread; this many
-/// at most.
+/// At once, per [`ScriptEngine`]. Without a process of its own, a script stuck
+/// where it cannot be interrupted keeps its place.
 const MAX_RUNNING: usize = 4;
 
 /// `ctx` arrives as a string and the result leaves as one: no value of the
@@ -34,6 +38,22 @@ const INVOKE: &str = r#"(function () {
   return result === undefined ? "null" : JSON.stringify(result);
 })()"#;
 
+/// Runs login scripts, a few at a time.
+#[derive(Debug, Clone)]
+pub struct ScriptEngine {
+    timeout: Duration,
+    worker: Option<Arc<PathBuf>>,
+    slots: Arc<Semaphore>,
+}
+
+impl ScriptEngine {
+    /// `timeout`: the longest one run may take. `worker`: the program to run
+    /// scripts in, see [`super::LoginConfig::worker`].
+    pub fn new(timeout: Duration, worker: Option<PathBuf>) -> Self {
+        Self { timeout, worker: worker.map(Arc::new), slots: Arc::new(Semaphore::new(MAX_RUNNING)) }
+    }
+}
+
 /// JavaScript that defines `onLogin(ctx)`.
 ///
 /// It runs in an embedded interpreter without network, files or modules, in a
@@ -41,12 +61,12 @@ const INVOKE: &str = r#"(function () {
 #[derive(Debug, Clone)]
 pub struct LoginScript {
     source: Arc<str>,
-    timeout: Duration,
-    slots: Arc<Semaphore>,
+    engine: ScriptEngine,
 }
 
 /// What to evaluate after the script itself.
-enum Call {
+#[derive(Serialize, Deserialize)]
+pub(super) enum Call {
     /// Whether `onLogin` is a function.
     Check,
     /// `onLogin` with this JSON.
@@ -56,11 +76,11 @@ enum Call {
 impl LoginScript {
     /// Load `source`. [`Error::BadRequest`] when it does not run or does not
     /// define `onLogin`; `origin` names it in the message.
-    pub async fn load(source: &str, timeout: Duration, origin: &str) -> Result<Self> {
+    pub async fn load(source: &str, engine: &ScriptEngine, origin: &str) -> Result<Self> {
         if source.trim().is_empty() {
             return Err(Error::BadRequest(format!("{origin} is empty")));
         }
-        let script = Self { source: source.into(), timeout, slots: Arc::new(Semaphore::new(MAX_RUNNING)) };
+        let script = Self { source: source.into(), engine: engine.clone() };
         match script.evaluate(Call::Check).await {
             Ok(kind) if kind == "function" => Ok(script),
             Ok(_) => Err(Error::BadRequest(format!("{origin} does not define a function onLogin(ctx)"))),
@@ -76,24 +96,43 @@ impl LoginScript {
     }
 
     async fn evaluate(&self, call: Call) -> Result<String, String> {
-        let timed_out = || format!("timed out after {} ms", self.timeout.as_millis());
-        let deadline = Instant::now() + self.timeout;
+        let ScriptEngine { timeout, worker, slots } = &self.engine;
+        let timed_out = || format!("timed out after {} ms", timeout.as_millis());
+        let started = Instant::now();
         let work = async {
-            let slot = Arc::clone(&self.slots).acquire_owned().await.map_err(|e| e.to_string())?;
+            let slot = Arc::clone(slots).acquire_owned().await.map_err(|e| e.to_string())?;
+            let left = timeout.saturating_sub(started.elapsed());
+            if let Some(program) = worker {
+                let _slot = slot;
+                return worker::run(program, &self.source, call, left).await;
+            }
             let (answer, result) = oneshot::channel();
-            let source = Arc::clone(&self.source);
-            // Its own thread: interpreting blocks and needs a deep stack.
-            let thread = std::thread::Builder::new().name("login-script".into()).stack_size(THREAD_STACK_BYTES);
-            let spawned = thread.spawn(move || {
+            let spawned = on_own_thread(Arc::clone(&self.source), call, left, move |outcome| {
                 let _slot = slot;
                 // Nobody waits for a late answer.
-                let _ = answer.send(interpret(&source, &call, deadline));
+                let _ = answer.send(outcome);
             });
             spawned.map_err(|e| format!("cannot start: {e}"))?;
-            result.await.map_err(|_| "the script engine failed".to_owned())?.ok_or_else(timed_out)?
+            result.await.map_err(|_| "the script engine failed".to_owned())?
         };
-        tokio::time::timeout(self.timeout, work).await.unwrap_or_else(|_| Err(timed_out()))
+        tokio::time::timeout(*timeout, work).await.unwrap_or_else(|_| Err(timed_out()))
     }
+}
+
+/// Interpret on a new thread, as that blocks and needs a deep stack, and pass
+/// the answer to `done` there.
+pub(super) fn on_own_thread<T: Send + 'static>(
+    source: Arc<str>,
+    call: Call,
+    timeout: Duration,
+    done: impl FnOnce(Result<String, String>) -> T + Send + 'static,
+) -> std::io::Result<JoinHandle<T>> {
+    let deadline = Instant::now() + timeout;
+    let thread = std::thread::Builder::new().name("login-script".into()).stack_size(THREAD_STACK_BYTES);
+    thread.spawn(move || {
+        let answer = interpret(&source, &call, deadline);
+        done(answer.unwrap_or_else(|| Err("timed out".into())))
+    })
 }
 
 /// `None` = out of time.

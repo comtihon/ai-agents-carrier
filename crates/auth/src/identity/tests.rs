@@ -297,3 +297,19 @@ fn the_public_url_is_the_one_the_client_addressed() {
     let forwarded = [("host", "a"), ("x-forwarded-proto", "https, http"), ("x-forwarded-host", "pub.example")];
     assert_eq!(url(&forwarded), "https://pub.example/mcp/proxy/x");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_nonce_is_remembered_for_as_long_as_its_proof_is_fresh() {
+    let device = Device::new();
+    let request = SignedRequest { token: "grant", method: "POST", url: URL };
+    // `iat` counts whole seconds, so a proof of "now" is up to a second old
+    // and one is fresh for a second even with no allowance at all.
+    for max_age in [Duration::ZERO, Duration::from_secs(60)] {
+        let verifier = ProofVerifier::new(max_age);
+        let proof = device.proof(json!({"iat": Utc::now().timestamp() + max_age.as_secs() as i64}));
+        // May be stale already when the second has just changed.
+        let _ = verifier.verify(&proof, &request, |_| true);
+        tokio::time::advance(max_age * 2 + Duration::from_millis(900)).await;
+        assert!(verifier.verify(&proof, &request, |_| true).is_err(), "{max_age:?}");
+    }
+}

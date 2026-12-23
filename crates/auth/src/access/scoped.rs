@@ -9,7 +9,8 @@ use serde::Serialize;
 use super::catalog::{Catalog, Resource};
 use crate::directory::TeamNames;
 use crate::visibility::{
-    breadth, caller_grant, can_change_visibility, can_edit, can_manage, can_see, granted, team_of,
+    breadth, caller_grant, can_change_visibility, can_edit, can_manage, can_manage_integration, can_see, granted,
+    team_of,
 };
 
 /// The visibility a save asks for. What is not said stays as stored, or gets
@@ -143,6 +144,7 @@ impl<T: Owned> Scoped<T> {
         if !can_see(caller, stored.standing()) {
             return Err(taken());
         }
+        Self::check_changeable(caller, &stored)?;
         Self::check_editable(caller, &stored)?;
         self.replace(caller, item, &stored, scope).await
     }
@@ -150,6 +152,7 @@ impl<T: Owned> Scoped<T> {
     /// Replace a stored definition.
     pub async fn update(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
         let stored = self.get(caller, item.id()).await?;
+        Self::check_changeable(caller, &stored)?;
         // The admins of its team may change who sees it, and nothing else.
         let only_scope = can_change_visibility(caller, stored.standing()) && same_content(&stored, &item)?;
         if !only_scope {
@@ -164,6 +167,36 @@ impl<T: Owned> Scoped<T> {
         Ok(item)
     }
 
+    /// Refuse what is not up to any person: carrier's own definitions, and
+    /// those synced from elsewhere.
+    fn check_changeable(caller: &Caller, stored: &T) -> Result<()> {
+        let (title, id) = (T::RESOURCE.title(), stored.id());
+        if stored.builtin() {
+            return Err(Error::Forbidden(format!(
+                "{title} '{id}' is built into carrier and cannot be changed or deleted; create your own {} instead",
+                T::RESOURCE.label()
+            )));
+        }
+        if stored.readonly() && !matches!(caller, Caller::System) {
+            return Err(Error::Forbidden(format!("{title} '{id}' is read-only")));
+        }
+        Ok(())
+    }
+
+    /// These marks take a definition away from its owner, so they are never
+    /// accepted from someone who could not do that anyway.
+    fn check_marks(caller: &Caller, item: &T) -> Result<()> {
+        let marked = item.builtin() || item.readonly() || item.standing().integration.is_some();
+        if marked && !can_manage_integration(caller) {
+            return Err(Error::Forbidden(format!(
+                "Only carrier decides whether {} '{}' is built in, read-only or an integration's",
+                T::RESOURCE.label(),
+                item.id()
+            )));
+        }
+        Ok(())
+    }
+
     fn check_editable(caller: &Caller, stored: &T) -> Result<()> {
         if can_edit(caller, stored.standing()) {
             return Ok(());
@@ -174,6 +207,7 @@ impl<T: Owned> Scoped<T> {
 
     pub async fn delete(&self, caller: &Caller, id: &str) -> Result<()> {
         let stored = self.get(caller, id).await?;
+        Self::check_changeable(caller, &stored)?;
         if !can_manage(caller, stored.ownership()) {
             let label = T::RESOURCE.label();
             return Err(Error::Forbidden(format!("Only the owner of {label} '{id}' (or a super admin) may delete it")));
@@ -188,6 +222,7 @@ impl<T: Owned> Scoped<T> {
     /// `item` with the ownership and times it is to be stored with, once
     /// everything about it has been checked.
     async fn prepared(&self, caller: &Caller, mut item: T, stored: Option<&T>, scope: &ScopeRequest) -> Result<T> {
+        Self::check_marks(caller, &item)?;
         let before = stored.map(Owned::ownership);
         let mut next = before.cloned().unwrap_or_default();
         next.visibility = scope.visibility.unwrap_or(match (before, caller) {

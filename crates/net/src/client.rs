@@ -72,10 +72,12 @@ impl HttpClient {
     /// deployment's configuration (identity provider, Kubernetes API, Google
     /// metadata server). Never use it for a URL that comes from a definition.
     pub fn trusted(options: HttpOptions) -> Result<Self> {
-        Ok(Self {
-            inner: build(&options, |b| b.redirect(redirect::Policy::limited(options.max_redirects)))?,
-            guard: None,
-        })
+        let redirects = match options.max_redirects {
+            // `limited(0)` would turn a redirect into an error.
+            0 => redirect::Policy::none(),
+            max => redirect::Policy::limited(max),
+        };
+        Ok(Self { inner: build(&options, |b| b.redirect(redirects))?, guard: None })
     }
 
     pub(crate) fn guarded(policy: EgressPolicy, options: HttpOptions, lookup: Arc<dyn Lookup>) -> Result<Self> {
@@ -370,6 +372,13 @@ mod tests {
         let foreign = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/"));
         assert!(matches!(guarded.send(foreign).await, Err(Error::Forbidden(_))));
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_redirects_the_response_itself_is_returned() {
+        let (port, _) = server("HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n").await;
+        let trusted = HttpClient::trusted(HttpOptions::default()).unwrap();
+        assert_eq!(get(&trusted, &format!("http://127.0.0.1:{port}/")).await.unwrap().status(), 302);
     }
 
     #[tokio::test]

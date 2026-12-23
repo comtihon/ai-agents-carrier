@@ -94,7 +94,9 @@ impl ProofVerifier {
         let nonce = text("jti");
         // Per key, so that one machine cannot use up another's nonces.
         let seen = format!("{thumbprint}:{nonce}");
-        if nonce.is_empty() || self.seen.get_or_insert(seen, (), self.max_age * 2).is_some() {
+        // From `iat - max_age` to `iat + max_age`, in whole seconds.
+        let fresh = self.max_age * 2 + Duration::from_secs(2);
+        if nonce.is_empty() || self.seen.get_or_insert(seen, (), fresh).is_some() {
             return Err(refused("proof replayed"));
         }
         Ok(thumbprint)

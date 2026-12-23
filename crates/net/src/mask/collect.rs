@@ -173,15 +173,27 @@ pub(super) fn variants(value: &str) -> BTreeSet<String> {
         let lines = candidate.lines().map(str::trim).filter(|l| l.len() >= 16 && !l.starts_with("-----"));
         candidates.extend(lines.map(str::to_owned));
     }
-    // What Python's and JavaScript's URL encoders leave alone.
+    // What most URL encoders leave alone.
     const UNRESERVED: &percent_encoding::AsciiSet =
         &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+    // `encodeURIComponent` leaves these alone too.
+    const COMPONENT: &percent_encoding::AsciiSet =
+        &UNRESERVED.remove(b'!').remove(b'\'').remove(b'(').remove(b')').remove(b'*');
     for candidate in candidates {
+        out.insert(utf8_percent_encode(&candidate, COMPONENT).to_string());
         let encoded = utf8_percent_encode(&candidate, UNRESERVED).to_string();
         out.insert(encoded.replace("%20", "+"));
         out.insert(encoded);
         if let Ok(json) = serde_json::to_string(&candidate) {
-            out.insert(json[1..json.len() - 1].to_owned());
+            let json = &json[1..json.len() - 1];
+            out.insert(json.to_owned());
+            // Python escapes everything that is not ASCII.
+            let mut units = [0; 2];
+            let ascii = json.chars().map(|c| match c {
+                c if c.is_ascii() => c.to_string(),
+                c => c.encode_utf16(&mut units).iter().map(|unit| format!("\\u{unit:04x}")).collect(),
+            });
+            out.insert(ascii.collect());
         }
         for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
             out.insert(engine.encode(&candidate));
@@ -213,6 +225,13 @@ mod tests {
             assert!(variants(value).is_empty(), "{value}");
         }
         assert!(!variants("ABCDEFGH12345678").is_empty());
+    }
+
+    #[test]
+    fn knows_the_encodings_of_javascript_and_python() {
+        let found = variants("pass!word(\u{fc})&x");
+        // encodeURIComponent, then json.dumps.
+        assert!(found.contains("pass!word(%C3%BC)%26x") && found.contains(r"pass!word(\u00fc)&x"), "{found:?}");
     }
 
     #[test]

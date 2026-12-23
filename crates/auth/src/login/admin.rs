@@ -139,7 +139,7 @@ impl LoginService {
         if source.len() > MAX_SCRIPT_BYTES {
             return Err(Error::BadRequest(format!("The script is larger than {} KiB", MAX_SCRIPT_BYTES / 1024)));
         }
-        LoginScript::load(source, self.config.timeout, "login script").await
+        LoginScript::load(source, &self.engine, "login script").await
     }
 
     /// What `script` (else the active one) would decide for `claims`, with the

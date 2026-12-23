@@ -37,8 +37,11 @@ impl Default for Envelope {
     }
 }
 
-/// A kind of grant. The prefix keeps one kind from passing as another when
-/// they are signed with the same key.
+/// A kind of grant.
+///
+/// The signature covers the payload only, not the prefix, and the kinds may be
+/// signed with the same key. So each kind has one field that it requires and
+/// no other kind has; without it, a relabelled token would verify.
 pub trait SignedGrant: Serialize + DeserializeOwned {
     const PREFIX: &'static str;
     /// For log lines.
@@ -174,11 +177,11 @@ macro_rules! signed_grant {
 
 /// What a run's agent may call on `/mcp/datasources`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct DatasourceGrant {
     #[serde(flatten)]
     pub envelope: Envelope,
-    /// Source id to operation names. An empty list grants nothing.
+    /// Source id to operation names. An empty list grants nothing. Required
+    /// in a token.
     pub grants: BTreeMap<String, Vec<String>>,
 }
 
@@ -206,15 +209,18 @@ pub enum GrantedBrain {
 
 /// What a run's agent may do on the shared memory at `/mcp/brain`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct BrainGrant {
     #[serde(flatten)]
     pub envelope: Envelope,
+    #[serde(default)]
     pub workflow_id: String,
     /// The workflow's team, whose brain is used if it has one.
+    #[serde(default)]
     pub team_id: String,
+    /// Required in a token.
     pub access: GrantedBrain,
     /// Slug prefixes (`a/b/`) writable besides the default namespace.
+    #[serde(default)]
     pub write_prefixes: Vec<String>,
 }
 
@@ -232,13 +238,15 @@ pub enum CallbackKind {
 
 /// What one agent step may report about its run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct CallbackGrant {
     #[serde(flatten)]
     pub envelope: Envelope,
+    #[serde(default)]
     pub step_id: String,
     /// The attempt the grant was made for.
+    #[serde(default)]
     pub scope: String,
+    /// Required in a token.
     pub kinds: Vec<CallbackKind>,
 }
 

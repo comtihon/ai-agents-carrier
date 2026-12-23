@@ -28,7 +28,19 @@ fn defaults() {
     assert_eq!(s.google.scopes.len(), 3);
     assert_eq!(s.streams.chunk_bytes, 524_288);
     assert_eq!(s.datasource_grant_key(), None);
+    assert_eq!(s.quota.queue_tick, Duration::from_secs(30));
+    assert_eq!(s.runners.proxy_release_check_interval, Duration::from_secs(3600));
+    assert_eq!(s.github.wait_checks_interval, Duration::from_secs(900));
     assert!(s.warnings.is_empty());
+}
+
+#[test]
+fn how_often_background_jobs_run_is_configurable() {
+    let s = settings(&[("QUOTA_QUEUE_TICK_SECONDS", "1"), ("GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S", "0")]);
+    assert_eq!(s.quota.queue_tick, Duration::from_secs(1));
+    assert!(s.github.wait_checks_interval.is_zero(), "off");
+    let error = try_settings(&[("PROXY_RELEASE_CHECK_INTERVAL_S", "59")]).unwrap_err().to_string();
+    assert!(error.contains("PROXY_RELEASE_CHECK_INTERVAL_S: 59 is out of range"), "{error}");
 }
 
 #[test]

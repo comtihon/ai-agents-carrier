@@ -50,6 +50,8 @@ const PATTERNS: &[(&str, &str)] = &[
     ("GET", r"/api/v1/acp/runners/enrollments/[^/]+/poll"),
     ("DELETE", r"/api/v1/acp/runners/self"),
     ("PUT", r"/api/v1/acp/runners/self/device-key"),
+    // The runner's WebSockets, whose upgrade carries its runner token.
+    ("GET", r"/api/v1/acp/runners/connect(?:/connections/[^/]+)?"),
 ];
 
 fn patterns() -> Option<&'static Regex> {
@@ -120,6 +122,10 @@ mod tests {
             ("POST", "/api/v1/acp/runners/enrollments/x/approve", false),
             ("DELETE", "/api/v1/acp/runners/self", true),
             ("DELETE", "/api/v1/acp/runners/other", false),
+            ("GET", "/api/v1/acp/runners/connect", true),
+            ("GET", "/api/v1/acp/runners/connect/connections/abc", true),
+            ("GET", "/api/v1/acp/runners/connections", false),
+            ("POST", "/api/v1/acp/runners/connect", false),
         ] {
             assert_eq!(is_public(method, path), public, "{method} {path}");
         }

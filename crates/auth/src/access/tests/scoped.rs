@@ -195,3 +195,46 @@ fn a_scope_is_read_from_a_body() {
     assert_eq!(read(json!({"visibility": "team", "team_id": "t"})).unwrap(), expected);
     assert!(read(json!({"visibility": "secret"})).is_err() && read(json!({"team_id": 5})).is_err());
 }
+
+#[tokio::test]
+async fn carriers_own_and_synced_definitions_cannot_be_changed_or_deleted() {
+    let s = setup().await;
+    let builtin = AgentDefinition { builtin: true, ..agent("default") };
+    let synced = WorkflowDefinition { readonly: true, ..workflow("synced", json!([])) };
+    s.agents.create(&Caller::System, builtin, &UNSAID).await.unwrap();
+    s.workflows.create(&Caller::System, synced.clone(), &UNSAID).await.unwrap();
+    let built_in = "403 Agent 'default' is built into carrier and cannot be changed or deleted";
+    for caller in [ann(), api_key(), super_admin("sue")] {
+        assert_refused(s.agents.delete(&caller, "default").await, built_in);
+        assert_refused(s.agents.update(&caller, agent("default"), &UNSAID).await, built_in);
+        assert_refused(s.agents.create(&caller, agent("default"), &UNSAID).await, built_in);
+        let read_only = "403 Workflow 'synced' is read-only";
+        assert_refused(s.workflows.delete(&caller, "synced").await, read_only);
+        assert_refused(s.workflows.update(&caller, workflow("synced", json!([])), &UNSAID).await, read_only);
+        assert_refused(s.workflows.update(&caller, synced.clone(), &scope(Private)).await, read_only);
+    }
+    // Carrier itself syncs them.
+    s.workflows.delete(&Caller::System, "synced").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_save_cannot_claim_what_only_carrier_decides() {
+    let s = setup().await;
+    s.workflows.create(&ann(), workflow("w", json!([])), &scope(Team)).await.unwrap();
+    s.agents.create(&ann(), agent("a"), &UNSAID).await.unwrap();
+    // It would vanish for its owner.
+    let hidden = WorkflowDefinition { integration: Some("github".into()), ..workflow("w", json!([])) };
+    // Nobody could edit or delete it any more.
+    let frozen = WorkflowDefinition { readonly: true, ..workflow("w", json!([])) };
+    for item in [hidden, frozen] {
+        let update = s.workflows.update(&bob(), item.clone(), &UNSAID).await;
+        assert_refused(update, "403 Only carrier decides whether workflow 'w'");
+        let new = WorkflowDefinition { id: "new".into(), ..item };
+        assert_refused(s.workflows.create(&api_key(), new, &UNSAID).await, "403 Only carrier decides");
+    }
+    let builtin = AgentDefinition { builtin: true, ..agent("a") };
+    assert_refused(s.agents.update(&ann(), builtin, &UNSAID).await, "403 Only carrier decides");
+    // Whoever may configure integrations saves their workflows.
+    let own = WorkflowDefinition { integration: Some("github".into()), ..workflow("own", json!([])) };
+    s.workflows.create(&super_admin("sue"), own, &UNSAID).await.unwrap();
+}

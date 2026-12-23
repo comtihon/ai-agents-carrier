@@ -20,19 +20,21 @@ const SECRET_KEYS: [&str; 8] = [
     "aws_secret_access_key",
 ];
 
-// The word boundaries keep `sk-…` from matching inside `task-<uuid>`.
+// The word boundaries keep `sk-…` from matching inside `task-<uuid>`, and
+// `1//…` inside base64. The other prefixes are distinct enough to be found
+// right behind a letter too, as in `token%3Dghp_…`.
 const SHAPES: &str = concat!(
-    r"\bya29\.[0-9A-Za-z_\-.]{20,}",        // Google access token
+    r"ya29\.[0-9A-Za-z_\-.]{20,}",          // Google access token
     r"|\b1//[0-9A-Za-z_\-]{30,}",           // Google refresh token
-    r"|\bsk-ant-[0-9A-Za-z_\-]{20,}",       // Anthropic
-    r"|\bsk-or-v1-[0-9A-Fa-f]{32,}",        // OpenRouter
+    r"|sk-ant-[0-9A-Za-z_\-]{20,}",         // Anthropic
+    r"|sk-or-v1-[0-9A-Fa-f]{32,}",          // OpenRouter
     r"|\bsk-(?:proj-)?[0-9A-Za-z_\-]{32,}", // OpenAI style
-    r"|\bAIza[0-9A-Za-z_\-]{35}",           // Google API key
-    r"|\bgh[pousr]_[0-9A-Za-z]{36,}",       // GitHub
-    r"|\bgithub_pat_[0-9A-Za-z_]{40,}",
-    r"|\bxox[abposr]-[0-9A-Za-z\-]{10,}", // Slack
-    r"|\bpat-(?:na|eu)1-[0-9a-f\-]{30,}", // HubSpot private app
-    r"|\bAKIA[0-9A-Z]{16}",               // AWS access key id
+    r"|AIza[0-9A-Za-z_\-]{35}",             // Google API key
+    r"|gh[pousr]_[0-9A-Za-z]{36,}",         // GitHub
+    r"|github_pat_[0-9A-Za-z_]{40,}",
+    r"|xox[abposr]-[0-9A-Za-z\-]{10,}", // Slack
+    r"|pat-(?:na|eu)1-[0-9a-f\-]{30,}", // HubSpot private app
+    r"|AKIA[0-9A-Z]{16}",               // AWS access key id
     r"|(?s:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)",
 );
 
@@ -84,6 +86,15 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
         ] {
             assert_eq!(redact(&format!("key {secret} here")), "key [REDACTED] here", "{secret}");
+        }
+        // Glued to a word: URL-encoded, or part of a longer name.
+        for (glued, expected) in [
+            ("next%3Dghp_0123456789abcdefghijklmnopqrstuvwxyz", "next%3D[REDACTED]"),
+            ("x_AKIAIOSFODNN7EXAMPLE", "x_[REDACTED]"),
+            ("a1ya29.c.b0AXv0zTPabcdefghijklmnopqrstuvwxyz", "a1[REDACTED]"),
+            ("key%3Dsk-ant-api03-abcdefghijklmnopqrstuvwxyz0123", "key%3D[REDACTED]"),
+        ] {
+            assert_eq!(redact(glued), expected);
         }
         for data in ["task-0123456789abcdef0123456789abcdef0123", "https://api.example/v1/x", "148471", "a@b.c"] {
             assert_eq!(redact(data), data);

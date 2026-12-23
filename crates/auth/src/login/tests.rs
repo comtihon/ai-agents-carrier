@@ -27,13 +27,17 @@ function onLogin(ctx) {
   return out;
 }"#;
 
+fn engine(timeout: Duration) -> ScriptEngine {
+    ScriptEngine::new(timeout, None)
+}
+
 async fn run(body: &str) -> Result<LoginDecision, String> {
     run_with(body, &json!({})).await
 }
 
 async fn run_with(body: &str, ctx: &Value) -> Result<LoginDecision, String> {
     let source = format!("function onLogin(ctx) {{ {body} }}");
-    LoginScript::load(&source, TIMEOUT, "script").await.unwrap().run(ctx).await
+    LoginScript::load(&source, &engine(TIMEOUT), "script").await.unwrap().run(ctx).await
 }
 
 fn set(roles: &[&str]) -> Option<std::collections::BTreeSet<String>> {
@@ -102,7 +106,7 @@ async fn a_script_has_nothing_but_the_language_and_starts_afresh() {
     let body = "return { roles: [typeof fetch, typeof require, typeof process, typeof setTimeout, typeof console] };";
     assert_eq!(run(body).await.unwrap().roles, set(&["undefined"]));
     let counter = "var seen = 0; function onLogin() { seen += 1; return { name: 'run ' + seen }; }";
-    let script = LoginScript::load(counter, TIMEOUT, "script").await.unwrap();
+    let script = LoginScript::load(counter, &engine(TIMEOUT), "script").await.unwrap();
     for _ in 0..2 {
         assert_eq!(script.run(&json!({})).await.unwrap().name.as_deref(), Some("run 1"));
     }
@@ -117,7 +121,7 @@ async fn a_runaway_script_is_stopped() {
         "for (;;) { try { throw 1; } catch (e) {} }",
     ] {
         let source = format!("function onLogin(ctx) {{ {body} }}");
-        let script = LoginScript::load(&source, Duration::from_millis(100), "script").await.unwrap();
+        let script = LoginScript::load(&source, &engine(Duration::from_millis(100)), "script").await.unwrap();
         let started = std::time::Instant::now();
         assert!(script.run(&json!({})).await.is_err(), "{body}");
         assert!(started.elapsed() < Duration::from_secs(2), "{body}");
@@ -133,7 +137,7 @@ async fn a_script_that_cannot_work_is_not_loaded() {
         ("const x = 1;", "script does not define a function onLogin(ctx)"),
         ("var onLogin = 5;", "script does not define a function onLogin(ctx)"),
     ] {
-        match LoginScript::load(source, TIMEOUT, "script").await {
+        match LoginScript::load(source, &engine(TIMEOUT), "script").await {
             Err(Error::BadRequest(why)) => assert!(why.starts_with(expected), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -163,7 +167,7 @@ impl Setup {
             deny: names(&["customer"]),
             ..PolicyConfig::default()
         });
-        let config = LoginConfig { script: script.map(str::to_owned), timeout: TIMEOUT };
+        let config = LoginConfig { script: script.map(str::to_owned), timeout: TIMEOUT, worker: None };
         let scripts = LoginScriptStore::new(Arc::new(self.store.repository()));
         LoginService::new(config, Some(scripts), Some(self.directory.clone()), Arc::new(policy)).await.unwrap()
     }
@@ -332,11 +336,11 @@ async fn a_configured_script_wins_and_is_read_only() {
     assert_eq!((info.source, info.editable, info.active), (ScriptSource::Config, false, false));
     assert!(matches!(service.save(&Caller::System, None, true).await, Err(Error::Conflict(_))));
 
-    let config = LoginConfig { script: None, timeout: TIMEOUT };
+    let config = LoginConfig { script: None, timeout: TIMEOUT, worker: None };
     let bare = LoginService::new(config, None, None, Arc::default()).await.unwrap();
     assert!(!bare.describe(&Caller::System, true).await.unwrap().editable);
     assert!(matches!(bare.save(&Caller::System, None, true).await, Err(Error::Unavailable(_))));
-    let config = LoginConfig { script: Some("nonsense(".into()), timeout: TIMEOUT };
+    let config = LoginConfig { script: Some("nonsense(".into()), timeout: TIMEOUT, worker: None };
     assert!(LoginService::new(config, None, None, Arc::default()).await.is_err());
 }
 

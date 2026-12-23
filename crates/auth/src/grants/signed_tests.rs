@@ -61,7 +61,7 @@ fn nothing_is_minted_or_verified_without_a_key() {
     }
     // Not even one signed with the empty key.
     let far = Utc::now().timestamp() + 1000;
-    assert_eq!(DatasourceGrant::verify(&sign("dsg1", &json!({"expires_at": far}), ""), Some("")), None);
+    assert_eq!(DatasourceGrant::verify(&sign("dsg1", &json!({"expires_at": far, "grants": {}}), ""), Some("")), None);
 }
 
 #[test]
@@ -73,14 +73,14 @@ fn whatever_cannot_be_vouched_for_is_refused() {
     let cases = [
         ("another key", crm().mint(Some("other"), HOUR).unwrap()),
         ("tampered", format!("dsg1.{widened}.{}", parts[2])),
-        ("self-signed", sign("dsg1", &json!({"expires_at": far}), "mine")),
+        ("self-signed", sign("dsg1", &json!({"expires_at": far, "grants": {}}), "mine")),
         ("no signature", format!("dsg1.{}.", parts[1])),
         ("no body", format!("dsg1..{}", parts[2])),
         ("non-ASCII signature", format!("dsg1.{}.ÿþ", parts[1])),
         ("another kind", token.replacen("dsg1", "brg1", 1)),
-        ("expired", sign("dsg1", &json!({"expires_at": Utc::now().timestamp() - 1}), "key")),
-        ("no expiry", sign("dsg1", &json!({"version": 1}), "key")),
-        ("later version", sign("dsg1", &json!({"version": 2, "expires_at": far}), "key")),
+        ("expired", sign("dsg1", &json!({"expires_at": Utc::now().timestamp() - 1, "grants": {}}), "key")),
+        ("no expiry", sign("dsg1", &json!({"version": 1, "grants": {}}), "key")),
+        ("later version", sign("dsg1", &json!({"version": 2, "expires_at": far, "grants": {}}), "key")),
         ("not an object", sign("dsg1", &json!([1]), "key")),
         ("wrong types", sign("dsg1", &json!({"expires_at": far, "grants": "all"}), "key")),
         ("empty", String::new()),
@@ -90,7 +90,7 @@ fn whatever_cannot_be_vouched_for_is_refused() {
     for (why, token) in cases {
         assert_eq!(DatasourceGrant::verify(&token, Some("key")), None, "{why}");
     }
-    let valid = sign("dsg1", &json!({"expires_at": far}), "key");
+    let valid = sign("dsg1", &json!({"expires_at": far, "grants": {}}), "key");
     assert!(DatasourceGrant::verify(&valid, Some("key")).unwrap().is_empty(), "an empty grant allows nothing");
 }
 
@@ -100,7 +100,24 @@ fn one_kind_never_passes_as_another() {
     assert!(CallbackGrant::looks_like(&token));
     assert!(!DatasourceGrant::looks_like(&token) && !BrainGrant::looks_like(&token));
     assert_eq!(BrainGrant::verify(&token, Some("key")), None);
-    // Same body, other prefix: the signature does not cover the prefix, the
-    // schema and the prefix check do the separation.
     assert!(!DatasourceGrant::looks_like("dsg1x.a.b"));
+}
+
+#[test]
+fn a_relabelled_token_is_refused() {
+    // The signature does not cover the prefix and all kinds may share a key.
+    let tokens = [
+        crm().mint(Some("key"), HOUR).unwrap(),
+        BrainGrant::default().mint(Some("key"), HOUR).unwrap(),
+        CallbackGrant::default().mint(Some("key"), HOUR).unwrap(),
+    ];
+    for token in &tokens {
+        let rest = &token[4..];
+        let accepted = [
+            DatasourceGrant::verify(&format!("dsg1{rest}"), Some("key")).map(|_| "dsg1"),
+            BrainGrant::verify(&format!("brg1{rest}"), Some("key")).map(|_| "brg1"),
+            CallbackGrant::verify(&format!("cbg1{rest}"), Some("key")).map(|_| "cbg1"),
+        ];
+        assert_eq!(accepted.into_iter().flatten().collect::<Vec<_>>(), [&token[..4]]);
+    }
 }

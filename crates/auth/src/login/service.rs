@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use super::decision::{LoginDecision, TeamDecision, TeamRef};
-use super::script::LoginScript;
+use super::script::{LoginScript, ScriptEngine};
 use super::store::LoginScriptStore;
 use crate::directory::{Directory, Team, User};
 use crate::policy::AuthorizationPolicy;
@@ -22,6 +23,11 @@ pub struct LoginConfig {
     pub script: Option<String>,
     /// Longest one run may take.
     pub timeout: Duration,
+    /// The program to run scripts in, normally `std::env::current_exe()`; its
+    /// `main` must call [`super::serve_login_script_worker`]. `None`: in this
+    /// process, where a script that uses up the memory or nests too deeply
+    /// takes carrier down with it.
+    pub worker: Option<PathBuf>,
 }
 
 /// For tokens without `exp` (opaque ones).
@@ -49,6 +55,7 @@ struct Stored {
 /// caller is served as if there were none.
 pub struct LoginService {
     pub(super) config: LoginConfig,
+    pub(super) engine: ScriptEngine,
     configured: Option<LoginScript>,
     pub(super) store: Option<LoginScriptStore>,
     pub(super) directory: Option<Arc<Directory>>,
@@ -70,12 +77,14 @@ impl LoginService {
         directory: Option<Arc<Directory>>,
         policy: Arc<AuthorizationPolicy>,
     ) -> Result<Self> {
+        let engine = ScriptEngine::new(config.timeout, config.worker.clone());
         let configured = match config.script.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(source) => Some(LoginScript::load(source, config.timeout, "the configured login script").await?),
+            Some(source) => Some(LoginScript::load(source, &engine, "the configured login script").await?),
             None => None,
         };
         Ok(Self {
             config,
+            engine,
             configured,
             store,
             directory,
@@ -131,7 +140,7 @@ impl LoginService {
     }
 
     async fn compile(&self, source: Option<String>, version: u64) -> Option<LoginScript> {
-        match LoginScript::load(&source?, self.config.timeout, "stored login script").await {
+        match LoginScript::load(&source?, &self.engine, "stored login script").await {
             Ok(script) => Some(script),
             Err(error) => {
                 tracing::error!(%error, version, "the stored login script is unusable; running none");

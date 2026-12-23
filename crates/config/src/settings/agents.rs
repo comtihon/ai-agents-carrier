@@ -80,6 +80,8 @@ settings! {
         proxy_repo: String = text("ACP_PROXY_REPO", "comtihon/acp-web-proxy"),
         /// Follow acp-web-proxy releases.
         proxy_auto_update: bool = flag("PROXY_AUTO_UPDATE_ENABLED", true),
+        /// How often to look for one.
+        proxy_release_check_interval: Duration = seconds("PROXY_RELEASE_CHECK_INTERVAL_S", 3600.0, 60.0),
         /// Age a release must have before it is taken.
         proxy_release_soak: Duration = seconds("PROXY_RELEASE_SOAK_S", 3600.0, 0.0),
         proxy_release_require_bot: bool = flag("PROXY_RELEASE_REQUIRE_BOT", true),
@@ -96,6 +98,9 @@ settings! {
         resume_margin: Duration = seconds("USAGE_LIMIT_RESUME_MARGIN_SECONDS", 120.0, 0.0),
         /// Next try when the runtime did not say when it resets.
         retry: Duration = seconds("QUOTA_RETRY_SECONDS", 3600.0, 1.0),
+        /// How often the queue looks for locks that are due; the job runs at
+        /// most every 5 s.
+        queue_tick: Duration = seconds("QUOTA_QUEUE_TICK_SECONDS", 30.0, 0.0),
     }
 }
 
