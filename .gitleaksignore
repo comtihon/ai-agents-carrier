@@ -10,3 +10,6 @@ e32e98ba43bbef79e0a1af56828f552f3901ad61:crates/agents/src/acp/summary.rs:curl-a
 2349ba38bd19f110a2f6a508cc02b911b4874882:crates/net/src/mask/shapes.rs:gcp-api-key:78
 2349ba38bd19f110a2f6a508cc02b911b4874882:crates/config/src/settings/tests.rs:generic-api-key:63
 2349ba38bd19f110a2f6a508cc02b911b4874882:crates/net/src/gcp/adc.rs:generic-api-key:293
+# The sample handshake key of RFC 6455 in a test on a Dependabot branch: the
+# scan covers all branches, so it fails every pull request.
+8326fa0578d648f0e263c59166957945de2bb4a8:tests/test_runners.py:generic-api-key:252
