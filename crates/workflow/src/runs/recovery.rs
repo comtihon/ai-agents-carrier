@@ -3,14 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::{Run, RunStatus, StepStatus};
-use carrier_core::{json, Error, Result};
+use carrier_core::model::{Run, RunStatus, StepStatus, WorkflowDefinition};
+use carrier_core::{Error, Result};
 use carrier_graph::Command;
 use chrono::Utc;
 use futures::future::join_all;
 
 use super::document::{show_ended, RunWriter};
 use super::{seed, RunService};
+use crate::definition::change_stored;
 use crate::jitter;
 
 /// Most runs looked at in one sweep.
@@ -57,7 +58,7 @@ impl RunService {
         let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(false) };
         let attempt = self.deps().runs.count_recovery(&run.id).await?;
         tracing::warn!(run = %run.id, workflow = %run.graph_id, attempt, "taking an abandoned run over");
-        self.close_children(&run.id, "Parent run taken over by another replica; the parent retries this job").await;
+        self.close_orphans(&run, "Parent run taken over by another replica, which has no use for this job").await;
         let writer = RunWriter::new(Arc::clone(&self.deps().runs), &run);
         let Some(workflow) = self.definition_of(&run).await? else {
             let error = "Workflow definition not available after a server restart";
@@ -98,11 +99,11 @@ impl RunService {
             run.graph_id
         );
         tracing::error!(run = %run.id, %error, "giving a run up");
-        if let Some(mut workflow) = self.deps().workflows.get(&run.graph_id).await? {
-            workflow.enabled = false;
-            workflow.updated_at = Utc::now();
-            self.deps().workflows.replace_if(&workflow, "enabled", &json!(true)).await?;
-        }
+        let disabled = |stored: Option<&WorkflowDefinition>| {
+            let workflow = stored.filter(|workflow| workflow.enabled)?.clone();
+            Some(WorkflowDefinition { enabled: false, updated_at: Utc::now(), ..workflow })
+        };
+        change_stored(&*self.deps().workflows, &run.graph_id, disabled).await?;
         let writer = RunWriter::new(Arc::clone(&self.deps().runs), &run);
         match self.definition_of(&run).await? {
             Some(workflow) => self.end_failed(&writer, &workflow, run.current_step.as_deref(), &error).await,

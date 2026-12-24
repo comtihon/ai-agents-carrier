@@ -5,7 +5,8 @@ use carrier_net::EgressPolicy;
 use url::{Host, Url};
 
 /// `file` for the repositories of tests.
-pub(super) const PROTOCOLS: &[&str] = if cfg!(test) { &["https", "ssh", "file"] } else { &["https", "ssh"] };
+pub(super) const PROTOCOLS: &[&str] =
+    if cfg!(any(test, feature = "test-upstreams")) { &["https", "ssh", "file"] } else { &["https", "ssh"] };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scheme {

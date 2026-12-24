@@ -1,22 +1,23 @@
 //! Keeps the run document, which clients read, in step with the checkpoint.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use carrier_core::interrupt::Waiting;
-use carrier_core::live::is_live;
+use carrier_core::live::{is_live, PENDING_QUESTION};
 use carrier_core::model::{Run, RunStatus, StepStatus, WaitingTransition};
 use carrier_core::ports::RunStore;
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Checkpoint, EngineError, Event, Observer, StepResult, Target};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::mailbox::Mailbox;
 use crate::definition::END_MARKER;
 use crate::on_finish;
 use crate::outputs::input_snapshot;
+use crate::trace::{self, Tracer};
 
 /// Pseudo step in `step_outputs` with what a paused run waits for.
 pub(super) const INTERRUPT: &str = "__interrupt__";
@@ -34,16 +35,18 @@ impl RunWriter {
         Self { store, run_id: run.id.clone(), epoch: run.epoch }
     }
 
-    /// Change the stored run. [`Error::Conflict`] when someone else has taken
-    /// it over since.
+    /// Change the stored run. Only what `change` changed is written, so what
+    /// others write meanwhile stays (see [`RunStore`] for who owns what).
+    /// [`Error::Conflict`] when someone else has taken the run over since.
     pub(super) async fn edit(&self, change: impl FnOnce(&mut Run) + Send) -> Result<Run> {
-        let mut run = self.store.get(&self.run_id).await?.ok_or_else(|| Error::NotFound("Run not found".into()))?;
-        if run.epoch != self.epoch {
+        let read = self.store.get(&self.run_id).await?.ok_or_else(|| Error::NotFound("Run not found".into()))?;
+        if read.epoch != self.epoch {
             return Err(Error::Conflict(format!("run '{}' was taken over by another execution", self.run_id)));
         }
+        let mut run = read.clone();
         change(&mut run);
         run.updated_at = Utc::now();
-        self.store.update(&run).await?;
+        self.store.update_changed(&read, &run).await?;
         Ok(run)
     }
 }
@@ -69,30 +72,45 @@ pub(super) fn fail_step(run: &mut Run, step_id: &str, error: &str) {
     }
 }
 
-/// The checkpoint's state plus what was written past it: live keys of running
-/// steps and the `on_finish` record. A key that is null was taken back.
+/// Where a working agent's question was posted. A step that asks has these in
+/// the checkpoint; the callback that asks for an agent writes them past it.
+const ASKED_AT: [&str; 2] = ["_slack_ask_context_ts", "_slack_ask_context_channel"];
+
+/// The checkpoint's state plus what others write past it: live keys, the
+/// `on_finish` record, and where an open question of an agent was posted.
+/// Those are taken as stored, so a commit neither changes nor removes them.
 fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
-    let past = |key: &str, value: &Value| !value.is_null() && (is_live(key) || key == on_finish::RECORD);
-    let mut state = checkpoint.clone();
-    state.extend(stored.iter().filter(|(k, v)| past(k, v)).map(|(k, v)| (k.clone(), v.clone())));
-    state
+    let asking = stored.get(PENDING_QUESTION).is_some_and(|question| !question.is_null());
+    let past = |key: &str| {
+        is_live(key) || key == on_finish::RECORD || (asking && ASKED_AT.contains(&key) && !checkpoint.contains_key(key))
+    };
+    let own = checkpoint.iter().filter(|(key, _)| !is_live(key));
+    own.chain(stored.iter().filter(|(key, _)| past(key))).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 pub(super) struct Projection {
     writer: RunWriter,
     steps: BTreeMap<String, Step>,
     mailbox: Mailbox,
+    tracer: Tracer,
+    /// Until when the time of this execution is counted.
+    counted: Mutex<DateTime<Utc>>,
 }
 
 impl Projection {
-    pub(super) fn new(writer: RunWriter, steps: &[Step], mailbox: Mailbox) -> Self {
-        Self { writer, steps: steps.iter().map(|s| (s.id.clone(), s.clone())).collect(), mailbox }
+    pub(super) fn new(writer: RunWriter, steps: &[Step], mailbox: Mailbox, tracer: Tracer) -> Self {
+        let steps = steps.iter().map(|s| (s.id.clone(), s.clone())).collect();
+        Self { writer, steps, mailbox, tracer, counted: Mutex::new(Utc::now()) }
     }
 
     fn apply(&self, run: &mut Run, checkpoint: &Checkpoint, events: &[Event]) {
         for event in events {
             self.apply_event(run, checkpoint, event);
         }
+        self.tracer.store(&run.id, &mut run.trace_data, events);
+        let now = Utc::now();
+        let since = std::mem::replace(&mut *self.counted.lock().unwrap_or_else(PoisonError::into_inner), now);
+        trace::add_latency(&mut run.trace_data, since, now);
         // A commit whose events were lost in a crash leaves steps that look
         // busy although no branch stands at them.
         let active: HashSet<&str> = checkpoint.tokens.iter().map(|t| t.node.as_str()).collect();
@@ -256,3 +274,7 @@ pub(super) fn show_ended(run: &mut Run, status: RunStatus, error: Option<&str>) 
         run.state.insert("error".into(), error.into());
     }
 }
+
+#[cfg(test)]
+#[path = "document_tests.rs"]
+mod tests;

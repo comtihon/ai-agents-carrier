@@ -337,7 +337,9 @@ async fn state_written_past_the_checkpoint_survives_the_next_commit() {
     world.script.gate.add_permits(1);
     let run: Run = world.settled(&id).await;
     assert_eq!(run.state["_agent_progress_slow"], json!({"turn": 3}));
-    assert!(!run.state.contains_key("stray") && !run.state.contains_key("_pending_question"));
+    assert!(!run.state.contains_key("stray"));
+    // Live keys belong to whoever writes them, and null is how one is taken back.
+    assert!(run.state.get("_pending_question").is_none_or(Value::is_null));
 }
 
 /// A person's reply, and what else a working agent keeps on the document, must

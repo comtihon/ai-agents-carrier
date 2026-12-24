@@ -17,6 +17,7 @@ pub mod packs;
 mod registry;
 pub mod runs;
 pub mod scheduler;
+pub mod trace;
 
 use std::time::Duration;
 

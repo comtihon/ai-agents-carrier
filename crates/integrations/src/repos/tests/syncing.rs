@@ -229,3 +229,51 @@ async fn a_connected_machine_is_adopted_unless_it_is_someone_elses() {
     assert!(status.problems[0].error.contains("already enrolled by Other"), "{:?}", status.problems);
     assert!(KnownMachines::find(&*world.service, &their_key).await.unwrap().is_none());
 }
+
+/// Somebody shares the agent with Eve and limits it while the sync is about to
+/// write its own version.
+fn interfere(world: &World) {
+    let change = |agents: &mut std::collections::BTreeMap<String, AgentDefinition>| {
+        let agent = agents.get_mut("reviewer").unwrap();
+        let grants = json!([{"id": "g1", "grantee_type": "user", "grantee_id": "u-eve", "access": "read"}]);
+        agent.ownership.grants = serde_json::from_value(grants).unwrap();
+        agent.max_concurrency = Some(7);
+    };
+    *world.agents.1.lock().unwrap() = Some(Box::new(change));
+}
+
+#[tokio::test]
+async fn a_sync_keeps_what_is_saved_at_the_same_moment() {
+    let (world, origin) = (World::new().await, Origin::new());
+    origin.write("agents/reviewer.yaml", &reviewer()).push();
+    world.connect(&origin, json!({"prune": false})).await;
+    let kept = |world: &World| {
+        let agent = world.agent("reviewer").unwrap();
+        assert!(world.agents.1.lock().unwrap().is_none(), "nobody interfered");
+        assert_eq!((agent.ownership.grants.len(), agent.max_concurrency), (1, Some(7)));
+        // For the next case.
+        let mut undone = AgentDefinition { max_concurrency: None, ..agent.clone() };
+        undone.ownership.grants.clear();
+        world.agents.0.lock().unwrap().insert("reviewer".into(), undone);
+        agent
+    };
+
+    // The file changed.
+    let commit = origin.write("agents/reviewer.yaml", &with(reviewer(), "name", json!("Renamed"))).push();
+    interfere(&world);
+    world.sync().await;
+    let agent = kept(&world);
+    assert_eq!((agent.name.as_str(), agent.source.unwrap().commit), ("Renamed", commit));
+
+    // Only another file did.
+    let commit = origin.write("workflows/review.yaml", &review()).push();
+    interfere(&world);
+    world.sync().await;
+    assert_eq!(kept(&world).source.unwrap().commit, commit);
+
+    // Its file is gone, and the repository leaves such items behind.
+    origin.remove("agents/reviewer.yaml").push();
+    interfere(&world);
+    world.sync().await;
+    assert_eq!(kept(&world).source, None);
+}

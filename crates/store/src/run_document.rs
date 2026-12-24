@@ -74,7 +74,7 @@ pub(crate) fn to_document(run: &Run) -> Result<Document> {
     }
 }
 
-fn mask_object(object: Object) -> Object {
+pub(crate) fn mask_object(object: Object) -> Object {
     match masker().mask_known(Value::Object(object)) {
         Value::Object(object) => object,
         _ => Object::new(),

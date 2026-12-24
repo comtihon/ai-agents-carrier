@@ -68,8 +68,7 @@ pub enum NodeOutcome {
     /// shortens nor repeats the wait.
     ///
     /// `scratch` comes back in [`NodeContext::scratch`]; a resume value does
-    /// not come back, so keep what is still needed of it. Do not use `null`:
-    /// it reads as no scratch, and the step would seem to start anew.
+    /// not come back, so keep what is still needed of it.
     Again { after: Duration, update: State, scratch: Value },
 }
 

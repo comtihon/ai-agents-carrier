@@ -147,7 +147,11 @@ impl Sentry {
     /// Check `Sentry-Hook-Signature` over the raw body. `false` without a
     /// client secret.
     pub async fn verify_signature(&self, body: &[u8], header: Option<&str>) -> bool {
-        let Ok(Some(config)) = self.config().await else { return false };
+        let config = self.config().await.unwrap_or_else(|error| {
+            tracing::error!(%error, "the Sentry settings cannot be read, so no webhook can be verified");
+            None
+        });
+        let Some(config) = config else { return false };
         signature::valid(&config.client_secret, body, header.unwrap_or_default())
     }
 

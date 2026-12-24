@@ -4,6 +4,7 @@
 //! writes are fenced on it. A paused run is held by nobody. Whatever continues
 //! it (a decision, an agent's callback) may arrive at any replica.
 
+mod children;
 mod control;
 mod deferred;
 mod document;

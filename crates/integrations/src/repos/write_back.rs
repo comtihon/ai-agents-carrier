@@ -1,6 +1,6 @@
-//! Changes in carrier to items that came from a repository. The caller has
-//! already checked that the user may change the item.
+//! Changes in carrier to items that came from a repository.
 
+use carrier_auth::visibility::{can_edit, can_manage};
 use carrier_core::model::{Caller, ItemSource, Visibility};
 use carrier_core::{Error, Result};
 
@@ -23,7 +23,9 @@ fn one_line(text: &str) -> String {
 }
 
 impl DefinitionRepos {
-    /// Call before storing `new` over `existing`.
+    /// Call before storing `new` over `existing`, once: what was pushed cannot
+    /// be taken back. Then store it with `Scoped::update_written_back`, which
+    /// keeps the source that is set here.
     ///
     /// What the repository does not define (on or off, a limit, the layout) may
     /// be changed freely. Anything else is refused for a read-only repository,
@@ -89,6 +91,15 @@ impl DefinitionRepos {
             return Err(Error::Forbidden(format!(
                 "{kind} '{id}' is managed by repository '{title}' (read-only): duplicate it to customise it"
             )));
+        }
+        // A push cannot be taken back when the save after it is refused.
+        let allowed = match new {
+            Some(_) => can_edit(caller, existing.standing()),
+            None => can_manage(caller, existing.ownership()),
+        };
+        if !allowed {
+            let verb = if new.is_some() { "change" } else { "delete" };
+            return Err(Error::Forbidden(format!("Only the owner of {kind} '{id}' (or a super admin) may {verb} it")));
         }
         let content = new.map(|item| render(item, &source.path)).transpose()?;
         let subject = caller.subject();

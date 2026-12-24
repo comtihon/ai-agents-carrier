@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carrier_core::model::{AgentDefinition, Caller, Permission, RunStatus, Visibility, WorkflowDefinition};
-use carrier_core::ports::{MaintenanceJob, Repository};
+use carrier_core::model::{
+    AgentDefinition, Caller, Grant, GrantAccess, GranteeType, Permission, RunStatus, Visibility, WorkflowDefinition,
+};
+use carrier_core::ports::{MaintenanceJob, Repository, Versioned};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_workflow::maintenance::{MaintenanceJobs, MaintenanceStep};
 use carrier_workflow::packs::{
@@ -107,6 +110,13 @@ struct Setup {
 }
 
 fn setup(scopes: &[&str]) -> Setup {
+    setup_with(scopes, |stored| stored)
+}
+
+type Workflows = Arc<dyn Repository<WorkflowDefinition>>;
+
+/// `workflows` makes what the service uses of the plain repository.
+fn setup_with(scopes: &[&str], workflows: impl FnOnce(Workflows) -> Workflows) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("nightly.yaml"), NIGHTLY).unwrap();
     std::fs::write(dir.path().join("twice.yaml"), NIGHTLY).unwrap();
@@ -120,7 +130,7 @@ fn setup(scopes: &[&str]) -> Setup {
     let brain = Arc::new(Brain(Mutex::new(scopes.iter().map(|s| (*s).to_owned()).collect())));
     let deps = IntegrationDeps {
         registry: Arc::new(registry(&world.script)),
-        workflows: Arc::new(world.store.repository::<WorkflowDefinition>()),
+        workflows: workflows(Arc::new(world.store.repository::<WorkflowDefinition>())),
         agents: Arc::new(world.store.repository::<AgentDefinition>()),
         values: Arc::new(world.store.key_values()),
         access: Arc::new(TestAccess),
@@ -242,6 +252,85 @@ async fn a_pack_is_seeded_once_and_recreate_resets_it() {
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Missing, false));
     let result = setup.service.recreate(&admin(), "brain", None).await.unwrap();
     assert_eq!(result.created, ["brain-nightly"]);
+}
+
+/// Somebody else saves the workflow right after each of the first `races`
+/// reads: revokes the grants and switches it on.
+struct Contested {
+    stored: Workflows,
+    races: AtomicU32,
+}
+
+#[async_trait]
+impl Repository<WorkflowDefinition> for Contested {
+    async fn get(&self, id: &str) -> Result<Option<WorkflowDefinition>> {
+        Ok(self.get_versioned(id).await?.map(|found| found.item))
+    }
+    async fn list(&self) -> Result<Vec<WorkflowDefinition>> {
+        self.stored.list().await
+    }
+    async fn find(&self, filter: Object) -> Result<Vec<WorkflowDefinition>> {
+        self.stored.find(filter).await
+    }
+    async fn insert(&self, item: &WorkflowDefinition) -> Result<()> {
+        self.stored.insert(item).await
+    }
+    async fn put(&self, item: &WorkflowDefinition) -> Result<()> {
+        self.stored.put(item).await
+    }
+    async fn replace_if(&self, item: &WorkflowDefinition, field: &str, expected: &Value) -> Result<bool> {
+        self.stored.replace_if(item, field, expected).await
+    }
+    async fn delete(&self, id: &str) -> Result<bool> {
+        self.stored.delete(id).await
+    }
+    async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<WorkflowDefinition>>> {
+        let found = self.stored.get_versioned(id).await?;
+        let racing = self.races.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
+        if let Some(found) = found.as_ref().filter(|_| racing) {
+            let mut saved = found.item.clone();
+            saved.ownership.grants.clear();
+            saved.enabled = true;
+            self.stored.put(&saved).await?;
+        }
+        Ok(found)
+    }
+    async fn replace_version(&self, item: &WorkflowDefinition, version: &Value) -> Result<bool> {
+        self.stored.replace_version(item, version).await
+    }
+}
+
+#[tokio::test]
+async fn recreating_does_not_undo_a_change_made_meanwhile() {
+    let grant = Grant {
+        id: "g".into(),
+        grantee_type: GranteeType::User,
+        grantee_id: "bob".into(),
+        grantee_name: None,
+        access: GrantAccess::ReadWrite,
+        granted_by: None,
+        granted_by_name: None,
+        granted_at: None,
+    };
+    for (races, gives_up) in [(1, false), (3, false), (u32::MAX, true)] {
+        let setup = setup_with(&["global"], |stored| Arc::new(Contested { stored, races: AtomicU32::new(races) }));
+        setup.service.seed().await;
+        let mut stored = setup.stored("brain-nightly").await.unwrap();
+        stored.ownership.grants.push(grant.clone());
+        stored.description = "Mine".into();
+        setup.put(&stored).await;
+        let result = setup.service.recreate(&admin(), "brain", None).await;
+        let stored = setup.stored("brain-nightly").await.unwrap();
+        assert!(stored.ownership.grants.is_empty(), "{races}: the revoked grant came back");
+        assert!(stored.enabled, "{races}: the switch was turned back");
+        if gives_up {
+            let error = "workflow 'brain-nightly' is being changed by others; try again";
+            assert_eq!(result, Err(Error::Conflict(error.into())));
+        } else {
+            assert_eq!(result.unwrap().recreated, ["brain-nightly"], "{races}");
+            assert_eq!(stored.description, "Dreams");
+        }
+    }
 }
 
 #[tokio::test]

@@ -15,7 +15,8 @@ impl Checkpoint {
                 return false;
             }
             if other.node == token.node {
-                return matches!(other.status, TokenStatus::Delayed { .. });
+                // One that sleeps in the step itself has passed the join.
+                return !other.admitted && matches!(other.status, TokenStatus::Delayed { .. });
             }
             let mut barriers = later_joins(graph, token, other);
             barriers.extend(other.lost.iter().map(|race| race.fan_in.as_str()));
@@ -23,13 +24,15 @@ impl Checkpoint {
         })
     }
 
-    /// Merge the branches waiting at the same join into token `id`.
+    /// Merge the branches waiting at the same join into token `id`. One that
+    /// began the step keeps its token: it holds a scratch or a resume value.
     pub(crate) fn absorb_siblings(&mut self, id: u64) {
         let Some(mut merged) = self.token(id).cloned() else { return };
         self.tokens.retain(|other| {
             let sibling = other.id != id
                 && other.node == merged.node
                 && other.status == TokenStatus::Ready
+                && !other.admitted
                 && !other.forks.is_disjoint(&merged.forks);
             if sibling {
                 merged.forks.extend(other.forks.iter().cloned());

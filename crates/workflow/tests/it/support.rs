@@ -108,7 +108,10 @@ impl ScriptedNode {
     fn poll(&self, ctx: &NodeContext) -> NodeOutcome {
         let number = |field: &str| self.step.config.get(field).and_then(Value::as_u64).unwrap_or(1);
         let looks = ctx.scratch.as_ref().and_then(Value::as_u64).unwrap_or_default() + 1;
-        let update = Object::from_iter([(self.step.id.clone(), json!(looks))]);
+        let mut update = Object::from_iter([(self.step.id.clone(), json!(looks))]);
+        if looks == 1 {
+            update.insert(format!("{}_began", self.step.id), true.into());
+        }
         if looks == number("looks") {
             return NodeOutcome::Done(update);
         }

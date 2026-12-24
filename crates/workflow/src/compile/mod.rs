@@ -21,6 +21,7 @@ use crate::control;
 use crate::definition::normalize::{next_of, normalized, targets_of};
 use crate::outputs::StepOutputs;
 use crate::registry::StepRegistry;
+use crate::trace::Tracer;
 use router::RouteRouter;
 
 /// How often a step may run in one run unless it says otherwise.
@@ -32,12 +33,18 @@ const DEFAULT_MAX_LOOPS: u32 = 10;
 pub struct Compiler {
     registry: Arc<StepRegistry>,
     outputs: Option<Arc<StepOutputs>>,
+    tracer: Tracer,
 }
 
 impl Compiler {
     /// Without `outputs` every step output stays in state.
     pub fn new(registry: Arc<StepRegistry>, outputs: Option<Arc<StepOutputs>>) -> Self {
-        Self { registry, outputs }
+        Self { registry, outputs, tracer: Tracer::default() }
+    }
+
+    /// Where the steps it compiles note their calls.
+    pub(crate) fn tracer(&self) -> &Tracer {
+        &self.tracer
     }
 
     pub fn registry(&self) -> &StepRegistry {
@@ -103,7 +110,7 @@ impl Compiler {
     ) -> Result<StepNode> {
         let inner = step_type.build(step, &BuildContext { workflow })?;
         let implicit = step_type.implicit_reads(step, workflow);
-        Ok(StepNode::new(step, inner, implicit, self.outputs.clone()))
+        Ok(StepNode::new(step, inner, implicit, self.outputs.clone(), self.tracer.clone()))
     }
 
     fn edges(

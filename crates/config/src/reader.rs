@@ -29,6 +29,13 @@ fn explain(error: &serde_json::Error) -> String {
     }
 }
 
+fn drop_nulls(value: &mut Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|_, field| !field.is_null());
+        fields.values_mut().for_each(drop_nulls);
+    }
+}
+
 impl<'a> Reader<'a> {
     pub fn new(vars: &'a Vars) -> Self {
         let folded = vars.iter().map(|(k, v)| (k.to_uppercase(), v.as_str())).collect();
@@ -145,6 +152,23 @@ impl<'a> Reader<'a> {
             self.problem(name, format!("must be {expected}: {}", explain(&e)));
             T::default()
         })
+    }
+
+    /// A JSON object whose entries stand alone: one that cannot be used is
+    /// left out with a warning, so that it does not stop the deployment.
+    /// `null` in an entry counts as unset.
+    pub fn json_entries<T: DeserializeOwned>(&mut self, name: &str, expected: &str) -> BTreeMap<String, T> {
+        let mut entries = BTreeMap::new();
+        for (key, mut entry) in self.json::<BTreeMap<String, Value>>(name, expected) {
+            drop_nulls(&mut entry);
+            match serde_json::from_value(entry) {
+                Ok(entry) => drop(entries.insert(key, entry)),
+                Err(e) => {
+                    self.warnings.push(format!("{name}: the entry '{key}' is unusable and ignored: {}", explain(&e)));
+                }
+            }
+        }
+        entries
     }
 
     /// One of a closed set of names.

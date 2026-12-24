@@ -82,7 +82,7 @@ settings! {
         maintenance_timeout: Duration = seconds("GBRAIN_MAINTENANCE_TIMEOUT_SECONDS", 90.0, 0.001),
         /// Brains of single teams, by team id or exact name.
         teams: BTreeMap<String, BrainTeam> =
-            json("GBRAIN_TEAMS", "a JSON object of {team id or name: {url, api_key, ...}}"),
+            json_entries("GBRAIN_TEAMS", "a JSON object of {team id or name: {url, api_key, ...}}"),
         /// Extra slug prefixes a workflow may allow its agents to write under,
         /// in `a/b/` form.
         write_prefixes_allowed: Vec<String> = write_prefixes("GBRAIN_WRITE_PREFIXES_ALLOWED"),

@@ -123,3 +123,19 @@ fn a_file_holds_only_what_differs_from_the_defaults() {
     let yaml = String::from_utf8(render(&workflow, "workflows/w.yaml").unwrap()).unwrap();
     assert!(yaml.starts_with("id: w\nname: W\nsteps:\n"), "{yaml}");
 }
+
+#[tokio::test]
+async fn only_who_may_change_an_item_can_push_a_change() {
+    let (world, origin) = synced(json!({"mode": "read_write"})).await;
+    let mut existing = world.agent("reviewer").unwrap();
+    existing.ownership.owner_id = Some("u-admin".into());
+    let before = origin.log();
+    let eve = user("u-eve", "Eve", false);
+    let saved = world.service.before_save(&eve, &existing, &mut renamed(&existing), None).await;
+    let deleted = world.service.before_delete(&eve, &existing).await;
+    for (refused, verb) in [(saved, "change"), (deleted, "delete")] {
+        let expected = format!("Only the owner of agent 'reviewer' (or a super admin) may {verb} it");
+        assert_eq!(refused, Err(Error::Forbidden(expected)));
+    }
+    assert_eq!(origin.log(), before);
+}

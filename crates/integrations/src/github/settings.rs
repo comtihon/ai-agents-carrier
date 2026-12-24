@@ -224,7 +224,11 @@ impl GitHub {
     /// Check `X-Hub-Signature-256` over the raw body. `false` without a
     /// webhook secret.
     pub async fn verify_signature(&self, body: &[u8], header: Option<&str>) -> bool {
-        let Ok(Some(config)) = self.config().await else { return false };
+        let config = self.config().await.unwrap_or_else(|error| {
+            tracing::error!(%error, "the GitHub settings cannot be read, so no delivery can be verified");
+            None
+        });
+        let Some(config) = config else { return false };
         let header = header.unwrap_or_default().trim();
         // GitHub always names the algorithm; a bare digest is not from GitHub.
         header.to_lowercase().starts_with("sha256=") && signature::valid(&config.webhook_secret, body, header)

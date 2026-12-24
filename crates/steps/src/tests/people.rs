@@ -185,3 +185,61 @@ async fn open_decisions_come_with_buttons() {
     let buttons = &body["blocks"][3]["elements"];
     assert_eq!((&buttons[0]["action_id"], &buttons[1]["value"]), (&json!("approve"), &json!("run-7")));
 }
+
+#[tokio::test]
+async fn every_action_of_a_plan_is_a_line() {
+    let actions = json!([
+        {"kind": "add_jobs", "jobs": [
+            {"id": "research", "category": "planning", "agent_id": "eng-researcher", "title": "Read the ticket", "prompt": "p"},
+            {"id": "code", "category": "execution", "agent_id": "eng-coder", "title": "", "prompt": "Implement it",
+             "depends_on": ["research"]},
+        ]},
+        {"kind": "update_job", "job_id": "code", "changes": {"title": "t", "prompt": "p"}},
+        {"kind": "rewind", "job_ids": ["research", "code"], "text": "wrong branch"},
+        {"kind": "remove", "job_ids": ["old"], "text": ""},
+        {"kind": "ask_human", "text": "Which branch?"},
+        {"kind": "finish", "text": "all done"},
+        {"kind": "start", "job_id": "code"},
+    ]);
+    let decisions = json!([
+        {"id": "d1", "kind": "plan", "summary": "Research first", "payload": {"actions": actions}},
+        {"id": "d2", "kind": "question", "summary": "", "payload": {"question": "Is this right?"}},
+    ]);
+    let gate = json!({"type": "dynamic_approval", "step_id": "develop", "plan": "the plan", "decisions": decisions});
+    let expected = [
+        "*[plan]* Research first",
+        "• `research` planning → *eng-researcher*: Read the ticket",
+        "• `code` execution → *eng-coder*: Implement it (after research)",
+        "• update `code`: prompt, title",
+        "• rewind research, code: wrong branch",
+        "• remove old",
+        "• ask_human: Which branch?",
+        "• finish: all done",
+        "*[question]*",
+        "> Is this right?",
+    ];
+    let empty = json!({"type": "dynamic_approval", "plan": "[plan] Research first", "decisions": []});
+    for (gate, lines) in [(gate, expected.join("\n")), (empty, "[plan] Research first".into())] {
+        let chat = Arc::new(FakeChat::default());
+        let state = object(json!({}));
+        let at = Suspension { run_id: "run-1", step_id: "develop", visit: 1, replayed: false, state: &state };
+        let addon = ChatAddon { slack_channel: Some("C-team".into()), ..ChatAddon::default() };
+        notifier(&chat, None).decisions(at, &addon, &object(gate)).await;
+        let post = chat.posts().remove(0);
+        assert_eq!(post["channel"], "C-team");
+        let blocks = &post["body"]["blocks"];
+        assert_eq!(blocks[0]["text"]["text"], "*Decision needed* — step `develop` of run `run-1`");
+        assert_eq!(blocks[1]["text"]["text"], lines);
+    }
+}
+
+#[tokio::test]
+async fn a_template_for_decisions_gets_the_plan() {
+    let chat = Arc::new(FakeChat::default());
+    let state = object(json!({}));
+    let at = Suspension { run_id: "r", step_id: "develop", visit: 1, replayed: false, state: &state };
+    let addon = ChatAddon { slack_payload: Some(r#"{"text": "{plan}"}"#.into()), ..ChatAddon::default() };
+    let gate = object(json!({"type": "dynamic_approval", "plan": "[plan] Research first", "decisions": []}));
+    notifier(&chat, None).decisions(at, &addon, &gate).await;
+    assert_eq!(chat.posts()[0]["body"]["text"], "[plan] Research first");
+}

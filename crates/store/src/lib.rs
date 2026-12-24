@@ -16,6 +16,7 @@ mod lease_queue;
 pub mod memory;
 pub mod mongo;
 mod query;
+mod run_changes;
 mod run_document;
 mod workflow_files;
 

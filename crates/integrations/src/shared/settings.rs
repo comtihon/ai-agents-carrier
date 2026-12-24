@@ -314,7 +314,7 @@ pub fn has_extras(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
 }
 
-/// Mock servers of this crate's tests speak plain HTTP on loopback.
+/// Mock servers of tests speak plain HTTP on loopback.
 fn is_test_server(url: &Url) -> bool {
-    cfg!(test) && url.host_str() == Some("127.0.0.1")
+    cfg!(any(test, feature = "test-upstreams")) && url.host_str() == Some("127.0.0.1")
 }

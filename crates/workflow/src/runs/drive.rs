@@ -59,6 +59,7 @@ impl RunService {
         let mut active = self.active();
         if active.get(&writer.run_id).is_some_and(|a| a.epoch == writer.epoch) {
             active.remove(&writer.run_id);
+            self.deps().compiler.tracer().forget(&writer.run_id);
         }
     }
 
@@ -71,7 +72,12 @@ impl RunService {
         mut inbox: Inbox,
     ) -> Result<End> {
         let graph = Arc::new(self.deps().compiler.compile(workflow)?);
-        let projection = Projection::new(writer.clone(), &workflow.steps, self.0.mailbox.clone());
+        let projection = Projection::new(
+            writer.clone(),
+            &workflow.steps,
+            self.0.mailbox.clone(),
+            self.deps().compiler.tracer().clone(),
+        );
         let engine = Engine::new(graph, Arc::clone(&self.deps().checkpoints))
             .with_observer(Arc::new(projection))
             .with_reducer(Arc::new(StateReducer));
@@ -253,11 +259,7 @@ impl RunService {
         let run = self.run_on_finish(writer, workflow, failed_step).await?;
         self.close_children(run_id, "Parent run is no longer active").await;
         self.stop_agents(run_id).await;
-        for listener in &self.deps().listeners {
-            if let Err(error) = listener.ended(&run).await {
-                tracing::warn!(run = %run_id, %error, "cleaning up after the run failed");
-            }
-        }
+        self.tell_ended(&run).await;
         if let Err(error) = self.0.mailbox.clear(run_id).await {
             tracing::warn!(run = %run_id, %error, "could not clear values left for the run");
         }
@@ -290,7 +292,11 @@ impl RunService {
         writer.edit(|run| drop(run.state.insert(on_finish::RECORD.into(), marker))).await?;
         let state = on_finish::finish_state(&run, failed_step);
         let record = on_finish::execute(&run, steps, state, record).await;
-        writer.edit(|run| drop(run.state.insert(on_finish::RECORD.into(), record))).await
+        let record = |run: &mut Run| {
+            run.state.insert(on_finish::RECORD.into(), record);
+            self.deps().compiler.tracer().store(&run.id, &mut run.trace_data, &[]);
+        };
+        writer.edit(record).await
     }
 
     pub(super) async fn stop_agents(&self, run_id: &str) {

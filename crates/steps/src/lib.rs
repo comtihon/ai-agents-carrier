@@ -50,7 +50,7 @@ pub use execute::{ConversationCleanup, Execute};
 pub use http_call::HttpCall;
 pub use human_approval::HumanApproval;
 pub use llm::Llm;
-pub use mcp::Mcp;
+pub use mcp::{text_of as mcp_result_text, Mcp};
 pub use meta_llm::MetaLlm;
 pub use pubsub_publish::{PubsubPublish, TopicPublisher};
 pub use python::Python;

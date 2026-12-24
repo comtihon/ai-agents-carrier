@@ -24,6 +24,7 @@ pub use pack::{Pack, PackDefinition, PackWorkflow};
 pub use scopes::{IntegrationScopes, GLOBAL};
 pub use system::{system_pack, SystemIntegration};
 
+use crate::definition::{change_stored, Written};
 use crate::registry::StepRegistry;
 
 /// Key-value namespace of "this default workflow was created here once".
@@ -137,6 +138,12 @@ fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&Work
     }
 }
 
+fn may_write(pack: &Pack, stored: Option<&WorkflowDefinition>) -> bool {
+    let Some(foreign) = stored.filter(|s| s.managed_by.as_ref() != Some(&pack.managed_by())) else { return true };
+    tracing::warn!(workflow = %foreign.id, "exists and is not managed by its integration's pack; left alone");
+    false
+}
+
 impl IntegrationWorkflows {
     pub fn new(deps: IntegrationDeps, integrations: Vec<Integration>) -> Self {
         Self { deps, integrations }
@@ -201,17 +208,14 @@ impl IntegrationWorkflows {
         for workflow in &pack.workflows {
             self.mark_seeded(pack, workflow, &scope).await?;
             let id = workflow_id(name, &workflow.default_key, &scope);
-            let stored = self.deps.workflows.get(&id).await?;
-            if !self.may_write(pack, stored.as_ref()) {
-                continue;
-            }
-            let fresh = build(pack, workflow, &scope, stored.as_ref());
-            if stored.is_some() {
-                self.deps.workflows.put(&fresh).await?;
-                result.recreated.push(id);
-            } else {
-                self.deps.workflows.insert(&fresh).await?;
-                result.created.push(id);
+            // Grants and the switch are taken from the version that is replaced.
+            let reset = |stored: Option<&WorkflowDefinition>| {
+                may_write(pack, stored).then(|| build(pack, workflow, &scope, stored))
+            };
+            match change_stored(&*self.deps.workflows, &id, reset).await? {
+                Written::Created => result.created.push(id),
+                Written::Replaced => result.recreated.push(id),
+                Written::Nothing => {}
             }
         }
         Ok(result)
@@ -267,12 +271,6 @@ impl IntegrationWorkflows {
     async fn mark_seeded(&self, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
         let marker = json!({ "pack_version": workflow.pack_version, "at": Utc::now() });
         self.deps.values.set_once(SEEDED, &seed_key(pack, workflow, scope), marker, None).await
-    }
-
-    fn may_write(&self, pack: &Pack, stored: Option<&WorkflowDefinition>) -> bool {
-        let Some(foreign) = stored.filter(|s| s.managed_by.as_ref() != Some(&pack.managed_by())) else { return true };
-        tracing::warn!(workflow = %foreign.id, "exists and is not managed by its integration's pack; left alone");
-        false
     }
 
     async fn ensure_agents(&self, pack: &Pack) -> Result<()> {

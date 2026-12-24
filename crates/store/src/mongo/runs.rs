@@ -9,7 +9,7 @@ use carrier_core::{Object, Result, Value};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::ReturnDocument;
+use mongodb::options::{ReturnDocument, UpdateModifications};
 use mongodb::{Collection, Cursor};
 
 use super::error::{duplicate_key, fault};
@@ -18,6 +18,7 @@ use super::MongoStore;
 use crate::codec::{date_from, encode, encode_value, Unrepresentable};
 use crate::indexes::{collections, UNIQUE_PR_HEAD, UNIQUE_TRIGGER};
 use crate::lease_queue::expiry;
+use crate::run_changes::Changes;
 use crate::run_document::{self as document, to_run, to_runs, HEAVY, OWNERSHIP, WORKSPACES};
 
 /// Runs in `graph_runs`.
@@ -102,9 +103,25 @@ impl MongoRunStore {
     }
 
     /// Whether `filter` matched the run.
-    async fn write(&self, id: &str, filter: Document, update: Document) -> Result<bool> {
+    async fn write(&self, id: &str, filter: Document, update: impl Into<UpdateModifications>) -> Result<bool> {
         let result = self.runs.update_one(filter, update).await.map_err(fault(&what(id)))?;
         Ok(result.matched_count == 1)
+    }
+
+    /// Write only while the run is at the epoch it was loaded at.
+    async fn write_fenced(&self, run: &Run, update: impl Into<UpdateModifications>) -> Result<()> {
+        let fence = doc! {"_id": &run.id, "epoch": at_epoch(run.epoch)?};
+        if self.write(&run.id, fence, update).await? {
+            return Ok(());
+        }
+        let stored = self.runs.find_one(doc! {"_id": &run.id}).projection(doc! {"epoch": 1}).await;
+        match stored.map_err(fault(&what(&run.id)))? {
+            Some(Row(stored)) => {
+                let epoch = stored.get("epoch").and_then(|e| e.as_i64().or(e.as_i32().map(i64::from)));
+                Err(document::stale(run, epoch.and_then(|e| u64::try_from(e).ok()).unwrap_or_default()))
+            }
+            None => Err(document::missing(&run.id)),
+        }
     }
 
     fn held(id: &str, owner: &str, epoch: u64) -> Result<Document> {
@@ -141,18 +158,12 @@ impl RunStore for MongoRunStore {
             fields.remove(field);
         }
         fields.insert("updated_at", date_from(Utc::now()));
-        let fence = doc! {"_id": &run.id, "epoch": at_epoch(run.epoch)?};
-        if self.write(&run.id, fence, doc! {"$set": fields}).await? {
-            return Ok(());
-        }
-        let stored = self.runs.find_one(doc! {"_id": &run.id}).projection(doc! {"epoch": 1}).await;
-        match stored.map_err(fault(&what(&run.id)))? {
-            Some(Row(stored)) => {
-                let epoch = stored.get("epoch").and_then(|e| e.as_i64().or(e.as_i32().map(i64::from)));
-                Err(document::stale(run, epoch.and_then(|e| u64::try_from(e).ok()).unwrap_or_default()))
-            }
-            None => Err(document::missing(&run.id)),
-        }
+        self.write_fenced(run, doc! {"$set": fields}).await
+    }
+
+    async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
+        let changes = Changes::between(read, run)?.with("updated_at", date_from(Utc::now()));
+        self.write_fenced(run, changes.into_update()).await
     }
 
     async fn patch(&self, id: &str, fields: Object) -> Result<()> {
@@ -346,14 +357,7 @@ impl RunStore for MongoRunStore {
     }
 
     async fn unset_state(&self, id: &str, keys: &[String]) -> Result<()> {
-        // `$unset` would read a dot in a key as a path.
-        let keys: Vec<_> = keys.iter().map(|key| document::stored_key(key)).collect();
-        let entries = doc! {"$objectToArray": {"$ifNull": ["$state", {}]}};
-        let gone = doc! {"$in": ["$$entry.k", {"$literal": keys}]};
-        let left = doc! {"$filter": {"input": entries, "as": "entry", "cond": {"$not": [gone]}}};
-        let update = vec![doc! {"$set": {"state": {"$arrayToObject": left}}}];
-        let result = self.runs.update_one(doc! {"_id": id}, update).await.map_err(fault(&what(id)))?;
-        if result.matched_count == 1 {
+        if self.write(id, doc! {"_id": id}, Changes::unset_state(keys).into_update()).await? {
             return Ok(());
         }
         Err(document::missing(id))

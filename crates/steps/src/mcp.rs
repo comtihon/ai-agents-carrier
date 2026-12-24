@@ -105,7 +105,7 @@ impl Node for McpNode {
 
 /// The readable part of a tool result: texts as they are, text attachments
 /// decoded, anything binary as a placeholder.
-fn text_of(result: &Value) -> String {
+pub fn text_of(result: &Value) -> String {
     let blocks = result["content"].as_array().map(Vec::as_slice).unwrap_or_default();
     if blocks.is_empty() {
         return match result.get("structuredContent") {

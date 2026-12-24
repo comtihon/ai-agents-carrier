@@ -7,6 +7,11 @@ license-file.workspace = true
 publish.workspace = true
 description = "GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM and MCP adapters"
 
+[features]
+# For tests of other crates only: plain HTTP to 127.0.0.1 where a public address
+# is required otherwise, and definition repositories on this disk.
+test-upstreams = []
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

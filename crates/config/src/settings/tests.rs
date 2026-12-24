@@ -266,8 +266,31 @@ fn team_brains_take_every_documented_key() {
     };
     assert_eq!(s.brain.teams["Team Two"].auth, expected);
     assert_eq!(s.brain.teams["t3"].auth, BrainTeamAuth::default());
+}
 
-    let unknown = r#"{"t": {"url": "https://b", "auth": {"type": "basic"}}}"#;
-    let error = try_settings(&[("GBRAIN_TEAMS", unknown)]).unwrap_err().to_string();
-    assert!(error.contains("GBRAIN_TEAMS") && error.contains("client_credentials"), "{error}");
+#[test]
+fn an_unusable_team_brain_does_not_stop_the_deployment() {
+    let teams = r#"{
+        "good": {"url": "https://b", "api_key": null, "auth": null},
+        "no-url": {"api_key": "hunter2-secret"},
+        "basic": {"url": "https://b", "auth": {"type": "basic", "client_secret": "hunter2-secret"}},
+        "text": "hunter2-secret",
+        "timeout": {"url": "https://b", "timeout_seconds": "hunter2-secret"}}"#;
+    let s = settings(&[("GBRAIN_TEAMS", teams)]);
+    assert_eq!(s.brain.teams.keys().collect::<Vec<_>>(), ["good"]);
+    assert_eq!((&s.brain.teams["good"].api_key, s.brain.teams["good"].auth.kind), (&None, BrainAuthType::ApiKey));
+    let warnings = s.warnings.join("\n");
+    assert_eq!(s.warnings.len(), 4, "{warnings}");
+    for expected in
+        ["'no-url' is unusable and ignored: missing field `url`", "'basic' is", "client_credentials", "'text'"]
+    {
+        assert!(warnings.contains(expected), "{expected}: {warnings}");
+    }
+    assert!(warnings.lines().all(|line| line.starts_with("GBRAIN_TEAMS: ")) && !warnings.contains("hunter2"));
+
+    // What is no object at all is a mistake about the whole variable.
+    for broken in ["[]", "{"] {
+        let error = try_settings(&[("GBRAIN_TEAMS", broken)]).unwrap_err().to_string();
+        assert!(error.contains("GBRAIN_TEAMS: must be a JSON object"), "{error}");
+    }
 }

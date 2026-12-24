@@ -205,3 +205,28 @@ async fn the_entry_of_a_step_is_not_overwritten_by_its_looks() {
     completed(b.start().await);
     assert_eq!(b.store.load_entry(RUN, "a").await.unwrap(), Some(State::new()));
 }
+
+/// `Some(null)` is a scratch and a value like any other, also once stored.
+#[tokio::test]
+async fn null_is_kept_by_a_restart() {
+    let node = step(|ctx: NodeContext| async move {
+        Ok(match (ctx.scratch, ctx.resume) {
+            (_, Some(value)) => NodeOutcome::set("got", value),
+            (None, _) => NodeOutcome::again(LONG, json!(null)),
+            (Some(_), _) => NodeOutcome::suspend(Interrupt::new("agent", json!(null))),
+        })
+    });
+    let b = Bench::new(graph("a", Graph::builder().task("a", node, to("END"))));
+    let asleep = b.stopped_after(Command::Start(State::new())).await;
+    assert_eq!(serde_json::from_value::<Checkpoint>(json!(asleep)).unwrap(), asleep);
+    assert_eq!(asleep.tokens[0].scratch, Some(json!(null)));
+    wake_now(&b).await;
+    assert_eq!(waiting(b.run(Command::Recover).await), ["a"]);
+    let mut answered = b.checkpoint().await;
+    answered.tokens[0].status = TokenStatus::Ready;
+    answered.tokens[0].resume = Some(json!(null));
+    assert_eq!(serde_json::from_value::<Checkpoint>(json!(answered)).unwrap(), answered);
+    // Absent is absent.
+    answered.tokens[0].resume = None;
+    assert_eq!(serde_json::from_value::<Checkpoint>(json!(answered)).unwrap(), answered);
+}

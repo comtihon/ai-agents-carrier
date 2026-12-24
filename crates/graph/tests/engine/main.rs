@@ -8,5 +8,6 @@ mod failures;
 mod races;
 mod routing;
 mod sleeping;
+mod sleeping_branches;
 mod support;
 mod suspension;

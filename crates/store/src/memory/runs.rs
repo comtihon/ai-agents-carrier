@@ -11,6 +11,7 @@ use mongodb::bson::{Bson, Document};
 
 use super::{lock, Shared};
 use crate::lease_queue::expiry;
+use crate::run_changes::Changes;
 use crate::run_document::{self as document, to_document, to_run, UNOWNED_GRACE};
 
 /// Runs of one process.
@@ -137,6 +138,19 @@ impl RunStore for MemoryRunStore {
             runner_workspaces: std::mem::take(&mut current.runner_workspaces),
             ..new
         };
+        Ok(())
+    }
+
+    async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
+        let changes = Changes::between(read, run)?;
+        let mut runs = lock(&self.runs);
+        let current = runs.get_mut(&run.id).ok_or_else(|| document::missing(&run.id))?;
+        if current.epoch != run.epoch {
+            return Err(document::stale(run, current.epoch));
+        }
+        let mut changed = to_document(current)?;
+        changes.apply(&mut changed);
+        *current = Run { updated_at: Utc::now(), ..to_run(changed)? };
         Ok(())
     }
 

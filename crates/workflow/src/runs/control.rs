@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use carrier_core::model::{Caller, Permission, Run, RunKind, RunStatus, StepStatus, WorkflowDefinition};
-use carrier_core::ports::RunFilter;
+use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::{Error, Result};
 use carrier_graph::{Command, TokenStatus};
 
@@ -198,38 +197,6 @@ impl RunService {
         if let Some(active) = self.active().remove(run_id) {
             active.lost.cancel();
         }
-    }
-
-    /// End the unfinished job runs of a run whose dynamic step is gone.
-    pub(super) async fn close_children(&self, run_id: &str, reason: &str) {
-        let filter = RunFilter {
-            parent_run_id: Some(run_id.to_owned()),
-            include_jobs: true,
-            statuses: RunStatus::INCOMPLETE.to_vec(),
-            limit: 500,
-            ..RunFilter::default()
-        };
-        let children = match self.deps().runs.list(&filter).await {
-            Ok((children, _)) => children,
-            Err(error) => {
-                tracing::warn!(run = run_id, %error, "could not look for the run's jobs");
-                return;
-            }
-        };
-        for child in children.into_iter().filter(|c| c.kind == RunKind::Job) {
-            if let Err(error) = self.close_job(&child.id, reason).await {
-                tracing::warn!(run = run_id, job = %child.id, %error, "could not stop a job of the run");
-            }
-        }
-    }
-
-    pub(super) async fn close_job(&self, job_id: &str, reason: &str) -> Result<()> {
-        self.stop_agents(job_id).await;
-        let Some(claimed) = self.claim(job_id, true).await? else { return Ok(()) };
-        let writer = RunWriter::new(Arc::clone(&self.deps().runs), &claimed);
-        writer.edit(|run| show_ended(run, RunStatus::Cancelled, Some(reason))).await?;
-        self.release(&writer, false).await;
-        Ok(())
     }
 }
 

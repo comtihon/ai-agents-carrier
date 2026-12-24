@@ -180,12 +180,12 @@ impl SentryDispatcher {
         let mut counts = Dispatched::default();
         let Some(issue) = Issue::read(resource.trim(), payload) else { return Ok(counts) };
         for workflow in self.workflows.list().await?.into_iter().filter(|w| w.enabled) {
-            let mut triggers = workflow.steps.iter().filter(|s| s.kind == TRIGGER_TYPE).peekable();
-            if triggers.peek().is_none() {
+            let triggers: Vec<_> = workflow.steps.iter().filter(|s| s.kind == TRIGGER_TYPE).collect();
+            if triggers.is_empty() {
                 continue;
             }
             // The first trigger that matches wins: one run per workflow.
-            let matching = triggers.find_map(|step| {
+            let matching = triggers.into_iter().find_map(|step| {
                 let filter: Filter = step.parse().ok()?;
                 filter.matches(&issue).then_some((step, filter))
             });

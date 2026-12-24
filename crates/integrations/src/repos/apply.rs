@@ -13,7 +13,7 @@ use carrier_auth::visibility::granted;
 use carrier_core::model::{
     AgentDefinition, Caller, Document, GranteeType, ItemSource, Owned, ResourceKind, Visibility, WorkflowDefinition,
 };
-use carrier_core::ports::Repository;
+use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{json, Error, Result};
 use carrier_workflow::definition::Definitions as Preparation;
 use chrono::Utc;
@@ -80,25 +80,31 @@ impl Outcome {
     }
 }
 
-/// Change a stored document that has a `revision`, without losing anybody
-/// else's change. `None` when it is gone.
+/// Change a stored document without losing anybody else's change: `change` runs
+/// again on the newer one when someone was faster. `None` when it is gone.
+///
+/// A `revision`, where the document has one, is counted up for writers that
+/// compare only that.
 pub(super) async fn edit<T: Document>(
     repository: &dyn Repository<T>,
     id: &str,
     mut change: impl FnMut(&mut T) + Send,
 ) -> Result<Option<T>> {
     for _ in 0..MAX_RACES {
-        let Some(mut item) = repository.get(id).await? else { return Ok(None) };
+        let Some(Versioned { mut item, version }) = repository.get_versioned(id).await? else { return Ok(None) };
         change(&mut item);
         let mut fields = serde_json::to_value(&item).map_err(Error::internal)?;
-        let revision = fields["revision"].take();
-        fields["revision"] = json!(revision.as_u64().unwrap_or_default() + 1);
+        fields["revision"] = json!(fields["revision"].as_u64().unwrap_or_default() + 1);
         let item = serde_json::from_value(fields).map_err(Error::internal)?;
-        if repository.replace_if(&item, "revision", &revision).await? {
+        if repository.replace_version(&item, &version).await? {
             return Ok(Some(item));
         }
     }
-    Err(Error::Conflict(format!("{} '{id}' is changed by too many writers, try again", T::KIND)))
+    Err(too_many_races::<T>(id))
+}
+
+fn too_many_races<T: Document>(id: &str) -> Error {
+    Error::Conflict(format!("{} '{id}' is changed by too many writers, try again", T::KIND))
 }
 
 /// Short names, as they appear in a sync's report.
@@ -304,9 +310,27 @@ impl Pass<'_> {
     }
 
     async fn save<T: Definition>(&mut self, repository: &Arc<dyn Repository<T>>, file: &Parsed<T>) -> Result<()> {
-        let existing = repository.get(file.item.id()).await?;
+        for _ in 0..MAX_RACES {
+            if self.save_over(repository, file).await? {
+                return Ok(());
+            }
+        }
+        Err(too_many_races::<T>(file.item.id()))
+    }
+
+    /// Decided on the version that is stored now; false when that was replaced
+    /// before the result could be.
+    async fn save_over<T: Definition>(
+        &mut self,
+        repository: &Arc<dyn Repository<T>>,
+        file: &Parsed<T>,
+    ) -> Result<bool> {
+        let (existing, version) = match repository.get_versioned(file.item.id()).await? {
+            Some(Versioned { item, version }) => (Some(item), version),
+            None => (None, json!(null)),
+        };
         if self.taken(existing.as_ref(), &file.path) {
-            return Ok(());
+            return Ok(true);
         }
         let mut item = file.item.clone();
         item.set_source(Some(self.source(file)));
@@ -318,24 +342,29 @@ impl Pass<'_> {
         self.check_references(&item).await?;
         if let Some(stored) = &existing {
             if item.ownership() == stored.ownership() && canonical(&item)? == canonical(stored)? {
-                if item.source() != stored.source() {
-                    // Another file of the commit changed.
-                    let mut stored = stored.clone();
-                    stored.set_source(item.source().cloned());
-                    repository.put(&stored).await?;
+                if item.source() == stored.source() {
+                    return Ok(true);
                 }
-                return Ok(());
+                // Another file of the commit changed.
+                let mut stored = stored.clone();
+                stored.set_source(item.source().cloned());
+                return repository.replace_version(&stored, &version).await;
             }
         }
         item.prepare(self.items).await?;
         item.stamp(existing.as_ref(), Utc::now());
-        match existing {
-            Some(_) => repository.put(&item).await?,
-            None => repository.insert(&item).await?,
+        let written = match existing {
+            Some(_) => repository.replace_version(&item, &version).await?,
+            None => match repository.insert(&item).await {
+                Err(Error::Conflict(_)) => false,
+                inserted => inserted.map(|()| true)?,
+            },
+        };
+        if written {
+            item.saved(self.items).await;
+            self.out.changed.push(format!("{}:{}", kind_of::<T>(), item.id()));
         }
-        item.saved(self.items).await;
-        self.out.changed.push(format!("{}:{}", kind_of::<T>(), item.id()));
-        Ok(())
+        Ok(written)
     }
 
     /// The rule for every save: an item uses only what is at least as widely
@@ -428,7 +457,7 @@ impl Pass<'_> {
         wanted: &BTreeSet<String>,
         delete: bool,
     ) -> Result<()> {
-        for mut item in repository.list().await? {
+        for item in repository.list().await? {
             // A file that is there but broken keeps its last good version.
             if !mine(&item, self.repo) || wanted.contains(item.id()) || self.out.failed(path_of(&item)) {
                 continue;
@@ -447,8 +476,7 @@ impl Pass<'_> {
                     "deleted"
                 }
             } else {
-                item.set_source(None);
-                repository.put(&item).await?;
+                edit(&**repository, item.id(), |item| item.set_source(None)).await?;
                 "detached"
             };
             self.out.changed.push(format!("{}:{}:{how}", kind_of::<T>(), item.id()));

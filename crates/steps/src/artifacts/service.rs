@@ -129,6 +129,12 @@ impl DataArtifacts {
         })
     }
 
+    /// The bytes of an artifact, wherever they are, for a caller that cannot
+    /// follow a redirect. Errors as from [`Self::deliver`].
+    pub async fn open(&self, artifact: &DataArtifact) -> Result<Download> {
+        download::open(&*self.streams, artifact).await
+    }
+
     /// Object storage serves the stored form only. Where it cannot sign,
     /// carrier serves the bytes itself.
     async fn signed_url(&self, artifact: &DataArtifact) -> Result<Option<String>> {

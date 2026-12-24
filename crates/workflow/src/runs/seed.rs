@@ -123,6 +123,7 @@ pub(super) fn rewind(mut checkpoint: Checkpoint) -> Checkpoint {
         };
         if !kept {
             token.status = TokenStatus::Ready;
+            token.attempt = 1;
             token.resume = None;
             token.scratch = None;
         }

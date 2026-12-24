@@ -12,6 +12,7 @@ use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
 
 use crate::outputs::{named_keys, Origin, OutputRef, Reads, StepOutputs};
+use crate::trace::Tracer;
 
 /// State key: a person rejected an approval and nothing has paused the run
 /// since. A run that ends like this is `rejected`. In state, so that it
@@ -38,6 +39,7 @@ pub(crate) struct StepNode {
     reads: Reads,
     inner: Arc<dyn Node>,
     outputs: Option<Arc<StepOutputs>>,
+    tracer: Tracer,
 }
 
 impl StepNode {
@@ -48,6 +50,7 @@ impl StepNode {
         inner: Arc<dyn Node>,
         implicit: Option<Vec<String>>,
         outputs: Option<Arc<StepOutputs>>,
+        tracer: Tracer,
     ) -> Self {
         let reads = implicit.map_or(Reads::All, |implicit| {
             let mut keys = named_keys(step);
@@ -62,6 +65,7 @@ impl StepNode {
             reads,
             inner,
             outputs,
+            tracer,
         }
     }
 
@@ -151,7 +155,7 @@ impl StepNode {
         if let Some(outputs) = &self.outputs {
             ctx.state = Arc::new(outputs.resolve(&self.step_id, &ctx.state, &self.reads).await?);
         }
-        let outcome = self.inner.run(ctx.clone()).await?;
+        let outcome = self.tracer.scope(&ctx.run_id, self.inner.run(ctx.clone())).await?;
         let suspends = matches!(outcome, NodeOutcome::Suspend { .. });
         let finish = |mut update: Object| {
             note_decision(&ctx, resume.as_ref(), suspends, &mut update);

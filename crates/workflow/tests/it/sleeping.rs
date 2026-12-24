@@ -5,6 +5,7 @@ use std::time::Duration;
 use carrier_core::model::{Caller, RunStatus, StepStatus};
 use carrier_core::ports::RunStore;
 use carrier_core::{json, Value};
+use carrier_graph::Checkpointer;
 use carrier_store::memory::MemoryBlobStore;
 use carrier_store::MemoryStore;
 
@@ -113,10 +114,32 @@ async fn a_guard_that_turns_false_does_not_skip_a_step_that_has_begun() {
 #[tokio::test]
 async fn on_finish_waits_in_place() {
     let world = World::new();
-    let finish = json!([{"id": "wait", "type": "poll", "looks": 3, "pause_ms": 1}]);
+    let finish = json!([{"id": "wait", "type": "poll", "looks": 3, "pause_ms": 1}, {"id": "tell", "type": "notify"}]);
     world.save(json!({"id": "wf", "steps": [{"id": "a", "type": "work"}], "on_finish": finish})).await;
     let id = world.start_saved("wf").await;
     let run = world.settled(&id).await;
     assert_eq!(run.state["_on_finish"]["steps"]["wait"]["status"], "finished");
     assert_eq!(world.script.count("wait"), 3);
+    // What an earlier look stored is there for the next step.
+    let seen = world.script.seen("tell");
+    assert_eq!((&seen["wait"], &seen["wait_began"]), (&json!(3), &json!(true)));
+}
+
+/// The attempts a look had used up belong to the run that ended.
+#[tokio::test]
+async fn a_retried_run_has_all_its_attempts_again() {
+    let world = World::new();
+    let id = asleep(&world, polling(2, HOUR)).await;
+    world.runs.terminate(&Caller::System, &id).await.unwrap();
+    world.settled(&id).await;
+    let checkpoints = world.store.checkpointer();
+    let mut checkpoint = checkpoints.load(&id).await.unwrap().unwrap();
+    checkpoint.seq += 1;
+    checkpoint.tokens[0].attempt = 3;
+    checkpoints.commit(&checkpoint).await.unwrap();
+    world.runs.retry(&Caller::System, &id).await.unwrap();
+    eventually("the step looks", || async { world.script.count("wait") == 2 }).await;
+    eventually("the look is stored", || async { world.get(&id).await.state["wait"] == 1 }).await;
+    assert_eq!(checkpoints.load(&id).await.unwrap().unwrap().tokens[0].attempt, 1);
+    world.runs.terminate(&Caller::System, &id).await.unwrap();
 }

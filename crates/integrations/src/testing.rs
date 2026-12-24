@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carrier_core::model::{Document, Run, RunStatus, RunnerWorkspace};
 use carrier_core::ports::{
-    KeyValueStore, Repository, RunFilter, RunGroup, RunStarter, RunStore, SecretSource, StartRun,
+    KeyValueStore, Repository, RunFilter, RunGroup, RunStarter, RunStore, SecretSource, StartRun, Versioned,
 };
 use carrier_core::step::{BuildContext, Step, StepType};
 use carrier_core::{Error, Object, Result, Value};
@@ -62,12 +62,15 @@ impl KeyValueStore for MemoryKv {
     }
 }
 
-/// Definitions in memory.
-pub struct MemoryRepo<T>(pub Mutex<BTreeMap<String, T>>);
+type Interference<T> = Box<dyn FnOnce(&mut BTreeMap<String, T>) + Send>;
+
+/// Definitions in memory. The second part is done by somebody else, once,
+/// right before the next [`Repository::replace_version`].
+pub struct MemoryRepo<T>(pub Mutex<BTreeMap<String, T>>, pub Mutex<Option<Interference<T>>>);
 
 impl<T> Default for MemoryRepo<T> {
     fn default() -> Self {
-        Self(Mutex::default())
+        Self(Mutex::default(), Mutex::default())
     }
 }
 
@@ -108,6 +111,20 @@ impl<T: Document> Repository<T> for MemoryRepo<T> {
     }
     async fn delete(&self, id: &str) -> Result<bool> {
         Ok(self.0.lock().unwrap().remove(id).is_some())
+    }
+    async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<T>>> {
+        let item = self.get(id).await?;
+        Ok(item.map(|item| Versioned { version: serde_json::to_value(&item).unwrap(), item }))
+    }
+    async fn replace_version(&self, item: &T, version: &Value) -> Result<bool> {
+        if let Some(interfere) = self.1.lock().unwrap().take() {
+            interfere(&mut self.0.lock().unwrap());
+        }
+        let current = self.get(item.id()).await?.map(|current| serde_json::to_value(current).unwrap());
+        if current.as_ref() != Some(version) {
+            return Ok(false);
+        }
+        self.put(item).await.map(|()| true)
     }
 }
 
