@@ -195,7 +195,8 @@ Tokens from an OAuth2 JWT bearer grant, for data sources that ask for one.
 ## Error reporting
 
 Errors are written to the log. With a DSN they are also sent to a Sentry project,
-as are panics. A report holds the message and the fields of the log line, with
+as are panics and failed workflow runs (one group per workflow and step, the
+error in its fields). A report holds the message and the fields of the log line, with
 secrets masked as in the log and also by name (`api_key`, `password: …`); it has no
 request headers, bodies, user or address. What cannot be masked is not sent.
 
