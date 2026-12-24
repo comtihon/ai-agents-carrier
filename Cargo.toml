@@ -25,6 +25,7 @@ graphql-parser = "0.4"
 jmespath = "0.5"
 rustpython-parser = "0.4"
 serde_norway = "0.9"
+granit-parser = { version = "2", default-features = false }
 mongodb = { version = "3", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 serde_path_to_error = "0.1"
 wiremock = "0.6"
@@ -48,13 +49,19 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 chrono-tz = "0.10"
 croner = "5"
 tempfile = "3"
+rustix = { version = "1", features = ["process"] }
 csv = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "multipart", "query", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { version = "0.7", default-features = false, features = ["cors"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 carrier-agents = { path = "crates/agents" }
 carrier-auth = { path = "crates/auth" }
 carrier-config = { path = "crates/config" }
 carrier-core = { path = "crates/core" }
 carrier-datasources = { path = "crates/datasources" }
+carrier-dynamic = { path = "crates/dynamic" }
 carrier-expr = { path = "crates/expr" }
 carrier-graph = { path = "crates/graph" }
 carrier-integrations = { path = "crates/integrations" }

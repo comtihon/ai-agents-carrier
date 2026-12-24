@@ -156,7 +156,7 @@ pub enum McpBroker {
 }
 
 /// An MCP server agents may be granted.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct McpIntegration {
     /// Its name.
     pub name: String,
@@ -211,6 +211,17 @@ pub struct McpIntegration {
     /// GitHub App servers: also hand out read-only clone credentials.
     #[serde(default)]
     pub git_read: bool,
+}
+
+/// Identity only: arguments and URLs may contain credentials.
+impl std::fmt::Debug for McpIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpIntegration")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
 }
 
 impl McpIntegration {

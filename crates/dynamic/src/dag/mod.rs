@@ -1,0 +1,281 @@
+//! The rules of a job plan: events in; launches, stops and answers out.
+//!
+//! [`Dag`] does no I/O. Rules settle the routine: a finished job frees those
+//! that wait for it, a failed attempt is retried, a validator's `fail` sends
+//! the work back. Everything else becomes a [`Situation`] for the meta-agent,
+//! which [`crate::pass`] asks.
+
+mod apply;
+mod events;
+mod input;
+mod launch;
+mod result;
+mod review;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use carrier_agents::limits::UsageLimit;
+use carrier_core::{json, Object, Value};
+use chrono::Utc;
+
+use crate::config::DynamicConfig;
+use crate::record::{
+    AttemptReason, AttemptStatus, Decision, DynamicRecord, DynamicStatus, Job, JobStatus, Situation, SituationKind,
+};
+use crate::text::clip;
+
+pub(crate) use apply::kind_of;
+pub(crate) use input::{output_fields, required_fields};
+pub(crate) use result::{lifted_outputs, reset_for_retry, result_of};
+
+/// What does not change while the step runs.
+pub(crate) struct Scope {
+    pub run_id: String,
+    pub config: DynamicConfig,
+    pub request: String,
+    pub roster: String,
+    /// Agent → the quota it shares with others.
+    pub keys: BTreeMap<String, String>,
+    pub fail_on_quota: bool,
+}
+
+impl Scope {
+    pub fn quota_key(&self, agent_id: &str) -> String {
+        self.keys.get(agent_id).cloned().unwrap_or_else(|| format!("agent:{agent_id}"))
+    }
+}
+
+/// An attempt to start.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Launch {
+    pub job: Job,
+    pub attempt: u32,
+    pub child_run_id: String,
+    pub payload: Object,
+}
+
+/// Something for the working agent of a job run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Letter {
+    /// The answer it waits for.
+    Answer { child_run_id: String, text: String },
+    /// `urgent`: cut its current turn short.
+    Message { child_run_id: String, text: String, urgent: bool },
+}
+
+/// A runtime's quota was used or found spent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum QuotaNews {
+    Hit(String, UsageLimit),
+    /// `answered`: it did its work, which proves that it has quota.
+    Done {
+        key: String,
+        answered: bool,
+    },
+}
+
+/// What has to be done about a change of the plan, after it was stored.
+#[derive(Debug, Default)]
+pub(crate) struct Orders {
+    pub launches: Vec<Launch>,
+    /// Job runs to stop.
+    pub stops: Vec<String>,
+    pub letters: Vec<Letter>,
+    pub quota: Vec<QuotaNews>,
+}
+
+pub(crate) struct Dag<'a> {
+    pub scope: &'a Scope,
+    pub record: DynamicRecord,
+    pub orders: Orders,
+    /// Jobs whose agent waits for the answer to a question.
+    live: BTreeSet<String>,
+}
+
+impl<'a> Dag<'a> {
+    pub fn new(scope: &'a Scope, record: DynamicRecord) -> Self {
+        let live_job = |situation: &Situation| {
+            (situation.kind == SituationKind::LiveQuestion).then(|| situation.job_id.clone()).flatten()
+        };
+        let mut live: BTreeSet<String> = record.situations.iter().filter_map(live_job).collect();
+        // Those already shown to the meta-agent, whose answer waits for a person.
+        live.extend(record.open_decisions().flat_map(situations_of).filter_map(|s| live_job(&s)));
+        Self { scope, record, orders: Orders::default(), live }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.record.status == DynamicStatus::Failed
+    }
+
+    pub fn has_open_decision(&self) -> bool {
+        self.record.open_decisions().next().is_some()
+    }
+
+    pub(crate) fn situation(&mut self, kind: SituationKind, at: Option<(&str, u32)>, detail: Object) {
+        let job_id = at.map(|(job, _)| job);
+        self.record.log(format!("situation:{}", kind.name()), job_id, clip(&json!(detail).to_string(), 500));
+        self.record.situations.push(Situation {
+            kind,
+            job_id: job_id.map(str::to_owned),
+            attempt: at.map(|(_, n)| n),
+            detail,
+            ts: Utc::now(),
+        });
+    }
+
+    pub(crate) fn fail(&mut self, error: impl Into<String>) {
+        let error = error.into();
+        self.record.log("failed", None, &error);
+        self.record.status = DynamicStatus::Failed;
+        self.record.error = Some(error);
+    }
+
+    /// End the step without failing it: a person must act, and the workflow
+    /// can route on that.
+    pub(crate) fn needs_human(&mut self, question: &str) {
+        // An old gate must not start jobs after the end.
+        for decision in self.record.decisions.iter_mut().filter(|d| !d.resolved) {
+            decision.resolve(false, Some("superseded by needs_human".into()));
+        }
+        self.record.needs_human = true;
+        self.record.needs_human_question = Some(question.to_owned());
+        self.record.finished = true;
+        self.record.situations.clear();
+        self.stop_all();
+        self.record.log("needs_human", None, question);
+    }
+
+    /// Rules cannot go on with `job`. In bypass nobody can help, so that ends
+    /// the step.
+    fn escalate(&mut self, job_id: &str, attempt: u32, problem: &str) {
+        if self.scope.config.bypass() {
+            return self.needs_human(problem);
+        }
+        self.give_up_on(job_id, attempt, problem);
+    }
+
+    /// The job waits for a decision about its failure.
+    fn give_up_on(&mut self, job_id: &str, attempt: u32, problem: &str) {
+        let Some(job) = self.record.job_mut(job_id) else { return };
+        job.status = JobStatus::Waiting;
+        let attempts = job.attempts.len();
+        let detail = Object::from_iter([("error".into(), problem.into()), ("attempts".into(), attempts.into())]);
+        self.situation(SituationKind::Failure, Some((job_id, attempt)), detail);
+    }
+
+    // ── jobs ────────────────────────────────────────────────────────────
+
+    /// End the attempt in progress, if any. The job's status is the caller's.
+    fn stop(&mut self, job_id: &str) {
+        self.live.remove(job_id);
+        let Some(job) = self.record.job_mut(job_id).filter(|j| j.status == JobStatus::Running) else { return };
+        let Some(last) = job.attempts.last_mut().filter(|a| a.status == AttemptStatus::Running) else { return };
+        last.status = AttemptStatus::Cancelled;
+        last.finished_at = Some(Utc::now());
+        self.orders.stops.extend(last.child_run_id.clone());
+    }
+
+    pub(crate) fn stop_all(&mut self) {
+        for id in self.ids(|j| matches!(j.status, JobStatus::Running | JobStatus::Pending | JobStatus::Waiting)) {
+            self.stop(&id);
+            self.set_status(&id, JobStatus::Cancelled);
+        }
+    }
+
+    fn ids(&self, which: impl Fn(&Job) -> bool) -> Vec<String> {
+        self.record.jobs.iter().filter(|j| which(j)).map(|j| j.id.clone()).collect()
+    }
+
+    fn set_status(&mut self, job_id: &str, status: JobStatus) {
+        if let Some(job) = self.record.job_mut(job_id) {
+            job.status = status;
+        }
+    }
+
+    /// The job runs again. What was open about it is settled by that.
+    fn reset(&mut self, job_id: &str, reason: AttemptReason) {
+        self.stop(job_id);
+        self.queue(job_id, reason);
+        self.record.situations.retain(|s| s.job_id.as_deref() != Some(job_id));
+    }
+
+    fn queue(&mut self, job_id: &str, reason: AttemptReason) {
+        if let Some(job) = self.record.job_mut(job_id) {
+            job.status = JobStatus::Pending;
+            job.pending_reason = Some(reason);
+        }
+    }
+
+    fn note(&mut self, job_id: &str, source: impl Into<String>, text: &str) {
+        if let Some(job) = self.record.job_mut(job_id) {
+            job.note(source, text);
+        }
+    }
+
+    /// Active jobs after `job_id`, directly or not.
+    fn dependents(&self, job_id: &str) -> Vec<String> {
+        let (mut found, mut open) = (Vec::<String>::new(), vec![job_id.to_owned()]);
+        while let Some(current) = open.pop() {
+            for job in self.record.active_jobs() {
+                let new = job.id != job_id && !found.contains(&job.id);
+                if new && job.depends_on.contains(&current) {
+                    found.push(job.id.clone());
+                    open.push(job.id.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// `job_id` is done again, so what was built on it is, too. `except` is
+    /// handled by the caller.
+    fn redo_dependents(&mut self, job_id: &str, except: &[String], note: &str) {
+        for id in self.dependents(job_id) {
+            let idle = self.record.job(&id).is_none_or(|j| j.status == JobStatus::Pending);
+            if idle || except.contains(&id) {
+                continue;
+            }
+            self.reset(&id, AttemptReason::UpstreamChanged);
+            self.note(&id, "system", note);
+        }
+    }
+
+    /// Answer the job's question: to its working agent, or for the next attempt.
+    pub(crate) fn answer(&mut self, job_id: &str, text: &str, source: &str, answers: Option<Object>) {
+        self.note(job_id, source, &format!("Answer: {text}"));
+        if self.live.contains(job_id) {
+            return self.deliver(job_id, text);
+        }
+        let Some(job) = self.record.job_mut(job_id) else { return };
+        if !matches!(job.status, JobStatus::Waiting | JobStatus::Pending) {
+            return;
+        }
+        let asked = job.last().map(|a| a.questions.clone()).unwrap_or_default();
+        let same = |questions: Vec<String>| questions.into_iter().map(|q| (q, Value::from(text))).collect();
+        let answers = answers.unwrap_or_else(|| match asked {
+            asked if asked.is_empty() => same(vec!["answer".into()]),
+            asked => same(asked),
+        });
+        job.pending_answers = Some(answers);
+        job.status = JobStatus::Pending;
+        job.pending_reason = Some(AttemptReason::Answer);
+    }
+
+    fn deliver(&mut self, job_id: &str, text: &str) {
+        self.live.remove(job_id);
+        self.settle_live(job_id);
+        let child = self.record.job(job_id).and_then(Job::last).and_then(|a| a.child_run_id.clone());
+        self.orders.letters.extend(child.map(|child_run_id| Letter::Answer { child_run_id, text: text.to_owned() }));
+    }
+
+    fn settle_live(&mut self, job_id: &str) {
+        let about = |s: &Situation| s.kind == SituationKind::LiveQuestion && s.job_id.as_deref() == Some(job_id);
+        self.record.situations.retain(|s| !about(s));
+    }
+}
+
+/// The situations a recorded decision is about.
+pub(crate) fn situations_of(decision: &Decision) -> Vec<Situation> {
+    let stored = decision.payload.get("situations").and_then(Value::as_array).into_iter().flatten();
+    stored.filter_map(|s| serde_json::from_value(s.clone()).ok()).collect()
+}

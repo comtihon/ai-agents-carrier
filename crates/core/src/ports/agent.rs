@@ -8,7 +8,7 @@ use crate::model::{AgentDefinition, RunnerWorkspace, RuntimeKind};
 use crate::{Object, Result, Value};
 
 /// One piece of work for one agent, independent of where the agent runs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentTask {
     pub run_id: String,
     pub step_id: String,
@@ -24,6 +24,18 @@ pub struct AgentTask {
     pub env: Vec<(String, String)>,
     /// What an earlier attempt left to continue from (session id, directory).
     pub resume_from: Option<Value>,
+}
+
+/// Identity only: options, servers and environment carry credentials.
+impl std::fmt::Debug for AgentTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTask")
+            .field("run_id", &self.run_id)
+            .field("step_id", &self.step_id)
+            .field("agent", &self.agent.id)
+            .field("env", &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What an agent produced.

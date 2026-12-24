@@ -75,9 +75,25 @@ pub struct RunGroup {
     pub total: u64,
 }
 
-/// Runs, with the guarantees execution relies on. Ownership fields change only
-/// through `claim` / `renew` / `release`; every other write is fenced on the
-/// epoch the writer holds.
+/// Runs, with the guarantees execution relies on.
+///
+/// Several writers change one document at the same time, on any replica, so
+/// each writes only the fields it owns and never a document it read earlier:
+///
+/// | Fields | Owner | Written with |
+/// |---|---|---|
+/// | `owner_id`, `epoch`, `lease_expires_at`, `heartbeat_at` | the lease | `claim`, `renew`, `release`, `finish` |
+/// | `runner_workspaces` | the runner hub | `add_workspace`, `remove_workspaces` |
+/// | `state.<key>` for the keys of [`crate::live`] | the working agent, its callbacks and whoever answers it | `patch`, `unset_state` |
+/// | `state._slack_ask_context_ts`, `state._slack_ask_context_channel` | the step, or while `state._pending_question` is set the callback that asked | `update_changed`; `patch` |
+/// | `dynamic.<step>`; `pause` while it is empty or names that step | the dynamic step, while it runs | `patch` |
+/// | `status` from paused or ended to running | whoever continues the run | `transition`, then `claim` |
+/// | `recovery_attempts` upwards, `last_recovery_at` | whoever takes the run over | `count_recovery` |
+/// | everything else, `trace_data` and `routing_log` included | the execution that holds the epoch | `update_changed` |
+///
+/// A job run (`kind: job`) has no execution: the dynamic step that started it
+/// owns all of it, through `patch` and `finish`. `finish` and a forced `claim`
+/// raise the epoch, which fences out the execution; a `patch` is not fenced.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// [`crate::Error::Conflict`] when `trigger_message_id` or
@@ -85,8 +101,17 @@ pub trait RunStore: Send + Sync {
     async fn create(&self, run: &Run) -> Result<()>;
     async fn get(&self, id: &str) -> Result<Option<Run>>;
     /// Write the whole run except ownership and `runner_workspaces`;
-    /// [`crate::Error::Conflict`] when `run.epoch` is outdated.
+    /// [`crate::Error::Conflict`] when `run.epoch` is outdated. Undoes what
+    /// others patched since `run` was read: use [`Self::update_changed`] for a
+    /// run that somebody else may be writing to.
     async fn update(&self, run: &Run) -> Result<()>;
+    /// Write only what differs between `read`, the run as it was loaded, and
+    /// `run`, in one step: single fields, and single entries of `state`,
+    /// `step_*`, `dynamic` and `trace_data`. Like [`Self::update`] in all else.
+    async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
+        let _ = (read, run);
+        unsupported("writing the changes of a run")
+    }
     /// Set single fields (dotted paths) without touching the others.
     async fn patch(&self, id: &str, fields: Object) -> Result<()>;
     async fn delete(&self, id: &str) -> Result<bool>;
