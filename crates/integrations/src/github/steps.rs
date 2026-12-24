@@ -1,5 +1,9 @@
 //! The `github_trigger` and `github` step types.
 
+mod change;
+mod options;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
+use super::apps::Needs;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
 use super::pull_guard::{over, pull_state, PullState};
@@ -21,6 +26,7 @@ use super::settings::GitHub;
 use super::{readiness, sync};
 use crate::shared::json::{cut, string_list, text};
 use crate::shared::steps::{flag, render, text_field, trigger_key, Recorder};
+use options::Options;
 
 pub(super) const TRIGGER_TYPE: &str = "github_trigger";
 const EVENT_KEY: &str = "github_event";
@@ -30,6 +36,8 @@ const TRIGGER: EventTrigger =
     });
 /// Longest wait of one step: it must not hold a run for days.
 const MAX_WAIT: Duration = Duration::from_secs(7200);
+/// GitHub takes 65536 characters.
+const MAX_COMMENT: usize = 65_000;
 /// Shortest time between two looks at a pull request.
 const MIN_POLL: Duration = Duration::from_secs(1);
 
@@ -105,6 +113,8 @@ enum Operation {
     CheckPrOpen,
     SyncBranch,
     CheckMergeable,
+    CheckChange,
+    CommitChange,
 }
 
 impl Operation {
@@ -118,6 +128,8 @@ impl Operation {
             Self::CheckPrOpen => "check_pr_open",
             Self::SyncBranch => "sync_branch",
             Self::CheckMergeable => "check_mergeable",
+            Self::CheckChange => "check_change",
+            Self::CommitChange => "commit_change",
         }
     }
 
@@ -126,6 +138,7 @@ impl Operation {
         match self {
             Self::SyncBranch => (600.0, 10.0),
             Self::CheckMergeable => (300.0, 15.0),
+            Self::CheckChange | Self::CommitChange => (300.0, 10.0),
             _ => (1800.0, 30.0),
         }
     }
@@ -158,6 +171,19 @@ struct GitHubConfig {
     wait_for_checks: bool,
     #[serde(default, deserialize_with = "flag")]
     ignore_errors: bool,
+    /// See [`Options`].
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    fallback_app: Option<String>,
+    #[serde(default)]
+    change: Value,
+    #[serde(default)]
+    checked: Value,
+    #[serde(default)]
+    paths: Value,
+    #[serde(default)]
+    allow: Option<BTreeSet<sync::Kind>>,
 }
 
 /// `github`: one operation on one issue or pull request.
@@ -177,6 +203,7 @@ struct GitHubNode {
     github: Arc<GitHub>,
     effects: Effects,
     config: GitHubConfig,
+    options: Options,
     /// Where the workflow's trigger publishes its event.
     event_key: String,
     recorder: Recorder,
@@ -202,6 +229,7 @@ impl StepType for GitHubStep {
             github: Arc::clone(&self.github),
             effects: self.effects.clone(),
             event_key: trigger_key(ctx.workflow, TRIGGER_TYPE, EVENT_KEY),
+            options: Options::of(&config)?,
             recorder: Recorder::new(step, what, config.ignore_errors),
             config,
         }))
@@ -255,15 +283,21 @@ impl GitHubNode {
         let result = match self.config.operation {
             Operation::GetIssue => client.issue(&repo, number).await?,
             Operation::Comment => {
-                let body = render(self.config.text.as_ref(), state);
+                // Agents write long texts, and GitHub refuses more.
+                let body = cut(&render(self.config.text.as_ref(), state), MAX_COMMENT);
                 if body.is_empty() {
                     return Err(Error::Invalid("comment needs a non-empty text".into()));
                 }
+                let client = self.writer(&client, &repo).await?;
                 let comment = async { Ok(client.comment(&repo, number, &body).await?) };
                 self.effects.once(&EffectKey::of(ctx, "comment"), comment).await?
             }
-            Operation::AddLabels => client.add_labels(&repo, number, &self.labels(state)?).await?,
+            Operation::AddLabels => {
+                let labels = self.labels(state)?;
+                self.writer(&client, &repo).await?.add_labels(&repo, number, &labels).await?
+            }
             Operation::RemoveLabels => {
+                let client = self.writer(&client, &repo).await?;
                 let mut removed = Vec::new();
                 for label in self.labels(state)? {
                     // One that is not there is fine: the goal is "not there".
@@ -285,6 +319,10 @@ impl GitHubNode {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.check_mergeable(state, &client, &repo, waiting).await;
             }
+            Operation::CheckChange | Operation::CommitChange => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.change(state, &client, &repo, waiting).await;
+            }
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
                 Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),
@@ -296,6 +334,13 @@ impl GitHubNode {
             },
         };
         Ok(Done::Result(result))
+    }
+
+    /// What comments, labels and merges are written with.
+    async fn writer(&self, main: &Installation, repo: &Repo) -> Result<Installation> {
+        let Some(app) = &self.options.app else { return Ok(main.clone()) };
+        let needs = if self.config.operation == Operation::Merge { Needs::COMMIT } else { Needs::TALK };
+        self.github.writer(Some(app), main, repo, &needs).await?.map_err(Error::Conflict)
     }
 
     fn labels(&self, state: &Object) -> Result<Vec<String>> {
@@ -331,7 +376,8 @@ impl GitHubNode {
         let every = self.every(state)?;
         let policy = self.github.policy().await?.auto_merge;
         let number = waiting.number;
-        let why = match merge::poll(client, repo, number, &policy, method).await? {
+        let writer = self.writer(client, repo).await?;
+        let why = match merge::poll(client, &writer, repo, number, &policy, method).await? {
             Merge::Merged { sha, already } => {
                 let mut result = json!({
                     "action": "merge", "repo": repo.as_str(), "pr_number": number, "merged": true, "sha": sha,
@@ -353,7 +399,9 @@ impl GitHubNode {
     async fn sync(&self, state: &Object, client: &Installation, repo: &Repo, mut waiting: Waiting) -> Result<Done> {
         let every = self.every(state)?;
         let progress = waiting.progress.clone().unwrap_or_default();
-        let failed = match sync::look(client, repo, waiting.number, progress).await {
+        let (app, fallback) = (self.options.app.as_deref(), self.options.fallback_app.as_deref());
+        let writers = sync::Writers { github: &self.github, app, fallback };
+        let failed = match sync::look(client, &writers, repo, waiting.number, progress).await {
             Ok(sync::Look::Done(report)) => return Ok(Done::Result(json!(report))),
             Ok(sync::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(sync::Look::Again(progress)) => {
@@ -387,13 +435,16 @@ impl GitHubNode {
             own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
         };
         let so_far = match readiness::look(client, repo, waiting.number, &question).await {
-            Ok(readiness::Look::Done(answer)) => return Ok(Done::Result(answer)),
+            Ok(readiness::Look::Done(answer)) => return Ok(Done::Result(answer.complete(client, repo).await)),
             Ok(readiness::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
-            Ok(readiness::Look::Wait(answer)) => Ok(Done::Result(answer)),
+            Ok(readiness::Look::Wait(answer)) => Ok(answer),
             Err(error) if error.error.is_transient() => Err(error.error),
             Err(error) => return Err(error.into()),
         };
-        waiting.later(every).map_or(so_far, Ok)
+        match waiting.later(every) {
+            Some(later) => Ok(later),
+            None => Ok(Done::Result(so_far?.complete(client, repo).await)),
+        }
     }
 
     fn every(&self, state: &Object) -> Result<Duration> {

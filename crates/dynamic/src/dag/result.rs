@@ -5,6 +5,7 @@ use carrier_expr::python_str;
 
 use super::{commits, Dag};
 use crate::checks;
+use crate::proposal;
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus,
 };
@@ -22,6 +23,11 @@ impl Dag<'_> {
             self.record.summary = Some(format!("No change of this work can help: {why}"));
             self.record.status = DynamicStatus::Completed;
             return self.record.log("completed", None, "blocked by the repository");
+        }
+        if let Some(change) = &self.record.proposed_change {
+            self.record.summary = Some(proposal::question(change));
+            self.record.status = DynamicStatus::Completed;
+            return self.record.log("completed", None, "a change was proposed");
         }
         if self.record.needs_human {
             self.record.status = DynamicStatus::NeedsHuman;
@@ -71,7 +77,7 @@ fn approved(record: &DynamicRecord) -> bool {
         (Some(head), Some(validated)) => commits::same(&head, &validated),
         (Some(_), None) => false,
     };
-    completed && record.blocked_by_repository.is_none() && current
+    completed && record.blocked_by_repository.is_none() && record.proposed_change.is_none() && current
 }
 
 /// What the step writes into the workflow's state, besides the tokens used.
@@ -93,8 +99,14 @@ pub(crate) fn result_of(record: &DynamicRecord) -> Object {
         ("approved".to_owned(), approved(record).into()),
         ("validated_head_sha".to_owned(), json!(commits::validated(record))),
         ("blocked_by_repository".to_owned(), json!(record.blocked_by_repository)),
+        ("proposed_change".to_owned(), json!(record.proposed_change)),
         ("budget_exceeded".to_owned(), record.budget_exceeded.into()),
     ]);
+    if let Some(change) = &record.proposed_change {
+        // For workflows that do not route on the change itself.
+        result.insert("needs_human".into(), true.into());
+        result.insert("needs_human_question".into(), proposal::question(change).into());
+    }
     if record.needs_human {
         result.insert("needs_human".into(), true.into());
         result.insert("needs_human_question".into(), json!(record.needs_human_question.as_deref().unwrap_or_default()));
@@ -149,7 +161,7 @@ pub(crate) fn reset_for_retry(record: &mut DynamicRecord) -> Vec<String> {
     record.job_head_sha.clear();
     record.validator_last_sha.clear();
     (record.needs_human, record.needs_human_question) = (false, None);
-    (record.budget_exceeded, record.blocked_by_repository) = (false, None);
+    (record.budget_exceeded, record.blocked_by_repository, record.proposed_change) = (false, None, None);
     record.meta_answered();
     (record.finished, record.error) = (false, None);
     record.status = if record.jobs.is_empty() { DynamicStatus::Planning } else { DynamicStatus::Running };

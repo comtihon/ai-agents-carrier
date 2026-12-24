@@ -14,11 +14,12 @@ use carrier_server::plugins::integrations::Endpoints;
 use super::{api, plugins};
 use crate::support::Api;
 
-const USERS: [(&str, &str); 7] = [
+const USERS: [(&str, &str); 8] = [
+    ("AUTH_ENFORCE_PERMISSIONS", "true"),
     ("OAUTH_ENABLED", "true"),
     ("OAUTH_ISSUER", "https://id.example.com"),
-    ("AUTH_ACCESS_ROLES", "[\"WRITER\", \"ROOT\"]"),
-    ("AUTH_READ_ROLES", "[\"WRITER\", \"ROOT\"]"),
+    ("AUTH_ACCESS_ROLES", "[\"READER\", \"WRITER\", \"ROOT\"]"),
+    ("AUTH_READ_ROLES", "[\"READER\", \"WRITER\", \"ROOT\"]"),
     ("AUTH_WRITE_ROLES", "[\"WRITER\", \"ROOT\"]"),
     ("AUTH_DELETE_ROLES", "[\"WRITER\", \"ROOT\"]"),
     ("AUTH_SUPER_ADMIN_ROLES", "[\"ROOT\"]"),
@@ -60,6 +61,11 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         ("GET", "github/installations"),
         ("POST", "github/installations/1/refresh"),
         ("DELETE", "github/installations/1"),
+        ("GET", "github/apps"),
+        ("PUT", "github/apps/workflows"),
+        ("DELETE", "github/apps/workflows"),
+        ("POST", "github/apps/workflows/test"),
+        ("POST", "github/apps/workflows/manifest"),
         ("GET", "github/policy"),
         ("PUT", "github/policy"),
         ("GET", "sentry"),
@@ -75,12 +81,15 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         let refused = call(&writer, method, path).await.expect(403);
         assert_eq!(refused, json!({ "detail": "Integration settings need super admin" }), "{method} {path}");
     }
-    for path in ["github", "github/policy", "sentry", "gbrain"] {
+    for path in ["github", "github/apps", "github/policy", "sentry", "gbrain"] {
         call(&root, "GET", path).await.expect(200);
     }
     assert_eq!(call(&writer, "GET", "gbrain/brains").await.expect(200)["can_configure"], false);
     assert_eq!(call(&root, "GET", "gbrain/brains").await.expect(200)["can_configure"], true);
     call(&writer, "GET", "mcp/access-presets").await.expect(200);
+    // Whoever edits workflows chooses among the names.
+    assert_eq!(call(&writer, "GET", "github/app-names").await.expect(200), json!({ "names": [] }));
+    call(&token("READER"), "GET", "github/app-names").await.expect(403);
 }
 
 #[tokio::test]

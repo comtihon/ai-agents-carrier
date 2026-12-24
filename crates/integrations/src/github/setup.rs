@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use carrier_core::{json, Error, Object, Result};
+use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::binding::url_host;
 use carrier_net::mask::masker;
 use chrono::Utc;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::api::{convert_manifest, user_sees_installation, AppApi};
+use super::apps::check_name;
 use super::installations::{apply_view, Details, InstallationView};
 use super::manifest::{self, CarrierUrls, ManifestRequest, ManifestStart};
 use super::settings::{
@@ -29,6 +30,7 @@ use crate::shared::signature;
 const STATE_TTL: i64 = 3600;
 const STATE_FIELD: &str = "manifest_state";
 const STATE_KIND: &str = "manifest";
+const NAMED_STATE_KIND: &str = "named-manifest";
 
 /// Query of GitHub's redirect to the setup URL.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -63,6 +65,30 @@ impl SetupStatus {
             Self::Requested => "requested",
             Self::Installed => "installed",
             Self::Updated => "updated",
+        }
+    }
+}
+
+/// The App a manifest flow is about. It is in the sealed state, so that one
+/// App's flow cannot store its key as another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    Main,
+    Named(String),
+}
+
+impl Target {
+    pub fn named(name: &str) -> Result<Self> {
+        check_name(name)?;
+        Ok(Self::Named(name.to_owned()))
+    }
+
+    fn of(claims: &Object) -> Option<Self> {
+        let claim = |name: &str| claims.get(name).and_then(Value::as_str);
+        match (claim("k")?, claim("t")) {
+            (STATE_KIND, None) => Some(Self::Main),
+            (NAMED_STATE_KIND, Some(name)) => Self::named(name).ok(),
+            _ => None,
         }
     }
 }
@@ -144,7 +170,7 @@ impl GitHub {
         }
         let code = query.code.as_deref().filter(|c| !c.is_empty());
         if let Some(code) = code.filter(|_| !(config.client_id.is_empty() || config.client_secret.is_empty())) {
-            let rest = self.rest(config.source, &config.api_url);
+            let rest = self.main.rest(config.source, &config.api_url);
             let credentials = (config.client_id.as_str(), config.client_secret.as_str());
             if !user_sees_installation(&rest, &config.web_url, credentials, code, id).await? {
                 return Err(Error::Forbidden("the installing user cannot see this installation".into()));
@@ -165,7 +191,7 @@ impl GitHub {
 
     async fn read_installation(&self, id: u64, actor: Option<String>) -> Result<InstallationView> {
         let known = self.installation(id).await?;
-        let tokens = self.tokens(&*self.require().await?)?;
+        let tokens = self.main.tokens(&*self.require().await?)?;
         let api = AppApi(&tokens);
         let failed = |error: ApiError| match error.status {
             Some(404) => Error::BadRequest("this installation does not belong to the configured GitHub App".into()),
@@ -179,41 +205,75 @@ impl GitHub {
         self.store_installation(id, details).await.map(Into::into)
     }
 
-    async fn app_configured(&self) -> Result<bool> {
-        Ok(self.overrides.load().await?.is_some() || self.deployment.configured())
+    async fn app_configured(&self, target: &Target) -> Result<bool> {
+        match target {
+            Target::Main => self.main.configured().await,
+            Target::Named(name) => self.app(name).configured().await,
+        }
     }
 
-    /// Begin "Create GitHub App". Everything that could prevent storing the
-    /// new App's key is checked before the App exists.
-    pub async fn start_manifest(
-        &self,
-        request: &ManifestRequest,
-        urls: &CarrierUrls,
-        actor: Option<&str>,
-    ) -> Result<ManifestStart> {
-        self.overrides.require_store()?;
-        if !request.replace && self.app_configured().await? {
-            return Err(Error::Conflict(
-                "a GitHub App is already configured; remove it first or replace it explicitly".into(),
-            ));
+    /// Everything that could prevent storing the new App's key is checked
+    /// before the App exists.
+    pub(super) async fn can_create(&self, target: &Target, replace: bool, urls: &CarrierUrls) -> Result<()> {
+        self.main.overrides.require_store()?;
+        if !replace && self.app_configured(target).await? {
+            return Err(Error::Conflict(match target {
+                Target::Main => "a GitHub App is already configured; remove it first or replace it explicitly".into(),
+                Target::Named(name) => format!("the GitHub App '{name}' is already configured; remove it first"),
+            }));
         }
-        if !self.overrides.codec().can_encrypt() {
+        if !self.main.can_store_keys() {
             return Err(Error::Invalid(
-                "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the App's \
-                 private key could not be stored; set one, or create the App by hand"
+                "no key to encrypt secrets with is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY / \
+                 INTEGRATION_SECRET_LOCAL_KEY), so the App's private key could not be stored; set one, or create the \
+                 App by hand"
                     .into(),
             ));
         }
         if urls.base.trim().is_empty() {
             return Err(Error::Invalid("BASE_URL is not set: GitHub needs carrier's public URL".into()));
         }
+        Ok(())
+    }
+
+    pub(super) async fn seal_manifest_state(
+        &self,
+        target: &Target,
+        replace: bool,
+        (api_url, web_url): &(String, String),
+        urls: &CarrierUrls,
+        actor: Option<&str>,
+    ) -> Result<String> {
+        let mut state = Self::new_state(actor);
+        let kind = match target {
+            Target::Main => STATE_KIND,
+            Target::Named(name) => {
+                state.insert("t".into(), json!(name));
+                NAMED_STATE_KIND
+            }
+        };
+        state.insert("k".into(), json!(kind));
+        state.insert("r".into(), json!(replace));
+        state.insert("w".into(), json!(web_url));
+        state.insert("u".into(), json!(api_url));
+        self.main.overrides.codec().seal(STATE_FIELD, &json!(state).to_string(), &urls.base).await
+    }
+
+    /// Begin "Create GitHub App".
+    pub async fn start_manifest(
+        &self,
+        request: &ManifestRequest,
+        urls: &CarrierUrls,
+        actor: Option<&str>,
+    ) -> Result<ManifestStart> {
+        self.can_create(&Target::Main, request.replace, urls).await?;
         let given = |url: &Option<String>| url.as_deref().map(str::trim).unwrap_or_default().to_owned();
         let (web, api) = (given(&request.web_url), given(&request.api_url));
-        let web_url = github_url(if web.is_empty() { &self.deployment.web_url } else { &web }, DEFAULT_WEB_URL)?;
+        let web_url = github_url(if web.is_empty() { &self.main.deployment.web_url } else { &web }, DEFAULT_WEB_URL)?;
         let api_url = if !api.is_empty() {
             github_url(&api, DEFAULT_API_URL)?
-        } else if web.is_empty() && !self.deployment.api_url.trim().is_empty() {
-            github_url(&self.deployment.api_url, DEFAULT_API_URL)?
+        } else if web.is_empty() && !self.main.deployment.api_url.trim().is_empty() {
+            github_url(&self.main.deployment.api_url, DEFAULT_API_URL)?
         } else if url_host(&web_url) == url_host(DEFAULT_WEB_URL) {
             DEFAULT_API_URL.to_owned()
         } else {
@@ -221,27 +281,22 @@ impl GitHub {
         };
         let organization = manifest::organization(request.org.as_deref())?;
         let name = manifest::app_name(request.name.as_deref(), &urls.base)?;
-        let mut state = Self::new_state(actor);
-        state.insert("k".into(), json!(STATE_KIND));
-        state.insert("r".into(), json!(request.replace));
-        state.insert("w".into(), json!(web_url));
-        state.insert("u".into(), json!(api_url));
-        let state = json!(state).to_string();
-        let state = self.overrides.codec().seal(STATE_FIELD, &state, &urls.base).await?;
+        let addresses = (api_url, web_url);
+        let state = self.seal_manifest_state(&Target::Main, request.replace, &addresses, urls, actor).await?;
         Ok(ManifestStart {
-            post_url: manifest::new_app_url(&web_url, &organization, &state)?,
+            post_url: manifest::new_app_url(&addresses.1, &organization, &state)?,
             manifest: manifest::build(&name, request.public, urls),
         })
     }
 
-    async fn open_manifest_state(&self, state: Option<&str>, base_url: &str) -> Result<Object> {
+    async fn open_manifest_state(&self, state: Option<&str>, base_url: &str) -> Result<(Target, Object)> {
         let opened = match state.filter(|s| !s.is_empty() && s.len() <= 4096) {
-            Some(state) => self.overrides.codec().open(STATE_FIELD, state, base_url).await,
+            Some(state) => self.main.overrides.codec().open(STATE_FIELD, state, base_url).await,
             None => None,
         };
         let claims = opened.and_then(|text| serde_json::from_str::<Object>(&text).ok());
-        match claims.filter(|c| c.get("k").is_some_and(|k| k == STATE_KIND)) {
-            Some(claims) if self.use_state(&claims).await? => Ok(claims),
+        match claims.and_then(|claims| Some((Target::of(&claims)?, claims))) {
+            Some((target, claims)) if self.use_state(&claims).await? => Ok((target, claims)),
             _ => Err(expired("Create GitHub App")),
         }
     }
@@ -254,9 +309,9 @@ impl GitHub {
         state: Option<&str>,
         base_url: &str,
     ) -> Result<CreatedApp> {
-        let claims = self.open_manifest_state(state, base_url).await?;
+        let (target, claims) = self.open_manifest_state(state, base_url).await?;
         let claim = |name: &str| claims.get(name).map(text).unwrap_or_default();
-        if claim("r") != "true" && self.app_configured().await? {
+        if claim("r") != "true" && self.app_configured(&target).await? {
             return Err(Error::Conflict(
                 "a GitHub App was configured meanwhile; the new App was not stored (delete it on GitHub)".into(),
             ));
@@ -264,30 +319,43 @@ impl GitHub {
         let code = code.filter(|c| !c.is_empty());
         let code = code.ok_or_else(|| Error::BadRequest("GitHub sent no manifest code".into()))?;
         let api_url = github_url(&claim("u"), DEFAULT_API_URL)?;
-        let app = convert_manifest(&self.rest(Source::Ui, &api_url), code).await;
+        let app = convert_manifest(&self.main.rest(Source::Ui, &api_url), code).await;
         let app = app.map_err(|e| Error::Upstream(e.to_string()))?;
         let (id, slug) = (text(&app["id"]), text(&app["slug"]));
         let secrets = ["pem", "webhook_secret", "client_secret"].map(|field| text(&app[field]));
         secrets.iter().for_each(|secret| masker().add(secret));
         let [private_key, webhook_secret, client_secret] = secrets;
-        if [&id, &slug, &private_key, &webhook_secret].iter().any(|v| v.is_empty()) {
+        if [&id, &slug, &private_key].iter().any(|v| v.is_empty())
+            || target == Target::Main && webhook_secret.is_empty()
+        {
             return Err(Error::Upstream("GitHub's answer lacks the App's ID, slug, key or webhook secret".into()));
         }
         let update = GitHubSettingsRequest {
             app_id: Some(id.clone()),
             app_slug: Some(slug.clone()),
-            client_id: Some(text(&app["client_id"])),
             api_url: Some(api_url),
             web_url: Some(claim("w")),
             kms_key_version: Some(String::new()),
             private_key: Some(SecretInput::typed(private_key)),
-            webhook_secret: Some(SecretInput::typed(webhook_secret)),
-            // Cleared when GitHub sent none: the old App's must not stay.
-            client_secret: Some(SecretInput::typed(client_secret)),
+            ..GitHubSettingsRequest::default()
         };
         let actor = claim("a");
-        self.save(&update, Some(actor.as_str()).filter(|a| !a.is_empty())).await?;
-        tracing::info!(app = slug, id, "GitHub App created from the manifest");
+        let actor = Some(actor.as_str()).filter(|a| !a.is_empty());
+        match &target {
+            Target::Main => {
+                let update = GitHubSettingsRequest {
+                    client_id: Some(text(&app["client_id"])),
+                    webhook_secret: Some(SecretInput::typed(webhook_secret)),
+                    // Cleared when GitHub sent none: the old App's must not stay.
+                    client_secret: Some(SecretInput::typed(client_secret)),
+                    ..update
+                };
+                self.save(&update, actor).await?;
+            }
+            // It gets no events and signs nobody in.
+            Target::Named(name) => self.app(name).save(&update, actor).await?,
+        }
+        tracing::info!(app = slug, id, ?target, "GitHub App created from the manifest");
         Ok(CreatedApp { app_id: id, app_slug: slug })
     }
 }

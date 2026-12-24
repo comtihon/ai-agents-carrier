@@ -89,7 +89,7 @@ addons:
 | `enabled` | `true` | `false` turns the server off (like `false`). |
 | `preset` | `custom` | `full`, `read_write`, `read_only`, `issues` or `custom`. Only remembered for the UI. |
 | `tools` | `null` | fnmatch globs; a tool must match one of them **and** the ceiling. `null` = no extra limit. |
-| `permissions` | `null` | GitHub App permissions (`contents`, `issues`, `pull_requests`, `checks`, `statuses`, `actions`, `metadata`, `workflows`, …) → `read` or `write`. The installation token carrier mints for this agent carries exactly these, so GitHub itself refuses anything else. `null` = everything the App has. `auth: github_app` servers only. |
+| `permissions` | `null` | GitHub App permissions (`contents`, `issues`, `pull_requests`, `checks`, `statuses`, `actions`, `metadata`, `workflows`, …) → `read` or `write`. The installation token carrier mints for this agent carries exactly these, so GitHub itself refuses anything else. `null` = everything the App has except `workflows`: writing workflow files means running code with the repository's secrets, so that has to be named here. `auth: github_app` servers only. |
 | `git_read` | `true` | Read-only git clone credentials (if the server has `git_read` and the step lists `github_repositories`). Also needs `contents` to be readable under `permissions`. |
 
 `true` and `{preset: full}` grant exactly what `true` always did. An empty

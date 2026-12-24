@@ -88,7 +88,9 @@ const OWN: &str = "projects/proj/subscriptions/aac-wf-t";
 
 impl Setup {
     async fn new(changes: impl FnOnce(&mut SubscriberConfig)) -> Self {
-        let server = MockServer::start().await;
+        // Not a pooled one (`MockServer::start`): the puller of the test that had it
+        // before may still live for a moment, and would take a message.
+        let server = MockServer::builder().start().await;
         let google = Arc::new(FakeState::default());
         let script = Arc::clone(&google);
         let respond = move |request: &Request| script.answer(request);

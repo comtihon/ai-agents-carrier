@@ -74,6 +74,13 @@ impl Installation {
         self.call(Method::PUT, &path, "updating the branch", Some(body)).await.map(drop)
     }
 
+    /// Merge the commit `from` into `branch`, unless they conflict.
+    pub(super) async fn merge_into(&self, repo: &Repo, branch: &str, from: &str, message: &str) -> ApiResult<()> {
+        let path = format!("/repos/{}/merges", repo.as_str());
+        let body = json!({"base": branch, "head": from, "commit_message": message});
+        self.call(Method::POST, &path, "merging the base branch", Some(body)).await.map(drop)
+    }
+
     /// Every file of a commit and the id of its tree; `None` when GitHub
     /// lists only a part.
     pub(super) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {

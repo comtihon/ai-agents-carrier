@@ -11,7 +11,9 @@ use crate::text::bounded;
 pub(crate) fn output_fields(category: JobCategory) -> &'static [&'static str] {
     match category {
         JobCategory::Planning => &["summary", "plan", "delegate"],
-        JobCategory::Execution => &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change"],
+        JobCategory::Execution => {
+            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change"]
+        }
         JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
         JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
     }
@@ -44,7 +46,10 @@ fn instructions(category: JobCategory) -> &'static str {
              you finish. If no commit of yours can solve the problem (the failing check fails on the base branch, \
              too, or because of something outside this change), do not push: return `outside_change` with the \
              reason and what you saw that proves it. That ends the workflow, so never use it for work that is \
-             merely hard."
+             merely hard. If files have to change that you are not allowed to push, push the rest and return \
+             `proposed_change`: {\"reason\": why, \"edits\": [{\"path\", \"find\": text that is in the file exactly \
+             once, \"replace\", \"all\": true to replace every occurrence}]}. That ends your part: others decide about \
+             the edits, so they must be complete and exact."
         }
         JobCategory::Validation => {
             "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the \
@@ -63,7 +68,7 @@ fn instructions(category: JobCategory) -> &'static str {
 const REWORK: &str = "\n\nYou are reworking a previous submission. Continue from the branch's current state, address \
     the findings in your feedback, push your changes, and report the new commit SHA as `head_sha` in your output \
     (required: a rework without a new `head_sha` is escalated to a human). Only when no commit of yours can help, \
-    return `outside_change` with the reason instead.";
+    return `outside_change` with the reason instead; `proposed_change` for files you may not push still works.";
 
 impl Dag<'_> {
     /// The input of `attempt`, which is not part of the record yet.

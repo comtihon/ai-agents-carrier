@@ -64,6 +64,8 @@ pub(super) fn vault(base: &Base, own_key: Option<&str>) -> Vault {
         keys,
         refs: Arc::new(References(Arc::clone(&base.secrets))),
         kms_key: base.settings.integration_kms_key(own_key).map(str::to_owned),
+        // Checked when the settings were read.
+        local_key: base.settings.integration_local_key().ok().flatten(),
         bindings: Arc::new(base.settings.datasources.secret_host_bindings.clone()),
     }
 }

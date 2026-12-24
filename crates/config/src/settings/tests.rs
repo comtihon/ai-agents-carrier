@@ -53,6 +53,7 @@ fn reports_every_problem_at_once() {
         ("AUTH_LOGIN_SCRIPT", "x"),
         ("AUTH_LOGIN_SCRIPT_PATH", "y"),
         ("SECRET_HOST_BINDINGS", r#"{"A": [1]}"#),
+        ("INTEGRATION_SECRET_LOCAL_KEY", "too-short"),
     ])
     .unwrap_err()
     .to_string();
@@ -63,9 +64,11 @@ fn reports_every_problem_at_once() {
         "LLM_INTEGRATIONS: must be a JSON array of integration objects: missing field `base_url`",
         "Set AUTH_LOGIN_SCRIPT or AUTH_LOGIN_SCRIPT_PATH, not both",
         "SECRET_HOST_BINDINGS: hosts of 'A'",
+        "INTEGRATION_SECRET_LOCAL_KEY must be 32 random bytes",
     ] {
         assert!(error.contains(part), "{part} not in {error}");
     }
+    assert!(!error.contains("too-short"), "{error}");
 }
 
 #[test]
@@ -331,4 +334,24 @@ fn templates_see_listed_variables_but_no_secrets() {
         settings(&vars[1..]).template_env(&vars[1..].iter().map(|(n, v)| ((*n).into(), (*v).into())).collect()),
         TemplateEnv::default()
     );
+}
+
+#[test]
+fn extra_github_apps_are_read_by_name_and_never_stop_the_server() {
+    let s = settings(&[
+        ("GITHUB_EXTRA_APPS", "ci-files, half, Bad_Name, ci-files, installation"),
+        ("GITHUB_EXTRA_APP_CI_FILES_ID", "7"),
+        ("GITHUB_EXTRA_APP_CI_FILES_PRIVATE_KEY", "hunter2-pem"),
+        ("GITHUB_EXTRA_APP_HALF_ID", "8"),
+        // The main App's: no name reaches it.
+        ("GITHUB_APP_INSTALLATION_ID", "42"),
+    ]);
+    let apps: Vec<_> = s.github.extra_apps.iter().map(|app| (app.name.as_str(), app.app_id.as_deref())).collect();
+    assert_eq!(apps, [("ci-files", Some("7")), ("half", Some("8")), ("installation", None)]);
+    assert_eq!(s.github.extra_apps[0].private_key.as_ref().unwrap().expose(), "hunter2-pem");
+    let warnings = s.warnings.join("\n");
+    for part in ["'Bad_Name'", "'ci-files'", "GITHUB_EXTRA_APP_HALF_PRIVATE_KEY", "GITHUB_EXTRA_APP_INSTALLATION_ID"] {
+        assert!(warnings.contains(part), "{part}: {warnings}");
+    }
+    assert!(!format!("{s:?}").contains("hunter2"));
 }

@@ -3,6 +3,8 @@
 //! The browser posts the manifest to GitHub, the admin confirms, and GitHub
 //! redirects back with a code that is exchanged for the App's credentials.
 
+use std::collections::BTreeMap;
+
 use carrier_core::{Error, Result};
 use carrier_net::binding::url_host;
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,45 @@ pub(super) fn build(name: &str, public: bool, urls: &CarrierUrls) -> carrier_cor
         "public": public,
         "default_permissions": permissions,
         "default_events": APP_EVENTS,
+    })
+}
+
+/// What an additional App may ask for, besides reading metadata.
+const NAMED_PERMISSIONS: [&str; 7] =
+    ["contents", "workflows", "pull_requests", "issues", "checks", "actions", "statuses"];
+
+/// The permissions of an additional App.
+pub(super) fn permissions(asked: &BTreeMap<String, String>) -> Result<carrier_core::Object> {
+    if asked.is_empty() {
+        return Err(Error::Invalid("permissions are missing: an App without any can do nothing".into()));
+    }
+    let mut permissions = carrier_core::Object::from_iter([("metadata".to_owned(), "read".into())]);
+    for (name, level) in asked {
+        // Workflows has no other level.
+        let level_fits = level == "write" || level == "read" && name != "workflows";
+        if !NAMED_PERMISSIONS.contains(&name.as_str()) || !level_fits {
+            return Err(Error::Invalid(format!(
+                "'{}: {}' is not possible: permissions are {} with read or write (workflows: write only)",
+                cut(name, 40),
+                cut(level, 40),
+                NAMED_PERMISSIONS.join(", ")
+            )));
+        }
+        permissions.insert(name.clone(), level.as_str().into());
+    }
+    Ok(permissions)
+}
+
+/// The manifest of an additional App: carrier only writes with it, so GitHub
+/// has nothing to send.
+pub(super) fn build_named(name: &str, permissions: &carrier_core::Object, urls: &CarrierUrls) -> carrier_core::Value {
+    carrier_core::json!({
+        "name": name,
+        "url": urls.base,
+        "redirect_url": urls.manifest_callback,
+        "public": false,
+        "default_permissions": permissions,
+        "default_events": [],
     })
 }
 

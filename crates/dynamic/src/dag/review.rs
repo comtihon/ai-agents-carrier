@@ -17,6 +17,27 @@ impl Dag<'_> {
         self.close();
     }
 
+    /// Whether the job needs changes in files it may not push. That ends the
+    /// step: the work is not complete, so there is nothing to validate, and
+    /// whoever may decide about such files is not among the jobs.
+    pub(super) fn proposes_change(&mut self, job_id: &str, outcome: &JobOutcome) -> bool {
+        let change = match outcome.proposed_change() {
+            Ok(None) => return false,
+            Ok(Some(change)) => change,
+            Err(why) => {
+                self.record.log("proposed_change_ignored", Some(job_id), &why);
+                return false;
+            }
+        };
+        self.record.log("proposed_change", Some(job_id), clip(&change.to_string(), 500));
+        if let Some(sha) = outcome.text("head_sha") {
+            self.record.job_head_sha.insert(job_id.to_owned(), sha);
+        }
+        self.record.proposed_change = Some(change);
+        self.close();
+        true
+    }
+
     /// Whether an execution job that was sent back did not change its commit.
     /// Validating the same commit again would only repeat the verdict.
     pub(super) fn pushed_nothing_new(&mut self, job_id: &str, n: u32, outcome: &JobOutcome) -> bool {

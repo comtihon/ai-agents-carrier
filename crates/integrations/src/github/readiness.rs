@@ -8,6 +8,7 @@ use super::api::{Installation, Repo};
 use super::events::GREEN_CONCLUSIONS;
 use super::gate::all_statuses;
 use super::pull_guard::{state_of, PullState};
+use super::sync;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{first_text, text};
 
@@ -22,12 +23,31 @@ pub(super) struct Question<'a> {
     pub own_slug: &'a str,
 }
 
+/// What the step reports, but for `workflows_outdated`: that takes more
+/// requests, which only the last look makes.
+pub(super) struct Answer {
+    value: Value,
+    base: String,
+}
+
+impl Answer {
+    pub async fn complete(mut self, client: &Installation, repo: &Repo) -> Value {
+        let head = text(&self.value["head_sha"]);
+        let outdated = sync::workflows_outdated(client, repo, &self.base, &head).await.unwrap_or_else(|error| {
+            tracing::warn!(repo = repo.as_str(), head, %error, "could not compare the workflow files");
+            None
+        });
+        self.value["workflows_outdated"] = json!(outdated);
+        self.value
+    }
+}
+
 pub(super) enum Look {
-    Done(Value),
+    Done(Answer),
     /// The pull request was closed or merged.
     Over(String),
     /// Not known yet; the answer to give when there is no time left.
-    Wait(Value),
+    Wait(Answer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +149,14 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
     let found = checks(client, repo, &head, question.own_slug).await?;
     let unfinished =
         found.as_ref().is_none_or(|all| all.is_empty() || all.iter().any(|check| check.verdict == Verdict::Pending));
-    let checks = describe(client, repo, &text(&pr["base"]["ref"]), question.own_slug, found).await?;
-    let answer = |mergeable: bool, state: &str, reason: Option<String>| json!({"mergeable": mergeable, "state": state, "head_sha": head, "reason": reason, "checks": checks});
+    let base = text(&pr["base"]["ref"]);
+    let checks = describe(client, repo, &base, question.own_slug, found).await?;
+    let answer = |mergeable: bool, state: &str, reason: Option<String>| {
+        let value = json!({
+            "mergeable": mergeable, "state": state, "head_sha": head, "reason": reason, "checks": checks,
+        });
+        Answer { value, base: base.clone() }
+    };
     if let Some(expected) = question.expected_head.filter(|expected| !expected.eq_ignore_ascii_case(&head)) {
         let reason = if expected.is_empty() {
             "expected_head_sha is empty, so no head is the expected one".to_owned()

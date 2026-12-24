@@ -339,11 +339,33 @@ Sentry and gbrain ([Shared memory](gbrain.md)) are configured the same way:
   deployment's configuration.
 * Typed-in secrets are stored as KMS ciphertext (`INTEGRATION_SECRET_KMS_KEY`,
   falling back to `DATASOURCE_SECRET_KMS_KEY`; Sentry also honours
-  `SENTRY_SECRET_KMS_KEY`), bound by its additional authenticated data to the
+  `SENTRY_SECRET_KMS_KEY`) or, without Cloud KMS, encrypted with
+  [a key of your own](#a-local-key-instead-of-cloud-kms), bound by its additional authenticated data to the
   integration, the field and the target host. The alternative is a Secret
-  Manager reference bound to that host in `SECRET_HOST_BINDINGS`. Without a KMS
+  Manager reference bound to that host in `SECRET_HOST_BINDINGS`. Without either
   key a typed secret is refused. No API response carries a secret.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `INTEGRATION_SECRET_KMS_KEY` | `DATASOURCE_SECRET_KMS_KEY` | KMS key for secrets typed into the integration settings (Helm: `integrations.kmsKey`) |
+| `INTEGRATION_SECRET_LOCAL_KEY` | – | Encrypts them where no KMS key is set: 32 random bytes as base64. Secret |
+
+### A local key instead of Cloud KMS
+
+```bash
+INTEGRATION_SECRET_LOCAL_KEY="$(openssl rand -base64 32)"   # secret
+```
+
+Secrets typed into the integration settings, and the key of a GitHub App made
+with *Create on GitHub*, are then stored encrypted with AES-256-GCM, bound to the
+integration, the field and the target host as with KMS.
+
+* It protects the database and its backups. Whoever can read carrier's
+  environment can decrypt them; with Cloud KMS the key never leaves Google.
+* Keep it apart from backups of the database. **If it is lost or replaced, the
+  stored secrets cannot be read** and have to be entered again. The integration
+  says `unavailable` until then.
+* Every replica needs the same key. A malformed one stops carrier at the start.
+* With a KMS key set as well, new secrets use KMS, and the ones stored before stay
+  readable as long as the local key is there.
+* It is not for data sources, which need `DATASOURCE_SECRET_KMS_KEY`.

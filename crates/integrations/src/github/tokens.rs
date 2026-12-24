@@ -32,6 +32,12 @@ fn rank(level: &str) -> u8 {
     }
 }
 
+/// The `permissions` of GitHub's view of an installation or a token.
+pub(super) fn permissions_in(view: &Value) -> Option<Permissions> {
+    let named = view["permissions"].as_object()?;
+    Some(named.iter().map(|(name, level)| (name.clone(), text(level))).collect())
+}
+
 /// `requested` limited to what was `granted`: a missing permission is dropped,
 /// a higher level lowered. Never widens.
 pub(super) fn clip(requested: &Permissions, granted: &Permissions) -> Permissions {
@@ -51,10 +57,71 @@ pub(super) enum AppKey {
     Pem(RsaSigner),
 }
 
+impl AppKey {
+    /// The key version, else the private key. Empty strings are unset.
+    pub fn of(kms_key_version: &str, private_key: &str, gcp: Option<&GcpClient>) -> Result<Self> {
+        if !kms_key_version.is_empty() {
+            let gcp = gcp.cloned().ok_or_else(|| {
+                Error::Unavailable("the GitHub App key is in Cloud KMS, which this carrier cannot reach".into())
+            })?;
+            return Ok(Self::Kms { version: kms_key_version.to_owned(), gcp });
+        }
+        if private_key.is_empty() {
+            return Err(Error::Conflict("the GitHub App needs a KMS key version or a private key".into()));
+        }
+        RsaSigner::from_pem(private_key).map(Self::Pem)
+    }
+}
+
+/// The permission to change workflow files, which run with the repository's
+/// secrets as soon as they are pushed.
+pub(super) const WORKFLOWS: &str = "workflows";
+
+/// What an installation token is for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TokenKey {
-    installation: u64,
-    repositories: Vec<String>,
+pub(super) struct Scope {
+    pub installation: u64,
+    /// `owner/name`; empty = all of the installation.
+    pub repositories: Vec<String>,
+    /// Empty = everything the installation was granted.
+    pub permissions: Permissions,
+    /// An agent's token has [`WORKFLOWS`] only if `permissions` names it.
+    for_agent: bool,
+}
+
+impl Scope {
+    fn new(installation: u64, repositories: &[String], permissions: &Permissions, for_agent: bool) -> Self {
+        let mut repositories = repositories.to_vec();
+        repositories.sort_unstable();
+        Self { installation, repositories, permissions: permissions.clone(), for_agent }
+    }
+
+    pub fn everything(installation: u64) -> Self {
+        Self::new(installation, &[], &Permissions::new(), false)
+    }
+
+    pub fn of_agent(installation: u64, repositories: &[String], permissions: &Permissions) -> Self {
+        Self::new(installation, repositories, permissions, true)
+    }
+
+    /// For writing to one repository.
+    pub fn one(installation: u64, repository: &str, permissions: &Permissions) -> Self {
+        Self::new(installation, &[repository.to_owned()], permissions, false)
+    }
+}
+
+/// Where the App is installed for one repository.
+#[derive(Clone)]
+pub(super) struct Installed {
+    pub installation: u64,
+    pub granted: Permissions,
+    pub until: Instant,
+}
+
+struct Minted {
+    token: String,
+    lifetime: Duration,
+    /// What GitHub says it can do.
     permissions: Permissions,
 }
 
@@ -65,13 +132,16 @@ pub(super) struct AppTokens {
     app_id: String,
     key: AppKey,
     rest: Rest,
-    tokens: TokenCache<TokenKey>,
+    tokens: TokenCache<Scope>,
     granted: Mutex<HashMap<u64, Granted>>,
+    /// By repository, for Apps whose installations are not connected.
+    pub(super) installed: Mutex<HashMap<String, Installed>>,
 }
 
 impl AppTokens {
     pub fn new(app_id: String, key: AppKey, rest: Rest) -> Self {
-        Self { app_id, key, rest, tokens: TokenCache::new(REFRESH_BEFORE), granted: Mutex::default() }
+        let (granted, installed) = Default::default();
+        Self { app_id, key, rest, tokens: TokenCache::new(REFRESH_BEFORE), granted, installed }
     }
 
     pub fn rest(&self) -> &Rest {
@@ -103,17 +173,20 @@ impl AppTokens {
         }
         let granted =
             match self.app_get(&format!("/app/installations/{installation}"), "reading the installation").await {
-                Ok(view) => view["permissions"]
-                    .as_object()
-                    .map(|p| p.iter().map(|(name, level)| (name.clone(), text(level))).collect()),
+                Ok(view) => permissions_in(&view),
                 Err(error) => {
                     tracing::info!(installation, %error, "GitHub App: installation permissions unavailable");
                     None
                 }
             };
-        let entry = (granted.clone(), Instant::now() + PERMISSIONS_TTL);
-        self.granted.lock().unwrap_or_else(PoisonError::into_inner).insert(installation, entry);
+        self.learn(installation, granted.clone());
         granted
+    }
+
+    /// Remember what the installation was granted.
+    pub fn learn(&self, installation: u64, granted: Option<Permissions>) {
+        let entry = (granted, Instant::now() + PERMISSIONS_TTL);
+        self.granted.lock().unwrap_or_else(PoisonError::into_inner).insert(installation, entry);
     }
 
     /// `GET path` as the App.
@@ -138,18 +211,30 @@ impl AppTokens {
         Ok(clipped)
     }
 
-    /// An installation token, narrowed to `repositories` (`owner/name`) and
-    /// `permissions` when given. Asking for more than the installation has
-    /// still mints, with less.
-    pub async fn token(&self, installation: u64, repositories: &[String], permissions: &Permissions) -> Result<String> {
-        let permissions = self.effective(installation, permissions).await?;
-        let mut repositories = repositories.to_vec();
-        repositories.sort_unstable();
-        let key = TokenKey { installation, repositories, permissions };
-        self.tokens.get(key.clone(), || self.mint(key)).await
+    async fn effective_scope(&self, scope: &Scope) -> Result<Scope> {
+        let permissions = self.effective(scope.installation, &scope.permissions).await?;
+        Ok(Scope { permissions, ..scope.clone() })
     }
 
-    async fn mint(&self, key: TokenKey) -> Result<(String, Duration)> {
+    /// An installation token for `scope`. Asking for more than the
+    /// installation has still mints, with less.
+    pub async fn token(&self, scope: &Scope) -> Result<String> {
+        let scope = self.effective_scope(scope).await?;
+        self.tokens.get(scope.clone(), || self.mint(scope)).await
+    }
+
+    async fn mint(&self, scope: Scope) -> Result<(String, Duration)> {
+        let mut minted = self.mint_once(&scope).await?;
+        if scope.for_agent && scope.permissions.is_empty() && minted.permissions.remove(WORKFLOWS).is_some() {
+            if minted.permissions.is_empty() {
+                return Err(Error::Forbidden("the GitHub App has no permission an agent may use".into()));
+            }
+            minted = self.mint_once(&Scope { permissions: minted.permissions, ..scope }).await?;
+        }
+        Ok((minted.token, minted.lifetime))
+    }
+
+    async fn mint_once(&self, key: &Scope) -> Result<Minted> {
         let mut body = Object::new();
         if !key.repositories.is_empty() {
             // Short names within the installation's owner.
@@ -177,14 +262,15 @@ impl AppTokens {
         let expires = answer["expires_at"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
         let lifetime = expires.and_then(|t| (t.to_utc() - Utc::now()).to_std().ok());
         tracing::info!(installation = key.installation, "GitHub App: minted an installation token");
-        Ok((token, lifetime.unwrap_or(Duration::from_secs(3600))))
+        let lifetime = lifetime.unwrap_or(Duration::from_secs(3600));
+        Ok(Minted { token, lifetime, permissions: permissions_in(&answer).unwrap_or_default() })
     }
 
     /// Forget a token GitHub refused.
-    pub async fn invalidate(&self, installation: u64, repositories: &[String], permissions: &Permissions) {
-        let permissions = self.effective(installation, permissions).await.unwrap_or_default();
-        let mut repositories = repositories.to_vec();
-        repositories.sort_unstable();
-        self.tokens.invalidate(&TokenKey { installation, repositories, permissions });
+    pub async fn invalidate(&self, scope: &Scope) {
+        // One that cannot be minted is not kept either.
+        if let Ok(scope) = self.effective_scope(scope).await {
+            self.tokens.invalidate(&scope);
+        }
     }
 }

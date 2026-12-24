@@ -4,7 +4,7 @@ use carrier_core::{json, Object, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use super::uv_lock::tests::lock;
-use crate::github::fixture::{blob_id, pull, with, Files, Hub, BRANCH_PATH, REPO};
+use crate::github::fixture::{blob_id, pull, with, Files, Hub, BRANCH_PATH, REPO, SECOND};
 use crate::github::{AgentAccess, GitHubStep, ResolveTool};
 use crate::testing::{build, context, done, fatal, object};
 
@@ -314,4 +314,131 @@ async fn what_an_agent_may_not_resolve() {
     hub.pulls(&[fork]);
     let error = resolve(&hub, write(), at("abc123", file())).await.unwrap_err();
     assert!(error.to_string().contains("another repository"), "{error}");
+}
+
+const CI: &str = ".github/workflows/ci.yml";
+
+/// The base branch changed a workflow file, which the main App may not push.
+async fn workflows_ahead(mergeable: bool) -> Hub {
+    let hub = Hub::with_second_app().await;
+    hub.diverged(
+        &[("a", FILE, "1"), (CI, FILE, "1")],
+        &[("a", FILE, "2"), (CI, FILE, "1")],
+        &[("a", FILE, "1"), (CI, FILE, "2")],
+    );
+    hub.head("abc123", json!(mergeable));
+    let refusal = json!({"message": "Resource not accessible by integration"});
+    hub.api.on(&format!("PUT {REPO}/pulls/7/update-branch"), 403, refusal).on(
+        &format!("POST {REPO}/merges"),
+        201,
+        json!({"sha": "merged"}),
+    );
+    hub
+}
+
+#[tokio::test]
+async fn the_fallback_app_brings_workflow_files_of_the_base_branch() {
+    let fallback = || json!({"fallback_app": SECOND});
+    let hub = workflows_ahead(true).await;
+    waiting(look(&node(&hub, fallback()), None).await);
+    let merge = json!({"base": "dependabot/uv/httpx-0.28.1", "head": "tip",
+        "commit_message": "Merge branch 'staging' into dependabot/uv/httpx-0.28.1"});
+    assert_eq!(hub.api.bodies(&format!("POST {REPO}/merges")).await, [merge]);
+    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43"]);
+
+    // Carrier's own merge.
+    let hub = workflows_ahead(false).await;
+    hub.api.on(&format!("POST {REPO}/git/trees"), 403, json!({})).then(
+        &format!("POST {REPO}/git/trees"),
+        201,
+        json!({"sha": "t"}),
+    );
+    waiting(look(&node(&hub, fallback()), None).await);
+    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43", "ghs_inst43", "ghs_inst43"]);
+
+    // Without one it is as before.
+    let hub = workflows_ahead(true).await;
+    assert_eq!(sync(&hub).await["status"], "conflict");
+    assert_eq!(hub.writes().await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_fallback_app_is_for_nothing_else() {
+    // Refused for another reason than workflow files.
+    let hub = Hub::with_second_app().await;
+    lock_conflict(&hub);
+    hub.api.on(&moves(), 403, json!({}));
+    let report = result(look(&node(&hub, json!({"fallback_app": SECOND})), None).await);
+    assert_eq!(report["status"], "conflict");
+    assert!(hub.writers().await.iter().all(|token| token == "ghs_inst42"));
+
+    // It cannot do it either.
+    let hub = workflows_ahead(true).await;
+    hub.second_app(json!({"contents": "write"}));
+    let report = result(look(&node(&hub, json!({"fallback_app": SECOND})), None).await);
+    let reason = report["reason"].as_str().unwrap();
+    assert!(reason.contains("HTTP 403") && reason.contains("lacks the permission workflows: write"), "{reason}");
+    assert_eq!(hub.writes().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_named_app_does_all_the_writing() {
+    let hub = workflows_ahead(true).await;
+    waiting(look(&node(&hub, json!({"app": SECOND})), None).await);
+    assert_eq!(hub.writers().await, ["ghs_inst43"]);
+    let report = result(look(&node(&hub, json!({"app": "unknown"})), None).await);
+    assert!(report["reason"].as_str().unwrap().contains("no App of that name"), "{report}");
+
+    // Comments and labels need other permissions than commits.
+    let comment = json!({"operation": "comment", "text": "hi", "app": SECOND});
+    let error = fatal(look(&node(&hub, comment.clone()), None).await);
+    assert!(error.contains("issues: write or pull_requests: write"), "{error}");
+    hub.second_app(json!({"contents": "write", "pull_requests": "write"}));
+    hub.api.on(&format!("POST {REPO}/issues/7/comments"), 201, json!({"id": 1}));
+    result(look(&node(&hub, comment), None).await);
+    let minted = hub.api.bodies("POST /app/installations/43/access_tokens").await;
+    let narrow = json!({"repositories": ["api"], "permissions": {"pull_requests": "write"}});
+    assert_eq!(minted.last(), Some(&narrow));
+}
+
+#[tokio::test]
+async fn carrier_never_mixes_two_versions_of_a_workflow() {
+    let hub = Hub::start().await;
+    let file = |a: &str, b: &str| format!("{a}\n1\n2\n3\n4\n{b}\n");
+    let sides = [file("a", "b"), file("A", "b"), file("a", "B")];
+    for (path, status) in [("notes.txt", "clean"), (CI, "conflict"), (".GitHub/Workflows/ci.yml", "conflict")] {
+        let [last, head, tip] = sides.each_ref().map(|text| [(path, FILE, text.as_str())]);
+        hub.diverged(&last, &head, &tip);
+        let outcome = look(&node(&hub, json!({})), None).await;
+        if status == "clean" {
+            waiting(outcome);
+        } else {
+            assert_eq!(result(outcome)["conflicts"], json!([path]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_learns_at_once_that_it_cannot_push_workflow_files() {
+    let write = json!({"contents": "write"});
+    let with_code = |hub: &Hub, code: [&str; 3], ci: [&str; 3]| {
+        let [last, head, tip] = [0, 1, 2].map(|i| [("a", FILE, code[i]), (CI, FILE, ci[i])]);
+        hub.diverged(&last, &head, &tip);
+    };
+    for (code, ci, why) in [
+        (["1", "1", "1"], ["1", "2", "3"], "`proposed_change`"),
+        (["1", "2", "3"], ["1", "1", "3"], "A person has to merge the base branch: a: "),
+        (["1", "2", "1"], ["1", "1", "3"], "leave the merge to carrier"),
+    ] {
+        let hub = Hub::start().await;
+        with_code(&hub, code, ci);
+        for permissions in [write.clone(), json!({})] {
+            let error = resolve(&hub, permissions, json!({})).await.unwrap_err().to_string();
+            assert!(error.contains(why), "{why}: {error}");
+        }
+        // An agent that may push them goes on.
+        let all = json!({"contents": "write", "workflows": "write"});
+        assert!(resolve(&hub, all, json!({})).await.is_ok());
+        assert!(hub.writes().await.is_empty());
+    }
 }

@@ -24,9 +24,9 @@ marketplace of ready-made ones.
 | `poll_interval_s` | How often carrier fetches the repository (60 – 86400, default 300). A webhook makes it fetch at once. |
 | `auth` | `{"kind": "none"}`, `{"kind": "token", "username", "token": <secret>}` (HTTPS; `username` defaults to `x-access-token`, which GitHub accepts; GitLab wants `oauth2`) or `{"kind": "ssh", "private_key": <secret>, "known_hosts": "<line(s)>"}`. |
 
-A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted with
-Cloud KMS before it is stored, needs `INTEGRATION_SECRET_KMS_KEY` or
-`DATASOURCE_SECRET_KMS_KEY`), `{"secret_ref": "…"}` (a Secret Manager
+A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted
+before it is stored, needs `INTEGRATION_SECRET_KMS_KEY`,
+`DATASOURCE_SECRET_KMS_KEY` or `INTEGRATION_SECRET_LOCAL_KEY`), `{"secret_ref": "…"}` (a Secret Manager
 reference) or `{"from_config": "ENV_NAME"}` (a backend config value). A
 reference must be bound to the repository's host in `SECRET_HOST_BINDINGS`. A
 secret is never returned by the API, written to logs, put on a command line or

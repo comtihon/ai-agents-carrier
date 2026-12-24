@@ -1,0 +1,121 @@
+# Dependabot merge: merges what carrier approved
+#
+# A GitHub Actions workflow, not a carrier one: copy it to
+# .github/workflows/dependabot-merge.yml of the repository. docs/github-setup.md,
+# "Dependabot, from zero", has the rest.
+#
+# What it does
+#   carrier's `dependabot-fix` ends with the label `carrier-approved`. This
+#   merges such a pull request of Dependabot when
+#   - carrier's own App added the label, last, and after the head commit was
+#     made: anybody with triage access can add a label, and a commit pushed
+#     later was not validated;
+#   - no label says that carrier is still at work or that a person is needed;
+#   - the latest CI run of exactly this head succeeded.
+#   It merges only that head (--match-head-commit).
+#
+# When
+#   Every ten minutes, which costs nothing in a public repository. In a private
+#   one, where minutes count, use the trigger pull_request_target below, which
+#   merges as soon as the label is added, and an hourly schedule for what could
+#   not be merged then. In public repositories GitHub refuses that trigger
+#   ("startup failure") unless a policy allows it; there is no need to.
+#
+#   The job has a token that can write and never checks out or runs anything of
+#   the pull request. Keep it that way. Names and labels only reach the script
+#   as environment variables.
+#
+# What you must configure: the three values below. Merges made with GITHUB_TOKEN
+# start no other workflows. If a deployment has to start on a push to the base
+# branch, let it run on a schedule or give this job the token of an App.
+name: Dependabot merge
+
+on:
+  # pull_request_target:
+  #   types: [labeled]
+  schedule:
+    - cron: "*/10 * * * *" # private repository: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.label.name == 'carrier-approved' &&
+       github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      actions: read
+    steps:
+      - name: Merge approved pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Login of carrier's GitHub App: its slug and [bot].
+          CARRIER_BOT: acme-carrier[bot]
+          # File of the workflow that has to succeed.
+          CI_WORKFLOW: ci.yml
+          BASE: main
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          # Why pull request $1 with head $2 and labels $3 must wait; nothing if it need not.
+          # `set -e` does not reach into $(...), so each call says itself that it failed:
+          # no answer must never look like an approval.
+          waits_for() {
+            local number=$1 head=$2 labels=$3 approval approved_at committed_at ci
+            local silent="GitHub did not answer"
+            case "$labels" in
+              *,carrier-fixing,*) echo "carrier is still working on it"; return ;;
+              *,carrier-needs-human,*) echo "it needs a person"; return ;;
+              *,carrier-approved,*) ;;
+              *) echo "carrier did not approve it"; return ;;
+            esac
+            approval=$(gh api "repos/$GH_REPO/issues/$number/events" --paginate \
+              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | "\(.created_at) \(.actor.login)"' | tail -n1) \
+              || { echo "$silent"; return; }
+            if [ "${approval#* }" != "$CARRIER_BOT" ]; then
+              echo "the label was not added by $CARRIER_BOT"; return
+            fi
+            approved_at=${approval%% *}
+            committed_at=$(gh api "repos/$GH_REPO/commits/$head" --jq .commit.committer.date) \
+              || { echo "$silent"; return; }
+            # Both are UTC in ISO 8601, so they compare as text.
+            if [[ ! $approved_at > $committed_at ]]; then
+              echo "the approval is older than the head commit"; return
+            fi
+            ci=$(gh api "repos/$GH_REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$head&event=pull_request&per_page=100" \
+              --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")]
+                    | sort_by(.created_at) | last | .conclusion // "not done"') \
+              || { echo "$silent"; return; }
+            if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
+          }
+
+          numbers=${NUMBER:-$(gh pr list --author app/dependabot --base "$BASE" --state open --limit 100 --json number --jq '.[].number')}
+          for number in $numbers; do
+            pr=$(gh api "repos/$GH_REPO/pulls/$number")
+            author=$(jq -r .user.login <<<"$pr")
+            base=$(jq -r .base.ref <<<"$pr")
+            from=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
+            if [ "$author" != "dependabot[bot]" ] || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
+              say "#$number: not an update of $BASE by Dependabot"; continue
+            fi
+            head=$(jq -r .head.sha <<<"$pr")
+            labels=$(jq -r '"," + ([.labels[].name] | join(",")) + ","' <<<"$pr")
+            why=$(waits_for "$number" "$head" "$labels")
+            if [ -n "$why" ]; then say "#$number: left open, $why"; continue; fi
+            if gh pr merge "$number" --merge --match-head-commit "$head"; then
+              say "#$number: merged at $head"
+            else
+              say "#$number: GitHub refused the merge, left open"
+            fi
+          done

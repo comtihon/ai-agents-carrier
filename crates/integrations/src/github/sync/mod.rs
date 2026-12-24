@@ -7,6 +7,7 @@
 
 mod access;
 mod cargo_lock;
+mod change;
 mod entries;
 mod git;
 mod lock;
@@ -23,15 +24,23 @@ use carrier_core::Value;
 use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
+use super::apps::Needs;
 use super::policy::is_protected;
 use super::pull_guard::{state_of, PullState};
+use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
 use tree::{Commits, Conflict, Merge, Resolutions};
 
 pub(crate) use access::AgentAccess;
+pub(super) use change::{Answer, Kind, Policy, Task};
 pub(crate) use resolve::ResolveTool;
 pub(crate) use upload::{Plan, UploadTool};
+
+/// For an agent that would have to push a workflow file.
+const PROPOSE: &str = "agents may not change workflow files. Leave the file out and report the exact edits as \
+                       `proposed_change` in your answer; for a file in conflict they are about the base branch's \
+                       version. If your answer has no such field, say what a person has to change there";
 
 /// How often one step starts over because the branch or GitHub's view of it
 /// changed under it.
@@ -117,6 +126,11 @@ fn is_forbidden(error: &ApiError) -> bool {
     error.is(403) || error.is(404)
 }
 
+/// Whether the App was refused for want of the permission Workflows.
+fn may_lack_workflows(error: &ApiError) -> bool {
+    is_forbidden(error) || error.is(422) && error.to_string().contains("workflow")
+}
+
 fn no_permission(error: &ApiError) -> String {
     format!(
         "{error}. The GitHub App needs the permission Contents: write, and Workflows: write when the base branch \
@@ -136,8 +150,83 @@ fn paths(conflicts: Vec<Conflict>) -> Vec<String> {
     conflicts.into_iter().map(|c| c.path).filter(|path| !path.is_empty()).collect()
 }
 
+/// Which Apps write. Everything is read with the main one.
+pub(super) struct Writers<'a> {
+    pub github: &'a GitHub,
+    /// Writes instead of the main App.
+    pub app: Option<&'a str>,
+    /// Writes when that is refused because of workflow files, which the base
+    /// branch has already.
+    pub fallback: Option<&'a str>,
+}
+
+/// What brings the branch up to date.
+enum Update {
+    /// GitHub merges.
+    Theirs,
+    /// Carrier commits its own merge.
+    Ours(tree::Merged),
+}
+
+impl Update {
+    fn status(&self) -> Status {
+        match self {
+            Self::Theirs => Status::Updated,
+            Self::Ours(_) => Status::Merged,
+        }
+    }
+
+    async fn write(&self, writer: &Installation, repo: &Repo, branches: &Branches, commits: &Commits) -> ApiResult<()> {
+        let mut message = branches.message();
+        match self {
+            Self::Theirs => writer.merge_into(repo, &branches.head, &commits.theirs, &message).await,
+            Self::Ours(merged) => {
+                if !merged.combined.is_empty() {
+                    message += &format!("\n\nMerged by carrier: {}", merged.combined.join(", "));
+                }
+                write(writer, repo, branches, commits, merged, &message).await.map(drop)
+            }
+        }
+    }
+}
+
+/// Whether the pull request and its base branch both changed workflow files.
+/// The `GITHUB_TOKEN` of a workflow is refused such a merge until the branch
+/// is up to date. `None` when GitHub does not list all files.
+pub(super) async fn workflows_outdated(
+    client: &Installation,
+    repo: &Repo,
+    base: &str,
+    head_sha: &str,
+) -> ApiResult<Option<bool>> {
+    let base_sha = client.branch_sha(repo, base).await?;
+    let compared = client.compare(repo, &base_sha, head_sha).await?;
+    if compared.behind == 0 {
+        return Ok(Some(false));
+    }
+    let trees = tokio::try_join!(
+        client.tree(repo, &compared.merge_base),
+        client.tree(repo, head_sha),
+        client.tree(repo, &base_sha)
+    )?;
+    let (Some((_, last)), Some((_, head)), Some((_, base))) = trees else { return Ok(None) };
+    Ok(Some(change::workflows_differ(&last, &head) && change::workflows_differ(&last, &base)))
+}
+
+/// Whether the base branch changed workflow files since the last common commit.
+async fn brings_workflows(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<bool> {
+    let trees = tokio::try_join!(client.tree(repo, &commits.base), client.tree(repo, &commits.theirs))?;
+    Ok(matches!(trees, (Some((_, last)), Some((_, base))) if change::workflows_differ(&last, &base)))
+}
+
 /// One look at the pull request, and the next thing to do about it.
-pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, progress: Progress) -> ApiResult<Look> {
+pub(super) async fn look(
+    client: &Installation,
+    writers: &Writers<'_>,
+    repo: &Repo,
+    number: u64,
+    progress: Progress,
+) -> ApiResult<Look> {
     let pr = client.pull(repo, number).await?;
     if let PullState::Over(reason) = state_of(&pr, repo, number) {
         return Ok(Look::Over(reason));
@@ -163,24 +252,37 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, progre
         Err(reason) => return Ok(conflict(head_sha, Vec::new(), reason)),
     };
     let commits = Commits { base: compared.merge_base, ours: head_sha.clone(), theirs: base_sha };
-    let (tried, status) = match pr["mergeable"].as_bool() {
+    let update = match pr["mergeable"].as_bool() {
         // GitHub is still looking.
         None => return Ok(Look::Again(Progress { awaited: None, ..progress })),
-        Some(true) => (client.update_branch(repo, number, &head_sha).await, Status::Updated),
+        Some(true) => Update::Theirs,
         Some(false) => match tree::merge(client, repo, &commits, &Resolutions::new()).await? {
             Merge::Conflicts(found) => {
                 let reason = explain(&found);
                 return Ok(conflict(head_sha, paths(found), reason));
             }
-            Merge::Clean(merged) => {
-                let mut message = branches.message();
-                if !merged.combined.is_empty() {
-                    message += &format!("\n\nMerged by carrier: {}", merged.combined.join(", "));
-                }
-                (write(client, repo, &branches, &commits, merged, &message).await.map(drop), Status::Merged)
-            }
+            Merge::Clean(merged) => Update::Ours(merged),
         },
     };
+    let mut tried = match (writers.app, &update) {
+        (None, Update::Theirs) => client.update_branch(repo, number, &head_sha).await,
+        (None, Update::Ours(_)) => update.write(client, repo, &branches, &commits).await,
+        (app, _) => match writers.github.writer(app, client, repo, &Needs::COMMIT).await? {
+            Ok(writer) => update.write(&writer, repo, &branches, &commits).await,
+            Err(reason) => return Ok(conflict(head_sha, Vec::new(), reason)),
+        },
+    };
+    if let (Err(error), Some(_)) = (&tried, writers.fallback) {
+        if may_lack_workflows(error) && brings_workflows(client, repo, &commits).await? {
+            tried = match writers.github.writer(writers.fallback, client, repo, &Needs::WORKFLOWS).await? {
+                Ok(writer) => update.write(&writer, repo, &branches, &commits).await,
+                Err(why) => {
+                    return Ok(conflict(head_sha, Vec::new(), format!("{}; {why}", no_permission(error))));
+                }
+            };
+        }
+    }
+    let status = update.status();
     let starts = progress.starts + 1;
     match tried {
         Ok(()) => {
@@ -205,7 +307,7 @@ async fn write(
     repo: &Repo,
     branches: &Branches,
     commits: &Commits,
-    merged: tree::Merged,
+    merged: &tree::Merged,
     message: &str,
 ) -> ApiResult<String> {
     let commit = tree::commit(client, repo, commits, merged, message).await?;

@@ -10,7 +10,10 @@ which systems it touches.
 
 [Dependabot pull requests](workflows.md#on_finish-dependabot), which uses the
 GitHub App, is in
-[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples).
+[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples),
+with a `dependabot.yml` and a GitHub Actions workflow that merges what carrier
+approved. [Dependabot, from zero](github-setup.md#dependabot-from-zero) puts them
+together.
 
 | Example | Trigger | Nodes it shows |
 |---|---|---|

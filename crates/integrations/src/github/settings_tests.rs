@@ -1,5 +1,7 @@
 use super::*;
 use crate::github::fixture::{installation, Hub, KEY_VERSION, WEBHOOK_SECRET};
+use crate::shared::secrets::SecretInput;
+use crate::shared::settings::Source;
 
 fn deployment() -> GitHubDeployment {
     GitHubDeployment {
@@ -243,4 +245,31 @@ async fn the_policy_page() {
         .fields
         .insert("rules".into(), json!([{"name": ""}]));
     assert!(hub.github.policy().await.unwrap().rules.is_empty());
+}
+
+#[tokio::test]
+async fn an_agents_token_reaches_workflow_files_only_when_told_to() {
+    let hub = Hub::start().await;
+    let mint = "POST /app/installations/42/access_tokens";
+    let minted = |permissions: Value| json!({"token": "ghs_inst42", "permissions": permissions});
+    hub.api.on(mint, 201, minted(json!({"contents": "write", "metadata": "read", "workflows": "write"})));
+    let repositories = ["acme/api".to_owned()];
+    hub.github.installation_token(&repositories, &Permissions::new()).await.unwrap();
+    let without = json!({"contents": "write", "metadata": "read"});
+    let bodies = hub.api.bodies(mint).await;
+    assert_eq!(
+        bodies,
+        [json!({"repositories": ["api"]}), json!({"repositories": ["api"], "permissions": without.clone()})]
+    );
+    // Named, it is given. Carrier itself has everything.
+    let named = Permissions::from([("workflows".to_owned(), "write".to_owned())]);
+    hub.github.installation_token(&repositories, &named).await.unwrap();
+    hub.github.client(42).await.unwrap().token().await.unwrap();
+    let bodies = hub.api.bodies(mint).await;
+    assert_eq!(bodies[2..], [json!({"repositories": ["api"], "permissions": {"workflows": "write"}}), json!({})]);
+
+    let hub = Hub::start().await;
+    hub.api.on(mint, 201, minted(json!({"workflows": "write"})));
+    let refused = hub.github.installation_token(&repositories, &Permissions::new()).await;
+    assert!(message(refused).contains("no permission an agent may use"));
 }

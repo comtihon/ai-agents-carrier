@@ -6,7 +6,7 @@ use std::time::Duration;
 use carrier_config::settings::{BrainAuthType, BrainTeam, BrainTokenMethod};
 use carrier_config::{Secret, Settings};
 use carrier_integrations::gbrain::{BrainAuth, BrainDeployment, BrainsConfig, OAuthClient, TokenAuthMethod};
-use carrier_integrations::github::{GitHubDeployment, RouterConfig};
+use carrier_integrations::github::{ExtraApp, GitHubDeployment, RouterConfig};
 use carrier_integrations::openhands::OpenHandsConfig;
 use carrier_integrations::pubsub::SubscriberConfig;
 use carrier_integrations::repos::ReposConfig;
@@ -23,7 +23,14 @@ fn secret(value: Option<&Secret>) -> String {
 
 pub(super) fn github(settings: &Settings) -> GitHubDeployment {
     let github = &settings.github;
+    let extra_apps = github.extra_apps.iter().map(|app| ExtraApp {
+        name: app.name.clone(),
+        app_id: text(app.app_id.as_ref()),
+        kms_key_version: text(app.kms_key_version.as_ref()),
+        private_key: secret(app.private_key.as_ref()),
+    });
     GitHubDeployment {
+        extra_apps: extra_apps.collect(),
         app_id: text(github.app_id.as_ref()),
         app_slug: text(github.app_slug.as_ref()),
         client_id: text(github.client_id.as_ref()),

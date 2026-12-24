@@ -5,12 +5,13 @@ use carrier_core::{Object, Value};
 use carrier_expr::{python_str, truthy};
 use serde::{Deserialize, Serialize};
 
+use crate::proposal;
 use crate::text::shorten;
 
 // Agents told to return every field write these when they have nothing to say.
 const NOTHING: [&str; 11] = ["", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"];
 
-fn says_nothing(text: &str) -> bool {
+pub(crate) fn says_nothing(text: &str) -> bool {
     NOTHING.contains(&text.trim().to_lowercase().trim_matches('.'))
 }
 
@@ -103,6 +104,11 @@ impl JobOutcome {
     pub(crate) fn outside_change(&self) -> Option<String> {
         // A bare `true` gives no reason.
         self.text("outside_change").filter(|why| !says_nothing(why) && !why.eq_ignore_ascii_case("true"))
+    }
+
+    /// `proposed_change`: edits in files the job may not push.
+    pub(crate) fn proposed_change(&self) -> Result<Option<Value>, String> {
+        self.output.as_ref().and_then(|o| o.get("proposed_change")).map_or(Ok(None), proposal::read)
     }
 
     /// `handback_to`: a list, or names separated by commas.

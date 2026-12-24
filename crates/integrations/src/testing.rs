@@ -161,6 +161,7 @@ pub fn vault(hosts: &[&str]) -> Vault {
         keys: Arc::new(FakeKms),
         refs: Arc::new(Secrets(HashMap::from([("ref-1".to_owned(), "from-ref".to_owned())]))),
         kms_key: Some("key".into()),
+        local_key: None,
         bindings: Arc::new(BTreeMap::from([("ref-1".to_owned(), hosts)])),
     }
 }

@@ -367,8 +367,8 @@ impl DefinitionRepos {
         let Some((stored, webhook_secret)) = self.secrets.new_webhook_secret(id, &Target::parse(&repo.url)?).await?
         else {
             return Err(Error::Conflict(
-                "webhooks need a KMS key (DEFINITION_REPO_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY) or \
-                 WEBHOOK_SECRET to be configured"
+                "webhooks need a key to encrypt secrets with (DEFINITION_REPO_SECRET_KMS_KEY / \
+                 INTEGRATION_SECRET_KMS_KEY / INTEGRATION_SECRET_LOCAL_KEY) or WEBHOOK_SECRET to be configured"
                     .into(),
             ));
         };

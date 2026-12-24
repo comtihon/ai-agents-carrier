@@ -10,8 +10,10 @@ use std::sync::LazyLock;
 use carrier_core::{json, Error, Object, Result, Value};
 use serde::Deserialize;
 
+use super::change::is_workflow;
 use super::tree::{self, Commits, Merge, Resolution, Resolutions};
-use super::{explain, is_forbidden, no_permission, write, AgentAccess};
+use super::{brings_workflows, explain, is_forbidden, no_permission, write, AgentAccess, PROPOSE};
+use crate::github::api::{Installation, Repo};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +121,10 @@ impl ResolveTool<'_> {
             return Ok(json!({"status": "up_to_date", "head_sha": branches.head_sha}));
         }
         let commits = Commits { base: compared.merge_base, ours: branches.head_sha.clone(), theirs: base_sha };
+        // GitHub would refuse the merge at the end, after all the work.
+        if !self.0.can_change_workflows() && brings_workflows(&client, &repo, &commits).await? {
+            return Err(self.refuse_workflows(&client, &repo, &commits).await?);
+        }
         let merged = match tree::merge(&client, &repo, &commits, &resolutions).await? {
             Merge::Clean(merged) => merged,
             Merge::Conflicts(conflicts) => {
@@ -135,11 +141,31 @@ impl ResolveTool<'_> {
                 "reason": "nothing needs a decision: call the tool again with head_sha and base_sha to commit the merge",
             }));
         }
-        match write(&client, &repo, &branches, &commits, merged, &branches.message()).await {
+        match write(&client, &repo, &branches, &commits, &merged, &branches.message()).await {
             Ok(commit) => Ok(json!({"status": "merged", "head_sha": commit})),
             Err(error) if is_forbidden(&error) => Err(Error::Forbidden(no_permission(&error))),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// What the agent can do instead, by what is in conflict.
+    async fn refuse_workflows(&self, client: &Installation, repo: &Repo, commits: &Commits) -> Result<Error> {
+        let found = match tree::merge(client, repo, commits, &Resolutions::new()).await? {
+            Merge::Conflicts(found) => found,
+            Merge::Clean(_) => Vec::new(),
+        };
+        let (workflows, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|c| is_workflow(&c.path));
+        let changed = "the base branch changed files in .github/workflows, which this merge would bring along";
+        Ok(Error::Forbidden(if !others.is_empty() {
+            format!(
+                "{changed}, and agents may not push those. A person has to merge the base branch: {}",
+                explain(&others)
+            )
+        } else if workflows.is_empty() {
+            format!("{changed}, and agents may not push those. Nothing is in conflict: leave the merge to carrier")
+        } else {
+            format!("{}. {changed}: {PROPOSE}", explain(&workflows))
+        }))
     }
 }
 

@@ -12,13 +12,15 @@ use super::installations::Details;
 use super::router::{Decision, Outcome, Router, RouterConfig};
 use super::settings::{GitHub, GitHubDeployment, GitHubDeps, GitHubSettingsRequest};
 use super::sweep::WaitChecksJob;
-use super::{GitHubInstallation, ReconcileJob};
+use super::{ExtraApp, GitHubInstallation, ReconcileJob};
 use crate::shared::secrets::SecretInput;
 use crate::shared::settings::IntegrationDoc;
 use crate::testing::{clients, vault, Api, FixedToken, MemoryKv, MemoryRepo, Starter};
 
 pub const KEY_VERSION: &str = "kms/github-app/1";
 pub const WEBHOOK_SECRET: &str = "gh-webhook-secret-value";
+/// A GitHub App besides the main one.
+pub const SECOND: &str = "ci-files";
 pub const REPO: &str = "/repos/acme/api";
 /// The head branch of [`pull`].
 pub const BRANCH: &str = "dependabot/uv/httpx-0.28.1";
@@ -107,7 +109,31 @@ impl Hub {
     /// An App saved in the UI, installation 42 on `acme` connected, and pull
     /// request 7 with a green check.
     pub async fn start() -> Self {
-        let hub = Self::blank(GitHubDeployment::default()).await;
+        Self::connected(GitHubDeployment::default()).await
+    }
+
+    /// [`Self::start`], and the deployment has the App [`SECOND`], installed on
+    /// acme/api as installation 43 with what it needs to change workflows.
+    pub async fn with_second_app() -> Self {
+        let second = ExtraApp {
+            name: SECOND.into(),
+            app_id: "99".into(),
+            kms_key_version: KEY_VERSION.into(),
+            private_key: String::new(),
+        };
+        let hub = Self::connected(GitHubDeployment { extra_apps: vec![second], ..Default::default() }).await;
+        hub.second_app(json!({"contents": "write", "workflows": "write", "metadata": "read"}));
+        hub
+    }
+
+    /// The permissions of the App [`SECOND`] on acme/api.
+    pub fn second_app(&self, permissions: Value) {
+        let installation = json!({"id": 43, "permissions": permissions});
+        self.api.on(&format!("GET {REPO}/installation"), 200, installation);
+    }
+
+    async fn connected(deployment: GitHubDeployment) -> Self {
+        let hub = Self::blank(deployment).await;
         hub.github.save(&hub.app(), Some("admin@example.com")).await.unwrap();
         hub.connect(42, "acme", &["acme/api"]).await;
         hub.pulls(&[pull()]);
@@ -153,6 +179,7 @@ impl Hub {
     pub fn head(&self, sha: &str, mergeable: Value) {
         let mut pr = with(pull(), json!({"mergeable": mergeable}));
         pr["head"]["sha"] = json!(sha);
+        self.api.on(&format!("GET {REPO}/git/ref/heads/{BRANCH_PATH}"), 200, json!({"object": {"sha": sha}}));
         self.pulls(&[pr]);
     }
 
@@ -195,6 +222,13 @@ impl Hub {
     pub async fn writes(&self) -> Vec<String> {
         let all = self.api.calls("").await;
         all.into_iter().filter(|c| !c.starts_with("GET") && c.contains(REPO)).collect()
+    }
+
+    /// The tokens those requests were sent with.
+    pub async fn writers(&self) -> Vec<String> {
+        let all = self.api.requests().await;
+        let writes = all.iter().filter(|r| r.method.as_str() != "GET" && r.url.path().starts_with(REPO));
+        writes.map(|r| r.headers["authorization"].to_str().unwrap().replace("Bearer ", "")).collect()
     }
 
     pub fn commit(&self, sha: &str, message: &str) {
