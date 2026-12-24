@@ -121,6 +121,7 @@ impl World {
             listeners: Vec::new(),
         };
         let example = EXAMPLE.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
+        let example = example.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
@@ -249,6 +250,29 @@ async fn only_the_verdict_of_the_last_validation_counts() {
         world.run().await;
         world.asked("carrier needs a person").await;
     }
+}
+
+#[tokio::test]
+async fn checks_that_turn_red_after_qa_passed_go_to_a_coder() {
+    let world = World::new(green()).await;
+    world.visit("validate", |hub| {
+        hub.checks("abc123", red());
+        answer(true, json!({"qa": qa("pass")}))
+    });
+    world.visit("repair", |hub| {
+        pushed(hub, "fixed");
+        answer(true, json!({"coder": coder(Some("fixed")), "qa": qa("pass")}))
+    });
+    world.run().await;
+    assert_eq!(world.labels().await, ["carrier-approved"]);
+}
+
+#[tokio::test]
+async fn checks_that_never_finish_fail_the_run_and_ask_nobody() {
+    let world = World::new(json!([{"name": "test", "status": "in_progress", "app": {"slug": "github-actions"}}])).await;
+    let run = world.run().await;
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(world.labels().await.is_empty(), "{:?}", world.labels().await);
 }
 
 #[tokio::test]

@@ -467,8 +467,10 @@ The coder ⇄ validator handback is deterministic in all automation modes: a
 validator's `verdict: fail` rewinds the execution jobs it names in
 `handback_to` (default: those it depends on) and re-runs the validator, without
 asking the meta-agent or a human, for at most `max_review_rounds` rounds per
-coder. Only the exhaustion situations (rounds used up, no coder to hand back
-to, a rework that pushed no new commit or did not report `head_sha`) differ by
+coder. A rework that pushed no new commit goes to the validator all the same,
+with what the coder says about it: the objection may have been wrong, or a check
+that failed may pass now. Only the exhaustion situations (rounds used up, no
+coder to hand back to) differ by
 mode: `bypass` ends the step with `needs_human`; `ask` and `plan` raise a
 `failure` situation, so the run waits on the meta-agent decision and, per the
 mode, its approval.
