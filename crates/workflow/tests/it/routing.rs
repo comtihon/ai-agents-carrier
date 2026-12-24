@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
-use carrier_core::model::{RunStatus, StepStatus};
+use carrier_core::model::{Run, RunStatus, StepStatus};
 use carrier_core::{json, Value};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 use crate::support::World;
 
@@ -289,4 +291,44 @@ async fn a_step_skipped_by_its_guard_does_not_use_up_its_loops() {
         .await;
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state["error"]);
     assert_eq!(world.script.visits(), counts(&[("count", 5), ("once", 1), ("set", 1)]));
+}
+
+/// What every test of this program logged as an error. One for all of them, as
+/// in the server: a subscriber per thread misses what others registered.
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Errors;
+
+impl<S: tracing::Subscriber> Layer<S> for Errors {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?};");
+            }
+        }
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            ERRORS.lock().unwrap().push(text.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_is_logged_as_an_error_once() {
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Errors)).unwrap();
+    let world = World::new();
+    let logged = |run: &Run| -> Vec<String> {
+        ERRORS.lock().unwrap().iter().filter(|line| line.contains(&run.id)).cloned().collect()
+    };
+    let run = world.run(json!([{"id": "a", "type": "work"}])).await;
+    assert_eq!((run.status, logged(&run)), (RunStatus::Completed, Vec::new()));
+
+    let run = world.run(json!([{"id": "a", "type": "work", "fail": "boom"}])).await;
+    let logged = logged(&run);
+    assert_eq!((run.status, logged.len()), (RunStatus::Failed, 1), "{logged:?}");
+    for part in [&format!("message=workflow '{}', step 'a' failed;", run.graph_id), "boom"] {
+        assert!(logged[0].contains(part), "{part}: {logged:?}");
+    }
 }
