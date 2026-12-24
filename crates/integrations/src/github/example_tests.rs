@@ -14,7 +14,7 @@ use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_store::Store;
 use carrier_workflow::{Compiler, Definitions, RunConfig, RunDeps, RunService, StepRegistry};
 
-use super::fixture::{check, pull, with, Hub, BRANCH_PATH, REPO};
+use super::fixture::{check, pull, with, Hub, BRANCH_PATH, REPO, SECOND};
 use super::{GitHubStep, GitHubTrigger};
 use crate::testing::object;
 
@@ -77,7 +77,10 @@ struct World {
 impl World {
     /// Pull request 7 is up to date and `checks` ran on its head `abc123`.
     async fn new(checks: Value) -> Self {
-        let hub = Hub::start().await;
+        Self::on(Hub::start().await, checks)
+    }
+
+    fn on(hub: Hub, checks: Value) -> Self {
         hub.diverged(&[("a", FILE, "1\n")], &[("a", FILE, "2\n")], &[("a", FILE, "3\n")]);
         hub.head("abc123", json!(true));
         hub.compared("tip", "abc123", 0);
@@ -118,6 +121,7 @@ impl World {
             listeners: Vec::new(),
         };
         let example = EXAMPLE.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
+        let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
@@ -407,3 +411,6 @@ async fn a_cancelled_run_releases_the_claim_and_says_nothing_about_a_closed_pull
     assert_eq!(world.run().await.status, RunStatus::Cancelled);
     assert!(world.labels().await.is_empty());
 }
+
+#[path = "example_workflow_tests.rs"]
+mod workflow_files;
