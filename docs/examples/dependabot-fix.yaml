@@ -38,7 +38,7 @@ steps:
   - {id: claim, type: github, operation: add_labels, labels: [carrier-fixing]}
 
   # Before any agent: no tokens for a branch that is out of date.
-  - {id: sync_first, type: github, operation: sync_branch, output_key: sync}
+  - {id: sync_first, type: github, operation: sync_branch, max_loops: 4, output_key: sync}
   - id: synced
     type: switch
     routes:
@@ -96,7 +96,7 @@ steps:
           approved and
           [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['status'] == 'finished' and
           [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['output']['verdict'] == 'pass'
-        next: sync_again
+        next: final
       - when: "[j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['output']['verdict'] == 'fail'"
         next: repair
       - {next: ask}
@@ -135,25 +135,14 @@ steps:
     output_key: work
     routes:
       - {when: "work.get('blocked_by_repository')", next: tell_repository}
-      - {when: *passed, next: sync_again}
+      - {when: *passed, next: final}
       - {next: ask}
 
-  # The base branch may have moved while the agents worked.
-  - {id: sync_again, type: github, operation: sync_branch, max_loops: 4, output_key: sync}
-  - id: judged
-    type: switch
-    routes:
-      - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
-      # QA passed on this head: the one it was shown, or the one the coder pushed.
-      - {when: "ready['result']['head_sha'] == sync['result']['head_sha']", next: final}
-      - when: "[j for j in work['jobs'].values() if j['category'] == 'execution'][-1]['output']['head_sha'] == sync['result']['head_sha']"
-        next: final
-      # Any other head has to pass first.
-      - {next: before}
+  # The base branch may have moved while the agents worked. That alone is no
+  # reason to update the branch: QA would have to pass the new head again.
   - id: final
     type: github
     operation: check_mergeable
-    expected_head_sha: "{sync.result.head_sha}"
     wait_for_checks: true
     wait_seconds: 3600
     max_loops: 4
@@ -161,10 +150,19 @@ steps:
   - id: decide
     type: switch
     routes:
-      - {when: "ready['result']['head_sha'] != sync['result']['head_sha']", next: before}
-      - {when: "ready['result']['mergeable'] and ready['result']['checks']['state'] in ['green', 'none']", next: release}
+      # QA passed on this head: the one it was shown, or the one the coder
+      # pushed. Any other has to pass first.
+      - when: >-
+          ready['result']['head_sha'] != sync['result']['head_sha'] and
+          not any((j.get('output') or {}).get('head_sha') == ready['result']['head_sha']
+          for j in work['jobs'].values() if j['category'] == 'execution')
+        next: sync_first
+      - {when: "not ready['result']['mergeable']", next: sync_first}
+      # The repository only merges branches that are up to date.
+      - {when: "ready['result']['state'] == 'behind' and sync['result']['status'] == 'conflict'", next: tell_branch}
+      - {when: "ready['result']['state'] == 'behind'", next: sync_first}
+      - {when: "ready['result']['checks']['state'] in ['green', 'none']", next: release}
       - {when: "ready['result']['checks']['only_base_failures']", next: tell_base}
-      - {when: "not ready['result']['mergeable'] and sync['result']['status'] == 'conflict'", next: tell_branch}
       - {next: tell_unmergeable}
 
   # A merge rule refuses pull requests that are still claimed.
