@@ -32,6 +32,7 @@ settings! {
         local_command: String = text("LOCAL_AGENT_COMMAND", "node src/server.js"),
         /// A concurrency slot without a heartbeat for this long is freed.
         concurrency_ttl: Duration = seconds("AGENT_CONCURRENCY_TTL_S", 120.0, 1.0),
+        /// How often the next step in the queue of a runtime asks for a slot.
         concurrency_poll: Duration = seconds("AGENT_CONCURRENCY_POLL_S", 2.0, 0.0),
     }
 }

@@ -131,7 +131,7 @@ async fn an_ended_run_is_nobodys(store: Store) {
     assert!(ended.updated_at >= held.updated_at);
     assert_eq!(runs.get("r").await.unwrap().unwrap(), ended);
 
-    assert!(matches!(runs.update(&held).await, Err(Error::Conflict(_))), "whoever held it cannot write");
+    assert!(matches!(runs.update_changed(&held, &held).await, Err(Error::Conflict(_))), "whoever held it cannot write");
     assert!(!runs.renew("r", "one", held.epoch, TTL).await.unwrap());
     assert_eq!(runs.finish("r", RunStatus::Failed, Some("late")).await.unwrap(), None);
     assert_eq!(runs.finish("none", RunStatus::Failed, None).await.unwrap(), None);

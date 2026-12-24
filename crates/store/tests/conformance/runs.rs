@@ -15,7 +15,7 @@ const TTL: Duration = Duration::from_secs(60);
 conformance!(
     a_run_survives_the_round_trip,
     awkward_state_is_kept,
-    update_is_fenced_and_leaves_ownership_alone,
+    an_update_leaves_ownership_alone,
     a_trigger_starts_one_run,
     concurrent_triggers_start_one_run,
     only_one_caller_transitions,
@@ -120,39 +120,28 @@ async fn awkward_state_is_kept(store: Store) {
         "int": i64::MAX, "small": -1, "whole": 3.0, "digits": 0.1 + 0.2,
         "text": "2026-01-01T00:00:00Z", "unicode": "\u{1F600}\0",
     }));
-    let mut run = run("r", "w", RunStatus::Running, 0);
-    runs.create(&run).await.unwrap();
-    run.state = state.clone();
-    run.step_outputs = state.clone();
-    runs.update(&run).await.unwrap();
+    let read = run("r", "w", RunStatus::Running, 0);
+    runs.create(&read).await.unwrap();
+    let run = Run { state: state.clone(), step_outputs: state.clone(), ..read.clone() };
+    runs.update_changed(&read, &run).await.unwrap();
     let stored = runs.get("r").await.unwrap().unwrap();
     assert_eq!(stored.state, state);
     assert_eq!(stored.step_outputs, state);
     assert!(stored.state["whole"].is_f64() && stored.state["small"].is_i64());
 
     // A display copy may lose digits, a run may not fail over it.
-    run.state = object(json!({"big": u64::MAX}));
-    runs.update(&run).await.unwrap();
+    let big = Run { state: object(json!({"big": u64::MAX})), ..run.clone() };
+    runs.update_changed(&run, &big).await.unwrap();
     assert_eq!(runs.get("r").await.unwrap().unwrap().state["big"], json!(u64::MAX as f64));
 }
 
-async fn update_is_fenced_and_leaves_ownership_alone(store: Store) {
+async fn an_update_leaves_ownership_alone(store: Store) {
     let runs = store.runs();
-    let mut run = run("r", "w", RunStatus::Running, 0);
-    let error = runs.update(&run).await.unwrap_err();
-    assert_eq!(error, Error::NotFound("run 'r' not found".into()));
-    runs.create(&run).await.unwrap();
+    runs.create(&run("r", "w", RunStatus::Running, 0)).await.unwrap();
     let claimed = runs.claim("r", "one", TTL, false).await.unwrap().unwrap();
-
-    run.status = RunStatus::Failed;
-    let error = runs.update(&run).await.unwrap_err();
-    let expected = "run 'r': write refused, loaded at epoch 0 but the run is at epoch 1";
-    assert_eq!(error, Error::Conflict(expected.into()));
-    assert_eq!(runs.get("r").await.unwrap().unwrap().status, RunStatus::Running);
-
     let mut mine = Run { owner_id: None, lease_expires_at: None, heartbeat_at: None, ..claimed.clone() };
     mine.current_step = Some("s".into());
-    runs.update(&mine).await.unwrap();
+    runs.update_changed(&claimed, &mine).await.unwrap();
     let stored = runs.get("r").await.unwrap().unwrap();
     assert_eq!(stored.current_step.as_deref(), Some("s"));
     assert_eq!(stored.owner_id.as_deref(), Some("one"));
@@ -345,7 +334,8 @@ async fn workspaces_are_kept_apart_from_updates(store: Store) {
     for (runner, dir) in [("a", "/x"), ("a", "/y"), ("b", "/x"), ("a", "/x")] {
         runs.add_workspace("r", &workspace(runner, dir)).await.unwrap();
     }
-    runs.update(&run).await.unwrap();
+    let changed = Run { status: RunStatus::WaitingAgent, ..run.clone() };
+    runs.update_changed(&run, &changed).await.unwrap();
     let stored = runs.get("r").await.unwrap().unwrap().runner_workspaces;
     assert_eq!(stored, [workspace("a", "/x"), workspace("a", "/y"), workspace("b", "/x")]);
     runs.remove_workspaces("r", &[]).await.unwrap();

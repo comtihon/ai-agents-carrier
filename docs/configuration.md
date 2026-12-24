@@ -3,7 +3,6 @@
 | Variable | Default | Description |
 |---|---|---|
 | `LLM_PROVIDER` | — | An `LLM_INTEGRATIONS` name (see [LLM integrations](#llm-integrations)), or `anthropic` / `openai` / `google` |
-| `LLM_MODEL` | provider default | Model name override |
 | `ANTHROPIC_API_KEY` | — | Required when `LLM_PROVIDER=anthropic` |
 | `OPENAI_API_KEY` | — | Required when `LLM_PROVIDER=openai` |
 | `GOOGLE_API_KEY` | — | Required when `LLM_PROVIDER=google` |
@@ -21,6 +20,8 @@
 | `GBRAIN_CALL_OPERATIONS` | the executor contract's operations + read operations | Comma-separated allowlist of gbrain operations `gbrain_call` steps may call |
 | `PORT` | `8000` | Port the server listens on (Helm: `config.PORT`; the container port follows) |
 | `RUST_LOG` | `info` | What is logged, by level and module: `debug`, `carrier_workflow=debug,info` |
+| `API_PREFIX` | `/api/v1` | Path below which the REST API is served |
+| `ALLOWED_ORIGINS` | `http://localhost:3000` | Comma-separated origins browsers may call the API from (CORS); `*` admits any |
 | `BASE_URL` | `http://localhost:8000` | Public URL — used to build approval callback links |
 | `WEBHOOK_SECRET` | — | HMAC-SHA256 secret for incoming webhook signatures |
 | `PUBSUB_ENABLED` | `false` | Subscribe to the topics of `pubsub` trigger steps |
@@ -35,6 +36,7 @@
 | `OAUTH_JWKS_URL` | — | JWKS endpoint for token validation |
 | `OAUTH_ISSUER` | — | Expected token issuer; also where the userinfo endpoint is derived from |
 | `OAUTH_AUDIENCE` | — | Expected audience, or several comma-separated (a token passes with any one); audience is not verified when unset |
+| `OAUTH_ALGORITHMS` | `RS256` | Accepted signature algorithms of access tokens, comma-separated |
 | `OAUTH_USERINFO_URL` | `<OAUTH_ISSUER>/oidc/v1/userinfo` | The identity provider's userinfo endpoint (opaque tokens; `OAUTH_USERINFO_CLAIMS`). Pocket ID: `<issuer>/api/oidc/userinfo` |
 | `OAUTH_USERINFO_CLAIMS` | `false` | Add the userinfo claims a validated JWT lacks (groups, email, name) for providers whose access tokens carry none (Pocket ID). Never replaces a token claim; cached per token for 5 minutes; a failed call leaves the token's own claims |
 | `AUTH_ENFORCE_PERMISSIONS` | `false` | Enforce the role→permission model. Off = every authenticated caller has full access, and denials are only reported (see [Role-based permissions](access-control.md#role-based-permissions)) |
@@ -54,6 +56,9 @@
 | `OPENHANDS_BASE_URL` | `http://openhands:3000` | OpenHands service URL |
 | `OPENHANDS_API_KEY` | — | OpenHands auth token |
 | `OPENHANDS_MOCK_MODE` | `true` | Return stub results instead of calling OpenHands |
+| `OPENHANDS_TIMEOUT_SECONDS` | `30` | Limit for one request to OpenHands |
+| `OPENHANDS_TASK_TIMEOUT_SECONDS` | `1800` | Limit for one task |
+| `OPENHANDS_POLL_INTERVAL_SECONDS` | `10` | How often a running task is looked at |
 | `STEP_OUTPUT_OFFLOAD` | `true` | Write every step output to the stream store as `runs/<run_id>/<step_id>[-<n>].md` and keep only references in state, the checkpoint and the run document (see [Step outputs](deployment.md#step-outputs-in-object-storage)) |
 | `STEP_OUTPUT_INLINE_MAX_BYTES` | `256` | Outputs whose JSON is at most this size also stay inline (they are no bigger than their reference) |
 | `STEP_INPUT_HYDRATE_MAX_BYTES` | `33554432` | Cap on stored outputs resolved into memory for one step before it runs |
@@ -62,8 +67,8 @@
 | `DOCKER_REGISTRY_PASSWORD` | — | Registry password / token for pulling private images |
 | `LOCAL_AGENT_DIR` | — (`/opt/pi-cloud-agent` in the `-full` image) | Path to a [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent) checkout. Required for the `local` agent runtime |
 | `LOCAL_AGENT_COMMAND` | `node src/server.js` | Command that starts the local agent's HTTP server, run with `LOCAL_AGENT_DIR` as cwd |
-| `META_LLM_PROVIDER` | — | LLM provider for post-agent analysis (an `LLM_INTEGRATIONS` name, or `anthropic` / `openai` / `google`; defaults to `LLM_PROVIDER`) |
-| `META_LLM_MODEL` | `claude-haiku-4-5-20251001` | Model for post-agent meta-analysis (haiku recommended for cost/speed) |
+| `META_LLM_PROVIDER` | `openrouter` | LLM provider for post-agent analysis: an `LLM_INTEGRATIONS` name, or `anthropic` / `openai` / `google`. Set but empty turns the analysis off |
+| `META_LLM_MODEL` | `moonshotai/kimi-k2.6` | Model for post-agent meta-analysis (a small, fast one is enough) |
 | `ACP_RUNNERS_ENABLED` | `true` | Accept [runners](acp-agents.md#runners-agents-on-users-machines): machines connected with acp-web-proxy |
 | `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | GitHub repository where a [runner version](acp-agents.md#runner-versions-acp-web-proxy-updates) tag is looked up when it is set without a commit |
 | `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the [release watcher](acp-agents.md#auto-update-new-releases): new acp-web-proxy releases become the runners' default. `false`: the default moves only when an operator sets it |
@@ -79,10 +84,11 @@
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
 | `RUN_RECOVERY_MAX_ATTEMPTS` | `3` | A run taken over (or resumed at startup) this many times in a row without finishing a step is failed instead, and its workflow disabled. `0` turns the guard off |
-| `RUN_OWNERSHIP_ENABLED` | `true` | [Distributed run ownership](deployment.md#several-replicas-run-ownership-and-schedules): the replica executing a run holds a lease on it, run writes are fenced on the run's epoch, and a peer takes over a run whose lease ran out. Always on: `false` has no effect |
-| `RUN_LEASE_TTL_S` | `60` | How long a run's lease lasts without a heartbeat; a replica that died mid-run is taken over this long (plus one sweep) after its last heartbeat |
+| `RUN_LEASE_TTL_S` | `60` | [Run ownership](deployment.md#several-replicas-run-ownership-and-schedules): how long a run's lease lasts without a heartbeat; a replica that died mid-run is taken over this long (plus one sweep) after its last heartbeat |
 | `RUN_HEARTBEAT_S` | `15` | How often the executing replica renews its run leases (keep well under the TTL) |
 | `RUN_TAKEOVER_INTERVAL_S` | `15` | How often every replica looks for runs to take over |
+| `RUN_UNOWNED_GRACE_S` | `60` | A running run that has no lease at all is taken over after this long without a write |
+| `SCHEDULE_CLAIM_TTL_S` | `120` | How long a replica may take to start the run of a `cron` fire before a peer repeats it |
 | `SCHEDULE_POLL_S` | `5` | How often each replica looks for due `cron` fires (also the worst-case delay of a fire) |
 | `CRON_MISFIRE_GRACE_S` | `300` | A cron fire found later than this after its time is a misfire (`misfire: skip` drops it, `catch_up_once` runs it once); a step's `misfire_grace_s` overrides it |
 | `INSTANCE_TAKEOVER_ENABLED` | unset: on on Cloud Run (`K_SERVICE` set) with `WORKFLOW_BACKEND=mongodb`, off elsewhere | The newest process claims a generation in MongoDB and older ones hand over (close runner sockets, exit), so one process serves runners and runs (see [Deployment](deployment.md#one-serving-instance-instance-takeover)). Keep it off on Kubernetes |
@@ -94,7 +100,10 @@
 | `INSTANCE_TAKEOVER_CHURN_MAX_CLAIMS` | `4` | Churn breaker: more claims than this within the window and processes stop claiming and yielding (ERROR). `0` turns it off |
 | `INSTANCE_TAKEOVER_CHURN_WINDOW_S` | `900` | Window of the churn breaker |
 | `INSTANCE_TAKEOVER_KEY` | unset: `K_SERVICE` (Cloud Run), else `carrier` | Key of the generation document; carrier services sharing a database need different keys (set it outside Cloud Run) |
+| `K_REVISION` | set by Cloud Run | Names the process in the generation document |
 | `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` | `60` | Longest a new process waits for the old one to hand over before it runs startup recovery and its schedulers anyway |
+| `AGENT_CONCURRENCY_TTL_S` | `120` | A [concurrency slot](acp-agents.md), or a place in the queue for one, is freed this long after the last sign of its step. The same on every replica |
+| `AGENT_CONCURRENCY_POLL_S` | `2` | How often the next step in such a queue asks for a slot (0.1 at least) |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |
@@ -103,12 +112,108 @@
 | `QUOTA_RETRY_SECONDS` | `3600` | A runtime out of quota that gave no reset time (or out of credits) is tried again after this long, and again after each failed try |
 | `QUOTA_QUEUE_TICK_SECONDS` | `30` | How often the quota queue looks for locks that are due (min 5) |
 
+## Templates
+
+| Variable | Default | Description |
+|---|---|---|
+| `TEMPLATE_ENV_ALLOWLIST` | — | Comma-separated variables that templates of every workflow may read as `{env.NAME}`. A name that looks like a secret (`*_TOKEN`, `*_KEY`, …), or whose value contains a secret carrier knows, is refused with a warning at startup; names starting with `_` are never readable |
+
+## Scripts
+
+| Variable | Default | Description |
+|---|---|---|
+| `SCRIPT_SANDBOX_IMAGE` | `python:3.12-slim` | Image of sandboxed `python` steps on the `docker` and `k8s` runtimes. Docker pulls it, without credentials, when the machine does not have it; a private image must be there already |
+| `SCRIPT_SANDBOX_TIMEOUT` | `60` | Seconds a script may take |
+| `SCRIPT_SANDBOX_MEMORY_MB` | `512` | Memory of a script |
+| `SANDBOX_WORKSPACE_LIMIT_MB` | `10240` | Ephemeral storage for the workspace of a script (`k8s`) |
+| `SANDBOX_DATA_LIMIT_MB` | `2048` | Ephemeral storage for the data stream of a script (`k8s`) |
+
+## Stored data
+
+| Variable | Default | Description |
+|---|---|---|
+| `STREAM_BACKEND` | `local` | Where step outputs, data source results and artifacts are kept: `local` (disk, lost with the pod) or `gcs` |
+| `STREAM_DIR` | `/tmp/carrier-streams` | Directory of the `local` backend |
+| `STREAM_GCS_BUCKET` | — | Bucket of the `gcs` backend; required for it |
+| `STREAM_GCS_PREFIX` | — | Prefix of the object names |
+| `STREAM_READY_TIMEOUT_SECONDS` | `10` | How long the check of the bucket at startup may take; a failure is logged |
+| `STREAM_TTL_SECONDS` | `21600` | How long data source results are kept |
+| `DATA_ARTIFACT_TTL_SECONDS` | `604800` | How long what a `data` step named stays downloadable |
+
+## Approvals and generated transforms
+
+| Variable | Default | Description |
+|---|---|---|
+| `APPROVAL_POLL_INTERVAL_SECONDS` | `3` | How often an agent's tool call that waits for a decision looks for it (0.1 at least). Workflow steps are suspended instead |
+| `SHEETS_COMPUTE_ENABLED` | `true` | Sheet bindings whose transform a model writes |
+| `SHEETS_COMPUTE_WRITES_ENABLED` | `false` | Allow them to write as well |
+| `SHEETS_COMPUTE_WRITE_PROBATION_RUNS` | `5` | Human approvals a generated write needs before the meta-LLM may answer |
+| `SHEETS_COMPUTE_MODEL` | `META_LLM_MODEL` | Model that writes the transform |
+| `SHEETS_COMPUTE_MAX_ATTEMPTS` | `3` | Tries to write one that works |
+| `SHEETS_COMPUTE_TIMEOUT_SECONDS` | `10` | Limit for one run of a transform |
+
+## Google identity and secrets
+
+| Variable | Default | Description |
+|---|---|---|
+| `SECRETS_GSM_PROJECT` | `GOOGLE_CLOUD_PROJECT` | Project of `SECRET_REFS` entries that name only a secret |
+| `GOOGLE_CLOUD_PROJECT` | — | Fallback for it |
+| `GOOGLE_IMPERSONATE_SA` | — | The only service account a data source's `google` auth may name. Unset: that auth is off |
+| `GOOGLE_IMPERSONATE_SCOPES` | Sheets, `drive.file`, `drive.metadata.readonly` | Comma-separated scopes of its tokens |
+
+Carrier's own identity comes from Application Default Credentials: the service
+account of the platform, or a key file named by `GOOGLE_APPLICATION_CREDENTIALS`.
+
+## Carrier's identities at other services
+
+Tokens from an OAuth2 JWT bearer grant, for data sources that ask for one.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SERVICE_AUTH_ENABLED` | `false` | Turn them on |
+| `SERVICE_AUTH_TOKEN_URL` | — | Token endpoint of the identity `default`, which these variables describe |
+| `SERVICE_AUTH_CLIENT_ID` | — | Its client id |
+| `SERVICE_AUTH_KEY_ID` | — | Id of its key |
+| `SERVICE_AUTH_PRIVATE_KEY` | — | Its private key; never forwarded to agents |
+| `SERVICE_AUTH_AUDIENCE` | — | Audience of the signed assertion |
+| `SERVICE_AUTH_SCOPES` | `openid` | Scopes asked for, space-separated |
+| `SERVICE_AUTH_IDENTITIES` | `[]` | JSON array of further identities |
+| `SERVICE_AUTH_DEFAULT_IDENTITY` | — | Name of the identity used where none is named |
+| `SERVICE_IDENTITY_ALLOWED_HOSTS` | — | Hosts the tokens may be sent to; subdomains match |
+
+## MCP endpoints and grants
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_DATASOURCES_ALLOWED_HOSTS` | derived from the addresses agents are given | `Host` values `/mcp/datasources` and `/mcp/brain` accept besides loopback |
+| `DATASOURCE_GRANT_SIGNING_KEY` | `MCP_DATASOURCES_API_KEY` | Signs the grants agents reach data sources with |
+| `MANAGEMENT_MCP_ENABLED` | `true` | Serve `/mcp/management` |
+| `MANAGEMENT_MCP_ALLOWED_HOSTS` | loopback only | `Host` values it accepts |
+| `MCP_PROXY_TOOLS_CACHE_SECONDS` | `300` | How long the broker keeps the tool list of an MCP server |
+| `RUNNER_PROOF_MAX_AGE_SECONDS` | `300` | Oldest proof of identity accepted from a runner |
+
 ## Error reporting
 
-Errors are written to the log. `SENTRY_DSN` and the variables that belong to it
-are accepted and have no effect. The [Sentry integration](sentry.md)
-(`SENTRY_URL`, `SENTRY_ORG`, `SENTRY_AUTH_TOKEN`, `SENTRY_CLIENT_SECRET`), which
-lets workflows read and update Sentry issues, does not depend on them.
+Errors are written to the log. With a DSN they are also sent to a Sentry project,
+as are panics. A report holds the message and the fields of the log line, with
+secrets masked as in the log and also by name (`api_key`, `password: …`); it has no
+request headers, bodies, user or address. What cannot be masked is not sent.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SENTRY_DSN` | — | The project. Unset: nothing is sent. An invalid one is a warning at startup, not a failure |
+| `SENTRY_ENVIRONMENT` | `production` | Environment of the reports |
+| `SENTRY_RELEASE` | version of the program | Release of the reports |
+| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Share of requests (0 to 1) whose method, route pattern, status and duration are sent |
+
+The [Sentry integration](sentry.md) (`SENTRY_URL`, `SENTRY_ORG`,
+`SENTRY_AUTH_TOKEN`, `SENTRY_CLIENT_SECRET`), which lets workflows read and
+update Sentry issues, does not depend on these.
+
+## Variables without effect
+
+Carrier warns at startup, by name, about variables of earlier versions that
+nothing reads: see [Moving to the Rust version](migration-to-rust.md#configuration-variables).
 
 ## Docker runtime — private registry auth
 
@@ -209,7 +314,8 @@ META_LLM_PROVIDER=anthropic
 META_LLM_MODEL=claude-haiku-4-5-20251001
 ```
 
-When `META_LLM_PROVIDER` is not set, the main `LLM_PROVIDER` value is used.
+When `META_LLM_PROVIDER` is not set, `openrouter` is used, which has to be an
+`LLM_INTEGRATIONS` entry.
 
 ## Integration settings: deployment vs UI
 

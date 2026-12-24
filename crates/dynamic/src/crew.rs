@@ -45,14 +45,12 @@ impl Default for Pace {
     }
 }
 
-/// The plan as the step left it when it went to sleep.
-#[derive(Clone)]
+/// What the step left behind when it went to sleep.
+#[derive(Clone, Copy)]
 pub(crate) struct Kept {
     /// Which hold of the run it belongs to. Under a later one, another process
     /// may have changed the plan.
     pub epoch: u64,
-    /// As stored. Somebody who writes the run as a whole can undo that.
-    pub record: Value,
     /// When a job may start that cannot now.
     pub wake_at: Option<DateTime<Utc>>,
 }
@@ -81,7 +79,7 @@ impl Room {
 
     /// What was kept under `epoch`.
     pub fn kept(&self, epoch: u64) -> Option<Kept> {
-        lock(&self.kept).clone().filter(|kept| kept.epoch == epoch)
+        lock(&self.kept).filter(|kept| kept.epoch == epoch)
     }
 
     pub fn keep(&self, kept: Kept) {

@@ -53,7 +53,6 @@ settings! {
         backend: StreamBackend = choice("STREAM_BACKEND", "local, gcs"),
         gcs_bucket: Option<String> = optional("STREAM_GCS_BUCKET"),
         gcs_prefix: String = text("STREAM_GCS_PREFIX", ""),
-        gcs_project: Option<String> = optional("STREAM_GCS_PROJECT"),
         /// Deadline of the startup check.
         ready_timeout: Duration = seconds("STREAM_READY_TIMEOUT_SECONDS", 10.0, 0.0),
         dir: String = text("STREAM_DIR", "/tmp/carrier-streams"),
@@ -100,8 +99,8 @@ settings! {
         /// Hosts each `from_config` key or `secret_ref` may be sent to. One
         /// that is not listed cannot be used.
         secret_host_bindings: BTreeMap<String, Vec<String>> = host_bindings("SECRET_HOST_BINDINGS"),
-        /// Variables a template may read as `{env.NAME}`; secrets are refused
-        /// even when listed.
+        /// Variables a template may read as `{env.NAME}`; see
+        /// [`super::Settings::template_env`].
         template_env_allowlist: Vec<String> = list("TEMPLATE_ENV_ALLOWLIST", &[]),
         secret_storage: SecretStorage = choice("DATASOURCE_SECRET_STORAGE", "plaintext, protected"),
         secret_kms_key: Option<String> = optional("DATASOURCE_SECRET_KMS_KEY"),
@@ -140,7 +139,8 @@ settings! {
         veto_window: Duration = seconds("APPROVAL_VETO_WINDOW_SECONDS", 60.0, 0.0),
         /// How long a caller that cannot suspend waits for a person.
         wait_timeout: Duration = seconds("APPROVAL_WAIT_TIMEOUT_SECONDS", 3600.0, 0.0),
-        poll_interval: Duration = seconds("APPROVAL_POLL_INTERVAL_SECONDS", 3.0, 0.0),
+        /// How often such a caller looks for the decision.
+        poll_interval: Duration = seconds("APPROVAL_POLL_INTERVAL_SECONDS", 3.0, 0.1),
     }
 }
 

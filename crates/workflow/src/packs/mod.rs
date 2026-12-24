@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 pub use pack::{Pack, PackDefinition, PackWorkflow};
 pub use scopes::{IntegrationScopes, GLOBAL};
-pub use system::{system_pack, SystemIntegration};
+pub use system::{system_jobs, system_pack, SystemIntegration};
 
 use crate::definition::{change_stored, Written};
 use crate::registry::StepRegistry;

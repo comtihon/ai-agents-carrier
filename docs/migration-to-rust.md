@@ -162,14 +162,15 @@ them for work that has to happen.
 
 ### Templates
 
-`{env.NAME}` renders empty, whatever `TEMPLATE_ENV_ALLOWLIST` says. Put the value
-into the workflow, or read it in a script.
+`{env.NAME}` reads the variables in `TEMPLATE_ENV_ALLOWLIST`, as before. Besides
+names that look like a secret, a variable whose value contains a secret carrier
+knows is refused; the log names both at startup.
 
 ### Periodic work
 
 Housekeeping (lost agents, the quota queue, volumes, warm pods, definition
 repositories, releases of acp-web-proxy, GitHub checks, approval deadlines, data
-stream retention) is done by workflows that carrier creates at its first start.
+stream retention, new gbrain events) is done by workflows that carrier creates at its first start.
 They are listed with the others under the ids `system-…` and can be edited;
 switching one off stops that work. The variables for their intervals
 (`QUOTA_QUEUE_TICK_SECONDS`, `PROXY_RELEASE_CHECK_INTERVAL_S`, …) are used when
@@ -189,14 +190,19 @@ such a workflow is created or reset, not afterwards.
   `ssh`. Older versions ignore options that hold a connection to the checked
   address, and carrier refuses to sync with them. The image has a newer one.
 
+### Error reporting
+
+With `SENTRY_DSN`, logged errors and panics are sent to Sentry as before. A
+report has the fields of the log line instead of a Python stack trace, and no
+breadcrumbs. `SENTRY_TRACES_SAMPLE_RATE` reports the duration of whole requests,
+without spans inside them.
+
 ### No longer available
 
 - `/docs`, `/redoc` and `/openapi.json`. The [API reference](api.md) lists the
   routes.
 - LangSmith tracing. `LANGCHAIN_*` no longer sends anything; the stored link of
   an old run is still shown.
-- Error reporting to Sentry through `SENTRY_DSN`. Errors are in the log. The
-  [Sentry integration](sentry.md) is not affected.
 - MCP servers with `transport: sse`. They are reported as unavailable; use
   `streamable_http`.
 
@@ -209,18 +215,20 @@ New:
 | `PORT` | The port the server listens on, default `8000`. The chart passes `config.PORT` on to the container port and the probes |
 | `RUST_LOG` | What is logged: `info` (default), `debug`, `carrier_workflow=debug,info` |
 
-Without effect; remove them when convenient:
+Without effect; the log names each one that is set. Remove them when convenient:
 
 | Variable | Instead |
 |---|---|
 | `LANGCHAIN_*` | — |
 | `STATE_DIVERGENCE_PROBE` | — |
-| `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` | the log |
-| `TEMPLATE_ENV_ALLOWLIST` | see [Templates](#templates) |
 | `RUN_OWNERSHIP_ENABLED` | runs always have an owner |
-| `RUN_ACQUIRE_WAIT_S`, `RUN_UNOWNED_GRACE_S`, `SCHEDULE_CLAIM_TTL_S`, `AGENT_CONCURRENCY_TTL_S`, `AGENT_CONCURRENCY_POLL_S` | fixed in the program |
-| `STREAM_GCS_PROJECT` | the project of the bucket |
-| `ENVIRONMENT`, `DEBUG` | `RUST_LOG` |
+| `RUN_ACQUIRE_WAIT_S` | a run is resumed by the replica that owns it |
+| `STREAM_GCS_PROJECT` | the bucket name is enough |
+| `ENVIRONMENT` | `SENTRY_ENVIRONMENT` for error reports |
+| `DEBUG` | `RUST_LOG` |
+| `APP_NAME` | — |
+| `LLM_MODEL` | `default_model` in `LLM_INTEGRATIONS`, or the step's model |
+| `GOOGLE_APPLICATION_CREDENTIALS_JSON` | a file named by `GOOGLE_APPLICATION_CREDENTIALS`, or the platform's identity |
 
 ## Image and chart
 

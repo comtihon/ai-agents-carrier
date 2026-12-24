@@ -294,3 +294,38 @@ fn an_unusable_team_brain_does_not_stop_the_deployment() {
         assert!(error.contains("GBRAIN_TEAMS: must be a JSON object"), "{error}");
     }
 }
+
+#[test]
+fn variables_without_effect_are_named() {
+    let set = [
+        ("DEBUG", "true"),
+        ("run_ownership_enabled", "false"),
+        ("RUN_ACQUIRE_WAIT_S", " "),
+        ("LANGCHAIN_TRACING_V2", "true"),
+        ("GOOGLE_APPLICATION_CREDENTIALS_JSON", "{\"private_key\": \"unit-test-key\"}"),
+    ];
+    let warnings = settings(&set).warnings;
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    for name in ["DEBUG has no effect: RUST_LOG", "run_ownership_enabled has", "LANGCHAIN_TRACING_V2 has"] {
+        assert!(warnings.iter().any(|w| w.starts_with(name)), "{name}: {warnings:?}");
+    }
+    assert!(!warnings.concat().contains("unit-test-key"));
+}
+
+#[test]
+fn templates_see_listed_variables_but_no_secrets() {
+    let vars = [
+        ("TEMPLATE_ENV_ALLOWLIST", "REGION, GITHUB_TOKEN,_HIDDEN,ABSENT,ADDRESS, "),
+        ("REGION", "eu"),
+        ("GITHUB_TOKEN", "x"),
+        ("_HIDDEN", "x"),
+        ("ADDRESS", "https://unit-test-secret-value@host.test"),
+        ("UNLISTED", "x"),
+    ];
+    carrier_net::mask::masker().add("unit-test-secret-value");
+    let owned = vars.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+    let env = settings(&vars).template_env(&owned);
+    assert_eq!(env.allowed.into_iter().collect::<Vec<_>>(), [("REGION".to_owned(), "eu".to_owned())]);
+    assert_eq!(env.refused, ["GITHUB_TOKEN", "ADDRESS"]);
+    assert_eq!(settings(&vars[1..]).template_env(&vars[1..].iter().map(|(n, v)| ((*n).into(), (*v).into())).collect()), TemplateEnv::default());
+}

@@ -104,7 +104,7 @@ impl Slots {
             "workflow_id": named.map(|e| &e.workflow_id),
             "hidden": !shown,
             // Renewed every quarter of its life.
-            "heartbeat_at": info.lease.expires_at - chrono::Duration::from_std(super::TTL).unwrap_or_default(),
+            "heartbeat_at": info.lease.expires_at - chrono::Duration::from_std(self.ttl).unwrap_or_default(),
             "expires_at": info.lease.expires_at,
         }))
     }

@@ -25,8 +25,6 @@ pub use spec::{schedules_of, Schedule};
 
 /// Key-value namespace of [`Plan`]s, by schedule id.
 const PLANS: &str = "schedules";
-/// How long a replica may take over one fire before a peer repeats it.
-const CLAIM_TTL: Duration = Duration::from_secs(120);
 /// A fire that was claimed this often without finishing is given up.
 const MAX_ATTEMPTS: u32 = 3;
 /// How often definitions changed on other replicas are looked for.
@@ -46,11 +44,18 @@ pub struct SchedulerConfig {
     pub poll: Duration,
     /// Lateness a fire may have unless its step says otherwise.
     pub misfire_grace: Duration,
+    /// How long a replica may take over one fire before a peer repeats it.
+    pub claim_ttl: Duration,
 }
 
 impl SchedulerConfig {
     pub fn new(instance_id: impl Into<String>) -> Self {
-        Self { instance_id: instance_id.into(), poll: Duration::from_secs(5), misfire_grace: Duration::from_secs(300) }
+        Self {
+            instance_id: instance_id.into(),
+            poll: Duration::from_secs(5),
+            misfire_grace: Duration::from_secs(300),
+            claim_ttl: Duration::from_secs(120),
+        }
     }
 }
 
@@ -212,7 +217,7 @@ impl Scheduler {
     async fn fire(&self, id: &str, schedule: &Schedule, now: DateTime<Utc>) -> Result<Option<String>> {
         let lease = format!("schedule:{id}");
         let owner = &self.config.instance_id;
-        let claimed = self.deps.leases.acquire(&lease, owner, 1, CLAIM_TTL, now).await?;
+        let claimed = self.deps.leases.acquire(&lease, owner, 1, self.config.claim_ttl, now).await?;
         let result = if claimed { self.fire_claimed(id, schedule, now).await } else { Ok(None) };
         // Without the claim this leaves the queue for it: the peer that has it
         // does the work.

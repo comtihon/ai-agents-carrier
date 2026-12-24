@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::model::{RunStatus, WorkflowDefinition};
-use carrier_core::ports::{KeyValueStore, RunFilter, RunStarter, RunStore, StartRun};
+use carrier_core::ports::{KeyValueStore, LeaseStore, RunFilter, RunStarter, RunStore, StartRun};
 use carrier_core::{json, Error, Result, Value};
 use carrier_workflow::scheduler::schedules_of;
 use carrier_workflow::{Scheduler, SchedulerConfig, SchedulerDeps};
@@ -232,4 +233,41 @@ async fn a_schedule_can_be_made_due_at_once() {
     assert!(scheduler.fire_soon("wf", "t").await.unwrap());
     assert_eq!(scheduler.tick(Utc::now()).await.unwrap().len(), 1);
     assert!(scheduler.tick(Utc::now()).await.unwrap().is_empty());
+}
+
+/// Notes how long the claim on the fire that starts a run still lasts.
+struct ClaimWatch {
+    leases: Arc<dyn LeaseStore>,
+    left: Mutex<Vec<i64>>,
+}
+
+#[async_trait]
+impl RunStarter for ClaimWatch {
+    async fn start(&self, _: StartRun) -> Result<String> {
+        let (held, _) = self.leases.inspect("schedule:cron:wf:t").await?;
+        let left = held.iter().map(|lease| (lease.expires_at - Utc::now()).num_seconds());
+        self.left.lock().unwrap().extend(left);
+        Ok("r".into())
+    }
+}
+
+#[tokio::test]
+async fn a_claim_lasts_as_long_as_the_deployment_says() {
+    let world = World::new();
+    hourly(&world, json!({})).await;
+    let leases: Arc<dyn LeaseStore> = Arc::new(world.store.leases());
+    let watch = Arc::new(ClaimWatch { leases: Arc::clone(&leases), left: Mutex::default() });
+    let deps = SchedulerDeps {
+        workflows: Arc::new(world.store.repository::<WorkflowDefinition>()),
+        runs: Arc::new(world.store.runs()),
+        leases,
+        values: Arc::new(world.store.key_values()),
+        starter: Arc::clone(&watch) as _,
+    };
+    let config = SchedulerConfig { claim_ttl: Duration::from_secs(1000), ..SchedulerConfig::new("one") };
+    let scheduler = Scheduler::new(deps, config);
+    scheduler.tick(at("2026-07-15T09:30:00Z")).await.unwrap();
+    scheduler.tick(at("2026-07-15T10:00:00Z")).await.unwrap();
+    let left = watch.left.lock().unwrap().clone();
+    assert!(matches!(left[..], [990..=1000]), "{left:?}");
 }

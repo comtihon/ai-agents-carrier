@@ -124,23 +124,6 @@ impl RunStore for MemoryRunStore {
         Ok(lock(&self.runs).get(id).cloned())
     }
 
-    async fn update(&self, run: &Run) -> Result<()> {
-        let new = stored(run)?;
-        let mut runs = lock(&self.runs);
-        let current = runs.get_mut(&run.id).ok_or_else(|| document::missing(&run.id))?;
-        if current.epoch != run.epoch {
-            return Err(document::stale(run, current.epoch));
-        }
-        *current = Run {
-            owner_id: current.owner_id.take(),
-            lease_expires_at: current.lease_expires_at,
-            heartbeat_at: current.heartbeat_at,
-            runner_workspaces: std::mem::take(&mut current.runner_workspaces),
-            ..new
-        };
-        Ok(())
-    }
-
     async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
         let changes = Changes::between(read, run)?;
         let mut runs = lock(&self.runs);

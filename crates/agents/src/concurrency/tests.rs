@@ -80,11 +80,30 @@ async fn slots_are_given_in_order_and_once() {
     assert_eq!(ask("two", 2).await, None);
 }
 
-#[test]
-fn who_is_next_asks_most_often() {
-    let after = |position| Queued { limit: 1, position, holders: 1 }.look_again();
-    assert_eq!((after(1), after(3), after(500)), (POLL, POLL * 3, LONGEST_LOOK));
-    assert!(LONGEST_LOOK * 3 <= TTL, "a place must survive a late look");
+#[tokio::test]
+async fn who_is_next_asks_most_often() {
+    let slots = world(&[], &[]).await.slots;
+    let looks = |slots: &Slots| {
+        [1, 3, 500].map(|position| slots.look_again(Queued { limit: 1, position, holders: 1 }).as_millis())
+    };
+    assert_eq!(looks(&slots), [2000, 6000, 20_000]);
+    let with = |ttl, poll| slots.clone().with_timing(Duration::from_secs(ttl), Duration::from_secs(poll));
+    assert_eq!(looks(&with(120, 5)), [5000, 15_000, 20_000]);
+    // A place must survive a late look.
+    assert_eq!(looks(&with(3, 5)), [1000, 1000, 1000]);
+    assert_eq!(looks(&with(120, 0)), [100, 300, 20_000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_lives_as_long_as_the_deployment_says() {
+    let world = world(&[], &[]).await;
+    let slots = world.slots.clone().with_timing(Duration::from_secs(8), Duration::from_secs(1));
+    let mut slot =
+        slots.slot(&agent_with("a", json!({"max_concurrency": 1})), None, entry("one"), Utc::now()).await.unwrap();
+    slot.acquire().await.unwrap();
+    let (held, _) = world.store.leases().inspect("agent:a").await.unwrap();
+    let left = (held[0].expires_at - Utc::now()).num_seconds();
+    assert!((5..=8).contains(&left), "{left}");
 }
 
 #[tokio::test]

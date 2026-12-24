@@ -177,9 +177,6 @@ settings! {
         anthropic_api_key: Option<Secret> = secret("ANTHROPIC_API_KEY"),
         openai_api_key: Option<Secret> = secret("OPENAI_API_KEY"),
         google_api_key: Option<Secret> = secret("GOOGLE_API_KEY"),
-        groq_api_key: Option<Secret> = secret("GROQ_API_KEY"),
-        mistral_api_key: Option<Secret> = secret("MISTRAL_API_KEY"),
-        google_application_credentials_json: Option<Secret> = secret("GOOGLE_APPLICATION_CREDENTIALS_JSON"),
     }
 }
 

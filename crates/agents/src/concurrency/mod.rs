@@ -25,9 +25,9 @@ use crate::model::Runner;
 
 const TTL: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(2);
-/// A task that holds a slot or queues for one, and nothing else, must look at
-/// it at least this often, or it loses its place.
-pub(crate) const LONGEST_LOOK: Duration = Duration::from_secs(20);
+const LONGEST_LOOK: Duration = Duration::from_secs(20);
+/// Asking more often than this only loads the database.
+const SHORTEST_LOOK: Duration = Duration::from_millis(100);
 
 /// What a limit is about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,6 +92,8 @@ pub struct Slots {
     leases: Arc<dyn LeaseStore>,
     agents: Arc<dyn Repository<AgentDefinition>>,
     runners: Arc<dyn Repository<Runner>>,
+    ttl: Duration,
+    poll: Duration,
 }
 
 impl Slots {
@@ -100,7 +102,30 @@ impl Slots {
         agents: Arc<dyn Repository<AgentDefinition>>,
         runners: Arc<dyn Repository<Runner>>,
     ) -> Self {
-        Self { leases, agents, runners }
+        Self { leases, agents, runners, ttl: TTL, poll: POLL }
+    }
+
+    /// `ttl`: how long a slot, or a place in the queue, outlives the last sign
+    /// of its step (120 s by default). `poll`: how often the next in turn asks
+    /// for a slot (2 s), shortened where a place would not survive it. All
+    /// replicas must use the same.
+    #[must_use]
+    pub fn with_timing(mut self, ttl: Duration, poll: Duration) -> Self {
+        self.ttl = ttl;
+        self.poll = poll.max(SHORTEST_LOOK).min(self.longest_look());
+        self
+    }
+
+    /// A task that holds a slot or queues for one, and nothing else, must look
+    /// at it at least this often, or it loses its place.
+    pub(crate) fn longest_look(&self) -> Duration {
+        LONGEST_LOOK.min(self.ttl / 3)
+    }
+
+    /// When to ask again: the next in turn soon, the others less often.
+    pub(crate) fn look_again(&self, place: Queued) -> Duration {
+        let position = u32::try_from(place.position).unwrap_or(u32::MAX);
+        self.poll.saturating_mul(position).min(self.longest_look())
     }
 
     /// Every configured limit. Counts private definitions of other people:
@@ -154,9 +179,9 @@ impl Slots {
         self.leases.release(key, holder).await
     }
 
-    async fn keep(&self, key: &str, holder: &str, ttl: Duration) -> Result<()> {
-        if !self.leases.renew(key, holder, ttl).await? {
-            self.leases.acquire_over(key, holder, ttl).await?;
+    async fn keep(&self, key: &str, holder: &str) -> Result<()> {
+        if !self.leases.renew(key, holder, self.ttl).await? {
+            self.leases.acquire_over(key, holder, self.ttl).await?;
         }
         Ok(())
     }
@@ -182,14 +207,6 @@ pub struct Queued {
     pub holders: usize,
 }
 
-impl Queued {
-    /// When to ask again: the next in turn soon, the others less often.
-    pub fn look_again(&self) -> Duration {
-        let place = u32::try_from(self.position).unwrap_or(u32::MAX);
-        POLL.saturating_mul(place).min(LONGEST_LOOK)
-    }
-}
-
 impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(beat) = self.heartbeat.take() {
@@ -205,10 +222,10 @@ impl Slot {
     }
 
     /// Take a slot if it is this step's turn; else its place in the queue. The
-    /// place is kept for [`TTL`]: ask again well before that.
+    /// place expires: ask again after [`Slots::look_again`].
     pub async fn try_acquire(&mut self) -> Result<Option<Queued>> {
         let Some(limit) = self.limit.filter(|_| self.heartbeat.is_none()) else { return Ok(None) };
-        if self.slots.leases.acquire(&self.key, &self.entry.id, limit, TTL, self.since).await? {
+        if self.slots.leases.acquire(&self.key, &self.entry.id, limit, self.slots.ttl, self.since).await? {
             self.held().await;
             return Ok(None);
         }
@@ -221,7 +238,7 @@ impl Slot {
     /// step that holds nothing asks again later instead.
     pub async fn acquire(&mut self) -> Result<()> {
         while self.try_acquire().await?.is_some() {
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(self.slots.poll).await;
         }
         Ok(())
     }
@@ -232,7 +249,7 @@ impl Slot {
         if self.limit.is_none() || self.heartbeat.is_some() {
             return Ok(());
         }
-        self.slots.leases.acquire_over(&self.key, &self.entry.id, TTL).await?;
+        self.slots.leases.acquire_over(&self.key, &self.entry.id, self.slots.ttl).await?;
         self.held().await;
         Ok(())
     }
@@ -249,9 +266,9 @@ impl Slot {
         let (slots, key, holder) = (self.slots.clone(), self.key.clone(), self.entry.id.clone());
         self.heartbeat = Some(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(TTL / 4).await;
+                tokio::time::sleep(slots.ttl / 4).await;
                 // The step runs whether its lease was lost or not.
-                if let Err(error) = slots.keep(&key, &holder, TTL).await {
+                if let Err(error) = slots.keep(&key, &holder).await {
                     tracing::warn!(key, holder, %error, "could not renew a concurrency slot");
                 }
             }

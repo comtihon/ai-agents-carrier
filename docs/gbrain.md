@@ -173,7 +173,7 @@ visible to integration admins only.
 
 | Step type | Fields | What it does |
 |---|---|---|
-| `gbrain_events` (trigger) | `brain?`, `types: [...]`, `poll_interval_s: 60`, `start_from: latest\|earliest`, `output_key: gbrain_event` | Polls `list_events` every `poll_interval_s` on an interval schedule of its own (`gbrain_events:<workflow>:<step>`, its cursor in the schedule's state); each event starts one run with `trigger_message_id = "gbrain:" + idempotency_key`, so an event never starts the same workflow twice. A new trigger starts at the outbox's end (`latest`) unless told `earliest`. |
+| `gbrain_events` (trigger) | `brain?`, `types: [...]`, `poll_interval_s: 60`, `start_from: latest\|earliest`, `output_key: gbrain_event` | Polls `list_events` every `poll_interval_s` (5 at least; checked by the workflow `system-gbrain-events` every 15 s); each event starts one run with `trigger_message_id = "gbrain:" + idempotency_key`, so an event never starts the same workflow twice. A new trigger starts at the outbox's end (`latest`) unless told `earliest`. |
 | `gbrain_maintenance` | `brain?`, `phase`, `source_id?`, `max_items?`, `max_usd_per_batch?`, `max_usd?`, `max_batches: 50`, `until_done: true`, `dry_run?`, `output_key?` | Loops `run_maintenance` until gbrain says `done`, resuming from each `next_cursor`; waits out `maintenance_busy` (`retry_after_ms`, capped). Each batch carries an idempotency key from the run, step and cursor, so a resumed run does not redo a batch. Output: `{ok, phase, done, batches, cursor, stats, spent_usd, stopped, brain}`. |
 | `gbrain_call` | `brain?`, `operation`, `arguments`, `output_key?` | One operation from the allowlist (`GBRAIN_CALL_OPERATIONS`; default: `list_maintenance_phases`, `run_maintenance`, `plan_maintenance`, `submit_maintenance_result`, `list_events` and read operations). An argument that is exactly one placeholder passes the object (`result: "{item_result}"`). Output: `{ok, operation, result, brain}`. |
 | `gbrain_next_item` | `items: "{plan.result.items}"`, `max_usd?`, `output_key?` | Loop head of an agentic phase: the next planned item per visit, `None` when done or when the next item's `max_usd` would exceed the budget. |
@@ -248,16 +248,12 @@ Without a wake secret every push is refused and triggers just poll.
 
 ### One poll per trigger across replicas
 
-Each `gbrain_events` step owns an `interval` schedule in carrier's distributed
-schedules (see [Deployment](deployment.md)), created, retimed, switched on/off
-and removed with its workflow, so each poll is claimed by exactly one replica.
-The cursor is saved after every event; a poll re-run after a replica died
-resumes from it, and `trigger_message_id` dedups whatever it repeats. The
-schedule fires even when late (`misfire: catch_up_once`) and is not capped by
-the runs it starts (`max_pending: 0`). A wake push moves the next fire of that
-brain's trigger schedules (those that polled it before) to now
-(`ScheduleService.fire_soon`); fires in flight
-are left alone.
+The housekeeping workflow `system-gbrain-events` looks every 15 s for triggers
+whose `poll_interval_s` has passed; switched off, triggers react to wake pushes
+only. Each trigger is claimed while it is read, so exactly one replica polls it.
+The cursor is saved after every event; a poll repeated after a replica died
+resumes from it, and `trigger_message_id` dedups whatever it repeats. A wake
+push polls the triggers of its brain at once.
 
 ## Example: an agent that uses the brain
 

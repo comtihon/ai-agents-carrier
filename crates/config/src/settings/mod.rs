@@ -7,6 +7,8 @@ mod data;
 mod documents;
 mod integrations;
 mod server;
+mod template_env;
+mod unused;
 
 use std::collections::BTreeMap;
 
@@ -30,6 +32,7 @@ pub use integrations::{
     normalize_write_prefix, Brain, DefinitionRepos, GitHub, GoogleWorkspace, Llm, OpenHands, PubSub, Sentry, Slack,
 };
 pub use server::{App, ErrorReporting, InstanceTakeover, RunOwnership, Schedules};
+pub use template_env::TemplateEnv;
 
 use crate::reader::Reader;
 use crate::Secret;
@@ -104,6 +107,7 @@ impl Settings {
         let mut settings = Self::read(&mut reader);
         reader.problems.extend(settings.contradictions());
         reader.warnings.extend(settings.undeclared_mcp_servers(reader.vars()));
+        reader.warnings.extend(unused::warnings(reader.vars()));
         if reader.problems.is_empty() {
             settings.warnings = reader.warnings;
             Ok(settings)

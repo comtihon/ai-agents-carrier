@@ -265,16 +265,3 @@ async fn the_result_of_a_job_closed_from_outside_is_not_adopted() {
     assert_eq!(reasons(&run, "a"), ["initial", "restart"]);
     assert_eq!(world.get(&child).await.status, RunStatus::Cancelled);
 }
-
-#[tokio::test]
-async fn a_plan_overwritten_by_others_is_written_again() {
-    let world = World::new().await;
-    world.workers.hold("a");
-    let id = world.start(json!({"plan": [code("a", &[])]})).await;
-    world.started("a", 1).await;
-    let stale = json!({ "dynamic": {} });
-    world.store.runs().patch(&id, stale.as_object().unwrap().clone()).await.unwrap();
-    eventually("the plan is back", || async { world.get(&id).await.dynamic.contains_key(STEP) }).await;
-    world.workers.release("a");
-    completed(&world.settled(&id).await);
-}

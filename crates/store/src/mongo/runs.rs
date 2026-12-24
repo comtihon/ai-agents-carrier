@@ -19,7 +19,7 @@ use crate::codec::{date_from, encode, encode_value, Unrepresentable};
 use crate::indexes::{collections, UNIQUE_PR_HEAD, UNIQUE_TRIGGER};
 use crate::lease_queue::expiry;
 use crate::run_changes::Changes;
-use crate::run_document::{self as document, to_run, to_runs, HEAVY, OWNERSHIP, WORKSPACES};
+use crate::run_document::{self as document, to_run, to_runs, HEAVY, WORKSPACES};
 
 /// Runs in `graph_runs`.
 #[derive(Clone)]
@@ -150,15 +150,6 @@ impl RunStore for MongoRunStore {
     async fn get(&self, id: &str) -> Result<Option<Run>> {
         let found = self.runs.find_one(doc! {"_id": id}).await.map_err(fault(&what(id)))?;
         found.map(read).transpose()
-    }
-
-    async fn update(&self, run: &Run) -> Result<()> {
-        let mut fields = document::to_document(run)?;
-        for field in OWNERSHIP.into_iter().chain(["_id", WORKSPACES]) {
-            fields.remove(field);
-        }
-        fields.insert("updated_at", date_from(Utc::now()));
-        self.write_fenced(run, doc! {"$set": fields}).await
     }
 
     async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {

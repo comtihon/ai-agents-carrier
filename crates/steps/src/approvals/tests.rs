@@ -32,7 +32,12 @@ async fn fixture(answers: impl IntoIterator<Item = &'static str>) -> Fixture {
     let workflows = store.repository::<WorkflowDefinition>();
     workflows.insert(&workflow(json!({}))).await.unwrap();
     let cases: Arc<dyn Repository<ApprovalCase>> = Arc::new(store.repository::<ApprovalCase>());
-    let config = ApprovalConfig { auto_decide_threshold: 3, channel: Some("C1".into()), ..ApprovalConfig::default() };
+    let config = ApprovalConfig {
+        auto_decide_threshold: 3,
+        channel: Some("C1".into()),
+        poll: Duration::from_millis(1),
+        ..ApprovalConfig::default()
+    };
     let meta = MetaLlm::new(Arc::new(llm.clone()), None, Some("meta".into()));
     let service =
         ApprovalService::new(Arc::clone(&cases), Arc::new(workflows), Some(meta), Some(Arc::clone(&chat) as _), config);
@@ -326,7 +331,7 @@ async fn a_tool_call_is_decided_directly_and_expires() {
     let case = f.service.open(new_case(Surface::Mcp)).await.unwrap();
     let by = Reviewer { name: "Ann".into(), ..Reviewer::default() };
     desk.answer(&case.id, false, by.clone(), "no").await.unwrap();
-    let case = f.service.wait(&case.id, Duration::from_millis(1)).await.unwrap();
+    let case = f.service.wait(&case.id).await.unwrap();
     assert_eq!((case.status, case.reason.as_str()), (CaseStatus::Rejected, "no"));
     // The outcome goes into the case's thread.
     let last = f.chat.posts().pop().unwrap();

@@ -6,10 +6,7 @@ use crate::Secret;
 settings! {
     /// The process itself and its public addresses.
     App {
-        name: String = text("APP_NAME", "AI Agents Carrier"),
-        environment: String = text("ENVIRONMENT", "local"),
         api_prefix: String = text("API_PREFIX", "/api/v1"),
-        debug: bool = flag("DEBUG", false),
         port: u16 = number("PORT", 8000, 1..=u16::MAX),
         /// Public URL of this service.
         base_url: String = text("BASE_URL", "http://localhost:8000"),
@@ -41,12 +38,8 @@ settings! {
 settings! {
     /// Which replica executes a run, and when a peer takes it over.
     RunOwnership {
-        /// Off: no leases or fencing; for a single replica only.
-        enabled: bool = flag("RUN_OWNERSHIP_ENABLED", true),
         lease_ttl: Duration = seconds("RUN_LEASE_TTL_S", 60.0, 0.001),
         heartbeat: Duration = seconds("RUN_HEARTBEAT_S", 15.0, 0.001),
-        /// Longest a resume waits for another replica to let go of a run.
-        acquire_wait: Duration = seconds("RUN_ACQUIRE_WAIT_S", 15.0, 0.0),
         takeover_interval: Duration = seconds("RUN_TAKEOVER_INTERVAL_S", 15.0, 0.001),
         /// A running run without a lease is taken over after this long without
         /// a write.
@@ -61,6 +54,7 @@ settings! {
     /// The scheduler of `cron` triggers.
     Schedules {
         poll: Duration = seconds("SCHEDULE_POLL_S", 5.0, 0.001),
+        /// How long a replica may take over one fire before a peer repeats it.
         claim_ttl: Duration = seconds("SCHEDULE_CLAIM_TTL_S", 120.0, 0.001),
         /// A fire found later than this is a misfire.
         misfire_grace: Duration = seconds("CRON_MISFIRE_GRACE_S", 300.0, 0.0),

@@ -106,7 +106,7 @@ impl Desk {
             "agent_id": job.task.agent.id,
         });
         self.wait(job, WaitKind::Slot, &line, shown).await?;
-        Ok(Some(place.look_again()))
+        Ok(Some(self.slots.look_again(place)))
     }
 }
 

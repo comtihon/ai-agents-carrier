@@ -26,6 +26,8 @@ pub struct ApprovalConfig {
     pub veto_window: Duration,
     /// How long an agent's tool call waits for an answer.
     pub wait_timeout: Duration,
+    /// How often such a call looks for it.
+    pub poll: Duration,
     /// Chat channel for cases; without one they show in the UI only.
     pub channel: Option<String>,
 }
@@ -37,6 +39,7 @@ impl Default for ApprovalConfig {
             generated_write_probation: 5,
             veto_window: Duration::from_secs(60),
             wait_timeout: Duration::from_secs(3600),
+            poll: Duration::from_secs(3),
             channel: None,
         }
     }
@@ -294,13 +297,13 @@ impl ApprovalService {
 
     /// Wait until a case is settled, for a tool call that has nothing to
     /// suspend. Workflow steps suspend instead.
-    pub async fn wait(&self, id: &str, poll: Duration) -> Result<ApprovalCase> {
+    pub async fn wait(&self, id: &str) -> Result<ApprovalCase> {
         loop {
             let case = self.check(id).await?.ok_or_else(|| Error::not_found("approval case", id))?;
             if case.is_settled(Utc::now()) {
                 return Ok(case);
             }
-            tokio::time::sleep(poll).await;
+            tokio::time::sleep(self.config.poll).await;
         }
     }
 

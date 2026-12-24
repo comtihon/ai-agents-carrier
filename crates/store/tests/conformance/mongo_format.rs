@@ -45,7 +45,7 @@ async fn reads_existing_runs() {
         assert_eq!(run.routing_log[0]["target"], "b");
 
         // Such a run can be updated, claimed and given workspaces.
-        store.runs().update(&run).await.unwrap();
+        store.runs().update_changed(&run, &Run { current_step: Some("b".into()), ..run.clone() }).await.unwrap();
         let workspace =
             RunnerWorkspace { step_id: "s".into(), runner_id: "m".into(), dir: "/d".into(), recorded_at: moment() };
         store.runs().add_workspace("old", &workspace).await.unwrap();
@@ -176,12 +176,13 @@ async fn agrees_with_existing_indexes() {
 #[tokio::test]
 async fn too_large_documents_are_refused_clearly() {
     on_database(|store, _| async move {
-        let mut run = Run::new("r", "w", "");
+        let read = Run::new("r", "w", "");
+        let mut run = read.clone();
         store.runs().create(&run).await.unwrap();
         // The second is more than fits into one message to the server.
         for megabytes in [60, 17] {
             run.state.insert("big".into(), "x".repeat(megabytes * 1024 * 1024).into());
-            let update = store.runs().update(&run).await;
+            let update = store.runs().update_changed(&read, &run).await;
             assert!(matches!(update, Err(Error::Invalid(_))), "{megabytes}: {:.200}", format!("{update:?}"));
             let result = store.runs().create(&Run { id: "s".into(), ..run.clone() }).await;
             let Err(Error::Invalid(message)) = result else { panic!("{result:?}") };

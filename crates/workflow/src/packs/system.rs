@@ -10,7 +10,7 @@ use super::pack::{Pack, PackWorkflow};
 use super::scopes::{IntegrationScopes, GLOBAL};
 use crate::maintenance::{MaintenanceJobs, SYSTEM};
 
-const FILES: [&str; 11] = [
+const FILES: [&str; 12] = [
     include_str!("system/waiting-agents.yaml"),
     include_str!("system/quota-queue.yaml"),
     include_str!("system/agent-volumes.yaml"),
@@ -19,6 +19,7 @@ const FILES: [&str; 11] = [
     include_str!("system/proxy-releases.yaml"),
     include_str!("system/github-wait-checks.yaml"),
     include_str!("system/github-reconcile.yaml"),
+    include_str!("system/gbrain-events.yaml"),
     include_str!("system/approvals.yaml"),
     include_str!("system/data-streams.yaml"),
     include_str!("system/orphan-jobs.yaml"),
@@ -49,6 +50,17 @@ pub fn system_pack(jobs: &MaintenanceJobs, intervals: &[(&str, Duration)]) -> Re
         }
     }
     Ok(Pack { integration: SYSTEM.to_owned(), workflows, agents: Vec::new() })
+}
+
+/// The jobs the shipped workflows run, sorted, whether this deployment has them
+/// or not.
+pub fn system_jobs() -> Result<Vec<String>> {
+    let workflows = FILES.iter().map(|text| PackWorkflow::parse(text)).collect::<Result<Vec<_>>>()?;
+    let steps = workflows.iter().flat_map(|workflow| &workflow.definition.steps);
+    let mut jobs: Vec<String> =
+        steps.filter_map(|step| step.config.get("job")?.as_str().map(str::to_owned)).collect();
+    jobs.sort_unstable();
+    Ok(jobs)
 }
 
 fn runs_job(workflow: &PackWorkflow, job: &str) -> bool {

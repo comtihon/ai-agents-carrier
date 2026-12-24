@@ -10,11 +10,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use carrier_core::ports::{ChatRequest, ChatResponse, Llm, LlmProvider, McpTools, ToolSpec};
-use carrier_core::{json, Object, Result, Value};
+use carrier_core::ports::{ChatEvent, ChatRequest, ChatResponse, ChatStream, Llm, LlmProvider, McpTools, ToolSpec};
+use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Event, StepResult};
 use carrier_net::mask::masker;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 
 /// Entries kept in each list of a run. What comes later is only counted, in
 /// `dropped`.
@@ -65,9 +66,11 @@ impl Tracer {
 
     fn note(list: &'static str, value: Value) {
         // Outside a run there is nobody to show it to.
-        let _ = CURRENT.try_with(|(tracer, run_id)| {
-            tracer.notes().entry(run_id.clone()).or_default().push(Entry { list, value });
-        });
+        let _ = CURRENT.try_with(|(tracer, run_id)| tracer.note_for(run_id, list, value));
+    }
+
+    fn note_for(&self, run_id: &str, list: &'static str, value: Value) {
+        self.notes().entry(run_id.to_owned()).or_default().push(Entry { list, value });
     }
 
     /// Move the notes of a run into its trace, with what `events` say.
@@ -153,22 +156,31 @@ impl LlmProvider for TracedLlms {
     }
 }
 
-struct TracedLlm(Arc<dyn Llm>);
+/// A call that is not noted yet. Dropped before its end it is noted as
+/// cancelled: a stream nobody reads any more still cost something.
+struct OpenCall {
+    /// `None` once it is noted.
+    call: Option<Value>,
+    tracer: Tracer,
+    run_id: String,
+}
 
-#[async_trait]
-impl Llm for TracedLlm {
-    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        if CURRENT.try_with(|_| ()).is_err() {
-            return self.0.chat(request).await;
-        }
+impl OpenCall {
+    /// `None` outside a run.
+    fn begin(request: &ChatRequest) -> Option<Self> {
+        let (tracer, run_id) = CURRENT.try_with(Clone::clone).ok()?;
         let prompt = request.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join(" | ");
-        let mut call = json!({
+        let call = json!({
             "model": request.model.clone().unwrap_or_else(|| "default".into()),
             "prompt_summary": summary(&prompt),
             "timestamp": Utc::now(),
         });
-        let answer = self.0.chat(request).await;
-        match &answer {
+        Some(Self { call: Some(call), tracer, run_id })
+    }
+
+    fn end(&mut self, answer: Result<&ChatResponse, &Error>) {
+        let Some(mut call) = self.call.take() else { return };
+        match answer {
             Ok(answer) => {
                 let usage = &answer.usage;
                 call["model"] = answer.model.as_str().into();
@@ -177,10 +189,51 @@ impl Llm for TracedLlm {
                 call["output_tokens"] = usage.output_tokens.into();
                 call["total_tokens"] = (usage.input_tokens + usage.output_tokens).into();
             }
-            Err(error) => Tracer::note(ERRORS, format!("LLM error: {}", summary(&error.to_string())).into()),
+            Err(error) => {
+                let error = format!("LLM error: {}", summary(&error.to_string()));
+                self.tracer.note_for(&self.run_id, ERRORS, error.into());
+            }
         }
-        Tracer::note(LLM_CALLS, call);
+        self.tracer.note_for(&self.run_id, LLM_CALLS, call);
+    }
+}
+
+impl Drop for OpenCall {
+    fn drop(&mut self) {
+        self.end(Err(&Error::Unavailable("the call was cancelled before the answer was complete".into())));
+    }
+}
+
+struct TracedLlm(Arc<dyn Llm>);
+
+#[async_trait]
+impl Llm for TracedLlm {
+    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+        let open = OpenCall::begin(&request);
+        let answer = self.0.chat(request).await;
+        if let Some(mut open) = open {
+            open.end(answer.as_ref());
+        }
         answer
+    }
+
+    async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
+        let Some(mut open) = OpenCall::begin(&request) else { return self.0.chat_stream(request).await };
+        let events = match self.0.chat_stream(request).await {
+            Ok(events) => events,
+            Err(error) => {
+                open.end(Err(&error));
+                return Err(error);
+            }
+        };
+        // The reader may be another task, so the run is not looked up again.
+        Ok(events
+            .inspect(move |event| match event {
+                Ok(ChatEvent::Text(_)) => {}
+                Ok(ChatEvent::Done(answer)) => open.end(Ok(answer)),
+                Err(error) => open.end(Err(error)),
+            })
+            .boxed())
     }
 }
 
@@ -278,6 +331,49 @@ mod tests {
         assert_eq!(trace["llm_calls"].as_array().unwrap().len(), 2);
         tracer.forget("r2");
         assert!(tracer.notes().is_empty());
+    }
+
+    /// Read to its end, broken off, and dropped by its reader.
+    #[tokio::test]
+    async fn streamed_calls_are_noted_however_they_end() {
+        struct Streaming;
+
+        #[async_trait]
+        impl Llm for Streaming {
+            async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+                Scripted.chat(request).await
+            }
+            async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
+                let last = match request.messages[0].content.as_str() {
+                    "refuse" => return Err(Error::Upstream("refused".into())),
+                    "break" => Err(Error::Upstream("broke off".into())),
+                    _ => Ok(ChatEvent::Done(self.chat(request).await?)),
+                };
+                Ok(futures::stream::iter([Ok(ChatEvent::Text("x".into())), last]).boxed())
+            }
+        }
+
+        let llm = TracedLlm(Arc::new(Streaming));
+        let request = |text: &str| ChatRequest {
+            messages: vec![ChatMessage::new(ChatRole::User, text)],
+            ..ChatRequest::default()
+        };
+        let tracer = Tracer::default();
+        for (text, read, tokens, error) in [
+            ("hello", 2, 10, json!([])),
+            ("break", 2, 0, json!(["LLM error: broke off"])),
+            ("refuse", 0, 0, json!(["LLM error: refused"])),
+            ("hello", 1, 0, json!(["LLM error: the call was cancelled before the answer was complete"])),
+        ] {
+            // Read outside the step's scope.
+            if let Ok(events) = tracer.scope("r", llm.chat_stream(request(text))).await {
+                assert_eq!(events.take(read).count().await, read);
+            }
+            let mut trace = Object::new();
+            tracer.store("r", &mut trace, &[]);
+            assert_eq!(trace["llm_calls"].as_array().unwrap().len(), 1, "{text}");
+            assert_eq!((&trace["token_usage"]["total_tokens"], &trace["errors"]), (&json!(tokens), &error), "{text}");
+        }
     }
 
     #[test]

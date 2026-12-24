@@ -77,7 +77,7 @@ impl Node for DynamicNode {
         };
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
         let room = self.crew.find(&ctx.run_id, &self.step_id).filter(|_| carrier_core::step::is_replay(&ctx));
-        let (record, leftover) = self.record(&ctx, &run, room.as_deref())?;
+        let (record, leftover) = self.record(&ctx, &run)?;
         for child in leftover {
             self.crew.end(&child, "Superseded by a retry of the run").await?;
         }
@@ -100,10 +100,6 @@ impl DynamicNode {
         };
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
         let Some(kept) = room.kept(run.epoch) else { return Ok(None) };
-        if run.dynamic.get(&self.step_id) != Some(&kept.record) {
-            let fields = Object::from_iter([(format!("dynamic.{}", self.step_id), kept.record)]);
-            self.deps.runs.patch(&run.id, fields).await?;
-        }
         Ok(Some(self.look_again(kept.wake_at, Object::new())))
     }
 
@@ -116,13 +112,10 @@ impl DynamicNode {
 
     /// The plan to go on with, and job runs of an earlier execution that must
     /// not go on.
-    fn record(&self, ctx: &NodeContext, run: &Run, room: Option<&Room>) -> Result<(DynamicRecord, Vec<String>)> {
+    fn record(&self, ctx: &NodeContext, run: &Run) -> Result<(DynamicRecord, Vec<String>)> {
         let new = || (DynamicRecord::new(&self.step_id), Vec::new());
-        // What this process wrote last is certain; see [`Kept::record`].
-        let kept = room.and_then(|room| room.kept(run.epoch)).map(|kept| kept.record);
-        let stored = kept.or_else(|| run.dynamic.get(&self.step_id).cloned());
-        let Some(stored) = stored.filter(|r| !r.is_null()) else { return Ok(new()) };
-        let mut record: DynamicRecord = serde_json::from_value(stored)
+        let Some(stored) = run.dynamic.get(&self.step_id).filter(|r| !r.is_null()) else { return Ok(new()) };
+        let mut record: DynamicRecord = DynamicRecord::deserialize(stored)
             .map_err(|e| Error::Internal(format!("step '{}': its stored plan cannot be read: {e}", self.step_id)))?;
         if carrier_core::step::is_replay(ctx) {
             return Ok((record, Vec::new()));
@@ -210,8 +203,6 @@ struct Execution<'a> {
     /// Another process may have looked after the step until now.
     taken_over: bool,
     epoch: u64,
-    /// The record as last stored.
-    stored: Value,
 }
 
 impl<'a> Execution<'a> {
@@ -249,7 +240,6 @@ impl<'a> Execution<'a> {
             attached,
             taken_over,
             epoch: run.epoch,
-            stored: Value::Null,
         }
     }
 
@@ -367,7 +357,7 @@ impl<'a> Execution<'a> {
 
     // ── the stored record ───────────────────────────────────────────────
 
-    async fn save(&mut self) -> Result<()> {
+    async fn save(&self) -> Result<()> {
         let record = masker().mask_known(json!(self.dag.record));
         let run = self.current_run().await?;
         self.write(&run, record).await
@@ -384,10 +374,10 @@ impl<'a> Execution<'a> {
         Ok(run)
     }
 
-    async fn write(&mut self, run: &Run, record: Value) -> Result<()> {
+    async fn write(&self, run: &Run, record: Value) -> Result<()> {
         let mut fields = Object::new();
         if run.dynamic.get(&self.ctx.node) != Some(&record) {
-            fields.insert(format!("dynamic.{}", self.ctx.node), record.clone());
+            fields.insert(format!("dynamic.{}", self.ctx.node), record);
         }
         let pause = self.pause();
         let ours = run.pause.as_ref().is_none_or(|p| p.step_id == self.ctx.node);
@@ -397,7 +387,6 @@ impl<'a> Execution<'a> {
         if !fields.is_empty() {
             self.node.deps.runs.patch(&run.id, fields).await?;
         }
-        self.stored = record;
         Ok(())
     }
 
@@ -426,7 +415,7 @@ impl<'a> Execution<'a> {
     fn watch_on(mut self, update: Object) -> NodeOutcome {
         self.attached.stay = true;
         let wake_at = self.dag.wake_at();
-        self.attached.room.keep(Kept { epoch: self.epoch, record: self.stored.clone(), wake_at });
+        self.attached.room.keep(Kept { epoch: self.epoch, wake_at });
         self.node.look_again(wake_at, update)
     }
 

@@ -5,7 +5,7 @@ use carrier_core::ports::{AgentOutput, Launched, Usage};
 use carrier_core::{json, Object, Result};
 
 use super::HostedRuntime;
-use crate::concurrency::{Slot, LONGEST_LOOK};
+use crate::concurrency::Slot;
 use crate::model::{edit, AgentTaskRecord, TaskStatus};
 use crate::runtimes::http::{final_output, AgentState};
 use crate::runtimes::{Assignment, Desk, Place};
@@ -32,7 +32,7 @@ impl HostedRuntime {
     }
 
     fn poll_again(&self) -> Option<Launched> {
-        Some(Launched::Again { after: self.polling.interval.min(LONGEST_LOOK) })
+        Some(Launched::Again { after: self.polling.interval.min(self.desk.slots.longest_look()) })
     }
 
     async fn next(&self, job: &Assignment, slot: &mut Slot, whole: bool) -> Result<Option<Launched>> {

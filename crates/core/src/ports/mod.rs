@@ -26,7 +26,10 @@ pub use execution::{
 };
 pub use identity::{ServiceIdentity, WorkspaceArchives};
 pub use lifecycle::{RunListener, RunResumer};
-pub use llm::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, LlmProvider, ToolCall, ToolSpec, Usage};
+pub use llm::{
+    ChatEvent, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStream, Llm, LlmProvider, ToolCall, ToolSpec,
+    Usage,
+};
 pub use notify::{ChatAddon, Notifier, Suspension};
 pub use publish::{full_topic, glob_match, PublishRequest, PublishSpec, Publisher, TopicPolicy};
 pub use scripts::{InlineScript, ScriptCapture};

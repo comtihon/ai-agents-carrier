@@ -100,18 +100,12 @@ pub trait RunStore: Send + Sync {
     /// `pr_head_dedup_key` already started a run of the same workflow.
     async fn create(&self, run: &Run) -> Result<()>;
     async fn get(&self, id: &str) -> Result<Option<Run>>;
-    /// Write the whole run except ownership and `runner_workspaces`;
-    /// [`crate::Error::Conflict`] when `run.epoch` is outdated. Undoes what
-    /// others patched since `run` was read: use [`Self::update_changed`] for a
-    /// run that somebody else may be writing to.
-    async fn update(&self, run: &Run) -> Result<()>;
-    /// Write only what differs between `read`, the run as it was loaded, and
-    /// `run`, in one step: single fields, and single entries of `state`,
-    /// `step_*`, `dynamic` and `trace_data`. Like [`Self::update`] in all else.
-    async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
-        let _ = (read, run);
-        unsupported("writing the changes of a run")
-    }
+    /// Write what differs between `read`, the run as it was loaded, and `run`,
+    /// in one step: single fields, and single entries of `state`, `step_*`,
+    /// `dynamic` and `trace_data`. Never writes ownership or
+    /// `runner_workspaces`; [`crate::Error::Conflict`] when `run.epoch` is
+    /// outdated, also with nothing to write.
+    async fn update_changed(&self, read: &Run, run: &Run) -> Result<()>;
     /// Set single fields (dotted paths) without touching the others.
     async fn patch(&self, id: &str, fields: Object) -> Result<()>;
     async fn delete(&self, id: &str) -> Result<bool>;

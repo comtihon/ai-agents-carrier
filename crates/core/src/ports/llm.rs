@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures::stream::{self, BoxStream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, Value};
@@ -70,10 +71,32 @@ pub struct ChatResponse {
     pub model: String,
 }
 
+/// A part of an answer that is still being made.
+#[derive(Debug, Clone)]
+pub enum ChatEvent {
+    /// The next piece of the text; never empty.
+    Text(String),
+    /// The whole answer, tool calls and usage included. Always the last event.
+    Done(ChatResponse),
+}
+
+/// An answer as it is made. It ends with [`ChatEvent::Done`] or an error; what
+/// came before an error is not an answer. Dropping it cancels the request.
+pub type ChatStream = BoxStream<'static, Result<ChatEvent>>;
+
 /// One LLM API. [`crate::Error::Exhausted`] when out of quota or credits.
 #[async_trait]
 pub trait Llm: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse>;
+
+    /// [`Self::chat`] for someone who watches. An API that cannot stream gives
+    /// its text in one piece.
+    async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
+        let answer = self.chat(request).await?;
+        let text = Some(answer.message.content.clone()).filter(|text| !text.is_empty());
+        let events = text.map(ChatEvent::Text).into_iter().chain([ChatEvent::Done(answer)]);
+        Ok(stream::iter(events.map(Ok).collect::<Vec<_>>()).boxed())
+    }
 }
 
 /// Finds a configured LLM by provider name (`None` = the default one).
