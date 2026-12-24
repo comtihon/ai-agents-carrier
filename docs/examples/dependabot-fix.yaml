@@ -40,7 +40,8 @@ steps:
     type: switch
     routes:
       - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
-      - {when: "sync['result']['status'] == 'conflict'", next: tell_branch}
+      # Up to date, or carrier may not write to the branch, which matters only
+      # if the pull request cannot be merged as it is.
       - {next: before}
 
   # The head QA is going to look at.
@@ -54,6 +55,7 @@ steps:
   - id: triage
     type: switch
     routes:
+      - {when: "not ready['result']['mergeable'] and sync['result']['status'] == 'conflict'", next: tell_branch}
       - {when: "not ready['result']['mergeable']", next: tell_unmergeable}
       - {when: "ready['result']['checks']['only_base_failures']", next: tell_base}
       - {when: "ready['result']['checks']['state'] == 'red'", next: repair}
@@ -114,7 +116,8 @@ steps:
           Make the pull request in the request work on its own branch. If files are in conflict, finish
           the merge with the tool merge_base_branch first. Then fix what fails because of the update or
           what QA found, and leave alone what also fails on the base branch. Never push to another
-          branch. Report head_sha: the full id of the last commit of the branch.
+          branch. Report head_sha: the full id of the last commit of the branch. If no commit to this
+          pull request can help, change nothing and say why in outside_change.
       - id: qa
         category: validation
         agent_id: tester
@@ -129,6 +132,7 @@ steps:
     output_mapping: {approved: approved, needs_human_question: needs_human_question}
     output_key: work
     routes:
+      - {when: "work.get('blocked_by_repository')", next: tell_repository}
       - {when: *passed, next: sync_again}
       - {next: ask}
 
@@ -138,7 +142,6 @@ steps:
     type: switch
     routes:
       - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
-      - {when: "sync['result']['status'] == 'conflict'", next: tell_branch}
       # QA passed on this head: the one it was shown, or the one the coder pushed.
       - {when: "ready['result']['head_sha'] == sync['result']['head_sha']", next: final}
       - when: "[j for j in work['jobs'].values() if j['category'] == 'execution'][-1]['output']['head_sha'] == sync['result']['head_sha']"
@@ -159,6 +162,7 @@ steps:
       - {when: "ready['result']['head_sha'] != sync['result']['head_sha']", next: before}
       - {when: "ready['result']['mergeable'] and ready['result']['checks']['state'] in ['green', 'none']", next: release}
       - {when: "ready['result']['checks']['only_base_failures']", next: tell_base}
+      - {when: "not ready['result']['mergeable'] and sync['result']['status'] == 'conflict'", next: tell_branch}
       - {next: tell_unmergeable}
 
   # A merge rule refuses pull requests that are still claimed.
@@ -176,6 +180,11 @@ steps:
     text: >-
       The failing checks of this pull request also fail on {github_event.base_branch}, so the
       repository has to be fixed first: {ready.result.checks.failing}
+    next: needs_human
+  - id: tell_repository
+    type: github
+    operation: comment
+    text: "No change to this pull request can fix it, the repository has to be fixed first: {work.blocked_by_repository}"
     next: needs_human
   - id: tell_unmergeable
     type: github

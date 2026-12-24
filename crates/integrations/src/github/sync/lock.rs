@@ -20,6 +20,18 @@ pub(super) fn merger(name: &str) -> Option<Merge> {
         "Cargo.lock" => Some(cargo_lock::merge),
         "uv.lock" => Some(uv_lock::merge),
         "package-lock.json" => Some(npm_lock::merge),
+        // Merged line by line they could hold a solution nobody checked.
+        "yarn.lock"
+        | "pnpm-lock.yaml"
+        | "poetry.lock"
+        | "npm-shrinkwrap.json"
+        | "bun.lock"
+        | "Gemfile.lock"
+        | "composer.lock"
+        | "go.sum"
+        | "Pipfile.lock"
+        | "pdm.lock"
+        | "Podfile.lock" => Some(|_| Err("carrier cannot merge this kind of lock file".into())),
         _ => None,
     }
 }
@@ -57,5 +69,18 @@ impl Links {
             found.insert(key);
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merger;
+
+    #[test]
+    fn a_lock_file_without_a_merger_is_never_merged_by_lines() {
+        for name in ["yarn.lock", "pnpm-lock.yaml", "poetry.lock"] {
+            assert!(merger(name).unwrap()(["a\nb\nc\n", "x\nb\nc\n", "a\nb\ny\n"]).is_err(), "{name}");
+        }
+        assert!(merger("README.md").is_none());
     }
 }

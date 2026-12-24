@@ -276,12 +276,34 @@ async fn a_conflict_in_code_is_resolved_by_a_coder() {
 }
 
 #[tokio::test]
-async fn a_branch_carrier_must_not_write_to_is_left_to_a_person() {
-    let world = World::new(green()).await;
-    world.hub.compared("tip", "abc123", 1);
-    world.hub.api.on(&format!("GET {REPO}/branches/{BRANCH_PATH}"), 200, json!({"protected": true}));
+async fn a_branch_carrier_must_not_write_to_matters_only_if_it_cannot_be_merged() {
+    for (mergeable, asked) in [(false, true), (true, false)] {
+        let world = World::new(green()).await;
+        world.hub.head("abc123", json!(mergeable));
+        world.hub.compared("tip", "abc123", 1);
+        world.hub.api.on(&format!("GET {REPO}/branches/{BRANCH_PATH}"), 200, json!({"protected": true}));
+        if !asked {
+            world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+        }
+        world.run().await;
+        if asked {
+            world.asked("protected branch").await;
+        } else {
+            assert_eq!(world.labels().await, ["carrier-approved"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_problem_of_the_repository_is_reported_once() {
+    let world = World::new(red()).await;
+    world.visit("repair", |_| {
+        let mut result = answer(false, json!({"coder": coder(None)}))?;
+        result["work"]["blocked_by_repository"] = json!("the secret scan fails for an old commit");
+        Ok(result)
+    });
     world.run().await;
-    world.asked("protected branch").await;
+    world.asked("the secret scan fails for an old commit").await;
 }
 
 #[tokio::test]
