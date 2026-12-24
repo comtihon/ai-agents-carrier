@@ -290,10 +290,13 @@ async fn an_app_that_cannot_do_it_is_reported_before_any_review() {
     assert_eq!(unknown["status"], "unavailable");
     assert!(unknown["reason"].as_str().unwrap().contains("'unknown' cannot be used: this carrier has no App"));
     // GitHub refuses in the end, for example because of a ruleset.
-    hub.api.on(&format!("POST {REPO}/git/trees"), 403, json!({"message": "Resource not accessible"}));
-    let answer = commit(&hub, &node_24(), &allowed).await;
-    assert_eq!(answer["status"], "unavailable");
-    assert!(answer["reason"].as_str().unwrap().contains("Workflows: write"), "{answer}");
+    for (code, message) in [(403, "Resource not accessible"), (422, "refusing to update workflow without `workflows`")]
+    {
+        hub.api.on(&format!("POST {REPO}/git/trees"), code, json!({"message": message}));
+        let answer = commit(&hub, &node_24(), &allowed).await;
+        assert_eq!(answer["status"], "unavailable", "{answer}");
+        assert!(answer["reason"].as_str().unwrap().contains("Workflows: write"), "{answer}");
+    }
 
     for (answer, why) in [
         ((200, json!({"id": 43, "permissions": {"contents": "write"}})), "lacks the permission workflows: write"),

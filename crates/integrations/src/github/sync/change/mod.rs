@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::git::{Entry, Tree};
 use super::tree::{self, Commits, Merge, Merged, Resolution, Resolutions};
-use super::{is_forbidden, Branches};
+use super::{may_lack_workflows, Branches};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
 use crate::github::pull_guard::{state_of, PullState};
@@ -214,7 +214,7 @@ impl Task<'_> {
         match self.write(&writer, &ready, &digest).await {
             Ok(Some(commit)) => answer(Status::Committed, None, &commit),
             Ok(None) => answer(Status::Outdated, Some("the branch moved meanwhile".into()), now),
-            Err(error) if is_forbidden(&error) => {
+            Err(error) if may_lack_workflows(&error) => {
                 let reason = format!(
                     "{error}. The GitHub App that commits needs the permissions Contents: write and Workflows: write, \
                      and no rule of the repository may keep it from this branch"
