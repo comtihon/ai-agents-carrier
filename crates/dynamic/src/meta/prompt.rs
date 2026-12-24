@@ -67,7 +67,7 @@ const NEEDS_HUMAN: &str = r#"- {"kind": "needs_human", "text": "<question only a
 const ANSWER: &str = r#"- {"kind": "finish", "text": "<summary of the result>"}
 - {"kind": "fail", "text": "<why the request cannot be done>"}
 
-Answer with ONLY a JSON object in a ```json fence:
+Answer with ONLY a JSON object:
 {"summary": "<one paragraph: what you decided and why>", "actions": [ ... ]}"#;
 
 pub(super) fn system(bypass: bool) -> String {

@@ -39,6 +39,12 @@ fn a_step_is_checked_when_it_is_saved() {
         ),
         (json!({"automation": "yolo"}), "automation"),
         (json!({"limits": {"max_parallel": 0}}), "limits.max_parallel"),
+        (json!({"limits": {"token_budget": 0}}), "limits.token_budget: 0 is not a whole number of at least 1"),
+        (json!({"limits": {"token_budget": -5}}), "limits.token_budget: -5"),
+        (json!({"limits": {"token_budget": 1.5}}), "limits.token_budget: 1.5"),
+        (json!({"limits": {"token_budget": "many"}}), "limits.token_budget: \"many\""),
+        (json!({"limits": {"token_budget": ""}}), "limits.token_budget"),
+        (json!({"limits": {"token_budget": true}}), "limits.token_budget: true"),
         (json!({"mcp_access": {"jira": {"tools": "x"}}}), "mcp_access.jira"),
     ];
     for (more, expected) in cases {
@@ -48,6 +54,11 @@ fn a_step_is_checked_when_it_is_saved() {
     // The editor sends numbers as text; the old name of a limit still counts.
     assert_eq!(problems(json!({"limits": {"max_handbacks": "4", "max_parallel": "2"}})), Vec::<String>::new());
     assert_eq!(problems(json!({"agent_pool": []})), Vec::<String>::new());
+    for limits in
+        [json!({}), json!({"token_budget": null}), json!({"token_budget": 1}), json!({"token_budget": "500000"})]
+    {
+        assert_eq!(problems(json!({ "limits": limits })), Vec::<String>::new());
+    }
 }
 
 /// As the previous implementation stored it.

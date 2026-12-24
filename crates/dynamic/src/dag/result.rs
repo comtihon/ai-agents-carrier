@@ -3,7 +3,7 @@
 use carrier_core::{json, Object, Value};
 use carrier_expr::python_str;
 
-use super::Dag;
+use super::{commits, Dag};
 use crate::checks;
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus,
@@ -18,6 +18,11 @@ fn summary_line(job: &Job) -> String {
 impl Dag<'_> {
     /// Nothing runs and nothing will: decide how the step ended.
     pub fn conclude(&mut self) {
+        if let Some(why) = &self.record.blocked_by_repository {
+            self.record.summary = Some(format!("No change of this work can help: {why}"));
+            self.record.status = DynamicStatus::Completed;
+            return self.record.log("completed", None, "blocked by the repository");
+        }
         if self.record.needs_human {
             self.record.status = DynamicStatus::NeedsHuman;
             return self.record.log("completed", None, "needs_human");
@@ -57,7 +62,19 @@ impl Dag<'_> {
     }
 }
 
-/// What the step writes into the workflow's state.
+/// Whether routes may treat the work as good: the step completed, and the
+/// validators passed what was pushed last, not something before it.
+fn approved(record: &DynamicRecord) -> bool {
+    let completed = record.status == DynamicStatus::Completed && !record.needs_human;
+    let current = match (commits::head(record), commits::validated(record)) {
+        (None, _) => true,
+        (Some(head), Some(validated)) => commits::same(&head, &validated),
+        (Some(_), None) => false,
+    };
+    completed && record.blocked_by_repository.is_none() && current
+}
+
+/// What the step writes into the workflow's state, besides the tokens used.
 pub(crate) fn result_of(record: &DynamicRecord) -> Object {
     let kept = record.jobs.iter().filter(|j| j.status != JobStatus::Removed);
     let jobs: Object = kept
@@ -73,25 +90,24 @@ pub(crate) fn result_of(record: &DynamicRecord) -> Object {
         ("summary".to_owned(), json!(record.summary)),
         ("error".to_owned(), json!(record.error)),
         ("jobs".to_owned(), jobs.into()),
+        ("approved".to_owned(), approved(record).into()),
+        ("validated_head_sha".to_owned(), json!(commits::validated(record))),
+        ("blocked_by_repository".to_owned(), json!(record.blocked_by_repository)),
+        ("budget_exceeded".to_owned(), record.budget_exceeded.into()),
     ]);
     if record.needs_human {
         result.insert("needs_human".into(), true.into());
         result.insert("needs_human_question".into(), json!(record.needs_human_question.as_deref().unwrap_or_default()));
-        // Must not look like success to a route.
-        result.insert("approved".into(), false.into());
     }
     result
 }
 
-/// The state keys of `output_mapping` (`{result key: state key}`). `approved`
-/// and `needs_human` always have a value, so that routes can read them however
-/// the step ended.
+/// The state keys of `output_mapping` (`{result key: state key}`).
+/// `needs_human` always has a value, as `approved` does, so that routes can
+/// read them however the step ended.
 pub(crate) fn lifted_outputs(mapping: &[(String, String)], result: &Object) -> Object {
-    let needs_human = result.get("needs_human") == Some(&Value::Bool(true));
-    let completed = result.get("status") == Some(&json!(DynamicStatus::Completed));
     let value = |key: &str| match (result.get(key), key) {
         (Some(value), _) => value.clone(),
-        (None, "approved") => (completed && !needs_human).into(),
         (None, "needs_human") => false.into(),
         (None, "needs_human_question") => "".into(),
         (None, _) => Value::Null,
@@ -133,6 +149,8 @@ pub(crate) fn reset_for_retry(record: &mut DynamicRecord) -> Vec<String> {
     record.job_head_sha.clear();
     record.validator_last_sha.clear();
     (record.needs_human, record.needs_human_question) = (false, None);
+    (record.budget_exceeded, record.blocked_by_repository) = (false, None);
+    record.meta_answered();
     (record.finished, record.error) = (false, None);
     record.status = if record.jobs.is_empty() { DynamicStatus::Planning } else { DynamicStatus::Running };
     record.log("manual_retry", None, "");

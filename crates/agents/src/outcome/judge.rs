@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use carrier_core::ports::{ChatRequest, ChatResponse, Llm, LlmProvider, Usage};
-use carrier_core::{json, Object, Result, Value};
+use carrier_core::{Object, Result, Value};
 use carrier_expr::{python_str, truthy};
 use carrier_steps::MetaLlm;
 
 use super::OutputPolicy;
+use crate::tokens::Tokens;
 
 /// Asks a small LLM. Unavailable, out of quota or unclear means "passed": the
 /// gate may only ever stop bad output, not the workflow.
@@ -24,7 +25,7 @@ pub struct Judge {
 pub struct Judgement {
     pub passed: bool,
     pub reason: String,
-    /// `{input_tokens, output_tokens, total_tokens}`.
+    /// [`Tokens::plain`].
     pub usage: Option<Value>,
 }
 
@@ -61,6 +62,8 @@ impl Llm for MeteredLlm {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         used.input_tokens += response.usage.input_tokens;
         used.output_tokens += response.usage.output_tokens;
+        used.cache_read_tokens += response.usage.cache_read_tokens;
+        used.cache_write_tokens += response.usage.cache_write_tokens;
         drop(used);
         Ok(response)
     }
@@ -73,8 +76,7 @@ impl Judge {
         let llm = MetaLlm::new(Arc::new(metered), self.provider.clone(), self.model.clone());
         let answer = llm.ask(prompt, max_tokens).await?;
         let used = used.lock().unwrap_or_else(PoisonError::into_inner);
-        let (input, output) = (used.input_tokens, used.output_tokens);
-        Ok((answer, json!({ "input_tokens": input, "output_tokens": output, "total_tokens": input + output })))
+        Ok((answer, Tokens::of_call(&used).plain()))
     }
 
     pub async fn evaluate(&self, policy: &OutputPolicy, output: &Object, task: &Value) -> Judgement {

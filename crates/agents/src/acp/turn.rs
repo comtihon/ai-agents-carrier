@@ -8,6 +8,7 @@ use carrier_core::{json, Object, Value};
 use super::summary;
 use crate::progress::Notes;
 use crate::text::clip;
+use crate::tokens::Tokens;
 
 #[derive(Default)]
 struct Call {
@@ -154,30 +155,45 @@ impl Turn {
         let own = meta["final_text"].as_str().filter(|t| !t.is_empty());
         // A turn that ended on a tool call: everything it said.
         let spoken = Some(tail.trim()).filter(|t| !t.is_empty()).unwrap_or(whole.trim());
-        let usage =
-            [&meta["usage"], &result["usage"]].into_iter().find(|u| u.as_object().is_some_and(|o| !o.is_empty()));
         Said {
             text: own.unwrap_or(spoken).to_owned(),
             stop_reason: result["stopReason"].as_str().unwrap_or_default().to_owned(),
-            usage: usage.map(plain_usage),
-            meta_usage: Some(meta["meta_usage"].clone()).filter(carrier_expr::truthy),
+            usage: used(result),
+            meta_usage: used_by_meta(result),
             workspace_path: meta["workspace_path"].as_str().filter(|p| !p.is_empty()).map(str::to_owned),
         }
     }
 }
 
-/// `{input_tokens, output_tokens, total_tokens}` whatever the adapter's names.
-fn plain_usage(usage: &Value) -> Value {
-    let count = |a: &str, b: &str| usage[a].as_u64().or(usage[b].as_u64());
-    let (input, output) = (count("input_tokens", "inputTokens"), count("output_tokens", "outputTokens"));
-    if usage.get("total_tokens").is_some() || input.is_none() {
-        return usage.clone();
+/// What a turn used, from the result of `session/prompt` or the `data` of its
+/// error.
+pub(super) fn used(result: &Value) -> Option<Value> {
+    let own = [&result["_meta"]["carrier"]["usage"], &result["usage"]];
+    let own = own.into_iter().find(|u| u.as_object().is_some_and(|o| !o.is_empty()));
+    // claude-agent-acp counts its subagents only here.
+    let models = result["_meta"]["quota"]["model_usage"].as_array().into_iter().flatten();
+    let models = Tokens::sum(models.map(|model| &model["token_count"]));
+    let read = own.and_then(Tokens::read);
+    match models.filter(|models| models.total() > read.map_or(0, |own| own.total())) {
+        Some(models) => Some(models.plain()),
+        None => own.map(plain_usage),
     }
-    let (input, output) = (input.unwrap_or_default(), output.unwrap_or_default());
-    json!({ "input_tokens": input, "output_tokens": output, "total_tokens": input + output })
 }
 
-fn add_counts(a: Option<Value>, b: Option<Value>) -> Option<Value> {
+/// Of the agent's own meta-LLM.
+pub(super) fn used_by_meta(result: &Value) -> Option<Value> {
+    Some(result["_meta"]["carrier"]["meta_usage"].clone()).filter(carrier_expr::truthy)
+}
+
+/// `{input_tokens, output_tokens, total_tokens}` whatever the adapter's names.
+fn plain_usage(usage: &Value) -> Value {
+    match Tokens::read(usage).filter(|_| usage.get("total_tokens").is_none()) {
+        Some(tokens) => tokens.plain(),
+        None => usage.clone(),
+    }
+}
+
+pub(super) fn add_counts(a: Option<Value>, b: Option<Value>) -> Option<Value> {
     let (Some(Value::Object(a)), Some(Value::Object(b))) = (&a, &b) else { return b.or(a) };
     let mut sum: Object = a.clone();
     for (key, value) in b {
@@ -268,6 +284,19 @@ mod tests {
         let (turn, state) = follow(&[update]).await;
         assert_eq!(state["_live_context_usage_s"], json!({"used": 5, "size": 10, "cost": null}));
         assert_eq!(turn.rate_limit, Some(json!({"status": "rejected"})));
+    }
+
+    #[test]
+    fn cached_input_and_subagents_are_counted() {
+        let usage = json!({"inputTokens": 3, "outputTokens": 4, "cachedReadTokens": 90, "cachedWriteTokens": 10, "totalTokens": 107});
+        let said = Turn::default().finish(&json!({ "usage": usage }));
+        let own = json!({"input_tokens": 13, "output_tokens": 4, "total_tokens": 107, "cache_read_tokens": 90});
+        assert_eq!(said.usage, Some(own));
+        let model = |input: u64| json!({"model": "m", "token_count": {"inputTokens": input, "outputTokens": 4, "totalTokens": input + 4}});
+        let result = json!({"usage": usage, "_meta": {"quota": {"model_usage": [model(200), model(50)]}}});
+        let all = json!({"input_tokens": 250, "output_tokens": 8, "total_tokens": 258});
+        assert_eq!(Turn::default().finish(&result).usage, Some(all));
+        assert_eq!(Turn::default().finish(&json!({"stopReason": "end_turn"})).usage, None);
     }
 
     #[test]

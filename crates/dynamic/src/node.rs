@@ -27,6 +27,7 @@ use crate::config::DynamicConfig;
 use crate::crew::{Crew, Kept, Room};
 use crate::dag::{lifted_outputs, reset_for_retry, result_of, Dag, Launch, QuotaNews, Scope};
 use crate::job::JobTask;
+use crate::ledger::Account;
 use crate::meta::{roster, LlmMetaAgent};
 use crate::outcome::{JobEvent, News};
 use crate::pass::{Next, Pass, Resolution};
@@ -71,11 +72,11 @@ impl Node for DynamicNode {
                 return Ok(outcome);
             }
         }
-        let scope = match self.scope(&ctx).await? {
+        let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
+        let scope = match self.scope(&ctx, &run).await? {
             Ok(scope) => scope,
             Err(error) => return Ok(failed(Object::new(), error)),
         };
-        let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
         let room = self.crew.find(&ctx.run_id, &self.step_id).filter(|_| carrier_core::step::is_replay(&ctx));
         let (record, leftover) = self.record(&ctx, &run)?;
         for child in leftover {
@@ -129,7 +130,7 @@ impl DynamicNode {
     }
 
     /// What this execution works with; the inner error fails the step.
-    async fn scope(&self, ctx: &NodeContext) -> Result<Result<Scope, String>> {
+    async fn scope(&self, ctx: &NodeContext, run: &Run) -> Result<Result<Scope, String>> {
         let mut config = self.config.clone();
         if config.wants_default() && self.deps.agents.get(DEFAULT_AGENT_ID).await?.is_some() {
             let runtime = match &self.deps.owners {
@@ -155,6 +156,7 @@ impl DynamicNode {
         };
         Ok(Ok(Scope {
             run_id: ctx.run_id.clone(),
+            account: Account::of(run, &self.step_id),
             roster: roster(&config, &agents),
             config,
             request,
@@ -268,6 +270,8 @@ impl<'a> Execution<'a> {
                     meta_key: &self.meta_key,
                     quota: &mut self.quota,
                     limits: &self.node.deps.limits,
+                    ledger: &self.node.crew.ledger,
+                    retry: self.node.deps.pace.retry,
                 };
                 pass.run(events, resolution.take()).await
             };
@@ -414,7 +418,7 @@ impl<'a> Execution<'a> {
 
     fn watch_on(mut self, update: Object) -> NodeOutcome {
         self.attached.stay = true;
-        let wake_at = self.dag.wake_at();
+        let wake_at = self.dag.wake_at().into_iter().chain(self.dag.record.meta_retry_at).min();
         self.attached.room.keep(Kept { epoch: self.epoch, wake_at });
         self.node.look_again(wake_at, update)
     }
@@ -471,7 +475,10 @@ impl<'a> Execution<'a> {
     async fn over(mut self, mut update: Object) -> Result<NodeOutcome> {
         self.quota.keep_only(&BTreeSet::new()).await?;
         let record = &self.dag.record;
-        let result = result_of(record);
+        let mut result = result_of(record);
+        let scope = self.dag.scope;
+        let used = self.node.crew.ledger.used(&scope.account.subject).await?;
+        result.extend(used.fields(scope.config.limits.token_budget));
         update.extend(lifted_outputs(&self.node.output_mapping, &result));
         update.insert(self.node.output_key.clone(), result.into());
         if record.status == DynamicStatus::Failed {

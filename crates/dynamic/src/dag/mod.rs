@@ -6,6 +6,7 @@
 //! which [`crate::pass`] asks.
 
 mod apply;
+mod commits;
 mod events;
 mod input;
 mod launch;
@@ -19,18 +20,23 @@ use carrier_core::{json, Object, Value};
 use chrono::Utc;
 
 use crate::config::DynamicConfig;
+use crate::ledger::{Account, Used};
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DynamicRecord, DynamicStatus, Job, JobStatus, Situation, SituationKind,
 };
 use crate::text::clip;
 
 pub(crate) use apply::kind_of;
+#[cfg(test)]
+pub(crate) use apply::UPDATABLE;
 pub(crate) use input::{output_fields, required_fields};
 pub(crate) use result::{lifted_outputs, reset_for_retry, result_of};
 
 /// What does not change while the step runs.
 pub(crate) struct Scope {
     pub run_id: String,
+    /// Whom the tokens are counted for.
+    pub account: Account,
     pub config: DynamicConfig,
     pub request: String,
     pub roster: String,
@@ -133,16 +139,34 @@ impl<'a> Dag<'a> {
     /// End the step without failing it: a person must act, and the workflow
     /// can route on that.
     pub(crate) fn needs_human(&mut self, question: &str) {
-        // An old gate must not start jobs after the end.
-        for decision in self.record.decisions.iter_mut().filter(|d| !d.resolved) {
-            decision.resolve(false, Some("superseded by needs_human".into()));
-        }
         self.record.needs_human = true;
         self.record.needs_human_question = Some(question.to_owned());
+        self.close();
+        self.record.log("needs_human", None, question);
+    }
+
+    /// Stop everything: how the step ends is decided.
+    fn close(&mut self) {
+        // An old gate must not start jobs after the end.
+        for decision in self.record.decisions.iter_mut().filter(|d| !d.resolved) {
+            decision.resolve(false, Some("superseded by the end of the step".into()));
+        }
         self.record.finished = true;
         self.record.situations.clear();
         self.stop_all();
-        self.record.log("needs_human", None, question);
+    }
+
+    /// The subject has used its token budget: whether to spend more is a
+    /// person's decision, in every mode.
+    pub(crate) fn out_of_tokens(&mut self, used: &Used, budget: u64) {
+        self.record.budget_exceeded = true;
+        let account = &self.scope.account;
+        let what = if account.subject == account.run_id { "this run" } else { account.subject.as_str() };
+        self.needs_human(&format!(
+            "The agents used {} tokens for {what}, and limits.token_budget allows {budget}. Do you want to raise the \
+             budget and retry, or finish the work without them?",
+            used.tokens.total()
+        ));
     }
 
     /// Rules cannot go on with `job`. In bypass nobody can help, so that ends

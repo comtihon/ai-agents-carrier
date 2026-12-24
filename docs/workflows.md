@@ -530,7 +530,8 @@ asked) and the run is queued for the runtime; jobs on other runtimes go on.
 When nothing but such jobs is left, the run is parked; when the queue resumes
 it, the jobs whose runtime it may use start again with reason `resume`. A
 meta-LLM call that finds its account out of quota fails or parks the run the
-same way, and asks again when it is resumed.
+same way, and asks again when it is resumed. The tokens a pull request may use
+are limited separately: [`limits.token_budget`](nodes.md#dynamic-token-budget).
 
 The meta-LLM's quality check of a static agent step's output is not part of
 this: it never blocks a step, and lets the output pass when its account is out

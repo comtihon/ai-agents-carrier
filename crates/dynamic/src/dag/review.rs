@@ -6,12 +6,29 @@ use crate::checks::list;
 use crate::config::JobCategory;
 use crate::outcome::JobOutcome;
 use crate::record::{AttemptReason, JobStatus};
-use crate::text::clip;
+use crate::text::{clip, shorten};
 
 impl Dag<'_> {
+    /// End the step: nothing the jobs could change solves the problem. That is
+    /// neither a failure nor a question about the work.
+    fn blocked_by_repository(&mut self, job_id: &str, why: &str) {
+        self.record.blocked_by_repository = Some(shorten(why, 4000));
+        self.record.log("blocked_by_repository", Some(job_id), why);
+        self.close();
+    }
+
     /// Whether an execution job that was sent back did not change its commit.
     /// Validating the same commit again would only repeat the verdict.
     pub(super) fn pushed_nothing_new(&mut self, job_id: &str, n: u32, outcome: &JobOutcome) -> bool {
+        if let Some(why) = outcome.outside_change() {
+            let before = self.record.job_head_sha.get(job_id);
+            // With a new commit there is something to validate after all.
+            if outcome.text("head_sha").is_none_or(|sha| before == Some(&sha)) {
+                self.blocked_by_repository(job_id, &why);
+                return true;
+            }
+            self.record.log("outside_change_ignored", Some(job_id), &format!("a new commit was pushed: {why}"));
+        }
         let Some(sha) = outcome.text("head_sha") else {
             let reason = self.record.job(job_id).and_then(|j| j.attempt(n)).map(|a| a.reason);
             // Without an earlier commit the work may not be in git at all.
