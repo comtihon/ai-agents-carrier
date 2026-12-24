@@ -67,8 +67,11 @@ jobs:
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
 
           # Why pull request $1 with head $2 and labels $3 must wait; nothing if it need not.
+          # `set -e` does not reach into $(...), so each call says itself that it failed:
+          # no answer must never look like an approval.
           waits_for() {
             local number=$1 head=$2 labels=$3 approval approved_at committed_at ci
+            local silent="GitHub did not answer"
             case "$labels" in
               *,carrier-fixing,*) echo "carrier is still working on it"; return ;;
               *,carrier-needs-human,*) echo "it needs a person"; return ;;
@@ -76,19 +79,22 @@ jobs:
               *) echo "carrier did not approve it"; return ;;
             esac
             approval=$(gh api "repos/$GH_REPO/issues/$number/events" --paginate \
-              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | "\(.created_at) \(.actor.login)"' | tail -n1)
+              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | "\(.created_at) \(.actor.login)"' | tail -n1) \
+              || { echo "$silent"; return; }
             if [ "${approval#* }" != "$CARRIER_BOT" ]; then
               echo "the label was not added by $CARRIER_BOT"; return
             fi
             approved_at=${approval%% *}
-            committed_at=$(gh api "repos/$GH_REPO/commits/$head" --jq .commit.committer.date)
+            committed_at=$(gh api "repos/$GH_REPO/commits/$head" --jq .commit.committer.date) \
+              || { echo "$silent"; return; }
             # Both are UTC in ISO 8601, so they compare as text.
             if [[ ! $approved_at > $committed_at ]]; then
               echo "the approval is older than the head commit"; return
             fi
             ci=$(gh api "repos/$GH_REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$head&event=pull_request&per_page=100" \
               --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")]
-                    | sort_by(.created_at) | last | .conclusion // "not done"')
+                    | sort_by(.created_at) | last | .conclusion // "not done"') \
+              || { echo "$silent"; return; }
             if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
           }
 
