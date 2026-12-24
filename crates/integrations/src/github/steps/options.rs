@@ -1,0 +1,74 @@
+//! Which App a `github` step acts as and what its changes may do. Fixed when
+//! the workflow is stored: a template must not choose either.
+
+use std::collections::BTreeSet;
+
+use carrier_core::{Error, Result};
+
+use super::{GitHubConfig, Operation};
+use crate::github::apps::check_name;
+use crate::github::sync::{Kind, Policy};
+use crate::shared::json::string_list;
+
+impl Operation {
+    /// Whether it writes, or looks at what another step will write.
+    fn takes_app(self) -> bool {
+        !matches!(self, Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable)
+    }
+
+    fn takes_change(self) -> bool {
+        matches!(self, Self::CheckChange | Self::CommitChange)
+    }
+}
+
+/// Checked options of a step.
+#[derive(Debug, Default)]
+pub(super) struct Options {
+    /// `None` = the main App.
+    pub app: Option<String>,
+    pub fallback_app: Option<String>,
+    /// Of `check_change` and `commit_change`.
+    pub policy: Option<Policy>,
+}
+
+fn invalid<T>(message: String) -> Result<T> {
+    Err(Error::Invalid(message))
+}
+
+impl Options {
+    pub fn of(config: &GitHubConfig) -> Result<Self> {
+        let operation = config.operation;
+        let name = |field: &str, value: &Option<String>, fits: bool| -> Result<Option<String>> {
+            let Some(name) = value.as_deref().map(str::trim).filter(|name| !name.is_empty()) else { return Ok(None) };
+            if !fits {
+                return invalid(format!("{} takes no {field}", operation.as_str()));
+            }
+            check_name(name).map_err(|error| Error::Invalid(format!("{field}: {error}")))?;
+            Ok(Some(name.to_owned()))
+        };
+        let app = name("app", &config.app, operation.takes_app())?;
+        let fallback_app = name("fallback_app", &config.fallback_app, operation == Operation::SyncBranch)?;
+        let paths = string_list(&config.paths);
+        if !operation.takes_change() {
+            let given = [&config.change, &config.checked, &config.paths].iter().any(|value| !value.is_null());
+            if given || config.allow.is_some() {
+                return invalid(format!("{} takes no change, checked, paths or allow", operation.as_str()));
+            }
+            return Ok(Self { app, fallback_app, policy: None });
+        }
+        if config.change.is_null() {
+            return invalid(format!("{} needs change, the proposed edits", operation.as_str()));
+        }
+        if config.checked.is_null() == (operation == Operation::CommitChange) {
+            return invalid("commit_change, and only that, needs checked: the result of the check_change step".into());
+        }
+        if paths.is_empty() || paths.iter().any(|path| path.contains(['{', '}'])) {
+            return invalid(format!("{} needs paths: fixed globs of the files it may change", operation.as_str()));
+        }
+        let allow = config.allow.clone().unwrap_or_else(|| BTreeSet::from(Kind::DEFAULT));
+        if allow.is_empty() {
+            return invalid("allow is empty, so no change could pass; leave it out for the versions".into());
+        }
+        Ok(Self { app, fallback_app, policy: Some(Policy { paths, allow }) })
+    }
+}

@@ -117,3 +117,24 @@ async fn failures_of_the_base_branch_are_told_apart() {
     base(&hub, json!([running("deploy")]));
     assert_eq!(answer(&hub, json!({})).await["checks"]["only_base_failures"], false);
 }
+
+#[tokio::test]
+async fn workflow_files_that_both_sides_changed_are_reported() {
+    const CI: &str = ".github/workflows/ci.yml";
+    let files = |ci, code| [(CI, "100644", ci), ("a.py", "100644", code)];
+    for (head, tip, outdated) in [
+        (files("2", "1"), files("3", "1"), true),
+        (files("2", "1"), files("1", "3"), false),
+        (files("1", "2"), files("3", "1"), false),
+    ] {
+        let hub = Hub::start().await;
+        hub.diverged(&files("1", "1"), &head, &tip);
+        hub.head("abc123", json!(true));
+        assert_eq!(answer(&hub, json!({})).await["workflows_outdated"], outdated, "{head:?} {tip:?}");
+        hub.compared("tip", "abc123", 0);
+        assert_eq!(answer(&hub, json!({})).await["workflows_outdated"], false);
+        // Not a reason to fail.
+        hub.api.on(&format!("GET {REPO}/compare/tip...abc123"), 500, json!({}));
+        assert_eq!(answer(&hub, json!({})).await["workflows_outdated"], json!(null));
+    }
+}

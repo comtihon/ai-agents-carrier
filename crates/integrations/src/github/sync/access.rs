@@ -5,6 +5,7 @@ use carrier_core::{Error, Result};
 use super::Branches;
 use crate::github::api::{Installation, Repo};
 use crate::github::pull_guard::{state_of, PullState};
+use crate::github::tokens::WORKFLOWS;
 use crate::github::{GitHub, Permissions};
 
 /// The limits of the grant. The token carrier writes with has them too.
@@ -22,6 +23,11 @@ impl AgentAccess<'_> {
     pub fn can_write(&self) -> bool {
         let contents = self.permissions.get("contents").is_some_and(|level| level == "write");
         !self.repositories.is_empty() && (self.permissions.is_empty() || contents)
+    }
+
+    /// Whether it may push workflow files, which takes an explicit permission.
+    pub(super) fn can_change_workflows(&self) -> bool {
+        self.permissions.get(WORKFLOWS).is_some_and(|level| level == "write")
     }
 
     /// The repository, when this agent may write to it.

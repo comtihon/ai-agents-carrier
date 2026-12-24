@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use carrier_core::{json, Value};
 use serde::Serialize;
 
+use super::change::is_workflow;
 use super::git::{Entry, Tree, FILE};
 use super::{lock, manifest, text};
 use crate::github::api::{Installation, Repo};
@@ -36,13 +37,34 @@ pub(super) enum Resolution {
 pub(super) type Resolutions = BTreeMap<String, Resolution>;
 
 /// A merge without open questions.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Merged {
     /// Tree of `theirs`, which `changes` are relative to.
     base_tree: String,
     changes: Vec<Value>,
     /// Files whose content was put together from both sides.
     pub combined: Vec<String>,
+}
+
+impl Merged {
+    /// The tree as it is.
+    pub fn unchanged(tree: String) -> Self {
+        Self { base_tree: tree, changes: Vec::new(), combined: Vec::new() }
+    }
+
+    /// Give a file this content, whatever it had.
+    pub fn set(&mut self, path: &str, mode: &str, content: &str) {
+        self.changes.retain(|change| change["path"] != path);
+        self.changes.push(json!({"path": path, "mode": mode, "type": "blob", "content": content}));
+    }
+
+    /// Store the files; the id of the tree.
+    pub async fn create(&self, client: &Installation, repo: &Repo) -> ApiResult<String> {
+        if self.changes.is_empty() {
+            return Ok(self.base_tree.clone());
+        }
+        client.create_tree(repo, &self.base_tree, self.changes.clone()).await
+    }
 }
 
 /// The outcome of looking at two commits.
@@ -163,6 +185,10 @@ async fn decide(
         let why = if base.is_none() { "both sides added it" } else { "one side deleted it, the other changed it" };
         return Ok(Err(why.into()));
     };
+    if is_workflow(path) {
+        // It runs as soon as it is pushed: nobody has seen a mixture.
+        return Ok(Err("both sides changed the workflow".into()));
+    }
     if !base.is_file() {
         return Ok(Err("it was a symlink or submodule before".into()));
     }
@@ -201,13 +227,9 @@ pub(super) async fn commit(
     client: &Installation,
     repo: &Repo,
     commits: &Commits,
-    merged: Merged,
+    merged: &Merged,
     message: &str,
 ) -> ApiResult<String> {
-    let tree = if merged.changes.is_empty() {
-        merged.base_tree
-    } else {
-        client.create_tree(repo, &merged.base_tree, merged.changes).await?
-    };
+    let tree = merged.create(client, repo).await?;
     client.create_commit(repo, message, &tree, &[&commits.ours, &commits.theirs]).await
 }

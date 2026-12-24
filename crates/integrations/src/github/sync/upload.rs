@@ -11,16 +11,16 @@ use std::sync::LazyLock;
 use carrier_core::{json, Error, Object, Result, Value};
 use serde::{Deserialize, Serialize};
 
+use super::change::is_workflow;
 use super::git::FILE;
 use super::tree::files_that_are_directories;
-use super::{is_forbidden, AgentAccess};
+use super::{is_forbidden, AgentAccess, PROPOSE};
 use crate::github::api::{Installation, Repo};
 use crate::shared::http::ApiError;
 
 const MAX_FILES: usize = 100;
 const MAX_PATH: usize = 1000;
 const MAX_MESSAGE: usize = 10_000;
-const WORKFLOWS: &str = ".github/workflows";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,11 +259,8 @@ fn check_path(path: &str) -> Result<()> {
     if path.len() > MAX_PATH || drive || odd || !path.split('/').all(part) {
         return Err(Error::Invalid(format!("{path:?} is not a plain path relative to the repository's root")));
     }
-    let lower = path.to_ascii_lowercase();
-    if lower.strip_prefix(WORKFLOWS).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-        let why = "carrier's GitHub App may not change workflow files. Leave it out and say in your answer what a \
-                   person has to change there";
-        return Err(Error::Forbidden(format!("{path}: {why}")));
+    if is_workflow(path) {
+        return Err(Error::Forbidden(format!("{path}: {PROPOSE}")));
     }
     Ok(())
 }
