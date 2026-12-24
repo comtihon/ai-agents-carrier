@@ -22,6 +22,9 @@
 #     conflicts it needs the server's tool `merge_base_branch`.
 #   - Agent `tester` with the GitHub MCP server, read-only.
 #   - Change `github_repositories` (twice) to your repository.
+#   - Optional: `limits: {token_budget: 30000000}` in both dynamic steps ends
+#     the work on a pull request when all its runs used that many tokens.
+#     Cached input counts, and an agent reads its context again at every turn.
 id: dependabot-fix
 name: "Dependabot pull requests"
 description: >-
@@ -78,7 +81,6 @@ steps:
           Check that the update in the request is safe for this repository: read the changelog for
           breaking changes, find where the dependency is used, and look at the checks. Change nothing.
           Verdict pass, or fail with what has to change.
-    limits: {token_budget: 1000000}
     request_template: &request |
       Dependency update {github_event.pr_url} in {github_event.repo}, branch {github_event.head_branch}
       into {github_event.base_branch} ({github_event.update_type}).
@@ -127,7 +129,7 @@ steps:
           Check the head commit the coder reported: is the update complete and is nothing worked around,
           skipped or disabled? Wait for the checks of that commit. Change nothing. Verdict pass, or
           fail with what has to change.
-    limits: {token_budget: 3000000, max_review_rounds: 2}
+    limits: {max_review_rounds: 2}
     request_template: *request
     output_mapping: {approved: approved, needs_human_question: needs_human_question}
     output_key: work
