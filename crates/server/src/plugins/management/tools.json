@@ -1,0 +1,3972 @@
+{
+ "instructions": "Manage this workflow automation platform: list/create/update/delete workflows, agent definitions and data sources, start workflow runs, inspect them, and control them (terminate, retry, restart from a step, approve, reject). To fetch and filter data, use ONE combined_datasource step (ordered data_source / python / nested parts; a list param loops the call per element) instead of multi-step fetch/filter chains or per-id slot steps. Teams and users: list_teams / list_users, set_team_member (add a user to a team or make them its admin), remove_team_member, and set_resource_visibility (public / team / private, and which team owns a workflow, agent, data source or script); users by email, name or id, teams by name or id; who_am_i shows what you may manage.",
+ "tools": [
+  {
+   "name": "list_workflows",
+   "permission": "read",
+   "description": "List all available workflow IDs, names, and descriptions.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_workflowsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_workflowsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_workflow",
+   "permission": "read",
+   "description": "Read one workflow in full: its flags and its complete step list.\n\n        Call this before update_workflow: that tool replaces the entire step\n        list, so composing an update without the current steps can only\n        overwrite them. Also the only way to see `use_storage`, which decides\n        whether `storage` steps work at all.\n\n        Args:\n            workflow_id: The workflow id or name.\n            include_steps: False for flags only, when the step list is long.\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "title": "Workflow Id",
+      "type": "string"
+     },
+     "include_steps": {
+      "default": true,
+      "title": "Include Steps",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "workflow_id"
+    ],
+    "title": "get_workflowArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_workflowOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "run_workflow",
+   "permission": "write",
+   "description": "Start a workflow run.\n\n        Args:\n            workflow_id: The workflow ID (from list_workflows).\n            request: A detailed description of the task to execute.\n\n        Returns:\n            JSON with run_id, workflow_id, workflow_name, and __event__ = workflow_started.\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "title": "Workflow Id",
+      "type": "string"
+     },
+     "request": {
+      "title": "Request",
+      "type": "string"
+     }
+    },
+    "required": [
+     "workflow_id",
+     "request"
+    ],
+    "title": "run_workflowArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "run_workflowOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_runs",
+   "permission": "read",
+   "description": "List recent workflow runs.\n\n        Args:\n            workflow_id: Filter to a specific workflow (optional).\n            limit: Maximum number of runs to return (default 10).\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Workflow Id"
+     },
+     "limit": {
+      "default": 10,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "title": "list_runsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_runsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_run",
+   "permission": "read",
+   "description": "Get detailed status and step-level output for a specific workflow run.\n\n        Args:\n            run_id: The run ID to inspect.\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "get_runArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_runOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_run_data",
+   "permission": "read",
+   "description": "List the files a run made available for download.\n\n        A `data` step records the data it names in the run's download\n        manifest; this is that manifest. Each entry gives the artifact id, the\n        selection name, the format, the record count and a download URL for\n        the bytes. An entry marked INCOMPLETE is a truncated prefix of the\n        data, not the whole answer — never describe one as complete.\n\n        With include_datasource, the raw data source results this run fetched\n        are listed too, in the same shape and marked origin=datasource. Those\n        are not pinned: they are swept on the ordinary stream TTL at the expiry\n        each entry states, and the download then returns 410. Download either\n        kind with the URL in its entry, or inspect one with\n        get_run_data_artifact.\n\n        Args:\n            run_id: The run to list downloadable data for.\n            include_datasource: Also list the raw data source results in the\n                run's state (default false, curated exports only).\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "include_datasource": {
+      "default": false,
+      "title": "Include Datasource",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "list_run_dataArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_run_dataOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_run_data_artifact",
+   "permission": "read",
+   "description": "Get one downloadable artifact's metadata and its download URL.\n\n        Returns the selection name, origin, format, filename, shape, record\n        count, stored size, whether the data is a truncated prefix, when it\n        expires, and the URL the bytes are fetched from. Works for a curated\n        `data` step export and for a raw data source result alike. The bytes\n        themselves are not returned here — download them from that URL.\n\n        Args:\n            run_id: The run the artifact belongs to.\n            artifact_id: The artifact id (from list_run_data).\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "artifact_id": {
+      "title": "Artifact Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id",
+     "artifact_id"
+    ],
+    "title": "get_run_data_artifactArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_run_data_artifactOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "read_run_data_artifact",
+   "permission": "read",
+   "description": "Read one artifact's actual content, paged.\n\n        This is how an MCP client gets the bytes: the Download URL that\n        get_run_data_artifact reports needs a Zitadel user token and rejects an\n        API key, so it works from the carrier UI and not from here.\n\n        Content comes back as text, which suits the three formats a `data` step\n        produces (json, jsonl, csv). Paging is by BYTE offset and a page\n        boundary may split a line or a multi-byte character — concatenate the\n        pages before parsing. When the reply says more content follows, call\n        again with the offset it gives.\n\n        An artifact marked truncated is a prefix of the data, not the whole\n        answer — never describe a read of one as complete.\n\n        Args:\n            run_id: The run the artifact belongs to.\n            artifact_id: The artifact id (from list_run_data).\n            offset: Byte offset to start at (default 0).\n            limit: Maximum bytes to return (default and cap 200000).\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "artifact_id": {
+      "title": "Artifact Id",
+      "type": "string"
+     },
+     "offset": {
+      "default": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "limit": {
+      "default": 200000,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "run_id",
+     "artifact_id"
+    ],
+    "title": "read_run_data_artifactArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "read_run_data_artifactOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_pending_approvals",
+   "permission": "read",
+   "description": "List destructive operations waiting for approval, newest first.\n\n        Each entry gives the case id, the change kind, the data source and\n        operation, how many rows it would affect, the workflow and run it\n        belongs to, and the meta-LLM's verdict where it formed one. Read one in\n        full with get_approval before deciding it — a case can be a generated\n        write whose values were produced by a language model, and that is only\n        visible in the full case.\n\n        Args:\n            limit: Maximum cases to return (default 20, capped at 50).\n        ",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 20,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "title": "list_pending_approvalsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_pending_approvalsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_approval",
+   "permission": "read",
+   "description": "Read one approval case in full, before approving or rejecting it.\n\n        Returns the operation and its blast radius, the `details` map (which\n        states whether generated code produced the values), the cell-level\n        sample of what would change, the resolved targets and params, the\n        meta-LLM verdict, and the veto deadline when it decided autonomously.\n\n        Args:\n            case_id: The approval case id (from list_pending_approvals).\n        ",
+   "inputSchema": {
+    "properties": {
+     "case_id": {
+      "title": "Case Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "case_id"
+    ],
+    "title": "get_approvalArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_approvalOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_workflow",
+   "permission": "write",
+   "description": "Create a new workflow definition and register it immediately.\n\n        Args:\n            workflow_id: Unique kebab-case identifier (e.g. \"send-slack-report\").\n            name: Human-readable display name.\n            description: What this workflow does.\n            steps_json: JSON array of step objects. Each step must have \"id\" and \"type\".\n                Supported types: http (webhook trigger), cron (scheduled trigger),\n                llm (free-form LLM),\n                mcp (single MCP tool call), human_approval (pause for approval),\n                execute (OpenHands code execution), workflow (child workflow),\n                http_call (outbound HTTP),\n                pubsub_publish (publish one message: topic, optional project_id,\n                data dict|string, attributes, output_key -> {message_id, topic};\n                topic must match PUBSUB_PUBLISH_ALLOWED_TOPICS),\n                sentry_trigger (Sentry webhook trigger, only when Sentry is\n                configured: actions [created|unresolved|resolved|assigned|\n                ignored|triggered], projects, levels, dedup_window_seconds,\n                output_key default sentry_issue -> {issue_id, short_id, title,\n                culprit, level, project, permalink, action, ...}),\n                sentry (one Sentry operation on issue_id, default\n                {sentry_issue.issue_id}: operation get_issue | get_latest_event\n                | update_status (status resolved|resolvedInNextRelease|\n                unresolved|ignored) | assign (assignee) | comment (text) |\n                link_pr (pr_url, optional text, optional status)),\n                github_trigger (first step of a workflow a GitHub routing rule\n                starts; output_key default github_event -> the event subject:\n                repo, pr_*, issue_number, issue_title, issue_body, comment_body, ...),\n                github (one GitHub App operation on an issue or PR, repo/number\n                default from github_event: operation get_issue | comment (text)\n                | add_labels (labels) | remove_labels (labels) | merge (wait_seconds; PRs only, waits for green checks)),\n                langgraph-agent, claude-agent (optional `runtime` = where this\n                use runs: {kind: default|local|docker|k8s|runner|pool,\n                runner_id, acp_agent, pool_id}; optional `addons` = addons for\n                this use, overriding the agent's own of the same type),\n                data_source (invoke a DataSourceDefinition operation),\n                combined_datasource (ONE step that acquires and filters data\n                through ordered `parts`: data_source | python | nested\n                combined_datasource. Use it instead of chains of data_source /\n                python steps and NEVER copy-paste \"slot\" steps per id: a\n                data_source part whose param resolves to a list (e.g.\n                `\"id\": \"{cand[project_ids]}\"`) is called once per element\n                (bounded concurrency, results collected into one stream,\n                per-element errors collected). To vary several params per call\n                (e.g. one POST body per element) set `for_each:\n                \"{part_id[field]}\"` to a list of param mappings, each merged\n                over `params`. Parts reference earlier parts by\n                id: `{part_id[field]}` in params; `parts[\"id\"]` in python code;\n                `stream: <part id>` gives python records(). Fields: output_key,\n                parts [{id, type, source, operation, params, for_each,\n                limit, concurrency, fail_on_error} | {id, type: python, script_id|code,\n                stream} | {id, type: combined_datasource, parts, output}],\n                optional `output: <part id>` (default last part). Example:\n                {\"id\": \"cands\", \"type\": \"combined_datasource\", \"output_key\": \"cands\",\n                 \"parts\": [{\"id\": \"fetch\", \"type\": \"data_source\", \"source\": \"crm\",\n                 \"operation\": \"list_projects\", \"params\": {\"status\": [10]}},\n                 {\"id\": \"sel\", \"type\": \"python\", \"stream\": \"fetch\",\n                 \"code\": \"output = {'ids': [r['id'] for r in records() if r['open']]}\"},\n                 {\"id\": \"details\", \"type\": \"data_source\", \"source\": \"crm\",\n                 \"operation\": \"get_project\", \"params\": {\"id\": \"{sel[ids]}\"}}]}.\n                Validated on save: unknown/forward part refs, missing sources,\n                operations or scripts, destructive operations),\n                dynamic (a meta-agent orchestrates a DAG of jobs on LangGraph:\n                it plans the request or first gathers information, splits the\n                work into planning/execution/validation/integration jobs across\n                agents from `agent_pool`, grants each job the `datasources` it\n                needs, and on a validator's change request or an agent's\n                question answers, rewinds the DAG or rearranges it; every\n                category is optional; set `plan` to author the job DAG yourself;\n                fields: agent_pool [{agent_id, max_instances, categories,\n                runtime, addons}],\n                jobs {category: {min, max}}, datasources [{source_id,\n                operations, description}], plan [{id, category, agent_id,\n                prompt, depends_on, owns, datasources}], automation\n                ask|plan|auto|bypass, limits {max_total_jobs, max_retries,\n                max_rearrangements, max_replans, max_parallel}, repo {url,\n                base_branch, verify}, shared_volume, github_repositories, dispatcher_instructions,\n                output_key).\n                Example: [{\"id\": \"trigger\", \"type\": \"http\"}, {\"id\": \"classify\", \"type\": \"llm\", \"system_prompt\": \"...\", \"user_template\": \"...\", \"output_key\": \"verdict\"}]\n                Also available: storage (this workflow's own key/value state),\n                slack (post/reply/read/DM/delete via a messaging provider),\n                data (name data mid-workflow so a user can download it\n                afterwards; `selections` is a list of {name, from, format},\n                format jsonl|json|csv — it returns state unchanged).\n            use_storage: Turn on this workflow's private key/value storage. Off by\n                default, and a `storage` step in a workflow that has it off fails\n                loudly rather than quietly not persisting -- so set it while\n                creating, not afterwards.\n            use_meta_llm: Whether the workflow may use the meta-LLM. On by\n                default. Turn it off for a workflow that must stay fully\n                deterministic -- a scheduled watchdog whose verdict is computed\n                in `python` steps has no use for it.\n            fail_on_quota: What a run does when an agent's runtime (or the\n                meta-LLM's account) hits its usage limit or runs out of credits.\n                True (default): the run fails at once. False: the run waits in\n                that runtime's queue (status waiting_quota, nothing held in\n                memory) and is resumed first come first served when the quota\n                is back; without a known reset time it is tried every hour.\n            brain_access: Shared company memory (gbrain) ceiling for this\n                workflow's agent steps: \"none\" (default), \"read\" or \"write\".\n                Each agent step gets the lower of this and the agent's own\n                brain_access.\n            brain_write_prefixes: Extra gbrain slug prefixes this workflow's\n                agents may write under besides the carrier namespace, as a list\n                or comma-separated string (e.g. \"kb/initiatives/\"). Only\n                prefixes in the operator allowlist GBRAIN_WRITE_PREFIXES_ALLOWED\n                take effect; needs brain_access \"write\" (workflow and agent).\n            enabled: Pass False to create the workflow already disabled. A\n                workflow carrying a `cron` or `pubsub` trigger is eligible to fire\n                as soon as it is registered, so one that is not ready yet must be\n                created disabled rather than disabled in a second call.\n            on_finish_json: JSON array of clean-up steps that run once when a\n                run ends (completed, failed, cancelled or rejected), also when the\n                graph halted because a step failed. Types: github, sentry, slack,\n                http_call, pubsub_publish, python, storage. Each may carry `when`\n                (a condition over the final state plus run_status, run_error,\n                failed_step, run_id). Ids must differ from the step ids. Omit for none.\n\n\n        Canvas positions are computed from the graph -- a layered left-to-right\n        layout where a `parallel` sits centred against its branches and a `join`\n        against the branches arriving at it. Do not try to place nodes by hand;\n        there is no parameter for it, and step order in the array is not a layout\n        hint. Order the array for reading (trigger first, then the flow), and\n        write the wiring explicitly with `next` / `routes` / `targets` -- a step\n        that declares nothing falls through to the next array entry, and a graph\n        laid out from edges shows exactly what that produced.\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "title": "Workflow Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "title": "Description",
+      "type": "string"
+     },
+     "steps_json": {
+      "title": "Steps Json",
+      "type": "string"
+     },
+     "use_storage": {
+      "default": false,
+      "title": "Use Storage",
+      "type": "boolean"
+     },
+     "enabled": {
+      "default": true,
+      "title": "Enabled",
+      "type": "boolean"
+     },
+     "use_meta_llm": {
+      "default": true,
+      "title": "Use Meta Llm",
+      "type": "boolean"
+     },
+     "brain_access": {
+      "default": "none",
+      "title": "Brain Access",
+      "type": "string"
+     },
+     "brain_write_prefixes": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Brain Write Prefixes"
+     },
+     "fail_on_quota": {
+      "default": true,
+      "title": "Fail On Quota",
+      "type": "boolean"
+     },
+     "on_finish_json": {
+      "default": "",
+      "title": "On Finish Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "workflow_id",
+     "name",
+     "description",
+     "steps_json"
+    ],
+    "title": "create_workflowArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_workflowOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_workflow",
+   "permission": "write",
+   "description": "Update an existing workflow definition (name, description, steps, enabled).\n\n        Args:\n            workflow_id: The workflow ID to update.\n            name: New display name (omit to keep current).\n            description: New description (omit to keep current).\n            steps_json: JSON array replacing ALL steps (omit to keep current).\n                Same step schema as create_workflow, including\n                combined_datasource: use one combined_datasource step (ordered\n                data_source / python / nested parts, list params looped per\n                element) instead of chains of fetch/filter steps or copy-pasted\n                per-id \"slot\" steps.\n            enabled: False disables the workflow — every trigger and every manual\n                start is refused until it is set back to True. Omit to keep current.\n            use_storage: Turn this workflow's private key/value storage on or off.\n                Omit to keep current. A `storage` step in a workflow that has it\n                off fails loudly rather than quietly not persisting.\n            use_meta_llm: Turn the meta-LLM on or off. Omit to keep current.\n            fail_on_quota: True: a runtime out of quota fails the run. False:\n                the run waits in the runtime's queue until the quota is back.\n                Omit to keep current.\n            brain_access: Shared company memory ceiling (\"none\" | \"read\" |\n                \"write\") for the agent steps. Omit to keep current.\n            brain_write_prefixes: Extra gbrain slug prefixes this workflow's\n                agents may write under besides the carrier namespace, as a list\n                or comma-separated string (e.g. \"kb/initiatives/\"). Only\n                prefixes in the operator allowlist GBRAIN_WRITE_PREFIXES_ALLOWED\n                take effect; needs brain_access \"write\". Omit to keep current; [] or \"\" clears.\n            relayout: Recompute every canvas position from the graph. Off by\n                default, because a stored position may be where a person dragged\n                the node on the canvas and replacing their arrangement is not an\n                improvement -- new steps are placed automatically either way.\n                Pass True when the rewiring was large enough that the old\n                arrangement no longer describes the graph.\n            on_finish_json: JSON array of clean-up steps that run once when a\n                run ends (completed, failed, cancelled or rejected), also when the\n                graph halted because a step failed. Types: github, sentry, slack,\n                http_call, pubsub_publish, python, storage. Each may carry `when`\n                (a condition over the final state plus run_status, run_error,\n                failed_step, run_id). Ids must differ from the step ids. Replaces the stored\n                ones; omit to keep them, \"[]\" removes them.\n\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "title": "Workflow Id",
+      "type": "string"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "description": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Description"
+     },
+     "steps_json": {
+      "default": "",
+      "title": "Steps Json",
+      "type": "string"
+     },
+     "enabled": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Enabled"
+     },
+     "use_storage": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Use Storage"
+     },
+     "use_meta_llm": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Use Meta Llm"
+     },
+     "relayout": {
+      "default": false,
+      "title": "Relayout",
+      "type": "boolean"
+     },
+     "brain_access": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Brain Access"
+     },
+     "brain_write_prefixes": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Brain Write Prefixes"
+     },
+     "fail_on_quota": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Fail On Quota"
+     },
+     "on_finish_json": {
+      "default": "",
+      "title": "On Finish Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "workflow_id"
+    ],
+    "title": "update_workflowArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_workflowOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_workflow",
+   "permission": "delete",
+   "description": "Permanently delete a workflow definition.\n\n        Args:\n            workflow_id: The workflow ID to delete.\n        ",
+   "inputSchema": {
+    "properties": {
+     "workflow_id": {
+      "title": "Workflow Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "workflow_id"
+    ],
+    "title": "delete_workflowArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_workflowOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_agents",
+   "permission": "read",
+   "description": "List all available agent definitions.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_agentsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_agentsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_agent",
+   "permission": "read",
+   "description": "Get full agent definition by id or name.",
+   "inputSchema": {
+    "properties": {
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "agent_id"
+    ],
+    "title": "get_agentArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_agentOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_agent",
+   "permission": "write",
+   "description": "Create a new agent definition. agent_input_json is a JSON object of default input overrides.\n\n        protocol: \"http-poll\" (pi-cloud-agent /start + /poll, the default) or\n        \"acp\" (ACP over WebSocket through acp-web-proxy). acp_agent names the\n        agent in the proxy's config (e.g. pi, claude, codex); empty = proxy default.\n        brain_access: shared company memory (gbrain) clearance, \"none\" (default),\n        \"read\" or \"write\"; a workflow step gets the lower of this and the\n        workflow's brain_access.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); omit or 0 = no limit.\n        runner_id: with default_runtime \"runner\", the connected machine\n        (Runners panel, e.g. \"rnr-...\"); protocol becomes \"acp\" and acp_agent\n        must be one the runner offers.\n        pool_id: with default_runtime \"pool\", the runtime pool (list_runtime_pools)\n        whose members run this agent: each workflow run takes the next online\n        member and keeps it for all its steps. protocol becomes \"acp\"; the\n        member decides the machine and its ACP agent.\n        ",
+   "inputSchema": {
+    "properties": {
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     },
+     "default_runtime": {
+      "default": "local",
+      "title": "Default Runtime",
+      "type": "string"
+     },
+     "agent_input_json": {
+      "default": "{}",
+      "title": "Agent Input Json",
+      "type": "string"
+     },
+     "protocol": {
+      "default": "http-poll",
+      "title": "Protocol",
+      "type": "string"
+     },
+     "acp_agent": {
+      "default": null,
+      "title": "Acp Agent",
+      "type": "string"
+     },
+     "brain_access": {
+      "default": "none",
+      "title": "Brain Access",
+      "type": "string"
+     },
+     "max_concurrency": {
+      "default": null,
+      "title": "Max Concurrency",
+      "type": "integer"
+     },
+     "runner_id": {
+      "default": null,
+      "title": "Runner Id",
+      "type": "string"
+     },
+     "pool_id": {
+      "default": null,
+      "title": "Pool Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "agent_id",
+     "name"
+    ],
+    "title": "create_agentArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_agentOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_agent",
+   "permission": "write",
+   "description": "Update an existing agent definition. Only provided fields are changed; others preserved.\n\n        protocol: \"http-poll\" or \"acp\". acp_agent: the proxy's agent name for\n        ACP agents (pi, claude, codex); \"\" resets it to the proxy default.\n        addons_json: the agent's full addon list (replaces it; \"[]\" clears),\n        read the current one with get_agent first. Types: s3 {bucket, path --\n        \"{workflow_id}\" is the run id; the run's workspace archive lives at\n        <path>/workspace.tar.gz}, mcp {servers: {name: bool | access level\n        {preset, tools: [globs], permissions: {github_permission: read|write},\n        git_read}}}, tools {tools: {name: bool}}, datasource {source_id,\n        allowed_operations}.\n        brain_access: shared company memory clearance (\"none\" | \"read\" |\n        \"write\"); omit to keep current.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); 0 = no limit, omit\n        to keep current.\n        runner_id: the connected machine for default_runtime \"runner\"\n        (\"\" clears it); omit to keep current.\n        pool_id: the runtime pool for default_runtime \"pool\" (\"\" clears it);\n        omit to keep current.\n        ",
+   "inputSchema": {
+    "properties": {
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     },
+     "name": {
+      "default": null,
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "default": null,
+      "title": "Description",
+      "type": "string"
+     },
+     "default_runtime": {
+      "default": null,
+      "title": "Default Runtime",
+      "type": "string"
+     },
+     "agent_input_json": {
+      "default": null,
+      "title": "Agent Input Json",
+      "type": "string"
+     },
+     "protocol": {
+      "default": null,
+      "title": "Protocol",
+      "type": "string"
+     },
+     "acp_agent": {
+      "default": null,
+      "title": "Acp Agent",
+      "type": "string"
+     },
+     "addons_json": {
+      "default": null,
+      "title": "Addons Json",
+      "type": "string"
+     },
+     "brain_access": {
+      "default": null,
+      "title": "Brain Access",
+      "type": "string"
+     },
+     "max_concurrency": {
+      "default": null,
+      "title": "Max Concurrency",
+      "type": "integer"
+     },
+     "runner_id": {
+      "default": null,
+      "title": "Runner Id",
+      "type": "string"
+     },
+     "pool_id": {
+      "default": null,
+      "title": "Pool Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "agent_id"
+    ],
+    "title": "update_agentArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_agentOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_agent",
+   "permission": "delete",
+   "description": "Delete an agent definition by exact id.",
+   "inputSchema": {
+    "properties": {
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "agent_id"
+    ],
+    "title": "delete_agentArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_agentOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_agent_concurrency",
+   "permission": "read",
+   "description": "Who runs and who queues on each concurrency-limited agent runtime.\n\n        A runtime key is \"runner:<runner_id>:<acp_agent>\" (an agent on a\n        connected machine) or \"agent:<agent_id>\". Returns JSON: per key its\n        limit, holders and FIFO queue (runs of workflows you cannot see are\n        counted but hidden). key: only that runtime.\n        ",
+   "inputSchema": {
+    "properties": {
+     "key": {
+      "default": null,
+      "title": "Key",
+      "type": "string"
+     }
+    },
+    "title": "list_agent_concurrencyArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_agent_concurrencyOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_runner_concurrency",
+   "permission": "write",
+   "description": "Cap how many runs of one agent on a connected machine (runner) execute at once.\n\n        Applies across all workflows and users; more runs queue. agent: the\n        agent's name on the machine (e.g. claude, codex). max_concurrency: 0\n        removes the cap.\n        ",
+   "inputSchema": {
+    "properties": {
+     "runner_id": {
+      "title": "Runner Id",
+      "type": "string"
+     },
+     "agent": {
+      "title": "Agent",
+      "type": "string"
+     },
+     "max_concurrency": {
+      "title": "Max Concurrency",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "runner_id",
+     "agent",
+     "max_concurrency"
+    ],
+    "title": "update_runner_concurrencyArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_runner_concurrencyOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_runtime_pools",
+   "permission": "read",
+   "description": "List runtime pools you can see: members, how many are online now, and which runs hold which member.\n\n        A runtime pool is a set of runner agents (agents on connected\n        machines, private ones included) that pool agents (default_runtime\n        \"pool\") run on. Each workflow run takes the next online member (round\n        robin) and keeps it for all its steps; it moves on only when that\n        member goes offline.\n        ",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_runtime_poolsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_runtime_poolsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_runtime_pool",
+   "permission": "read",
+   "description": "One runtime pool: members, online status, quota limits and the runs holding each member.",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id"
+    ],
+    "title": "get_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_runtime_pool",
+   "permission": "write",
+   "description": "Create a runtime pool. visibility: private (default), team or public; team_id with\n        \"team\" (default: your team). Members are added by their owners with join_runtime_pool.",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     },
+     "visibility": {
+      "default": null,
+      "title": "Visibility",
+      "type": "string"
+     },
+     "team_id": {
+      "default": null,
+      "title": "Team Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id",
+     "name"
+    ],
+    "title": "create_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_runtime_pool",
+   "permission": "write",
+   "description": "Rename a runtime pool or change who can see it. Members change only through join/leave.",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     },
+     "name": {
+      "default": null,
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "default": null,
+      "title": "Description",
+      "type": "string"
+     },
+     "visibility": {
+      "default": null,
+      "title": "Visibility",
+      "type": "string"
+     },
+     "team_id": {
+      "default": null,
+      "title": "Team Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id"
+    ],
+    "title": "update_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_runtime_pool",
+   "permission": "delete",
+   "description": "Delete a runtime pool no agent uses any more.",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id"
+    ],
+    "title": "delete_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "join_runtime_pool",
+   "permission": "write",
+   "description": "Add YOUR OWN runner agent to a runtime pool.\n\n        Only the agent's owner may do this: workflows using the pool will run\n        on that agent's machine, with whatever it can reach. Private agents\n        may join; they stay private (nobody else can see or edit them).\n        ",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     },
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id",
+     "agent_id"
+    ],
+    "title": "join_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "join_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "leave_runtime_pool",
+   "permission": "write",
+   "description": "Take an agent out of a runtime pool (its owner, whoever may edit the pool, or the pool team's admins).",
+   "inputSchema": {
+    "properties": {
+     "pool_id": {
+      "title": "Pool Id",
+      "type": "string"
+     },
+     "agent_id": {
+      "title": "Agent Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "pool_id",
+     "agent_id"
+    ],
+    "title": "leave_runtime_poolArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "leave_runtime_poolOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_datasources",
+   "permission": "read",
+   "description": "List all registered data sources with their operations.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_datasourcesArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_datasourcesOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_datasource",
+   "permission": "read",
+   "description": "Read one data source in full: auth type and every operation's shape.\n\n        Read this before calling update_datasource: that tool replaces the whole\n        operation list, so without the current definition an update silently\n        drops the operations it does not mention. Secrets are never returned.\n\n        Args:\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id"
+    ],
+    "title": "get_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_datasource",
+   "permission": "admin",
+   "description": "Create a data source definition and publish its MCP tools.\n\n        Args:\n            source_id: Unique kebab-case identifier (e.g. \"github-api\").\n            name: Human-readable display name.\n            base_url: Base URL of the API (GraphQL sources POST to it directly).\n            operations_json: JSON array of operation objects. Each needs \"name\" plus\n                \"path\" (http) or \"query\" (graphql), and optionally \"method\",\n                \"params\" ([{name, type, required, description}]), \"mapping\"\n                (JMESPath), \"paginate\", \"response_schema\". Templates may use\n                {params.x} and {other_operation.field.path}.\n            description: What this data source provides.\n            kind: \"http\" or \"graphql\".\n            auth_json: Optional JSON auth block carrying the secret value itself,\n                e.g. {\"type\": \"bearer\", \"token\": \"<token>\"},\n                {\"type\": \"basic\", \"username\": \"...\", \"password\": \"...\"} or\n                {\"type\": \"header\", \"header_name\": \"X-Api-Key\", \"value\": \"...\"} or\n                {\"type\": \"query\", \"param_name\": \"key\", \"value\": \"...\"} for an\n                API that takes its key only in the query string (Google\n                Static Maps: ?key=); the value is redacted from logged and\n                raised URLs.\n                {\"type\": \"google\", \"scopes\": [...]} carries no secret — the\n                backend impersonates its configured Google service account.\n                Better than pasting a secret: replace the secret field with\n                \"from_config\" naming a backend credential env var, e.g.\n                {\"type\": \"basic\", \"username\": \"svc@example.com\",\n                 \"from_config\": \"JIRA_API_TOKEN\"} — the backend substitutes the\n                value, so the secret never passes through this call.\n                With DATASOURCE_SECRET_STORAGE=protected, \"secret_ref\" names a\n                Secret Manager secret instead (\"<secret>[#prop][@version]\"),\n                e.g. {\"type\": \"query\", \"param_name\": \"key\",\n                 \"secret_ref\": \"my-maps-api-key\"}; either reference must be\n                bound to the base_url host in SECRET_HOST_BINDINGS.\n                A non-JSON response (image/png, application/pdf, ...) is\n                returned as one record {\"__binary__\": true, \"content_type\",\n                \"bytes\", \"sha256\", \"data_base64\"}; an agent calling the tool\n                gets an image as image content.\n                For Google Sheets use create_google_sheets_datasource instead,\n                which brings the operations with it.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "base_url": {
+      "title": "Base Url",
+      "type": "string"
+     },
+     "operations_json": {
+      "title": "Operations Json",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     },
+     "kind": {
+      "default": "http",
+      "title": "Kind",
+      "type": "string"
+     },
+     "auth_json": {
+      "default": "",
+      "title": "Auth Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id",
+     "name",
+     "base_url",
+     "operations_json"
+    ],
+    "title": "create_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_datasource",
+   "permission": "admin",
+   "description": "Update a data source definition. Only provided fields change.\n\n        Args:\n            source_id: The data source id or name.\n            name: New display name (omit to keep current).\n            description: New description (omit to keep current).\n            base_url: New base URL (omit to keep current).\n            operations_json: JSON array replacing ALL operations (omit to keep current).\n            auth_json: JSON auth block replacing the current one (omit to keep\n                current). Same shape as create_datasource's, \"from_config\"\n                included — that is how a credential is rotated without the new\n                value passing through this call.\n            pubsub_json: For kind=\"pubsub\" sources — JSON object\n                {topic, subscription, project_id, event_schema} replacing the\n                current Pub/Sub block (omit to keep current).\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "description": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Description"
+     },
+     "base_url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Base Url"
+     },
+     "operations_json": {
+      "default": "",
+      "title": "Operations Json",
+      "type": "string"
+     },
+     "auth_json": {
+      "default": "",
+      "title": "Auth Json",
+      "type": "string"
+     },
+     "pubsub_json": {
+      "default": "",
+      "title": "Pubsub Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id"
+    ],
+    "title": "update_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_datasource",
+   "permission": "delete",
+   "description": "Permanently delete a data source definition and unpublish its tools.\n\n        Args:\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id"
+    ],
+    "title": "delete_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "import_datasource_schema",
+   "permission": "write",
+   "description": "List the operations an API specification defines. Stores nothing.\n\n        Use this before creating a data source for an API that publishes a\n        specification — it is the only way to get exact paths, params and\n        response schemas without guessing.\n\n        Args:\n            schema_url: URL of an OpenAPI/Swagger document (JSON or YAML), a\n                GraphQL introspection result, GraphQL SDL — or, with\n                kind=\"graphql\", the GraphQL endpoint itself (it is introspected).\n            kind: \"http\" or \"graphql\".\n            auth_json: Optional auth block if the schema URL needs credentials,\n                same shape as create_datasource's auth_json.\n\n        Returns:\n            The declared base URL plus one line per operation. Pass the names you\n            want to create_datasource_from_schema or\n            add_datasource_operations_from_schema — the parsed operations are\n            copied as-is, so never re-type them yourself.\n        ",
+   "inputSchema": {
+    "properties": {
+     "schema_url": {
+      "title": "Schema Url",
+      "type": "string"
+     },
+     "kind": {
+      "default": "http",
+      "title": "Kind",
+      "type": "string"
+     },
+     "auth_json": {
+      "default": "",
+      "title": "Auth Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "schema_url"
+    ],
+    "title": "import_datasource_schemaArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "import_datasource_schemaOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_scripts",
+   "permission": "read",
+   "description": "List the Python scripts in the library that `python` steps reference.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_scriptsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_scriptsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_script",
+   "permission": "read",
+   "description": "Read one script from the library.\n\n        Args:\n            script_id: The script id or name.\n            include_code: False for metadata only, when the body is long.\n        ",
+   "inputSchema": {
+    "properties": {
+     "script_id": {
+      "title": "Script Id",
+      "type": "string"
+     },
+     "include_code": {
+      "default": true,
+      "title": "Include Code",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "script_id"
+    ],
+    "title": "get_scriptArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_scriptOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_script",
+   "permission": "write",
+   "description": "Add a Python script to the library for `python` steps to reference.\n\n        Args:\n            script_id: Unique kebab-case identifier (e.g. \"deadline-compute\").\n            name: Human-readable display name, unique in the library.\n            code: The script body. Runs with a `state` dict in scope and must set\n                `output`. It cannot import project modules, so it must be\n                self-contained; only the sandbox's allowed stdlib is available.\n            description: What the script does.\n        ",
+   "inputSchema": {
+    "properties": {
+     "script_id": {
+      "title": "Script Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "code": {
+      "title": "Code",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     }
+    },
+    "required": [
+     "script_id",
+     "name",
+     "code"
+    ],
+    "title": "create_scriptArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_scriptOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_script",
+   "permission": "write",
+   "description": "Change a library script; omitted fields keep their stored value.\n\n        Args:\n            script_id: The script id or name.\n            name: New display name (omit to keep current).\n            code: New body (omit to keep current).\n            description: New description (omit to keep current).\n        ",
+   "inputSchema": {
+    "properties": {
+     "script_id": {
+      "title": "Script Id",
+      "type": "string"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "code": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Code"
+     },
+     "description": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Description"
+     }
+    },
+    "required": [
+     "script_id"
+    ],
+    "title": "update_scriptArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_scriptOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_script",
+   "permission": "delete",
+   "description": "Remove a script from the library.\n\n        Refused while a workflow step still references it.\n\n        Args:\n            script_id: The script id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "script_id": {
+      "title": "Script Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "script_id"
+    ],
+    "title": "delete_scriptArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_scriptOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_pubsub_datasource",
+   "permission": "write",
+   "description": "Deprecated — use create_event. Registers the topic as an event.\n\n        Args:\n            source_id: Unique kebab-case identifier (e.g. \"orders-events\").\n            name: Human-readable display name.\n            topic: Topic short name (\"orders\") or full path\n                (\"projects/<project>/topics/orders\").\n            event_schema_json: Optional JSON object describing the message payload —\n                same shape as an operation response_schema ({\"type\": \"object\",\n                \"required\": [...], \"properties\": {...}}). Events that do not\n                match it never start a run.\n            subscription: Existing subscription to pull from. Leave empty to have\n                one created on first use and saved back onto this event.\n            project_id: Project override; empty uses the backend's PUBSUB_PROJECT_ID.\n            description: What this topic carries.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "topic": {
+      "title": "Topic",
+      "type": "string"
+     },
+     "event_schema_json": {
+      "default": "",
+      "title": "Event Schema Json",
+      "type": "string"
+     },
+     "subscription": {
+      "default": "",
+      "title": "Subscription",
+      "type": "string"
+     },
+     "project_id": {
+      "default": "",
+      "title": "Project Id",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id",
+     "name",
+     "topic"
+    ],
+    "title": "create_pubsub_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_pubsub_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_pubsub_subscriptions",
+   "permission": "read",
+   "description": "List which workflow steps are subscribed to Pub/Sub, and to what.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_pubsub_subscriptionsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_pubsub_subscriptionsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "resolve_google_file",
+   "permission": "read",
+   "description": "Check whether the backend can reach a Google Drive document.\n\n        Call this before creating or using a Google Sheets data source: access\n        is granted per document by sharing it with the backend's service\n        account, so a URL a person can open is not necessarily one the backend\n        can read. Reports the file id, name, type and whether writes will work,\n        or which address the document has to be shared with.\n\n        Args:\n            ref: The document's URL as copied from the browser, or its bare\n                file id.\n        ",
+   "inputSchema": {
+    "properties": {
+     "ref": {
+      "title": "Ref",
+      "type": "string"
+     }
+    },
+    "required": [
+     "ref"
+    ],
+    "title": "resolve_google_fileArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "resolve_google_fileOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_google_sheets_datasource",
+   "permission": "write",
+   "description": "Create the Google Sheets data source with its Sheets v4 operations.\n\n        Reads (get_metadata, get_values, batch_get_values) plus writes\n        (update_values, batch_update_values, append_values). The writes are\n        gated behind approval, and values are written as RAW text rather than\n        formulas. Every spreadsheet must be shared with the backend's service\n        account first — check with resolve_google_file.\n\n        Args:\n            source_id: Identifier to store it under (default \"google-sheets\").\n            name: Display name.\n            description: What this source is for; empty uses a default that\n                names the address spreadsheets must be shared with.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     },
+     "name": {
+      "default": "Google Sheets",
+      "title": "Name",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     }
+    },
+    "title": "create_google_sheets_datasourceArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_google_sheets_datasourceOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "probe_google_sheet",
+   "permission": "read",
+   "description": "Read a spreadsheet's tabs, header row, sample rows and fingerprint.\n\n        Call this before authoring a binding, and use its output verbatim: a\n        binding may only name columns that appear in the headers it returns,\n        and the fingerprint it reports has to be stored with the binding so a\n        later change to the header row is detected instead of silently writing\n        to the wrong column.\n\n        Args:\n            file_id: Spreadsheet file id (resolve_google_file returns it).\n            sheet: Tab title; empty means the first tab.\n            header_row: 1-based row the column names are on (default 1).\n            source_id: The Google Sheets data source to probe through.\n        ",
+   "inputSchema": {
+    "properties": {
+     "file_id": {
+      "title": "File Id",
+      "type": "string"
+     },
+     "sheet": {
+      "default": "",
+      "title": "Sheet",
+      "type": "string"
+     },
+     "header_row": {
+      "default": 1,
+      "title": "Header Row",
+      "type": "integer"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "file_id"
+    ],
+    "title": "probe_google_sheetArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "probe_google_sheetOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_sheet_bindings",
+   "permission": "read",
+   "description": "List the declarative sheet bindings on a data source.\n\n        Each binding compiles into an operation of the same name, so anything\n        listed here is callable as `operation: <binding name>` from a workflow\n        `data_source` step or as its own MCP tool.\n\n        Args:\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "title": "list_sheet_bindingsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_sheet_bindingsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_sheet_binding",
+   "permission": "read",
+   "description": "Read one binding back as the JSON save_sheet_binding accepts.\n\n        Args:\n            name: The binding name.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "get_sheet_bindingArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_sheet_bindingOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "save_sheet_binding",
+   "permission": "write",
+   "description": "Create or replace a declarative Google Sheets binding.\n\n        A binding says what to read or write and where, as data — no code and\n        no prose. Saving one compiles it into an operation of the same name on\n        the same data source, which is what makes it callable from a workflow\n        step, /try-operation and the datasources MCP tools.\n\n        Probe the sheet first (probe_google_sheet): every column name here must\n        appear in that sheet's header row, and `schema.fingerprint` must be the\n        one the probe reported, or the binding is refused.\n\n        Shape (read):\n          {\"version\": 1, \"name\": \"read_open_projects\",\n           \"document\": {\"provider\": \"google_sheets\", \"file_id\": \"...\",\n                        \"name\": \"...\", \"sheet\": \"Projects\", \"sheet_id\": 123},\n           \"schema\": {\"header_row\": 1, \"headers\": [\"project_id\", \"status\"],\n                      \"fingerprint\": \"sha256:...\"},\n           \"operation\": \"read\",\n           \"read\": {\"mode\": \"rows\", \"columns\": [\"project_id\", \"status\"],\n                    \"filter\": {\"op\": \"and\", \"clauses\": [\n                        {\"column\": \"status\", \"op\": \"eq\",\n                         \"value\": {\"literal\": \"open\"}}]},\n                    \"limit\": 200},\n           \"output\": {\"key\": \"projects\"}}\n\n        Shape (write):\n          {..., \"operation\": \"write\",\n           \"write\": {\"mode\": \"update_by_key\", \"key_column\": \"project_id\",\n                     \"key_value\": {\"from\": \"state.project.id\"},\n                     \"on_missing\": \"error\", \"value_input_option\": \"RAW\",\n                     \"blank_policy\": \"skip\",\n                     \"columns\": {\"status\": {\"from\": \"state.classification\"},\n                                 \"notes\": {\"literal\": \"Reviewed\"}}}}\n\n        Read modes: rows (columns required, optional filter, optional limit),\n        row_by_key (key_column + key_value + columns, on_missing null|error),\n        cells (range as {\"a1\": \"Projects!D7\"} or {\"named_range\": \"total\"}).\n        Write modes: update_by_key (on_missing error|append|skip), append_row,\n        set_cells. Filter operators: eq ne lt lte gt gte in contains.\n\n        Two rules worth stating plainly:\n        - write.columns is a map, and a column left out of it is NEVER\n          touched. That is what makes a write safe next to a human editor.\n          Do not list a column just to keep its current value.\n        - value_input_option defaults to RAW, which stores every value as\n          inert text. USER_ENTERED makes a value beginning with \"=\" a live\n          formula; values from workflow state are not trusted text, so a\n          leading =, +, - or @ is prefixed with an apostrophe unless the\n          binding also sets \"allow_formulas\": true.\n\n        Every {\"from\": \"state.<path>\"} becomes a declared param of the\n        compiled operation, named after the path, which the caller supplies.\n\n        Args:\n            binding_json: The binding as a JSON object (shapes above).\n            source_id: The Google Sheets data source to save it on.\n        ",
+   "inputSchema": {
+    "properties": {
+     "binding_json": {
+      "title": "Binding Json",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "binding_json"
+    ],
+    "title": "save_sheet_bindingArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "save_sheet_bindingOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_sheet_binding",
+   "permission": "delete",
+   "description": "Delete a sheet binding and the operation it compiled to.\n\n        Args:\n            name: The binding name.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "delete_sheet_bindingArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_sheet_bindingOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "preview_sheet_binding",
+   "permission": "read",
+   "description": "Dry-run a binding against sample state; nothing is written.\n\n        For a write this reads the sheet, resolves the target row, checks the\n        header fingerprint and composes the write, then reports each cell with\n        its before and after value. Use it to confirm a binding lands on the\n        cells you intended before a workflow calls it for real.\n\n        Args:\n            name: The binding name.\n            state_json: JSON object standing in for workflow state, e.g.\n                {\"project\": {\"id\": \"P-1\"}} for a binding referencing\n                state.project.id.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "state_json": {
+      "default": "",
+      "title": "State Json",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "preview_sheet_bindingArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "preview_sheet_bindingOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "compile_sheet_binding_code",
+   "permission": "write",
+   "description": "Generate the computation of a binding a declarative form cannot express.\n\n        Tier 1 (save_sheet_binding) covers reading rows, reading a row by key and\n        setting named columns. It cannot express computation across rows --\n        grouping, aggregation, arithmetic. This generates just that part: a small\n        Python function turning the sheet's records into values, while the binding\n        keeps declaring the document, the tab, the key column and the columns that\n        may be written. Generated code produces values, never addresses, and cannot\n        touch a column the binding does not list.\n\n        Save the binding first with save_sheet_binding, including the column map a\n        write may set; this fills in its computation.\n\n        Three outcomes: clarifying questions (nothing stored -- answer them and call\n        again with answers_json), a successful compile (code stored switched OFF;\n        read it with get_sheet_binding_code, then activate it), or failure after\n        several attempts with the checker's own rejection.\n\n        Requires admin permission: it stores code this backend later executes.\n\n        Args:\n            name: Binding to generate the computation for.\n            instruction: What to compute, in plain language. Omit to re-use the\n                instruction stored on the binding, which is what a recompile means.\n            answers_json: JSON object of {\"<question>\": \"<answer>\"} answering a\n                previous call's questions.\n            force: Re-run the model even when nothing about the request changed.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "instruction": {
+      "default": "",
+      "title": "Instruction",
+      "type": "string"
+     },
+     "answers_json": {
+      "default": "",
+      "title": "Answers Json",
+      "type": "string"
+     },
+     "force": {
+      "default": false,
+      "title": "Force",
+      "type": "boolean"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "compile_sheet_binding_codeArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "compile_sheet_binding_codeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_sheet_binding_code",
+   "permission": "read",
+   "description": "Read a binding's generated code, with its verification state.\n\n        Use this before activating a binding, and whenever one behaves oddly: it\n        reports the code, the model and instruction it came from, whether it is\n        activated or stale, whether a person has edited it, and when its frozen\n        test last reproduced.\n\n        Args:\n            name: Binding to read the code of.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "get_sheet_binding_codeArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_sheet_binding_codeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "edit_sheet_binding_code",
+   "permission": "write",
+   "description": "Replace a binding's generated code with a hand-written version.\n\n        Held to exactly the checks the generated version was: the same allow-list on\n        what the code may contain, the same sandbox, the same run-it-twice\n        determinism check, and the same rule that a write may only produce values\n        for the columns the binding lists.\n\n        This permanently stops regeneration for this binding -- a later compile\n        refuses rather than overwriting the edit -- and switches the binding off\n        again, because this is new code and the previous approval was of the\n        previous code.\n\n        Requires admin permission: it stores code this backend later executes.\n\n        Args:\n            name: Binding whose code to replace.\n            code: Full replacement source, defining transform(records, params).\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "code": {
+      "title": "Code",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "code"
+    ],
+    "title": "edit_sheet_binding_codeArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "edit_sheet_binding_codeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "activate_sheet_binding_code",
+   "permission": "write",
+   "description": "Switch a compiled transform on, re-proving it against its frozen test.\n\n        Compiling and activating are separate events on purpose: the first says the\n        code passed its checks, the second says somebody read the code and its\n        output and accepted it. Read get_sheet_binding_code first.\n\n        Requires admin permission: it puts generated code into service.\n\n        Args:\n            name: Binding to activate.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "activate_sheet_binding_codeArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "activate_sheet_binding_codeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "retest_sheet_binding_code",
+   "permission": "write",
+   "description": "Re-run a binding's frozen test and re-check the sheet's header row.\n\n        Two independent questions: does the code still compute the answer it was\n        approved for, and does the sheet still have the header row it was written\n        against. Either failing marks the binding stale and switches it off, which\n        is a change to it -- hence a write, not a read.\n\n        Args:\n            name: Binding to re-test.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "retest_sheet_binding_codeArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "retest_sheet_binding_codeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "mark_sheet_binding_stale",
+   "permission": "write",
+   "description": "Switch a binding's generated code off until somebody re-confirms it.\n\n        Use this the moment a generated binding looks wrong. It stops running\n        immediately; re-testing and activating it again are what bring it back. No\n        admin permission is needed -- stopping something suspicious should never be\n        the privileged direction.\n\n        Args:\n            name: Binding to mark stale.\n            reason: Why, recorded on the binding and shown in the editor.\n            source_id: The data source id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+     },
+     "source_id": {
+      "default": "google-sheets",
+      "title": "Source Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "mark_sheet_binding_staleArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "mark_sheet_binding_staleOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_events",
+   "permission": "read",
+   "description": "List the events (Pub/Sub topics) workflows can be triggered by.",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_eventsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_eventsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_event",
+   "permission": "read",
+   "description": "Read one event in full, including its payload schema.\n\n        list_events omits the schema, so this is the only way to see what an\n        event validates incoming messages against — and a message that fails\n        that schema never starts a run.\n\n        Args:\n            event_id: The event id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "event_id": {
+      "title": "Event Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "event_id"
+    ],
+    "title": "get_eventArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_eventOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_event",
+   "permission": "write",
+   "description": "Register a Pub/Sub topic as a reusable event for triggers.\n\n        A `pubsub` trigger step can then say `event: <event_id>` instead of\n        repeating the topic, event schema and subscription in every workflow.\n\n        Args:\n            event_id: Unique kebab-case identifier (e.g. \"orders-events\").\n            name: Human-readable display name. Refused when another event\n                already uses it — rename, or update that event instead.\n            topic: Topic short name (\"orders\") or full path\n                (\"projects/<project>/topics/orders\").\n            event_schema_json: Optional JSON object describing the message payload —\n                same shape as an operation response_schema ({\"type\": \"object\",\n                \"required\": [...], \"properties\": {...}}). Events that do not\n                match it never start a run.\n            subscription: Existing subscription to pull from. Leave empty to have\n                one created on first use and saved back onto this event.\n            project_id: Project override; empty uses the backend's PUBSUB_PROJECT_ID.\n            description: What this topic carries.\n        ",
+   "inputSchema": {
+    "properties": {
+     "event_id": {
+      "title": "Event Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "topic": {
+      "title": "Topic",
+      "type": "string"
+     },
+     "event_schema_json": {
+      "default": "",
+      "title": "Event Schema Json",
+      "type": "string"
+     },
+     "subscription": {
+      "default": "",
+      "title": "Subscription",
+      "type": "string"
+     },
+     "project_id": {
+      "default": "",
+      "title": "Project Id",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     }
+    },
+    "required": [
+     "event_id",
+     "name",
+     "topic"
+    ],
+    "title": "create_eventArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_eventOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_event",
+   "permission": "write",
+   "description": "Change an existing event; omitted fields keep their stored value.\n\n        Args:\n            event_id: The event id or name.\n            name: New display name (omit to keep current).\n            description: New description (omit to keep current).\n            topic: New topic (omit to keep current).\n            subscription: New subscription to pull from (omit to keep current).\n            project_id: New project override (omit to keep current).\n            event_schema_json: JSON object replacing the event schema (omit to\n                keep current).\n        ",
+   "inputSchema": {
+    "properties": {
+     "event_id": {
+      "title": "Event Id",
+      "type": "string"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "description": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Description"
+     },
+     "topic": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Topic"
+     },
+     "subscription": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Subscription"
+     },
+     "project_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Project Id"
+     },
+     "event_schema_json": {
+      "default": "",
+      "title": "Event Schema Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "event_id"
+    ],
+    "title": "update_eventArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_eventOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_event",
+   "permission": "delete",
+   "description": "Permanently delete an event.\n\n        Workflow steps still pointing at it stop resolving, so check\n        list_workflows first.\n\n        Args:\n            event_id: The event id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "event_id": {
+      "title": "Event Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "event_id"
+    ],
+    "title": "delete_eventArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_eventOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_datasource_from_schema",
+   "permission": "admin",
+   "description": "Create a data source from a specification, keeping only the named operations.\n\n        Args:\n            source_id: Unique kebab-case identifier (e.g. \"github-api\").\n            name: Human-readable display name.\n            schema_url: Same as import_datasource_schema.\n            operation_names: Comma-separated operation names from\n                import_datasource_schema's output.\n            base_url: Base URL for the calls; defaults to the one the\n                specification declares.\n            description: What this data source provides.\n            kind: \"http\" or \"graphql\".\n            auth_json: Auth block for the API calls (also used to fetch the schema).\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     },
+     "name": {
+      "title": "Name",
+      "type": "string"
+     },
+     "schema_url": {
+      "title": "Schema Url",
+      "type": "string"
+     },
+     "operation_names": {
+      "title": "Operation Names",
+      "type": "string"
+     },
+     "base_url": {
+      "default": "",
+      "title": "Base Url",
+      "type": "string"
+     },
+     "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+     },
+     "kind": {
+      "default": "http",
+      "title": "Kind",
+      "type": "string"
+     },
+     "auth_json": {
+      "default": "",
+      "title": "Auth Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id",
+     "name",
+     "schema_url",
+     "operation_names"
+    ],
+    "title": "create_datasource_from_schemaArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_datasource_from_schemaOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "add_datasource_operations_from_schema",
+   "permission": "admin",
+   "description": "Add operations from a specification to an existing data source.\n\n        Existing operations are kept; a name that already exists is skipped\n        rather than overwritten.\n\n        Args:\n            source_id: The data source id or name.\n            schema_url: Same as import_datasource_schema.\n            operation_names: Comma-separated operation names to add.\n            kind: \"http\" or \"graphql\".\n            auth_json: Optional auth block if the schema URL needs credentials.\n        ",
+   "inputSchema": {
+    "properties": {
+     "source_id": {
+      "title": "Source Id",
+      "type": "string"
+     },
+     "schema_url": {
+      "title": "Schema Url",
+      "type": "string"
+     },
+     "operation_names": {
+      "title": "Operation Names",
+      "type": "string"
+     },
+     "kind": {
+      "default": "http",
+      "title": "Kind",
+      "type": "string"
+     },
+     "auth_json": {
+      "default": "",
+      "title": "Auth Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id",
+     "schema_url",
+     "operation_names"
+    ],
+    "title": "add_datasource_operations_from_schemaArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "add_datasource_operations_from_schemaOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "terminate_run",
+   "permission": "write",
+   "description": "Stop a running run immediately and mark it as FAILED.\n\n        Irreversible: any agent container attached to the run is killed and\n        the run is recorded with error \"Terminated by user\". Only runs that\n        are currently running or waiting on an agent can be terminated; use\n        retry_run afterwards if the work should continue.\n\n        Args:\n            run_id: The run ID to terminate.\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "terminate_runArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "terminate_runOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "retry_run",
+   "permission": "write",
+   "description": "Retry a FAILED run from its last completed step.\n\n        Already-finished steps are kept and skipped; the failed step and\n        every step after it are reset to pending and executed again. Returns\n        as soon as the retry is scheduled — poll get_run for progress.\n\n        Args:\n            run_id: The run ID to retry. The run must be in status failed.\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "retry_runArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "retry_runOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "restart_from_step",
+   "permission": "write",
+   "description": "Re-run a run from a specific step, discarding that step's results.\n\n        Irreversible: the outputs and statuses of *step_id* and of every\n        later step are deleted before execution restarts. Steps before it are\n        preserved. Cannot be used on a currently running, cancelled or\n        rejected run. Returns as soon as the restart is scheduled.\n\n        Args:\n            run_id: The run ID to restart.\n            step_id: The step to restart from (see get_run for step IDs).\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "step_id": {
+      "title": "Step Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id",
+     "step_id"
+    ],
+    "title": "restart_from_stepArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "restart_from_stepOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "approve_run",
+   "permission": "write",
+   "description": "Approve a run that is paused at a human-approval step.\n\n        The decision is final and the run continues immediately. It is recorded\n        in the run's approval history as approver_source=\"mcp\", approver\n        \"management-mcp\" — this endpoint carries no per-user identity.\n\n        Args:\n            run_id: The run ID. The run must be waiting for approval.\n            corrections_json: Optional JSON object of state corrections to apply\n                along with the approval (omit for a plain approval).\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "corrections_json": {
+      "default": "",
+      "title": "Corrections Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "approve_runArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "approve_runOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "reject_run",
+   "permission": "write",
+   "description": "Reject a run that is paused at a human-approval step.\n\n        The decision is final: the run does not continue past the gate and ends\n        up rejected (or takes the gate's rejection route). Recorded in the run's\n        approval history as approver_source=\"mcp\", approver \"management-mcp\".\n\n        Args:\n            run_id: The run ID. The run must be waiting for approval.\n            reason: Optional explanation stored with the rejection.\n        ",
+   "inputSchema": {
+    "properties": {
+     "run_id": {
+      "title": "Run Id",
+      "type": "string"
+     },
+     "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+     }
+    },
+    "required": [
+     "run_id"
+    ],
+    "title": "reject_runArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "reject_runOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "post_message",
+   "permission": "write",
+   "description": "Post a message to a chat channel.\n\n        Call read_messages first when you need the channel's recent context.\n        The provider's credential comes from this deployment's settings, so\n        there is no token to pass and none is accepted.\n\n        Args:\n            channel: Channel id to post into (e.g. a Slack channel id).\n            text: Message body. The slack provider renders Slack mrkdwn.\n            thread_id: Post as a reply inside this thread instead of as a new\n                top-level message.\n            provider: Messaging provider name (default \"slack\").\n        ",
+   "inputSchema": {
+    "properties": {
+     "channel": {
+      "title": "Channel",
+      "type": "string"
+     },
+     "text": {
+      "title": "Text",
+      "type": "string"
+     },
+     "thread_id": {
+      "default": "",
+      "title": "Thread Id",
+      "type": "string"
+     },
+     "provider": {
+      "default": "slack",
+      "title": "Provider",
+      "type": "string"
+     }
+    },
+    "required": [
+     "channel",
+     "text"
+    ],
+    "title": "post_messageArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "post_messageOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "read_messages",
+   "permission": "read",
+   "description": "Read a chat channel's recent messages, newest first.\n\n        Args:\n            channel: Channel id to read.\n            limit: Maximum number of messages to return (default 20).\n            oldest: Only messages at or after this provider timestamp.\n            provider: Messaging provider name (default \"slack\").\n        ",
+   "inputSchema": {
+    "properties": {
+     "channel": {
+      "title": "Channel",
+      "type": "string"
+     },
+     "limit": {
+      "default": 20,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "oldest": {
+      "default": "",
+      "title": "Oldest",
+      "type": "string"
+     },
+     "provider": {
+      "default": "slack",
+      "title": "Provider",
+      "type": "string"
+     }
+    },
+    "required": [
+     "channel"
+    ],
+    "title": "read_messagesArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "read_messagesOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "read_thread",
+   "permission": "read",
+   "description": "Read every message in one chat thread, the root message first.\n\n        Use this before replying to check whether the reply is already there,\n        so a re-run does not post it twice.\n\n        Args:\n            channel: Channel id the thread lives in.\n            thread_id: Id of the thread's root message.\n            provider: Messaging provider name (default \"slack\").\n        ",
+   "inputSchema": {
+    "properties": {
+     "channel": {
+      "title": "Channel",
+      "type": "string"
+     },
+     "thread_id": {
+      "title": "Thread Id",
+      "type": "string"
+     },
+     "provider": {
+      "default": "slack",
+      "title": "Provider",
+      "type": "string"
+     }
+    },
+    "required": [
+     "channel",
+     "thread_id"
+    ],
+    "title": "read_threadArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "read_threadOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "send_direct_message",
+   "permission": "write",
+   "description": "Send a direct message to one user.\n\n        Opens (or reuses) the DM channel and posts there, so nothing reaches a\n        shared channel. This is the path for an alert that must not be\n        broadcast — a false all-clear in a shared channel is worse than a DM\n        nobody expected.\n\n        Args:\n            user_id: The provider's user id to send the DM to.\n            text: Message body.\n            provider: Messaging provider name (default \"slack\").\n        ",
+   "inputSchema": {
+    "properties": {
+     "user_id": {
+      "title": "User Id",
+      "type": "string"
+     },
+     "text": {
+      "title": "Text",
+      "type": "string"
+     },
+     "provider": {
+      "default": "slack",
+      "title": "Provider",
+      "type": "string"
+     }
+    },
+    "required": [
+     "user_id",
+     "text"
+    ],
+    "title": "send_direct_messageArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "send_direct_messageOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_message",
+   "permission": "delete",
+   "description": "Permanently delete a message this platform posted.\n\n        Irreversible, and only works for messages the platform's own bot\n        created.\n\n        Args:\n            channel: Channel id the message is in.\n            message_id: Id of the message to delete.\n            provider: Messaging provider name (default \"slack\").\n        ",
+   "inputSchema": {
+    "properties": {
+     "channel": {
+      "title": "Channel",
+      "type": "string"
+     },
+     "message_id": {
+      "title": "Message Id",
+      "type": "string"
+     },
+     "provider": {
+      "default": "slack",
+      "title": "Provider",
+      "type": "string"
+     }
+    },
+    "required": [
+     "channel",
+     "message_id"
+    ],
+    "title": "delete_messageArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_messageOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_runner_versions",
+   "permission": "read",
+   "description": "acp-web-proxy versions of the connected machines (runners).\n\n        Returns JSON: the default release, the release watcher (auto_update:\n        enabled, last_check with its result: applied, current, soaking,\n        skipped, no_release or error), and per runner its auto_update flag,\n        its version and\n        commit, its target release (its own or the default), whether it is up\n        to date, what the machine allows (updates.mode carrier|off, source,\n        supervised) and the state of the last update (requested, accepted,\n        waiting, installing, restarting, done, failed, refused, unsupported).\n        ",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_runner_versionsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_runner_versionsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "set_runner_proxy_version",
+   "permission": "write",
+   "description": "Set the acp-web-proxy release runners should run; connected ones are asked to update at once.\n\n        ref: a release tag (vX.Y.Z; branches are refused). sha: the commit\n        the tag names (looked up on GitHub when empty). runner_id: only that\n        runner (its owner or an admin); empty: the default for every runner\n        without its own target (admin). clear=true removes the target. Each\n        machine still decides: it updates only if its own config allows it,\n        waits until its agents are idle, and rolls back if the new version\n        does not connect. Follow progress with list_runner_versions.\n        ",
+   "inputSchema": {
+    "properties": {
+     "ref": {
+      "default": "",
+      "title": "Ref",
+      "type": "string"
+     },
+     "sha": {
+      "default": "",
+      "title": "Sha",
+      "type": "string"
+     },
+     "runner_id": {
+      "default": "",
+      "title": "Runner Id",
+      "type": "string"
+     },
+     "clear": {
+      "default": false,
+      "title": "Clear",
+      "type": "boolean"
+     }
+    },
+    "title": "set_runner_proxy_versionArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "set_runner_proxy_versionOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "set_runner_auto_update",
+   "permission": "write",
+   "description": "Turn proxy auto-update on or off for one runner (its owner or an admin).\n\n        On (the default for every runner): the runner follows the default\n        acp-web-proxy release, which carrier moves to each new release it\n        finds on GitHub, and is asked to update now if it is behind. Off: the\n        runner keeps its version unless given a release of its own with\n        set_runner_proxy_version.\n        ",
+   "inputSchema": {
+    "properties": {
+     "runner_id": {
+      "title": "Runner Id",
+      "type": "string"
+     },
+     "enabled": {
+      "default": true,
+      "title": "Enabled",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "runner_id"
+    ],
+    "title": "set_runner_auto_updateArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "set_runner_auto_updateOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "retry_runner_update",
+   "permission": "write",
+   "description": "Ask a runner again to move to its target acp-web-proxy release (after a failure or refusal).",
+   "inputSchema": {
+    "properties": {
+     "runner_id": {
+      "title": "Runner Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "runner_id"
+    ],
+    "title": "retry_runner_updateArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "retry_runner_updateOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_definition_repos",
+   "permission": "read",
+   "description": "Git repositories carrier syncs agents, workflows, pools and runners from (super admins).\n\n        Returns JSON per repository: url, ref, path, mode (read_only |\n        read_write), visibility, trusted, enabled and the last sync status\n        (state, commit, counts, problems).\n        ",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_definition_reposArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_definition_reposOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_definition_repo",
+   "permission": "read",
+   "description": "One definition repository with its full status and pre-authorised runners (super admins).",
+   "inputSchema": {
+    "properties": {
+     "repo_id": {
+      "title": "Repo Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "repo_id"
+    ],
+    "title": "get_definition_repoArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "get_definition_repoOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_definition_repo",
+   "permission": "write",
+   "description": "Connect a git repository of agents/workflows/pools/runners and sync it (super admins).\n\n        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.\n        path: folder inside the repository holding agents/, workflows/,\n        pools/, runners/. mode: read_only, or read_write (edits in carrier\n        are committed and pushed). visibility: public | team (team_id) |\n        private — every item gets it. trusted: allow executable content\n        (python/execute steps, docker/k8s agents, brain access) and runners.\n        This tool takes no credentials: a private repository needs its token\n        or SSH key set in Administration → Repositories.\n        ",
+   "inputSchema": {
+    "properties": {
+     "repo_id": {
+      "title": "Repo Id",
+      "type": "string"
+     },
+     "url": {
+      "title": "Url",
+      "type": "string"
+     },
+     "name": {
+      "default": "",
+      "title": "Name",
+      "type": "string"
+     },
+     "ref": {
+      "default": "main",
+      "title": "Ref",
+      "type": "string"
+     },
+     "path": {
+      "default": "",
+      "title": "Path",
+      "type": "string"
+     },
+     "mode": {
+      "default": "read_only",
+      "title": "Mode",
+      "type": "string"
+     },
+     "visibility": {
+      "default": "public",
+      "title": "Visibility",
+      "type": "string"
+     },
+     "team_id": {
+      "default": "",
+      "title": "Team Id",
+      "type": "string"
+     },
+     "trusted": {
+      "default": false,
+      "title": "Trusted",
+      "type": "boolean"
+     },
+     "prune": {
+      "default": true,
+      "title": "Prune",
+      "type": "boolean"
+     },
+     "enabled": {
+      "default": true,
+      "title": "Enabled",
+      "type": "boolean"
+     },
+     "poll_interval_s": {
+      "default": 300,
+      "title": "Poll Interval S",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "repo_id",
+     "url"
+    ],
+    "title": "create_definition_repoArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_definition_repoOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "update_definition_repo",
+   "permission": "write",
+   "description": "Change a definition repository's settings (omitted ones stay) and sync it (super admins).\n        Credentials are kept as stored; change them in the UI.",
+   "inputSchema": {
+    "properties": {
+     "repo_id": {
+      "title": "Repo Id",
+      "type": "string"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Url"
+     },
+     "ref": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Ref"
+     },
+     "path": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Path"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Mode"
+     },
+     "visibility": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Visibility"
+     },
+     "team_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Team Id"
+     },
+     "trusted": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Trusted"
+     },
+     "prune": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Prune"
+     },
+     "enabled": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Enabled"
+     },
+     "poll_interval_s": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Poll Interval S"
+     }
+    },
+    "required": [
+     "repo_id"
+    ],
+    "title": "update_definition_repoArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "update_definition_repoOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_definition_repo",
+   "permission": "delete",
+   "description": "Remove a definition repository (super admins). Its items are deleted and its runners\n        revoked, or with keep_items=true detached and kept as ordinary items.",
+   "inputSchema": {
+    "properties": {
+     "repo_id": {
+      "title": "Repo Id",
+      "type": "string"
+     },
+     "keep_items": {
+      "default": false,
+      "title": "Keep Items",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "repo_id"
+    ],
+    "title": "delete_definition_repoArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_definition_repoOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "sync_definition_repo",
+   "permission": "write",
+   "description": "Fetch a definition repository now and apply it; returns the sync status (super admins).",
+   "inputSchema": {
+    "properties": {
+     "repo_id": {
+      "title": "Repo Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "repo_id"
+    ],
+    "title": "sync_definition_repoArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "sync_definition_repoOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "who_am_i",
+   "permission": "read",
+   "description": "Show who you are calling as: user, super-admin status, team and team role.\n\n        Call this first when unsure whether you may manage a team or user:\n        a super admin may manage every team; a team admin only their own team's\n        members (not its admins); anyone else may manage none.\n        ",
+   "inputSchema": {
+    "properties": {},
+    "title": "who_am_iArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "who_am_iOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_teams",
+   "permission": "read",
+   "description": "List teams with their members and each member's role (member or admin).\n\n        A super admin sees every team; anyone else sees only their own team.\n        ",
+   "inputSchema": {
+    "properties": {},
+    "title": "list_teamsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_teamsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_users",
+   "permission": "read",
+   "description": "List known users with their email, id, team and team role.\n\n        A super admin sees everyone; a team admin sees users in no team plus\n        their own team's members (the users they can add or manage). A user is\n        known only after their first sign-in to the platform.\n\n        Args:\n            query: Optional filter on email, name or id (exact match first,\n                else substring), e.g. \"alice@example.com\" or \"alice\".\n        ",
+   "inputSchema": {
+    "properties": {
+     "query": {
+      "default": "",
+      "title": "Query",
+      "type": "string"
+     }
+    },
+    "title": "list_usersArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_usersOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "create_team",
+   "permission": "write",
+   "description": "Create a team. Super admin only. Idempotent: an existing team of that\n        name is reported, not duplicated.\n\n        Args:\n            name: The new team's name, e.g. \"Operations\".\n        ",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "title": "Name",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "create_teamArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "create_teamOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "rename_team",
+   "permission": "write",
+   "description": "Rename a team. Super admin only.\n\n        Args:\n            team: The team's current name or id.\n            new_name: Its new name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "team": {
+      "title": "Team",
+      "type": "string"
+     },
+     "new_name": {
+      "title": "New Name",
+      "type": "string"
+     }
+    },
+    "required": [
+     "team",
+     "new_name"
+    ],
+    "title": "rename_teamArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "rename_teamOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_team",
+   "permission": "delete",
+   "description": "Delete a team; its members end up in no team. Super admin only.\n\n        Refused while any workflow, agent, data source or script is shared with\n        the team: change their visibility (set_resource_visibility) first.\n\n        Args:\n            team: The team's name or id.\n        ",
+   "inputSchema": {
+    "properties": {
+     "team": {
+      "title": "Team",
+      "type": "string"
+     }
+    },
+    "required": [
+     "team"
+    ],
+    "title": "delete_teamArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_teamOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "set_team_member",
+   "permission": "write",
+   "description": "Add a user to a team, or change their role in it. Idempotent.\n\n        Examples: \"add alice@example.com to team Ops\" ->\n        set_team_member(user=\"alice@example.com\", team=\"Ops\");\n        \"make Bob an admin of team Ops\" ->\n        set_team_member(user=\"Bob\", team=\"Ops\", role=\"admin\");\n        \"make Bob a regular member again\" -> role=\"member\".\n\n        \"admin\" here means team admin (manages the team's membership). Super\n        admin cannot be granted with this tool: it comes from identity-provider\n        roles.\n\n        Who may: a super admin, for any team, user and role (a user in another\n        team is moved, as a user is in at most one team). A team admin, only\n        for their own team, only for users in no team or already in it, and\n        only with role \"member\": making, demoting or replacing a team admin is\n        a super admin's call. Anyone else: nobody.\n\n        Args:\n            user: The user's email, name or id (see list_users).\n            team: The team's name or id (see list_teams).\n            role: \"member\" (default) or \"admin\".\n        ",
+   "inputSchema": {
+    "properties": {
+     "user": {
+      "title": "User",
+      "type": "string"
+     },
+     "team": {
+      "title": "Team",
+      "type": "string"
+     },
+     "role": {
+      "default": "member",
+      "title": "Role",
+      "type": "string"
+     }
+    },
+    "required": [
+     "user",
+     "team"
+    ],
+    "title": "set_team_memberArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "set_team_memberOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "remove_team_member",
+   "permission": "delete",
+   "description": "Remove a user from a team; they end up in no team. Idempotent.\n\n        Who may: a super admin, or an admin of that team for its non-admin\n        members (only a super admin removes a team admin).\n\n        Args:\n            user: The user's email, name or id.\n            team: The team's name or id.\n        ",
+   "inputSchema": {
+    "properties": {
+     "user": {
+      "title": "User",
+      "type": "string"
+     },
+     "team": {
+      "title": "Team",
+      "type": "string"
+     }
+    },
+    "required": [
+     "user",
+     "team"
+    ],
+    "title": "remove_team_memberArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "remove_team_memberOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "set_resource_visibility",
+   "permission": "write",
+   "description": "Change who can see a workflow, agent, data source or script, and which\n        team owns it.\n\n        Visibility: \"public\" (every user), \"team\" (members of one team; for a\n        workflow they may also edit it) or \"private\" (its owner only). The\n        resource keeps its owner; with \"team\" it belongs to the team.\n\n        Example: \"make workflow Daily report team owned by team Ops with team\n        visibility\" -> set_resource_visibility(kind=\"workflow\",\n        resource=\"Daily report\", visibility=\"team\", team=\"Ops\").\n\n        Who may: the resource's owner, an admin of the team it is shared with,\n        or a super admin. Only a super admin may name a team other than their\n        own; anyone else sharing with \"team\" gets their own team (omit team).\n        Refused when it would break a reference (e.g. a public workflow using\n        an agent being made private).\n\n        Args:\n            kind: \"workflow\", \"agent\", \"datasource\" or \"script\".\n            resource: The resource's id or name.\n            visibility: \"public\", \"team\" or \"private\".\n            team: With visibility \"team\": the team's name or id. Omit for your\n                own team.\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "resource": {
+      "title": "Resource",
+      "type": "string"
+     },
+     "visibility": {
+      "title": "Visibility",
+      "type": "string"
+     },
+     "team": {
+      "default": "",
+      "title": "Team",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "resource",
+     "visibility"
+    ],
+    "title": "set_resource_visibilityArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "set_resource_visibilityOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_resource_grants",
+   "permission": "read",
+   "description": "List who a data source, agent or workflow has been shared with beyond\n        its visibility: users and workflows, with their access and grant id.\n\n        Who may: the resource's owner, an admin of the team it is shared with,\n        or a super admin.\n\n        Args:\n            kind: \"datasource\", \"agent\" or \"workflow\".\n            resource: The resource's id or name.\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "resource": {
+      "title": "Resource",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "resource"
+    ],
+    "title": "list_resource_grantsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_resource_grantsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "grant_resource_access",
+   "permission": "write",
+   "description": "Share a data source, agent or workflow with a user outside its team,\n        or with one specific workflow. Granting again changes the access level.\n\n        A user grant lets that user see it and use it in their own private\n        workflows (and agents). A workflow grant lets that one workflow use it\n        — e.g. team A's workflow calling team B's workflow or agent — while\n        its editors still cannot pick it anywhere else.\n\n        access: \"read\" or \"read_write\". On a data source, \"read\" allows only\n        operations that do not write and \"read_write\" all of them. On an agent\n        or a workflow, \"read\" is see/run/use and \"read_write\" also lets the\n        user edit it; a workflow grantee always gets \"read\".\n\n        Examples: \"share data source CRM read-only with carol@example.com\" ->\n        grant_resource_access(kind=\"datasource\", resource=\"CRM\",\n        grantee=\"carol@example.com\"); \"let workflow team-a-report call\n        workflow enrich\" -> grant_resource_access(kind=\"workflow\",\n        resource=\"enrich\", grantee=\"team-a-report\", grantee_type=\"workflow\").\n\n        Who may: the resource's owner, an admin of the team it is shared with,\n        or a super admin. Public resources, the owner, members of its team and\n        workflows that can already use it need no grant.\n\n        Args:\n            kind: \"datasource\", \"agent\" or \"workflow\".\n            resource: The resource's id or name.\n            grantee: The user's email, name or id, or the workflow's id or name.\n            grantee_type: \"user\" (default) or \"workflow\".\n            access: \"read\" (default) or \"read_write\".\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "resource": {
+      "title": "Resource",
+      "type": "string"
+     },
+     "grantee": {
+      "title": "Grantee",
+      "type": "string"
+     },
+     "grantee_type": {
+      "default": "user",
+      "title": "Grantee Type",
+      "type": "string"
+     },
+     "access": {
+      "default": "read",
+      "title": "Access",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "resource",
+     "grantee"
+    ],
+    "title": "grant_resource_accessArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "grant_resource_accessOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "revoke_resource_access",
+   "permission": "delete",
+   "description": "Revoke a user's or a workflow's grant on a data source, agent or\n        workflow. Whatever relied on it fails on its next save or run.\n\n        Who may: the resource's owner, an admin of the team it is shared with,\n        or a super admin.\n\n        Args:\n            kind: \"datasource\", \"agent\" or \"workflow\".\n            resource: The resource's id or name.\n            grantee: The user's email, name or id, the workflow's id or name,\n                or the grant id from list_resource_grants.\n            grantee_type: \"user\" (default) or \"workflow\".\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "resource": {
+      "title": "Resource",
+      "type": "string"
+     },
+     "grantee": {
+      "title": "Grantee",
+      "type": "string"
+     },
+     "grantee_type": {
+      "default": "user",
+      "title": "Grantee Type",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "resource",
+     "grantee"
+    ],
+    "title": "revoke_resource_accessArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "revoke_resource_accessOutput",
+    "type": "object"
+   }
+  }
+ ]
+}

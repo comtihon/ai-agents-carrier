@@ -1,0 +1,137 @@
+use carrier_core::ports::Repository;
+use carrier_core::{json, Value};
+use carrier_integrations::github::GitHubInstallation;
+use carrier_net::test_keys::rsa;
+use carrier_server::app::Foundation;
+use carrier_server::plugins::integrations::Endpoints;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::{api, deliver, gated, hex_hmac, plugins, runs, save, waiting_runs};
+use crate::support::{Api, Reply};
+
+const EVENTS: &str = "/api/v1/integrations/github/events";
+const SECRET: &str = "sk-unit-test-github";
+
+/// An App whose installation 42 is connected, with a rule for new issues.
+async fn connected(github: &MockServer) -> Api {
+    let token = json!({ "token": "ghs_unit", "expires_at": "2099-01-01T00:00:00Z" });
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(token))
+        .mount(github)
+        .await;
+    let vars = [
+        ("GITHUB_APP_ID", "1234"),
+        ("GITHUB_APP_SLUG", "carrier-test"),
+        ("GITHUB_APP_PRIVATE_KEY", rsa().pem.as_str()),
+        ("GITHUB_APP_WEBHOOK_SECRET", SECRET),
+        ("GITHUB_API_URL", &github.uri()),
+    ];
+    let foundation = Foundation::memory(&vars).unwrap();
+    let installation = json!({ "id": "42", "account": "acme", "repositories": ["acme/api"] });
+    let installation: GitHubInstallation = serde_json::from_value(installation).unwrap();
+    let installations: std::sync::Arc<dyn Repository<GitHubInstallation>> = foundation.store.repository();
+    installations.put(&installation).await.unwrap();
+    let api = Api::from(foundation, plugins(Endpoints::default())).await;
+    save(&api, gated("triage", Some(json!({ "id": "t", "type": "github_trigger" })))).await;
+    let policy = json!({ "rules": [
+        { "name": "new issues", "events": ["issues"], "actions": ["opened"], "action": "workflow",
+          "workflow_id": "triage" },
+    ]});
+    api.call("PUT", "/api/v1/integrations/github/policy", Some(&policy)).await.expect(200);
+    api
+}
+
+fn opened() -> Value {
+    json!({
+        "action": "opened", "installation": { "id": 42 }, "repository": { "full_name": "acme/api" },
+        "sender": { "login": "ada" },
+        "issue": { "number": 9, "title": "It is broken", "body": "Really", "state": "open", "user": { "login": "ada" } },
+    })
+}
+
+async fn send(api: &Api, event: &str, delivery: &str, body: &str) -> Reply {
+    let signature = format!("sha256={}", hex_hmac(SECRET, body.as_bytes()));
+    let headers =
+        [("x-hub-signature-256", signature.as_str()), ("x-github-event", event), ("x-github-delivery", delivery)];
+    deliver(api, EVENTS, &headers, body.to_owned()).await
+}
+
+#[tokio::test]
+async fn a_signed_delivery_starts_the_workflow_of_its_rule_once() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let body = opened().to_string();
+    let accepted = send(&api, "issues", "d-1", &body).await.expect(202);
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    let started = waiting_runs(&api, "triage").await;
+    assert_eq!(started.len(), 1);
+    let payload = &started[0]["state"]["trigger_payload"];
+    assert_eq!((&payload["repo"], &payload["issue_title"]), (&json!("acme/api"), &json!("It is broken")));
+
+    let again = send(&api, "issues", "d-1", &body).await.expect(202);
+    assert_eq!(again["status"], "duplicate", "{again}");
+    assert_eq!(runs(&api, "triage").await.len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_in_a_delivery_is_read_before_its_signature() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let body = opened().to_string();
+    let forged = format!("sha256={}", hex_hmac("sk-unit-test-other", body.as_bytes()));
+    for headers in [vec![], vec![("x-hub-signature-256", forged.as_str())]] {
+        for body in [body.as_str(), "not json"] {
+            let refused = deliver(&api, EVENTS, &headers, body.to_owned()).await.expect(401);
+            assert_eq!(refused, json!({ "detail": "Invalid or missing X-Hub-Signature-256" }));
+        }
+    }
+    for (body, why) in [("not json", "body is not JSON"), ("[1]", "body is not a JSON object")] {
+        assert_eq!(send(&api, "issues", "d-2", body).await.expect(400), json!({ "detail": why }));
+    }
+    assert!(runs(&api, "triage").await.is_empty());
+    // A refused delivery does not use up its id.
+    assert_eq!(send(&api, "issues", "d-2", &body).await.expect(202)["status"], "accepted");
+}
+
+/// Without a secret nobody can sign, so nothing is accepted.
+#[tokio::test]
+async fn an_app_without_a_secret_accepts_nothing() {
+    let api = api(&[]).await;
+    let signature = format!("sha256={}", hex_hmac("", b"{}"));
+    deliver(&api, EVENTS, &[("x-hub-signature-256", &signature)], "{}").await.expect(401);
+}
+
+#[tokio::test]
+async fn the_browser_comes_back_to_the_ui_whatever_happened() {
+    let api = api(&[("BASE_URL", "https://carrier.example.com/")]).await;
+    for (path, fragment) in [
+        ("setup?installation_id=42&setup_action=install&state=forged", "github-setup-"),
+        ("setup", "github-setup-"),
+        ("manifest/callback?code=c&state=forged", "github-app-error"),
+        ("manifest/callback", "github-app-error"),
+    ] {
+        let reply = api.get(&format!("/api/v1/integrations/github/{path}")).await;
+        assert_eq!(reply.status.as_u16(), 302, "{path}");
+        let location = reply.headers["location"].to_str().unwrap();
+        assert!(location.starts_with(&format!("https://carrier.example.com/#{fragment}")), "{path}: {location}");
+        assert!(!location.contains("forged") && !location.contains("connected"), "{location}");
+    }
+}
+
+#[tokio::test]
+async fn settings_show_where_github_reaches_carrier_and_no_secret() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let shown = api.get("/api/v1/integrations/github").await.expect(200);
+    let text = shown.to_string();
+    assert!(text.contains(EVENTS) && text.contains("/api/v1/integrations/github/setup"), "{text}");
+    assert!(!text.contains(SECRET) && !text.contains("PRIVATE KEY"), "{text}");
+    let listed = api.get("/api/v1/integrations/github/installations").await.expect(200);
+    assert_eq!(listed["installations"][0]["installation_id"], 42, "{listed}");
+    let gone = api.post("/api/v1/integrations/github/installations/7/refresh", json!({})).await.expect(404);
+    assert_eq!(gone, json!({ "detail": "installation 7 is not connected" }));
+    assert_eq!(api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.status.as_u16(), 204);
+    api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.expect(404);
+}

@@ -1,0 +1,92 @@
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, Extension, Request};
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::{Json as Body, RequestExt};
+use carrier_core::{json, Value};
+use carrier_integrations::repos::{RepoInput, WebhookProof};
+
+use super::{Delivery, Integrations, Verified};
+use crate::app::Services;
+use crate::http::{Admitted, ApiError, ApiResult, Json, Param, Params, Proof, Routes, User};
+use crate::routes::answer;
+
+/// Largest push notification that is read.
+const WEBHOOK_BODY: usize = 5 << 20;
+
+/// Who may use them is decided by `DefinitionRepos`.
+pub(super) fn routes() -> Routes {
+    Routes::default()
+        .get("/definition-repos", list)
+        .post("/definition-repos", create)
+        .get("/definition-repos/{id}", get)
+        .put("/definition-repos/{id}", update)
+        .delete("/definition-repos/{id}", delete)
+        .post("/definition-repos/{id}/sync", sync)
+        .post("/definition-repos/{id}/webhook-secret", rotate_secret)
+        .open(Method::POST, "/webhooks/definition-repos/{id}", receive)
+}
+
+async fn list(User(caller): User, Extension(parts): Integrations) -> ApiResult {
+    answer(json!({ "repos": parts.repos.get()?.list(&caller).await? }))
+}
+
+async fn create(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let created = parts.repos.get()?.create(&caller, RepoInput::parse(body)?).await?;
+    Ok((StatusCode::CREATED, answer(created)?))
+}
+
+async fn get(User(caller): User, Extension(parts): Integrations, Param(id): Param<String>) -> ApiResult {
+    answer(parts.repos.get()?.get(&caller, &id).await?)
+}
+
+async fn update(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(id): Param<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    answer(parts.repos.get()?.update(&caller, &id, RepoInput::parse(body)?).await?)
+}
+
+async fn delete(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(id): Param<String>,
+    params: Params,
+) -> ApiResult {
+    let keep_items = params.flag("keep_items")?.unwrap_or_default();
+    answer(parts.repos.get()?.delete(&caller, &id, keep_items).await?)
+}
+
+async fn sync(User(caller): User, Extension(parts): Integrations, Param(id): Param<String>) -> ApiResult {
+    answer(parts.repos.get()?.sync_now(&caller, &id).await?)
+}
+
+async fn rotate_secret(User(caller): User, Extension(parts): Integrations, Param(id): Param<String>) -> ApiResult {
+    answer(parts.repos.get()?.rotate_webhook_secret(&caller, &id).await?)
+}
+
+async fn receive(_: Arc<Services>, mut request: Request) -> Result<Admitted, ApiError> {
+    let Param(id) = request.extract_parts::<Param<String>>().await?;
+    DefaultBodyLimit::max(WEBHOOK_BODY).apply(&mut request);
+    let delivery = Delivery::read(request).await.map_err(|error| match error {
+        ApiError::Detail(StatusCode::PAYLOAD_TOO_LARGE, _) => {
+            ApiError::status(StatusCode::PAYLOAD_TOO_LARGE, "body too large")
+        }
+        other => other,
+    })?;
+    let header = |name| delivery.header(name).map(str::to_owned);
+    let proof = WebhookProof {
+        signature_256: header("x-hub-signature-256"),
+        signature: header("x-hub-signature"),
+        gitlab_token: header("x-gitlab-token"),
+    };
+    let accepted = delivery.parts.repos.get()?.webhook(&id, &proof, &delivery.body).await?;
+    Ok(Proof::of(&Verified(())).admit((StatusCode::ACCEPTED, Body(accepted))))
+}

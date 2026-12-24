@@ -1,0 +1,559 @@
+{
+ "github, nothing": {
+  "status": 200,
+  "body": {
+   "api_url": "https://api.github.com",
+   "app_id": "",
+   "app_slug": "",
+   "can_create_app": false,
+   "can_install": false,
+   "client_id": "",
+   "client_secret": null,
+   "client_secret_ref": null,
+   "configured": false,
+   "detail": null,
+   "editable": true,
+   "env_configured": false,
+   "kms_available": false,
+   "kms_key_version": "",
+   "private_key": null,
+   "private_key_ref": null,
+   "setup_url": "http://localhost:8000/api/v1/integrations/github/setup",
+   "source": null,
+   "status": "not_configured",
+   "updated_at": null,
+   "updated_by": null,
+   "web_url": "https://github.com",
+   "webhook_secret": null,
+   "webhook_secret_ref": null,
+   "webhook_url": "http://localhost:8000/api/v1/integrations/github/events"
+  }
+ },
+ "github policy, default": {
+  "status": 200,
+  "body": {
+   "auto_merge": {
+    "authors": [
+     "dependabot[bot]"
+    ],
+    "base_branches": [],
+    "merge_method": "squash",
+    "update_types": [
+     "patch",
+     "minor"
+    ]
+   },
+   "dependabot_groups": {},
+   "editable": true,
+   "known_events": [
+    "check_run",
+    "check_suite",
+    "pull_request",
+    "push",
+    "dependabot_alert",
+    "issues",
+    "issue_comment"
+   ],
+   "rules": [],
+   "updated_at": null,
+   "updated_by": null
+  }
+ },
+ "github installations": {
+  "status": 200,
+  "body": {
+   "installations": []
+  }
+ },
+ "github install url, nothing": {
+  "status": 409,
+  "body": {
+   "detail": "GitHub is not configured on this carrier"
+  }
+ },
+ "github test, nothing": {
+  "status": 200,
+  "body": {
+   "detail": null,
+   "status": "not_configured"
+  }
+ },
+ "github refresh, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "installation 7 is not connected"
+  }
+ },
+ "github disconnect, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "installation 7 is not connected"
+  }
+ },
+ "github bad app id": {
+  "status": 422,
+  "body": {
+   "detail": "the App ID is the number on the App's settings page"
+  }
+ },
+ "github policy": {
+  "status": 422,
+  "body": {
+   "detail": "Value error, auto-merge into ['main'] is never allowed"
+  }
+ },
+ "github policy, bad rule": {
+  "status": 422,
+  "body": {
+   "detail": "Input should be 'workflow' or 'auto_merge'"
+  }
+ },
+ "github policy, read": {
+  "status": 200,
+  "body": {
+   "auto_merge": {
+    "authors": [
+     "dependabot[bot]"
+    ],
+    "base_branches": [],
+    "merge_method": "squash",
+    "update_types": [
+     "patch",
+     "minor"
+    ]
+   },
+   "dependabot_groups": {},
+   "editable": true,
+   "known_events": [
+    "check_run",
+    "check_suite",
+    "pull_request",
+    "push",
+    "dependabot_alert",
+    "issues",
+    "issue_comment"
+   ],
+   "rules": [],
+   "updated_at": null,
+   "updated_by": null
+  }
+ },
+ "github event, unsigned": {
+  "status": 401,
+  "body": {
+   "detail": "Invalid or missing X-Hub-Signature-256"
+  }
+ },
+ "github manifest": {
+  "status": 422,
+  "body": {
+   "detail": "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the App's private key could not be stored; set one, or create the App by hand"
+  }
+ },
+ "sentry, nothing": {
+  "status": 200,
+  "body": {
+   "auth_token": null,
+   "auth_token_ref": null,
+   "client_secret": null,
+   "client_secret_ref": null,
+   "configured": false,
+   "detail": null,
+   "editable": true,
+   "env_configured": false,
+   "kms_available": false,
+   "org": "",
+   "source": null,
+   "status": "not_configured",
+   "updated_at": null,
+   "updated_by": null,
+   "url": "https://sentry.io",
+   "webhook_url": "http://localhost:8000/api/v1/sentry/webhook"
+  }
+ },
+ "sentry bad url": {
+  "status": 422,
+  "body": {
+   "detail": "the Sentry URL must be an https:// URL"
+  }
+ },
+ "sentry delete": {
+  "status": 204,
+  "body": null
+ },
+ "sentry webhook, unsigned": {
+  "status": 401,
+  "body": {
+   "detail": "Invalid or missing Sentry-Hook-Signature"
+  }
+ },
+ "gbrain, nothing": {
+  "status": 200,
+  "body": {
+   "allowed_internal_hosts": [],
+   "api_key": null,
+   "api_key_ref": null,
+   "auth": {
+    "type": "api_key"
+   },
+   "brain_id": "global",
+   "client_secret_ref": null,
+   "configured": false,
+   "detail": null,
+   "editable": true,
+   "env_configured": false,
+   "grant_signing_key_set": false,
+   "kms_available": false,
+   "source": null,
+   "status": "not_configured",
+   "timeout_seconds": 15.0,
+   "tool_prefix": "",
+   "updated_at": null,
+   "updated_by": null,
+   "url": "",
+   "wake_secret": null,
+   "wake_secret_ref": null,
+   "write_namespace": "carrier",
+   "write_prefixes_allowed": []
+  }
+ },
+ "gbrain list": {
+  "status": 200,
+  "body": {
+   "brains": [],
+   "can_configure": true
+  }
+ },
+ "gbrain bad url": {
+  "status": 422,
+  "body": {
+   "detail": "the gbrain URL must be an http(s) URL with a host"
+  }
+ },
+ "gbrain delete": {
+  "status": 204,
+  "body": null
+ },
+ "gbrain team, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Team nope not found"
+  }
+ },
+ "gbrain wake, unsigned": {
+  "status": 401,
+  "body": {
+   "detail": "missing X-Gbrain-Timestamp, X-Gbrain-Nonce or X-Gbrain-Signature"
+  }
+ },
+ "gbrain defaults, nothing": {
+  "status": 404,
+  "body": {
+   "detail": "the gbrain integration has no default workflows on this carrier"
+  }
+ },
+ "sentry defaults, nothing": {
+  "status": 404,
+  "body": {
+   "detail": "the sentry integration has no default workflows on this carrier"
+  }
+ },
+ "access presets": {
+  "status": 200,
+  "body": {
+   "github_app_permissions": null,
+   "integrations": [],
+   "permission_levels": [
+    "read",
+    "write"
+   ],
+   "preset_names": [
+    "full",
+    "read_write",
+    "read_only",
+    "issues",
+    "custom"
+   ]
+  }
+ },
+ "events, none": {
+  "status": 200,
+  "body": []
+ },
+ "event create": {
+  "status": 201,
+  "body": {
+   "created_at": "<time>",
+   "description": "d",
+   "event_schema": {
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "type": "object"
+   },
+   "id": "placed",
+   "name": "Order placed",
+   "project_id": "",
+   "subscription": "",
+   "topic": "orders",
+   "updated_at": "<time>"
+  }
+ },
+ "event again": {
+  "status": 409,
+  "body": {
+   "detail": "Event 'placed' already exists"
+  }
+ },
+ "event same name": {
+  "status": 409,
+  "body": {
+   "detail": "Event 'Order placed' already exists (id 'placed')"
+  }
+ },
+ "event bad": {
+  "status": 422,
+  "body": {
+   "detail": "An event needs a topic"
+  }
+ },
+ "event get": {
+  "status": 200,
+  "body": {
+   "created_at": "<time>",
+   "description": "d",
+   "event_schema": {
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "type": "object"
+   },
+   "id": "placed",
+   "name": "Order placed",
+   "project_id": "",
+   "subscription": "",
+   "topic": "orders",
+   "updated_at": "<time>"
+  }
+ },
+ "event update": {
+  "status": 200,
+  "body": {
+   "created_at": "<time>",
+   "description": "d",
+   "event_schema": {
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "type": "object"
+   },
+   "id": "placed",
+   "name": "Order placed",
+   "project_id": "",
+   "subscription": "",
+   "topic": "orders2",
+   "updated_at": "<time>"
+  }
+ },
+ "events, summary": {
+  "status": 200,
+  "body": [
+   {
+    "description": "d",
+    "id": "placed",
+    "name": "Order placed",
+    "topic": "orders2"
+   }
+  ]
+ },
+ "events, full": {
+  "status": 200,
+  "body": [
+   {
+    "created_at": "<time>",
+    "description": "d",
+    "event_schema": {
+     "properties": {
+      "id": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "type": "object"
+    },
+    "id": "placed",
+    "name": "Order placed",
+    "project_id": "",
+    "subscription": "",
+    "topic": "orders2",
+    "updated_at": "<time>"
+   }
+  ]
+ },
+ "event unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Event 'nope' not found"
+  }
+ },
+ "event update unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Event 'nope' not found"
+  }
+ },
+ "event delete": {
+  "status": 204,
+  "body": null
+ },
+ "event delete again": {
+  "status": 404,
+  "body": {
+   "detail": "Event 'placed' not found"
+  }
+ },
+ "repos, none": {
+  "status": 200,
+  "body": {
+   "repos": []
+  }
+ },
+ "repo bad url": {
+  "status": 422,
+  "body": {
+   "detail": "id is required"
+  }
+ },
+ "repo no url": {
+  "status": 422,
+  "body": {
+   "detail": "url: Field required"
+  }
+ },
+ "repo bad body": {
+  "status": 422,
+  "body": {
+   "detail": "Input should be a valid dictionary or instance of RepoInput"
+  }
+ },
+ "repo unknown": {
+  "status": 404,
+  "body": {
+   "detail": "definition repository 'nope' not found"
+  }
+ },
+ "repo sync unknown": {
+  "status": 404,
+  "body": {
+   "detail": "definition repository 'nope' not found"
+  }
+ },
+ "repo secret unknown": {
+  "status": 404,
+  "body": {
+   "detail": "definition repository 'nope' not found"
+  }
+ },
+ "repo delete unknown": {
+  "status": 404,
+  "body": {
+   "detail": "definition repository 'nope' not found"
+  }
+ },
+ "repo webhook unknown": {
+  "status": 401,
+  "body": {
+   "detail": "invalid webhook signature"
+  }
+ },
+ "gate": {
+  "status": 201
+ },
+ "run a": {
+  "status": 200
+ },
+ "waits a": {
+  "status": 200
+ },
+ "run b": {
+  "status": 200
+ },
+ "waits b": {
+  "status": 200
+ },
+ "callback approve": {
+  "status": 200,
+  "body": {
+   "run_id": "<run_a>",
+   "status": "completed"
+  }
+ },
+ "callback approved": {
+  "status": 200
+ },
+ "callback approve again": {
+  "status": 409,
+  "body": {
+   "detail": "Run is not awaiting approval (status: completed)"
+  }
+ },
+ "callback reject": {
+  "status": 200,
+  "body": {
+   "run_id": "<run_b>",
+   "status": "rejected"
+  }
+ },
+ "callback rejected": {
+  "status": 200
+ },
+ "callback reject again": {
+  "status": 409,
+  "body": {
+   "detail": "Run is not awaiting approval (status: rejected)"
+  }
+ },
+ "callback unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "link unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "health brain": {
+  "status": 200,
+  "body": {
+   "detail": null,
+   "status": "not_configured"
+  }
+ },
+ "health sentry": {
+  "status": 200,
+  "body": {
+   "detail": null,
+   "status": "not_configured"
+  }
+ }
+}
