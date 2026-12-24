@@ -1,4 +1,4 @@
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey (.Values.sandbox).namespace (.Values.agentIdentity).enabled }}
+{{- if include "ai-agents-carrier.hasConfig" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -57,7 +57,7 @@ data:
 {{- end }}
 {{- if .Values.mcpIntegrations }}
 {{- /*
-  Rendered as the wire shape the backend parses (McpIntegrationConfig): camelCase
+  Rendered as the wire shape the backend parses (McpIntegration): camelCase
   values become snake_case keys and the bearer token is referenced by env var
   name only, never inlined — this ConfigMap is not a secret store.
 */}}

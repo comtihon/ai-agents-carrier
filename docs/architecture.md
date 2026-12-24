@@ -1,6 +1,7 @@
 # Original MVP build spec
 
-> **Historical.** This is the build specification the backend was started from;
+> **Historical.** The backend has since been rewritten in Rust; see
+> [Architecture](rust-architecture.md). This is the build specification the backend was started from;
 > it used to be the body of `AGENTS.md`. The working rules for agents now live
 > in [`AGENTS.md`](https://github.com/comtihon/ai-agents-carrier/blob/main/AGENTS.md). Parts of this spec no longer match the
 > code, and the code wins:
@@ -12,8 +13,7 @@
 > - Agents run through pluggable runtimes (`docker`, `k8s`, `local`, runners),
 >   not only an OpenHands adapter.
 >
-> The layering rules (thin routes, adapters for integrations, repositories for
-> Mongo) still hold and are summarised in `AGENTS.md`.
+> The rules that hold today are in `AGENTS.md`.
 
 ## Backend Build Instructions
 

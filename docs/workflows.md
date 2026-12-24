@@ -1,6 +1,6 @@
 # Workflows
 
-A workflow is a list of steps (nodes) that carrier compiles into a LangGraph
+A workflow is a list of steps (nodes) that carrier compiles into a
 graph. Each run of a workflow has its own state: a dictionary that every step
 reads from and writes to. This page explains how a workflow is shaped and how
 its steps connect. The [node reference](nodes.md) describes every step type
@@ -142,11 +142,13 @@ routes:
 - **Who may have more than one route.** `switch`, `langgraph-agent`,
   `claude-agent` and `human_approval`. Any other step may have at most one
   route; use a `switch` after it to branch.
-- **Condition syntax.** Any Python expression with the state keys as variables
-  and the standard builtins (`len`, `str`, `int`, `any`, `all`, `sorted`,
-  `isinstance`, ...). `&&`, `||`, `===` and `!==` are rewritten to Python.
-  Imports, lambdas, function or class definitions and `await` are refused. If
-  an expression cannot be evaluated (for example it names a key that is not in
+- **Condition syntax.** A Python expression with the state keys as variables
+  and the usual functions (`len`, `str`, `int`, `any`, `all`, `sorted`,
+  `isinstance`, ...) and methods of strings, lists and dicts. `&&`, `||`, `===`
+  and `!==` are read as Python's. Fields are read with `issue['level']`, not
+  `issue.level`. What is not supported (attributes, lambdas, f-strings, imports,
+  other functions) is an error when the workflow is saved. If a valid
+  expression cannot be evaluated (for example it names a key that is not in
   state yet), carrier falls back to a plain key lookup with optional `!`.
 - **No match.** If no route matches and there is no default route, the run
   fails with an error that lists the conditions checked. Always add a default.
@@ -271,7 +273,9 @@ Ids share the namespace of `steps`. Through the management MCP, set them with
 `on_finish_json` on `create_workflow` / `update_workflow`; `get_workflow`
 returns them. What ran is recorded in the run's state
 under `_on_finish` (`{status, steps: {<id>: {status, error?}}}`), which is
-also what keeps the steps from running twice.
+also what keeps the steps from running twice. It is stored before the first
+step starts, so each runs at most once: after a crash in between, they are not
+repeated.
 
 The `dependabot-fix` pattern: a workflow claims a pull request with a label
 and its gate skips pull requests carrying it. Without a release, a failed run
@@ -619,10 +623,10 @@ Saving a workflow (REST, UI, chat assistant or management MCP) checks:
   consistent.
 - `pubsub_publish` steps and agent `on_start_publish` hooks: structure.
 
-The graph itself is compiled when the workflow is loaded. A step type that does
-not exist, a removed type (`llm_structured`) or more than one route on a step
-that allows only one makes the workflow fail to load, with a message naming the
-step.
+The whole workflow is compiled as well: a step type that does not exist, a
+removed type (`llm_structured`), a wrong condition or more than one route on a
+step that allows only one is refused, with a message naming the step.
+`carrier check` does the same for every stored workflow.
 
 ## Next
 

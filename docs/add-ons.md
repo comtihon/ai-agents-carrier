@@ -206,12 +206,6 @@ send approval requests to a Slack channel. The `human_approval` step's
 `notify` block targets Slack via webhook or the bot token. Agent questions
 also go to that channel when it is configured.
 
-### LangSmith tracing
-
-Set `LANGCHAIN_TRACING_V2=true` and `LANGCHAIN_API_KEY` to send all LLM calls
-to LangSmith. The LangSmith run URL is included in the run trace response
-(`GET /runs/{id}/trace`).
-
 ### OpenHands code execution
 
 Set `OPENHANDS_BASE_URL` and `OPENHANDS_API_KEY`, and `OPENHANDS_MOCK_MODE=false`

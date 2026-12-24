@@ -1,11 +1,14 @@
 # CI/CD for ai-agents-carrier, in tiers:
 #
-#   cheap tier  every PR and push: actionlint, ruff, unit tests, gitleaks, OSV,
-#               docs build (mkdocs --strict).
+#   cheap tier  every PR and push: actionlint, ruff, unit tests, rustfmt and
+#               clippy, all Rust tests (with MongoDB, the script sandbox and a
+#               real acp-web-proxy), gitleaks, OSV, docs build
+#               (mkdocs --strict).
 #               Aggregated by `pr-gate`: the branch-protection check.
 #   full tier   push to main, PR labelled `full-ci`, workflow_dispatch, weekly
 #               schedule: the whole pytest suite (unit + integration) against a
-#               real MongoDB, with coverage. Aggregated by `full-suite`.
+#               real MongoDB, with coverage, and scripts and agents on real
+#               Docker and Kubernetes. Aggregated by `full-suite`.
 #   release     push to main, or a dispatch on main with release=true (sent
 #               by the Dependabot merge workflow), after `pr-gate` and
 #               `full-suite` passed on the same commit: tag vX.Y.Z, Helm
@@ -99,6 +102,73 @@ jobs:
       - name: pytest (without tests/integration)
         run: pytest -q -n auto --durations=10 --ignore=tests/integration
 
+  rust-lint:
+    name: rustfmt, clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (version from the Dockerfile)
+        run: bash scripts/ci/rust_toolchain.sh
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-test:
+    name: rust tests (MongoDB, sandbox, acp-web-proxy)
+    # Not `latest`: scripts run under this image's python3, which is 3.12 as in
+    # the carrier image, and under its kernel's seccomp.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CARRIER_TEST_MONGO_URI: mongodb://127.0.0.1:27017
+      # Fails the tests that need MongoDB instead of skipping them.
+      CARRIER_REQUIRE_MONGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (version from the Dockerfile)
+        run: bash scripts/ci/rust_toolchain.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --workspace --locked
+      # Compiled for Linux on x86_64 only, so elsewhere they are missing without
+      # a word. They fail when the kernel refuses the sandbox's filter.
+      - name: The script sandbox was tested
+        run: bash scripts/ci/run_tests.sh 3 -p carrier-steps --lib -- sandbox::child::tests::sandboxed
+      # A program of its own that prints nothing: its exit code is the result.
+      - name: Login scripts in their own process
+        run: cargo test --locked -p carrier-auth --test login_worker
+
+      # Tests against the real proxy are `ignored`, as are helper processes of
+      # other tests: hence by name.
+      - uses: actions/checkout@v4
+        with:
+          repository: comtihon/acp-web-proxy
+          ref: 746043a927aae7a63ea60ad7b4573f6a4340be26 # v0.5.19
+          path: acp-web-proxy
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build acp-web-proxy
+        working-directory: acp-web-proxy
+        run: npm ci && test -f dist/cli.js
+      - name: Runners with a real acp-web-proxy
+        env:
+          ACP_PROXY_DIR: ${{ github.workspace }}/acp-web-proxy
+          ACP_WEB_PROXY_DIR: ${{ github.workspace }}/acp-web-proxy
+        run: |
+          bash scripts/ci/run_tests.sh 1 -p carrier-agents --lib -- real_proxy --ignored
+          bash scripts/ci/run_tests.sh 1 -p carrier-server --test it -- agents_proxy --ignored
+
   security:
     name: security (gitleaks, OSV)
     runs-on: ubuntu-latest
@@ -111,7 +181,7 @@ jobs:
         run: |
           curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
           ./gitleaks git . --redact --no-banner
-      - name: osv-scanner on uv.lock (baseline in osv-scanner.toml)
+      - name: osv-scanner on all lock files (baseline in osv-scanner.toml)
         run: |
           curl -sSfL -o osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
           chmod +x osv-scanner
@@ -139,7 +209,7 @@ jobs:
   pr-gate:
     name: pr-gate
     if: ${{ !cancelled() }}
-    needs: [actionlint, lint, unit, security, docs]
+    needs: [actionlint, lint, unit, rust-lint, rust-test, security, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -196,10 +266,40 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # What only a daemon or a cluster can show: script and agent containers, the
+  # chart's RBAC, the sandbox namespace's policies, helm, and the way back from
+  # an agent to carrier. Uses the `slim` image as it would be released.
+  runtimes:
+    name: scripts and agents on Docker and Kubernetes
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the slim image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: slim
+          load: true
+          tags: carrier:ci
+          cache-from: type=gha,scope=slim
+          cache-to: type=gha,mode=max,scope=slim
+      - name: Docker
+        run: bash scripts/ci/runtimes_docker.sh carrier:ci
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.33.0
+          cluster_name: carrier
+      - name: Kubernetes
+        run: bash scripts/ci/runtimes_kind.sh carrier:ci carrier
+
   full-suite:
     name: full-suite
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
-    needs: [pr-gate, test-full]
+    needs: [pr-gate, test-full, runtimes]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

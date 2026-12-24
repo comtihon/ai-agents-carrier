@@ -268,9 +268,8 @@ the runtime answered, so runs parked on it are released.
 
 Slots are leases in MongoDB (`agent_runtime_leases`, one document per key,
 single-document atomic updates). A holder heartbeats every
-`AGENT_CONCURRENCY_TTL_S / 4`; a slot not refreshed for
-`AGENT_CONCURRENCY_TTL_S` (default 120) is freed, so a crashed replica releases
-its runs' slots. Waiters poll every `AGENT_CONCURRENCY_POLL_S` (default 2).
+30 seconds; a slot not refreshed for two minutes is freed, so a crashed replica
+releases its runs' slots.
 While a step waits, the run state carries `_queue_wait_<step>`
 (`{key, limit, position, holders, since, agent_id}`, position 1-based). A step
 parked on a usage limit gives up its slot and queues again before resuming; a

@@ -46,12 +46,24 @@ Dependencies point downwards only.
 7. **Suspend, never wait.** A step that needs a person, an agent callback or
    quota returns `NodeOutcome::Suspend`; one that has to look again later (CI
    checks, a busy lock, a free slot) returns `NodeOutcome::Again` with the time
-   and its scratch. Neither holds a task while waiting, and both survive a
-   restart. Keep deadlines in the scratch.
+   and its scratch. Neither step holds a task while waiting, and both survive a
+   restart. (A run whose steps all sleep stays with its replica and keeps its
+   lease; a suspended one is let go.) Keep deadlines in the scratch.
 8. **Crates take their own typed config** in constructors; only `carrier-server`
    reads `carrier-config`.
 9. **Wire compatibility is tested** against JSON taken from the Python code,
    carrier-bridge's `types.ts` / `api.ts` and acp-web-proxy's `dial.ts`.
+
+## Chat and management tools
+
+The tools of `/mcp/management` are the tools of the chat (`plugins/management`). Most call the REST
+route in this process as their caller, so there is one set of checks. `tools.json` holds the
+published names, texts, schemas and permissions; a tool that is missing there, or differs, fails a
+test.
+
+The chat (`plugins/chat`) is a loop over `Llm`, not a graph: it has one state, the list of messages,
+and one place to wait, a question to the user. The thread is a document that is saved before and
+after each tool call.
 
 ## Execution
 
@@ -59,3 +71,8 @@ A workflow compiles to a `carrier_graph::Graph`. The engine moves tokens, one
 per active branch, and commits every transition before it takes effect. The run
 document (`graph_runs`) is a projection for the API; the engine's position is
 the checkpoint. See the crate docs of `carrier-graph`.
+
+Several writers share a run document, also while it executes. Each writes only the
+fields it owns; the docs of `carrier_core::ports::RunStore` list the owners. Never
+store back a document that was read: the engine writes its changes with
+`update_changed`.

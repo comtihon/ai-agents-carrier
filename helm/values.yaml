@@ -5,6 +5,16 @@
 # STREAM_BACKEND is local.
 replicaCount: 1
 
+# How a new version replaces the old one, as in a Deployment. Empty: the
+# Kubernetes default, a rolling update. `{type: Recreate}` stops the old pod
+# first, for upgrades in which two versions must not run at once
+# (docs/migration-to-rust.md).
+strategy: {}
+
+# Time to finish requests and hand runs over after SIGTERM. The backend gives
+# up by itself after about 70 s.
+terminationGracePeriodSeconds: 90
+
 image:
   repository: ghcr.io/comtihon/ai-agents-carrier
   tag: v1.2.300
@@ -84,7 +94,7 @@ writableDirs:
 # All non-secret env vars passed to the container as a ConfigMap.
 # Keys become env var names; values become env var values.
 #
-# Data-source deletion approvals (defaults in app/core/config.py):
+# Data-source deletion approvals (defaults in docs/configuration.md):
 #   APPROVALS_ENABLED: "true"            # off restores unattended deletes
 #   APPROVAL_AUTO_DECIDE_THRESHOLD: "10" # identical human decisions before the
 #                                        #   meta-LLM decides the next one alone
@@ -183,10 +193,6 @@ auth:
 #   SENTRY_CLIENT_SECRET:
 #     name: langgraph-backend-secrets
 #     key: SENTRY_CLIENT_SECRET
-#     optional: true
-#   SENTRY_DSN:                     # error reporting (docs/configuration.md); not the integration
-#     name: langgraph-backend-secrets #   set SENTRY_ENVIRONMENT etc. under `config`
-#     key: SENTRY_DSN
 #     optional: true
 #   GITHUB_APP_WEBHOOK_SECRET:      # GitHub integration: verifies X-Hub-Signature-256
 #     name: langgraph-backend-secrets
@@ -304,7 +310,7 @@ integrations:
 llmIntegrations: []
 
 # MCP servers agents may be granted. Free-form list — any MCP server reachable
-# over streamable HTTP / SSE, or runnable as a stdio command, can be added
+# over streamable HTTP, or runnable as a stdio command, can be added
 # without code changes. Each entry is rendered into:
 #   ConfigMap: MCP_INTEGRATIONS (JSON-encoded list, minus the secret api key)
 #   Deployment env: the `apiKeyEnv` var from the referenced k8s Secret
@@ -315,7 +321,8 @@ llmIntegrations: []
 # Fields (all optional except `name` and `transport`):
 #   name          server name, as shown in the UI's mcp addon picker
 #   enabled       false hides it from agents without deleting the entry (default true)
-#   transport     streamable_http | sse | stdio
+#   transport     streamable_http | stdio. `sse` is accepted, but such a server
+#                 is reported as unavailable: use streamable_http
 #   url           endpoint (HTTP transports)
 #   agentUrl      endpoint a spawned agent must dial instead, when the one
 #                 above is not resolvable from an agent pod

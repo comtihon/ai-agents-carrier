@@ -1,0 +1,237 @@
+# Moving to the Rust version
+
+The backend is one Rust program, `carrier`, instead of a Python application.
+The REST, WebSocket and MCP interfaces, the MongoDB documents, the image names,
+the Helm values and almost all configuration variables are the same, so
+carrier-bridge, runners and agents need no change. This page lists what is
+different, and how to switch and go back.
+
+In short:
+
+1. Back up the database.
+2. Run `carrier check` with the new image against it, and fix what it reports.
+3. Read [What behaves differently](#what-behaves-differently) and adjust the
+   configuration.
+4. Stop the old version, then start the new one.
+
+## Before the switch: `carrier check`
+
+`carrier check` reads the configuration and every stored workflow, and prints
+what would not start or would behave differently. It writes nothing, and can run
+while the old version serves. Give it the environment of the running backend:
+
+```bash
+docker run --rm --env-file carrier.env ghcr.io/comtihon/ai-agents-carrier:<version> carrier check
+```
+
+```text
+notice: workflow 'digest', step 'trigger': schedule '0 9 * * 1-5': day-of-week '1-5' fired on Tue,Wed,Thu,Fri,Sat, counted from Monday = 0. It now fires on Mon,Tue,Wed,Thu,Fri, counted from Sunday = 0 as in standard cron. To keep the old days write 'tue,wed,thu,fri,sat'
+error: workflow 'triage', step 'route': step 'route': condition 'issue.level == "error"': attributes cannot be read; write ['level'] instead of .level (at character 7)
+1 errors, 1 notices
+```
+
+An `error` is a workflow that cannot be started until it is changed; the exit
+code is then 1. A `notice` is one that runs, but differently. Wrong or missing
+configuration is reported the same way, all of it at once, and also stops the
+server from starting.
+
+Change workflows in the old version where both understand the result. Schedules
+are the exception: numbers mean other days in each version, names (`mon-fri`)
+mean the same in both.
+
+## Switching
+
+Do not let the two versions work on one database at the same time. They agree
+on who executes a run, but not on the rest: each has its own schedules, its own
+memory of processed events and its own record of which process serves.
+
+**Helm.** Set the strategy for the switch, so that the old pod is gone before
+the new one starts:
+
+```yaml
+strategy:
+  type: Recreate
+terminationGracePeriodSeconds: 90
+```
+
+Afterwards `strategy: {}` brings the rolling update back. With several replicas,
+scale the old version to 0 first.
+
+**Cloud Run.** The [instance takeover](deployment.md#one-serving-instance-instance-takeover)
+of one version does not see the other, so nothing tells the old instance to go.
+Delete the old revision, then wait until its instance count is zero before the
+new one gets traffic. An instance lives on as long as a runner's websocket is
+open: stop the runners (acp-web-proxy) for the switch, or wait for the request
+timeout.
+
+**What happens to runs.**
+
+| State when the old version stops | In the new version |
+|---|---|
+| running | Continued from the last finished step, once the old lease has run out (`RUN_LEASE_TTL_S`; a minute for a run without a lease). The step that was being worked on starts again |
+| waiting for an approval, an answer or an agent | Still waiting; continues with the decision or the agent's result |
+| waiting for quota | Still in the queue |
+| ended | Unchanged, readable |
+
+LangGraph's checkpoints are not read: the position of a run is taken from its
+document.
+
+**What starts from nothing.** These collections of the old version are not
+read:
+
+- `schedules`: every `cron` step starts with its next time. A time that fell
+  into the switch is not caught up, `misfire: catch_up_once` included.
+- the position in gbrain's event feed (also in `schedules`): `gbrain_events`
+  triggers start with the next event, so **events that arrive between the stop
+  of the old version and the first poll of the new one are not seen**. With
+  `start_from: earliest` everything gbrain still keeps is delivered again.
+- the markers of [default workflows](integration-packs.md): a default workflow
+  that somebody deleted is **created again, once**. Delete it again, or switch
+  it off.
+- the records of processed GitHub and Sentry events: a webhook that is sent
+  again across the switch can start a second run.
+
+## Rolling back
+
+Point the image back at the last Python version, again with `Recreate`. The
+Python version can still read everything it shares with the new one: runs,
+workflows, agents, scripts, data sources, events, approvals, teams, runners,
+pools and integration settings. The new collections (`carrier_key_values`,
+`carrier_checkpoints`, `carrier_checkpoint_entries`) are ignored; keep them if
+you intend to come back.
+
+- **Runs the Rust version started** have no LangGraph checkpoint. The Python
+  version rebuilds the state from the finished steps: a running run continues
+  after the last of them, a run waiting for an approval asks again. A run that
+  waited for an agent is kept only if the agent can still be reached, and may
+  then not accept its result: let such runs end before you roll back, or
+  start them again.
+- **Schedules** continue from what the Python version last stored. A fire that
+  became due in the meantime is run or skipped by the step's `misfire`; one the
+  Rust version already ran is not repeated. Numeric weekdays mean the old days
+  again.
+- **Workflows that use something new** (`every` in a `cron` step, the
+  `maintenance` step of the housekeeping workflows) do not work there. The
+  housekeeping workflows, whose ids start with `system-`, fail to load with
+  `Unknown step type 'maintenance'` in the log. That is harmless, the Python
+  version does this work itself; other workflows are not affected.
+
+## What behaves differently
+
+### Schedules
+
+- **Weekdays are counted as in standard cron**: 0 and 7 are Sunday, 1 is
+  Monday. The Python version counted from Monday = 0, so `1-5` meant Tuesday to
+  Saturday. Names mean the same in both.
+- **Day of month and day of week, both restricted**, now match a day that fits
+  *either*; it had to fit both.
+- Expressions the old scheduler refused (`7`, for example) are accepted, so a
+  schedule that never fired may start to.
+- `every: 15s` (`5m`, `2h`) can be used instead of `schedule`.
+
+`carrier check` prints a notice for each schedule concerned, with the
+expression that keeps the old days.
+
+### Conditions
+
+Conditions in `routes`, `when` and `on_finish` are read when a workflow is
+saved. What used to be found out while running, and then silently counted as a
+missing key, is now an error:
+
+- syntax errors, and functions or methods that are not supported;
+- attribute access: write `issue['level']` instead of `issue.level`;
+- f-strings, bytes, lambdas, imports.
+
+An expression that is valid but names a key that is not in state still falls
+back to a plain key lookup.
+
+### Scripts
+
+- `python` steps with `sandbox: false` run in a child process with the
+  backend's environment, no longer inside the backend. Only the standard library
+  is there: the packages the Python backend brought along (`httpx`, `pymongo`,
+  the Google clients) are gone, and `app.…` cannot be imported. Build the image
+  with `--build-arg SCRIPT_PACKAGES="httpx==0.28.1"` for the ones you need.
+- Sandboxed scripts are unchanged. The sandbox still needs Linux on x86_64.
+
+### `on_finish`
+
+The steps of `on_finish` run at most once. That they started is stored before the
+first one runs, so after a crash in between they are not repeated. Do not rely on
+them for work that has to happen.
+
+### Templates
+
+`{env.NAME}` renders empty, whatever `TEMPLATE_ENV_ALLOWLIST` says. Put the value
+into the workflow, or read it in a script.
+
+### Periodic work
+
+Housekeeping (lost agents, the quota queue, volumes, warm pods, definition
+repositories, releases of acp-web-proxy, GitHub checks, approval deadlines, data
+stream retention) is done by workflows that carrier creates at its first start.
+They are listed with the others under the ids `system-…` and can be edited;
+switching one off stops that work. The variables for their intervals
+(`QUOTA_QUEUE_TICK_SECONDS`, `PROXY_RELEASE_CHECK_INTERVAL_S`, …) are used when
+such a workflow is created or reset, not afterwards.
+
+### Network and credentials
+
+- **Addresses entered in the UI** for GitHub, gbrain and Sentry are requested
+  through the client that refuses internal hosts. For a server in your own
+  network, list its host in `EGRESS_ALLOWED_INTERNAL_HOSTS`. Addresses from the
+  deployment's configuration are not restricted.
+- **A stored secret belongs to its host.** When the address of an integration,
+  a data source or a definition repository moves to another host, its secret has
+  to be entered again; so do the deployment's secrets when its configuration is
+  first overridden in the UI.
+- **Definition repositories need git 2.37** or newer for `https`, 2.31 for
+  `ssh`. Older versions ignore options that hold a connection to the checked
+  address, and carrier refuses to sync with them. The image has a newer one.
+
+### No longer available
+
+- `/docs`, `/redoc` and `/openapi.json`. The [API reference](api.md) lists the
+  routes.
+- LangSmith tracing. `LANGCHAIN_*` no longer sends anything; the stored link of
+  an old run is still shown.
+- Error reporting to Sentry through `SENTRY_DSN`. Errors are in the log. The
+  [Sentry integration](sentry.md) is not affected.
+- MCP servers with `transport: sse`. They are reported as unavailable; use
+  `streamable_http`.
+
+## Configuration variables
+
+New:
+
+| Variable | Meaning |
+|---|---|
+| `PORT` | The port the server listens on, default `8000`. The chart passes `config.PORT` on to the container port and the probes |
+| `RUST_LOG` | What is logged: `info` (default), `debug`, `carrier_workflow=debug,info` |
+
+Without effect; remove them when convenient:
+
+| Variable | Instead |
+|---|---|
+| `LANGCHAIN_*` | — |
+| `STATE_DIVERGENCE_PROBE` | — |
+| `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` | the log |
+| `TEMPLATE_ENV_ALLOWLIST` | see [Templates](#templates) |
+| `RUN_OWNERSHIP_ENABLED` | runs always have an owner |
+| `RUN_ACQUIRE_WAIT_S`, `RUN_UNOWNED_GRACE_S`, `SCHEDULE_CLAIM_TTL_S`, `AGENT_CONCURRENCY_TTL_S`, `AGENT_CONCURRENCY_POLL_S` | fixed in the program |
+| `STREAM_GCS_PROJECT` | the project of the bucket |
+| `ENVIRONMENT`, `DEBUG` | `RUST_LOG` |
+
+## Image and chart
+
+- The image starts `carrier serve`. `carrier check` and `carrier healthcheck` are
+  the other commands; the image's health check uses the latter. A `command` or
+  `args` with `uvicorn` in your own manifests has to go.
+- User (10001), port, volumes, `helm`, `git`, `uvx` and `python3` are as before,
+  and so are the contents of the `full` image.
+- New values: `strategy` and `terminationGracePeriodSeconds`. On SIGTERM the
+  backend finishes open requests, stops its runs and gives them up, which takes
+  up to about 70 seconds; a pod killed earlier leaves them to be found when their
+  leases run out.
+- The chart's Role now includes `pods/attach`, which a script on the `k8s`
+  runtime needs to receive a data stream.

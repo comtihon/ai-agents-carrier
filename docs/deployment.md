@@ -2,6 +2,22 @@
 
 The chart in `helm/` renders the deployment, service, ingress, config/secret env wiring and a namespaced RBAC Role that lets the backend manage agent pods.
 
+Coming from the Python version, read [Moving to the Rust version](migration-to-rust.md) first.
+
+## Images
+
+| Tag | Contents |
+|---|---|
+| `v<version>` (`slim`) | the backend, `python3` for `python` steps, `helm`, `git`, `uvx` |
+| `v<version>-full` | the same and a baked [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent), for the `local` agent runtime |
+
+Both run as user 10001 with a read-only root filesystem, are built for
+linux/amd64 only (the script sandbox filters that platform's system calls) and
+start `carrier serve`. The other commands are `carrier check`, which reports what
+is wrong with the configuration and the stored workflows without changing
+anything, and `carrier healthcheck`. `--build-arg SCRIPT_PACKAGES="…"` installs
+Python packages for `sandbox: false` scripts.
+
 ## ServiceAccount and cloud identity
 
 By default the chart creates a ServiceAccount named after the release and runs the pod as it. That account carries no cloud identity, so anything reaching a cloud API from inside the pod (`gcloud`, Cloud Logging, Pub/Sub) has none either. Two ways to give it one:
@@ -226,7 +242,7 @@ executing them. MongoDB decides who does what:
   lost a run can no longer write to it. A paused run (waiting for an approval
   or an agent) has no owner: the replica that receives the approval or the
   agent's callback claims it and resumes it, from the run's own definition
-  snapshot and the MongoDB checkpoint.
+  snapshot and its checkpoint in MongoDB.
 - **Takeover.** Every replica sweeps for running runs whose lease ran out
   (`RUN_TAKEOVER_INTERVAL_S`) and claims them one at a time; the claim is a
   compare-and-set, so one replica gets each. The previous owner, if it is
@@ -239,15 +255,15 @@ executing them. MongoDB decides who does what:
   crash-loop counter is not raised for a hand-over.
 - **Terminate** takes the run from whichever replica executes it, which stops
   that execution.
-- **Schedules.** Cron triggers and carrier's periodic jobs (the waiting-agent
-  watcher, PVC and warm-pod cleanup, the runner release watcher) are documents
-  in the `schedules` collection. Each replica polls it every
-  `SCHEDULE_POLL_S`; a fire is claimed by exactly one, and a cron run carries
+- **Schedules.** Only `cron` triggers have times. Carrier's own periodic work
+  (lost agents, volumes, warm pods, runner releases, ...) is started by them
+  too, in workflows whose ids begin with `system-`; they are listed with the
+  others and can be edited or switched off. Each replica looks for due times
+  every `SCHEDULE_POLL_S`; a fire is claimed by exactly one, and its run carries
   `trigger_message_id` `cron:<workflow>:<step>:<fire time>`, unique per
   workflow, so a fire re-run after a replica died mid-fire starts no second
-  run. Saving, disabling or deleting a workflow rewrites its schedules for
-  every replica. Existing cron workflows get their schedule documents at the
-  first startup of this version; no migration step is needed.
+  run. Saving, disabling or deleting a workflow changes its schedules for
+  every replica.
 
 `replicaCount` in the Helm chart may be raised above 1 with these limits,
 which still need one replica (or are not guaranteed with more):
@@ -273,8 +289,9 @@ which still need one replica (or are not guaranteed with more):
 - **In-memory checkpointer.** Without MongoDB checkpoints a paused run cannot
   move between replicas.
 
-`RUN_OWNERSHIP_ENABLED=false` restores the single-replica behaviour (no
-leases; every incomplete run is resumed at startup).
+The pod gets `terminationGracePeriodSeconds` (90) to finish requests and hand
+its runs over; the backend itself needs up to about 70 seconds. Killed earlier,
+it leaves its runs to be found when their leases run out.
 
 ## Keeping the pod in place (cluster autoscaler)
 
@@ -299,7 +316,7 @@ the old instance, and runs that start on the new one wait `ACP_RUNNER_WAIT_S`
 for a runner that never comes.
 
 The instance takeover fixes this through a generation counter in MongoDB
-(collection `carrier_instances`, one document per carrier service, keyed by
+(one entry of `carrier_key_values` per carrier service, keyed by
 `K_SERVICE` or `INSTANCE_TAKEOVER_KEY`, so two carrier services sharing a
 database never displace each other):
 
@@ -325,7 +342,7 @@ database never displace each other):
      is not a crash, so repeated deploys never quarantine a long run;
    - removes its generation from the live list. That is the acknowledgement
      the new process waits for;
-   - exits the process at once (`os._exit`). Cloud Run reaps the instance and
+   - exits the process. Cloud Run reaps the instance and
      does not start another, since the revision has no traffic.
 4. The old process stops the runs it was executing and ends their leases
    (see [Several replicas](#several-replicas-run-ownership-and-schedules)), so
@@ -444,7 +461,7 @@ Every step's output is written to the data stream store (GCS when
 `STREAM_BACKEND=gcs`) under the run's folder, `runs/<run_id>/<step_id>[-<n>].md`:
 a short markdown header (step, type, run, iteration, timestamp) followed by the
 values in one fenced ```` ```json ```` block that parses back exactly. Workflow
-state, the LangGraph checkpoint, `run.state` and `run.step_outputs` keep a
+state, the checkpoint, `run.state` and `run.step_outputs` keep a
 reference instead of the value:
 
 ```json

@@ -19,6 +19,8 @@
 | `GBRAIN_TOKEN_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
 | `GBRAIN_WAKE_SECRET` | unset | Shared secret of gbrain's signed wake push (`POST /api/v1/integrations/gbrain/wake`); unset refuses wake pushes; never forwarded to agents |
 | `GBRAIN_CALL_OPERATIONS` | the executor contract's operations + read operations | Comma-separated allowlist of gbrain operations `gbrain_call` steps may call |
+| `PORT` | `8000` | Port the server listens on (Helm: `config.PORT`; the container port follows) |
+| `RUST_LOG` | `info` | What is logged, by level and module: `debug`, `carrier_workflow=debug,info` |
 | `BASE_URL` | `http://localhost:8000` | Public URL — used to build approval callback links |
 | `WEBHOOK_SECRET` | — | HMAC-SHA256 secret for incoming webhook signatures |
 | `PUBSUB_ENABLED` | `false` | Subscribe to the topics of `pubsub` trigger steps |
@@ -41,7 +43,7 @@
 | `AUTH_READ_ROLES` | `[]` | Roles granted READ (`GET`/`HEAD`/`OPTIONS`, and the `list_*` / `get_*` tools) |
 | `AUTH_WRITE_ROLES` | `[]` | Roles granted WRITE (`POST`/`PUT`/`PATCH`, creates, updates, run control) |
 | `AUTH_DELETE_ROLES` | `[]` | Roles granted DELETE (`DELETE`, and the `delete_*` tools) |
-| `AUTH_ADMIN_ROLES` | `[]` | Roles granted ADMIN — `python` steps with `sandbox: false`, which run inside the backend process. Keep this narrowest |
+| `AUTH_ADMIN_ROLES` | `[]` | Roles granted ADMIN — `python` steps with `sandbox: false`, which run with the backend's environment and rights. Keep this narrowest |
 | `AUTH_SUPER_ADMIN_ROLES` | `[]` → `AUTH_ADMIN_ROLES` | Roles granted SUPER_ADMIN — system-wide visibility (every private and team resource, every run) and team management. Empty falls back to `AUTH_ADMIN_ROLES`; set it when ADMIN is a broad operations role |
 | `AUTH_DENY_ROLES` | `["CLIENT", "CLIENT_ADMIN", "CLIENT_PROJECT_MANAGER", "CLIENT_VIEWER", "ORG_USER_MANAGER"]` | Roles that deny everything, even alongside an allowed role — the customer roles of an identity provider shared with staff. Checked before the lists above, and against the token's roles even when a login script replaces them. `[]` disables it |
 | `AUTH_LOGIN_SCRIPT` | — | JavaScript run when a user logs in, to derive their roles, profile and team from the token (see [Login script](access-control.md#login-script)) |
@@ -56,7 +58,6 @@
 | `STEP_OUTPUT_INLINE_MAX_BYTES` | `256` | Outputs whose JSON is at most this size also stay inline (they are no bigger than their reference) |
 | `STEP_INPUT_HYDRATE_MAX_BYTES` | `33554432` | Cap on stored outputs resolved into memory for one step before it runs |
 | `STEP_OUTPUT_DISPLAY_MAX_BYTES` | `2097152` | Stored outputs a run API response resolves inline for display; the rest stay references with a `download_url` |
-| `STATE_DIVERGENCE_PROBE` | `false` | Log every key where the runner's hand-merged run state disagrees with the LangGraph checkpoint. Diagnostic only — never writes — and costs one extra checkpoint read per node |
 | `DOCKER_REGISTRY_USERNAME` | — | Registry username for pulling private images (DockerRuntime) |
 | `DOCKER_REGISTRY_PASSWORD` | — | Registry password / token for pulling private images |
 | `LOCAL_AGENT_DIR` | — (`/opt/pi-cloud-agent` in the `-full` image) | Path to a [pi-cloud-agent](https://github.com/comtihon/pi-cloud-agent) checkout. Required for the `local` agent runtime |
@@ -78,14 +79,11 @@
 | `ACP_RUNNER_ENROLLMENT_TTL_S` | `600` | How long a machine's approval number stays valid |
 | `ACP_RUNNER_ENROLL_ROLES` | `[]` | Roles allowed to approve machines (on top of WRITE); empty = anyone with WRITE. Super admins always may |
 | `RUN_RECOVERY_MAX_ATTEMPTS` | `3` | A run taken over (or resumed at startup) this many times in a row without finishing a step is failed instead, and its workflow disabled. `0` turns the guard off |
-| `RUN_OWNERSHIP_ENABLED` | `true` | [Distributed run ownership](deployment.md#several-replicas-run-ownership-and-schedules): the replica executing a run holds a lease on it, run writes are fenced on the run's epoch, and a peer takes over a run whose lease ran out. `false`: no leases; each process resumes every run left running when it starts (one replica only) |
+| `RUN_OWNERSHIP_ENABLED` | `true` | [Distributed run ownership](deployment.md#several-replicas-run-ownership-and-schedules): the replica executing a run holds a lease on it, run writes are fenced on the run's epoch, and a peer takes over a run whose lease ran out. Always on: `false` has no effect |
 | `RUN_LEASE_TTL_S` | `60` | How long a run's lease lasts without a heartbeat; a replica that died mid-run is taken over this long (plus one sweep) after its last heartbeat |
 | `RUN_HEARTBEAT_S` | `15` | How often the executing replica renews its run leases (keep well under the TTL) |
-| `RUN_ACQUIRE_WAIT_S` | `15` | Longest a resume waits for another replica to let go of a run it is just pausing |
 | `RUN_TAKEOVER_INTERVAL_S` | `15` | How often every replica looks for runs to take over |
-| `RUN_UNOWNED_GRACE_S` | `60` | A running run with no lease at all (written before ownership existed, or left `running` by a resume that never claimed it) is taken over once it has not been written for this long |
-| `SCHEDULE_POLL_S` | `5` | How often each replica polls the `schedules` collection for due cron fires and periodic jobs (also the worst-case delay of a fire) |
-| `SCHEDULE_CLAIM_TTL_S` | `120` | A claimed fire whose replica stopped renewing the claim for this long is re-run by another replica, with the same fire key |
+| `SCHEDULE_POLL_S` | `5` | How often each replica looks for due `cron` fires (also the worst-case delay of a fire) |
 | `CRON_MISFIRE_GRACE_S` | `300` | A cron fire found later than this after its time is a misfire (`misfire: skip` drops it, `catch_up_once` runs it once); a step's `misfire_grace_s` overrides it |
 | `INSTANCE_TAKEOVER_ENABLED` | unset: on on Cloud Run (`K_SERVICE` set) with `WORKFLOW_BACKEND=mongodb`, off elsewhere | The newest process claims a generation in MongoDB and older ones hand over (close runner sockets, exit), so one process serves runners and runs (see [Deployment](deployment.md#one-serving-instance-instance-takeover)). Keep it off on Kubernetes |
 | `INSTANCE_TAKEOVER_POLL_S` | `5` | How often each process reads the generation document |
@@ -105,32 +103,12 @@
 | `QUOTA_RETRY_SECONDS` | `3600` | A runtime out of quota that gave no reset time (or out of credits) is tried again after this long, and again after each failed try |
 | `QUOTA_QUEUE_TICK_SECONDS` | `30` | How often the quota queue looks for locks that are due (min 5) |
 
-## Error reporting (Sentry SDK)
+## Error reporting
 
-carrier can send its own unhandled exceptions and `ERROR` log records to a
-Sentry project. This is separate from the [Sentry integration](sentry.md)
-(`SENTRY_URL`, `SENTRY_ORG`, `SENTRY_AUTH_TOKEN`, `SENTRY_CLIENT_SECRET`),
-which lets workflows read and update Sentry issues; either works without the
-other, and they may point at different Sentry organisations.
-
-| Variable | Default | Description |
-|---|---|---|
-| `SENTRY_DSN` | — (off) | DSN of the Sentry project carrier reports to. Empty turns error reporting off. Treated as a secret: masked in logs and outputs, never forwarded to agents, readable from Secret Manager via `SECRET_REFS` |
-| `SENTRY_ENVIRONMENT` | `production` | Sentry environment of the events (`staging`, `home`, …) |
-| `SENTRY_RELEASE` | carrier's version | Release the events are tagged with |
-| `SENTRY_TRACES_SAMPLE_RATE` | `0` | Fraction (0–1) of requests sent as performance traces; `0` sends errors only |
-
-What leaves the process: events are sent without PII (`send_default_pii`
-off), without request bodies, cookies or query strings, without local
-variables, and with credential headers (`Authorization`, `Cookie`, API key /
-token / signature headers) removed. Every string of an event, breadcrumbs
-included, is passed through the same secret masker as logs and run outputs
-(every secret value carrier knows becomes `****`) and through the
-credential-shape redactor. Only the FastAPI/Starlette and logging
-integrations are enabled; the SDK's auto-enabled ones (HTTP clients, MongoDB,
-LangChain) stay off, so prompts, queries and outbound requests are not
-collected. A DSN that fails to initialise logs a warning and leaves reporting
-off; it never stops carrier from starting.
+Errors are written to the log. `SENTRY_DSN` and the variables that belong to it
+are accepted and have no effect. The [Sentry integration](sentry.md)
+(`SENTRY_URL`, `SENTRY_ORG`, `SENTRY_AUTH_TOKEN`, `SENTRY_CLIENT_SECRET`), which
+lets workflows read and update Sentry issues, does not depend on them.
 
 ## Docker runtime — private registry auth
 

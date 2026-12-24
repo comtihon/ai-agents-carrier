@@ -52,7 +52,8 @@ Starts a run on a schedule.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `schedule` | yes | — | 5-field cron expression. A step without one is not registered. |
+| `schedule` | one of | — | 5-field cron expression, read as standard cron does: weekdays are 0 or 7 (Sunday) to 6 (Saturday) or names (`mon-fri`), and when both the day of the month and the day of the week are restricted, a day that matches either fires. |
+| `every` | one of | — | An interval instead: `15s`, `5m`, `2h`. A step with neither starts nothing. |
 | `timezone` | no | `UTC` | IANA zone the expression is read in. An unknown zone falls back to UTC with a warning. |
 | `request_template` | no | `Scheduled run of <workflow id>` | The run's `request`. Only `{now}` (ISO timestamp) and `{date}` (`YYYY-MM-DD`) are replaced. |
 | `misfire` | no | `skip` | A fire more than `misfire_grace_s` late: `skip` drops it, `catch_up_once` runs it once. |
@@ -62,7 +63,7 @@ Starts a run on a schedule.
 
 **Writes:** `{triggered_at, type: "cron"}` under `output_key`.
 
-The schedule is stored in MongoDB (`schedules`) and shared by every carrier
+The next time of each schedule is stored in MongoDB and shared by every carrier
 replica: each fire starts exactly one run, whichever replicas are up. Saving
 the workflow reschedules it, disabling it stops the fires, and switching it
 back on starts from the next fire time (no catch-up of the time it was off).
@@ -782,7 +783,7 @@ both are present the library copy wins. See
 | `code` | one of | — | Inline script. |
 | `script_id` | one of | — | Library script id. |
 | `stream` | no | — | State key holding a `data_source` result; the script gets `records()`, `stream_records` and `stream_truncated`. |
-| `sandbox` | no | `true` | Run isolated. `false` runs inside the backend process and needs ADMIN. |
+| `sandbox` | no | `true` | Run isolated. `false` runs it as a child process with the backend's environment and credentials, and needs ADMIN. |
 | `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
 | `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
 | `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
@@ -810,7 +811,9 @@ kernel without `CONFIG_SECCOMP_FILTER`), the sandbox refuses to run the script.
 Because of it, a sandboxed `python` step needs only WRITE on every runtime,
 `local` included. Only `sandbox: false` needs ADMIN (when
 `AUTH_ENFORCE_PERMISSIONS` is on). Use `sandbox: false` only for trusted
-infrastructure code: it can read the backend's environment and credentials.
+infrastructure code: it can read the backend's environment and credentials. It
+has Python's standard library, and what the image was built with
+(`--build-arg SCRIPT_PACKAGES="…"`).
 
 Sandbox defaults come from `SCRIPT_SANDBOX_IMAGE`, `SCRIPT_SANDBOX_TIMEOUT` and
 `SCRIPT_SANDBOX_MEMORY_MB`.
@@ -946,7 +949,7 @@ routed to the end, so the steps after it run exactly once.
 - A step that records its error in state instead of failing (an `llm` or
   `python` step, for example) counts as a normal arrival and can win. Check its
   output downstream if that matters.
-- It changes what runs, not when: LangGraph steps are synchronous across
+- It changes what runs, not when: steps are synchronous across
   branches, so the steps after it still wait while another branch is busy.
 
 ### `workflow` — start another workflow {#workflow}

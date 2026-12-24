@@ -26,6 +26,16 @@ must not own.
 {{- end -}}
 
 {{/*
+Non-empty when the app ConfigMap has anything in it. The ConfigMap and the
+deployment's envFrom ask here, so that neither exists without the other.
+*/}}
+{{- define "ai-agents-carrier.hasConfig" -}}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey (.Values.sandbox).namespace (.Values.agentIdentity).enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
 Env var carrying one MCP server's bearer token. Explicit `apiKeyEnv` wins;
 otherwise <NAME>_MCP_API_KEY, so a single secret-ref is enough per server.
 Call with the integration entry as the context.
