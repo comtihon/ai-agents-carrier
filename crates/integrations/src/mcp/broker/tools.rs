@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_core::integrations::McpAuth;
 use carrier_core::ports::glob_match;
-use carrier_core::{Error, Object, Result, Value};
+use carrier_core::{json, Error, Object, Result, Value};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::Permissions;
+use crate::github::{Permissions, ResolveTool};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -135,6 +136,33 @@ impl McpSession {
         let repositories = options.get("repositories").map(string_list).unwrap_or_default();
         Ok(Narrowing { repositories, permissions })
     }
+
+    /// Whether carrier itself answers calls of the tool.
+    fn is_own(&self, tool: &str) -> bool {
+        self.upstream.server.auth == McpAuth::GithubApp && tool == ResolveTool::NAME
+    }
+
+    /// The limits for [`ResolveTool`], when this agent has it: its grant must
+    /// allow the tool, name the repositories and let it write to them.
+    fn resolving(&self) -> Option<Narrowing> {
+        if !self.is_own(ResolveTool::NAME) || !self.allowed(ResolveTool::NAME) || self.upstream.github().is_err() {
+            return None;
+        }
+        self.narrowing().ok().filter(|limits| ResolveTool::usable(&limits.repositories, &limits.permissions))
+    }
+
+    async fn resolve(&self, limits: &Narrowing, arguments: Object) -> Result<Value> {
+        let Narrowing { repositories, permissions } = limits;
+        let tool = ResolveTool { github: self.upstream.github()?, repositories, permissions };
+        match tool.call(arguments).await {
+            Ok(answer) => Ok(json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false})),
+            // The agent can do something about these.
+            Err(error @ (Error::Invalid(_) | Error::Forbidden(_) | Error::Conflict(_) | Error::NotFound(_))) => {
+                Ok(failed_call(&error.to_string()))
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[async_trait]
@@ -159,7 +187,11 @@ impl McpService for McpSession {
             }
         };
         drop(cache);
-        Ok(tools.into_iter().filter(|tool| self.allowed(&text(&tool["name"]))).collect())
+        let upstream = tools.into_iter().filter(|tool| {
+            let name = text(&tool["name"]);
+            !self.is_own(&name) && self.allowed(&name)
+        });
+        Ok(upstream.chain(self.resolving().map(|_| ResolveTool::description())).collect())
     }
 
     async fn call_tool(&self, tool: &str, arguments: Object) -> Result<Value> {
@@ -169,7 +201,15 @@ impl McpService for McpSession {
             log("denied");
             return Ok(failed_call(&format!("tool '{tool}' is not granted to this agent")));
         }
-        let called = async { self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await };
+        let called = async {
+            if !self.is_own(tool) {
+                return self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await;
+            }
+            match self.resolving() {
+                Some(limits) => self.resolve(&limits, arguments).await,
+                None => Ok(failed_call("this tool needs github_repositories and contents: write")),
+            }
+        };
         match called.await {
             Ok(result) => {
                 log(if result["isError"] == true { "error" } else { "ok" });

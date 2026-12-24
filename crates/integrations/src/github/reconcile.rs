@@ -7,15 +7,15 @@ use async_trait::async_trait;
 use carrier_core::model::{Run, RunStatus};
 use carrier_core::ports::{MaintenanceJob, RunFilter, StartRun};
 use carrier_core::{json, Error, Object, Result, Value};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::events::{EventKind, GitHubEvent};
 use super::policy::{Dedupe, Rule};
-use super::router::{head_key, trigger_pull, Router};
+use super::router::{attempt_key, head_key, trigger_pull, Router};
 use crate::shared::json::text;
 
 /// Attempts are counted this long; a head commit is rarely older.
-const REMEMBER: Duration = Duration::from_secs(30 * 24 * 3600);
+pub(super) const REMEMBER: Duration = Duration::from_secs(30 * 24 * 3600);
 const RECENT_RUNS: u32 = 100;
 
 /// Starts the workflow of a `dedupe: pr_head` rule again when its run for the
@@ -66,9 +66,12 @@ impl ReconcileJob {
             return Ok(false);
         }
         for attempt in 1..=max_attempts {
-            let retry_key = format!("{key}:retry{attempt}");
-            if runs.find_by_dedup_key(&rule.workflow_id, &retry_key).await?.is_some() {
-                continue;
+            let retry_key = attempt_key(key, attempt);
+            match runs.find_by_dedup_key(&rule.workflow_id, &retry_key).await? {
+                None => {}
+                Some(run) if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) => continue,
+                // A later attempt got through.
+                Some(_) => return Ok(false),
             }
             // Counts also when the run is deleted later.
             let claim = format!("reconcile:{}:{retry_key}", rule.workflow_id);
@@ -108,12 +111,15 @@ impl ReconcileJob {
     }
 }
 
-fn number(params: &Object, name: &str, default: u64) -> Result<u64> {
+pub(super) fn minutes_ago(minutes: u64) -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::minutes(i64::try_from(minutes).unwrap_or(i64::MAX / 100_000))
+}
+
+/// A numeric parameter of a job.
+pub(super) fn number(job: &str, params: &Object, name: &str, default: u64) -> Result<u64> {
     match params.get(name) {
         None | Some(Value::Null) => Ok(default),
-        Some(value) => {
-            text(value).parse().map_err(|_| Error::Invalid(format!("github.reconcile: {name} is not a number")))
-        }
+        Some(value) => text(value).parse().map_err(|_| Error::Invalid(format!("{job}: {name} is not a number"))),
     }
 }
 
@@ -128,9 +134,9 @@ impl MaintenanceJob for ReconcileJob {
     }
 
     async fn run(&self, params: Object) -> Result<Value> {
-        let max_attempts = number(&params, "max_attempts", 2)?;
-        let min_age = number(&params, "min_age_minutes", 10)?;
-        let before = Utc::now() - chrono::Duration::minutes(i64::try_from(min_age).unwrap_or(i64::MAX / 100_000));
+        let max_attempts = number(self.name(), &params, "max_attempts", 2)?;
+        let min_age = number(self.name(), &params, "min_age_minutes", 10)?;
+        let before = minutes_ago(min_age);
         let policy = self.router.github.policy().await?;
         let (mut started, mut examined, mut errors) = (0, 0, 0);
         for rule in policy.rules.iter().filter(|r| r.enabled && r.dedupe == Dedupe::PrHead) {

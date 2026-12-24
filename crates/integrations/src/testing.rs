@@ -272,11 +272,14 @@ pub fn fatal(outcome: Result<NodeOutcome, NodeError>) -> String {
 }
 
 type Answers = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
+/// Request → the answer it changes, once.
+type Changes = Arc<Mutex<HashMap<String, (String, u16, Value)>>>;
 
 /// A scripted JSON API. Requests nobody scripted get 404.
 pub struct Api {
     pub server: wiremock::MockServer,
     answers: Answers,
+    changes: Changes,
 }
 
 impl Api {
@@ -284,11 +287,16 @@ impl Api {
         let server = wiremock::MockServer::start().await;
         let answers = Answers::default();
         let script = Arc::clone(&answers);
+        let changes = Changes::default();
+        let changing = Arc::clone(&changes);
         let respond = move |request: &wiremock::Request| {
             let method = &request.method;
             let path = request.url.path();
             let query = request.url.query().map(|q| format!("?{q}")).unwrap_or_default();
             let mut script = script.lock().unwrap();
+            if let Some((call, status, body)) = changing.lock().unwrap().remove(&format!("{method} {path}")) {
+                script.insert(call, vec![(status, body)]);
+            }
             let key = [format!("{method} {path}{query}"), format!("{method} {path}")]
                 .into_iter()
                 .find(|key| script.contains_key(key));
@@ -309,7 +317,7 @@ impl Api {
             }
         };
         wiremock::Mock::given(wiremock::matchers::any()).respond_with(respond).mount(&server).await;
-        Self { server, answers }
+        Self { server, answers, changes }
     }
 
     pub fn url(&self) -> String {
@@ -325,6 +333,12 @@ impl Api {
     /// Answer so once the earlier answers are used up.
     pub fn then(&self, call: &str, status: u16, body: Value) -> &Self {
         self.answers.lock().unwrap().entry(call.to_owned()).or_default().push((status, body));
+        self
+    }
+
+    /// The next request `METHOD /path` changes the answer to `call`.
+    pub fn when(&self, request: &str, call: &str, status: u16, body: Value) -> &Self {
+        self.changes.lock().unwrap().insert(request.to_owned(), (call.to_owned(), status, body));
         self
     }
 

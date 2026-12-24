@@ -53,7 +53,7 @@ impl Dag<'_> {
             News::Ended(outcome) if working || (running && is_last && attempt.status != AttemptStatus::Cancelled) => {
                 self.ended(&job_id, n, &outcome);
             }
-            News::Asked(_) | News::Lost | News::Ended(_) => {}
+            News::Asked(_) | News::Used | News::Lost | News::Ended(_) => {}
         }
     }
 

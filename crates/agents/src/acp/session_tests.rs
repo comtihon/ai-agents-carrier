@@ -272,6 +272,39 @@ async fn a_spent_account_ends_the_attempt_with_a_checkpoint() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn after_a_quota_stop_the_session_goes_on_without_its_task_again() {
+    let checkpoint =
+        json!({ "agent_id": "a", "session_id": "s9", "cwd": "/workspace", "limited_at": "2026-05-01T10:00:00Z" });
+    let trial = trial_with(json!({}), &[], Some(checkpoint)).await;
+    let fake = fake([vec![says("done"), ended()]]);
+    assert_eq!(trial.output(&fake).await["result"], "done");
+    let methods = fake.methods();
+    assert!(methods.contains(&"session/load".into()) && !methods.contains(&"session/new".into()), "{methods:?}");
+    let prompts = fake.prompts();
+    assert!(prompts.len() == 1 && !prompts[0].contains("do it"), "{prompts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_an_attempt_used_is_known_however_it_ends() {
+    let used =
+        json!({ "_meta": { "carrier": { "usage": { "input_tokens": 1, "output_tokens": 2, "total_tokens": 3 } } } });
+    let message = "You've hit your limit";
+    let spent = json!({ "error": { "code": -32603, "message": message, "data": used } });
+    let trial = trial().await;
+    trial.bench.desk.inbox.send("r", "also this", false);
+    assert!(trial.run(&fake([vec![says("x"), ended()], vec![spent]])).await.is_err());
+    let told = json!({ "input_tokens": 6, "output_tokens": 9, "total_tokens": 15 });
+    assert_eq!(trial.bench.state().await["_live_token_usage_s"], told);
+
+    // A turn that does not say what it used is not taken for one without cost.
+    let silent = json!({ "error": { "code": -32603, "message": message } });
+    let trial = trial_with(json!({}), &[], None).await;
+    trial.bench.desk.inbox.send("r", "also this", false);
+    assert!(trial.run(&fake([vec![says("x"), ended()], vec![silent]])).await.is_err());
+    assert_eq!(trial.bench.state().await["_live_token_usage_s"]["incomplete"], true);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_overloaded_provider_is_waited_for_in_the_session() {
     let busy = json!({ "error": { "code": 1, "message": "HTTP 429 Too Many Requests" } });
     let fake = fake([vec![says("half"), busy], vec![says("whole"), ended()]]);

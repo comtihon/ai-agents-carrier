@@ -5,11 +5,12 @@
 
 mod llm;
 mod prompt;
+mod schema;
 
 use async_trait::async_trait;
 use carrier_core::ports::Usage;
 use carrier_core::{Error, Object};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{DynamicConfig, JobSpec};
 use crate::record::{DynamicRecord, Situation};
@@ -65,25 +66,30 @@ impl ActionKind {
     }
 }
 
+/// Models write `null` for a field that does not apply.
+fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+    Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
 /// One step of a decision. Which fields matter depends on the kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetaAction {
     pub kind: ActionKind,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub jobs: Vec<JobSpec>,
     #[serde(default)]
     pub job_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub job_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub text: String,
     /// Cut the agent's current turn short.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub interrupt: bool,
     /// Stop the agent and start the job over.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub restart: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub changes: Object,
 }
 

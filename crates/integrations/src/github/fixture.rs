@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use carrier_core::{json, Value};
 use carrier_net::gcp::GcpClient;
 use carrier_steps::Effects;
@@ -18,6 +20,13 @@ use crate::testing::{clients, vault, Api, FixedToken, MemoryKv, MemoryRepo, Star
 pub const KEY_VERSION: &str = "kms/github-app/1";
 pub const WEBHOOK_SECRET: &str = "gh-webhook-secret-value";
 pub const REPO: &str = "/repos/acme/api";
+/// The head branch of [`pull`].
+pub const BRANCH: &str = "dependabot/uv/httpx-0.28.1";
+/// The same in the path of a request.
+pub const BRANCH_PATH: &str = "dependabot/uv/httpx%2D0%2E28%2E1";
+
+/// Files of a commit: path, mode and content.
+pub type Files<'a> = &'a [(&'a str, &'a str, &'a str)];
 
 pub struct Hub {
     pub api: Api,
@@ -32,7 +41,8 @@ pub fn pull() -> Value {
     json!({
         "number": 7, "title": "Bump httpx from 0.28.0 to 0.28.1", "state": "open", "draft": false, "merged": false,
         "mergeable": true, "html_url": "https://github.com/acme/api/pull/7", "user": {"login": "dependabot[bot]"},
-        "base": {"ref": "staging"}, "head": {"ref": "dependabot/uv/httpx-0.28.1", "sha": "abc123"},
+        "base": {"ref": "staging", "repo": {"full_name": "acme/api"}},
+        "head": {"ref": BRANCH, "sha": "abc123", "repo": {"full_name": "acme/api"}},
         "labels": [{"name": "dependencies"}],
     })
 }
@@ -139,6 +149,54 @@ impl Hub {
         }
     }
 
+    /// The head of pull request 7, on its branch.
+    pub fn head(&self, sha: &str, mergeable: Value) {
+        let mut pr = with(pull(), json!({"mergeable": mergeable}));
+        pr["head"]["sha"] = json!(sha);
+        self.pulls(&[pr]);
+    }
+
+    /// `staging` is at `tip`, one commit ahead of `last`, where pull request 7
+    /// began; its head `abc123` cannot be merged by GitHub. Files of the three.
+    pub fn diverged(&self, last: Files<'_>, head: Files<'_>, tip: Files<'_>) {
+        self.head("abc123", json!(false));
+        self.api
+            .on(&format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": "tip"}}))
+            .on(&format!("GET {REPO}/branches/{BRANCH_PATH}"), 200, json!({"protected": false}))
+            .on(&format!("POST {REPO}/git/trees"), 201, json!({"sha": "merged-tree"}))
+            .on(&format!("POST {REPO}/git/commits"), 201, json!({"sha": "merged"}))
+            .on(&format!("PATCH {REPO}/git/refs/heads/{BRANCH_PATH}"), 200, json!({}))
+            .on(&format!("PUT {REPO}/pulls/7/update-branch"), 202, json!({}));
+        self.compared("tip", "abc123", 1);
+        for (commit, files) in [("last", last), ("abc123", head), ("tip", tip)] {
+            let entry = |(path, mode, content): &(&str, &str, &str)| {
+                let sha = blob_id(content);
+                let blob = json!({"encoding": "base64", "content": STANDARD.encode(latin1(content))});
+                self.api.on(&format!("GET {REPO}/git/blobs/{sha}"), 200, blob);
+                json!({"path": path, "mode": mode, "type": if *mode == "160000" { "commit" } else { "blob" }, "sha": sha})
+            };
+            let entries: Vec<Value> = files.iter().map(entry).collect();
+            let tree = format!("{commit}tree");
+            self.api.on(&format!("GET {REPO}/git/trees/{tree}"), 200, json!({"truncated": false, "tree": entries})).on(
+                &format!("GET {REPO}/git/commits/{commit}"),
+                200,
+                json!({"tree": {"sha": tree}}),
+            );
+        }
+    }
+
+    /// `head` lacks `behind` commits of `base`.
+    pub fn compared(&self, base: &str, head: &str, behind: u64) {
+        let answer = json!({"behind_by": behind, "merge_base_commit": {"sha": "last"}});
+        self.api.on(&format!("GET {REPO}/compare/{base}...{head}"), 200, answer);
+    }
+
+    /// Requests that change the repository.
+    pub async fn writes(&self) -> Vec<String> {
+        let all = self.api.calls("").await;
+        all.into_iter().filter(|c| !c.starts_with("GET") && c.contains(REPO)).collect()
+    }
+
     pub fn commit(&self, sha: &str, message: &str) {
         self.api.on(&format!("GET {REPO}/commits/{sha}"), 200, json!({"commit": {"message": message}}));
     }
@@ -181,6 +239,19 @@ impl Hub {
     pub fn reconciler(&self) -> ReconcileJob {
         ReconcileJob::new(self.router.clone())
     }
+}
+
+/// The id of a file's content.
+pub fn blob_id(content: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Characters as single bytes, so that a test can write what is not UTF-8.
+fn latin1(content: &str) -> Vec<u8> {
+    content.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect()
 }
 
 pub fn installation() -> Value {

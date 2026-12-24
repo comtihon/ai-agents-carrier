@@ -8,6 +8,10 @@ next to the data source they share,
 Every file starts with a comment block: what it does, what to configure, and
 which systems it touches.
 
+[Dependabot pull requests](workflows.md#on_finish-dependabot), which uses the
+GitHub App, is in
+[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples).
+
 | Example | Trigger | Nodes it shows |
 |---|---|---|
 | [Sentry issue to fix PR](#sentry-issue-to-fix-pr) | `sentry_trigger` | `sentry`, `python`, `llm`, agent, `human_approval` with Slack |

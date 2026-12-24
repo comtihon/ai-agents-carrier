@@ -405,7 +405,7 @@ it when the work does not have a fixed shape.
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
-| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4). |
+| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
@@ -414,9 +414,28 @@ it when the work does not have a fixed shape.
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
 | `output_key` | no | step id | Where the result goes. |
 
-**Writes:** `{status, summary, error, jobs}` under `output_key`, where `jobs`
-maps each job id to its category, agent, status and output. Decisions a person
-made are appended to `approval_history`.
+**Writes** under `output_key`; `output_mapping` (`{result key: state key}`)
+copies single fields. Decisions a person made are appended to
+`approval_history`.
+
+| Key | Meaning |
+|---|---|
+| `status`, `summary`, `error` | How the step ended: `completed`, `needs_human` or `failed`. |
+| `jobs` | Job id → its category, agent, status and output. |
+| `approved` | `true` when the step completed and, if any job reported a `head_sha`, `validated_head_sha` is the one pushed last. A plan that pushes commits and has no validation job is never approved. |
+| `validated_head_sha` | The commit the latest finished validation job passed: the last one the jobs it depends on had pushed when it started. `null` when it did not pass, or there was none. |
+| `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
+| `needs_human`, `needs_human_question` | Only when a person must act. |
+| `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
+| `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
+
+**Commits and validation:** a `fail` verdict sends the work back to its coder.
+A coder that then reports no new `head_sha` is escalated (in `bypass`: the step
+ends with `needs_human`). When no commit can help, because the failing check
+fails on the base branch, too, or for something outside the change, the coder
+returns `outside_change: "<why>"` instead. That ends the step as `completed`
+with `approved: false` and the reason in `blocked_by_repository`, so that the
+workflow can report it once. Next to a new `head_sha` the field is ignored.
 
 **Pausing:** a decision that needs a person pauses the run at the step
 (`waiting_approval`) with Approve / Reject; jobs already running keep running.
@@ -426,6 +445,9 @@ Rejecting a decision is an instruction to the meta-agent, not the end of the
 run.
 
 **Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+An answer of the meta-agent that cannot be used is sent back twice with what is
+wrong; after that it is asked again later (30 seconds, 2 and 8 minutes, also
+across restarts) while running jobs go on. Then the step fails.
 A job attempt that hits its runtime's usage limit fails the step when the
 workflow has `fail_on_quota: true` (the default). Otherwise it is not a
 failure: the job waits for the quota and runs again, without using a retry or
@@ -435,6 +457,30 @@ asking the meta-agent ([usage limits](workflows.md#usage-limits-and-credits-fail
 agent step, so runtimes, add-ons and the quality gate apply. The step is
 validated on save: an empty pool, a job slot no pool agent may fill, or an
 inconsistent `plan` is refused.
+
+#### Token budget {#dynamic-token-budget}
+
+`limits.token_budget` is a whole number of at least 1; without it, or with
+`null`, there is no limit. `0` is refused.
+
+* Counted are input (cached input included) and output tokens of every agent
+  job, attempt and resume, of the quality gate on their output, and of the
+  meta-agent. They add up over **all runs for the same pull request**
+  (`repo#pr_number` of the run's `trigger_payload`, whatever the workflow), or
+  over the run when no pull request started it. Deleting a run does not give
+  its tokens back.
+* The budget is checked before every start and whenever usage arrives: when an
+  attempt ends, and while it works if its agent reports live usage. An agent
+  that reports only at the end can go over the budget by one attempt.
+* When it is used up, no job starts, running ones are stopped, and the step
+  ends with `needs_human: true`, `budget_exceeded: true` and one question that
+  names the used and the allowed tokens, in every `automation` mode.
+* `tokens_used` is `{input, cached_input, output, total}`: `cached_input` is
+  part of `input`, `total` is `input + output`. `usage_unknown_jobs` lists the
+  jobs with an attempt that did not say what it used, or was cut off; the real
+  number is higher then. ACP adapters report usage with the end of a turn, if
+  at all; HTTP agents with `token_usage` in their final output, or live with
+  `__token__:` messages.
 
 ### `execute` — run a coding task in OpenHands {#execute}
 
@@ -595,6 +641,28 @@ Slack's own `ts` / `user` / `thread_ts` names added.
 
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
 credential never lives in a workflow, and errors are scrubbed of it.
+
+### `github` — one operation on a GitHub issue or pull request {#github}
+
+Acts as the connected GitHub App, without an agent: `get_issue` (default),
+`comment`, `add_labels`, `remove_labels`, `merge`, `check_pr_open`,
+`sync_branch` (bring a pull request's branch up to date) or `check_mergeable`
+(no conflicts, the expected head, and what its checks say). Fields and output
+are documented in [GitHub: the `github` step](github.md#the-github-step).
+
+```yaml
+- id: ready
+  type: github
+  operation: check_mergeable
+  expected_head_sha: "{sync.result.head_sha}"
+  wait_for_checks: true
+```
+
+**Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
+the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
+is set. `merge`, `sync_branch` and `check_mergeable` may wait; the run survives
+a restart meanwhile. The three and `check_pr_open` end the run as cancelled when
+the pull request is closed, except that `merge` fails.
 
 ### `sentry` — one operation on one Sentry issue {#sentry}
 

@@ -188,6 +188,10 @@ pub struct Limits {
     /// How often a validator may send a job back to work.
     #[serde(deserialize_with = "number")]
     pub max_review_rounds: u32,
+    /// Tokens, input and output, that may be used for the same pull request
+    /// (or by the run, when no pull request started it). `None` = no limit.
+    #[serde(deserialize_with = "budget")]
+    pub token_budget: Option<u64>,
 }
 
 impl Default for Limits {
@@ -199,6 +203,7 @@ impl Default for Limits {
             max_replans: 2,
             max_parallel: 4,
             max_review_rounds: 3,
+            token_budget: None,
         }
     }
 }
@@ -307,6 +312,22 @@ fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let number = whole.filter(|n| (0.0..=f64::from(u32::MAX)).contains(n));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked right above
     number.map(|n| n as u32).ok_or_else(|| serde::de::Error::custom(format!("{value} is not a whole number")))
+}
+
+/// Only a missing field or `null` means "no limit": a typo must not.
+fn budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let whole = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|n| n.fract() == 0.0);
+    // Up to where every whole number is exact.
+    let number = whole.filter(|n| (1.0..=9_007_199_254_740_992.0).contains(n));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked right above
+    number.map(|n| Some(n as u64)).ok_or_else(|| {
+        let problem = "is not a whole number of at least 1; leave it out, or set null, for no limit";
+        serde::de::Error::custom(format!("{value} {problem}"))
+    })
 }
 
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {

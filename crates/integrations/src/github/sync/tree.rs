@@ -1,0 +1,212 @@
+//! Merging two commits file by file, and committing the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use carrier_core::{json, Value};
+use serde::Serialize;
+
+use super::git::{Entry, Tree, FILE};
+use super::{lock, manifest, text};
+use crate::github::api::{Installation, Repo};
+use crate::shared::http::ApiResult;
+
+/// The two commits to merge and the last one they share.
+#[derive(Debug, Clone)]
+pub(super) struct Commits {
+    pub base: String,
+    pub ours: String,
+    pub theirs: String,
+}
+
+/// A file that needs a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Conflict {
+    pub path: String,
+    pub reason: String,
+}
+
+/// What a file in conflict becomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Resolution {
+    Content(String),
+    Delete,
+}
+
+/// Content for files that are in conflict, by path.
+pub(super) type Resolutions = BTreeMap<String, Resolution>;
+
+/// A merge without open questions.
+#[derive(Debug)]
+pub(super) struct Merged {
+    /// Tree of `theirs`, which `changes` are relative to.
+    base_tree: String,
+    changes: Vec<Value>,
+    /// Files whose content was put together from both sides.
+    pub combined: Vec<String>,
+}
+
+/// The outcome of looking at two commits.
+#[derive(Debug)]
+pub(super) enum Merge {
+    Clean(Merged),
+    Conflicts(Vec<Conflict>),
+}
+
+enum File {
+    Same(Option<Entry>),
+    Text { mode: String, content: String },
+}
+
+/// Merge `commits`, with `resolutions` for the files that conflict. Nothing is
+/// written. As with git without rename detection, a file one side moved and
+/// the other changed is a conflict.
+pub(super) async fn merge(
+    client: &Installation,
+    repo: &Repo,
+    commits: &Commits,
+    resolutions: &Resolutions,
+) -> ApiResult<Merge> {
+    let (base, ours, theirs) = tokio::try_join!(
+        client.tree(repo, &commits.base),
+        client.tree(repo, &commits.ours),
+        client.tree(repo, &commits.theirs)
+    )?;
+    let (Some((_, base)), Some((_, ours)), Some((base_tree, theirs))) = (base, ours, theirs) else {
+        let reason = "the repository has more files than GitHub lists in one answer".to_owned();
+        return Ok(Merge::Conflicts(vec![Conflict { path: String::new(), reason }]));
+    };
+    let paths: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
+    let mut merged = Merged { base_tree, changes: Vec::new(), combined: Vec::new() };
+    let (mut conflicts, mut present) = (Vec::new(), BTreeSet::new());
+    for path in paths {
+        let sides = [&base, &ours, &theirs].map(|tree: &Tree| tree.get(path));
+        let file = match decide(client, repo, path, sides, resolutions.get(path)).await? {
+            Ok(file) => file,
+            Err(reason) => {
+                conflicts.push(Conflict { path: path.clone(), reason });
+                continue;
+            }
+        };
+        if !matches!(file, File::Same(None)) {
+            present.insert(path.as_str());
+        }
+        match file {
+            File::Same(entry) if entry.as_ref() == sides[2] => {}
+            File::Same(Some(Entry { mode, kind, sha })) => {
+                merged.changes.push(json!({"path": path, "mode": mode, "type": kind, "sha": sha}));
+            }
+            File::Same(None) => {
+                merged.changes.push(json!({"path": path, "mode": FILE, "type": "blob", "sha": null}));
+            }
+            File::Text { mode, content } => {
+                merged.combined.push(path.clone());
+                merged.changes.push(json!({"path": path, "mode": mode, "type": "blob", "content": content}));
+            }
+        }
+    }
+    conflicts.extend(files_that_are_directories(&present));
+    let unknown = resolutions.keys().filter(|path| !both_changed(path, &base, &ours, &theirs));
+    conflicts.extend(unknown.map(|path| Conflict { path: path.clone(), reason: "it is not in conflict".into() }));
+    Ok(if conflicts.is_empty() { Merge::Clean(merged) } else { Merge::Conflicts(conflicts) })
+}
+
+fn both_changed(path: &str, base: &Tree, ours: &Tree, theirs: &Tree) -> bool {
+    let [base, ours, theirs] = [base, ours, theirs].map(|tree| tree.get(path));
+    ours != theirs && ours != base && theirs != base
+}
+
+/// A path can be a file for one side and a directory for the other.
+fn files_that_are_directories(present: &BTreeSet<&str>) -> Vec<Conflict> {
+    let is_file = |path: &str| {
+        let mut above = path;
+        while let Some((parent, _)) = above.rsplit_once('/') {
+            if present.contains(parent) {
+                return Some(parent.to_owned());
+            }
+            above = parent;
+        }
+        None
+    };
+    let found: BTreeSet<String> = present.iter().filter_map(|path| is_file(path)).collect();
+    let conflict = |path| Conflict { path, reason: "it is a file on one side and a directory on the other".into() };
+    found.into_iter().map(conflict).collect()
+}
+
+/// What a path becomes; the inner error says why it is in conflict.
+async fn decide(
+    client: &Installation,
+    repo: &Repo,
+    path: &str,
+    [base, ours, theirs]: [Option<&Entry>; 3],
+    resolution: Option<&Resolution>,
+) -> ApiResult<Result<File, String>> {
+    if ours == theirs || theirs == base {
+        return Ok(Ok(File::Same(ours.cloned())));
+    }
+    if ours == base {
+        return Ok(Ok(File::Same(theirs.cloned())));
+    }
+    let plain = [ours, theirs].into_iter().flatten().all(Entry::is_file);
+    if !plain {
+        return Ok(Err("a symlink or submodule changed on both sides".into()));
+    }
+    match resolution {
+        Some(Resolution::Delete) => return Ok(Ok(File::Same(None))),
+        Some(Resolution::Content(content)) => {
+            let mode = ours.or(theirs).map_or(FILE, |entry| &entry.mode).to_owned();
+            return Ok(Ok(File::Text { mode, content: content.clone() }));
+        }
+        None => {}
+    }
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        let why = if base.is_none() { "both sides added it" } else { "one side deleted it, the other changed it" };
+        return Ok(Err(why.into()));
+    };
+    if !base.is_file() {
+        return Ok(Err("it was a symlink or submodule before".into()));
+    }
+    let mode = if ours.mode == base.mode { &theirs.mode } else { &ours.mode }.clone();
+    if ours.sha == theirs.sha || theirs.sha == base.sha {
+        return Ok(Ok(File::Same(Some(Entry { mode, ..ours.clone() }))));
+    }
+    if ours.sha == base.sha {
+        return Ok(Ok(File::Same(Some(Entry { mode, ..theirs.clone() }))));
+    }
+    let texts = tokio::try_join!(
+        client.file_text(repo, &base.sha),
+        client.file_text(repo, &ours.sha),
+        client.file_text(repo, &theirs.sha)
+    )?;
+    let (Some(base), Some(ours), Some(theirs)) = texts else {
+        return Ok(Err("a binary file changed on both sides".into()));
+    };
+    Ok(content(path, [&base, &ours, &theirs]).map(|content| File::Text { mode, content }))
+}
+
+/// Merge the content of a file by what it is.
+fn content(path: &str, texts: [&str; 3]) -> Result<String, String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if let Some(merge) = lock::merger(name) {
+        return merge(texts);
+    }
+    if let Some(read) = manifest::reader(name) {
+        return manifest::merge(read, texts);
+    }
+    text::merge(texts, &|_| None).ok_or_else(|| "both sides changed the same lines".into())
+}
+
+/// Commit the merge with both sides as parents; its id. No branch moves.
+pub(super) async fn commit(
+    client: &Installation,
+    repo: &Repo,
+    commits: &Commits,
+    merged: Merged,
+    message: &str,
+) -> ApiResult<String> {
+    let tree = if merged.changes.is_empty() {
+        merged.base_tree
+    } else {
+        client.create_tree(repo, &merged.base_tree, merged.changes).await?
+    };
+    client.create_commit(repo, message, &tree, [&commits.ours, &commits.theirs]).await
+}

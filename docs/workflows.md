@@ -279,16 +279,55 @@ also what keeps the steps from running twice. It is stored before the first
 step starts, so each runs at most once: after a crash in between, they are not
 repeated.
 
-The `dependabot-fix` pattern: a workflow claims a pull request with a label
-and its gate skips pull requests carrying it. Without a release, a failed run
-leaves the label forever and the pull request is never processed again.
+#### Example: `dependabot-fix` {#on_finish-dependabot}
 
-Using a `type: dynamic` step (coder + QA agent) adds deterministic
-coder ⇄ validator loops and a `needs_human` escape hatch: when the coder and
-validator cannot reach agreement autonomously, the step ends with
-`status: needs_human` and `approved: false`, the workflow posts the question as
-a PR comment, adds `carrier-needs-human`, and stops — no second generic comment
-is posted, and `release_claim` still fires to return the PR to the pool:
+[`docs/examples/dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
+is a complete definition to import. It claims a pull request with the label
+`carrier-fixing`, which its routing rule excludes, and always gives it back in
+`on_finish`: without that, a failed run would leave the label and nobody would
+process the pull request again
+([stale claims](github.md#stale-claims) are the safety net for crashes).
+
+| Step | What it decides |
+|---|---|
+| `check_open`, `claim` | A closed pull request ends the run before it is labelled. |
+| `sync_first` | `sync_branch` before any agent. Files in conflict go to `repair`; a branch carrier must not write to goes to a person. |
+| `before` | `check_mergeable` waits for the checks and fixes the head QA will see. Checks that fail on the base branch, too, are reported as a problem of the repository, and no agent starts. |
+| `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
+| `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
+| `sync_again` | The base branch may have moved. A head QA has not passed goes back to `before`. |
+| `final` | `check_mergeable` with `expected_head_sha`: approved is only this very commit, without conflicts and without red checks. |
+| `release`, `approve` | The claim goes first: merge rules refuse pull requests that carry it. |
+
+QA's answer is the `verdict` of the latest validation job, never a text such as
+"QA: PASS" in a summary:
+
+```yaml
+routes:
+  - when: >-
+      approved and
+      [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['status'] == 'finished' and
+      [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['output']['verdict'] == 'pass'
+    next: sync_again
+```
+
+and the part that must run whatever happens:
+
+```yaml
+on_finish:
+  - {id: release_claim, type: github, operation: remove_labels, labels: [carrier-fixing], ignore_errors: true}
+  - id: explain
+    type: github
+    operation: comment
+    text: "carrier stopped on this pull request ({run_status}): {run_error}"
+    when: run_status != "completed" and not _pr_closed_cancel
+    ignore_errors: true
+```
+
+The same idea without the operations above, only claim, one `dynamic` step and
+release. It approves whatever the agents call done, without looking at the head,
+conflicts or checks, so use it as a pattern for `output_mapping` and
+`on_finish`, not for approving updates:
 
 ```yaml
 id: dependabot-fix
@@ -347,7 +386,7 @@ on_finish:
     ignore_errors: true
 ```
 
-The `check_pr_open` step raises `PrClosedError` and ends the run as `cancelled`
+The `check_pr_open` step ends the run as `cancelled`
 (without posting the `explain` comment) when the PR was merged or closed before
 the agent begins.  Placing it **before** `claim` means carrier never adds the
 `carrier-fixing` label to a PR that is already gone.
@@ -375,18 +414,6 @@ A run keeps a copy of the definition it started with, so `on_finish` also runs
 after a restart, on another replica and when the workflow was changed or
 deleted meanwhile. Only a run without that copy whose workflow is gone ends
 without `on_finish`; remove its claim label by hand.
-
-The step JSON for a deployed Mongo `dependabot-fix` definition (insert
-**before** the `claim` step):
-
-```json
-{"id": "check_open", "type": "github", "operation": "check_pr_open"}
-```
-
-If the stored `claim` step has an explicit `next` key routing to the step
-after it, wire `check_open` into that chain:
-`check_open → claim → <original next>`.  Without an explicit `next` the
-default graph order applies and no rewiring is needed.
 
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
 this makes a failed run retry by itself: `on_finish` gives the pull request
@@ -530,7 +557,8 @@ asked) and the run is queued for the runtime; jobs on other runtimes go on.
 When nothing but such jobs is left, the run is parked; when the queue resumes
 it, the jobs whose runtime it may use start again with reason `resume`. A
 meta-LLM call that finds its account out of quota fails or parks the run the
-same way, and asks again when it is resumed.
+same way, and asks again when it is resumed. The tokens a pull request may use
+are limited separately: [`limits.token_budget`](nodes.md#dynamic-token-budget).
 
 The meta-LLM's quality check of a static agent step's output is not part of
 this: it never blocks a step, and lets the output pass when its account is out

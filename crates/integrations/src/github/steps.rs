@@ -18,6 +18,7 @@ use super::merge::{self, Merge};
 use super::policy::MergeMethod;
 use super::pull_guard::{over, pull_state, PullState};
 use super::settings::GitHub;
+use super::{readiness, sync};
 use crate::shared::json::{cut, string_list, text};
 use crate::shared::steps::{flag, render, text_field, trigger_key, Recorder};
 
@@ -27,9 +28,9 @@ const TRIGGER: EventTrigger =
     EventTrigger::payload(TRIGGER_TYPE, "GitHub Trigger", Some("github"), EVENT_KEY, |step| {
         step.parse::<TriggerConfig>().map(drop)
     });
-/// Longest wait for checks: a merge step must not hold a run for days.
-const MAX_MERGE_WAIT: Duration = Duration::from_secs(7200);
-/// Shortest time between two looks at the checks.
+/// Longest wait of one step: it must not hold a run for days.
+const MAX_WAIT: Duration = Duration::from_secs(7200);
+/// Shortest time between two looks at a pull request.
 const MIN_POLL: Duration = Duration::from_secs(1);
 
 /// `github_trigger`: publishes the event a routing rule started the run for.
@@ -102,6 +103,8 @@ enum Operation {
     RemoveLabels,
     Merge,
     CheckPrOpen,
+    SyncBranch,
+    CheckMergeable,
 }
 
 impl Operation {
@@ -113,6 +116,17 @@ impl Operation {
             Self::RemoveLabels => "remove_labels",
             Self::Merge => "merge",
             Self::CheckPrOpen => "check_pr_open",
+            Self::SyncBranch => "sync_branch",
+            Self::CheckMergeable => "check_mergeable",
+        }
+    }
+
+    /// Seconds to wait altogether and between two looks, unless the step says.
+    fn pace(self) -> (f64, f64) {
+        match self {
+            Self::SyncBranch => (600.0, 10.0),
+            Self::CheckMergeable => (300.0, 15.0),
+            _ => (1800.0, 30.0),
         }
     }
 }
@@ -137,6 +151,11 @@ struct GitHubConfig {
     poll_seconds: Option<String>,
     #[serde(default, deserialize_with = "text_field")]
     merge_method: Option<String>,
+    /// `None` = any head will do; a template that finds nothing is not that.
+    #[serde(default, deserialize_with = "text_field")]
+    expected_head_sha: Option<String>,
+    #[serde(default, deserialize_with = "flag")]
+    wait_for_checks: bool,
     #[serde(default, deserialize_with = "flag")]
     ignore_errors: bool,
 }
@@ -255,8 +274,16 @@ impl GitHubNode {
                 json!({"removed": removed})
             }
             Operation::Merge => {
-                let waiting = self.merge_wait(ctx, subject, number)?;
-                return self.merge(state, &client, &repo, &waiting).await;
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.merge(state, &client, &repo, waiting).await;
+            }
+            Operation::SyncBranch => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.sync(state, &client, &repo, waiting).await;
+            }
+            Operation::CheckMergeable => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.check_mergeable(state, &client, &repo, waiting).await;
             }
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
@@ -283,12 +310,12 @@ impl GitHubNode {
         let raw = render(template, state);
         let seconds = if raw.is_empty() { Some(default) } else { raw.parse().ok().filter(|s: &f64| s.is_finite()) };
         let seconds = seconds.ok_or_else(|| Error::Invalid(format!("{name} is not a number: '{}'", cut(&raw, 40))))?;
-        Ok(Duration::from_secs_f64(seconds.clamp(0.0, MAX_MERGE_WAIT.as_secs_f64())))
+        Ok(Duration::from_secs_f64(seconds.clamp(0.0, MAX_WAIT.as_secs_f64())))
     }
 
     /// Merge once the head commit is green. While checks are pending the step
     /// asks to be run again, holding no task.
-    async fn merge(&self, state: &Object, client: &Installation, repo: &Repo, waiting: &MergeWait) -> Result<Done> {
+    async fn merge(&self, state: &Object, client: &Installation, repo: &Repo, waiting: Waiting) -> Result<Done> {
         let method = match render(self.config.merge_method.as_ref(), state).as_str() {
             "" => None,
             "merge" => Some(MergeMethod::Merge),
@@ -301,7 +328,7 @@ impl GitHubNode {
                 )))
             }
         };
-        let every = self.seconds("poll_seconds", self.config.poll_seconds.as_ref(), state, 30.0)?;
+        let every = self.every(state)?;
         let policy = self.github.policy().await?.auto_merge;
         let number = waiting.number;
         let why = match merge::poll(client, repo, number, &policy, method).await? {
@@ -316,38 +343,99 @@ impl GitHubNode {
             Merge::Refused(why) => return Err(Error::Conflict(format!("not merged: {why}"))),
             Merge::Pending(why) => why,
         };
-        let left = (waiting.until - Utc::now()).to_std().unwrap_or_default();
-        if left.is_zero() {
-            let waited = waiting.seconds;
-            return Err(Error::Conflict(format!("not merged: checks not green after {waited} s: {why}")));
-        }
-        Ok(Done::Later(every.min(left).max(MIN_POLL), json!(waiting)))
+        let waited = waiting.seconds;
+        waiting
+            .later(every)
+            .ok_or_else(|| Error::Conflict(format!("not merged: checks not green after {waited} s: {why}")))
+    }
+
+    /// Bring the pull request's branch up to date with its base branch.
+    async fn sync(&self, state: &Object, client: &Installation, repo: &Repo, mut waiting: Waiting) -> Result<Done> {
+        let every = self.every(state)?;
+        let progress = waiting.progress.clone().unwrap_or_default();
+        let failed = match sync::look(client, repo, waiting.number, progress).await {
+            Ok(sync::Look::Done(report)) => return Ok(Done::Result(json!(report))),
+            Ok(sync::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
+            Ok(sync::Look::Again(progress)) => {
+                waiting.progress = Some(progress);
+                None
+            }
+            // The next look finds out how far this one came.
+            Err(error) if error.error.is_transient() => Some(error.error),
+            Err(error) => return Err(error.into()),
+        };
+        let waited = waiting.seconds;
+        waiting.later(every).ok_or_else(|| {
+            failed.unwrap_or_else(|| Error::Conflict(format!("GitHub did not update the branch within {waited} s")))
+        })
+    }
+
+    /// Say whether the pull request can be merged, once GitHub knows.
+    async fn check_mergeable(
+        &self,
+        state: &Object,
+        client: &Installation,
+        repo: &Repo,
+        waiting: Waiting,
+    ) -> Result<Done> {
+        let every = self.every(state)?;
+        let expected = self.config.expected_head_sha.as_ref().map(|template| render(Some(template), state));
+        let config = self.github.config().await?;
+        let question = readiness::Question {
+            expected_head: expected.as_deref(),
+            wait_for_checks: self.config.wait_for_checks,
+            own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
+        };
+        let so_far = match readiness::look(client, repo, waiting.number, &question).await {
+            Ok(readiness::Look::Done(answer)) => return Ok(Done::Result(answer)),
+            Ok(readiness::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
+            Ok(readiness::Look::Wait(answer)) => Ok(Done::Result(answer)),
+            Err(error) if error.error.is_transient() => Err(error.error),
+            Err(error) => return Err(error.into()),
+        };
+        waiting.later(every).map_or(so_far, Ok)
+    }
+
+    fn every(&self, state: &Object) -> Result<Duration> {
+        self.seconds("poll_seconds", self.config.poll_seconds.as_ref(), state, self.config.operation.pace().1)
     }
 
     /// The wait the step is in, or a new one that begins now.
-    fn merge_wait(&self, ctx: &NodeContext, subject: &Subject, number: u64) -> Result<MergeWait> {
-        if let Some(waiting) = MergeWait::of(ctx) {
+    fn waiting(&self, ctx: &NodeContext, subject: &Subject, number: u64) -> Result<Waiting> {
+        if let Some(waiting) = Waiting::of(ctx) {
             return Ok(waiting);
         }
-        let wait = self.seconds("wait_seconds", self.config.wait_seconds.as_ref(), &ctx.state, 1800.0)?;
-        Ok(MergeWait { until: Utc::now() + wait, seconds: wait.as_secs(), subject: subject.clone(), number })
+        let default = self.config.operation.pace().0;
+        let wait = self.seconds("wait_seconds", self.config.wait_seconds.as_ref(), &ctx.state, default)?;
+        let (until, subject) = (Utc::now() + wait, subject.clone());
+        Ok(Waiting { until, seconds: wait.as_secs(), subject, number, progress: None })
     }
 }
 
-/// Scratch of a merge step between two looks. The pull request is part of it:
-/// a parallel step that changes the state must not redirect the merge.
+/// Scratch of a step between two looks. The pull request is part of it: a
+/// parallel step that changes the state must not redirect the step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct MergeWait {
+struct Waiting {
     until: DateTime<Utc>,
     /// The whole wait, for the message.
     seconds: u64,
     subject: Subject,
     number: u64,
+    /// How far `sync_branch` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<sync::Progress>,
 }
 
-impl MergeWait {
+impl Waiting {
     fn of(ctx: &NodeContext) -> Option<Self> {
         Self::deserialize(ctx.scratch.as_ref()?).ok()
+    }
+
+    /// Look again after `every`, at the latest when the time is over; `None`
+    /// when it is.
+    fn later(self, every: Duration) -> Option<Done> {
+        let left = (self.until - Utc::now()).to_std().ok().filter(|left| !left.is_zero())?;
+        Some(Done::Later(every.min(left).max(MIN_POLL), json!(self)))
     }
 }
 
@@ -359,7 +447,7 @@ impl Node for GitHubNode {
             // The pull request is gone; labels are still cleaned up.
             return Ok(NodeOutcome::Skipped);
         }
-        let subject = MergeWait::of(&ctx).map_or_else(|| self.subject(&ctx.state), |waiting| waiting.subject);
+        let subject = Waiting::of(&ctx).map_or_else(|| self.subject(&ctx.state), |waiting| waiting.subject);
         let result = match self.act(&ctx, &subject).await {
             Ok(Done::Cancel(reason)) => return Err(NodeError::CancelRun(reason)),
             Ok(Done::Later(after, scratch)) => return Ok(NodeOutcome::again(after, scratch)),

@@ -170,8 +170,25 @@ impl GitHub {
         match self.installation(installation).await? {
             None => refuse("not connected to carrier"),
             Some(i) if i.details.suspended => refuse("suspended"),
-            Some(_) => Ok(Installation { tokens: self.tokens(&config)?, id: installation }),
+            Some(_) => Ok(Installation {
+                tokens: self.tokens(&config)?,
+                id: installation,
+                repositories: Vec::new(),
+                permissions: Permissions::new(),
+            }),
         }
+    }
+
+    /// Actions with a token that is limited as an agent's is
+    /// ([`Self::installation_token`]).
+    pub(super) async fn narrowed(&self, repositories: &[String], permissions: &Permissions) -> Result<Installation> {
+        let config = self.require().await?;
+        Ok(Installation {
+            tokens: self.tokens(&config)?,
+            id: self.select_installation(&config, repositories).await?,
+            repositories: repositories.to_vec(),
+            permissions: permissions.clone(),
+        })
     }
 
     /// Actions in the installation an event names, else in the one that serves

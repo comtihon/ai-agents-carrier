@@ -109,3 +109,13 @@ async fn nothing_to_look_at() {
     let params = [("max_gate_evaluations".to_owned(), json!("many"))].into_iter().collect();
     assert!(hub.sweeper().run(params).await.is_err());
 }
+
+#[tokio::test]
+async fn a_cancelled_run_is_started_again() {
+    let hub = hub(json!([rule(json!({}))])).await;
+    sweep(&hub, 50).await;
+    hub.starter.runs.0.lock().unwrap()[0].status = carrier_core::model::RunStatus::Cancelled;
+    assert_eq!(sweep(&hub, 50).await["started"], 1);
+    assert_eq!(hub.starter.requests()[1].pr_head_dedup_key.as_deref(), Some("acme/api:7:abc123:retry1"));
+    assert_eq!(sweep(&hub, 50).await["skipped_existing"], 1);
+}

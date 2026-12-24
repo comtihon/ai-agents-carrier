@@ -157,24 +157,27 @@ pub struct NewPull {
 pub struct Installation {
     pub(super) tokens: Arc<AppTokens>,
     pub(super) id: u64,
+    /// What the token is limited to; empty = everything the App may do.
+    pub(super) repositories: Vec<String>,
+    pub(super) permissions: Permissions,
 }
 
 impl Installation {
-    async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
-        let none = Permissions::new();
-        let token = self.tokens.token(self.id, &[], &none).await?;
+    pub(super) async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
+        let (repositories, permissions) = (&self.repositories, &self.permissions);
+        let token = self.tokens.token(self.id, repositories, permissions).await?;
         let first = self.tokens.rest().call(method.clone(), path, &token, what, body.as_ref()).await;
         match first {
             Err(error) if error.is(401) => {
-                self.tokens.invalidate(self.id, &[], &none).await;
-                let token = self.tokens.token(self.id, &[], &none).await?;
+                self.tokens.invalidate(self.id, repositories, permissions).await;
+                let token = self.tokens.token(self.id, repositories, permissions).await?;
                 self.tokens.rest().call(method, path, &token, what, body.as_ref()).await
             }
             other => other,
         }
     }
 
-    async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
+    pub(super) async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
         self.call(Method::GET, path, what, None).await
     }
 

@@ -9,6 +9,7 @@
 //! * [`meta`]: asks a model where rules do not suffice;
 //! * `pass`: one look at the plan with both of them;
 //! * [`job`] and `crew`: attempts, which are runs of their own;
+//! * [`ledger`]: the tokens all of them used;
 //! * `node`: the step in its workflow.
 //!
 //! The jobs are not nodes of a [`carrier_graph::Graph`]. That graph is fixed
@@ -23,6 +24,7 @@ pub mod config;
 mod crew;
 mod dag;
 pub mod job;
+pub mod ledger;
 pub mod meta;
 mod node;
 pub mod outcome;

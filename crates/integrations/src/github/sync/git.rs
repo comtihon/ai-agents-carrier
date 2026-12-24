@@ -1,0 +1,139 @@
+//! Commits, trees and branches through GitHub's Git Data API.
+
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use carrier_core::{json, Error, Value};
+use reqwest::Method;
+
+use crate::github::api::{encoded, Installation, Repo};
+use crate::shared::http::ApiResult;
+use crate::shared::json::{items, text};
+
+/// A regular file.
+pub(super) const FILE: &str = "100644";
+/// A regular file with the executable bit.
+const EXECUTABLE: &str = "100755";
+
+/// What a tree has at a path: a file, a symlink or a submodule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub mode: String,
+    /// `blob`, or `commit` for a submodule.
+    pub kind: String,
+    pub sha: String,
+}
+
+impl Entry {
+    /// Not a symlink or a submodule.
+    pub fn is_file(&self) -> bool {
+        self.kind == "blob" && matches!(self.mode.as_str(), FILE | EXECUTABLE)
+    }
+}
+
+/// Path → entry; directories are left out.
+pub(super) type Tree = BTreeMap<String, Entry>;
+
+/// How a branch relates to the commit it should contain.
+pub(super) struct Comparison {
+    /// Commits it lacks.
+    pub behind: u64,
+    pub merge_base: String,
+}
+
+/// `branch` as part of a path.
+fn branch_path(branch: &str) -> String {
+    branch.split('/').map(encoded).collect::<Vec<_>>().join("/")
+}
+
+impl Installation {
+    /// What `head` lacks of `base`, both commits.
+    pub(super) async fn compare(&self, repo: &Repo, base: &str, head: &str) -> ApiResult<Comparison> {
+        // One commit per page: only the counts matter.
+        let range = format!("{}...{}", encoded(base), encoded(head));
+        let path = format!("/repos/{}/compare/{range}?per_page=1", repo.as_str());
+        let answer = self.get(&path, "comparing the branches").await?;
+        let behind = answer["behind_by"].as_u64();
+        let behind =
+            behind.ok_or_else(|| Error::Upstream("GitHub's comparison says nothing about behind_by".into()))?;
+        Ok(Comparison { behind, merge_base: text(&answer["merge_base_commit"]["sha"]) })
+    }
+
+    /// Whether rules protect the branch.
+    pub(super) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+        let path = format!("/repos/{}/branches/{}", repo.as_str(), branch_path(branch));
+        Ok(self.get(&path, "reading the branch").await?["protected"] != false)
+    }
+
+    /// Let GitHub merge the base branch into the pull request's, if its head
+    /// still is `head`. GitHub does it later.
+    pub(super) async fn update_branch(&self, repo: &Repo, number: u64, head: &str) -> ApiResult<()> {
+        let path = format!("/repos/{}/pulls/{number}/update-branch", repo.as_str());
+        let body = json!({"expected_head_sha": head});
+        self.call(Method::PUT, &path, "updating the branch", Some(body)).await.map(drop)
+    }
+
+    /// Every file of a commit and the id of its tree; `None` when GitHub
+    /// lists only a part.
+    pub(super) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {
+        let path = format!("/repos/{}/git/commits/{}", repo.as_str(), encoded(commit));
+        let id = text(&self.get(&path, "reading the commit").await?["tree"]["sha"]);
+        let path = format!("/repos/{}/git/trees/{}?recursive=1", repo.as_str(), encoded(&id));
+        let answer = self.get(&path, "listing the files").await?;
+        if answer["truncated"] != false {
+            return Ok(None);
+        }
+        let entries = items(&answer["tree"]).iter().filter(|entry| entry["type"] != "tree").map(|entry| {
+            let [mode, kind, sha] = ["mode", "type", "sha"].map(|key| text(&entry[key]));
+            (text(&entry["path"]), Entry { mode, kind, sha })
+        });
+        Ok(Some((id, entries.collect())))
+    }
+
+    /// The text of a file; `None` when it is not UTF-8.
+    pub(super) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
+        let path = format!("/repos/{}/git/blobs/{}", repo.as_str(), encoded(blob));
+        let answer = self.get(&path, "reading a file").await?;
+        let packed: String = text(&answer["content"]).split_ascii_whitespace().collect();
+        if answer["encoding"] != "base64" {
+            return Ok(None);
+        }
+        Ok(STANDARD.decode(packed).ok().and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+
+    /// `base` with `changes`; the id of the new tree.
+    pub(super) async fn create_tree(&self, repo: &Repo, base: &str, changes: Vec<Value>) -> ApiResult<String> {
+        let body = json!({"base_tree": base, "tree": changes});
+        let path = format!("/repos/{}/git/trees", repo.as_str());
+        created(&self.call(Method::POST, &path, "creating the merged files", Some(body)).await?)
+    }
+
+    pub(super) async fn create_commit(
+        &self,
+        repo: &Repo,
+        message: &str,
+        tree: &str,
+        parents: [&str; 2],
+    ) -> ApiResult<String> {
+        let body = json!({"message": message, "tree": tree, "parents": parents});
+        let path = format!("/repos/{}/git/commits", repo.as_str());
+        created(&self.call(Method::POST, &path, "creating the merge commit", Some(body)).await?)
+    }
+
+    /// Move a branch forward. GitHub refuses when `commit` does not contain
+    /// what the branch has.
+    pub(super) async fn move_branch(&self, repo: &Repo, branch: &str, commit: &str) -> ApiResult<()> {
+        let path = format!("/repos/{}/git/refs/heads/{}", repo.as_str(), branch_path(branch));
+        let body = json!({"sha": commit, "force": false});
+        self.call(Method::PATCH, &path, "moving the branch", Some(body)).await.map(drop)
+    }
+}
+
+fn created(answer: &Value) -> ApiResult<String> {
+    let sha = text(&answer["sha"]);
+    if sha.is_empty() {
+        return Err(Error::Upstream("GitHub's answer names no object".into()).into());
+    }
+    Ok(sha)
+}
