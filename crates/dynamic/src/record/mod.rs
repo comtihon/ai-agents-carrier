@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use carrier_agents::tokens::Tokens;
 use carrier_core::ports::Usage;
+use carrier_core::Value;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -109,6 +110,8 @@ pub struct DynamicRecord {
     pub validator_last_sha: BTreeMap<String, String>,
     /// Why no change of the jobs can solve the problem.
     pub blocked_by_repository: Option<String>,
+    /// Edits in files the jobs may not push, for somebody else to decide about.
+    pub proposed_change: Option<Value>,
     /// The step ended because of `limits.token_budget`.
     pub budget_exceeded: bool,
     /// Decisions in a row the meta-agent gave no usable answer for.

@@ -29,6 +29,7 @@ pub mod meta;
 mod node;
 pub mod outcome;
 mod pass;
+mod proposal;
 mod quota;
 pub mod record;
 mod step;

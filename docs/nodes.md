@@ -425,6 +425,7 @@ copies single fields. Decisions a person made are appended to
 | `approved` | `true` when the step completed and, if any job reported a `head_sha`, `validated_head_sha` is the one pushed last. A plan that pushes commits and has no validation job is never approved. |
 | `validated_head_sha` | The commit the latest finished validation job passed: the last one the jobs it depends on had pushed when it started. `null` when it did not pass, or there was none. |
 | `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
+| `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
 | `needs_human`, `needs_human_question` | Only when a person must act. |
 | `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
 | `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
@@ -436,6 +437,33 @@ fails on the base branch, too, or for something outside the change, the coder
 returns `outside_change: "<why>"` instead. That ends the step as `completed`
 with `approved: false` and the reason in `blocked_by_repository`, so that the
 workflow can report it once. Next to a new `head_sha` the field is ignored.
+
+**Files a job may not push:** {#proposed-change} a coder that needs a change in such a file pushes
+the rest and returns the exact edits:
+
+```json
+{"summary": "…", "head_sha": "…",
+ "proposed_change": {"reason": "why it is needed",
+   "edits": [{"path": "ci/build.yml", "find": "version: 22", "replace": "version: 24", "all": false}]}}
+```
+
+`find` is text that is in the file exactly once, or anywhere with `all: true`.
+The step then ends as `completed` with `approved: false` and the change in
+`proposed_change`. No validation runs: the work is not complete before somebody
+decided about the edits. It wins over `outside_change`. At most 50 edits, 8000
+bytes per text; a change that cannot be read is logged and ignored.
+
+What becomes of the change is up to the workflow. Route on it first:
+
+```yaml
+routes:
+  - {when: "work.get('proposed_change')", next: check_workflow}
+```
+
+A workflow that does not know the field sees `needs_human: true` with the reason
+and the paths in `needs_human_question`. The `github` step can check and commit
+such changes in workflow files of GitHub Actions:
+[Changes agents may not push](github.md#changes-agents-may-not-push).
 
 **Pausing:** a decision that needs a person pauses the run at the step
 (`waiting_approval`) with Approve / Reject; jobs already running keep running.

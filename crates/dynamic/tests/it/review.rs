@@ -144,6 +144,55 @@ async fn a_problem_of_the_repository_is_reported_and_not_worked_on() {
 }
 
 #[tokio::test]
+async fn a_proposed_change_ends_the_step_for_others_to_decide() {
+    let edit = json!({"path": "ci/build.yml", "find": "22", "replace": "24", "all": false});
+    let change = json!({"reason": "the build still uses the old version", "edits": [edit]});
+    let says = |more: Value| finished(with(json!({"summary": "v", "proposed_change": change.clone()}), more));
+    let pushed = finished(json!({"summary": "v", "head_sha": "abc1234"}));
+    for (outcomes, validated) in [
+        (vec![says(json!({}))], 0),
+        // The rest of the work is pushed. It is not complete without the change.
+        (vec![says(json!({"head_sha": "abc1234"}))], 0),
+        (vec![pushed, says(json!({"head_sha": "def5678"}))], 1),
+        // It wins, because it says what can be done.
+        (vec![says(json!({"outside_change": "I may not push ci/build.yml"}))], 0),
+    ] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        outcomes.iter().for_each(|o| world.workers.will("a", o.clone()));
+        world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "the build is red"})));
+        let mapping = json!({"approved": "ok", "needs_human": "person", "needs_human_question": "why",
+            "proposed_change": "change"});
+        let run = world.run(json!({"output_mapping": mapping})).await;
+        completed(&run);
+        assert_eq!((world.workers.ran("a"), world.workers.ran("test")), (outcomes.len(), validated));
+        // A workflow that knows nothing about the change asks a person.
+        assert_eq!((&run.state["ok"], &run.state["person"]), (&json!(false), &json!(true)));
+        let why = run.state["why"].as_str().unwrap();
+        assert!(why.contains("ci/build.yml") && why.contains("still uses the old version"), "{why}");
+        assert_eq!((&run.state["change"], &result(&run)["proposed_change"]), (&change, &change));
+        assert_eq!(result(&run)["blocked_by_repository"], json!(null));
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_proposal_changes_nothing() {
+    for (written, logged) in [(json!("n/a"), false), (json!({"edits": []}), false), (json!({"edits": [1]}), true)] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(json!({"head_sha": "abc1234", "proposed_change": written})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({})).await;
+        completed(&run);
+        let result = result(&run);
+        assert_eq!((&result["proposed_change"], &result["approved"]), (&json!(null), &json!(true)));
+        assert_eq!(result.get("needs_human"), None);
+        assert_eq!(record(&run).events.iter().any(|e| e.kind == "proposed_change_ignored"), logged);
+    }
+}
+
+#[tokio::test]
 async fn a_reason_next_to_a_new_commit_or_without_words_changes_nothing() {
     for (sha, why) in [("def5678", "main is red, too"), ("def5678", "none"), ("def5678", "true")] {
         let world = World::new().await;

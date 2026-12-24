@@ -153,7 +153,9 @@ impl Dag<'_> {
         let summary = outcome.text("summary").unwrap_or_default();
         self.record.log("attempt_finished", Some(job_id), clip(&summary, 300));
         let Some(category) = self.record.job(job_id).map(|j| j.category) else { return };
-        if category == JobCategory::Execution && self.pushed_nothing_new(job_id, n, outcome) {
+        if category == JobCategory::Execution
+            && (self.proposes_change(job_id, outcome) || self.pushed_nothing_new(job_id, n, outcome))
+        {
             return;
         }
         if !outcome.unread.is_empty() {
