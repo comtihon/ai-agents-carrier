@@ -15,11 +15,12 @@
 #   It merges only that head (--match-head-commit).
 #
 # When
-#   Every ten minutes, which costs nothing in a public repository. In a private
-#   one, where minutes count, use the trigger pull_request_target below, which
-#   merges as soon as the label is added, and an hourly schedule for what could
-#   not be merged then. In public repositories GitHub refuses that trigger
-#   ("startup failure") unless a policy allows it; there is no need to.
+#   When carrier adds the label: carrier-approved.yml, which you copy too, runs
+#   then, and this starts when it is done. In a private repository the trigger
+#   pull_request_target below does the same without a second file. In public ones
+#   GitHub refuses it ("startup failure") unless a policy allows it.
+#   The schedule is for what could not be merged then. GitHub often starts
+#   scheduled workflows hours late, so do not rely on it alone.
 #
 #   The job has a token that can write and never checks out or runs anything of
 #   the pull request. Keep it that way. Names and labels only reach the script
@@ -31,6 +32,10 @@
 name: Dependabot merge
 
 on:
+  workflow_run:
+    workflows: ["Carrier approved"]
+    types: [completed]
+  # Private repository, instead of workflow_run:
   # pull_request_target:
   #   types: [labeled]
   schedule:
@@ -42,8 +47,11 @@ permissions: {}
 jobs:
   merge:
     if: >-
-      github.event_name != 'pull_request_target' ||
-      (github.event.label.name == 'carrier-approved' &&
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.label.name == 'carrier-approved' &&
        github.event.pull_request.user.login == 'dependabot[bot]' &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest

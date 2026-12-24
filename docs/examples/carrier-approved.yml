@@ -1,0 +1,24 @@
+# Carrier approved: tells dependabot-merge.yml that carrier approved a pull request
+#
+# GitHub refuses the trigger `pull_request_target` in public repositories, and
+# a workflow that `pull_request` starts for Dependabot has a token that can only
+# read. So this one does nothing but succeed when the label is added, and
+# dependabot-merge.yml, which has the token to merge, starts when it is done.
+#
+# It decides nothing and is not trusted: a pull request can change this file.
+# dependabot-merge.yml runs from the default branch and checks everything itself.
+name: Carrier approved
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  approved:
+    if: github.event.label.name == 'carrier-approved'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Dependabot merge decides now"
