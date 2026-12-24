@@ -22,6 +22,9 @@ use crate::trace::{self, Tracer};
 /// Pseudo step in `step_outputs` with what a paused run waits for.
 pub(super) const INTERRUPT: &str = "__interrupt__";
 
+/// Why the open steps of a run that somebody ended have failed.
+pub(super) const TERMINATED: &str = "Terminated by user";
+
 /// Writes one run on behalf of the execution that holds `epoch`.
 #[derive(Clone)]
 pub(super) struct RunWriter {
@@ -88,6 +91,31 @@ pub(super) fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
     own.chain(stored.iter().filter(|(key, _)| past(key))).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
+/// Correct the statuses of steps no branch stands at. The events of a commit
+/// are lost when the process dies right after it, so a step may look busy or
+/// not started, or as if the run had been stopped at it, although it is done.
+pub(super) fn show_passed(run: &mut Run, checkpoint: &Checkpoint) {
+    let active: HashSet<&str> = checkpoint.tokens.iter().map(|t| t.node.as_str()).collect();
+    let gone = if checkpoint.cancelled.is_some() { StepStatus::Skipped } else { StepStatus::Finished };
+    for (step, status) in run.step_statuses.iter_mut().filter(|(step, _)| !active.contains(step.as_str())) {
+        let unseen = *status == StepStatus::Pending && checkpoint.has_been_at(step);
+        let stopped = *status == StepStatus::Failed && forget_stop(run.step_outputs.get_mut(step));
+        if is_open(*status) || unseen || stopped {
+            *status = gone;
+        }
+    }
+}
+
+/// Take back that a step failed because somebody ended the run.
+fn forget_stop(output: Option<&mut Value>) -> bool {
+    let Some(output) = output.and_then(Value::as_object_mut) else { return false };
+    let stopped = output.get("error").is_some_and(|error| error == TERMINATED);
+    if stopped {
+        output.shift_remove("error");
+    }
+    stopped
+}
+
 pub(super) struct Projection {
     writer: RunWriter,
     steps: BTreeMap<String, Step>,
@@ -111,15 +139,7 @@ impl Projection {
         let now = Utc::now();
         let since = std::mem::replace(&mut *self.counted.lock().unwrap_or_else(PoisonError::into_inner), now);
         trace::add_latency(&mut run.trace_data, since, now);
-        // A commit whose events were lost in a crash leaves steps that look
-        // busy although no branch stands at them.
-        let active: HashSet<&str> = checkpoint.tokens.iter().map(|t| t.node.as_str()).collect();
-        let gone = if checkpoint.cancelled.is_some() { StepStatus::Skipped } else { StepStatus::Finished };
-        for (step, status) in &mut run.step_statuses {
-            if is_open(*status) && !active.contains(step.as_str()) {
-                *status = gone;
-            }
-        }
+        show_passed(run, checkpoint);
         let waiting = checkpoint.suspended().filter_map(|(_, i)| Waiting::from_interrupt(i).ok());
         let interrupts: Vec<Value> = waiting.map(|w| json!({ "value": w.payload() })).collect();
         if interrupts.is_empty() {

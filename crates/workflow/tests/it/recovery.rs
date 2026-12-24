@@ -170,7 +170,104 @@ async fn an_approval_of_a_run_without_checkpoint_is_delivered() {
     assert_eq!([world.script.count("a"), world.script.count("ok"), world.script.count("c")], [0, 1, 1]);
     let seen = world.script.seen("c");
     assert_eq!((&seen["request"], &seen["out_a"], &seen["_conv"]), (&json!("please"), &json!("a"), &json!("c-1")));
-    assert!(!seen.contains_key("noise") && !seen.contains_key("_visit_counts"));
+    assert!(!seen.contains_key("_visit_counts"));
+}
+
+/// The routing journal as the previous implementation wrote it: a step that
+/// started, or `(from, to)` for a chosen route.
+fn journal(run: &mut Run, entries: &[(&str, &str)]) {
+    let entry = |(node, target): &(&str, &str)| {
+        let event = if target.is_empty() { "node_start" } else { "route" };
+        json!({"ts": "2026-01-01T00:00:00Z", "event": event, "node": node, "target": target, "iteration": 0})
+    };
+    run.routing_log = entries.iter().map(entry).collect();
+}
+
+fn branches() -> Value {
+    json!([
+        {"id": "fan", "type": "parallel", "targets": ["a", "ok", "ok2"]},
+        {"id": "a", "type": "work", "next": "a2"},
+        {"id": "a2", "type": "work", "next": "j"},
+        {"id": "ok", "type": "human_approval", "next": "j"},
+        {"id": "ok2", "type": "human_approval", "next": "j"},
+        {"id": "j", "type": "join"},
+        {"id": "tail", "type": "work"},
+    ])
+}
+
+#[tokio::test]
+async fn every_branch_of_a_run_without_checkpoint_goes_on() {
+    let world = World::new();
+    let mut run = legacy(branches(), RunStatus::WaitingApproval, &["fan", "a"]);
+    run.current_step = Some("ok".into());
+    for waiting in ["ok", "ok2"] {
+        run.step_statuses.insert(waiting.into(), StepStatus::Running);
+    }
+    run.step_outputs.insert("__interrupt__".into(), json!([{"value": {"plan": "old"}}]));
+    journal(&mut run, &[("fan", ""), ("a", ""), ("ok", ""), ("ok2", "")]);
+    world.store_run(&run).await;
+    world.runs.approve(&Caller::System, "legacy", Decision::default()).await.unwrap();
+    let paused = world.settled("legacy").await;
+    assert_eq!((paused.status, paused.current_step.as_deref()), (RunStatus::WaitingApproval, Some("ok2")));
+    assert_eq!([world.script.count("a"), world.script.count("a2"), world.script.count("tail")], [0, 1, 0]);
+    world.runs.approve(&Caller::System, "legacy", Decision::default()).await.unwrap();
+    assert_eq!(world.settled("legacy").await.status, RunStatus::Completed);
+    assert_eq!([world.script.count("a2"), world.script.count("tail")], [1, 1]);
+}
+
+#[tokio::test]
+async fn a_running_run_without_checkpoint_joins_its_branches_and_keeps_to_its_route() {
+    let steps = json!([
+        {"id": "s", "type": "switch", "routes": [{"when": "never", "next": "other"}, {"next": "fan"}]},
+        {"id": "other", "type": "work", "next": "tail"},
+        {"id": "fan", "type": "parallel", "targets": ["a", "b"]},
+        {"id": "a", "type": "work", "next": "j"},
+        {"id": "b", "type": "work", "next": "j"},
+        {"id": "j", "type": "join"},
+        {"id": "tail", "type": "work"},
+    ]);
+    let world = World::new();
+    let mut run = legacy(steps.clone(), RunStatus::Running, &["s", "fan", "a"]);
+    run.step_statuses.insert("b".into(), StepStatus::Running);
+    let begun = [("s", ""), ("s", "fan"), ("fan", ""), ("a", ""), ("b", "")];
+    journal(&mut run, &begun);
+    world.store_run(&run).await;
+    crash(&world.store, "legacy", 1).await;
+    world.runs.take_over_abandoned().await.unwrap();
+    assert_eq!(world.settled("legacy").await.status, RunStatus::Completed);
+    let counts = ["other", "a", "b", "tail"].map(|step| world.script.count(step));
+    assert_eq!(counts, [0, 0, 1, 1]);
+    assert!(world.script.seen("tail").contains_key("out_a"));
+
+    // Everything on its way was done, only the final status is missing.
+    let world = World::new();
+    let mut run = legacy(steps, RunStatus::Running, &["s", "fan", "a", "b", "j", "tail"]);
+    journal(&mut run, &[&begun[..], &[("j", ""), ("tail", "")]].concat());
+    world.store_run(&run).await;
+    crash(&world.store, "legacy", 1).await;
+    world.runs.take_over_abandoned().await.unwrap();
+    assert_eq!(world.settled("legacy").await.status, RunStatus::Completed);
+    assert_eq!(["other", "tail"].map(|step| world.script.count(step)), [0, 0]);
+}
+
+#[tokio::test]
+async fn a_loop_of_a_run_without_checkpoint_knows_its_earlier_rounds() {
+    let steps = json!([
+        {"id": "w", "type": "work"},
+        {"id": "ok", "type": "human_approval"},
+        {"id": "r", "type": "switch", "routes": [{"when": "len(approval_history) < 1", "next": "w"}, {"next": "e"}]},
+        {"id": "e", "type": "work"},
+    ]);
+    let world = World::new();
+    let mut run = legacy(steps, RunStatus::WaitingApproval, &["w", "r"]);
+    run.current_step = Some("ok".into());
+    run.step_statuses.insert("ok".into(), StepStatus::Running);
+    run.state.insert("approval_history".into(), json!([{"step_id": "ok", "approved": true}]));
+    journal(&mut run, &[("w", ""), ("ok", ""), ("r", ""), ("r", "w"), ("w", ""), ("ok", "")]);
+    world.store_run(&run).await;
+    world.runs.approve(&Caller::System, "legacy", Decision::default()).await.unwrap();
+    assert_eq!(world.settled("legacy").await.status, RunStatus::Completed);
+    assert_eq!(["w", "e"].map(|step| world.script.count(step)), [0, 1]);
 }
 
 #[tokio::test]

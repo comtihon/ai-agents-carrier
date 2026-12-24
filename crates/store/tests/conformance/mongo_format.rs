@@ -2,7 +2,7 @@
 //! agree on, compared with the literal BSON.
 
 use carrier_core::model::{AgentDefinition, Run, RunKind, RunStatus, RunnerWorkspace, StepStatus, WorkflowDefinition};
-use carrier_core::{json, Error};
+use carrier_core::{json, Error, Object};
 use carrier_graph::Checkpoint;
 use chrono::{DateTime as ChronoDate, Utc};
 use futures::TryStreamExt;
@@ -191,6 +191,27 @@ async fn too_large_documents_are_refused_clearly() {
         let checkpoint = Checkpoint { seq: 1, ..Checkpoint::at("r", None, run.state) };
         let error = store.checkpointer().commit(&checkpoint).await.unwrap_err().to_string();
         assert!(error.contains("the checkpoint of run 'r' is too large to store (178"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_checkpoint_writes_only_new_values() {
+    on_database(|store, database| async move {
+        let checkpoints = store.checkpointer();
+        let values = database.collection::<Document>("carrier_checkpoint_values");
+        let mut checkpoint = Checkpoint::at("r", Some("n"), Object::new());
+        for seq in 1..=5u64 {
+            checkpoint.seq = seq;
+            checkpoint.state.insert(format!("step{seq}"), seq.to_string().repeat(10_000).into());
+            checkpoints.save_entry("r", "n", &checkpoint.state).await.unwrap();
+            checkpoints.commit(&checkpoint).await.unwrap();
+            assert_eq!(values.count_documents(doc! {}).await.unwrap(), seq);
+        }
+        let stored = database.collection::<Document>("carrier_checkpoints").find_one(doc! {}).await.unwrap().unwrap();
+        assert!(stored.get_binary_generic("data").unwrap().len() < 1000);
+        checkpoints.delete("r").await.unwrap();
+        assert_eq!(values.count_documents(doc! {}).await.unwrap(), 0);
     })
     .await;
 }

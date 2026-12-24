@@ -250,11 +250,11 @@ impl RunStore for MemoryRunStore {
     async fn abandoned(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<RunSummary>> {
         let unowned = document::unowned_before(now, self.unowned_grace);
         let mut found = self.select(|run| {
-            let expired = match run.lease_expires_at {
-                Some(at) => at < now,
-                None => run.updated_at < unowned,
+            let left = match run.lease_expires_at {
+                Some(at) => at < now && !run.status.is_terminal(),
+                None => run.updated_at < unowned && run.status == RunStatus::Running,
             };
-            run.status == RunStatus::Running && run.kind != RunKind::Job && expired
+            run.kind != RunKind::Job && left
         });
         found.sort_by_key(|run| run.updated_at);
         Ok(page(found, limit, 0))

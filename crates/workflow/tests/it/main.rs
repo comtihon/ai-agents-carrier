@@ -4,6 +4,7 @@
 mod control;
 mod definitions;
 mod instance;
+mod interrupted;
 mod layout;
 mod on_finish;
 mod outputs;

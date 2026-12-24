@@ -126,18 +126,11 @@ pub enum Progress {
 pub enum Command {
     /// Begin at the graph's entry.
     Start(State),
-    /// Create a checkpoint at `node`, e.g. for a run another engine began.
-    Seed { node: String, state: State },
     /// Continue from the last commit, re-running steps that were interrupted.
     /// A run that already ended reports how, again.
     Recover,
     /// Deliver the value a suspended step waits for.
     Resume { node: String, value: Value },
-    /// Continue a failed run: the failed step starts afresh, without the value
-    /// it was resumed with; the other branches go on where they were.
-    Retry,
-    /// Go back to `node` with the state it last started from.
-    RestartFrom(String),
 }
 
 // ── engine ──────────────────────────────────────────────────────────────────
@@ -195,20 +188,6 @@ impl Engine {
                 }
                 return Ok(Checkpoint::at(run_id, self.graph.entry(), state));
             }
-            Command::Seed { node, state } => {
-                self.require_node(&node)?;
-                let mut checkpoint = Checkpoint::at(run_id, Some(&node), state);
-                checkpoint.seq = stored.map_or(0, |c| c.seq);
-                return Ok(checkpoint);
-            }
-            Command::RestartFrom(node) => {
-                self.require_node(&node)?;
-                let stored = stored.ok_or_else(|| EngineError::UnknownRun(run_id.to_owned()))?;
-                let state = self.store.load_entry(run_id, &node).await?.unwrap_or(stored.state);
-                let mut checkpoint = Checkpoint::at(run_id, Some(&node), state);
-                checkpoint.seq = stored.seq;
-                return Ok(checkpoint);
-            }
             Command::Recover => stored.ok_or_else(|| EngineError::UnknownRun(run_id.to_owned()))?,
             Command::Resume { node, value } => {
                 let mut checkpoint = stored.ok_or_else(|| EngineError::UnknownRun(run_id.to_owned()))?;
@@ -218,38 +197,10 @@ impl Engine {
                 events.push(Event::Resumed { node });
                 checkpoint
             }
-            Command::Retry => {
-                let mut checkpoint = stored.ok_or_else(|| EngineError::UnknownRun(run_id.to_owned()))?;
-                let mut any = false;
-                for token in &mut checkpoint.tokens {
-                    if matches!(token.status, TokenStatus::Failed { .. }) {
-                        token.status = TokenStatus::Ready;
-                        token.attempt = 1;
-                        token.recovered = false;
-                        // A stored answer (an agent's failure) would only
-                        // fail the step the same way again.
-                        token.resume = None;
-                        token.scratch = None;
-                        any = true;
-                    }
-                }
-                if !any {
-                    return Err(EngineError::NothingToRetry(run_id.to_owned()));
-                }
-                checkpoint.visits.clear();
-                checkpoint
-            }
         };
         // The next commit fences out whoever still runs these steps.
         checkpoint.interrupt_running();
         Ok(checkpoint)
-    }
-
-    fn require_node(&self, node: &str) -> Result<(), EngineError> {
-        match self.graph.node(node) {
-            Some(_) => Ok(()),
-            None => Err(EngineError::UnknownNode(node.to_owned())),
-        }
     }
 }
 

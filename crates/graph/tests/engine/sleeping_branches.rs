@@ -114,7 +114,10 @@ async fn a_failure_elsewhere_leaves_the_wait_as_it_was() {
     assert!(matches!(before.status, TokenStatus::Delayed { .. }), "{before:?}");
 
     change(&b, |checkpoint| drop(checkpoint.state.insert("fixed".into(), json!(true)))).await;
-    let after = b.stopped_after(Command::Retry).await;
+    let after = {
+        assert!(b.mend().await);
+        b.stopped_after(Command::Recover).await
+    };
     assert_eq!((token(&after, "asleep"), &after.state["other"]), (&before, &json!(1)));
     change(&b, |checkpoint| wake(checkpoint, "asleep")).await;
     let state = completed(b.run(Command::Recover).await);
@@ -158,7 +161,8 @@ async fn restarting_from_a_step_forgets_the_wait() {
     let b = Bench::new(graph("a", Graph::builder().task("a", once, to("END"))));
     b.stopped_after(Command::Start(State::new())).await;
     b.store.save_entry(RUN, "a", &State::from_iter([("quick".to_owned(), json!(true))])).await.unwrap();
-    let state = completed(b.run(Command::RestartFrom("a".into())).await);
+    let state = b.store.load_entry(RUN, "a").await.unwrap().unwrap();
+    let state = completed(b.restart("a", state).await);
     assert_eq!(state["seen"], json!(null));
 }
 

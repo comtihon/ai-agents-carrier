@@ -9,6 +9,7 @@ description = "MongoDB, in-memory and blob implementations of the storage ports"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 carrier-core.workspace = true
 carrier-graph.workspace = true
 carrier-net.workspace = true

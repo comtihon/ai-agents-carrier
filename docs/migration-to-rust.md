@@ -68,13 +68,14 @@ timeout.
 
 | State when the old version stops | In the new version |
 |---|---|
-| running | Continued from the last finished step, once the old lease has run out (`RUN_LEASE_TTL_S`; a minute for a run without a lease). The step that was being worked on starts again |
-| waiting for an approval, an answer or an agent | Still waiting; continues with the decision or the agent's result |
+| running | Continued from the last finished step, in every parallel branch, once the old lease has run out (`RUN_LEASE_TTL_S`; a minute for a run without a lease). The steps that were being worked on start again |
+| waiting for an approval, an answer or an agent | Still waiting; continues with the decision or the agent's result. Parallel branches go on then, too, and each approval in them is asked for on its own |
 | waiting for quota | Still in the queue |
 | ended | Unchanged, readable |
 
 LangGraph's checkpoints are not read: the position of a run is taken from its
-document.
+document (`step_statuses` and `routing_log`). Loops count their rounds
+(`max_loops`) anew.
 
 **What starts from nothing.** These collections of the old version are not
 read:
@@ -97,15 +98,22 @@ Point the image back at the last Python version, again with `Recreate`. The
 Python version can still read everything it shares with the new one: runs,
 workflows, agents, scripts, data sources, events, approvals, teams, runners,
 pools and integration settings. The new collections (`carrier_key_values`,
-`carrier_checkpoints`, `carrier_checkpoint_entries`) are ignored; keep them if
+`carrier_checkpoints`, `carrier_checkpoint_entries`,
+`carrier_checkpoint_values`) are ignored; keep them if
 you intend to come back.
 
 - **Runs the Rust version started** have no LangGraph checkpoint. The Python
-  version rebuilds the state from the finished steps: a running run continues
-  after the last of them, a run waiting for an approval asks again. A run that
-  waited for an agent is kept only if the agent can still be reached, and may
-  then not accept its result: let such runs end before you roll back, or
-  start them again.
+  version rebuilds the state from the finished steps and continues after the
+  last of them *in the order of the definition*. For a run whose steps ran one
+  after the other that is right, and one waiting for an approval asks again.
+- **Runs in a loop or with parallel branches can pass an approval nobody gave**
+  when the Python version continues them, or go on without the result of a
+  branch: the last finished step may stand behind the one that waits. It does
+  so when it starts. Before you roll back, let such runs end, or terminate or
+  reject them. The list of unfinished runs is under `GET /api/v1/workflows/runs`.
+- **Runs waiting for an agent** are kept only if the agent can still be
+  reached, and may then not accept its result: let such runs end before you
+  roll back, or start them again.
 - **Schedules** continue from what the Python version last stored. A fire that
   became due in the meantime is run or skipped by the step's `misfire`; one the
   Rust version already ran is not repeated. Numeric weekdays mean the old days

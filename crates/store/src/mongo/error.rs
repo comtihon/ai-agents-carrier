@@ -19,6 +19,16 @@ pub(super) fn duplicate_key(error: &MongoError) -> Option<&str> {
     code_and_message(error).filter(|(code, _)| *code == DUPLICATE_KEY).map(|(_, message)| message)
 }
 
+/// Whether all an insert of several documents failed with is that some exist.
+pub(super) fn only_duplicate_keys(error: &MongoError) -> bool {
+    match error.kind.as_ref() {
+        ErrorKind::InsertMany(e) if e.write_concern_error.is_none() => {
+            e.write_errors.as_ref().is_some_and(|errors| errors.iter().all(|e| e.code == DUPLICATE_KEY))
+        }
+        _ => false,
+    }
+}
+
 /// Whether the server, or the driver before sending, found a document too large.
 fn is_too_large(error: &MongoError) -> bool {
     match error.kind.as_ref() {

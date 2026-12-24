@@ -1,4 +1,4 @@
-use carrier_graph::{Command, Graph, GraphBuilder, NodeContext, NodeError, NodeKind, NodeOutcome};
+use carrier_graph::{Graph, GraphBuilder, NodeContext, NodeError, NodeKind, NodeOutcome};
 use serde_json::json;
 
 use crate::support::*;
@@ -62,7 +62,7 @@ async fn a_failure_before_a_winner_fails_the_run_and_can_be_retried() {
     checkpoint.state.insert("fixed".into(), json!(true));
     checkpoint.seq += 1;
     carrier_graph::Checkpointer::commit(&*b.store, &checkpoint).await.unwrap();
-    let state = completed(b.run(Command::Retry).await);
+    let state = completed(b.retry().await);
     assert_eq!((&state["w"], &state["tail"]), (&json!(1), &json!(1)));
 }
 
@@ -84,7 +84,7 @@ async fn a_failed_winner_is_not_beaten_by_itself_on_retry() {
     ));
     assert_eq!(failed(b.start().await), "w: no route");
     // Retried, the winner runs again instead of finding the race decided.
-    assert_eq!(failed(b.run(Command::Retry).await), "w: no route");
+    assert_eq!(failed(b.retry().await), "w: no route");
     assert_eq!(b.checkpoint().await.state["w"], 2);
 }
 

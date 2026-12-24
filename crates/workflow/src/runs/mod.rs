@@ -7,6 +7,7 @@
 mod children;
 mod control;
 mod deferred;
+mod disposal;
 mod document;
 mod drive;
 mod housekeeping;
@@ -150,13 +151,19 @@ impl RunService {
     }
 
     async fn start_run(&self, workflow: WorkflowDefinition, request: StartRun) -> Result<Run> {
+        if let Some(id) = &request.run_id {
+            if let Some(started) = self.deps().runs.get(id).await? {
+                return Ok(started);
+            }
+        }
         ensure_enabled(&workflow)?;
         if self.0.closing.is_cancelled() {
             return Err(Error::Unavailable("this carrier instance is shutting down; try again".into()));
         }
         // A definition that does not compile fails here, before a run exists.
         self.deps().compiler.compile(&workflow)?;
-        let mut run = Run::new(Uuid::new_v4().to_string(), &workflow.id, &request.user_request);
+        let id = request.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut run = Run::new(id, &workflow.id, &request.user_request);
         run.state = request.state;
         run.state.insert("request".into(), request.user_request.into());
         run.step_statuses = document::pending(&workflow.steps);

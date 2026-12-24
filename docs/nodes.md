@@ -464,7 +464,7 @@ OpenHands configured on the backend.
 so a restarted run resumes the same conversation.
 
 **Failure:** by default the error is stored under `output_key` and the step
-marks itself failed, so the run stops at the next step. Without OpenHands
+marks itself failed, so the run stops there. Without OpenHands
 configured, the step writes `"OpenHands not configured"` and the run goes on.
 
 ---
@@ -494,7 +494,7 @@ Calls a tool of a configured MCP integration directly, without an LLM.
 decoded; binary ones become a placeholder. The text is cut at 4,000 characters.
 
 **Failure:** an unknown tool or a tool error is stored (under `output_key`, else
-`error`) and the run stops at the next step.
+`error`) and the run stops there.
 
 **Gotchas:** every argument is sent as a string; a placeholder for a missing key
 sends an empty string (logged as a warning). For structured or long output, use
@@ -541,8 +541,7 @@ injected service token. Do not put tokens in a workflow definition; use a
 
 ### `slack` — post to or read from a chat provider {#slack}
 
-One step type for every chat provider: `provider` names an implementation
-registered in `app.infrastructure.messaging` (`slack` today).
+One step type for every chat provider; `provider` names it (`slack` today).
 
 ```yaml
 - id: read_commands
@@ -591,7 +590,7 @@ registered in `app.infrastructure.messaging` (`slack` today).
 `history` / `thread`: a list of `{id, channel, text, author, thread_id}`, with
 Slack's own `ts` / `user` / `thread_ts` names added.
 
-**Failure:** an error is stored and the run stops at the next step, unless
+**Failure:** an error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
@@ -642,7 +641,7 @@ set. An unknown `operation` makes the workflow fail to load.
 
 **Writes:** `{message_id, topic}`.
 
-**Failure:** the error is stored and the run stops at the next step, unless
+**Failure:** the error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** publishing is closed by default. The resolved topic must match a
@@ -754,7 +753,7 @@ Ordered `parts`, each a `data_source` part, a `python` part, or a nested
   and destructive operations (use a `data_source` step for those).
 
 **Failure:** a failing part fails the step, keeps the trace up to the failure,
-and the run stops at the next step.
+and the run stops there.
 
 ### `python` — run a script {#python}
 
@@ -872,7 +871,7 @@ a last-seen timestamp. Needs `use_storage: true` on the workflow.
 `{key, saved: true}`. `delete`: `{key, deleted: true}`. `keys`: a list of keys.
 
 **Failure:** storage switched off, a missing key name, an unknown action or a
-value over the limit fails the step and stops the run at the next step.
+value over the limit fails the step and stops the run.
 
 **Gotchas:** a step can only reach its own workflow's entries; the owner is not
 configurable.
@@ -949,8 +948,8 @@ routed to the end, so the steps after it run exactly once.
 - A step that records its error in state instead of failing (an `llm` or
   `python` step, for example) counts as a normal arrival and can win. Check its
   output downstream if that matters.
-- It changes what runs, not when: steps are synchronous across
-  branches, so the steps after it still wait while another branch is busy.
+- The steps after it start at once, while other branches may still be busy.
+  Those are not stopped; the run ends when all of them have.
 
 ### `workflow` — start another workflow {#workflow}
 

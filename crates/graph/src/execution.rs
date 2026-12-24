@@ -278,6 +278,7 @@ impl<'e> Execution<'e> {
             run_id: self.checkpoint.run_id.clone(),
             visit: self.checkpoint.visits.get(&token.node).copied().unwrap_or(1),
             node: token.node,
+            id,
             state: Arc::new(self.checkpoint.state.clone()),
             attempt: token.attempt,
             resume: token.resume,

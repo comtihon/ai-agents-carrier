@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::jitter;
-use spec::schedule_id;
 pub use spec::{schedules_of, Schedule};
 
 /// Key-value namespace of [`Plan`]s, by schedule id.
@@ -118,22 +117,6 @@ impl Scheduler {
     /// Other replicas notice within half a minute.
     pub fn workflows_changed(&self) {
         self.known().refreshed_at = None;
-    }
-
-    /// Make a schedule due at once, e.g. because the system it polls called.
-    /// Its later fires keep their times. False when there is no such schedule.
-    pub async fn fire_soon(&self, workflow_id: &str, step_id: &str) -> Result<bool> {
-        let id = schedule_id(workflow_id, step_id);
-        let Some(mut plan) = self.plan(&id).await? else { return Ok(false) };
-        let now = Utc::now().trunc_subsecs(0);
-        if plan.inflight.is_none() && plan.next_fire_at.is_none_or(|at| at > now) {
-            plan.next_fire_at = Some(now);
-            self.store(&id, &plan).await?;
-        }
-        if let Some((_, due)) = self.known().schedules.get_mut(&id) {
-            *due = Some(now);
-        }
-        Ok(true)
     }
 
     /// Fire everything due at `now`; the run ids started here.

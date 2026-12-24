@@ -3,14 +3,12 @@
 use std::sync::Arc;
 
 use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus, WorkflowDefinition};
-use carrier_core::{Error, Result};
-use carrier_graph::{Command, TokenStatus};
+use carrier_core::{Error, Object, Result};
+use carrier_graph::{Checkpoint, Command};
 
-use super::document::{fail_step, is_open, merged_state, show_ended, RunWriter};
+use super::document::{fail_step, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
-
-const TERMINATED: &str = "Terminated by user";
 
 impl RunService {
     /// Continue a failed run at the step that failed; finished steps are kept.
@@ -24,36 +22,33 @@ impl RunService {
         self.ensure_may_start(&run).await?;
         let workflow = self.definition_of(&run).await?;
         let workflow = workflow.ok_or_else(|| Error::Conflict("Workflow definition not available for retry".into()))?;
+        let graph = self.deps().compiler.compile(&workflow).ok();
         let writer = self.take(&run, &[RunStatus::Failed], wrong_state).await?;
-        let command = match self.retry_command(&run, &workflow).await {
+        let checkpoints = &self.deps().checkpoints;
+        let mut stood = None;
+        let prepared = async {
+            // An answer to a question that is going to be asked again.
+            self.0.mailbox.clear(run_id).await?;
+            let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
+            let Some(checkpoint) = stored.or(seed::checkpoint(&run, &workflow.steps, graph.as_ref())) else {
+                return Ok(Command::Start(seed::rebuilt_state(&run, &workflow.steps)));
+            };
+            checkpoints.commit(&seed::rewind(checkpoint.clone())).await.map_err(Error::internal)?;
+            stood = Some(checkpoint);
+            Ok(Command::Recover)
+        };
+        let command = match prepared.await {
             Ok(command) => command,
             Err(error) => {
-                self.end_failed(&writer, &workflow, None, &error.to_string()).await?;
+                self.end_failed(&writer, &workflow, None, &Error::to_string(&error)).await?;
                 return Err(error);
             }
         };
         let change = |run: &mut Run| {
-            for status in run.step_statuses.values_mut().filter(|s| **s == StepStatus::Failed) {
-                *status = StepStatus::Pending;
-            }
+            show_retried(run, stood.as_ref());
             begin_again(run);
         };
         self.relaunch(&writer, workflow, command, change).await
-    }
-
-    async fn retry_command(&self, run: &Run, workflow: &WorkflowDefinition) -> Result<Command> {
-        let checkpoints = &self.deps().checkpoints;
-        let Some(checkpoint) = checkpoints.load(&run.id).await.map_err(Error::internal)? else {
-            let state = seed::rebuilt_state(run, &workflow.steps);
-            return Ok(match seed::position(run, &workflow.steps) {
-                Some(step) => Command::Seed { node: step.id.clone(), state },
-                None => Command::Start(state),
-            });
-        };
-        let failed = checkpoint.tokens.iter().any(|t| matches!(t.status, TokenStatus::Failed { .. }));
-        checkpoints.commit(&seed::rewind(checkpoint)).await.map_err(Error::internal)?;
-        // Without a failed step the run was stopped from outside.
-        Ok(if failed { Command::Retry } else { Command::Recover })
     }
 
     /// Run a finished or paused run again from `step_id`, forgetting what that
@@ -96,7 +91,24 @@ impl RunService {
             run.state = shown;
             begin_again(run);
         };
-        self.relaunch(&writer, workflow, Command::Seed { node: step_id.to_owned(), state }, change).await
+        // Stored before the caller learns that the run starts again: whoever
+        // takes the run over from here on goes on at that step.
+        if let Err(error) = self.move_to(run_id, step_id, state).await {
+            self.release(&writer, true).await;
+            return Err(error);
+        }
+        self.relaunch(&writer, workflow, Command::Recover, change).await
+    }
+
+    async fn move_to(&self, run_id: &str, step_id: &str, state: Object) -> Result<()> {
+        let checkpoints = &self.deps().checkpoints;
+        let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
+        let mut moved = match stored {
+            Some(stored) => stored.moved_to(step_id, state),
+            None => Checkpoint::at(run_id, Some(step_id), state),
+        };
+        moved.seq += 1;
+        checkpoints.commit(&moved).await.map_err(Error::internal)
     }
 
     /// Stop a run and mark it failed; it can be retried.
@@ -145,14 +157,7 @@ impl RunService {
             self.close_children(run_id, "Parent run was deleted").await;
         }
         self.stop_agents(run_id).await;
-        for listener in &self.deps().listeners {
-            if let Err(error) = listener.deleted(&run).await {
-                tracing::warn!(run = run_id, %error, "cleaning up after a deleted run failed");
-            }
-        }
-        if let Err(error) = self.erase(run_id).await {
-            tracing::warn!(run = run_id, %error, "could not delete what the run stored");
-        }
+        self.dispose(&run).await;
         self.deps().runs.delete(run_id).await.map(drop)
     }
 
@@ -198,6 +203,20 @@ impl RunService {
     pub(super) fn abandon_local(&self, run_id: &str) {
         if let Some(active) = self.active().remove(run_id) {
             active.lost.cancel();
+        }
+    }
+}
+
+/// The statuses of a failed run that goes on from `stood`. A step that no
+/// branch stands at is not run again, however it ended.
+fn show_retried(run: &mut Run, stood: Option<&Checkpoint>) {
+    if let Some(checkpoint) = stood {
+        show_passed(run, checkpoint);
+    }
+    let again = |step: &str| stood.is_none_or(|checkpoint| checkpoint.tokens.iter().any(|token| token.node == step));
+    for (step, status) in run.step_statuses.iter_mut().filter(|(_, status)| **status == StepStatus::Failed) {
+        if again(step) {
+            *status = StepStatus::Pending;
         }
     }
 }

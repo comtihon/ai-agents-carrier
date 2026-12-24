@@ -128,7 +128,8 @@ pub trait RunStore: Send + Sync {
     /// `hand_over`: let the lease end now but keep the owner, so a peer takes
     /// the run over at once.
     async fn release(&self, id: &str, owner: &str, epoch: u64, hand_over: bool) -> Result<bool>;
-    /// Running runs whose lease ran out.
+    /// Unfinished runs whose lease ran out, and running ones nobody ever
+    /// claimed. A paused run has a lease only until its executor lets it go.
     async fn abandoned(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<RunSummary>>;
     async fn count_recovery(&self, id: &str) -> Result<u32>;
 

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use carrier_graph::{
     Checkpoint, Checkpointer, Command, Edges, Engine, EngineError, Event, Graph, GraphBuilder, Interrupt, JoinPolicy,
     MemoryCheckpointer, Node, NodeContext, NodeError, NodeKind, NodeOutcome, NodeSpec, Observer, Progress, Route,
-    Router, State, StoreError, Target,
+    Router, State, StoreError, Target, TokenStatus,
 };
 use serde_json::{json, Value};
 
@@ -208,6 +208,31 @@ impl Bench {
 
     pub async fn resume(&self, node: &str, value: impl Into<Value>) -> Progress {
         self.run(Command::Resume { node: node.into(), value: value.into() }).await
+    }
+
+    /// Let the failed step go on as another visit; false when there is none.
+    pub async fn mend(&self) -> bool {
+        let mut checkpoint = self.checkpoint().await;
+        let failed = checkpoint.tokens.iter().find(|t| matches!(t.status, TokenStatus::Failed { .. })).map(|t| t.id);
+        let Some(failed) = failed else { return false };
+        checkpoint.start_afresh(failed);
+        checkpoint.visits.clear();
+        checkpoint.seq += 1;
+        self.store.commit(&checkpoint).await.unwrap();
+        true
+    }
+
+    /// Run again from `node` with `state`.
+    pub async fn restart(&self, node: &str, state: State) -> Progress {
+        let mut moved = self.checkpoint().await.moved_to(node, state);
+        moved.seq += 1;
+        self.store.commit(&moved).await.unwrap();
+        self.run(Command::Recover).await
+    }
+
+    pub async fn retry(&self) -> Progress {
+        assert!(self.mend().await, "nothing failed");
+        self.run(Command::Recover).await
     }
 
     /// Execute `command` for a moment, stop, and return where the run stands.

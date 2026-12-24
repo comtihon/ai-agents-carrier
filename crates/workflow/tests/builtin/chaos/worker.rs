@@ -118,7 +118,8 @@ impl Node for WorkerNode {
     async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
         self.life.check().await;
         let number = |key: &Option<String>| key.as_ref().and_then(|key| ctx.state.get(key)?.as_u64()).unwrap_or(0);
-        let iteration = number(&self.config.iteration);
+        // The step that counts the rounds knows its own by the count so far.
+        let iteration = number(if self.config.counts.is_some() { &self.config.counts } else { &self.config.iteration });
         if let Some(before) = self.config.after.as_ref().filter(|before| !ctx.state.contains_key(*before)) {
             self.ledger.violation(format!("{}: '{}' ran without the output of '{before}'", ctx.run_id, self.id));
         }

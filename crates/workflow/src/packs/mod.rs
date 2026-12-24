@@ -274,8 +274,10 @@ impl IntegrationWorkflows {
     }
 
     async fn ensure_agents(&self, pack: &Pack) -> Result<()> {
+        let now = Some(Utc::now());
         for agent in &pack.agents {
-            match self.deps.agents.insert(agent).await {
+            let agent = AgentDefinition { created_at: now, updated_at: now, ..agent.clone() };
+            match self.deps.agents.insert(&agent).await {
                 // Never overwritten: an administrator chose its runtime.
                 Ok(()) | Err(Error::Conflict(_)) => {}
                 Err(error) => return Err(error),

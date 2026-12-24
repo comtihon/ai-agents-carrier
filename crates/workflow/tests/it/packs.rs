@@ -235,7 +235,8 @@ async fn a_pack_is_seeded_once_and_recreate_resets_it() {
     assert_eq!((stored.name.as_str(), stored.integration.as_deref()), ("nightly", Some("brain")));
     assert_eq!((stored.managed_by.as_deref(), stored.pack_version.as_deref()), (Some("integration:brain"), Some("2")));
     let agents = setup.world.store.repository::<AgentDefinition>();
-    assert!(agents.get("dreamer").await.unwrap().is_some());
+    let dreamer = agents.get("dreamer").await.unwrap().unwrap();
+    assert!(dreamer.created_at.is_some() && dreamer.updated_at.is_some());
     let state = |rows: Vec<carrier_workflow::packs::DefaultWorkflow>| (rows[0].state, rows[0].enabled);
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Default, false));
 

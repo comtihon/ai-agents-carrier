@@ -58,6 +58,8 @@ pub struct Ports {
 pub struct Process {
     pub types: Vec<Arc<dyn StepType>>,
     pub config: RunConfig,
+    /// How long a run may be without an owner before it counts as abandoned.
+    pub unowned_grace: Duration,
     /// Puts something between the process and its storage.
     pub storage: Box<dyn FnOnce(Ports) -> Ports + Send>,
 }
@@ -65,7 +67,7 @@ pub struct Process {
 impl Process {
     pub fn new(name: &str) -> Self {
         let config = RunConfig { heartbeat: Duration::from_millis(20), ..RunConfig::new(name) };
-        Self { types: Vec::new(), config, storage: Box::new(|ports| ports) }
+        Self { types: Vec::new(), config, unowned_grace: Duration::from_secs(60), storage: Box::new(|ports| ports) }
     }
 }
 
@@ -95,8 +97,8 @@ impl World {
     }
 
     pub async fn start_process(ground: Ground, process: Process) -> Self {
-        let Process { types: more, config, storage } = process;
-        let store = ground.database.open().await;
+        let Process { types: more, config, unowned_grace, storage } = process;
+        let store = ground.database.open().await.with_unowned_grace(unowned_grace);
         let ports = Ports { runs: store.runs(), checkpoints: store.checkpointer(), values: store.key_values() };
         let Ports { runs: run_store, checkpoints, values: key_values } = storage(ports);
         let blobs = Arc::new(ground.blobs.clone());

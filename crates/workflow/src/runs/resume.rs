@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use carrier_core::interrupt::{Decision, Resume, Waiting};
 use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus};
 use carrier_core::ports::RunResumer;
-use carrier_core::{Error, Object, Result, Value};
+use carrier_core::{Error, Result, Value};
 use carrier_graph::{Command, ResumeError};
 use carrier_net::mask::masker;
 use chrono::{SecondsFormat, Utc};
@@ -62,17 +62,6 @@ impl RunService {
 
     // ── agents ──────────────────────────────────────────────────────────
 
-    /// The callback of a detached agent. An output with an `error` fails the
-    /// step.
-    pub async fn agent_output(&self, run_id: &str, output: Object) -> Result<()> {
-        let error = output.get("error").filter(|e| carrier_expr::truthy(e)).map(carrier_expr::python_str);
-        let value = match error {
-            Some(error) => Resume::AgentFailed { error: format!("Agent error: {error}") },
-            None => Resume::AgentOutput { output },
-        };
-        self.resume(run_id, None, value).await
-    }
-
     // ── mechanics ───────────────────────────────────────────────────────
 
     /// The suspended steps of an unfinished run and what each waits for.
@@ -101,10 +90,12 @@ impl RunService {
                 Err(ResumeError::NotExecuting) => {}
             }
         }
-        if !self.0.mailbox.post(&run.id, step, value).await? {
+        let posted = self.0.mailbox.post(&run.id, step, value).await?;
+        // Also for an earlier value: whoever left it may have died before this.
+        let woken = self.wake(&run.id).await;
+        if !posted {
             return Err(already_answered(step));
         }
-        let woken = self.wake(&run.id).await;
         if matches!(woken, Err(Error::NotFound(_))) {
             // Nobody will ever take it.
             self.0.mailbox.remove(&run.id, step).await?;
@@ -138,7 +129,8 @@ impl RunService {
         let checkpoints = &self.deps().checkpoints;
         if checkpoints.load(run_id).await.map_err(Error::internal)?.is_none() {
             if let Some((step, waiting)) = seed::waiting_from_document(&paused) {
-                let checkpoint = seed::suspended_checkpoint(&paused, &workflow.steps, &step, waiting);
+                let graph = self.deps().compiler.compile(&workflow).ok();
+                let checkpoint = seed::suspended_checkpoint(&paused, &workflow.steps, graph.as_ref(), &step, waiting);
                 checkpoints.commit(&checkpoint).await.map_err(Error::internal)?;
             }
         }

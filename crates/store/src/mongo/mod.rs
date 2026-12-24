@@ -7,6 +7,7 @@ mod leases;
 mod repository;
 mod row;
 mod runs;
+mod state_values;
 
 use std::time::Duration;
 

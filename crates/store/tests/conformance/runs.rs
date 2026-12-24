@@ -282,7 +282,7 @@ async fn abandoned_runs_are_found(store: Store) {
     assert!(runs.abandoned(now, 10).await.unwrap().is_empty(), "leases are alive, the unowned run is fresh");
     let later = now + TimeDelta::seconds(120);
     let found = runs.abandoned(later, 10).await.unwrap();
-    assert_eq!(ids(&found), ["crashed", "crashed-later", "unowned"], "the longest abandoned first");
+    assert_eq!(ids(&found), ["crashed", "crashed-later", "waiting", "unowned"], "the longest abandoned first");
     assert_eq!(runs.abandoned(later, 1).await.unwrap().len(), 1);
 }
 

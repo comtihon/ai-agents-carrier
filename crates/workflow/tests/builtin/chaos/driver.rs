@@ -55,6 +55,20 @@ struct Ending {
     state: Value,
 }
 
+impl Ending {
+    /// Whether a run that `shown` describes went this way. A process that dies
+    /// between a commit and showing it takes the details of the step with it.
+    fn is_told_by(&self, shown: &Self, undisturbed: bool) -> bool {
+        let same = |(step, status): (&String, &StepStatus)| {
+            let told = shown.steps.get(step);
+            let vague = !undisturbed && matches!(status, StepStatus::Skipped | StepStatus::Failed);
+            told == Some(status) || (vague && told == Some(&StepStatus::Finished))
+        };
+        let outputs = if undisturbed { shown.outputs == self.outputs } else { shown.outputs.is_subset(&self.outputs) };
+        self.status == shown.status && self.state == shown.state && outputs && self.steps.iter().all(same)
+    }
+}
+
 pub async fn check(seed: u64, database: Database) -> Result<(), String> {
     let calm = Case::new(seed, Database::Memory(Store::memory()), 0).await.play().await;
     let (expected, calm) = calm.map_err(|error| format!("undisturbed: {error}"))?;
@@ -111,8 +125,12 @@ impl Case {
             max_recoveries: 0,
             ..RunConfig::new(&*name)
         };
-        let process =
-            Process { types: vec![Arc::new(worker)], config, storage: Box::new(move |ports| wire.between(ports)) };
+        let process = Process {
+            types: vec![Arc::new(worker)],
+            config,
+            unowned_grace: Duration::from_millis(100),
+            storage: Box::new(move |ports| wire.between(ports)),
+        };
         let world = World::start_process(self.ground.clone(), process).await;
         self.instances.push(Instance { world, life });
     }
@@ -309,11 +327,11 @@ impl Case {
     }
 
     async fn compare(&self, expected: &Ending, ending: &Ending, calm: &Self) -> Result<(), String> {
-        let violations = self.ledger.violations.lock().unwrap();
+        let violations = self.ledger.violations.lock().unwrap().clone();
         if let Some(violation) = violations.first() {
             return Err(violation.clone());
         }
-        if expected != ending {
+        if !expected.is_told_by(ending, self.log.is_empty()) {
             return Err(format!("expected {expected:?}\n     got {ending:?}"));
         }
         for run in self.runs().await {
@@ -365,15 +383,20 @@ impl Case {
     async fn check_effects(&self, calm: &BTreeMap<(String, u64), (u64, u64)>, runs: usize) -> Result<(), String> {
         let effects = self.effects();
         // Two processes that both believe to hold a run may both act once.
-        let excused = self.repeats + self.journal.stolen.load(Ordering::SeqCst);
-        for (key, (expected, _)) in calm {
+        let stolen = self.journal.stolen.load(Ordering::SeqCst);
+        let excused = self.repeats + stolen;
+        for key in calm.keys() {
             let (all, recorded) = effects.get(key).copied().unwrap_or_default();
+            // The steps of a child act in every child. Those of the run itself
+            // once in each iteration, which is part of the key.
+            let due = if key.0 == "born" || key.0 == "grown" { runs as u64 - 1 } else { 1 };
             // `on_finish` is not repeated after a crash.
-            if all < *expected && key.0 != "bye" {
-                return Err(format!("the effect of {key:?} is lost: {all} of {expected}"));
+            if all < due && key.0 != "bye" {
+                return Err(format!("the effect of {key:?} is lost: {all} of {due}"));
             }
-            if recorded > *expected + excused {
-                return Err(format!("the effect of {key:?} happened {recorded} times, not {expected}"));
+            // Made to run again, a step does all of it once more.
+            if recorded > due * (1 + self.repeats) + stolen {
+                return Err(format!("the effect of {key:?} happened {recorded} times, not {due}"));
             }
         }
         if let Some(key) = effects.keys().find(|key| !calm.contains_key(*key)) {

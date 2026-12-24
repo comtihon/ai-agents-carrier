@@ -5,10 +5,10 @@ use mongodb::bson::{doc, Binary, Bson, DateTime, Document};
 use mongodb::error::Error as MongoError;
 use mongodb::Collection;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 
 use super::error::{duplicate_key, fault, too_large};
 use super::row::Row;
+use super::state_values::StateValues;
 use super::MongoStore;
 use crate::indexes::collections;
 
@@ -16,33 +16,38 @@ use crate::indexes::collections;
 const MAX_BYTES: usize = 16 * 1024 * 1024 - 16 * 1024;
 
 /// Checkpoints of the engine, one document per run, and the state each node
-/// started from.
+/// started from. The values of the states are kept apart, see [`StateValues`].
 ///
-/// Both are stored as JSON text in a binary field rather than as BSON: keys
+/// All are stored as JSON text in a binary field rather than as BSON: keys
 /// with dots or `$`, 64-bit unsigned integers and the difference between `1`
 /// and `1.0` all come back exactly as the engine wrote them.
 #[derive(Clone)]
 pub struct MongoCheckpointer {
     checkpoints: Collection<Row>,
     entries: Collection<Row>,
+    values: StateValues,
 }
 
-fn backend(what: &str) -> impl Fn(MongoError) -> StoreError + '_ {
+pub(super) fn backend(what: &str) -> impl Fn(MongoError) -> StoreError + '_ {
     move |error| StoreError::Backend(fault(what)(error).to_string())
 }
 
-fn pack<T: Serialize>(what: &str, value: &T) -> Result<Bson, StoreError> {
-    let bytes = serde_json::to_vec(value).map_err(|e| StoreError::Backend(format!("{what}: {e}")))?;
+/// JSON text as it is stored.
+pub(super) fn pack(what: &str, bytes: Vec<u8>) -> Result<Bson, StoreError> {
     if bytes.len() > MAX_BYTES {
         return Err(StoreError::Backend(too_large(what, Some(bytes.len())).to_string()));
     }
     Ok(Bson::Binary(Binary { subtype: BinarySubtype::Generic, bytes }))
 }
 
-fn unpack<T: DeserializeOwned>(what: &str, document: &Document) -> Result<T, StoreError> {
+pub(super) fn unpack<T: DeserializeOwned>(what: &str, document: &Document) -> Result<T, StoreError> {
     let corrupt = |e: &dyn std::fmt::Display| StoreError::Backend(format!("{what} cannot be read: {e}"));
     let bytes = document.get_binary_generic("data").map_err(|e| corrupt(&e))?;
     serde_json::from_slice(bytes).map_err(|e| corrupt(&e))
+}
+
+fn pack_json<T: serde::Serialize>(what: &str, value: &T) -> Result<Bson, StoreError> {
+    pack(what, serde_json::to_vec(value).map_err(|e| StoreError::Backend(format!("{what}: {e}")))?)
 }
 
 fn describe(run_id: &str) -> String {
@@ -58,6 +63,7 @@ impl MongoCheckpointer {
         Self {
             checkpoints: store.collection(collections::CHECKPOINTS),
             entries: store.collection(collections::CHECKPOINT_ENTRIES),
+            values: StateValues::new(store),
         }
     }
 
@@ -78,14 +84,30 @@ impl Checkpointer for MongoCheckpointer {
     async fn load(&self, run_id: &str) -> Result<Option<Checkpoint>, StoreError> {
         let what = describe(run_id);
         let found = self.checkpoints.find_one(doc! {"_id": run_id}).await.map_err(backend(&what))?;
-        found.map(|row| unpack(&what, &row.0)).transpose()
+        let Some(Row(document)) = found else { return Ok(None) };
+        let mut checkpoint: Checkpoint = unpack(&what, &document)?;
+        checkpoint.state = self.values.load(&what, run_id, checkpoint.state).await?;
+        Ok(Some(checkpoint))
     }
 
     async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StoreError> {
         let run_id = checkpoint.run_id.as_str();
         let what = describe(run_id);
         let seq = i64::try_from(checkpoint.seq).map_err(|e| StoreError::Backend(format!("{what}: {e}")))?;
-        let data = pack(&what, checkpoint)?;
+        let outlined = Checkpoint {
+            run_id: run_id.to_owned(),
+            seq: checkpoint.seq,
+            state: self.values.save(&what, run_id, &checkpoint.state).await?,
+            tokens: checkpoint.tokens.clone(),
+            visits: checkpoint.visits.clone(),
+            cancelled: checkpoint.cancelled.clone(),
+            next_id: checkpoint.next_id,
+            updated_at: checkpoint.updated_at,
+        };
+        if checkpoint.tokens.is_empty() {
+            self.values.forget(run_id);
+        }
+        let data = pack_json(&what, &outlined)?;
         let document = Row(doc! {"_id": run_id, "seq": seq, "updated_at": DateTime::now(), "data": data});
         if seq == 1 {
             return match self.checkpoints.insert_one(document).await {
@@ -107,7 +129,7 @@ impl Checkpointer for MongoCheckpointer {
         let what = describe_entry(run_id, node);
         // A compound id: no pair of run and node can be confused with another.
         let id = doc! {"run_id": run_id, "node": node};
-        let data = pack(&what, state)?;
+        let data = pack_json(&what, &self.values.save(&what, run_id, state).await?)?;
         let document = Row(doc! {"_id": id.clone(), "run_id": run_id, "updated_at": DateTime::now(), "data": data});
         let replace = || self.entries.replace_one(doc! {"_id": id.clone()}, &document).upsert(true);
         let result = match replace().await {
@@ -123,13 +145,15 @@ impl Checkpointer for MongoCheckpointer {
         let what = describe_entry(run_id, node);
         let id = doc! {"run_id": run_id, "node": node};
         let found = self.entries.find_one(doc! {"_id": id}).await.map_err(backend(&what))?;
-        found.map(|row| unpack(&what, &row.0)).transpose()
+        let Some(Row(document)) = found else { return Ok(None) };
+        self.values.load(&what, run_id, unpack(&what, &document)?).await.map(Some)
     }
 
     async fn delete(&self, run_id: &str) -> Result<(), StoreError> {
         let what = describe(run_id);
         self.checkpoints.delete_one(doc! {"_id": run_id}).await.map_err(backend(&what))?;
         self.entries.delete_many(doc! {"run_id": run_id}).await.map_err(backend(&what))?;
+        self.values.delete(&what, run_id).await?;
         Ok(())
     }
 }

@@ -245,12 +245,19 @@ impl AgentRuntime for FakeRuntime {
 #[derive(Default)]
 pub struct FakeListener {
     pub ended: Mutex<Vec<(String, RunStatus)>>,
+    /// With how many directories on machines each run still had.
+    pub deleted: Mutex<Vec<(String, usize)>>,
 }
 
 #[async_trait]
 impl RunListener for FakeListener {
     async fn ended(&self, run: &Run) -> Result<()> {
         self.ended.lock().unwrap().push((run.id.clone(), run.status));
+        Err(Error::Unavailable("the listener is broken".into()))
+    }
+
+    async fn deleted(&self, run: &Run) -> Result<()> {
+        self.deleted.lock().unwrap().push((run.id.clone(), run.runner_workspaces.len()));
         Err(Error::Unavailable("the listener is broken".into()))
     }
 }

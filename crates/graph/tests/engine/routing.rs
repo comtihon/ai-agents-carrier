@@ -66,7 +66,7 @@ async fn max_visits_ends_a_loop() {
     assert_eq!(b.checkpoint().await.state["a"], 3);
     assert_eq!(b.journal.lines().iter().filter(|l| l.starts_with("start")).count(), 3);
     // A retry grants the loop its visits again.
-    assert_eq!(failed(b.run(Command::Retry).await), "a: step 'a' exceeded max_loops=3");
+    assert_eq!(failed(b.retry().await), "a: step 'a' exceeded max_loops=3");
     assert_eq!(b.checkpoint().await.state["a"], 6);
 }
 

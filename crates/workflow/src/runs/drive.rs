@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::document::{self, fail_step, show_ended, show_paused, Projection, RunWriter};
-use super::{Active, RunService};
+use super::{Active, RunConfig, RunService};
 use crate::compile::{StateReducer, REJECTED};
 use crate::on_finish;
 
@@ -94,26 +94,35 @@ impl RunService {
                 () = self.keep(writer, &handle, resumed.clone()) => return Ok(End::Lost),
                 result = engine.execute(&writer.run_id, command, inbox) => result,
             };
-            return Ok(match (result, resumed) {
-                (Ok(progress), _) => End::Progress(progress),
+            match (result, resumed) {
+                (Ok(progress), _) => return Ok(End::Progress(progress)),
+                // The step was answered or left meanwhile: an outdated value.
                 (Err(EngineError::NotWaiting { .. }), Some(step)) => {
-                    // The step was answered or left meanwhile: an outdated value.
                     self.0.mailbox.remove(&writer.run_id, &step).await?;
-                    command = Command::Recover;
-                    (handle, inbox) = control();
-                    if let Some(current) = self.active().get_mut(&writer.run_id).filter(|a| a.epoch == writer.epoch) {
-                        current.handle = handle.clone();
-                    }
-                    if self.0.closing.is_cancelled() {
-                        handle.stop();
-                    }
-                    continue;
                 }
-                (Err(EngineError::Store(StoreError::Stale { .. })), _) => End::Lost,
-                (Err(error @ (EngineError::Store(_) | EngineError::Observer(_))), _) => End::Interrupted(error),
+                // The previous owner's last commit came in between.
+                (Err(EngineError::Store(StoreError::Stale { .. })), _) if self.holds(writer).await? => {}
+                (Err(EngineError::Store(StoreError::Stale { .. })), _) => return Ok(End::Lost),
+                (Err(error @ (EngineError::Store(_) | EngineError::Observer(_))), _) => {
+                    return Ok(End::Interrupted(error));
+                }
                 (Err(error), _) => return Err(Error::Invalid(error.to_string())),
-            });
+            }
+            command = Command::Recover;
+            (handle, inbox) = control();
+            if let Some(current) = self.active().get_mut(&writer.run_id).filter(|a| a.epoch == writer.epoch) {
+                current.handle = handle.clone();
+            }
+            if self.0.closing.is_cancelled() {
+                handle.stop();
+            }
         }
+    }
+
+    /// Whether the run still belongs to this execution.
+    async fn holds(&self, writer: &RunWriter) -> Result<bool> {
+        let RunConfig { instance_id, lease_ttl, .. } = &self.0.config;
+        self.deps().runs.renew(&writer.run_id, instance_id, writer.epoch, *lease_ttl).await
     }
 
     /// Hold the lease and hand over values other replicas left. Returns only
@@ -148,9 +157,7 @@ impl RunService {
             if deliveries.is_empty() {
                 taken.clear();
             }
-            let renewed =
-                self.deps().runs.renew(&writer.run_id, &config.instance_id, writer.epoch, config.lease_ttl).await;
-            match renewed {
+            match self.holds(writer).await {
                 Ok(true) => held_until = Instant::now() + config.lease_ttl,
                 Ok(false) => {
                     tracing::warn!(run = %writer.run_id, "lost the run to another execution");
@@ -211,12 +218,7 @@ impl RunService {
                 let parse = |s: carrier_graph::Suspended| Ok((s.node, Waiting::from_interrupt(&s.interrupt)?));
                 let waiting = waiting.into_iter().map(parse).collect::<Result<Vec<_>>>()?;
                 writer.edit(|run| show_paused(run, &waiting)).await?;
-                self.release(writer, false).await;
-                // A value posted while the run still looked busy.
-                if !self.0.mailbox.all(&writer.run_id).await?.is_empty() {
-                    self.wake(&writer.run_id).await?;
-                }
-                Ok(())
+                self.leave_paused(writer).await
             }
             Progress::Stopped => {
                 writer.edit(|run| run.recovery_attempts = 0).await?;
@@ -224,6 +226,17 @@ impl RunService {
                 Ok(())
             }
         }
+    }
+
+    /// Let go of a run that is shown as paused, unless a value was posted while
+    /// it still looked busy. Until the lease is released a peer takes over
+    /// from a process that dies here.
+    pub(super) async fn leave_paused(&self, writer: &RunWriter) -> Result<()> {
+        if self.0.mailbox.all(&writer.run_id).await?.is_empty() {
+            self.release(writer, false).await;
+            return Ok(());
+        }
+        self.wake(&writer.run_id).await
     }
 
     /// End the run as failed, at `step` if one is to blame.
@@ -258,6 +271,10 @@ impl RunService {
     ) -> Result<()> {
         let run_id = &writer.run_id;
         let run = self.run_on_finish(writer, workflow, failed_step).await?;
+        if run.epoch != writer.epoch {
+            // Somebody continued the run already; the rest is theirs.
+            return Ok(());
+        }
         self.close_children(run_id, "Parent run is no longer active").await;
         self.stop_agents(run_id).await;
         self.tell_ended(&run).await;
@@ -313,31 +330,6 @@ impl RunService {
         if let Err(error) = store.release(run_id, &self.0.config.instance_id, *epoch, hand_over).await {
             // The lease runs out by itself.
             tracing::warn!(run = %run_id, %error, "could not release the run");
-        }
-    }
-
-    async fn prune(&self, workflow_id: &str, keep: u32) {
-        let pruned = match self.deps().runs.prune(workflow_id, keep).await {
-            Ok(pruned) => pruned,
-            Err(error) => {
-                tracing::warn!(workflow = workflow_id, %error, "could not prune old runs");
-                return;
-            }
-        };
-        for run_id in pruned {
-            if let Err(error) = self.erase(&run_id).await {
-                tracing::warn!(run = %run_id, %error, "could not delete what a pruned run stored");
-            }
-        }
-    }
-
-    /// Delete everything stored for a run except its document.
-    pub(super) async fn erase(&self, run_id: &str) -> Result<()> {
-        self.deps().checkpoints.delete(run_id).await.map_err(Error::internal)?;
-        self.0.mailbox.clear(run_id).await?;
-        match &self.deps().outputs {
-            Some(outputs) => outputs.delete_run(run_id).await,
-            None => Ok(()),
         }
     }
 }

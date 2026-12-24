@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use carrier_core::model::{Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::{Error, Result};
-use carrier_graph::Command;
+use carrier_graph::{Checkpoint, Command};
 use chrono::Utc;
 use futures::future::join_all;
 
@@ -49,6 +49,12 @@ impl RunService {
     }
 
     async fn take_over(&self, candidate: &Run) -> Result<bool> {
+        if candidate.status != RunStatus::Running {
+            // It had paused, but its executor died before letting go of it.
+            let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(false) };
+            self.leave_paused(&RunWriter::new(Arc::clone(&self.deps().runs), &run)).await?;
+            return Ok(true);
+        }
         let max = self.0.config.max_recoveries;
         if max > 0 && candidate.recovery_attempts >= max {
             self.quarantine(candidate).await?;
@@ -66,16 +72,22 @@ impl RunService {
             self.release(&writer, false).await;
             return Ok(false);
         };
-        let known = self.deps().checkpoints.load(&run.id).await.map_err(Error::internal)?.is_some();
+        let checkpoint = self.deps().checkpoints.load(&run.id).await.map_err(Error::internal)?;
         let started = run.step_statuses.values().any(|s| *s != StepStatus::Pending);
-        let command = if known {
+        let command = if let Some(checkpoint) = checkpoint {
+            self.drop_taken_mail(&checkpoint).await?;
             Command::Recover
         } else if !started {
             Command::Start(run.state.clone())
         } else {
-            let state = seed::rebuilt_state(&run, &workflow.steps);
-            match seed::position(&run, &workflow.steps) {
-                Some(step) => Command::Seed { node: step.id.clone(), state },
+            // One that does not compile is reported when the run is launched.
+            let graph = self.deps().compiler.compile(&workflow).ok();
+            match seed::checkpoint(&run, &workflow.steps, graph.as_ref()) {
+                Some(mut checkpoint) => {
+                    checkpoint.seq = 1;
+                    self.deps().checkpoints.commit(&checkpoint).await.map_err(Error::internal)?;
+                    Command::Recover
+                }
                 // Every step was done; only the final status is missing.
                 None => {
                     writer.edit(|run| show_ended(run, RunStatus::Completed, None)).await?;
@@ -86,6 +98,17 @@ impl RunService {
         };
         self.launch(run, workflow, command);
         Ok(true)
+    }
+
+    /// A value leaves the mailbox after it is committed. One that is in both
+    /// places would answer the next question of its step, too.
+    async fn drop_taken_mail(&self, checkpoint: &Checkpoint) -> Result<()> {
+        for (step, value) in self.0.mailbox.all(&checkpoint.run_id).await? {
+            if checkpoint.tokens.iter().any(|token| token.node == step && token.resume.as_ref() == Some(&value)) {
+                self.0.mailbox.remove(&checkpoint.run_id, &step).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Give up a run that keeps taking its server down, and stop its workflow

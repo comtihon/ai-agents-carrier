@@ -142,6 +142,7 @@ async fn run_step(run_id: &str, step: &FinishStep, state: &Object) -> (Object, O
     let mut ctx = NodeContext {
         run_id: run_id.to_owned(),
         node: step.id.clone(),
+        id: 1,
         state: Arc::new(state.clone()),
         visit: 1,
         attempt: 1,

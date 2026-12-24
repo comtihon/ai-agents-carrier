@@ -8,11 +8,11 @@
 //! * **restart**: a token that was `Running` when the process died runs again
 //!   (at-least-once), flagged with [`NodeContext::recovered`];
 //! * **human in the loop**: a node returns [`NodeOutcome::Suspend`]; the run
-//!   pauses with nothing in memory until [`Engine::resume`] delivers a value;
+//!   pauses with nothing in memory until [`Command::Resume`] delivers a value;
 //! * **timed wait**: a node returns [`NodeOutcome::Again`] and is run again at
 //!   the stored time, whichever process executes the run by then;
-//! * **retry**: a failed token stays in the checkpoint; [`Engine::retry`]
-//!   continues from it, [`Engine::restart_from`] goes back to an earlier step;
+//! * **retry**: a failed token stays in the checkpoint; [`Checkpoint::start_afresh`]
+//!   lets it go on, [`Checkpoint::moved_to`] goes back to an earlier step;
 //! * **fencing**: commits compare-and-swap on the sequence number, so two
 //!   processes can never both advance one run.
 //!
@@ -27,6 +27,7 @@ mod execution;
 mod graph;
 mod memory;
 mod node;
+mod replay;
 
 pub use checkpoint::{Checkpoint, Checkpointer, Fork, LostRace, StoreError, Token, TokenStatus};
 pub use control::{control, Inbox, ResumeError, RunHandle};
@@ -38,6 +39,7 @@ pub use graph::{
 };
 pub use memory::MemoryCheckpointer;
 pub use node::{Interrupt, Node, NodeContext, NodeError, NodeOutcome};
+pub use replay::Passage;
 
 /// Run state: a flat JSON object every node reads from and writes to.
 pub type State = serde_json::Map<String, serde_json::Value>;

@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use carrier_core::interrupt::{Decision, Resume};
-use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus};
+use carrier_core::model::{Caller, Permission, Run, RunKind, RunStatus, RunnerWorkspace, StepStatus};
 use carrier_core::ports::{KeyValueStore, RunResumer, RunStarter, RunStore, StartRun};
 use carrier_core::{json, Error, Object, Value};
+use chrono::Utc;
 
 use crate::support::{eventually, user, World};
 
@@ -13,6 +16,10 @@ fn decision() -> Decision {
 
 fn object(value: Value) -> Object {
     value.as_object().unwrap().clone()
+}
+
+fn agent_output(output: Value) -> Resume {
+    Resume::AgentOutput { output: object(output) }
 }
 
 fn gated() -> Value {
@@ -130,14 +137,14 @@ async fn an_agents_output_continues_the_run_and_its_error_fails_it() {
     let world = World::new();
     let run = world.run(steps.clone()).await;
     assert_eq!((run.status, run.agent_url.as_deref()), (RunStatus::WaitingAgent, Some("http://code")));
-    world.runs.agent_output(&run.id, object(json!({"text": "done"}))).await.unwrap();
+    world.runs.resume(&run.id, None, agent_output(json!({"text": "done"}))).await.unwrap();
     let run = world.settled(&run.id).await;
     assert_eq!((run.status, &run.state["result"]), (RunStatus::Completed, &json!({"text": "done"})));
-    let late = world.runs.agent_output(&run.id, Object::new()).await;
+    let late = world.runs.resume(&run.id, None, agent_output(json!({}))).await;
     assert_eq!(late, Err(conflict("Run is not in a state to receive agent output (status=completed)")));
 
     let run = world.run(steps).await;
-    world.runs.agent_output(&run.id, object(json!({"error": "out of memory"}))).await.unwrap();
+    world.runs.resume(&run.id, None, Resume::AgentFailed { error: "Agent error: out of memory".into() }).await.unwrap();
     let run = world.settled(&run.id).await;
     assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("Agent error: out of memory")));
     assert_eq!(run.step_outputs["code"], json!({"error": "Agent error: out of memory"}));
@@ -316,14 +323,32 @@ async fn only_the_newest_runs_are_kept_when_asked() {
     for _ in 0..4 {
         let id = world.start_saved("tick").await;
         world.settled(&id).await;
+        if ids.is_empty() {
+            let mut job = Run::new("job", "tick", "go");
+            (job.kind, job.status) = (RunKind::Job, RunStatus::Completed);
+            job.parent_run_id = Some(id.clone());
+            world.store.runs().create(&job).await.unwrap();
+            let place = RunnerWorkspace {
+                runner_id: "m".into(),
+                dir: "/work/job".into(),
+                step_id: "s".into(),
+                recorded_at: Utc::now(),
+            };
+            world.store.runs().add_workspace("job", &place).await.unwrap();
+        }
         ids.push(id);
         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     }
     let mut kept = Vec::new();
-    for id in ids {
-        kept.push(world.store.runs().get(&id).await.unwrap().is_some());
+    for id in &ids {
+        kept.push(world.store.runs().get(id).await.unwrap().is_some());
     }
     assert_eq!(kept, [false, false, true, true]);
+    // Listeners hear of every one, jobs included, with what it held.
+    eventually("all are cleaned up after", || async { world.listener.deleted.lock().unwrap().len() == 3 }).await;
+    let told: BTreeMap<String, usize> = world.listener.deleted.lock().unwrap().iter().cloned().collect();
+    let expected = [(ids[0].clone(), 0), (ids[1].clone(), 0), ("job".to_owned(), 1)];
+    assert_eq!(told, BTreeMap::from(expected));
 }
 
 #[tokio::test]

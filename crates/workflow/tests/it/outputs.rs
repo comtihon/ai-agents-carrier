@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use carrier_core::interrupt::Decision;
+use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::model::{Caller, RunStatus};
-use carrier_core::ports::BlobStore;
+use carrier_core::ports::{BlobStore, RunResumer};
 use carrier_core::{json, Error, Object, Value};
 use carrier_graph::Checkpointer;
 use carrier_store::memory::MemoryBlobStore;
@@ -238,7 +238,11 @@ async fn a_secret_an_agent_echoes_is_masked_before_it_is_stored() {
     let world = World::new();
     let id =
         world.run(json!([{"id": "code", "type": "agent"}, {"id": "slow", "type": "work", "block": true}])).await.id;
-    world.runs.agent_output(&id, object(json!({"log": format!("used {secret}")}))).await.unwrap();
+    world
+        .runs
+        .resume(&id, None, Resume::AgentOutput { output: object(json!({"log": format!("used {secret}")})) })
+        .await
+        .unwrap();
     eventually("the next step runs", || async { world.script.count("slow") == 1 }).await;
     let checkpoint = world.store.checkpointer().load(&id).await.unwrap().unwrap();
     assert!(!serde_json::to_string(&checkpoint).unwrap().contains(secret));

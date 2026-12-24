@@ -280,12 +280,11 @@ impl RunStore for MongoRunStore {
     async fn abandoned(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<RunSummary>> {
         let unowned = document::unowned_before(now, self.unowned_grace);
         let filter = doc! {
-            "status": "running",
             // Attempts of dynamic jobs are closed with their parent.
             "kind": {"$ne": "job"},
             "$or": [
-                {"lease_expires_at": {"$lt": date_from(now)}},
-                {"lease_expires_at": null, "updated_at": {"$lt": date_from(unowned)}},
+                {"status": {"$in": names(RunStatus::INCOMPLETE)?}, "lease_expires_at": {"$lt": date_from(now)}},
+                {"status": "running", "lease_expires_at": null, "updated_at": {"$lt": date_from(unowned)}},
             ],
         };
         let found = self.runs.find(filter).projection(light()).sort(doc! {"updated_at": 1}).limit(limit.into()).await;

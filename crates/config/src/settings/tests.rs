@@ -327,5 +327,8 @@ fn templates_see_listed_variables_but_no_secrets() {
     let env = settings(&vars).template_env(&owned);
     assert_eq!(env.allowed.into_iter().collect::<Vec<_>>(), [("REGION".to_owned(), "eu".to_owned())]);
     assert_eq!(env.refused, ["GITHUB_TOKEN", "ADDRESS"]);
-    assert_eq!(settings(&vars[1..]).template_env(&vars[1..].iter().map(|(n, v)| ((*n).into(), (*v).into())).collect()), TemplateEnv::default());
+    assert_eq!(
+        settings(&vars[1..]).template_env(&vars[1..].iter().map(|(n, v)| ((*n).into(), (*v).into())).collect()),
+        TemplateEnv::default()
+    );
 }

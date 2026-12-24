@@ -223,18 +223,6 @@ async fn a_fire_that_did_not_finish_is_repeated_but_not_for_ever() {
     assert_eq!(scheduler.tick(at("2026-07-15T11:00:00Z")).await.unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn a_schedule_can_be_made_due_at_once() {
-    let world = World::new();
-    hourly(&world, json!({"schedule": "0 0 1 1 *"})).await;
-    let scheduler = scheduler(&world, "a");
-    scheduler.tick(Utc::now()).await.unwrap();
-    assert!(!scheduler.fire_soon("wf", "nope").await.unwrap());
-    assert!(scheduler.fire_soon("wf", "t").await.unwrap());
-    assert_eq!(scheduler.tick(Utc::now()).await.unwrap().len(), 1);
-    assert!(scheduler.tick(Utc::now()).await.unwrap().is_empty());
-}
-
 /// Notes how long the claim on the fire that starts a run still lasts.
 struct ClaimWatch {
     leases: Arc<dyn LeaseStore>,

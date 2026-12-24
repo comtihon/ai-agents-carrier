@@ -8,6 +8,9 @@ use crate::{Object, Result, Value};
 /// A request to start a run, from any trigger.
 #[derive(Debug, Clone, Default)]
 pub struct StartRun {
+    /// The id the run gets. A second request with the same one starts nothing:
+    /// it is for a caller that may have died before it learnt of the first.
+    pub run_id: Option<String>,
     pub workflow_id: String,
     pub user_request: String,
     /// Initial state besides `request` (`trigger_payload`, `trigger_info`, …).

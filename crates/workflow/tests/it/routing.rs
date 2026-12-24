@@ -189,6 +189,20 @@ async fn a_delayed_route_is_shown_while_it_waits() {
 }
 
 #[tokio::test]
+async fn a_route_waits_an_hour_at_most() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "a", "type": "work", "routes": [{"next": "b", "wait_seconds": 99_999}]},
+        {"id": "b", "type": "work"},
+    ]);
+    let id = world.start(steps).await;
+    crate::support::eventually("the delay shows", || async { world.get(&id).await.waiting_transition.is_some() }).await;
+    let waits = world.get(&id).await.waiting_transition.unwrap().wait_seconds;
+    assert!((3590.0..=3600.0).contains(&waits), "{waits}");
+    world.runs.shutdown(std::time::Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn a_step_can_cancel_the_run() {
     let world = World::new();
     let run =

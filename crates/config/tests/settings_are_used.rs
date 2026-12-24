@@ -168,9 +168,7 @@ fn every_setting_is_documented_and_every_documented_one_exists() {
 
     let page = std::fs::read_to_string(root().join("docs/configuration.md")).unwrap();
     // `RUST_LOG` is read where the log is set up.
-    let known = |name: &str| {
-        name == "RUST_LOG" || config.iter().any(|source| source.contains(&format!("\"{name}\"")))
-    };
+    let known = |name: &str| name == "RUST_LOG" || config.iter().any(|source| source.contains(&format!("\"{name}\"")));
     let rows = regex(r"(?m)^\| `([A-Z][A-Z0-9_]+)` \|");
     let unknown: Vec<String> =
         rows.captures_iter(&page).map(|c| c[1].to_owned()).filter(|name| name != "AWS" && !known(name)).collect();

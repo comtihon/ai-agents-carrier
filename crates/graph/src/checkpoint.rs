@@ -17,9 +17,9 @@ pub enum TokenStatus {
     /// Starts at `until`: a route's delay, a retry back-off or
     /// [`crate::NodeOutcome::Again`].
     Delayed { until: DateTime<Utc> },
-    /// Waits for [`crate::Engine::resume`].
+    /// Waits for [`crate::Command::Resume`].
     Suspended { interrupt: Interrupt },
-    /// The step that failed the run; [`crate::Engine::retry`] continues here.
+    /// The step that failed the run; [`Checkpoint::start_afresh`] lets it go on.
     Failed { error: String },
 }
 
@@ -42,6 +42,7 @@ pub struct LostRace {
 /// One active branch of a run: the node it stands at and how far it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Token {
+    /// Never used again in the run, so it also names the visit.
     pub id: u64,
     pub node: String,
     #[serde(flatten)]
@@ -110,6 +111,33 @@ impl Checkpoint {
             checkpoint.spawn(node);
         }
         checkpoint
+    }
+
+    /// The same run going on at `node` with `state`, whatever it did before.
+    #[must_use]
+    pub fn moved_to(&self, node: &str, state: State) -> Self {
+        let mut moved = Self { seq: self.seq, next_id: self.next_id, ..Self::at(&*self.run_id, None, state) };
+        moved.spawn(node);
+        moved
+    }
+
+    /// Make token `id` begin its step again as a new visit, without the value
+    /// it was resumed with: a stored failure would only fail it the same way.
+    pub fn start_afresh(&mut self, id: u64) {
+        let next = self.fresh_id();
+        if let Some(token) = self.token_mut(id) {
+            token.id = next;
+            token.status = TokenStatus::Ready;
+            token.attempt = 1;
+            token.resume = None;
+            token.scratch = None;
+            token.recovered = false;
+        }
+    }
+
+    /// Whether a branch ever stood at `node`, since the run was last moved.
+    pub fn has_been_at(&self, node: &str) -> bool {
+        self.visits.contains_key(node)
     }
 
     pub(crate) fn fresh_id(&mut self) -> u64 {
@@ -181,7 +209,7 @@ pub trait Checkpointer: Send + Sync {
     /// (or nothing is stored and it is 1); [`StoreError::Stale`] otherwise.
     async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StoreError>;
 
-    /// Remember the state `node` starts from, for [`crate::Engine::restart_from`].
+    /// Remember the state `node` starts from, to go back to it later.
     /// Only the latest entry per node is needed.
     async fn save_entry(&self, run_id: &str, node: &str, state: &State) -> Result<(), StoreError>;
 

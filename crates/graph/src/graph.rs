@@ -192,6 +192,16 @@ impl Graph {
         self.nodes.get(id)
     }
 
+    /// The fan-out that starts `node` as one of its branches.
+    pub(crate) fn fan_out_to(&self, node: &str) -> Option<(&str, &[Target])> {
+        self.nodes.iter().find_map(|(id, spec)| match &spec.edges {
+            Edges::FanOut(targets) if targets.iter().any(|t| matches!(t, Target::Node(to) if to == node)) => {
+                Some((id.as_str(), targets.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
     /// The nodes a branch standing at `from` may still get to, when nothing
     /// passes the nodes in `barriers` (they are reached, but not left).
     pub(crate) fn reachable<'g>(&'g self, from: &'g str, barriers: &BTreeSet<&str>) -> BTreeSet<&'g str> {

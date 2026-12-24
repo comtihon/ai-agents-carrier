@@ -96,6 +96,6 @@ async fn an_answer_given_to_a_failed_run_is_used_by_the_retry() {
     ));
     assert_eq!(failed(b.start().await), "bad: boom");
     assert_eq!(failed(b.resume("person", "ok").await), "bad: boom");
-    let state = completed(b.run(Command::Retry).await);
+    let state = completed(b.retry().await);
     assert_eq!((&state["person"], &state["j"]), (&json!("ok"), &json!(1)));
 }

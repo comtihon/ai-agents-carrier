@@ -13,6 +13,7 @@ pub(crate) mod collections {
     pub const KEY_VALUES: &str = "carrier_key_values";
     pub const CHECKPOINTS: &str = "carrier_checkpoints";
     pub const CHECKPOINT_ENTRIES: &str = "carrier_checkpoint_entries";
+    pub const CHECKPOINT_VALUES: &str = "carrier_checkpoint_values";
 }
 
 pub(crate) const UNIQUE_TRIGGER: &str = "uniq_graph_trigger_message";
@@ -90,6 +91,7 @@ pub(crate) const INDEXES: &[Index] = &[
     Index::on(c::KEY_VALUES, &[("namespace", 1), ("key", 1)]),
     Index::on(c::KEY_VALUES, &[("expires_at", 1)]).expiring(Duration::ZERO),
     Index::on(c::CHECKPOINT_ENTRIES, &[("run_id", 1)]),
+    Index::on(c::CHECKPOINT_VALUES, &[("run_id", 1)]),
     Index::on("approvals", &[("status", 1), ("created_at", -1)]),
     Index::on("approvals", &[("history_key", 1), ("decided_at", -1)]),
     Index::on("approvals", &[("run_id", 1), ("status", 1)]),

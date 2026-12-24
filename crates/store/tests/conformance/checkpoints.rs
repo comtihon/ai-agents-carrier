@@ -10,6 +10,7 @@ conformance!(
     commits_compare_and_swap,
     concurrent_commits_have_one_winner,
     entries_are_kept_per_node,
+    states_with_large_values_come_back,
 );
 
 fn state(value: Value) -> Object {
@@ -63,6 +64,26 @@ async fn concurrent_commits_have_one_winner(store: Store) {
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "at {seq}");
         assert!(results.iter().filter_map(|r| r.as_ref().err()).all(|e| matches!(e, StoreError::Stale { .. })));
     }
+}
+
+async fn states_with_large_values_come_back(store: Store) {
+    let (one, peer) = (store.checkpointer(), store.checkpointer());
+    let large = |c: &str| json!({"text": c.repeat(500), "list": [1.0, 1]});
+    let first = state(json!({"z": large("a"), "same": large("a"), "a": 1, "listed": ["x"], "none": null}));
+    let at = |seq, state: &Object| Checkpoint { seq, ..Checkpoint::at("r", Some("n"), state.clone()) };
+    one.save_entry("r", "n", &first).await.unwrap();
+    one.commit(&at(1, &first)).await.unwrap();
+    let mut second = first.clone();
+    second.insert("z".into(), large("b"));
+    // Another process, which does not know what is stored already.
+    peer.commit(&at(2, &second)).await.unwrap();
+    one.save_entry("other", "n", &first).await.unwrap();
+    assert_eq!(one.load("r").await.unwrap().unwrap().state, second);
+    let entry = one.load_entry("r", "n").await.unwrap().unwrap();
+    assert_eq!(entry.keys().collect::<Vec<_>>(), first.keys().collect::<Vec<_>>());
+    assert_eq!(entry, first);
+    peer.delete("r").await.unwrap();
+    assert_eq!(peer.load_entry("other", "n").await.unwrap(), Some(first));
 }
 
 async fn entries_are_kept_per_node(store: Store) {

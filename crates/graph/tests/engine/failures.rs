@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_graph::{
-    Command, EngineError, Graph, Interrupt, JoinPolicy, NodeContext, NodeError, NodeKind, NodeOutcome, NodeSpec,
-    Progress, RetryPolicy, State,
+    Checkpointer, Command, EngineError, Graph, Interrupt, JoinPolicy, NodeContext, NodeError, NodeKind, NodeOutcome,
+    NodeSpec, Progress, RetryPolicy, State,
 };
 use serde_json::json;
 
@@ -62,8 +62,8 @@ async fn retry_continues_at_the_failed_step() {
     assert_eq!(failed(b.start().await), "b: boom");
     // Recovering reports the failure again and runs nothing.
     assert_eq!(failed(b.run(Command::Recover).await), "b: boom");
-    assert_eq!(completed(b.run(Command::Retry).await), json!({"a": 1, "b": 1}));
-    assert!(matches!(b.try_run(Command::Retry).await, Err(EngineError::NothingToRetry(_))));
+    assert_eq!(completed(b.retry().await), json!({"a": 1, "b": 1}));
+    assert!(!b.mend().await);
     assert!(matches!(b.try_run(Command::Start(State::new())).await, Err(EngineError::AlreadyStarted(_))));
 }
 
@@ -85,7 +85,7 @@ async fn retry_does_not_replay_the_value_that_failed_the_step() {
     let b = Bench::new(graph("a", Graph::builder().task("a", agent, to("END"))));
     waiting(b.start().await);
     assert_eq!(failed(b.resume("a", "failed").await), "a: agent failed");
-    assert_eq!(waiting(b.run(Command::Retry).await), ["a"]);
+    assert_eq!(waiting(b.retry().await), ["a"]);
     assert_eq!(completed(b.resume("a", "done").await), json!({"a": "done"}));
 }
 
@@ -114,7 +114,7 @@ async fn retry_keeps_the_siblings_of_a_failed_branch() {
             .join("j", to("END")),
     ));
     assert_eq!(failed(b.start().await), "bad: boom");
-    let state = completed(b.run(Command::Retry).await);
+    let state = completed(b.retry().await);
     assert_eq!(state, json!({"f": 1, "bad": 1, "slow": 1, "quick": 1, "j": 1}));
     assert_eq!(b.journal.count("start quick 1.1"), 1);
 }
@@ -126,12 +126,13 @@ async fn restart_from_goes_back_to_the_state_the_step_started_with() {
         Graph::builder().task("a", count(), to("b")).task("b", count(), to("c")).task("c", count(), to("END")),
     ));
     b.start().await;
-    assert_eq!(completed(b.run(Command::RestartFrom("b".into())).await), json!({"a": 1, "b": 1, "c": 1}));
+    let state = b.store.load_entry(RUN, "b").await.unwrap().unwrap();
+    let used = b.checkpoint().await.next_id;
+    assert_eq!(completed(b.restart("b", state).await), json!({"a": 1, "b": 1, "c": 1}));
     assert_eq!(b.checkpoint().await.visits.get("a"), None);
-    assert!(matches!(b.try_run(Command::RestartFrom("x".into())).await, Err(EngineError::UnknownNode(_))));
-
-    let seed = Command::Seed { node: "c".into(), state: State::from_iter([("c".to_owned(), json!(5))]) };
-    assert_eq!(completed(b.run(seed).await), json!({"c": 6}));
+    assert!(b.checkpoint().await.next_id > used, "visits are not confused with earlier ones");
+    let state = State::from_iter([("c".to_owned(), json!(5))]);
+    assert_eq!(completed(b.restart("c", state).await), json!({"c": 6}));
 }
 
 #[tokio::test]
@@ -203,5 +204,5 @@ async fn cancel_run_ends_the_run_for_good() {
     assert_eq!(b.journal.lines().last().unwrap(), "cancelled gone PR closed");
     // A process that died before it reported this learns it again.
     assert_eq!(b.run(Command::Recover).await, cancelled);
-    assert!(matches!(b.try_run(Command::Retry).await, Err(EngineError::NothingToRetry(_))));
+    assert!(!b.mend().await);
 }

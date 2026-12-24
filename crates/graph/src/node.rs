@@ -27,13 +27,17 @@ impl Interrupt {
 pub struct NodeContext {
     pub run_id: String,
     pub node: String,
+    /// Names this visit: no other of the run has the same, and it stays the
+    /// same when the visit is continued after a crash or a suspension.
+    pub id: u64,
     /// Snapshot of the state when the step started.
     pub state: Arc<State>,
-    /// How many times this step has started in the run, this one included.
+    /// How many times this step has started, this one included, since the run
+    /// was last retried or restarted.
     pub visit: u32,
     /// 1 for the first try of this visit; higher after a transient error.
     pub attempt: u32,
-    /// The value [`crate::Engine::resume`] delivered, when continuing a suspension.
+    /// The value [`crate::Command::Resume`] delivered, when continuing a suspension.
     pub resume: Option<Value>,
     /// What the node stored when it suspended or asked to run again.
     pub scratch: Option<Value>,

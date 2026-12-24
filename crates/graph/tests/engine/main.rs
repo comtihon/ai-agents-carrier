@@ -6,6 +6,7 @@ mod control;
 mod durability;
 mod failures;
 mod races;
+mod replay;
 mod routing;
 mod sleeping;
 mod sleeping_branches;

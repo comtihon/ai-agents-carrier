@@ -23,9 +23,7 @@ pub struct Effects {
 #[derive(Debug, Clone)]
 pub struct EffectKey {
     name: String,
-    /// Whether this visit may have had the effect already. A retried run
-    /// counts its visits anew, so a record found on a first execution belongs
-    /// to an older visit.
+    /// Whether this visit may have had the effect already.
     replay: bool,
 }
 
@@ -45,12 +43,11 @@ impl Effects {
         Self { store }
     }
 
-    /// The result this visit recorded; a leftover of an older visit is removed.
+    /// The result this visit recorded.
     pub async fn recall(&self, key: &EffectKey) -> Result<Option<Value>> {
         if key.replay {
             return self.store.get(NAMESPACE, &key.name).await;
         }
-        self.forget(key).await?;
         Ok(None)
     }
 

@@ -55,6 +55,17 @@ async fn http_call_sends_what_the_step_says() {
 }
 
 #[tokio::test]
+async fn only_methods_with_a_body_send_one() {
+    let server = MockServer::start().await;
+    Mock::given(path("/")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+    for (name, sent) in [("GET", false), ("DELETE", false), ("HEAD", false), ("PATCH", true)] {
+        done(&http_call(), json!({"url": server.uri(), "method": name, "body": {"a": 1}}), json!({})).await;
+        let request = server.received_requests().await.unwrap().pop().unwrap();
+        assert_eq!(!request.body.is_empty(), sent, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn an_explicit_authorization_header_wins() {
     let server = MockServer::start().await;
     Mock::given(header("authorization", "Basic mine"))

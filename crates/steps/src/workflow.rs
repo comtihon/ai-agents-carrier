@@ -76,13 +76,14 @@ impl Node for SubWorkflowNode {
 impl SubWorkflowNode {
     async fn start(&self, ctx: &NodeContext) -> Result<Value> {
         let workflow_id = &self.config.workflow_id;
-        let token = async { Ok(Uuid::new_v4().to_string().into()) };
-        let token = self.effects.once(&EffectKey::of(ctx, "token"), token).await?;
+        let id = async { Ok(Uuid::new_v4().to_string().into()) };
+        let id = self.effects.once(&EffectKey::of(ctx, "id"), id).await?;
+        let id = id.as_str().map(str::to_owned);
         let request = StartRun {
             workflow_id: workflow_id.clone(),
             user_request: template::text(self.config.input_template.as_deref().unwrap_or("{request}"), &ctx.state),
-            // A replay that lost only the child's id is refused as a duplicate.
-            trigger_message_id: token.as_str().map(|token| format!("step:{token}")),
+            trigger_message_id: id.as_ref().map(|id| format!("step:{id}")),
+            run_id: id,
             ..StartRun::default()
         };
         let child_run_id = self.runs.start(request).await?;
