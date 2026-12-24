@@ -496,6 +496,12 @@ It starts once per head commit, when all its checks are done.
   and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
   Carrier itself never merges into `main` or `master`. This merges what carrier's
   App labelled `carrier-approved`, when CI of exactly that head succeeded.
+- `.github/workflows/carrier-approved.yml`: copy
+  [`carrier-approved.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/carrier-approved.yml)
+  as it is. It starts the merge as soon as carrier adds the label. Without it
+  only the schedule merges, and GitHub often runs that hours late. A private
+  repository can use the trigger `pull_request_target` in `dependabot-merge.yml`
+  instead.
 - CI must run on `pull_request` and needs no secrets for Dependabot's pull
   requests, which get none.
 - A **ruleset** for `main` that requires a pull request and the CI checks.
