@@ -578,6 +578,35 @@ or `delete: true`) for every conflict, it commits the merge. Files that are not
 in conflict are refused. The limits of `sync_branch` hold, and the token is the
 agent's own, so GitHub enforces its permissions as well.
 
+**`upload_files`** is how an agent commits files that are too large to pass
+through the model, such as a regenerated `package-lock.json`. Carrier adds it
+to the same servers, for agents that meet the same three conditions (an
+`allowed_tools` list needs the name `upload_files`).
+
+Called with `owner`, `repo`, `pullNumber`, `head_sha` (the head the work is
+based on), `message` and `files` (`path`, or `path` with `delete: true`), it
+writes nothing and answers with a `curl` command. The agent runs that in its
+checkout. Carrier then makes one commit with all the files on the pull
+request's branch and prints its `head_sha`, or what to do differently.
+
+- The command works once and for ten minutes, for exactly this commit: the
+  repository, the pull request, the head, the message and the files are fixed
+  by the tool call. It keeps working when carrier restarts, and stops when the
+  run ends. After a failed upload the agent calls the tool again.
+- The limits of `sync_branch` hold: no forks, no protected branches, no force.
+  When the head moved, nothing is committed.
+- At most 100 files and 20 MiB together. Files keep their mode, new ones are
+  not executable, and symlinks and submodules are refused, as is everything in
+  `.github/workflows`.
+- The URL is the MCP server's, `/mcp/proxy/<server>/uploads/<id>`, at the
+  address the agent's machine reaches carrier at. A proxy in front of carrier
+  must let requests of 20 MiB through and set `X-Forwarded-Proto`. The secret
+  is in a header, and carrier stores only its hash. The request carries no
+  proof of the agent's identity: whoever has the command within the ten minutes
+  can make this one commit.
+- The tool call and the upload each leave a `broker_audit` line; the upload's
+  has `"kind": "upload"`.
+
 **`operation: check_mergeable`** answers whether the pull request can be merged
 as it is now:
 

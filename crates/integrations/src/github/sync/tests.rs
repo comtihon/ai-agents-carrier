@@ -5,7 +5,7 @@ use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use super::uv_lock::tests::lock;
 use crate::github::fixture::{blob_id, pull, with, Files, Hub, BRANCH_PATH, REPO};
-use crate::github::{GitHubStep, ResolveTool};
+use crate::github::{AgentAccess, GitHubStep, ResolveTool};
 use crate::testing::{build, context, done, fatal, object};
 
 const FILE: &str = "100644";
@@ -246,9 +246,9 @@ fn conflict(hub: &Hub) {
 async fn resolve(hub: &Hub, permissions: Value, more: Value) -> carrier_core::Result<Value> {
     let repositories = ["acme/api".to_owned()];
     let permissions = serde_json::from_value(permissions).unwrap();
-    let tool = ResolveTool { github: &hub.github, repositories: &repositories, permissions: &permissions };
+    let access = AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions };
     let arguments: Object = object(with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more));
-    tool.call(arguments).await
+    ResolveTool(access).call(arguments).await
 }
 
 #[tokio::test]

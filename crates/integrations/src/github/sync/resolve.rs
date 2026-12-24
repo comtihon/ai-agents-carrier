@@ -11,10 +11,7 @@ use carrier_core::{json, Error, Object, Result, Value};
 use serde::Deserialize;
 
 use super::tree::{self, Commits, Merge, Resolution, Resolutions};
-use super::{explain, is_forbidden, no_permission, write, Branches};
-use crate::github::api::Repo;
-use crate::github::pull_guard::{state_of, PullState};
-use crate::github::{GitHub, Permissions};
+use super::{explain, is_forbidden, no_permission, write, AgentAccess};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,23 +73,11 @@ static DESCRIPTION: LazyLock<Value> = LazyLock::new(|| {
     })
 });
 
-/// The tool for agents with a grant for `repositories` and `permissions`.
-pub(crate) struct ResolveTool<'a> {
-    pub github: &'a GitHub,
-    pub repositories: &'a [String],
-    pub permissions: &'a Permissions,
-}
+/// The tool for agents with this access.
+pub(crate) struct ResolveTool<'a>(pub AgentAccess<'a>);
 
 impl ResolveTool<'_> {
     pub const NAME: &'static str = "merge_base_branch";
-
-    /// Whether a grant with these limits may use the tool. No repositories
-    /// means all of the installation, which is too much for writing; no
-    /// permissions means a token without limits.
-    pub fn usable(repositories: &[String], permissions: &Permissions) -> bool {
-        let contents = permissions.get("contents").is_some_and(|level| level == "write");
-        !repositories.is_empty() && (permissions.is_empty() || contents)
-    }
 
     /// The tool as `tools/list` shows it.
     pub fn description() -> Value {
@@ -103,13 +88,7 @@ impl ResolveTool<'_> {
     pub async fn call(&self, arguments: Object) -> Result<Value> {
         let arguments: Arguments = serde_json::from_value(arguments.into())
             .map_err(|error| Error::Invalid(format!("{}: {error}", Self::NAME)))?;
-        let repo = Repo::parse(&format!("{}/{}", arguments.owner, arguments.repo))?;
-        if !self.repositories.iter().any(|listed| listed.eq_ignore_ascii_case(repo.as_str())) {
-            return Err(Error::Forbidden(format!("{} is not one of this step's github_repositories", repo.as_str())));
-        }
-        if !Self::usable(self.repositories, self.permissions) {
-            return Err(Error::Forbidden("this agent may not write to the repository (contents: write)".into()));
-        }
+        let repo = self.0.repo(&format!("{}/{}", arguments.owner, arguments.repo))?;
         let mut resolutions = Resolutions::new();
         for file in arguments.files {
             let resolution = match (file.content, file.delete) {
@@ -123,13 +102,7 @@ impl ResolveTool<'_> {
             resolutions.insert(file.path, resolution);
         }
 
-        let client = self.github.narrowed(self.repositories, self.permissions).await?;
-        let number = arguments.pull_number;
-        let pr = client.pull(&repo, number).await?;
-        if let PullState::Over(reason) = state_of(&pr, &repo, number) {
-            return Err(Error::Conflict(reason));
-        }
-        let branches = Branches::of(&client, &repo, &pr).await?.map_err(Error::Forbidden)?;
+        let (client, branches) = self.0.branches(&repo, arguments.pull_number).await?;
         let tip = client.branch_sha(&repo, &branches.base).await?;
         let base_sha = arguments.base_sha.unwrap_or_else(|| tip.clone());
         // Contents are about exactly these two commits.

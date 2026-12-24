@@ -7,16 +7,19 @@
 
 mod llm;
 mod tools;
+mod uploads;
 
 use std::sync::Arc;
 
 use carrier_auth::grants::{AgentGrant, GrantAuthority};
 use carrier_auth::identity::{Presented, SenderCheck};
 use carrier_core::{json, Error, Result, Value};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 pub use llm::{Forwarded, LlmProxy, LlmRefusal, LlmRequest};
 pub use tools::{GitCredentials, McpBroker, McpSession};
+pub use uploads::{Upload, UPLOAD_LIMIT, UPLOAD_PATH, UPLOAD_WINDOW};
 
 const UNAUTHORIZED: &str = "Missing or invalid Authorization header";
 const FORBIDDEN: &str = "Not authorized to access this service";
@@ -58,7 +61,7 @@ pub struct Gate {
 }
 
 /// A sender that was let in.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Admitted {
     grant: AgentGrant,
     identity: String,
@@ -153,3 +156,5 @@ impl<'a> Audit<'a> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upload_tests;

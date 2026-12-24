@@ -13,6 +13,8 @@ use crate::shared::http::{context, exchange, ApiError, ApiResult};
 use crate::shared::json::{cut, items, text};
 
 const API_VERSION: &str = "2022-11-28";
+/// A request gets a second more for each such part of its body.
+const BYTES_PER_SECOND: usize = 128 << 10;
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
 /// Tokens are replaced this long before they expire.
@@ -79,10 +81,13 @@ impl Rest {
         if !token.is_empty() {
             request = request.bearer_auth(token);
         }
+        let mut timeout = self.timeout;
         if let Some(body) = body {
-            request = request.json(body);
+            let body = body.to_string();
+            timeout += Duration::from_secs((body.len() / BYTES_PER_SECOND) as u64);
+            request = request.header("Content-Type", "application/json").body(body);
         }
-        let reply = exchange(&self.http, request, self.timeout).await;
+        let reply = exchange(&self.http, request, timeout).await;
         let reply = reply.map_err(|e| context(&format!("GitHub {what} failed"), e))?;
         if reply.is_success() {
             return Ok(reply.json());

@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_auth::grants::GrantAuthority;
 use carrier_core::integrations::McpAuth;
-use carrier_core::ports::glob_match;
+use carrier_core::ports::{glob_match, KeyValueStore};
 use carrier_core::{json, Error, Object, Result, Value};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::{Permissions, ResolveTool};
+use crate::github::{AgentAccess, Permissions, ResolveTool, UploadTool};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -20,10 +21,14 @@ use crate::shared::json::{string_list, text};
 /// The tools of each server, and when they were read.
 type ToolLists = Arc<Mutex<HashMap<String, (Vec<Value>, Instant)>>>;
 
+/// Tools of a GitHub App server that carrier itself answers.
+const OWN_TOOLS: [&str; 2] = [ResolveTool::NAME, UploadTool::NAME];
+
 /// `/mcp/proxy/<server>` without its HTTP part.
 pub struct McpBroker {
     gate: Gate,
-    servers: McpServers,
+    pub(super) servers: McpServers,
+    pub(super) tickets: Arc<dyn KeyValueStore>,
     cache_for: Duration,
     tools: ToolLists,
 }
@@ -40,17 +45,26 @@ impl GitCredentials {
 
 /// One agent's access to one server for one request.
 pub struct McpSession {
-    upstream: Arc<Upstream>,
-    sender: Admitted,
+    pub(super) upstream: Arc<Upstream>,
+    pub(super) sender: Admitted,
+    /// Where the agent reaches this server.
+    pub(super) url: String,
+    pub(super) grants: Arc<GrantAuthority>,
+    pub(super) tickets: Arc<dyn KeyValueStore>,
     cache_for: Duration,
     tools: ToolLists,
 }
 
 impl McpBroker {
     /// `cache_for` is how long the tool list of a server is kept
-    /// (`MCP_PROXY_TOOLS_CACHE_SECONDS`).
-    pub fn new(gate: Gate, servers: McpServers, cache_for: Duration) -> Self {
-        Self { gate, servers, cache_for, tools: Arc::default() }
+    /// (`MCP_PROXY_TOOLS_CACHE_SECONDS`); `tickets` keeps announced uploads.
+    pub fn new(gate: Gate, servers: McpServers, tickets: Arc<dyn KeyValueStore>, cache_for: Duration) -> Self {
+        Self { gate, servers, tickets, cache_for, tools: Arc::default() }
+    }
+
+    pub(super) fn session(&self, upstream: Arc<Upstream>, sender: Admitted, url: String) -> McpSession {
+        let (grants, tickets) = (Arc::clone(&self.gate.grants), Arc::clone(&self.tickets));
+        McpSession { upstream, sender, url, grants, tickets, cache_for: self.cache_for, tools: Arc::clone(&self.tools) }
     }
 
     /// Check a request to `server`; answer its messages with
@@ -58,9 +72,10 @@ impl McpBroker {
     pub async fn admit(&self, server: &str, sender: &Sender<'_>) -> Result<McpSession> {
         let upstream = self.servers.get(server).filter(|u| u.server.brokered());
         let covers = |grant: &carrier_auth::grants::AgentGrant| upstream.is_some() && grant.mcp.contains_key(server);
+        let url = sender.url.to_owned();
         let sender = self.gate.admit("mcp", server, sender, &covers, "server not granted").await?;
         let upstream = upstream.cloned().ok_or_else(|| Error::Forbidden(FORBIDDEN.into()))?;
-        Ok(McpSession { upstream, sender, cache_for: self.cache_for, tools: Arc::clone(&self.tools) })
+        Ok(self.session(upstream, sender, url))
     }
 
     /// `POST /mcp/proxy/<server>/git-credentials`: a token that can only read
@@ -139,30 +154,42 @@ impl McpSession {
 
     /// Whether carrier itself answers calls of the tool.
     fn is_own(&self, tool: &str) -> bool {
-        self.upstream.server.auth == McpAuth::GithubApp && tool == ResolveTool::NAME
+        self.upstream.server.auth == McpAuth::GithubApp && OWN_TOOLS.contains(&tool)
     }
 
-    /// The limits for [`ResolveTool`], when this agent has it: its grant must
-    /// allow the tool, name the repositories and let it write to them.
-    fn resolving(&self) -> Option<Narrowing> {
-        if !self.is_own(ResolveTool::NAME) || !self.allowed(ResolveTool::NAME) || self.upstream.github().is_err() {
+    /// The limits for one of [`OWN_TOOLS`], when this agent has it: its grant
+    /// must allow the tool, name the repositories and let it write to them.
+    pub(super) fn own_limits(&self, tool: &str) -> Option<Narrowing> {
+        if !self.is_own(tool) || !self.allowed(tool) {
             return None;
         }
-        self.narrowing().ok().filter(|limits| ResolveTool::usable(&limits.repositories, &limits.permissions))
+        let limits = self.narrowing().ok()?;
+        let writes = own_access(&self.upstream, &limits).ok()?.can_write();
+        writes.then_some(limits)
     }
 
-    async fn resolve(&self, limits: &Narrowing, arguments: Object) -> Result<Value> {
-        let Narrowing { repositories, permissions } = limits;
-        let tool = ResolveTool { github: self.upstream.github()?, repositories, permissions };
-        match tool.call(arguments).await {
+    async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<Value> {
+        let access = own_access(&self.upstream, limits)?;
+        let answer = match tool {
+            UploadTool::NAME => self.announce(access, arguments).await,
+            _ => ResolveTool(access).call(arguments).await,
+        };
+        match answer {
             Ok(answer) => Ok(json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false})),
-            // The agent can do something about these.
-            Err(error @ (Error::Invalid(_) | Error::Forbidden(_) | Error::Conflict(_) | Error::NotFound(_))) => {
-                Ok(failed_call(&error.to_string()))
-            }
+            Err(error) if Self::is_for_the_agent(&error) => Ok(failed_call(&error.to_string())),
             Err(error) => Err(error),
         }
     }
+
+    /// Whether the agent can do something about it.
+    pub(super) fn is_for_the_agent(error: &Error) -> bool {
+        matches!(error, Error::Invalid(_) | Error::Forbidden(_) | Error::Conflict(_) | Error::NotFound(_))
+    }
+}
+
+pub(super) fn own_access<'a>(upstream: &'a Upstream, limits: &'a Narrowing) -> Result<AgentAccess<'a>> {
+    let Narrowing { repositories, permissions } = limits;
+    Ok(AgentAccess { github: upstream.github()?, repositories, permissions })
 }
 
 #[async_trait]
@@ -191,7 +218,9 @@ impl McpService for McpSession {
             let name = text(&tool["name"]);
             !self.is_own(&name) && self.allowed(&name)
         });
-        Ok(upstream.chain(self.resolving().map(|_| ResolveTool::description())).collect())
+        let own = [(ResolveTool::NAME, ResolveTool::description()), (UploadTool::NAME, UploadTool::description())];
+        let own = own.into_iter().filter(|(name, _)| self.own_limits(name).is_some()).map(|(_, tool)| tool);
+        Ok(upstream.chain(own).collect())
     }
 
     async fn call_tool(&self, tool: &str, arguments: Object) -> Result<Value> {
@@ -205,8 +234,8 @@ impl McpService for McpSession {
             if !self.is_own(tool) {
                 return self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await;
             }
-            match self.resolving() {
-                Some(limits) => self.resolve(&limits, arguments).await,
+            match self.own_limits(tool) {
+                Some(limits) => self.call_own(tool, &limits, arguments).await,
                 None => Ok(failed_call("this tool needs github_repositories and contents: write")),
             }
         };
