@@ -759,6 +759,7 @@ when the credentials override is removed.
 | `GITHUB_APP_SLUG` | — | `https://github.com/apps/<slug>`; needed for *Install on GitHub* |
 | `GITHUB_APP_WEBHOOK_SECRET` | — | verifies `X-Hub-Signature-256` and signs the install state; secret |
 | `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` | — | optional OAuth credentials (installing-user check); the secret is secret |
+| `GITHUB_EXTRA_APPS` | — | names of [additional Apps](#additional-apps), for example `workflows`. For each, `GITHUB_EXTRA_APP_<NAME>_ID` and `GITHUB_EXTRA_APP_<NAME>_PRIVATE_KEY` (PEM, secret) or `GITHUB_EXTRA_APP_<NAME>_KMS_KEY_VERSION`; the name in upper case, its dashes as underscores |
 | `GITHUB_API_URL` / `GITHUB_WEB_URL` | `https://api.github.com` / `https://github.com` | GitHub Enterprise Server hosts |
 | `GITHUB_SECRET_KMS_KEY` | `INTEGRATION_SECRET_KMS_KEY` | KMS key for GitHub secrets typed into the UI |
 | `GITHUB_DELIVERY_DEDUP_SECONDS` | `259200` | how long a delivery GUID is remembered |

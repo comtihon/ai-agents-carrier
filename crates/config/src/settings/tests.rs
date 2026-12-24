@@ -332,3 +332,23 @@ fn templates_see_listed_variables_but_no_secrets() {
         TemplateEnv::default()
     );
 }
+
+#[test]
+fn extra_github_apps_are_read_by_name_and_never_stop_the_server() {
+    let s = settings(&[
+        ("GITHUB_EXTRA_APPS", "ci-files, half, Bad_Name, ci-files, installation"),
+        ("GITHUB_EXTRA_APP_CI_FILES_ID", "7"),
+        ("GITHUB_EXTRA_APP_CI_FILES_PRIVATE_KEY", "hunter2-pem"),
+        ("GITHUB_EXTRA_APP_HALF_ID", "8"),
+        // The main App's: no name reaches it.
+        ("GITHUB_APP_INSTALLATION_ID", "42"),
+    ]);
+    let apps: Vec<_> = s.github.extra_apps.iter().map(|app| (app.name.as_str(), app.app_id.as_deref())).collect();
+    assert_eq!(apps, [("ci-files", Some("7")), ("half", Some("8")), ("installation", None)]);
+    assert_eq!(s.github.extra_apps[0].private_key.as_ref().unwrap().expose(), "hunter2-pem");
+    let warnings = s.warnings.join("\n");
+    for part in ["'Bad_Name'", "'ci-files'", "GITHUB_EXTRA_APP_HALF_PRIVATE_KEY", "GITHUB_EXTRA_APP_INSTALLATION_ID"] {
+        assert!(warnings.contains(part), "{part}: {warnings}");
+    }
+    assert!(!format!("{s:?}").contains("hunter2"));
+}

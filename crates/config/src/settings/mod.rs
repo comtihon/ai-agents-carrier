@@ -28,8 +28,10 @@ pub use documents::{
     AgentTool, AgentToolCli, AgentToolEnv, AgentToolHook, BrainAuthType, BrainTeam, BrainTeamAuth, BrainTokenMethod,
     ServiceIdentity,
 };
+pub(crate) use integrations::GITHUB_EXTRA_APP;
 pub use integrations::{
-    normalize_write_prefix, Brain, DefinitionRepos, GitHub, GoogleWorkspace, Llm, OpenHands, PubSub, Sentry, Slack,
+    normalize_write_prefix, Brain, DefinitionRepos, GitHub, GitHubExtraApp, GoogleWorkspace, Llm, OpenHands, PubSub,
+    Sentry, Slack,
 };
 pub use server::{App, ErrorReporting, InstanceTakeover, RunOwnership, Schedules};
 pub use template_env::TemplateEnv;
