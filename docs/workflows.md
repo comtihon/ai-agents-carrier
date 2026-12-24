@@ -287,6 +287,8 @@ is a complete definition to import. It claims a pull request with the label
 `on_finish`: without that, a failed run would leave the label and nobody would
 process the pull request again
 ([stale claims](github.md#stale-claims) are the safety net for crashes).
+[Dependabot, from zero](github-setup.md#dependabot-from-zero) sets up
+everything around it, the merge included.
 
 | Step | What it decides |
 |---|---|
@@ -295,7 +297,8 @@ process the pull request again
 | `before` | `check_mergeable` waits for the checks and fixes the head QA will see. Checks that fail on the base branch, too, are reported as a problem of the repository, and no agent starts. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
 | `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
-| `final`, `decide` | `check_mergeable` again. Approved is only the commit QA passed on, without conflicts and without red checks. Another head, or a conflict that came up meanwhile, goes back to `sync_first`; a base branch that merely moved does not, which would cost another validation. |
+| `check_workflow`, `workflow_guard`, `commit_workflow` | The coder needs a change in `.github/workflows`, which no agent may push. Rules check the edits it proposed, then the agent `workflow-guard`, then carrier commits them and starts over with `sync_first`, so that CI and QA see the complete update. A no of either ends with a comment that has the edits, for a person. |
+| `final`, `decide` | `check_mergeable` again. Approved is only the commit QA passed on, without conflicts and without red checks. Another head, or a conflict that came up meanwhile, goes back to `sync_first`; a base branch that merely moved does not, which would cost another validation, unless both sides changed workflow files (`workflows_outdated`). |
 | `release`, `approve` | The claim goes first: merge rules refuse pull requests that carry it. |
 
 QA's answer is the `verdict` of the latest validation job, never a text such as

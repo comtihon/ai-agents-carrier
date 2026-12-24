@@ -438,7 +438,7 @@ returns `outside_change: "<why>"` instead. That ends the step as `completed`
 with `approved: false` and the reason in `blocked_by_repository`, so that the
 workflow can report it once. Next to a new `head_sha` the field is ignored.
 
-**Files a job may not push:** {#proposed-change} a coder that needs a change in such a file pushes
+**Files a job may not push:**{#proposed-change} a coder that needs a change in such a file pushes
 the rest and returns the exact edits:
 
 ```json

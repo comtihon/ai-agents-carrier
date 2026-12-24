@@ -150,7 +150,7 @@ App tokens (`auth: github_app` MCP server, `{"github_app": true}` tokens):
 | Permission | Access | Lets agents |
 |---|---|---|
 | Actions | Read-only | read GitHub Actions runs and job logs (fix a red build from its log) |
-| Workflows | Read and write | push changes to `.github/workflows/` (fix pull requests that bump GitHub Actions) |
+| Workflows | Read and write | nothing by itself: carrier leaves it out of agents' tokens unless their [access level](github.md#agent-access-levels) names it. Carrier's own steps use it; [Dependabot, from zero](#dependabot-from-zero) says when it belongs here and when in an App of its own |
 
 **Subscribe to events**: **Check run**, **Check suite**, **Pull request**,
 **Push**, **Dependabot alert**, **Issues**, **Issue comment**. (Issues and
@@ -404,6 +404,116 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
     [Routing rules](github.md#routing-rules) and
     [The `github` step](github.md#the-github-step).
 
+## Dependabot, from zero
+
+At the end of this section Dependabot's pull requests are updated, validated,
+fixed if needed, approved and merged into `main` without you, and only what needs
+a decision reaches a person. It uses the files of
+[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples)
+and `acme/api` as the repository.
+
+### 1. The Apps
+
+The steps above gave carrier its main App. Updates of GitHub Actions, and many
+others (a new Node version), also change files in `.github/workflows`, which
+GitHub lets an App write only with **Workflows: write**. Two ways:
+
+| | A: one App | B: two Apps (recommended) |
+|---|---|---|
+| Setup | give the main App **Workflows: write** and accept the new permission on the installation | add a second App named `workflows` |
+| Who holds the permission | the App whose tokens agents get; carrier leaves the permission out of them | an App no agent ever gets a token of |
+| In `dependabot-fix.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
+
+For B: in **Administration → GitHub → Additional Apps** add `workflows` with
+*Create on GitHub* and the permissions **Contents: write** and **Workflows:
+write**, nothing else. **Install** it on *Only select repositories*: `acme/api`.
+*Test* shows both permissions and the installation. Without a KMS key create it
+by hand: *New GitHub App*, **Webhook → Active** not ticked, the two permissions,
+*Only on this account*; then *Generate a private key*, *Install App*, and set
+
+```bash
+GITHUB_EXTRA_APPS=workflows
+GITHUB_EXTRA_APP_WORKFLOWS_ID=<its App ID>
+GITHUB_EXTRA_APP_WORKFLOWS_PRIVATE_KEY=<the whole .pem file>
+```
+
+With neither, everything below works as well, except that a person gets the
+changes of workflow files.
+
+### 2. The agents
+
+Three [agents](agents.md) with the GitHub MCP server
+([access levels](github.md#agent-access-levels)):
+
+| Agent | Access | Its part |
+|---|---|---|
+| `coder` | `read_write`, and the tools `merge_base_branch` and `upload_files` | fixes the update on its branch |
+| `tester` | `read_only` | validates |
+| `workflow-guard` | `read_only` | reviews changes of workflow files after the [rules](github.md#changes-agents-may-not-push) allowed them |
+
+Do not add `workflows: write` to any of them.
+
+### 3. The workflow
+
+Import
+[`dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
+([how](examples.md#installing-an-example)) after
+replacing `acme/api` in the three `github_repositories`.
+
+### 4. The rule that starts it
+
+**Administration → GitHub → Routing rules**:
+
+```yaml
+rules:
+  - name: dependabot
+    events: [check_run]
+    pull_request: true
+    repos: [acme/api]
+    authors: ["dependabot[bot]"]
+    exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+    wait_for_all_checks: true
+    dedupe: pr_head
+    action: workflow
+    workflow_id: dependabot-fix
+```
+
+It starts once per head commit, when all its checks are done.
+
+### 5. The repository
+
+- `.github/dependabot.yml`: start from
+  [`dependabot.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot.yml).
+  Keep all actions in **one group**. Their updates change the same few files, so
+  with a pull request each, every merge makes the others out of date, and each
+  needs another update, CI run and validation.
+- `.github/workflows/dependabot-merge.yml`: copy
+  [`dependabot-merge.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-merge.yml)
+  and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
+  Carrier itself never merges into `main` or `master`. This merges what carrier's
+  App labelled `carrier-approved`, when CI of exactly that head succeeded.
+- CI must run on `pull_request` and needs no secrets for Dependabot's pull
+  requests, which get none.
+- A **ruleset** for `main` that requires a pull request and the CI checks.
+
+### 6. Check that it works
+
+1. *Insights → Dependency graph → Dependabot → Check for updates* opens a pull
+   request, or take an open one and rerun a check of it.
+2. When its checks are done, a run of `dependabot-fix` starts and the pull request
+   gets the label `carrier-fixing`. If not: the delivery's response (*Advanced →
+   Recent Deliveries*) says why.
+3. A green update ends with `carrier-approved`, and *Actions → Dependabot merge*
+   says in its summary whether it was merged, or why it waits.
+4. For the workflow part use an update that needs one, such as a major version of
+   Node, or an update of an action after another one was merged. The commit
+   `ci: update …` is by `<slug of the App "workflows">[bot]`. If a comment comes
+   instead, it has the reason and the edits.
+
+Pull requests with `carrier-needs-human` wait for you: the comment says for what.
+Remove the label after you solved it; the next finished check starts carrier
+again if the head is new.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -416,6 +526,8 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
 | After installing: `#github-setup-error` | The installation was started on GitHub instead of from carrier, the install link was older than an hour or used twice, or the installation belongs to another App. Start again from **Install on GitHub**; the reason is in carrier's log |
 | Deliveries succeed with `ignored: installation not connected to carrier` | The App is installed on GitHub but carrier never connected that installation. Click **Install on GitHub** in carrier and pick the same account |
 | Issue rules never fire; `github` steps on issues get 403 | The App was created without the **Issues** permission and events. Add them and have the installation owner accept: [Update an existing App](github.md#update-an-existing-app-new-permissions-or-events) |
-| Agents cannot read CI logs, or cannot push a change under `.github/workflows/` | Add the optional **Actions** read / **Workflows** write permissions (B1) and accept the new permissions on the installation |
+| Agents cannot read CI logs | Add the optional **Actions** read permission (B1) and accept the new permissions on the installation |
+| Agents cannot push a change under `.github/workflows/` | On purpose. Let them [propose it](github.md#changes-agents-may-not-push), or give that agent `workflows: write` in its access level, if the App has it |
+| A step says *the GitHub App 'x' cannot be used* | The rest of the message says why: no App of that name, a missing setting, not installed on the repository, or a missing permission. After a change on GitHub, *Test* it |
 | *Create GitHub App* is disabled | No KMS key for typed-in secrets: set `GITHUB_SECRET_KMS_KEY` (or `INTEGRATION_SECRET_KMS_KEY`), or use [path B](#path-b-by-hand-configured-through-the-environment) |
 | GitHub returns to a wrong host after creating or installing | `UI_BASE_URL` (or `BASE_URL`) points elsewhere. Set it to the URL you open carrier's UI at |

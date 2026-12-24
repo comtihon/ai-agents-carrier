@@ -123,6 +123,42 @@ Update it by hand:
 The table above, and `APP_PERMISSIONS` / `APP_EVENTS`, always list what the
 current carrier needs; compare them with the App's page after an upgrade.
 
+## Additional Apps
+
+The main App receives events, and agents act as it. Some writes need more than
+agents should have, above all **Workflows: write**. For these, add a further App
+with a name, and let single `github` steps write as it (`app`, `fallback_app`):
+
+- **It only writes, in one repository, with one short-lived token** that has just
+  the permissions the operation needs. Carrier reads everything with the main
+  App. No agent ever gets a token of an additional App.
+- It needs no webhook, no events and no connection in carrier: installing it on
+  the repositories is enough. Both Apps must be on the same GitHub.
+- A missing, broken or half configured one stops nothing. The step that names it
+  says what is wrong.
+
+Names have at most 32 lower case letters, digits and dashes, begin with a letter
+and do not end with a dash. `main` is reserved.
+
+**In the UI** (Administration → GitHub → Additional Apps; super admins): *Create
+on GitHub* makes an App with exactly the permissions you pick and stores its key
+KMS-encrypted, as [for the main one](#create-the-github-app-one-click-default). Or enter the App ID and
+its private key or KMS key version. Then **Install** it on the repositories, and
+*Test*.
+
+**In the settings of the deployment:**
+
+```bash
+GITHUB_EXTRA_APPS=workflows
+GITHUB_EXTRA_APP_WORKFLOWS_ID=234567
+GITHUB_EXTRA_APP_WORKFLOWS_PRIVATE_KEY="$(cat acme-workflows.pem)"   # secret
+# or GITHUB_EXTRA_APP_WORKFLOWS_KMS_KEY_VERSION=projects/…/cryptoKeyVersions/1
+```
+
+One saved in the UI is used instead of the deployment's App of the same name, and
+an unusable one is an error, not a silent return to the other. Removing it brings
+the deployment's back.
+
 ## Connect GitHub (a carrier super admin, three steps)
 
 1. **Administration → GitHub**: *Create GitHub App* (above) fills in the
@@ -192,7 +228,9 @@ or the sender / comment author is `<app slug>[bot]`. Comments a `github` step
 posts, and comments or issues an agent writes with an App token (`github_app`
 MCP server, `{"github_app": true}` tokens), therefore never start a rule
 again. Text an agent writes with someone's personal token is *not*
-recognised: give agents App tokens, or gate rules by label or author.
+recognised, and neither is a comment a step posts as an
+[additional App](#additional-apps): give agents App tokens, or gate rules by
+label or author.
 
 ## Routing rules
 
@@ -474,7 +512,10 @@ the operations on pull requests below. `repo` defaults to the
 event's (`{github_event.repo}`), `number` to its `issue_number`, else
 `pr_number` (pull requests are issues to GitHub, so it comments on pull
 requests too), `installation_id` to the event's, else the installation
-connected for the repository. All are `{key}` templates; set `repo` and
+connected for the repository. `app` (not a template) names an
+[additional App](#additional-apps) that writes instead of the main one, for
+`comment`, labels, `merge`, `sync_branch` and the operations on changes. All
+others are `{key}` templates; set `repo` and
 `number` in a workflow not started by a rule. The result is under
 `output_key` (default the step id) as `{ok, operation, repo, number,
 result}`; a GitHub error fails the step unless `ignore_errors: true`.
@@ -557,12 +598,17 @@ deleted there, binary files, symlinks and submodules, other lock files.
 It writes to branches of the pull request's own repository only, never to
 `main`, `master` or a protected branch, and never with force: when the head
 moves meanwhile it starts again. The App needs **Contents: write**, and
-**Workflows: write** when the base branch changed files in `.github/workflows`;
-a refusal is reported as `conflict` with that reason. A closed pull request
+**Workflows: write** when the base branch changed files in `.github/workflows`.
+With `fallback_app: <name>` an [additional App](#additional-apps) does the merge
+when the main one is refused for that; it only brings what the base branch has
+already. Any other refusal is reported as `conflict` with that reason. A
+workflow file that both sides changed is always a conflict: carrier does not
+make up a version nobody wrote. A closed pull request
 ends the run like `check_pr_open`; a branch that is not updated in time fails
 the step.
 
-**`merge_base_branch`** is how an agent finishes a `conflict`. GitHub's own
+**`merge_base_branch`** is how an agent finishes a `conflict`. When the merge
+would change workflow files and the agent may not write them, it says so at once. GitHub's own
 tools make commits with one parent, after which the pull request still
 conflicts. Carrier adds this tool to a brokered GitHub MCP server
 (`auth: github_app`) for agents that
@@ -622,7 +668,7 @@ as it is now:
 ```
 
 ```json
-{"mergeable": true, "state": "unstable", "head_sha": "…", "reason": null,
+{"mergeable": true, "state": "unstable", "head_sha": "…", "reason": null, "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
 ```
@@ -636,11 +682,92 @@ as it is now:
 - `fails_on_base` says whether the same check fails on the head of the base
   branch, too; `null` when it did not run or finish there. With
   `only_base_failures` the repository is broken, not the pull request.
+- `workflows_outdated` is `true` when the pull request and, since its branch
+  began, the base branch both changed workflow files. GitHub refuses to merge
+  that with the `GITHUB_TOKEN` of a workflow until the branch is up to date.
+  `null` when it cannot be told.
 - With `wait_for_checks` the step waits until all checks are done. When the time
   is over it answers with what there is.
 - A closed pull request ends the run like `check_pr_open`.
 
 [`dependabot-fix`](workflows.md#on_finish-dependabot) uses all of these.
+
+#### Changes agents may not push
+
+An agent that needs a change in a file it must not push reports the edits as
+[`proposed_change`](nodes.md#proposed-change). Two operations take it from
+there. Both work on the event's pull request, and nothing an agent wrote decides
+what is allowed: `paths`, `allow` and `app` are fixed in the workflow, and
+templates in them are refused when it is saved.
+
+```yaml
+- id: check
+  type: github
+  operation: check_change          # writes nothing
+  app: workflows                   # the App that is going to commit; default: the main one
+  change: "{work.proposed_change}"
+  paths: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+  # allow: [action_versions, tool_versions, image_versions]   # the default
+- id: commit
+  type: github
+  operation: commit_change
+  app: workflows
+  change: "{work.proposed_change}"
+  checked: "{check.result}"        # what check_change answered
+  paths: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+```
+
+| Field | Meaning |
+|---|---|
+| `change` | `{reason, edits: [{path, find, replace, all}]}`. |
+| `paths` | Required. Globs of the files it may touch. |
+| `allow` | Kinds of change, see the rules. `scripts` only when listed. |
+| `checked` | `commit_change` only: the `result` of `check_change`. |
+| `app` | The [additional App](#additional-apps) that commits. Everything is read with the main App. |
+
+| `result.status` | What it means |
+|---|---|
+| `allowed` | Of `check_change`: no rule objects and the App can commit. |
+| `committed` | Of `commit_change`; `head_sha` is the commit. |
+| `refused` | `reason` lists every rule that is broken, with file and line. |
+| `outdated` | The head moved, or the base branch changed workflow files: `sync_branch`, then check again. |
+| `unavailable` | The App is missing, not installed on the repository or lacks a permission. `reason` says which. |
+
+`check_change` also returns `head_sha`, `base_sha`, `files`, `diff` (complete,
+against the base branch) and `digest`. `commit_change` makes the files and
+applies the rules again and commits only if head and digest are what was checked.
+It never uses force, never writes to a protected branch or a fork, and repeated
+after a restart it recognises its commit. In between is the place for a reviewer:
+an agent that gets the `diff`, or a `human_approval`.
+
+When the pull request conflicts with its base branch in these files only, the
+edits are about the base branch's version, and the commit is the merge. A
+conflict in any other file has to be resolved first.
+
+**The rules** exist for workflow files of GitHub Actions, directly in
+`.github/workflows`; every other file is refused. The result is compared with the
+**base branch**, so what the pull request changed there before is checked, too.
+What the table does not allow is refused.
+
+| Allowed | `allow` | Conditions |
+|---|---|---|
+| `uses: owner/name@v5` of a step or a reusable workflow | `action_versions` | The same action; a version tag that is not lower; or a full commit SHA that a workflow of the pull request or the base branch uses already. |
+| `version`, `*-version`, `*_version` under `with`; values under `strategy.matrix`; names with `VERSION` under `env` | `tool_versions` | Plain versions (`24`, `3.13`, `1.2.x`) before and after, not lower. No `${{ }}`. |
+| `container`, `container.image`, `services.*.image` | `image_versions` | The same image and variant (`-slim`), a tag that is not lower, a digest only if a workflow uses it already. |
+| The version in a comment behind such a value (`# v5.1.0`) | with the value | |
+| Text of `run:` steps | `scripts` | No new `${{ }}`, no line with a secret or a token. **This lets a change run any command** with what the job can reach; leave it off unless a person approves. |
+
+Everything else is refused: triggers, permissions, `runs-on`, `if`, names, new or
+removed lines, keys, files and modes, anchors, aliases and tags, duplicate keys,
+characters other than printable ASCII in a changed line, and more than 20000
+bytes of diff.
+
+**What this does not do.** The rules cover workflow files only. Scripts, package
+scripts and local actions that CI runs can be changed by whoever pushes to the
+branch, which a coder does. Rules also cannot know whether a version is needed
+or a good release: that is the reviewer's part. Protect the default branch with a
+[ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets):
+an App with **Contents** and **Workflows** could technically write to it.
 
 **`github_trigger` PR-state guard.** When a workflow is triggered by a pull
 request event, `github_trigger` makes a fresh GitHub API call to check whether
@@ -681,7 +808,7 @@ workflow:
 
 | Level | Tools | Token permissions | Clone |
 |---|---|---|---|
-| `full` (or `true`) | the server's `allowed_tools` | everything the App has | yes |
+| `full` (or `true`) | the server's `allowed_tools` | everything the App has, except **Workflows** | yes |
 | `read_write` | the server's `allowed_tools` | contents, pull_requests, issues: write; checks, statuses, actions, metadata: read | yes |
 | `read_only` | `get_*`, `list_*`, `search_*`, `*_read` | contents, pull_requests, issues, checks, statuses, actions, metadata: read | yes |
 | `issues` | issue tools only (`get_issue*`, `list_issue*`, `search_issues`, `add_issue_comment`, `create_issue`, `update_issue`, `get_me`) | issues: write, metadata: read | no |
@@ -692,6 +819,12 @@ push or comment even through a tool the globs let through. A permission the
 App does not have is dropped when the token is minted (carrier reads the
 installation's permissions), so a preset never asks for more than the App was
 given.
+
+**Workflows** is in no level, not even `full`: whoever writes workflow files
+runs code with the repository's secrets. Carrier leaves it out of an agent's
+token unless its `permissions` say `workflows: write`. Carriers before this rule
+passed it on, so an agent that has to push such files itself needs that entry now.
+[Changes agents may not push](#changes-agents-may-not-push) is the other way.
 
 A QA agent that may read code, pull requests and CI results but change
 nothing:
