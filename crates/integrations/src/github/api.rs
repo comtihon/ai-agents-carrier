@@ -191,7 +191,8 @@ impl Installation {
         self.get(&format!("/repos/{}/commits/{}", repo.0, encoded(sha)), "reading the commit").await
     }
 
-    /// The latest check runs of a commit.
+    /// The latest check runs of a commit. A cancelled one that a newer run of
+    /// the same check replaced says nothing about the commit and is left out.
     pub async fn check_runs(&self, repo: &Repo, sha: &str) -> ApiResult<Vec<Value>> {
         let path = format!("/repos/{}/commits/{}/check-runs?filter=latest", repo.0, encoded(sha));
         let mut runs = Vec::new();
@@ -203,7 +204,7 @@ impl Installation {
                 break;
             }
         }
-        Ok(runs)
+        Ok(without_superseded(runs))
     }
 
     /// One page of a commit's combined status.
@@ -325,4 +326,17 @@ pub(super) async fn user_sees_installation(
         }
     }
     Ok(false)
+}
+
+/// GitHub lists the latest run per suite, and every workflow run has its own:
+/// after `cancel-in-progress` the cancelled checks stay next to the new ones.
+fn without_superseded(runs: Vec<Value>) -> Vec<Value> {
+    let key = |run: &Value| (text(&run["app"]["slug"]), text(&run["name"]));
+    let id = |run: &Value| run["id"].as_u64().unwrap_or_default();
+    let mut newest = std::collections::HashMap::new();
+    for run in &runs {
+        let latest = newest.entry(key(run)).or_insert(0);
+        *latest = id(run).max(*latest);
+    }
+    runs.into_iter().filter(|run| run["conclusion"] != "cancelled" || id(run) >= newest[&key(run)]).collect()
 }
