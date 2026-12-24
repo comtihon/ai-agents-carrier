@@ -92,6 +92,13 @@ COPY --from=build /src/target/release/carrier /usr/local/bin/carrier
 COPY graphs/integrations/ /opt/carrier/integration-packs/
 ENV INTEGRATION_PACKS_PATH=/opt/carrier/integration-packs
 
+# No compiler or build tool ships: an intruder, or a script, has none to use.
+RUN set -eu; \
+    for tool in rustc cargo rustup cc gcc g++ clang ld as make; do \
+        if command -v "$tool"; then echo "the image contains $tool" >&2; exit 1; fi; \
+    done; \
+    test ! -e /src && test ! -e /usr/local/cargo && test ! -e /usr/local/rustup
+
 # Run as an unprivileged user. The root filesystem can then be mounted
 # read-only (helm chart: securityContext.readOnlyRootFilesystem); everything
 # the process writes goes to /tmp or $HOME, which the chart mounts as emptyDir:
@@ -151,6 +158,13 @@ RUN git config --system credential.helper env \
     && mkdir -p /workspace /tmp/pi/agent \
     && chmod -R a+rX /opt/pi /opt/pi-cloud-agent \
     && chmod 777 /workspace /tmp/pi /tmp/pi/agent
+
+# As in `base`: nothing taken from the agent's image brought one along.
+RUN set -eu; \
+    for tool in rustc cargo rustup cc gcc g++ clang ld as make; do \
+        if command -v "$tool"; then echo "the image contains $tool" >&2; exit 1; fi; \
+    done; \
+    test ! -e /src && test ! -e /usr/local/cargo && test ! -e /usr/local/rustup
 
 USER 10001:10001
 

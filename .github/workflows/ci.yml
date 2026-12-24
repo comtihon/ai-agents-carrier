@@ -15,6 +15,8 @@
 #               chart, GHCR images, bump. One release at a time. A PR
 #               labelled `full-ci` or a plain dispatch runs the same workflow
 #               as a dry run.
+#   staging     push to staging, or a dispatch on it, after `pr-gate` and
+#               `full-suite`: GHCR images and Helm chart X.Y.Z-staging.N.
 #
 # Event parity: every job that does not run on a plain PR says which run covers
 # it, so a red on main is never something a PR could not have seen.
@@ -331,13 +333,28 @@ jobs:
     secrets:
       RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
+  # ------------------------------------------------------------------- staging
+  # Images and chart to try before a release. One at a time, so that the moving
+  # `staging` tag never goes back to an older commit.
+  staging:
+    name: staging
+    needs: [full-suite]
+    if: github.ref == 'refs/heads/staging' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: staging-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/staging.yml
+
   # The same release workflow with publishing off, on a `full-ci` PR or a
   # manual dispatch: catches a broken Dockerfile, Helm chart or version file
   # before main does (main's `release` job is the only other place they run).
   release-dry-run:
     name: release (dry run)
     needs: [full-suite]
-    if: (github.event_name == 'workflow_dispatch' && !(inputs.release && github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/staging' && !(inputs.release && github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
     permissions:
       contents: read
       packages: read
