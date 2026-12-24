@@ -171,6 +171,8 @@ async fn additional_apps_show_their_names_and_never_a_key() {
         let refused = put(name, body).await.expect(422);
         assert!(!refused.to_string().contains("sk-unit-test"), "{refused}");
     }
+    let typed = json!({ "app_id": "7", "private_key": { "value": rsa().pem } });
+    put("other", typed).await.expect(422);
     let kms = json!({ "app_id": "7", "kms_key_version": "projects/p/keys/k/1" });
     let saved = put("other", kms).await.expect(200);
     assert_eq!((&saved["name"], &saved["source"], &saved["app_id"]), (&json!("other"), &json!("ui"), &json!("7")));
@@ -182,4 +184,29 @@ async fn additional_apps_show_their_names_and_never_a_key() {
     assert_eq!(gone("other").await.status.as_u16(), 204);
     gone("other").await.expect(404);
     api.post("/api/v1/integrations/github/apps/other/test", json!({})).await.expect(404);
+}
+
+#[tokio::test]
+async fn with_a_local_key_a_typed_app_key_is_stored_and_used() {
+    let github = MockServer::start().await;
+    let app = json!({ "id": 7, "slug": "acme-workflows", "permissions": { "workflows": "write" } });
+    for (at, body) in [("/app", app), ("/app/installations", json!([]))] {
+        let answer = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&github).await;
+    }
+    // 32 bytes of zeros.
+    let local = format!("{}=", "A".repeat(43));
+    let vars = [
+        ("GITHUB_API_URL", github.uri()),
+        ("EGRESS_ALLOWED_INTERNAL_HOSTS", "127.0.0.1".into()),
+        ("INTEGRATION_SECRET_LOCAL_KEY", local),
+    ];
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let api = api(&vars).await;
+    let body = json!({ "app_id": "7", "private_key": { "value": rsa().pem } });
+    let saved = api.call("PUT", "/api/v1/integrations/github/apps/workflows", Some(&body)).await.expect(200);
+    assert_eq!((&saved["private_key"], &saved["status"]), (&json!("encrypted"), &json!("ok")), "{saved}");
+    assert!(!saved.to_string().contains("PRIVATE KEY") && !saved.to_string().contains("local1:"), "{saved}");
+    let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
+    assert_eq!(shown["can_create_app"], true);
 }

@@ -224,8 +224,9 @@ impl GitHub {
         }
         if !self.main.can_store_keys() {
             return Err(Error::Invalid(
-                "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the App's \
-                 private key could not be stored; set one, or create the App by hand"
+                "no key to encrypt secrets with is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY / \
+                 INTEGRATION_SECRET_LOCAL_KEY), so the App's private key could not be stored; set one, or create the \
+                 App by hand"
                     .into(),
             ));
         }

@@ -274,7 +274,8 @@ sentry:
 # KMS key (projects/*/locations/*/keyRings/*/cryptoKeys/*) a secret typed into
 # the UI is encrypted with (INTEGRATION_SECRET_KMS_KEY; falls back to
 # DATASOURCE_SECRET_KMS_KEY). The backend's service account needs
-# roles/cloudkms.cryptoKeyEncrypterDecrypter on it.
+# roles/cloudkms.cryptoKeyEncrypterDecrypter on it. Without Cloud KMS put
+# INTEGRATION_SECRET_LOCAL_KEY (`openssl rand -base64 32`) into `secrets` instead.
 integrations:
   kmsKey: ""
 

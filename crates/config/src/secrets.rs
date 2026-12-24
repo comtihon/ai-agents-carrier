@@ -76,7 +76,7 @@ impl SecretRef {
 /// Names that hold carrier's own access keys and signing material, or
 /// credentials only a built-in integration may use. Never handed to an agent,
 /// a data source or a step, whatever refers to them.
-const CARRIER_ONLY: [&str; 25] = [
+const CARRIER_ONLY: [&str; 26] = [
     "WEBHOOK_SECRET",
     "SLACK_BOT_TOKEN",
     "SLACK_SIGNING_SECRET",
@@ -95,6 +95,7 @@ const CARRIER_ONLY: [&str; 25] = [
     "GITHUB_APP_CLIENT_SECRET",
     "MANAGEMENT_MCP_API_KEY",
     "MCP_DATASOURCES_API_KEY",
+    "INTEGRATION_SECRET_LOCAL_KEY",
     "DATASOURCE_GRANT_SIGNING_KEY",
     "BRAIN_GRANT_SIGNING_KEY",
     "CALLBACK_GRANT_SIGNING_KEY",

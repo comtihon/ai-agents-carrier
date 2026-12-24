@@ -20,10 +20,10 @@ deployment's; without them the deployment's are used (see [Integration settings:
   `values.yaml`. The UI shows these settings, the secrets only as "set by the
   deployment".
 * **UI** (Administration → Sentry, super admins): every secret is stored either
-  as **KMS ciphertext** (`SENTRY_SECRET_KMS_KEY`, else
-  `INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`) or as a **Secret Manager reference** (bound to the
+  **encrypted** (`SENTRY_SECRET_KMS_KEY`, else
+  `INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`, else `INTEGRATION_SECRET_LOCAL_KEY`) or as a **Secret Manager reference** (bound to the
   Sentry host by `SECRET_HOST_BINDINGS`, like data source references). Nothing
-  is stored in plaintext: without a KMS key a typed secret is refused. The
+  is stored in plaintext: without any of these keys a typed secret is refused. The
   ciphertext's additional authenticated data names the field and the Sentry
   host, so it can neither be swapped into the other field nor redirected to
   another host by editing the database; changing the URL's host needs the

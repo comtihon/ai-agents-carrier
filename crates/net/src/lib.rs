@@ -11,6 +11,7 @@ mod client;
 pub mod egress;
 pub mod gcp;
 pub mod jws;
+pub mod local_key;
 pub mod mask;
 mod proxy;
 #[cfg(any(test, feature = "test-server"))]

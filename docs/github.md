@@ -16,7 +16,7 @@ It is also the App behind the GitHub MCP server (`"auth": "github_app"`, via
 the credential broker and the backend's MCP client) and `{"github_app": true}`
 agent tokens (*GitHub through a GitHub App* in [Deployment](deployment.md)).
 All of them use the integration's **effective** App: the one saved here (also
-when created with the one-click flow below, key KMS-encrypted) or else the
+when created with the one-click flow below, key encrypted) or else the
 deployment's `GITHUB_APP_*`. No `GITHUB_APP_*` env is needed for them. The
 installation a token is minted in:
 
@@ -50,16 +50,18 @@ it from **Administration → GitHub → Create GitHub App**, using GitHub's
 3. GitHub sends you back to carrier, which exchanges GitHub's one-time code
    (valid one hour) for the App's ID, slug, private key, webhook secret and
    OAuth client ID and secret, and stores them as the UI settings: the key and
-   both secrets KMS-encrypted, never returned by the API or logged. The page
+   both secrets encrypted, never returned by the API or logged. The page
    then shows **Install on GitHub** (see *Connect GitHub* below, step 2).
 
 The flow needs a KMS key for typed-in secrets (`GITHUB_SECRET_KMS_KEY`, else
-`INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`); without one
+`INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`) or, without
+Cloud KMS, `INTEGRATION_SECRET_LOCAL_KEY`
+([how to make one](configuration.md#a-local-key-instead-of-cloud-kms)); without any
 the button is disabled, because the private key would have nowhere safe to
 go. `BASE_URL` must be the URL GitHub reaches carrier at.
 
 The link to GitHub carries a `state`: its claims (initiating admin, owner,
-hosts, expiry) are encrypted with that KMS key, bound to carrier's host; it
+hosts, expiry) are encrypted with that key, bound to carrier's host; it
 expires after an hour and works once. The callback
 (`/api/v1/integrations/github/manifest/callback`) has no carrier login, so
 this state is what authenticates it. carrier refuses to create an App while
@@ -74,7 +76,7 @@ GitHub Enterprise Server: the flow uses `GITHUB_WEB_URL` / `GITHUB_API_URL`
 
 ## Create the GitHub App by hand (fallback)
 
-When the one-click flow does not fit (no KMS key for typed-in secrets, the
+When the one-click flow does not fit (no key for typed-in secrets, the
 App key held in Cloud KMS, or an App that already exists), create it on GitHub
 → *Settings → Developer settings → GitHub Apps → New GitHub App* (an
 organization's: *Organization settings → Developer settings*):
@@ -94,7 +96,7 @@ The permissions and events are the ones the one-click manifest asks for
 test keeps this table in step). Then *Generate a private key*. Either import it into Cloud KMS as an
 asymmetric signing key (`RSA_SIGN_PKCS1_2048_SHA256`) and give carrier the key
 version, so the key never reaches carrier, or paste the PEM into carrier's UI,
-where it is stored KMS-encrypted. Both the App ID and the slug (the last part
+where it is stored encrypted. Both the App ID and the slug (the last part
 of `https://github.com/apps/<slug>`) are on the App's page. Both URLs are shown,
 ready to copy, on carrier's GitHub page.
 
@@ -142,7 +144,7 @@ and do not end with a dash. `main` is reserved.
 
 **In the UI** (Administration → GitHub → Additional Apps; super admins): *Create
 on GitHub* makes an App with exactly the permissions you pick and stores its key
-KMS-encrypted, as [for the main one](#create-the-github-app-one-click-default). Or enter the App ID and
+encrypted, as [for the main one](#create-the-github-app-one-click-default). Or enter the App ID and
 its private key or KMS key version. Then **Install** it on the repositories, and
 *Test*.
 
@@ -875,9 +877,9 @@ list of names (`source: static`). The rules are in
 ## Settings
 
 Settings saved in the UI override the deployment's, exactly as for Sentry
-(*Integration settings: deployment vs UI* in [Configuration](configuration.md)): secrets are KMS ciphertext
+(*Integration settings: deployment vs UI* in [Configuration](configuration.md)): secrets are encrypted
 (`GITHUB_SECRET_KMS_KEY`, else `INTEGRATION_SECRET_KMS_KEY`, else
-`DATASOURCE_SECRET_KMS_KEY`) bound to the field and the API host, or Secret
+`DATASOURCE_SECRET_KMS_KEY`, else `INTEGRATION_SECRET_LOCAL_KEY`) bound to the field and the API host, or Secret
 Manager references bound to that host; no API response carries one; decrypted
 values are registered with the secret masker and never forwarded to agents.
 Installation tokens are cached until five minutes before they expire and

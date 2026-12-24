@@ -25,8 +25,8 @@ Two ways to create it:
 
 | Path | When | Secrets end up |
 |---|---|---|
-| [A: one click](#path-a-one-click-from-carriers-ui) | carrier has a KMS key for typed-in secrets (GKE, Cloud Run, …) | in carrier's database, KMS-encrypted |
-| [B: by hand](#path-b-by-hand-configured-through-the-environment) | no KMS key (docker compose on a home server, a laptop), or you want the key in env / a Kubernetes Secret | in carrier's environment |
+| [A: one click](#path-a-one-click-from-carriers-ui) | carrier has a key for typed-in secrets: Cloud KMS, or a local one anywhere | in carrier's database, encrypted |
+| [B: by hand](#path-b-by-hand-configured-through-the-environment) | no such key, or you want the key in env / a Kubernetes Secret | in carrier's environment |
 
 Both need a carrier **super admin** and a `BASE_URL` that GitHub can reach
 over HTTPS.
@@ -63,10 +63,13 @@ over HTTPS.
 
 ## Path A: one click from carrier's UI
 
-Needs a KMS key for typed-in secrets: `GITHUB_SECRET_KMS_KEY`, else
+Needs a key that encrypts typed-in secrets. Without Google Cloud, set
+`INTEGRATION_SECRET_LOCAL_KEY` to the output of `openssl rand -base64 32`
+([details](configuration.md#a-local-key-instead-of-cloud-kms)). With it, a Cloud
+KMS key: `GITHUB_SECRET_KMS_KEY`, else
 `INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`
 (`projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`; carrier's service
-account needs encrypt and decrypt on it). Without one the **Create GitHub
+account needs encrypt and decrypt on it). Without either the **Create GitHub
 App** button is disabled: the private key would have nowhere safe to go. Use
 [path B](#path-b-by-hand-configured-through-the-environment) then.
 
@@ -96,7 +99,7 @@ Advanced → Delete GitHub App*) and start again.
 
 ## Path B: by hand, configured through the environment
 
-For a deployment **without a KMS key**, such as docker compose on a home
+For a deployment **without a key for typed-in secrets**, such as docker compose on a home
 server, or when you want the App's secrets in env / a Kubernetes Secret.
 
 ### B1. Create the App on GitHub
@@ -427,8 +430,9 @@ GitHub lets an App write only with **Workflows: write**. Two ways:
 For B: in **Administration → GitHub → Additional Apps** add `workflows` with
 *Create on GitHub* and the permissions **Contents: write** and **Workflows:
 write**, nothing else. **Install** it on *Only select repositories*: `acme/api`.
-*Test* shows both permissions and the installation. Without a KMS key create it
-by hand: *New GitHub App*, **Webhook → Active** not ticked, the two permissions,
+*Test* shows both permissions and the installation. Without a key for
+typed-in secrets ([a local one is enough](configuration.md#a-local-key-instead-of-cloud-kms))
+create it by hand: *New GitHub App*, **Webhook → Active** not ticked, the two permissions,
 *Only on this account*; then *Generate a private key*, *Install App*, and set
 
 ```bash
@@ -529,5 +533,5 @@ again if the head is new.
 | Agents cannot read CI logs | Add the optional **Actions** read permission (B1) and accept the new permissions on the installation |
 | Agents cannot push a change under `.github/workflows/` | On purpose. Let them [propose it](github.md#changes-agents-may-not-push), or give that agent `workflows: write` in its access level, if the App has it |
 | A step says *the GitHub App 'x' cannot be used* | The rest of the message says why: no App of that name, a missing setting, not installed on the repository, or a missing permission. After a change on GitHub, *Test* it |
-| *Create GitHub App* is disabled | No KMS key for typed-in secrets: set `GITHUB_SECRET_KMS_KEY` (or `INTEGRATION_SECRET_KMS_KEY`), or use [path B](#path-b-by-hand-configured-through-the-environment) |
+| *Create GitHub App* is disabled | No key for typed-in secrets: set `INTEGRATION_SECRET_LOCAL_KEY` (or `GITHUB_SECRET_KMS_KEY` / `INTEGRATION_SECRET_KMS_KEY`), or use [path B](#path-b-by-hand-configured-through-the-environment) |
 | GitHub returns to a wrong host after creating or installing | `UI_BASE_URL` (or `BASE_URL`) points elsewhere. Set it to the URL you open carrier's UI at |

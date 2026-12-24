@@ -13,6 +13,7 @@ mod unused;
 use std::collections::BTreeMap;
 
 use carrier_core::{Error, Result};
+use carrier_net::local_key::LocalKey;
 use url::Url;
 
 pub use access::{Authorization, LoginScript, OAuth, SecretsBackend, SecretsConfig, ServiceAuth};
@@ -133,6 +134,9 @@ impl Settings {
         if self.instance_takeover.enabled == Some(true) && self.mongodb.backend != WorkflowBackend::MongoDb {
             problems.push("INSTANCE_TAKEOVER_ENABLED needs WORKFLOW_BACKEND=mongodb".to_owned());
         }
+        if let Err(e) = self.integration_local_key() {
+            problems.push(e.to_string());
+        }
         if let Err(e) = self.mongodb_uri() {
             problems.push(e.to_string());
         }
@@ -203,6 +207,14 @@ impl Settings {
     /// the shared one, else the data sources'.
     pub fn integration_kms_key<'a>(&'a self, own: Option<&'a str>) -> Option<&'a str> {
         own.or(self.datasources.integration_kms_key.as_deref()).or(self.datasources.secret_kms_key.as_deref())
+    }
+
+    /// What encrypts these secrets where no KMS key is set.
+    pub fn integration_local_key(&self) -> Result<Option<LocalKey>> {
+        let key = self.datasources.integration_local_key.as_ref();
+        key.map(|key| LocalKey::parse(key.expose()))
+            .transpose()
+            .map_err(|e| Error::Invalid(format!("INTEGRATION_SECRET_LOCAL_KEY {e}")))
     }
 
     /// Where a spawned (local, docker or k8s) agent reaches carrier.

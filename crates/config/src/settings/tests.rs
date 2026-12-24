@@ -53,6 +53,7 @@ fn reports_every_problem_at_once() {
         ("AUTH_LOGIN_SCRIPT", "x"),
         ("AUTH_LOGIN_SCRIPT_PATH", "y"),
         ("SECRET_HOST_BINDINGS", r#"{"A": [1]}"#),
+        ("INTEGRATION_SECRET_LOCAL_KEY", "too-short"),
     ])
     .unwrap_err()
     .to_string();
@@ -63,9 +64,11 @@ fn reports_every_problem_at_once() {
         "LLM_INTEGRATIONS: must be a JSON array of integration objects: missing field `base_url`",
         "Set AUTH_LOGIN_SCRIPT or AUTH_LOGIN_SCRIPT_PATH, not both",
         "SECRET_HOST_BINDINGS: hosts of 'A'",
+        "INTEGRATION_SECRET_LOCAL_KEY must be 32 random bytes",
     ] {
         assert!(error.contains(part), "{part} not in {error}");
     }
+    assert!(!error.contains("too-short"), "{error}");
 }
 
 #[test]
