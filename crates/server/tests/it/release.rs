@@ -10,11 +10,12 @@ fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The features `cargo build -p carrier-server` enables, or with `edges`
+/// The features `cargo build -p carrier-server` enables on this platform (the
+/// packages of others need not be downloaded), or with `edges`
 /// `normal,dev` those of its tests.
 fn features(edges: &str) -> String {
     let output = Command::new(env!("CARGO"))
-        .args(["tree", "--locked", "--offline", "-p", "carrier-server", "--target", "all", "-e"])
+        .args(["tree", "--locked", "--offline", "-p", "carrier-server", "-e"])
         .arg(format!("{edges},features"))
         .current_dir(root())
         .output()
