@@ -394,7 +394,8 @@ largest of all updated dependencies); a Dependabot group listed in
 `dependabot_groups` (named in the title, "Bump the *minor-and-patch* group
 …", or the branch, `dependabot/<ecosystem>/<group>-<hash>`); the title "Bump
 X from a to b". Anything unclear is **major**, so it is never auto-merged
-(versions below 1.0: a change of the first non-zero component is major).
+(versions below 1.0: a change of the first non-zero component is major, even
+where Dependabot's metadata says minor).
 
 ## `github_trigger` — a workflow started by a rule
 
