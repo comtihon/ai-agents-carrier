@@ -25,7 +25,7 @@ graphql-parser = "0.4"
 jmespath = "0.5"
 rustpython-parser = "0.4"
 serde_norway = "0.9"
-granit-parser = { version = "2", default-features = false }
+granit-parser = { version = "2", default-features = false, features = ["comments"] }
 mongodb = { version = "3", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 serde_path_to_error = "0.1"
 wiremock = "0.6"
