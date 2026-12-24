@@ -1,0 +1,132 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{BrainAccess, Document, ItemSource, Ownership};
+use crate::Object;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    /// A process on carrier's host.
+    #[default]
+    Local,
+    Docker,
+    K8s,
+    /// A standalone agent on a machine connected with acp-web-proxy.
+    Runner,
+    /// The next available member of a runtime pool.
+    Pool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentProtocol {
+    #[default]
+    HttpPoll,
+    Acp,
+}
+
+/// `true` (the integration's full ceiling), `false`, or an access level that
+/// narrows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerSetting {
+    Enabled(bool),
+    Access(Object),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentAddon {
+    Mcp {
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        servers: BTreeMap<String, ServerSetting>,
+    },
+    S3 {
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        bucket: String,
+        #[serde(default)]
+        path: String,
+    },
+    Tools {
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        tools: BTreeMap<String, bool>,
+    },
+    /// An empty `allowed_operations` grants nothing.
+    Datasource {
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        source_id: String,
+        #[serde(default)]
+        allowed_operations: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentDefinition {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default_runtime: RuntimeKind,
+    #[serde(default)]
+    pub runner_id: Option<String>,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+    /// Runtime configuration sent to the agent: `system_prompt`, `model`, …
+    #[serde(default)]
+    pub agent_input: Object,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default = "AgentDefinition::default_health_timeout")]
+    pub health_timeout: u64,
+    #[serde(default)]
+    pub helm_chart: Option<String>,
+    #[serde(default)]
+    pub helm_values: Object,
+    #[serde(default)]
+    pub addons: Vec<AgentAddon>,
+    #[serde(default)]
+    pub protocol: AgentProtocol,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub brain_access: BrainAccess,
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub source: Option<ItemSource>,
+    #[serde(flatten)]
+    pub ownership: Ownership,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl AgentDefinition {
+    const fn default_health_timeout() -> u64 {
+        300
+    }
+}
+
+impl Document for AgentDefinition {
+    const COLLECTION: &'static str = "agent_definitions";
+    const KIND: &'static str = "agent";
+    fn id(&self) -> &str {
+        &self.id
+    }
+}

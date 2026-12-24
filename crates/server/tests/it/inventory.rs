@@ -1,0 +1,101 @@
+//! The routes against those of the Python app, `fixtures/routes.json`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use carrier_core::model::Permission;
+use carrier_core::Value;
+use carrier_server::app::Foundation;
+use carrier_server::http::{shape, RouteAuth};
+
+use crate::support::Api;
+
+/// Not served yet, by who brings them. Empty in the end; the test fails when
+/// one of these is served, and when anything else is not.
+const MISSING: &[&str] = &[];
+
+/// Not served on purpose, with the reason; `docs/api.md` says so as well.
+const DROPPED: &[(&str, &str)] = &[
+    ("GET /docs", GENERATED),
+    ("GET /docs/oauth2-redirect", GENERATED),
+    ("GET /openapi.json", GENERATED),
+    ("GET /redoc", GENERATED),
+];
+const GENERATED: &str = "a generated description of the API that no client reads; docs/api.md describes it";
+
+/// The program with every plugin.
+async fn whole() -> Api {
+    Api::from(Foundation::memory(&[]).unwrap(), carrier_server::plugins::all()).await
+}
+
+/// A route as the fixture names it: a parameter for the rest of the path looks
+/// like any other, and an endpoint of several MCP servers goes by its prefix.
+fn named(method: &str, path: &str) -> String {
+    let shape = shape(path).replace("{*}", "{}");
+    let shape = if method == "MCP" { shape.trim_end_matches("/{}") } else { &shape };
+    format!("{method} {shape}")
+}
+
+fn permission(auth: &str) -> RouteAuth {
+    match auth {
+        "read" => RouteAuth::User(Permission::Read),
+        "write" => RouteAuth::User(Permission::Write),
+        "delete" => RouteAuth::User(Permission::Delete),
+        "self" => RouteAuth::Open,
+        other => panic!("unknown auth class {other}"),
+    }
+}
+
+fn python() -> BTreeMap<String, RouteAuth> {
+    let listed: Vec<Value> = serde_json::from_str(include_str!("../fixtures/routes.json")).unwrap();
+    let text = |route: &Value, field: &str| route[field].as_str().unwrap().to_owned();
+    let key = |route: &Value| named(&text(route, "method"), &text(route, "path"));
+    listed.iter().map(|route| (key(route), permission(&text(route, "auth")))).collect()
+}
+
+#[tokio::test]
+async fn every_route_is_served_or_listed_as_missing() {
+    let api = whole().await;
+    let served = api.app.routes().iter().map(|route| (named(&route.method, &route.path), route.auth));
+    let served: BTreeMap<String, RouteAuth> = served.collect();
+    let python = python();
+
+    let missing: BTreeSet<&str> =
+        python.keys().filter(|route| !served.contains_key(*route)).map(String::as_str).collect();
+    let listed: BTreeSet<&str> = MISSING.iter().copied().collect();
+    assert_eq!(listed.len(), MISSING.len(), "a route is listed twice");
+    let dropped: BTreeSet<&str> = DROPPED.iter().map(|(route, _)| *route).collect();
+    assert!(DROPPED.iter().all(|(_, why)| !why.is_empty()) && listed.is_disjoint(&dropped));
+    let listed: BTreeSet<&str> = listed.union(&dropped).copied().collect();
+    assert_eq!(missing, listed, "left: not served, right: listed as missing or dropped");
+
+    let new: Vec<_> = served.keys().filter(|route| !python.contains_key(*route)).collect();
+    assert!(new.is_empty(), "served, but unknown to clients: {new:?}");
+    for (route, auth) in &served {
+        assert_eq!(Some(auth), python.get(route), "{route}");
+    }
+}
+
+/// Who authenticates is said twice: at the route and in the list the
+/// middleware goes by. A disagreement would open a route or lock it.
+#[tokio::test]
+async fn open_routes_are_the_public_paths() {
+    let api = whole().await;
+    for route in api.app.routes() {
+        let path = shape(&route.path).replace("{}", "x").replace("{*}", "x");
+        let method = match route.method.as_str() {
+            "MCP" => "POST",
+            "WEBSOCKET" => "GET",
+            method => method,
+        };
+        assert_eq!(carrier_auth::public_paths::is_public(method, &path), route.auth == RouteAuth::Open, "{route:?}");
+    }
+}
+
+/// Carrier starts its housekeeping by workflows only: a job without one never
+/// runs, and a workflow without its job does nothing.
+#[tokio::test]
+async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
+    let jobs = whole().await.app.services.maintenance_jobs.clone();
+    assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
+    assert_eq!(jobs.len(), 12);
+}

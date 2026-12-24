@@ -1,0 +1,822 @@
+{
+ "runners info": {
+  "status": 200,
+  "body": {
+   "api": "ai-agents-carrier",
+   "runners": true,
+   "ui_url": null
+  }
+ },
+ "runners, none": {
+  "status": 200,
+  "body": []
+ },
+ "runner, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Runner 'nope' not found"
+  }
+ },
+ "runner delete, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Runner 'nope' not found"
+  }
+ },
+ "runner update, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Runner 'nope' not found"
+  }
+ },
+ "runner agent, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Runner 'nope' not found"
+  }
+ },
+ "self without credential": {
+  "status": 401,
+  "body": {
+   "detail": "Invalid runner credential"
+  }
+ },
+ "device key without credential": {
+  "status": 401,
+  "body": {
+   "detail": "Invalid runner credential"
+  }
+ },
+ "proxy versions": {
+  "status": 200,
+  "body": {
+   "auto_update": {
+    "check_interval_s": 3600,
+    "enabled": true,
+    "last_check": null,
+    "soak_s": 3600
+   },
+   "default": null,
+   "runners": []
+  }
+ },
+ "proxy version, a branch": {
+  "status": 400,
+  "body": {
+   "detail": "ref must be a release tag like v1.2.3 (branches are not allowed), got 'main'"
+  }
+ },
+ "proxy version, cleared": {
+  "status": 200,
+  "body": {
+   "asked": {},
+   "scope": "default",
+   "target": null
+  }
+ },
+ "enroll with a list": {
+  "status": 400,
+  "body": {
+   "detail": "JSON object required"
+  }
+ },
+ "enroll": {
+  "status": 201,
+  "body": {
+   "approve_url": null,
+   "code": "<code>",
+   "enrollment_id": "<enrollment>",
+   "expires_at": "<time>",
+   "interval_s": 3,
+   "poll_token": "<poll_token>"
+  }
+ },
+ "poll without token": {
+  "status": 404,
+  "body": {
+   "detail": "unknown enrollment"
+  }
+ },
+ "lookup": {
+  "status": 200,
+  "body": {
+   "agents": [
+    "claude",
+    "codex"
+   ],
+   "arch": "x64",
+   "created_at": "<time>",
+   "default_agent": "claude",
+   "expires_at": "<time>",
+   "hostname": "box",
+   "id": "<enrollment>",
+   "os": "linux",
+   "request_ip": "127.0.0.1",
+   "tz": "Europe/Berlin",
+   "version": "0.5.19"
+  }
+ },
+ "lookup, wrong code": {
+  "status": 404,
+  "body": {
+   "detail": "no machine is waiting with that number (it may have expired)"
+  }
+ },
+ "approve": {
+  "status": 200,
+  "body": {
+   "agents": [
+    {
+     "acp_agent": "claude",
+     "addons": [],
+     "agent_input": {},
+     "brain_access": "none",
+     "builtin": false,
+     "can_edit": true,
+     "created_at": "<time>",
+     "default_runtime": "runner",
+     "description": "claude on box, connected with acp-web-proxy",
+     "granted_access": null,
+     "grants": [],
+     "health_timeout": 300,
+     "helm_chart": null,
+     "helm_values": {},
+     "id": "box-claude",
+     "image": null,
+     "max_concurrency": null,
+     "name": "claude on Box",
+     "owner_id": null,
+     "owner_name": null,
+     "pool_id": null,
+     "protocol": "acp",
+     "runner_id": "<runner>",
+     "source": null,
+     "team_id": null,
+     "team_name": null,
+     "updated_at": "<time>",
+     "visibility": "public"
+    }
+   ],
+   "runner": {
+    "agent_concurrency": {},
+    "agent_definitions": [
+     {
+      "acp_agent": "claude",
+      "id": "box-claude",
+      "name": "claude on Box"
+     }
+    ],
+    "agents": [
+     "claude",
+     "codex"
+    ],
+    "approved_by": null,
+    "approved_by_name": null,
+    "arch": "x64",
+    "can_edit": true,
+    "commit": "",
+    "connected_at": null,
+    "created_at": "<time>",
+    "default_agent": "claude",
+    "desired_proxy": null,
+    "device_key": null,
+    "device_key_thumbprint": null,
+    "hostname": "box",
+    "id": "<runner>",
+    "labels": {},
+    "last_seen": null,
+    "limits": {},
+    "name": "Box",
+    "online": false,
+    "os": "linux",
+    "owner_id": null,
+    "owner_name": null,
+    "proxy": {
+     "auto_update": true,
+     "commit": "",
+     "target": null,
+     "up_to_date": null,
+     "update_status": null,
+     "updates": null,
+     "version": "0.5.19"
+    },
+    "proxy_auto_update": true,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "tz": "Europe/Berlin",
+    "update_status": null,
+    "updates": null,
+    "version": "0.5.19",
+    "visibility": "public"
+   }
+  }
+ },
+ "approve again": {
+  "status": 404,
+  "body": {
+   "detail": "no machine is waiting with that number (it may have expired)"
+  }
+ },
+ "runners, one": {
+  "status": 200,
+  "body": [
+   {
+    "agent_concurrency": {},
+    "agent_definitions": [
+     {
+      "acp_agent": "claude",
+      "id": "box-claude",
+      "name": "claude on Box"
+     }
+    ],
+    "agents": [
+     "claude",
+     "codex"
+    ],
+    "approved_by": null,
+    "approved_by_name": null,
+    "arch": "x64",
+    "can_edit": true,
+    "commit": "",
+    "connected_at": null,
+    "created_at": "<time>",
+    "default_agent": "claude",
+    "desired_proxy": null,
+    "device_key": null,
+    "device_key_thumbprint": null,
+    "hostname": "box",
+    "id": "<runner>",
+    "labels": {},
+    "last_seen": null,
+    "limits": {},
+    "name": "Box",
+    "online": false,
+    "os": "linux",
+    "owner_id": null,
+    "owner_name": null,
+    "proxy": {
+     "auto_update": true,
+     "commit": "",
+     "target": null,
+     "up_to_date": null,
+     "update_status": null,
+     "updates": null,
+     "version": "0.5.19"
+    },
+    "proxy_auto_update": true,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "tz": "Europe/Berlin",
+    "update_status": null,
+    "updates": null,
+    "version": "0.5.19",
+    "visibility": "public"
+   }
+  ]
+ },
+ "runner": {
+  "status": 200,
+  "body": {
+   "agent_concurrency": {},
+   "agent_definitions": [
+    {
+     "acp_agent": "claude",
+     "id": "box-claude",
+     "name": "claude on Box"
+    }
+   ],
+   "agents": [
+    "claude",
+    "codex"
+   ],
+   "approved_by": null,
+   "approved_by_name": null,
+   "arch": "x64",
+   "can_edit": true,
+   "commit": "",
+   "connected_at": null,
+   "created_at": "<time>",
+   "default_agent": "claude",
+   "desired_proxy": null,
+   "device_key": null,
+   "device_key_thumbprint": null,
+   "hostname": "box",
+   "id": "<runner>",
+   "labels": {},
+   "last_seen": null,
+   "limits": {},
+   "name": "Box",
+   "online": false,
+   "os": "linux",
+   "owner_id": null,
+   "owner_name": null,
+   "proxy": {
+    "auto_update": true,
+    "commit": "",
+    "target": null,
+    "up_to_date": null,
+    "update_status": null,
+    "updates": null,
+    "version": "0.5.19"
+   },
+   "proxy_auto_update": true,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "tz": "Europe/Berlin",
+   "update_status": null,
+   "updates": null,
+   "version": "0.5.19",
+   "visibility": "public"
+  }
+ },
+ "runner agent": {
+  "status": 201,
+  "body": {
+   "acp_agent": "codex",
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "created_at": "<time>",
+   "default_runtime": "runner",
+   "description": "codex on box, connected with acp-web-proxy",
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "box-two",
+   "image": null,
+   "max_concurrency": null,
+   "name": "Second",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "acp",
+   "runner_id": "<runner>",
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "runner agent, id taken": {
+  "status": 409,
+  "body": {
+   "detail": "Agent 'box-two' already exists"
+  }
+ },
+ "runner agent, not offered": {
+  "status": 400,
+  "body": {
+   "detail": "Runner 'Box' does not offer agent 'gemini'"
+  }
+ },
+ "runner update, no target": {
+  "status": 200,
+  "body": {
+   "outcome": "no target version",
+   "runner_id": "<runner>"
+  }
+ },
+ "proxy versions, one runner": {
+  "status": 200,
+  "body": {
+   "auto_update": {
+    "check_interval_s": 3600,
+    "enabled": true,
+    "last_check": null,
+    "soak_s": 3600
+   },
+   "default": null,
+   "runners": [
+    {
+     "auto_update": true,
+     "commit": "",
+     "id": "<runner>",
+     "name": "Box",
+     "online": false,
+     "target": null,
+     "up_to_date": null,
+     "update_status": null,
+     "updates": null,
+     "version": "0.5.19"
+    }
+   ]
+  }
+ },
+ "enroll for denial": {
+  "status": 201,
+  "body": {
+   "approve_url": null,
+   "code": "<code2>",
+   "enrollment_id": "<enrollment2>",
+   "expires_at": "<time>",
+   "interval_s": 3,
+   "poll_token": "<poll_token2>"
+  }
+ },
+ "deny": {
+  "status": 200,
+  "body": {
+   "status": "denied"
+  }
+ },
+ "pools, none": {
+  "status": 200,
+  "body": []
+ },
+ "pool create": {
+  "status": 201,
+  "body": {
+   "agents": {},
+   "agents_online": {},
+   "available_count": 0,
+   "can_edit": true,
+   "created_at": "<time>",
+   "description": "Ours",
+   "id": "blue",
+   "member_count": 0,
+   "members": [],
+   "name": "Blue",
+   "online_count": 0,
+   "owner_id": null,
+   "owner_name": null,
+   "platforms": {},
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "pool twice": {
+  "status": 409,
+  "body": {
+   "detail": "Runtime pool 'blue' already exists"
+  }
+ },
+ "pool": {
+  "status": 200,
+  "body": {
+   "agents": {},
+   "agents_online": {},
+   "available_count": 0,
+   "can_edit": true,
+   "created_at": "<time>",
+   "description": "Ours",
+   "id": "blue",
+   "member_count": 0,
+   "members": [],
+   "name": "Blue",
+   "online_count": 0,
+   "owner_id": null,
+   "owner_name": null,
+   "platforms": {},
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "pool, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Runtime pool 'nope' not found"
+  }
+ },
+ "pool update": {
+  "status": 200,
+  "body": {
+   "agents": {},
+   "agents_online": {},
+   "available_count": 0,
+   "can_edit": true,
+   "created_at": "<time>",
+   "description": null,
+   "id": "blue",
+   "member_count": 0,
+   "members": [],
+   "name": "Navy",
+   "online_count": 0,
+   "owner_id": null,
+   "owner_name": null,
+   "platforms": {},
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "pool join, unknown agent": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'nope' not found"
+  }
+ },
+ "pool join, no agent id": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": {},
+     "loc": [
+      "body",
+      "agent_id"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "pool leave, no member": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'nope' is not a member of runtime pool 'blue'"
+  }
+ },
+ "pool agent": {
+  "status": 201,
+  "body": {
+   "acp_agent": null,
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "pool",
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "pooled",
+   "image": null,
+   "max_concurrency": null,
+   "name": "Pooled",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": "blue",
+   "protocol": "acp",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "pool delete, in use": {
+  "status": 409,
+  "body": {
+   "detail": "Runtime pool 'blue' is used by agent(s) pooled; point them elsewhere first"
+  }
+ },
+ "pool agent delete": {
+  "status": 204,
+  "body": null
+ },
+ "pool delete": {
+  "status": 204,
+  "body": null
+ },
+ "pools, none again": {
+  "status": 200,
+  "body": []
+ },
+ "concurrency, none": {
+  "status": 200,
+  "body": []
+ },
+ "limited agent": {
+  "status": 201,
+  "body": {
+   "acp_agent": null,
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "k8s",
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "narrow",
+   "image": null,
+   "max_concurrency": 2,
+   "name": "Narrow",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "http-poll",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "concurrency": {
+  "status": 200,
+  "body": [
+   {
+    "acp_agent": null,
+    "agent_id": "narrow",
+    "holders": [],
+    "key": "agent:narrow",
+    "kind": "agent",
+    "limit": 2,
+    "queue": [],
+    "runner_id": null
+   }
+  ]
+ },
+ "concurrency, one key": {
+  "status": 200,
+  "body": []
+ },
+ "quota locks": {
+  "status": 200,
+  "body": {
+   "locks": []
+  }
+ },
+ "quota resume, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "No quota lock for runtime 'agent:nope'"
+  }
+ },
+ "quota resume, no key": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": {},
+     "loc": [
+      "body",
+      "key"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "files, unknown agent": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'nope' not found"
+  }
+ },
+ "files, no addon": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'narrow' has no S3 addon"
+  }
+ },
+ "files, no run": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": null,
+     "loc": [
+      "query",
+      "run_id"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "addon with access": {
+  "status": 200,
+  "body": {
+   "acp_agent": null,
+   "addons": [
+    {
+     "bucket": "b",
+     "hidden": false,
+     "path": "out/{workflow_id}/",
+     "type": "s3"
+    }
+   ],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "k8s",
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "narrow",
+   "image": null,
+   "max_concurrency": 2,
+   "name": "Narrow",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "http-poll",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "files, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run 'r' not found"
+  }
+ },
+ "download, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run 'r' not found"
+  }
+ },
+ "output, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "question, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "progress, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "input, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "reply, unknown run": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "llm proxy, off": {
+  "status": 404,
+  "body": {
+   "detail": "Not Found"
+  }
+ },
+ "mcp proxy, off": {
+  "status": 404,
+  "body": {
+   "detail": "Not Found"
+  }
+ },
+ "git credentials, get": {
+  "status": 404,
+  "body": {
+   "detail": "Not Found"
+  }
+ },
+ "runner delete": {
+  "status": 204,
+  "body": null
+ },
+ "runner delete again": {
+  "status": 404,
+  "body": {
+   "detail": "Runner '<runner>' not found"
+  }
+ }
+}

@@ -47,5 +47,7 @@ nav:
       - Add-ons: add-ons.md
   - Access control: access-control.md
   - Deployment (Helm): deployment.md
+  - Moving to the Rust version: migration-to-rust.md
   - API reference: api.md
-  - Architecture (historical): architecture.md
+  - Architecture: rust-architecture.md
+  - Original build spec (historical): architecture.md

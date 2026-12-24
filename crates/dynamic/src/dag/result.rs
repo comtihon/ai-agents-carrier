@@ -1,0 +1,140 @@
+//! The end of a step, and starting a failed one again.
+
+use carrier_core::{json, Object, Value};
+use carrier_expr::python_str;
+
+use super::Dag;
+use crate::checks;
+use crate::record::{
+    AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus,
+};
+use crate::text::clip;
+
+fn summary_line(job: &Job) -> String {
+    let summary = job.output().and_then(|o| o.get("summary")).map(python_str).unwrap_or_default();
+    format!("- {} ({}, {}): {}", job.id, job.category, job.agent_id, clip(summary.trim(), 500))
+}
+
+impl Dag<'_> {
+    /// Nothing runs and nothing will: decide how the step ended.
+    pub fn conclude(&mut self) {
+        if self.record.needs_human {
+            self.record.status = DynamicStatus::NeedsHuman;
+            return self.record.log("completed", None, "needs_human");
+        }
+        let gone = |id: &String| {
+            self.record
+                .job(id)
+                .is_none_or(|j| matches!(j.status, JobStatus::Failed | JobStatus::Cancelled | JobStatus::Removed))
+        };
+        for id in self.ids(|j| j.status == JobStatus::Pending && j.depends_on.iter().any(gone)) {
+            self.set_status(&id, JobStatus::Skipped);
+            self.record.log("skipped", Some(&id), "a dependency failed or was removed");
+        }
+        let settled = |j: &&Job| matches!(j.status, JobStatus::Finished | JobStatus::Skipped);
+        let unfinished: Vec<String> = self
+            .record
+            .active_jobs()
+            .filter(|j| !settled(j))
+            .map(|j| format!("{} ({})", j.id, j.status.name()))
+            .collect();
+        if !unfinished.is_empty() {
+            return self.fail(format!("unfinished jobs: {}", unfinished.join(", ")));
+        }
+        let categories: Vec<_> = self.record.active_jobs().map(|j| j.category).collect();
+        let missing = checks::minimums(&categories, &self.scope.config);
+        if !missing.is_empty() {
+            return self.fail(missing.join("; "));
+        }
+        let jobs: Vec<String> = self.record.active_jobs().map(summary_line).collect();
+        let jobs = jobs.join("\n");
+        self.record.summary = Some(match self.record.summary.take().filter(|s| !s.is_empty()) {
+            Some(summary) => format!("{summary}\n\n{jobs}"),
+            None => jobs,
+        });
+        self.record.status = DynamicStatus::Completed;
+        self.record.log("completed", None, "");
+    }
+}
+
+/// What the step writes into the workflow's state.
+pub(crate) fn result_of(record: &DynamicRecord) -> Object {
+    let kept = record.jobs.iter().filter(|j| j.status != JobStatus::Removed);
+    let jobs: Object = kept
+        .map(|j| {
+            let job = json!({
+                "category": j.category, "agent_id": j.agent_id, "status": j.status, "output": j.output(),
+            });
+            (j.id.clone(), job)
+        })
+        .collect();
+    let mut result = Object::from_iter([
+        ("status".to_owned(), json!(record.status)),
+        ("summary".to_owned(), json!(record.summary)),
+        ("error".to_owned(), json!(record.error)),
+        ("jobs".to_owned(), jobs.into()),
+    ]);
+    if record.needs_human {
+        result.insert("needs_human".into(), true.into());
+        result.insert("needs_human_question".into(), json!(record.needs_human_question.as_deref().unwrap_or_default()));
+        // Must not look like success to a route.
+        result.insert("approved".into(), false.into());
+    }
+    result
+}
+
+/// The state keys of `output_mapping` (`{result key: state key}`). `approved`
+/// and `needs_human` always have a value, so that routes can read them however
+/// the step ended.
+pub(crate) fn lifted_outputs(mapping: &[(String, String)], result: &Object) -> Object {
+    let needs_human = result.get("needs_human") == Some(&Value::Bool(true));
+    let completed = result.get("status") == Some(&json!(DynamicStatus::Completed));
+    let value = |key: &str| match (result.get(key), key) {
+        (Some(value), _) => value.clone(),
+        (None, "approved") => (completed && !needs_human).into(),
+        (None, "needs_human") => false.into(),
+        (None, "needs_human_question") => "".into(),
+        (None, _) => Value::Null,
+    };
+    mapping.iter().map(|(from, to)| (to.clone(), value(from))).collect()
+}
+
+/// Make the record of a step that did not succeed runnable again: finished
+/// work stays, everything else runs again with one more retry granted.
+///
+/// Returns the job runs that must not go on.
+pub(crate) fn reset_for_retry(record: &mut DynamicRecord) -> Vec<String> {
+    for decision in record.decisions.iter_mut().filter(|d| !d.resolved) {
+        decision.resolve(false, Some("superseded by a manual retry".into()));
+    }
+    let mut stopped = Vec::new();
+    for job in &mut record.jobs {
+        if matches!(job.status, JobStatus::Finished | JobStatus::Pending | JobStatus::Removed) {
+            continue;
+        }
+        if let Some(last) = job.attempts.last_mut().filter(|a| a.status == AttemptStatus::Running) {
+            last.status = AttemptStatus::Cancelled;
+            stopped.extend(last.child_run_id.clone());
+        }
+        job.status = JobStatus::Pending;
+        job.awaiting.clear();
+        job.pending_reason = Some(AttemptReason::Retry);
+        (job.resume_at, job.limit_since, job.limit_waits) = (None, None, 0);
+        // The form in which the retry budget counts what a person granted.
+        let payload = Object::from_iter([("job_id".to_owned(), json!(job.id))]);
+        let mut granted = Decision::new(DecisionKind::Escalation, &format!("manual retry of {}", job.id), payload);
+        granted.resolve(true, Some("manual retry".into()));
+        record.decisions.push(granted);
+    }
+    // Their jobs run again, which settles these.
+    record.situations.retain(|s| !s.kind.blocks());
+    record.limited.clear();
+    record.review_rounds.clear();
+    record.job_head_sha.clear();
+    record.validator_last_sha.clear();
+    (record.needs_human, record.needs_human_question) = (false, None);
+    (record.finished, record.error) = (false, None);
+    record.status = if record.jobs.is_empty() { DynamicStatus::Planning } else { DynamicStatus::Running };
+    record.log("manual_retry", None, "");
+    stopped
+}

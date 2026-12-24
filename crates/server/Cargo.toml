@@ -1,0 +1,61 @@
+[package]
+name = "carrier-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Composition root, HTTP API and command line of carrier"
+
+[lib]
+name = "carrier_server"
+
+[[bin]]
+name = "carrier"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum = { workspace = true, features = ["ws"] }
+base64.workspace = true
+carrier-agents.workspace = true
+carrier-dynamic.workspace = true
+carrier-auth.workspace = true
+carrier-config.workspace = true
+carrier-core.workspace = true
+carrier-datasources.workspace = true
+carrier-expr.workspace = true
+carrier-integrations.workspace = true
+carrier-net.workspace = true
+carrier-steps.workspace = true
+carrier-store.workspace = true
+carrier-workflow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+sentry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+carrier-integrations = { workspace = true, features = ["test-upstreams"] }
+carrier-net = { workspace = true, features = ["test-server"] }
+mongodb.workspace = true
+sentry = { workspace = true, features = ["test"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process", "test-util"] }
+tokio-tungstenite.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

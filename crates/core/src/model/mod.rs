@@ -1,0 +1,27 @@
+//! Stored and transmitted data. One file per aggregate.
+
+mod access;
+mod agent;
+mod data_ref;
+mod owned;
+mod run;
+mod workflow;
+
+pub use access::{Caller, Grant, GrantAccess, GranteeType, Ownership, Permission, Subject, TeamRole, Visibility};
+pub use agent::{AgentAddon, AgentDefinition, AgentProtocol, RuntimeKind, ServerSetting};
+pub use data_ref::{DataRef, DataShape};
+pub use owned::{step_references, Owned, Reference, ResourceKind, Standing};
+pub use run::{Run, RunKind, RunOutcome, RunPause, RunStatus, RunnerWorkspace, StepStatus, WaitingTransition};
+pub use workflow::{BrainAccess, ItemSource, WorkflowDefinition};
+
+/// Something stored whole under its id in one collection. Implementing this is
+/// all a new definition type needs to be stored through
+/// [`crate::ports::Repository`].
+pub trait Document: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static {
+    /// MongoDB collection name.
+    const COLLECTION: &'static str;
+    /// Singular name for messages: "agent", "workflow".
+    const KIND: &'static str;
+
+    fn id(&self) -> &str;
+}

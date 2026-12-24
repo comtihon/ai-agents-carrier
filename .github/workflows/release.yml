@@ -188,7 +188,7 @@ jobs:
     needs: package
     if: needs.package.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: true
       matrix:
@@ -226,5 +226,8 @@ jobs:
           tags: |
             ghcr.io/comtihon/ai-agents-carrier:latest${{ matrix.suffix }}
             ghcr.io/comtihon/ai-agents-carrier:v${{ needs.package.outputs.version }}${{ matrix.suffix }}
-          cache-from: type=gha,scope=${{ matrix.target }}
+          # Both images share the program, which takes longest to build.
+          cache-from: |
+            type=gha,scope=slim
+            type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}

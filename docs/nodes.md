@@ -52,7 +52,8 @@ Starts a run on a schedule.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `schedule` | yes | — | 5-field cron expression. A step without one is not registered. |
+| `schedule` | one of | — | 5-field cron expression, read as standard cron does: weekdays are 0 or 7 (Sunday) to 6 (Saturday) or names (`mon-fri`), and when both the day of the month and the day of the week are restricted, a day that matches either fires. |
+| `every` | one of | — | An interval instead: `15s`, `5m`, `2h`. A step with neither starts nothing. |
 | `timezone` | no | `UTC` | IANA zone the expression is read in. An unknown zone falls back to UTC with a warning. |
 | `request_template` | no | `Scheduled run of <workflow id>` | The run's `request`. Only `{now}` (ISO timestamp) and `{date}` (`YYYY-MM-DD`) are replaced. |
 | `misfire` | no | `skip` | A fire more than `misfire_grace_s` late: `skip` drops it, `catch_up_once` runs it once. |
@@ -62,7 +63,7 @@ Starts a run on a schedule.
 
 **Writes:** `{triggered_at, type: "cron"}` under `output_key`.
 
-The schedule is stored in MongoDB (`schedules`) and shared by every carrier
+The next time of each schedule is stored in MongoDB and shared by every carrier
 replica: each fire starts exactly one run, whichever replicas are up. Saving
 the workflow reschedules it, disabling it stops the fires, and switching it
 back on starts from the next fire time (no catch-up of the time it was off).
@@ -463,7 +464,7 @@ OpenHands configured on the backend.
 so a restarted run resumes the same conversation.
 
 **Failure:** by default the error is stored under `output_key` and the step
-marks itself failed, so the run stops at the next step. Without OpenHands
+marks itself failed, so the run stops there. Without OpenHands
 configured, the step writes `"OpenHands not configured"` and the run goes on.
 
 ---
@@ -493,7 +494,7 @@ Calls a tool of a configured MCP integration directly, without an LLM.
 decoded; binary ones become a placeholder. The text is cut at 4,000 characters.
 
 **Failure:** an unknown tool or a tool error is stored (under `output_key`, else
-`error`) and the run stops at the next step.
+`error`) and the run stops there.
 
 **Gotchas:** every argument is sent as a string; a placeholder for a missing key
 sends an empty string (logged as a warning). For structured or long output, use
@@ -540,8 +541,7 @@ injected service token. Do not put tokens in a workflow definition; use a
 
 ### `slack` — post to or read from a chat provider {#slack}
 
-One step type for every chat provider: `provider` names an implementation
-registered in `app.infrastructure.messaging` (`slack` today).
+One step type for every chat provider; `provider` names it (`slack` today).
 
 ```yaml
 - id: read_commands
@@ -590,7 +590,7 @@ registered in `app.infrastructure.messaging` (`slack` today).
 `history` / `thread`: a list of `{id, channel, text, author, thread_id}`, with
 Slack's own `ts` / `user` / `thread_ts` names added.
 
-**Failure:** an error is stored and the run stops at the next step, unless
+**Failure:** an error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
@@ -641,7 +641,7 @@ set. An unknown `operation` makes the workflow fail to load.
 
 **Writes:** `{message_id, topic}`.
 
-**Failure:** the error is stored and the run stops at the next step, unless
+**Failure:** the error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** publishing is closed by default. The resolved topic must match a
@@ -753,7 +753,7 @@ Ordered `parts`, each a `data_source` part, a `python` part, or a nested
   and destructive operations (use a `data_source` step for those).
 
 **Failure:** a failing part fails the step, keeps the trace up to the failure,
-and the run stops at the next step.
+and the run stops there.
 
 ### `python` — run a script {#python}
 
@@ -782,7 +782,7 @@ both are present the library copy wins. See
 | `code` | one of | — | Inline script. |
 | `script_id` | one of | — | Library script id. |
 | `stream` | no | — | State key holding a `data_source` result; the script gets `records()`, `stream_records` and `stream_truncated`. |
-| `sandbox` | no | `true` | Run isolated. `false` runs inside the backend process and needs ADMIN. |
+| `sandbox` | no | `true` | Run isolated. `false` runs it as a child process with the backend's environment and credentials, and needs ADMIN. |
 | `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
 | `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
 | `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
@@ -810,7 +810,9 @@ kernel without `CONFIG_SECCOMP_FILTER`), the sandbox refuses to run the script.
 Because of it, a sandboxed `python` step needs only WRITE on every runtime,
 `local` included. Only `sandbox: false` needs ADMIN (when
 `AUTH_ENFORCE_PERMISSIONS` is on). Use `sandbox: false` only for trusted
-infrastructure code: it can read the backend's environment and credentials.
+infrastructure code: it can read the backend's environment and credentials. It
+has Python's standard library, and what the image was built with
+(`--build-arg SCRIPT_PACKAGES="…"`).
 
 Sandbox defaults come from `SCRIPT_SANDBOX_IMAGE`, `SCRIPT_SANDBOX_TIMEOUT` and
 `SCRIPT_SANDBOX_MEMORY_MB`.
@@ -869,7 +871,7 @@ a last-seen timestamp. Needs `use_storage: true` on the workflow.
 `{key, saved: true}`. `delete`: `{key, deleted: true}`. `keys`: a list of keys.
 
 **Failure:** storage switched off, a missing key name, an unknown action or a
-value over the limit fails the step and stops the run at the next step.
+value over the limit fails the step and stops the run.
 
 **Gotchas:** a step can only reach its own workflow's entries; the owner is not
 configurable.
@@ -946,8 +948,8 @@ routed to the end, so the steps after it run exactly once.
 - A step that records its error in state instead of failing (an `llm` or
   `python` step, for example) counts as a normal arrival and can win. Check its
   output downstream if that matters.
-- It changes what runs, not when: LangGraph steps are synchronous across
-  branches, so the steps after it still wait while another branch is busy.
+- The steps after it start at once, while other branches may still be busy.
+  Those are not stopped; the run ends when all of them have.
 
 ### `workflow` — start another workflow {#workflow}
 

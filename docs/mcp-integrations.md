@@ -52,7 +52,7 @@ mcpIntegrations:
 |---|---|
 | `name` | Server name, as shown in the mcp addon picker |
 | `enabled` | `false` hides it from agents without deleting the entry (default `true`) |
-| `transport` | `streamable_http` \| `sse` \| `stdio` |
+| `transport` | `streamable_http` \| `stdio`. Carrier does not connect to `sse` servers and reports them as unavailable; an agent is still given one it can reach itself |
 | `url` | Endpoint (HTTP transports) |
 | `agentUrl` | Endpoint a spawned agent must dial, when `url` is not resolvable from an agent pod |
 | `apiKeyEnv` / `apiKeySecret` | Env var carrying the bearer token, and the Secret filling it. Defaults to `<NAME>_MCP_API_KEY` |
@@ -140,6 +140,11 @@ loopback while agents are handed `AGENT_CALLBACK_URL` (or `BASE_URL`) +
 `/mcp/datasources` — set `MCP_DATASOURCES_API_KEY` so they are let in. Disable
 the bridge with `MCP_DATASOURCES_ENABLED=false`, or declare an entry named
 `datasources` to override its addressing.
+
+**Transport.** `/mcp/management` and `/mcp/datasources` speak streamable HTTP without sessions: no
+`Mcp-Session-Id` is given, one that is sent is ignored, and `GET` and `DELETE` answer 405. A request
+is answered as `application/json`, or as one server-sent event when `Accept` allows only
+`text/event-stream`; when it allows neither, with 406.
 
 **Audit log.** Every tool call on `/mcp/management` and `/mcp/datasources` logs one
 line on the `app.audit.mcp` logger: `mcp_audit {"server", "tool", "caller", "outcome",

@@ -185,6 +185,8 @@ Management MCP tools (super admins): `list_definition_repos`,
   environment (no user or system git config, no prompts, no askpass), only the
   `https` and `ssh` protocols, no redirects, no hooks, no submodules, no
   symlinks, a timeout, and its own temporary directory.
+* git must be 2.37 or newer for `https` (2.31 for `ssh`): older versions ignore
+  the pinning to the checked address, so carrier refuses to sync with them.
 * HTTPS credentials go to git through the environment (`GIT_CONFIG_*`), never
   the command line or the URL; an SSH key is written to a `0600` file in a
   private temporary directory and removed afterwards. Host keys are pinned.

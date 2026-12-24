@@ -14,7 +14,7 @@ GET    /api/v1/step-types                     step types the caller may use: {st
 POST   /api/v1/workflows/runs                 start a run
 GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
 GET    /api/v1/workflows/runs/{id}            get run status
-GET    /api/v1/workflows/runs/{id}/trace      get LangSmith / token trace
+GET    /api/v1/workflows/runs/{id}/trace      steps entered, LLM and tool calls, tokens, latency and errors (see "Trace" below)
 POST   /api/v1/workflows/runs/{id}/approve    approve a paused run
 POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
 
@@ -47,6 +47,12 @@ GET    /api/v1/events/{id}                    get event definition
 PUT    /api/v1/events/{id}                    update event definition
 DELETE /api/v1/events/{id}                    delete event definition
 ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
+ALL    /mcp/management                        MCP tools that manage carrier itself (see mcp-integrations.md)
+
+# Chat (see "Chat" below)
+POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
+POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
+ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
@@ -136,3 +142,41 @@ GET    /api/v1/{datasources|agents|workflows}/{id}/grants/candidates   {users: [
 POST   /api/v1/{datasources|agents|workflows}/{id}/grants   {grantee_type: user|workflow, grantee_id, access: read|read_write}
 DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
 ```
+
+There is no generated description of the API: `/docs`, `/redoc` and `/openapi.json` do not exist.
+
+## Refused bodies
+
+A body that does not have the expected form answers 422 with every error in it, at most 20:
+`{"detail": [{"type", "loc": ["body", "field", ...], "msg", ...}]}`.
+
+## Who decided
+
+Approving, rejecting, deciding a case and vetoing record who did it. For a signed-in user that is
+always the user of the token; `decided_by_name`, `decided_by_id` and `by` in the body are ignored.
+They count only for callers that are no user (a service with an API key, or a deployment without
+authentication), which act for the person they name.
+
+## Chat
+
+An assistant with the management MCP tools, the tools of the configured MCP servers and the data
+sources the caller sees. Every tool runs with the permissions of the caller. The answer is
+`text/event-stream`; each event is one `data: {json}` line:
+
+| Event | Fields |
+|---|---|
+| `token` | `content`: text of the assistant |
+| `workflow_started` | `run_id`, `workflow_id`, `workflow_name` |
+| `ask_context` | `questions`, `thread_id`: the assistant waits; answer with `/chat/resume` |
+| `done` | `thread_id`: send it with the next message |
+| `error` | `message` |
+
+A conversation is stored after every message, belongs to the user who began it and survives a
+restart. Closing the connection ends the turn.
+
+## Trace
+
+`trace_data` of a run has `llm_calls`, `tool_calls`, `state_transitions`, `token_usage`,
+`latency_ms` and `errors`. Every list keeps its first 200 entries and `dropped` counts the rest.
+Texts are cut to 300 characters and secrets in them are masked. Time in which a run waits for a
+person or a callback is not part of the latency.

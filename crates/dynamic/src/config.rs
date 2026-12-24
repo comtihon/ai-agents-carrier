@@ -1,0 +1,462 @@
+//! The fields of a `dynamic` step.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use carrier_agents::default_agent::DEFAULT_AGENT_ID;
+use carrier_agents::setup::access::{parse_access, AccessMap};
+use carrier_agents::usage::{AgentUse, RuntimeSelection};
+use carrier_core::model::AgentAddon;
+use carrier_core::step::Step;
+use carrier_core::{Error, Object, Result, Value};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::checks;
+use crate::record::DecisionKind;
+
+/// What a job is for. Decides what its agent is told and asked to return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobCategory {
+    /// Information gathering, research, design.
+    Planning,
+    Execution,
+    /// Checks other jobs; a `fail` verdict sends them back to work.
+    Validation,
+    Integration,
+}
+
+impl JobCategory {
+    pub const ALL: [Self; 4] = [Self::Planning, Self::Execution, Self::Validation, Self::Integration];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Execution => "execution",
+            Self::Validation => "validation",
+            Self::Integration => "integration",
+        }
+    }
+}
+
+impl fmt::Display for JobCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which decisions of the meta-agent wait for a person, from all to none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Automation {
+    Ask,
+    #[default]
+    Plan,
+    Auto,
+    /// Nobody is asked anything; what only a person can settle ends the step
+    /// as `needs_human`.
+    Bypass,
+}
+
+impl Automation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::Bypass => "bypass",
+        }
+    }
+
+    /// Whether a decision of this kind waits for a person. Answers to agents
+    /// never do.
+    pub fn asks_about(self, kind: DecisionKind) -> bool {
+        match kind {
+            DecisionKind::Rearrange => self == Self::Ask,
+            DecisionKind::Plan => matches!(self, Self::Ask | Self::Plan),
+            DecisionKind::Question | DecisionKind::Escalation => self != Self::Bypass,
+            DecisionKind::Answer | DecisionKind::Handback | DecisionKind::Delegate => false,
+        }
+    }
+}
+
+/// An agent the meta-agent may give jobs to.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PoolAgent {
+    pub agent_id: String,
+    /// Jobs it may do at a time.
+    #[serde(deserialize_with = "count")]
+    pub max_instances: Option<u32>,
+    /// Empty = any category.
+    pub categories: Vec<JobCategory>,
+    #[serde(deserialize_with = "RuntimeSelection::lenient")]
+    pub runtime: RuntimeSelection,
+    pub addons: Vec<AgentAddon>,
+    /// Narrows the agent's MCP servers on top of the step's `mcp_access`.
+    pub mcp_access: Object,
+}
+
+impl PoolAgent {
+    /// Carrier's own agent as it is offered when the author did not list it.
+    pub fn fallback(runtime: RuntimeSelection) -> Self {
+        Self { agent_id: DEFAULT_AGENT_ID.into(), max_instances: Some(2), runtime, ..Self::default() }
+    }
+
+    pub fn instances(&self) -> u32 {
+        self.max_instances.unwrap_or(1)
+    }
+
+    pub fn may_fill(&self, category: JobCategory) -> bool {
+        self.categories.is_empty() || self.categories.contains(&category)
+    }
+
+    pub fn usage(&self) -> AgentUse {
+        AgentUse { runtime: self.runtime.clone(), addons: Some(self.addons.clone()), ..AgentUse::default() }
+    }
+}
+
+/// A data source the meta-agent may hand to jobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepDatasource {
+    pub source_id: String,
+    #[serde(default)]
+    pub operations: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// How many jobs of a category a plan has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct JobSlot {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl Default for JobSlot {
+    fn default() -> Self {
+        Self { min: 0, max: 5 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobSlots {
+    pub planning: JobSlot,
+    pub execution: JobSlot,
+    pub validation: JobSlot,
+    pub integration: JobSlot,
+}
+
+impl Default for JobSlots {
+    fn default() -> Self {
+        let up_to = |max| JobSlot { min: 0, max };
+        Self { planning: up_to(5), execution: up_to(8), validation: up_to(4), integration: up_to(1) }
+    }
+}
+
+impl JobSlots {
+    pub fn of(&self, category: JobCategory) -> JobSlot {
+        match category {
+            JobCategory::Planning => self.planning,
+            JobCategory::Execution => self.execution,
+            JobCategory::Validation => self.validation,
+            JobCategory::Integration => self.integration,
+        }
+    }
+}
+
+/// The budgets that bound a run; every loop of the step spends one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    #[serde(deserialize_with = "number")]
+    pub max_total_jobs: u32,
+    /// Automatic retries of a job whose attempt failed.
+    #[serde(alias = "max_handbacks", deserialize_with = "number")]
+    pub max_retries: u32,
+    /// Decisions that change the plan in reaction to an event.
+    #[serde(deserialize_with = "number")]
+    pub max_rearrangements: u32,
+    /// How often a person may reject a decision before the step fails.
+    #[serde(deserialize_with = "number")]
+    pub max_replans: u32,
+    #[serde(deserialize_with = "number")]
+    pub max_parallel: u32,
+    /// How often a validator may send a job back to work.
+    #[serde(deserialize_with = "number")]
+    pub max_review_rounds: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_total_jobs: 30,
+            max_retries: 2,
+            max_rearrangements: 10,
+            max_replans: 2,
+            max_parallel: 4,
+            max_review_rounds: 3,
+        }
+    }
+}
+
+/// A volume all jobs of the run mount (Kubernetes only).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SharedVolume {
+    pub mount_point: String,
+    pub ttl: String,
+}
+
+impl Default for SharedVolume {
+    fn default() -> Self {
+        Self { mount_point: "/shared".into(), ttl: "6h".into() }
+    }
+}
+
+/// Git conventions handed to coding jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RepoConfig {
+    pub url: String,
+    #[serde(default = "RepoConfig::main")]
+    pub base_branch: String,
+    /// Commands that must pass on the integrated head.
+    #[serde(default)]
+    pub verify: Vec<String>,
+}
+
+impl RepoConfig {
+    fn main() -> String {
+        "main".into()
+    }
+}
+
+/// One job as planned, by the meta-agent or by the author.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub id: String,
+    pub category: JobCategory,
+    pub agent_id: String,
+    #[serde(default)]
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// What the job may change: file globs or named parts of an artifact.
+    #[serde(default)]
+    pub owns: Vec<String>,
+    /// Ids from the step's `datasources`.
+    #[serde(default)]
+    pub datasources: Vec<String>,
+}
+
+/// A `dynamic` step's own fields. Unknown ones are ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DynamicConfig {
+    pub agent_pool: Vec<PoolAgent>,
+    /// Offer carrier's built-in agent for jobs no other agent fits.
+    pub default_agent: bool,
+    #[serde(rename = "jobs")]
+    pub slots: JobSlots,
+    /// An authored plan: the meta-agent then only reacts to events.
+    pub plan: Option<Vec<JobSpec>>,
+    pub datasources: Vec<StepDatasource>,
+    pub automation: Automation,
+    pub limits: Limits,
+    /// The meta-agent's LLM; `None` = the deployment's meta-LLM.
+    pub dispatcher_provider: Option<String>,
+    pub dispatcher_model: Option<String>,
+    pub dispatcher_instructions: String,
+    pub shared_volume: Option<SharedVolume>,
+    pub repo: Option<RepoConfig>,
+    /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to.
+    pub github_repositories: Vec<String>,
+    /// Narrows the MCP servers of every job; `null` denies a server.
+    pub mcp_access: Object,
+}
+
+impl Default for DynamicConfig {
+    fn default() -> Self {
+        Self {
+            agent_pool: Vec::new(),
+            default_agent: true,
+            slots: JobSlots::default(),
+            plan: None,
+            datasources: Vec::new(),
+            automation: Automation::default(),
+            limits: Limits::default(),
+            dispatcher_provider: None,
+            dispatcher_model: None,
+            dispatcher_instructions: String::new(),
+            shared_volume: None,
+            repo: None,
+            github_repositories: Vec::new(),
+            mcp_access: Object::new(),
+        }
+    }
+}
+
+/// The editor sends numbers as text, too.
+fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = Value::deserialize(d)?;
+    let whole = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|n| n.fract() == 0.0);
+    let number = whole.filter(|n| (0.0..=f64::from(u32::MAX)).contains(n));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked right above
+    number.map(|n| n as u32).ok_or_else(|| serde::de::Error::custom(format!("{value} is not a whole number")))
+}
+
+fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    number(d).map(Some)
+}
+
+/// Read `fields` as `T`; the message starts with the field it is about.
+pub(crate) fn read<T: DeserializeOwned>(fields: Object) -> Result<T, String> {
+    serde_path_to_error::deserialize(Value::Object(fields)).map_err(|e| match e.path().to_string() {
+        path if path == "." => e.inner().to_string(),
+        path => format!("{path}: {}", e.inner()),
+    })
+}
+
+fn repeated<'a>(ids: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    let twice: BTreeSet<&str> = ids.filter(|id| !seen.insert(*id)).collect();
+    (!twice.is_empty()).then(|| checks::list(twice))
+}
+
+impl DynamicConfig {
+    /// The step's fields, or everything that is wrong with them. Every message
+    /// names the step.
+    pub fn parse(step: &Step) -> Result<Self, Vec<String>> {
+        let named = |problem: String| format!("step '{}': {problem}", step.id);
+        let config: Self = read(step.config.clone()).map_err(|problem| vec![named(problem)])?;
+        let problems = config.problems();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(problems.into_iter().map(named).collect())
+        }
+    }
+
+    /// [`Self::parse`] with all problems in one error.
+    pub fn of(step: &Step) -> Result<Self> {
+        Self::parse(step).map_err(|problems| Error::Invalid(problems.join("; ")))
+    }
+
+    fn problems(&self) -> Vec<String> {
+        let mut found = self.field_problems();
+        if !found.is_empty() {
+            return found;
+        }
+        // The built-in agent joins the pool at run time and fills any category.
+        let mut full = self.clone();
+        full.offer_default(RuntimeSelection::Default);
+        if full.agent_pool.is_empty() {
+            found.push(
+                "agent_pool is empty — select the agents this workflow may use, or allow the default agent \
+                 (default_agent: true)"
+                    .into(),
+            );
+            return found;
+        }
+        for category in JobCategory::ALL {
+            let min = self.slots.of(category).min;
+            if min > 0 && !full.agent_pool.iter().any(|a| a.may_fill(category)) {
+                found.push(format!("no agent in the pool may fill {category} jobs (jobs.{category}.min is {min})"));
+            }
+        }
+        if let Some(plan) = &self.plan {
+            found.extend(checks::jobs(plan, &full, &[]).into_iter().map(|problem| format!("plan: {problem}")));
+        }
+        found
+    }
+
+    fn field_problems(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut bounded = |name: String, value: u32, min: u32, max: u32| {
+            if !(min..=max).contains(&value) {
+                found.push(format!("{name}: {value} is not between {min} and {max}"));
+            }
+        };
+        let limits = &self.limits;
+        bounded("limits.max_total_jobs".into(), limits.max_total_jobs, 1, 500);
+        bounded("limits.max_retries".into(), limits.max_retries, 0, 20);
+        bounded("limits.max_rearrangements".into(), limits.max_rearrangements, 0, 100);
+        bounded("limits.max_replans".into(), limits.max_replans, 0, 10);
+        bounded("limits.max_parallel".into(), limits.max_parallel, 1, 32);
+        bounded("limits.max_review_rounds".into(), limits.max_review_rounds, 1, 20);
+        for (at, agent) in self.agent_pool.iter().enumerate() {
+            bounded(format!("agent_pool[{at}].max_instances"), agent.instances(), 1, 32);
+        }
+        for (at, agent) in self.agent_pool.iter().enumerate() {
+            if agent.agent_id.trim().is_empty() {
+                found.push(format!("agent_pool[{at}]: agent_id is missing"));
+            }
+            if let Err(error) = access(&agent.mcp_access) {
+                found.push(format!("agent_pool[{at}]: {error}"));
+            }
+        }
+        found.extend(access(&self.mcp_access).err().map(|e| e.to_string()));
+        for category in JobCategory::ALL {
+            let JobSlot { min, max } = self.slots.of(category);
+            if min > max {
+                found.push(format!("jobs.{category}: job slot min ({min}) exceeds max ({max})"));
+            }
+        }
+        let twice = |what: &str, ids: Option<String>| ids.map(|ids| format!("{what} lists {ids} more than once"));
+        found.extend(twice("agent_pool", repeated(self.agent_pool.iter().map(|a| a.agent_id.as_str()))));
+        found.extend(twice("datasources", repeated(self.datasources.iter().map(|d| d.source_id.as_str()))));
+        if self.plan.as_ref().is_some_and(Vec::is_empty) {
+            found.push("plan is empty: list the jobs, or leave plan out to let the meta-agent plan".into());
+        }
+        found
+    }
+
+    /// Add the built-in agent, unless the author listed it or forbade it;
+    /// whether it was added.
+    pub fn offer_default(&mut self, runtime: RuntimeSelection) -> bool {
+        let wanted = self.wants_default();
+        if wanted {
+            self.agent_pool.push(PoolAgent::fallback(runtime));
+        }
+        wanted
+    }
+
+    /// Whether the built-in agent is still to be added.
+    pub fn wants_default(&self) -> bool {
+        self.default_agent && self.agent(DEFAULT_AGENT_ID).is_none()
+    }
+
+    pub fn agent(&self, agent_id: &str) -> Option<&PoolAgent> {
+        self.agent_pool.iter().find(|a| a.agent_id == agent_id)
+    }
+
+    pub fn datasource(&self, source_id: &str) -> Option<&StepDatasource> {
+        self.datasources.iter().find(|d| d.source_id == source_id)
+    }
+
+    /// Limits of the MCP servers of a job of `agent_id`, outermost first.
+    pub fn access_of(&self, agent_id: &str) -> Result<Vec<AccessMap>> {
+        let own = self.agent(agent_id).map(|a| &a.mcp_access);
+        let layers = std::iter::once(&self.mcp_access).chain(own).filter(|layer| !layer.is_empty());
+        layers.map(access).collect()
+    }
+
+    /// Operations by data source for a job that was given `sources`. Only
+    /// sources enabled for the step count, whatever the job lists.
+    pub fn grants(&self, sources: &[String]) -> BTreeMap<String, Vec<String>> {
+        let enabled = sources.iter().filter_map(|id| self.datasource(id)).filter(|d| !d.operations.is_empty());
+        enabled.map(|d| (d.source_id.clone(), d.operations.clone())).collect()
+    }
+
+    pub fn bypass(&self) -> bool {
+        self.automation == Automation::Bypass
+    }
+}
+
+fn access(limits: &Object) -> Result<AccessMap> {
+    parse_access(&Value::Object(limits.clone()))
+}

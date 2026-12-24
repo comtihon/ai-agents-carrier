@@ -1,0 +1,50 @@
+[package]
+name = "carrier-integrations"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM and MCP adapters"
+
+[features]
+# For tests of other crates only: plain HTTP to 127.0.0.1 where a public address
+# is required otherwise, and definition repositories on this disk.
+test-upstreams = []
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+carrier-agents.workspace = true
+carrier-auth.workspace = true
+carrier-core.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde_norway.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+carrier-expr.workspace = true
+carrier-graph.workspace = true
+carrier-net.workspace = true
+carrier-steps.workspace = true
+carrier-workflow.workspace = true
+granit-parser.workspace = true
+
+[dev-dependencies]
+carrier-store.workspace = true
+ring.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

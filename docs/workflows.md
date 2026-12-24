@@ -1,6 +1,6 @@
 # Workflows
 
-A workflow is a list of steps (nodes) that carrier compiles into a LangGraph
+A workflow is a list of steps (nodes) that carrier compiles into a
 graph. Each run of a workflow has its own state: a dictionary that every step
 reads from and writes to. This page explains how a workflow is shaped and how
 its steps connect. The [node reference](nodes.md) describes every step type
@@ -62,7 +62,7 @@ started by hand (`POST /api/v1/workflows/runs` with `workflow_id` and
 
 | field | values |
 |---|---|
-| `status` | `running`, `waiting_approval`, `waiting_agent`, `completed`, `failed`, `cancelled`, `rejected` |
+| `status` | `running`, `waiting_approval`, `waiting_agent`, `waiting_quota`, `completed`, `failed`, `cancelled`, `rejected` |
 | `outcome` | `succeeded` (completed, no failed step), `completed_with_errors` (completed, but at least one step failed and was carried past with `ignore_errors`), `failed`, `cancelled`, `rejected`; `null` while the run is not finished |
 | `failed_steps` | ids of the steps whose status is `failed` |
 
@@ -142,11 +142,13 @@ routes:
 - **Who may have more than one route.** `switch`, `langgraph-agent`,
   `claude-agent` and `human_approval`. Any other step may have at most one
   route; use a `switch` after it to branch.
-- **Condition syntax.** Any Python expression with the state keys as variables
-  and the standard builtins (`len`, `str`, `int`, `any`, `all`, `sorted`,
-  `isinstance`, ...). `&&`, `||`, `===` and `!==` are rewritten to Python.
-  Imports, lambdas, function or class definitions and `await` are refused. If
-  an expression cannot be evaluated (for example it names a key that is not in
+- **Condition syntax.** A Python expression with the state keys as variables
+  and the usual functions (`len`, `str`, `int`, `any`, `all`, `sorted`,
+  `isinstance`, ...) and methods of strings, lists and dicts. `&&`, `||`, `===`
+  and `!==` are read as Python's. Fields are read with `issue['level']`, not
+  `issue.level`. What is not supported (attributes, lambdas, f-strings, imports,
+  other functions) is an error when the workflow is saved. If a valid
+  expression cannot be evaluated (for example it names a key that is not in
   state yet), carrier falls back to a plain key lookup with optional `!`.
 - **No match.** If no route matches and there is no default route, the run
   fails with an error that lists the conditions checked. Always add a default.
@@ -221,10 +223,9 @@ Steps fail in one of three ways. Which one applies is listed per node in the
    Examples: an `http_call` that gets an HTTP 4xx/5xx, a `sentry` call that
    fails, a router with no matching route.
 2. **The step records a failure.** It writes the error under its output key and
-   marks itself failed. The **fail guard** then stops the run at the next step:
-   that step aborts with "upstream step '…' already failed". Examples: `mcp`,
-   `execute`, `storage`, `slack`, `pubsub_publish`, `combined_datasource` and
-   agent steps.
+   the run fails at this step, with that error; no later step starts. Examples:
+   `mcp`, `execute`, `storage`, `slack`, `pubsub_publish`,
+   `combined_datasource` and agent steps.
 3. **The step records an error and the run goes on.** It writes
    `{"error": "..."}` under its output key and the next step runs normally. A
    later step or route can check for it. Examples: `llm`, `python`,
@@ -236,11 +237,14 @@ marked `failed`, and the run ends with `outcome: completed_with_errors` (see
 [Run status and outcome](#run-status-and-outcome)). `http_call` has
 `ignore_http_errors`. `execute` has the opposite switch, `stop_on_failure`.
 
-`join` and `proceed_or` are exempt from the fail guard: they decide themselves
-what a failed branch means.
+A `join` or `proceed_or` right after such a step decides itself what a failed
+branch means, and a route from the step back to itself tries it again.
 
-There is no generic per-step timeout or retry setting. To retry, route back to
-the step (with `wait_seconds` if you want a delay); the loop guard bounds it.
+Any step can have `retry: {max_attempts: 3, initial_seconds: 5, max_seconds: 300}`
+(5 and 300 are the defaults). It repeats the step after an error that may pass by
+itself, such as a service that cannot be reached, with a delay that doubles each
+time. For every other failure, route back to the step (with `wait_seconds` if you
+want a delay); the loop guard bounds it. There is no generic per-step timeout.
 Agent steps have no wall-clock limit; bound long work inside the agent's task.
 
 A failed run can be retried (`POST /api/v1/workflows/runs/{id}/retry`) or
@@ -271,7 +275,9 @@ Ids share the namespace of `steps`. Through the management MCP, set them with
 `on_finish_json` on `create_workflow` / `update_workflow`; `get_workflow`
 returns them. What ran is recorded in the run's state
 under `_on_finish` (`{status, steps: {<id>: {status, error?}}}`), which is
-also what keeps the steps from running twice.
+also what keeps the steps from running twice. It is stored before the first
+step starts, so each runs at most once: after a crash in between, they are not
+repeated.
 
 The `dependabot-fix` pattern: a workflow claims a pull request with a label
 and its gate skips pull requests carrying it. Without a release, a failed run
@@ -365,12 +371,10 @@ warning and passes (result `{state: "unknown", checked: false}`), the same as
 the `github_trigger` guard.  Only a PR positively known to be closed/merged
 cancels the run.
 
-When a run ends without its workflow being available (definition missing after
-a restart, or on the replica resuming a quota wait), `on_finish` cannot run.
-Carrier then releases the claim label directly.  The labels come from the
-`remove_labels` steps of the run's stored definition's `on_finish` (templated
-labels are skipped); only if none are found does it fall back to
-`carrier-fixing`.
+A run keeps a copy of the definition it started with, so `on_finish` also runs
+after a restart, on another replica and when the workflow was changed or
+deleted meanwhile. Only a run without that copy whose workflow is gone ends
+without `on_finish`; remove its claim label by hand.
 
 The step JSON for a deployed Mongo `dependabot-fix` definition (insert
 **before** the `claim` step):
@@ -619,10 +623,10 @@ Saving a workflow (REST, UI, chat assistant or management MCP) checks:
   consistent.
 - `pubsub_publish` steps and agent `on_start_publish` hooks: structure.
 
-The graph itself is compiled when the workflow is loaded. A step type that does
-not exist, a removed type (`llm_structured`) or more than one route on a step
-that allows only one makes the workflow fail to load, with a message naming the
-step.
+The whole workflow is compiled as well: a step type that does not exist, a
+removed type (`llm_structured`), a wrong condition or more than one route on a
+step that allows only one is refused, with a message naming the step.
+`carrier check` does the same for every stored workflow.
 
 ## Next
 

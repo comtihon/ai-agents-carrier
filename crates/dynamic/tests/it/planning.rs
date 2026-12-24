@@ -1,0 +1,343 @@
+//! Planning, retries, questions and changes of the plan.
+
+use carrier_core::model::{RunKind, RunStatus, StepStatus};
+use carrier_core::ports::RunFilter;
+use carrier_core::{json, Value};
+use carrier_dynamic::outcome::JobOutcome;
+use carrier_dynamic::record::{CreatedBy, JobStatus};
+
+use crate::support::*;
+
+#[tokio::test]
+async fn a_request_is_planned_executed_and_finished_by_the_model() {
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[]), code("b", &[]), check("test", &["a", "b"])]));
+    world.model.will(finish());
+    let run = world.run(json!({})).await;
+    completed(&run);
+    assert_eq!((world.workers.order()[2].as_str(), world.model.asked()), ("test", 2));
+    let upstream = world.workers.input("test", 1)["upstream"].clone();
+    assert_eq!(upstream["a"]["output"], json!({"summary": "a done"}));
+    assert_eq!(upstream.as_object().unwrap().len(), 2);
+    let summary = result(&run)["summary"].as_str().unwrap();
+    assert!(summary.starts_with("all done\n\n- a (execution, coder): a done"), "{summary}");
+    assert_eq!(record(&run).usage["total_tokens"], 30);
+
+    // Every attempt is a run of its own.
+    let filter =
+        RunFilter { parent_run_id: Some(run.id.clone()), include_jobs: true, limit: 10, ..RunFilter::default() };
+    let (children, _) = world.store.runs().list(&filter).await.unwrap();
+    assert_eq!(children.len(), 3);
+    let child = world.get(job_of(&run, "a").attempts[0].child_run_id.as_ref().unwrap()).await;
+    assert_eq!((child.kind, child.status, child.graph_id.as_str()), (RunKind::Job, RunStatus::Completed, "wf"));
+    assert_eq!((child.user_request.as_str(), &child.state["request"]), ("[a #1] a", &json!("do a")));
+    assert_eq!(child.step_statuses["a"], StepStatus::Finished);
+    assert_eq!(child.step_outputs["a"], json!({"summary": "a done"}));
+}
+
+#[tokio::test]
+async fn the_model_plans_the_next_phase_from_what_was_found() {
+    let world = World::new().await;
+    let sources = json!({"datasources": ["crm"]});
+    world.model.will(add(&[with(research("gather", &[]), sources.clone())]));
+    world.model.will(add(&[with(code("build", &["gather"]), sources), check("test", &["build"])]));
+    world.model.will(finish());
+    completed(&world.run(json!({})).await);
+    assert_eq!(world.workers.order(), ["gather", "build", "test"]);
+    assert!(world.model.prompt(1).contains("gather done"));
+    let build = world.workers.task("build", 1);
+    let source = json!([{"source_id": "crm", "operations": ["get_account"], "description": "customer accounts"}]);
+    assert_eq!(build.input["datasources"], source);
+    assert_eq!(build.data_sources["crm"], ["get_account"]);
+}
+
+#[tokio::test]
+async fn a_failed_job_is_retried_alone() {
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[]), code("b", &[])]));
+    world.model.will(finish());
+    world.workers.will("b", failed("pod crashed"));
+    let run = world.run(json!({})).await;
+    completed(&run);
+    assert_eq!((world.workers.ran("a"), reasons(&run, "b")), (1, vec!["initial", "retry"]));
+    assert!(world.workers.input("b", 2)["feedback"].as_str().unwrap().contains("pod crashed"));
+    let failed = world.get(job_of(&run, "b").attempts[0].child_run_id.as_ref().unwrap()).await;
+    assert_eq!((failed.status, &failed.state["error"]), (RunStatus::Failed, &json!("pod crashed")));
+}
+
+#[tokio::test]
+async fn failures_beyond_the_retries_are_the_models_to_decide() {
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(json!({"kind": "fail", "text": "the coder cannot build it"}));
+    (0..3).for_each(|_| world.workers.will("a", failed("boom")));
+    let run = world.run(json!({"limits": {"max_retries": 2}})).await;
+    assert_eq!((run.status, world.workers.ran("a")), (RunStatus::Failed, 3));
+    assert_eq!(run.step_statuses[STEP], StepStatus::Failed);
+    assert_eq!(record(&run).error.as_deref(), Some("the coder cannot build it"));
+    assert_eq!(run.step_outputs[STEP][STEP]["error"], "the coder cannot build it");
+    assert!(world.model.prompt(1).contains("boom"));
+}
+
+#[tokio::test]
+async fn what_only_a_person_can_fix_ends_the_step_without_failing_it() {
+    let no_reason = "the agent needs a person: no reason given";
+    let cases = [
+        ("grant Workflows write", json!({}), "grant Workflows write"),
+        (no_reason, json!({"summary": "Node 22", "delegate": "Bump node:20 to node:22"}), "Bump node:20 to node:22"),
+        (no_reason, json!({"summary": "CI pins Node 20", "delegate": "none"}), "CI pins Node 20"),
+    ];
+    for (error, output, expected) in cases {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[])]));
+        world.workers.will(
+            "a",
+            JobOutcome {
+                status: failed(error).status,
+                error: Some(error.into()),
+                needs_human: true,
+                ..finished(output)
+            },
+        );
+        let mapping = json!({"approved": "ok", "needs_human": "blocked", "needs_human_question": "question"});
+        let run = world.run(json!({"output_mapping": mapping})).await;
+        assert_eq!((run.status, world.workers.ran("a"), world.model.asked()), (RunStatus::Completed, 1, 1));
+        assert_eq!((&run.state["ok"], &run.state["blocked"]), (&json!(false), &json!(true)));
+        assert!(run.state["question"].as_str().unwrap().contains(expected), "{}", run.state["question"]);
+        assert_eq!(result(&run)["status"], "needs_human");
+    }
+}
+
+#[tokio::test]
+async fn a_question_in_the_result_is_answered_for_the_next_attempt() {
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(add(&[research("ignores-it", &[])]));
+    world.model.will(act("answer", "a", "postgres"));
+    world.model.will(finish());
+    world.workers.will("a", asks("which db?"));
+    let run = world.run(json!({})).await;
+    completed(&run);
+    assert!(world.model.prompt(2).contains("job 'a' waits on its question"), "{}", world.model.prompt(2));
+    let second = world.workers.task("a", 2);
+    assert_eq!(second.input["clarification_context"], json!({"which db?": "postgres"}));
+    // It goes on in the session it asked in.
+    assert_eq!(second.checkpoint, Some(json!({"session": "s-1"})));
+    assert_eq!(reasons(&run, "a"), ["initial", "answer"]);
+}
+
+#[tokio::test]
+async fn a_working_agent_is_answered_while_it_and_others_work_on() {
+    let world = World::new().await;
+    world.workers.hold("a");
+    world.model.will(add(&[code("a", &[]), code("b", &[])]));
+    world.model.will(act("answer", "a", "spaces"));
+    world.model.will(finish());
+    let id = world.start(json!({})).await;
+    world.started("a", 1).await;
+    let child = world.workers.task("a", 1).run_id;
+    world.ask(&child, "tabs or spaces?").await;
+    eventually("the answer is delivered", || async {
+        world.get(&child).await.state.get("_pending_answer") == Some(&json!("spaces"))
+    })
+    .await;
+    assert!(!world.get(&child).await.state.contains_key("_pending_question"));
+    assert!(world.model.prompt(1).contains("tabs or spaces?"));
+    world.workers.release("a");
+    let run = world.settled(&id).await;
+    completed(&run);
+    assert_eq!(world.workers.ran("a"), 1);
+    assert!(job_of(&run, "a").notes.iter().any(|n| n.text.contains("spaces")));
+}
+
+#[tokio::test]
+async fn the_model_removes_a_job_that_runs() {
+    let world = World::new().await;
+    world.workers.hold("slow");
+    world.model.will(add(&[code("a", &[]), code("slow", &[]), check("test", &["a"])]));
+    world.model.will(json!([
+        {"kind": "remove", "job_ids": ["slow"], "text": "abandoned"},
+        {"kind": "rewind", "job_ids": ["test", "a"], "text": "use the other approach"},
+    ]));
+    world.model.will(finish());
+    world.workers.will("test", failed("infra crash"));
+    let run = world.run(json!({"limits": {"max_retries": 0}})).await;
+    completed(&run);
+    let slow = job_of(&run, "slow");
+    assert_eq!((slow.status, world.workers.ran("a")), (JobStatus::Removed, 2));
+    let child = slow.attempts[0].child_run_id.clone().unwrap();
+    assert_eq!(world.get(&child).await.status, RunStatus::Cancelled);
+    assert!(world.workers.stopped.lock().unwrap().contains(&child));
+    assert!(world.workers.ended.lock().unwrap().contains(&(child, RunStatus::Cancelled)));
+    assert!(result(&run)["jobs"].get("slow").is_none());
+}
+
+#[tokio::test]
+async fn a_message_reaches_the_working_agent_or_its_next_attempt() {
+    // `restart`: what the message asks for. Read messages need no new attempt.
+    for (restart, read, expected) in [
+        (false, true, vec!["initial"]),
+        (false, false, vec!["initial", "message"]),
+        (true, false, vec!["initial", "restart"]),
+    ] {
+        let world = World::new().await;
+        world.workers.hold("a");
+        world.model.will(add(&[code("a", &[]), code("other", &[])]));
+        world.model.will(json!([
+            {"kind": "rewind", "job_ids": ["other"], "text": "try again"},
+            {"kind": "message", "job_id": "a", "text": "also cover B", "restart": restart},
+        ]));
+        world.model.will(finish());
+        world.workers.will("other", failed("infra error"));
+        let id = world.start(json!({"limits": {"max_retries": 0}})).await;
+        world.started("other", 2).await;
+        if !restart {
+            let child = world.workers.task("a", 1).run_id;
+            eventually("it is told", || async { world.workers.told.lock().unwrap().contains_key(&child) }).await;
+            if read {
+                assert_eq!(world.workers.told.lock().unwrap().remove(&child).unwrap(), ["also cover B"]);
+            }
+        }
+        world.workers.release("a");
+        let run = world.settled(&id).await;
+        completed(&run);
+        assert_eq!(reasons(&run, "a"), expected);
+        if !read {
+            assert!(world.workers.input("a", 2)["feedback"].as_str().unwrap().contains("also cover B"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_model_goes_back_as_far_as_it_wants() {
+    let world = World::new().await;
+    world.model.will(add(&[research("find", &[]), code("a", &["find"]), check("test", &["a"])]));
+    world.model.will(json!({"kind": "rewind", "job_ids": ["find", "a"], "text": "Find out how X streams."}));
+    world.model.will(finish());
+    world.workers.will("a", finished(json!({"summary": "stuck", "delegate": "how does X stream?"})));
+    let run = world.run(json!({})).await;
+    completed(&run);
+    assert_eq!(world.workers.order(), ["find", "a", "find", "a", "test"]);
+    assert!(world.workers.input("find", 2)["feedback"].as_str().unwrap().contains("how X streams"));
+    assert_eq!(record(&run).rearrangements, 1);
+}
+
+#[tokio::test]
+async fn the_budget_for_changes_ends_in_a_question_or_a_failure() {
+    let rewind = json!({"kind": "rewind", "job_ids": ["a"], "text": "again"});
+    for automation in ["auto", "bypass"] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[])]));
+        world.model.will(rewind.clone());
+        world.model.will(rewind.clone());
+        (0..2).for_each(|_| world.workers.will("a", failed("infra error")));
+        let limits = json!({"max_rearrangements": 1, "max_retries": 0});
+        let run = world.run(json!({"automation": automation, "limits": limits})).await;
+        if automation == "bypass" {
+            assert_eq!(run.status, RunStatus::Failed);
+            assert!(record(&run).error.unwrap().contains("rearrangement budget"));
+        } else {
+            assert_eq!(run.status, RunStatus::WaitingApproval);
+            assert_eq!(json!(record(&run).open_decisions().next().unwrap().kind), "escalation");
+            world.model.will(finish());
+            completed(&world.approve(&run.id).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_authored_plan_runs_without_the_model() {
+    let world = World::new().await;
+    world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "rename it"})));
+    let plan = json!([code("a", &[]), check("test", &["a"])]);
+    let run = world.run(json!({"automation": "plan", "plan": plan})).await;
+    completed(&run);
+    assert_eq!(
+        (world.workers.order(), world.model.asked()),
+        (["a", "test", "a", "test"].map(String::from).to_vec(), 0)
+    );
+    assert!(record(&run).jobs.iter().all(|j| j.created_by == CreatedBy::Author));
+}
+
+#[tokio::test]
+async fn a_long_chain_runs_to_its_end() {
+    let world = World::new().await;
+    let ids: Vec<String> = (0..40).map(|n| format!("j{n}")).collect();
+    let plan: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| code(id, &ids[n.saturating_sub(1)..n].iter().map(String::as_str).collect::<Vec<_>>()))
+        .collect();
+    let slots = json!({"execution": {"min": 0, "max": 50}});
+    let run = world.run(json!({"plan": plan, "jobs": slots, "limits": {"max_total_jobs": 60}})).await;
+    completed(&run);
+    assert_eq!(world.workers.order(), ids);
+}
+
+#[tokio::test]
+async fn an_answer_is_repaired_once() {
+    let bad = add(&[with(code("a", &[]), json!({"datasources": ["billing"]}))]);
+    let world = World::new().await;
+    world.model.will(bad.clone());
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(finish());
+    completed(&world.run(json!({})).await);
+    assert!(world.model.prompt(0).contains("Data sources you may grant:\n- crm: operations get_account"));
+    assert!(world.model.prompt(1).contains("data source 'billing' is not enabled"));
+    assert!(world.model.prompt(2).contains("- a [execution] agent=coder status=finished"));
+
+    // Without anybody to ask, finished work must not be thrown away.
+    for (automation, status) in [("auto", "failed"), ("bypass", "needs_human")] {
+        let world = World::new().await;
+        world.model.will(bad.clone());
+        world.model.will(bad.clone());
+        let record = record(&world.run(json!({"automation": automation})).await);
+        assert_eq!(record.status.name(), status);
+        let told = record.error.or(record.needs_human_question).unwrap();
+        assert!(told.contains("still invalid"), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_missing_from_the_pool_fails_the_step() {
+    let world = World::new().await;
+    let run = world.run(json!({"agent_pool": [{"agent_id": "ghost"}]})).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    let error = run.state["error"].as_str().unwrap();
+    assert!(error.contains("dynamic step 'orchestrator': agent 'ghost' in the pool does not exist"), "{error}");
+}
+
+#[tokio::test]
+async fn a_loop_back_to_the_step_is_new_work() {
+    let world = World::new().await;
+    for _ in 0..2 {
+        world.model.will(add(&[code("a", &[])]));
+        world.model.will(finish());
+    }
+    let again = step(json!({"id": "again", "plan": [code("x", &[])], "next": STEP, "automation": "auto"}));
+    let first = step(json!({"routes": [{"when": "again", "next": "END"}, {"next": "again"}]}));
+    let id = world.start_all(json!([first, again]), json!({})).await;
+    let run = world.settled(&id).await;
+    completed(&run);
+    assert_eq!(world.workers.order(), ["a", "x", "a"]);
+}
+
+#[tokio::test]
+async fn a_malformed_change_of_a_job_is_sent_back_to_the_model() {
+    let update = |changes: Value| with(act("update_job", "b", ""), json!({ "changes": changes }));
+    for changes in [json!({"status": "finished"}), json!({"depends_on": 5}), json!({"depends_on": ["ghost"]})] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), code("b", &["a"])]));
+        world.model.will(update(changes.clone()));
+        world.model.will(json!([
+            {"kind": "update_job", "job_id": "b", "changes": {"prompt": "do it without a", "depends_on": []}},
+            {"kind": "remove", "job_ids": ["a"], "text": "not needed"},
+        ]));
+        world.model.will(finish());
+        world.workers.will("a", failed("boom"));
+        let run = world.run(json!({"limits": {"max_retries": 0}})).await;
+        completed(&run);
+        assert_eq!(world.workers.order(), ["a", "b"], "{changes}");
+        assert_eq!(world.workers.input("b", 1)["task"], "do it without a");
+    }
+}

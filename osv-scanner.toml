@@ -29,3 +29,52 @@ ecosystem = "PyPI"
 effectiveUntil = 2027-03-31
 vulnerability.ignore = true
 reason = "pre-existing at gate introduction: GHSA-2c2j-9gv5-cj73, GHSA-7f5h-v6xp-fcq8, GHSA-82w8-qh3p-5jfq, GHSA-86qp-5c8j-p5mr, GHSA-jp82-jpqv-5vv3, GHSA-wqp7-x3pw-xc5r, GHSA-x746-7m8f-x49c, PYSEC-2026-161, PYSEC-2026-1941, PYSEC-2026-1942, PYSEC-2026-2280, PYSEC-2026-2281, PYSEC-2026-248, PYSEC-2026-249"
+
+# Crates reported as unmaintained when the Rust workspace was added
+# (2026-12-24). None is a vulnerability and none has a fixed version. Ignored by
+# advisory id, so a real vulnerability in one of these crates still fails CI.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-31
+reason = "chrono: used for all timestamps and by the MongoDB driver; replacing it means a new date type everywhere"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0555"
+ignoreUntil = 2027-03-31
+reason = "chrono-tz: time zones of cron triggers; goes together with chrono"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+ignoreUntil = 2027-03-31
+reason = "paste: build-time macro of a transitive dependency"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0081"
+ignoreUntil = 2027-03-31
+reason = "unic-char-property: transitive through rustpython-parser, which checks generated sheet code"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0075"
+ignoreUntil = 2027-03-31
+reason = "unic-char-range: transitive through rustpython-parser, which checks generated sheet code"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0080"
+ignoreUntil = 2027-03-31
+reason = "unic-common: transitive through rustpython-parser, which checks generated sheet code"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0090"
+ignoreUntil = 2027-03-31
+reason = "unic-emoji-char: transitive through rustpython-parser, which checks generated sheet code"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0100"
+ignoreUntil = 2027-03-31
+reason = "unic-ucd-ident: transitive through rustpython-parser, which checks generated sheet code"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0098"
+ignoreUntil = 2027-03-31
+reason = "unic-ucd-version: transitive through rustpython-parser, which checks generated sheet code"

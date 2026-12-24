@@ -1,0 +1,325 @@
+//! GitHub REST calls.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use carrier_core::{json, Error, Value};
+use carrier_net::HttpClient;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use reqwest::Method;
+
+use super::tokens::{AppTokens, Permissions};
+use crate::shared::http::{context, exchange, ApiError, ApiResult};
+use crate::shared::json::{cut, items, text};
+
+const API_VERSION: &str = "2022-11-28";
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 10;
+/// Tokens are replaced this long before they expire.
+pub(super) const REFRESH_BEFORE: Duration = Duration::from_secs(300);
+
+/// A validated `owner/name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo(String);
+
+impl Repo {
+    /// Refuses anything that is not exactly an owner and a name, so a template
+    /// cannot walk the URL path.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let text = text.trim();
+        let allowed = |part: &str| {
+            !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        match text.split_once('/') {
+            Some((owner, name)) if allowed(owner) && allowed(name) && !text.contains("..") => Ok(Self(text.to_owned())),
+            _ => Err(Error::Invalid(format!("not an owner/name repository: '{}'", cut(text, 100)))),
+        }
+    }
+
+    /// `owner/name`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub(super) fn encoded(text: &str) -> String {
+    utf8_percent_encode(text, NON_ALPHANUMERIC).to_string()
+}
+
+fn paged(path: &str, page: usize) -> String {
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}per_page={PAGE}&page={page}")
+}
+
+/// One GitHub API host.
+#[derive(Clone)]
+pub(super) struct Rest {
+    pub http: HttpClient,
+    pub api_url: String,
+    pub timeout: Duration,
+}
+
+impl Rest {
+    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message`,
+    /// never the body. An empty `token` sends none.
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        what: &str,
+        body: Option<&Value>,
+    ) -> ApiResult<Value> {
+        let mut request = self
+            .http
+            .request(method, &format!("{}{path}", self.api_url))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "carrier")
+            .header("X-GitHub-Api-Version", API_VERSION);
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let reply = exchange(&self.http, request, self.timeout).await;
+        let reply = reply.map_err(|e| context(&format!("GitHub {what} failed"), e))?;
+        if reply.is_success() {
+            return Ok(reply.json());
+        }
+        let message = cut(&text(&reply.json()["message"]), 200);
+        let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
+        Err(ApiError::refused(reply.status, format!("GitHub {what} failed: HTTP {}{suffix}", reply.status)))
+    }
+}
+
+/// What carrier asks as the App itself.
+pub(super) struct AppApi<'a>(pub &'a AppTokens);
+
+impl AppApi<'_> {
+    pub async fn app(&self) -> ApiResult<Value> {
+        self.0.app_get("/app", "GET /app").await
+    }
+
+    pub async fn installations(&self) -> ApiResult<Vec<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let batch = self.0.app_get(&paged("/app/installations", page), "listing installations").await?;
+            all.extend_from_slice(items(&batch));
+            if items(&batch).len() < PAGE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn installation(&self, id: u64) -> ApiResult<Value> {
+        self.0.app_get(&format!("/app/installations/{id}"), "reading the installation").await
+    }
+
+    /// Full names of the repositories an installation covers, sorted.
+    pub async fn repositories(&self, id: u64) -> ApiResult<Vec<String>> {
+        let token = self.0.token(id, &[], &Permissions::new()).await?;
+        let what = "listing the installation's repositories";
+        let mut names = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = paged("/installation/repositories", page);
+            let answer = self.0.rest().call(Method::GET, &path, &token, what, None).await?;
+            let batch = items(&answer["repositories"]);
+            names.extend(batch.iter().map(|r| text(&r["full_name"])).filter(|n| !n.is_empty()));
+            if batch.len() < PAGE {
+                break;
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+}
+
+/// A new pull request.
+#[derive(Debug, Clone, Default)]
+pub struct NewPull {
+    /// Title.
+    pub title: String,
+    /// Branch with the changes.
+    pub head: String,
+    /// Branch to merge into.
+    pub base: String,
+    /// Description.
+    pub body: String,
+    /// Not ready for review yet.
+    pub draft: bool,
+}
+
+/// Actions in one installation, with its own short-lived token. A refused
+/// token is replaced once.
+#[derive(Clone)]
+pub struct Installation {
+    pub(super) tokens: Arc<AppTokens>,
+    pub(super) id: u64,
+}
+
+impl Installation {
+    async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
+        let none = Permissions::new();
+        let token = self.tokens.token(self.id, &[], &none).await?;
+        let first = self.tokens.rest().call(method.clone(), path, &token, what, body.as_ref()).await;
+        match first {
+            Err(error) if error.is(401) => {
+                self.tokens.invalidate(self.id, &[], &none).await;
+                let token = self.tokens.token(self.id, &[], &none).await?;
+                self.tokens.rest().call(method, path, &token, what, body.as_ref()).await
+            }
+            other => other,
+        }
+    }
+
+    async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
+        self.call(Method::GET, path, what, None).await
+    }
+
+    /// A pull request.
+    pub async fn pull(&self, repo: &Repo, number: u64) -> ApiResult<Value> {
+        self.get(&format!("/repos/{}/pulls/{number}", repo.0), "reading the pull request").await
+    }
+
+    /// A commit.
+    pub async fn commit(&self, repo: &Repo, sha: &str) -> ApiResult<Value> {
+        self.get(&format!("/repos/{}/commits/{}", repo.0, encoded(sha)), "reading the commit").await
+    }
+
+    /// The latest check runs of a commit.
+    pub async fn check_runs(&self, repo: &Repo, sha: &str) -> ApiResult<Vec<Value>> {
+        let path = format!("/repos/{}/commits/{}/check-runs?filter=latest", repo.0, encoded(sha));
+        let mut runs = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let answer = self.get(&paged(&path, page), "listing check runs").await?;
+            let batch = items(&answer["check_runs"]);
+            runs.extend_from_slice(batch);
+            if batch.len() < PAGE {
+                break;
+            }
+        }
+        Ok(runs)
+    }
+
+    /// One page of a commit's combined status.
+    pub async fn status(&self, repo: &Repo, sha: &str, page: usize) -> ApiResult<Value> {
+        let path = format!("/repos/{}/commits/{}/status", repo.0, encoded(sha));
+        self.get(&paged(&path, page), "reading the commit status").await
+    }
+
+    /// Merge at exactly `sha`: GitHub refuses if the head moved since.
+    pub async fn merge(&self, repo: &Repo, number: u64, sha: &str, method: &str) -> ApiResult<Value> {
+        let body = json!({"sha": sha, "merge_method": method});
+        let path = format!("/repos/{}/pulls/{number}/merge", repo.0);
+        self.call(Method::PUT, &path, "merging the pull request", Some(body)).await
+    }
+
+    /// An issue; a pull request is one too.
+    pub async fn issue(&self, repo: &Repo, number: u64) -> ApiResult<Value> {
+        self.get(&format!("/repos/{}/issues/{number}", repo.0), "reading the issue").await
+    }
+
+    /// Comment on an issue or pull request.
+    pub async fn comment(&self, repo: &Repo, number: u64, body: &str) -> ApiResult<Value> {
+        let path = format!("/repos/{}/issues/{number}/comments", repo.0);
+        self.call(Method::POST, &path, "commenting", Some(json!({"body": body}))).await
+    }
+
+    /// Add labels; the issue's labels afterwards.
+    pub async fn add_labels(&self, repo: &Repo, number: u64, labels: &[String]) -> ApiResult<Value> {
+        let path = format!("/repos/{}/issues/{number}/labels", repo.0);
+        self.call(Method::POST, &path, "adding labels", Some(json!({"labels": labels}))).await
+    }
+
+    /// Remove a label; `false` when it was not there.
+    pub async fn remove_label(&self, repo: &Repo, number: u64, label: &str) -> ApiResult<bool> {
+        let path = format!("/repos/{}/issues/{number}/labels/{}", repo.0, encoded(label));
+        match self.call(Method::DELETE, &path, "removing a label", None).await {
+            Ok(_) => Ok(true),
+            Err(error) if error.is(404) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open pull requests.
+    pub async fn open_pulls(&self, repo: &Repo) -> ApiResult<Vec<Value>> {
+        let path = format!("/repos/{}/pulls?state=open", repo.0);
+        let mut pulls = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let batch = self.get(&paged(&path, page), "listing pull requests").await?;
+            pulls.extend_from_slice(items(&batch));
+            if items(&batch).len() < PAGE {
+                break;
+            }
+        }
+        Ok(pulls)
+    }
+
+    /// The commit a branch points to.
+    pub async fn branch_sha(&self, repo: &Repo, branch: &str) -> ApiResult<String> {
+        let branch: Vec<_> = branch.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/ref/heads/{}", repo.0, branch.join("/"));
+        Ok(text(&self.get(&path, "reading the branch").await?["object"]["sha"]))
+    }
+
+    /// Create a branch at `sha`.
+    pub async fn create_branch(&self, repo: &Repo, branch: &str, sha: &str) -> ApiResult<Value> {
+        let body = json!({"ref": format!("refs/heads/{branch}"), "sha": sha});
+        self.call(Method::POST, &format!("/repos/{}/git/refs", repo.0), "creating the branch", Some(body)).await
+    }
+
+    /// Open a pull request.
+    pub async fn create_pull(&self, repo: &Repo, pull: &NewPull) -> ApiResult<Value> {
+        let body = json!({
+            "title": pull.title, "head": pull.head, "base": pull.base, "body": pull.body, "draft": pull.draft,
+        });
+        self.call(Method::POST, &format!("/repos/{}/pulls", repo.0), "creating the pull request", Some(body)).await
+    }
+}
+
+/// Exchange the one-time code of the manifest flow for the new App's
+/// credentials. The code is the only authentication. Nothing of the answer may
+/// be logged.
+pub(super) async fn convert_manifest(rest: &Rest, code: &str) -> ApiResult<Value> {
+    let code = code.trim();
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    if code.is_empty() || code.len() > 200 || !code.chars().all(valid) {
+        return Err(Error::BadRequest("not a GitHub manifest code".into()).into());
+    }
+    let path = format!("/app-manifests/{code}/conversions");
+    rest.call(Method::POST, &path, "", "converting the App manifest code", None).await
+}
+
+/// Whether the user who just installed the App can see the installation. The
+/// user token is used for this one check and dropped.
+pub(super) async fn user_sees_installation(
+    rest: &Rest,
+    web_url: &str,
+    (client_id, client_secret): (&str, &str),
+    code: &str,
+    installation: u64,
+) -> Result<bool, Error> {
+    let form = [("client_id", client_id), ("client_secret", client_secret), ("code", code)];
+    let request = rest.http.request(Method::POST, &format!("{web_url}/login/oauth/access_token"));
+    let request = request.header("Accept", "application/json").form(&form);
+    let reply = exchange(&rest.http, request, rest.timeout).await?;
+    let token = text(&reply.json()["access_token"]);
+    if !reply.is_success() || token.is_empty() {
+        return Ok(false);
+    }
+    for page in 1..=MAX_PAGES {
+        let path = paged("/user/installations", page);
+        let listed = rest.call(Method::GET, &path, &token, "listing the user's installations", None).await;
+        let Ok(listed) = listed else { return Ok(false) };
+        let batch = items(&listed["installations"]);
+        if batch.iter().any(|i| i["id"].as_u64() == Some(installation)) {
+            return Ok(true);
+        }
+        if batch.len() < PAGE {
+            break;
+        }
+    }
+    Ok(false)
+}
