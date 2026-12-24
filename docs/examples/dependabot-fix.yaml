@@ -71,10 +71,14 @@ steps:
     type: switch
     routes:
       - {when: "not ready['result']['mergeable'] and sync['result']['status'] == 'conflict'", next: tell_branch}
-      - {when: "not ready['result']['mergeable']", next: tell_unmergeable}
+      # GitHub had not worked it out in time, or the base branch just moved.
+      - {when: "not ready['result']['mergeable']", next: sync_first}
       - {when: "ready['result']['checks']['only_base_failures']", next: tell_base}
       - {when: "ready['result']['checks']['state'] == 'red'", next: repair}
       - {when: "ready['result']['checks']['state'] in ['green', 'none']", next: validate}
+      # Slow checks are no question for a person. `max_loops` ends the waiting,
+      # which fails the run, and carrier starts failed runs again.
+      - {when: "ready['result']['checks']['state'] == 'pending'", next: sync_first}
       - {next: tell_unmergeable}
 
   - id: validate
@@ -254,6 +258,8 @@ steps:
       - {when: "ready['result']['state'] == 'behind'", next: sync_first}
       - {when: "ready['result']['checks']['state'] in ['green', 'none']", next: release}
       - {when: "ready['result']['checks']['only_base_failures']", next: tell_base}
+      # Still running, or red after QA passed: the coder's turn, not a person's.
+      - {when: "ready['result']['checks']['state'] in ['pending', 'red']", next: sync_first}
       - {next: tell_unmergeable}
 
   # A merge rule refuses pull requests that are still claimed.

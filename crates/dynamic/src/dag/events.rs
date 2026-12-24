@@ -153,10 +153,11 @@ impl Dag<'_> {
         let summary = outcome.text("summary").unwrap_or_default();
         self.record.log("attempt_finished", Some(job_id), clip(&summary, 300));
         let Some(category) = self.record.job(job_id).map(|j| j.category) else { return };
-        if category == JobCategory::Execution
-            && (self.proposes_change(job_id, outcome) || self.pushed_nothing_new(job_id, n, outcome))
-        {
-            return;
+        if category == JobCategory::Execution {
+            if self.proposes_change(job_id, outcome) || self.finds_the_repository_broken(job_id, outcome) {
+                return;
+            }
+            self.note_commit(job_id, n, outcome);
         }
         if !outcome.unread.is_empty() {
             // The messages are in its notes already.

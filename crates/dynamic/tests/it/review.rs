@@ -66,12 +66,10 @@ async fn a_crashed_validator_is_only_retried() {
 async fn reviews_that_lead_nowhere_are_escalated() {
     let rejects = || finished(json!({"verdict": "fail", "feedback": "still wrong"}));
     let pushed = |sha| finished(json!({"summary": "v", "head_sha": sha}));
-    let nothing = finished(json!({"summary": "v"}));
     // Outcomes of the code job, what it depends on, and what is said.
     let cases = [
         ("rounds", vec![], vec!["a"], "a"),
-        ("same commit", vec![pushed("abc123"), pushed("abc123")], vec!["a"], "abc123"),
-        ("no commit", vec![pushed("abc123"), nothing], vec!["a"], "head_sha"),
+        ("same commit", vec![pushed("abc123"), pushed("abc123")], vec!["a"], "still wrong"),
         ("nobody to send it to", vec![], vec![], "no execution targets"),
     ];
     for (case, outcomes, after, expected) in cases {
@@ -93,6 +91,28 @@ async fn reviews_that_lead_nowhere_are_escalated() {
                 assert!(world.model.prompt(1).contains(expected), "{case}");
             }
         }
+    }
+}
+
+/// The validator may have been wrong, or a check that failed passes now: no
+/// reason to call a person.
+#[tokio::test]
+async fn without_a_new_commit_the_validator_decides_again() {
+    let first = json!({"summary": "done", "head_sha": "abc123"});
+    for sha in [json!("abc123"), Value::Null] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(first.clone()));
+        world.workers.will("a", finished(json!({"summary": "the test was flaky", "head_sha": sha})));
+        world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "a test fails"})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({"automation": "bypass"})).await;
+        completed(&run);
+        assert_eq!(world.workers.order(), ["a", "test", "a", "test"], "{sha}");
+        assert!(!record(&run).needs_human && result(&run)["approved"] == true, "{sha}: {:?}", result(&run));
+        let notes = world.workers.input("test", 2)["notes"].to_string();
+        assert!(notes.contains("the test was flaky") && notes.contains("decide again"), "{notes}");
     }
 }
 
