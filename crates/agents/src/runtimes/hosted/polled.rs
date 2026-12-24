@@ -2,13 +2,24 @@
 //! Between two looks nothing is held here but the task's record.
 
 use carrier_core::ports::{AgentOutput, Launched, Usage};
-use carrier_core::{json, Object, Result};
+use carrier_core::{json, live, Object, Result, Value};
 
 use super::HostedRuntime;
 use crate::concurrency::Slot;
 use crate::model::{edit, AgentTaskRecord, TaskStatus};
 use crate::runtimes::http::{final_output, AgentState};
 use crate::runtimes::{Assignment, Desk, Place, Server};
+use crate::tokens::Tokens;
+
+/// The final output, if there is one. What it says about tokens is shown at
+/// once, so that it is known even when the attempt counts as failed.
+async fn delivered(job: &Assignment, outputs: &[Value]) -> Option<Object> {
+    let output = final_output(outputs)?;
+    if let Some(used) = Tokens::of_output(&output) {
+        job.notes.show(live::LIVE_TOKEN_USAGE, true, used.plain()).await;
+    }
+    Some(output)
+}
 
 impl HostedRuntime {
     /// Do what can be done for the task now. `whole`: `job` has everything an
@@ -38,7 +49,7 @@ impl HostedRuntime {
     async fn next(&self, job: &Assignment, slot: &mut Slot, whole: bool) -> Result<Option<Launched>> {
         let record = self.desk.record(job).await?;
         // It may push its output, even while nobody looks.
-        match (record.status, final_output(&record.outputs)) {
+        match (record.status, delivered(job, &record.outputs).await) {
             (TaskStatus::Finished, output) => return self.finish(job, output.unwrap_or_default()).await.map(Some),
             (TaskStatus::Failed, Some(output)) => {
                 let error = output.get("error").map(carrier_expr::python_str).unwrap_or_default();
@@ -174,14 +185,14 @@ impl HostedRuntime {
         }
         match poll.status {
             AgentState::Finished => {
-                let output = final_output(&self.desk.record(job).await?.outputs);
+                let output = delivered(job, &self.desk.record(job).await?.outputs).await;
                 if output.is_none() {
                     tracing::warn!(task = record.id, "an agent finished without a final output");
                 }
                 self.finish(job, output.unwrap_or_default()).await.map(Some)
             }
             AgentState::Failed => {
-                let output = final_output(&self.desk.record(job).await?.outputs).unwrap_or_default();
+                let output = delivered(job, &self.desk.record(job).await?.outputs).await.unwrap_or_default();
                 Err(job.error(match output.get("error").map(carrier_expr::python_str) {
                     Some(error) if !error.is_empty() => format!("Agent error: {error}"),
                     _ => "agent reported failure".into(),

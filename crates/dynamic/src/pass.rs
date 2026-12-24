@@ -1,7 +1,10 @@
 //! One look at the plan: take in what happened, ask the meta-agent where rules
 //! do not suffice, and start what can start.
 
+use std::time::Duration;
+
 use carrier_agents::limits::{LimitPolicy, UsageLimit};
+use carrier_agents::tokens::Tokens;
 use carrier_core::interrupt::Decision as Verdict;
 use carrier_core::model::RunPause;
 use carrier_core::ports::Usage;
@@ -11,6 +14,7 @@ use chrono::{TimeDelta, Utc};
 
 use crate::config::JobSpec;
 use crate::dag::{kind_of, situations_of, Dag};
+use crate::ledger::Ledger;
 use crate::meta::{ActionKind, MetaAction, MetaAgent, MetaDecision, MetaError, MetaView};
 use crate::outcome::JobEvent;
 use crate::quota::{Entry, StepQuota};
@@ -44,11 +48,27 @@ pub(crate) struct Pass<'p, 'a> {
     pub meta_key: &'p str,
     pub quota: &'p mut StepQuota,
     pub limits: &'p LimitPolicy,
+    pub ledger: &'p Ledger,
+    /// See [`crate::Pace::retry`].
+    pub retry: Duration,
+}
+
+/// Why the token budget is looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// Something was used: may what runs go on?
+    Used,
+    /// May something start that uses more?
+    MayStart,
 }
 
 /// Rounds of deciding in one pass, so that a meta-agent that adds nothing to
 /// do cannot spin.
 const ROUNDS: usize = 4;
+
+/// How often the meta-agent is asked again later for a decision it gave no
+/// usable answer for.
+const META_RETRIES: u32 = 3;
 
 impl Pass<'_, '_> {
     /// An error leaves the record as far as the pass got; the situations it
@@ -60,8 +80,11 @@ impl Pass<'_, '_> {
         for event in events {
             self.dag.ingest(event);
         }
+        self.over_budget(Asking::Used).await?;
         let mut parked = match resolution {
-            Some(resolution) if !self.dag.failed() => self.resolve(resolution).await?,
+            Some(resolution) if !self.dag.failed() && !self.dag.record.budget_exceeded => {
+                self.resolve(resolution).await?
+            }
             _ => None,
         };
         let record = &self.dag.record;
@@ -69,6 +92,7 @@ impl Pass<'_, '_> {
             && record.jobs.is_empty()
             && record.situations.is_empty()
             && !self.dag.has_open_decision()
+            && !record.finished
         {
             match self.dag.scope.config.plan {
                 Some(_) => self.dag.start_authored(),
@@ -77,6 +101,11 @@ impl Pass<'_, '_> {
         }
         for round in 0..=ROUNDS {
             if parked.is_some() || self.dag.failed() || self.dag.has_open_decision() {
+                break;
+            }
+            if !self.dag.record.situations.is_empty() && self.dag.record.meta_rests() {
+                // What the meta-agent is not needed for goes on.
+                self.launch_ready().await?;
                 break;
             }
             if !self.dag.record.situations.is_empty() {
@@ -117,6 +146,11 @@ impl Pass<'_, '_> {
         if let Some(pause) = parked {
             return Next::Park(pause);
         }
+        if !dag.record.situations.is_empty() && dag.record.meta_rests() {
+            // It is asked again when its time comes.
+            dag.record.status = DynamicStatus::Running;
+            return Next::Watch;
+        }
         if !dag.record.situations.is_empty() {
             let open: Vec<&str> = dag.record.situations.iter().map(|s| s.kind.name()).collect();
             let problem = format!("the meta-agent did not settle: {}", open.join(", "));
@@ -132,9 +166,29 @@ impl Pass<'_, '_> {
         Next::Over
     }
 
+    /// Whether the token budget is used up, which ends the step.
+    async fn over_budget(&mut self, asking: Asking) -> Result<bool> {
+        let scope = self.dag.scope;
+        let Some(budget) = scope.config.limits.token_budget.filter(|_| !self.dag.record.finished) else {
+            return Ok(false);
+        };
+        // Read anew each time: other runs may work on the same pull request.
+        let used = self.ledger.used(&scope.account.subject).await?;
+        let total = used.tokens.total();
+        let over = total > budget || (asking == Asking::MayStart && total == budget);
+        if over {
+            self.dag.out_of_tokens(&used, budget);
+        }
+        Ok(over)
+    }
+
     async fn launch_ready(&mut self) -> Result<()> {
         self.dag.forget_passed_limits();
-        for id in self.dag.ready() {
+        let ready = self.dag.ready();
+        if ready.is_empty() || self.over_budget(Asking::MayStart).await? {
+            return Ok(());
+        }
+        for id in ready {
             if self.dag.is_limited(&id) || !self.dag.has_room(&id) {
                 continue;
             }
@@ -171,6 +225,11 @@ impl Pass<'_, '_> {
         if let Some(detail) = rejection {
             self.dag.situation(SituationKind::Rejected, None, detail);
         }
+        if self.dag.record.meta_rests() || self.over_budget(Asking::MayStart).await? {
+            return Ok(None);
+        }
+        // Asked now, so nothing is left to wait for.
+        self.dag.record.meta_retry_at = None;
         match self.quota.admit(self.meta_key).await? {
             Entry::Open => {}
             Entry::Queued(pause) => return Ok(Some(pause)),
@@ -193,16 +252,18 @@ impl Pass<'_, '_> {
             self.meta.decide(view, &|decision| dag.check(decision, &situations), &mut usage).await
         };
         self.dag.record.spend(&usage);
+        self.ledger.decided(&self.dag.scope.account, Tokens::of_call(&usage)).await?;
         let decision = match decided {
             Ok(decision) => decision,
             Err(MetaError::Unreachable(error)) => return self.unreachable(error).await,
             Err(MetaError::Invalid(problem)) => {
                 self.quota.done(self.meta_key, true).await?;
-                self.undecided(&problem, &situations);
+                self.undecided(&problem);
                 return Ok(None);
             }
         };
         self.quota.done(self.meta_key, true).await?;
+        self.dag.record.meta_answered();
         self.dag.record.situations.clear();
         self.settle(&decision, &situations);
         Ok(None)
@@ -212,6 +273,10 @@ impl Pass<'_, '_> {
         let Some(limit) = UsageLimit::of_error(&error, None, Utc::now(), self.limits) else {
             // Says nothing about the quota.
             self.quota.done(self.meta_key, false).await?;
+            if matches!(error, Error::Unavailable(_)) {
+                self.undecided(&error.to_string());
+                return Ok(None);
+            }
             return Err(error);
         };
         match self.quota.hit(self.meta_key, &limit).await? {
@@ -228,17 +293,24 @@ impl Pass<'_, '_> {
         }
     }
 
-    /// No decision that can be applied. In bypass that must not discard the
-    /// finished work.
-    fn undecided(&mut self, problem: &str, situations: &[Situation]) {
-        if !self.dag.scope.config.bypass() {
-            return self.dag.fail(problem);
+    /// No decision that can be applied. No person can help with that, so the
+    /// meta-agent is asked again later; the situations stay open, on the
+    /// record, until then.
+    fn undecided(&mut self, problem: &str) {
+        let record = &mut self.dag.record;
+        record.log("meta_repair_failed", None, problem);
+        let failures = record.meta_failures + 1;
+        if failures > META_RETRIES {
+            record.meta_answered();
+            return self
+                .dag
+                .fail(format!("the meta-agent gave no usable decision {failures} times in a row: {problem}"));
         }
-        self.dag.record.log("meta_repair_failed", None, problem);
-        let kinds = crate::checks::list(situations.iter().map(|s| s.kind.name()));
-        self.dag.needs_human(&format!(
-            "The meta-agent could not produce a valid decision after repair.\nError: {problem}\nSituations: {kinds}"
-        ));
+        record.meta_failures = failures;
+        let wait = self.retry * 4_u32.pow(failures - 1);
+        record.meta_retry_at = Some(Utc::now() + wait);
+        let detail = format!("asking the meta-agent again in {}s (retry {failures} of {META_RETRIES})", wait.as_secs());
+        record.log("meta_retry", None, &detail);
     }
 
     /// Apply a valid decision, or keep it until a person approved it.

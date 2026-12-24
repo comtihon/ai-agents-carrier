@@ -151,6 +151,22 @@ async fn an_attempt_goes_on_from_where_the_limit_stopped_it() {
 }
 
 #[tokio::test]
+async fn a_limit_stops_every_run_on_the_same_runtime() {
+    let world = World::new().await;
+    world.workers.will("a", limited("coder"));
+    let first = world.run(json!({"plan": [code("a", &[])], "limits": {"max_retries": 0}})).await;
+    parked(&first, "agent:coder");
+    // The next run does not even try there, while other runtimes work.
+    let second = world.run(json!({"plan": [code("b", &[]), check("other", &[])]})).await;
+    parked(&second, "agent:coder");
+    assert_eq!(world.workers.order(), ["a", "other"]);
+    assert!(world.releases().resume_now("agent:coder").await.unwrap());
+    completed(&world.settled(&first.id).await);
+    completed(&world.settled(&second.id).await);
+    assert_eq!((world.workers.ran("a"), world.workers.ran("b"), world.model.asked()), (2, 1, 0));
+}
+
+#[tokio::test]
 async fn a_job_waits_behind_the_runs_queued_for_its_runtime() {
     let world = World::new().await;
     let limit = limited("coder").spent.unwrap().limit;

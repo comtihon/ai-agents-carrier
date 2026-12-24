@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use carrier_agents::tokens::Tokens;
 use carrier_core::live::{PENDING_ANSWER, PENDING_QUESTION, QUOTA_CHECKPOINT};
 use carrier_core::model::{Run, RunKind, RunStatus, StepStatus};
 use carrier_core::ports::RunStore;
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dag::Letter;
 use crate::job::{JobAgent, JobTask};
+use crate::ledger::{live, Ledger};
 use crate::outcome::{JobEvent, JobOutcome, News, OutcomeStatus};
 use crate::record::{AttemptReason, AttemptStatus, Job};
 use crate::text::clip;
@@ -37,11 +39,19 @@ pub struct Pace {
     /// Between two looks of a step at its plan while jobs run. Each look
     /// commits the run, so do not make it too short.
     pub step: Duration,
+    /// Before the meta-agent is asked again after it gave no usable answer;
+    /// longer after every further one.
+    pub retry: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { look: Duration::from_secs(2), lease: Duration::from_secs(60), step: Duration::from_secs(3) }
+        Self {
+            look: Duration::from_secs(2),
+            lease: Duration::from_secs(60),
+            step: Duration::from_secs(3),
+            retry: Duration::from_secs(30),
+        }
     }
 }
 
@@ -115,6 +125,7 @@ type StepKey = (String, String);
 
 pub(crate) struct Crew {
     pub runs: Arc<dyn RunStore>,
+    pub ledger: Ledger,
     pub agent: Arc<dyn JobAgent>,
     /// This process, as the holder of leases.
     pub instance: String,
@@ -123,8 +134,14 @@ pub(crate) struct Crew {
 }
 
 impl Crew {
-    pub fn new(runs: Arc<dyn RunStore>, agent: Arc<dyn JobAgent>, instance: String, pace: Pace) -> Self {
-        Self { runs, agent, instance, pace, rooms: Mutex::default() }
+    pub fn new(
+        runs: Arc<dyn RunStore>,
+        ledger: Ledger,
+        agent: Arc<dyn JobAgent>,
+        instance: String,
+        pace: Pace,
+    ) -> Self {
+        Self { runs, ledger, agent, instance, pace, rooms: Mutex::default() }
     }
 
     /// The room of a step this process looks after already.
@@ -313,7 +330,7 @@ impl Crew {
     async fn settled(&self, task: &JobTask, run: &Run) -> Result<Option<News>> {
         if let Some(outcome) = stored_outcome(run) {
             if run.status == RunStatus::Running {
-                self.close(task, &outcome).await?;
+                self.close(task, &outcome, &run.state).await?;
             }
             return Ok(Some(News::Ended(Box::new(outcome))));
         }
@@ -338,6 +355,8 @@ impl Crew {
         epoch: u64,
         asked: &mut Option<Value>,
     ) -> Result<Option<News>> {
+        self.ledger.started(&task.account, &task.run_id, &task.job_id).await?;
+        let mut used = Tokens::default();
         let cancel = CancellationToken::new();
         // Dropping it leaves the agent running, for whoever is next.
         let work = self.agent.work(task, &cancel);
@@ -353,6 +372,9 @@ impl Crew {
             match self.runs.get(&task.run_id).await {
                 Ok(Some(run)) if run.status == RunStatus::Running => {
                     report_question(room, task, &run, asked);
+                    if let Err(error) = self.count(room, task, &run, &mut used).await {
+                        tracing::warn!(run = task.run_id, %error, "could not count the tokens of a working agent");
+                    }
                 }
                 // Somebody ended the job run: what its agent says now is not
                 // the attempt's result any more.
@@ -374,19 +396,32 @@ impl Crew {
         if outcome.status == OutcomeStatus::Finished {
             outcome.unread = self.agent.unread(&task.run_id);
         }
-        match self.runs.get(&task.run_id).await? {
-            Some(run) if run.status == RunStatus::Running && run.epoch == epoch => {}
+        let run = match self.runs.get(&task.run_id).await? {
+            Some(run) if run.status == RunStatus::Running && run.epoch == epoch => run,
             Some(run) if run.status == RunStatus::Running => return Ok(None),
             _ => return Ok(Some(News::Lost)),
-        }
-        self.close(task, &outcome).await?;
+        };
+        self.close(task, &outcome, &run.state).await?;
         Ok(Some(News::Ended(Box::new(outcome))))
     }
 
-    /// Write the outcome, then end the job run. In that order: an outcome
-    /// without an end is found by the next look, an end without one is lost.
-    async fn close(&self, task: &JobTask, outcome: &JobOutcome) -> Result<()> {
+    /// Count what the working agent used since the last look.
+    async fn count(&self, room: &Room, task: &JobTask, run: &Run, before: &mut Tokens) -> Result<()> {
+        let Some(now) = live(&task.job_id, &run.state).filter(|now| now.total() > before.total()) else {
+            return Ok(());
+        };
+        self.ledger.working(&task.account, &task.run_id, &task.job_id, now).await?;
+        *before = now;
+        room.push(JobEvent { job_id: task.job_id.clone(), attempt: task.attempt, news: News::Used });
+        Ok(())
+    }
+
+    /// Write what was used, the outcome, then end the job run. In that order:
+    /// who sees the outcome finds its tokens counted; an outcome without an
+    /// end is found by the next look, an end without one is lost.
+    async fn close(&self, task: &JobTask, outcome: &JobOutcome, state: &Object) -> Result<()> {
         let job = &task.job_id;
+        self.ledger.ended(&task.account, &task.run_id, job, outcome, state).await?;
         let step = match outcome.status {
             OutcomeStatus::Finished => StepStatus::Finished,
             OutcomeStatus::Failed => StepStatus::Failed,

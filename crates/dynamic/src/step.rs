@@ -18,6 +18,7 @@ use carrier_graph::Node;
 use crate::config::{read, DynamicConfig};
 use crate::crew::{Crew, Pace};
 use crate::job::JobAgent;
+use crate::ledger::{Ledger, TokenEntry};
 use crate::node::DynamicNode;
 
 /// The LLM that plans, where a step does not name its own.
@@ -33,6 +34,8 @@ pub struct Planner {
 #[derive(Clone)]
 pub struct DynamicDeps {
     pub runs: Arc<dyn RunStore>,
+    /// The tokens used, by pull request or run.
+    pub tokens: Arc<dyn Repository<TokenEntry>>,
     /// Unfiltered: who may use an agent is decided when a workflow is saved.
     pub agents: Arc<dyn Repository<AgentDefinition>>,
     pub runners: Arc<dyn Repository<Runner>>,
@@ -70,7 +73,8 @@ struct Surroundings {
 impl Dynamic {
     pub fn new(deps: DynamicDeps) -> Self {
         let (runs, workers) = (Arc::clone(&deps.runs), Arc::clone(&deps.workers));
-        let crew = Arc::new(Crew::new(runs, workers, deps.instance.clone(), deps.pace));
+        let crew =
+            Arc::new(Crew::new(runs, Ledger::new(Arc::clone(&deps.tokens)), workers, deps.instance.clone(), deps.pace));
         Self { deps, crew }
     }
 

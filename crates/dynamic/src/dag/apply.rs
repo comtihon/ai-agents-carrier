@@ -10,7 +10,8 @@ use crate::record::{
     AttemptReason, CreatedBy, Decision, DecisionKind, DynamicStatus, Job, JobStatus, Situation, SituationKind,
 };
 
-const UPDATABLE: [&str; 6] = ["prompt", "title", "agent_id", "depends_on", "owns", "datasources"];
+/// Fields of a job that `update_job` may change.
+pub(crate) const UPDATABLE: [&str; 6] = ["prompt", "title", "agent_id", "depends_on", "owns", "datasources"];
 
 /// What a person would be asked to approve; `None` for answers and messages.
 pub(crate) fn kind_of(decision: &MetaDecision, situations: &[Situation], jobs: &[Job]) -> Option<DecisionKind> {

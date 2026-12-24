@@ -11,7 +11,7 @@ use crate::text::clip;
 const MAX_NOTES: usize = 50;
 
 /// A time that may lack its zone, which then is UTC.
-fn moment<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+pub(super) fn moment<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
     Option::<String>::deserialize(d)?.map(|text| read_moment(&text).map_err(serde::de::Error::custom)).transpose()
 }
 

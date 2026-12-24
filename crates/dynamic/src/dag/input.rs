@@ -11,7 +11,7 @@ use crate::text::bounded;
 pub(crate) fn output_fields(category: JobCategory) -> &'static [&'static str] {
     match category {
         JobCategory::Planning => &["summary", "plan", "delegate"],
-        JobCategory::Execution => &["summary", "branch", "head_sha", "artifacts", "delegate"],
+        JobCategory::Execution => &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change"],
         JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
         JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
     }
@@ -41,7 +41,10 @@ fn instructions(category: JobCategory) -> &'static str {
              pushed code, and `artifacts` (paths/URLs of files you produced). If you are blocked on missing \
              information, return `delegate` with a precise request. Do not use `delegate` to ask for a review or \
              test of finished work: the jobs that depend on yours (validation included) start on their own once \
-             you finish."
+             you finish. If no commit of yours can solve the problem (the failing check fails on the base branch, \
+             too, or because of something outside this change), do not push: return `outside_change` with the \
+             reason and what you saw that proves it. That ends the workflow, so never use it for work that is \
+             merely hard."
         }
         JobCategory::Validation => {
             "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the \
@@ -59,7 +62,8 @@ fn instructions(category: JobCategory) -> &'static str {
 
 const REWORK: &str = "\n\nYou are reworking a previous submission. Continue from the branch's current state, address \
     the findings in your feedback, push your changes, and report the new commit SHA as `head_sha` in your output \
-    (required: a rework without a new `head_sha` is escalated to a human).";
+    (required: a rework without a new `head_sha` is escalated to a human). Only when no commit of yours can help, \
+    return `outside_change` with the reason instead.";
 
 impl Dag<'_> {
     /// The input of `attempt`, which is not part of the record yet.

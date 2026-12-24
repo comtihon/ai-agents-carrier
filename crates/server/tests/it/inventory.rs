@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::model::Permission;
-use carrier_core::Value;
+use carrier_core::{json, Value};
 use carrier_server::app::Foundation;
 use carrier_server::http::{shape, RouteAuth};
 
@@ -98,4 +98,29 @@ async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
     assert_eq!(jobs.len(), 13);
+}
+
+/// The compiler's tests use stand-ins for the types of other crates; these
+/// are the real ones.
+#[tokio::test]
+async fn the_types_that_choose_a_way_may_have_several_routes() {
+    let services = whole().await.app.services.clone();
+    for kind in ["switch", "langgraph-agent", "claude-agent", "human_approval", "dynamic"] {
+        let workflow = json!({ "id": kind, "name": kind, "steps": [
+            { "id": "start", "type": "http", "next": "choose" },
+            { "id": "choose", "type": kind, "agent_id": "a", "user_template": "x", "agents": ["a"], "goal": "x",
+              "routes": [
+                { "when": "str(verdict).strip().upper().startswith('PASS')", "next": "good" },
+                { "when": "pr_url", "next": "good" },
+                { "next": "bad" },
+            ] },
+            { "id": "good", "type": "python", "code": "pass" },
+            { "id": "bad", "type": "python", "code": "pass" },
+        ] });
+        services.stored_workflows.put(&serde_json::from_value(workflow).unwrap()).await.unwrap();
+    }
+    let problems = services.definitions.check_stored(&*services.stored_workflows).await.unwrap();
+    let ours: Vec<_> = problems.iter().map(|p| (&p.workflow_id, &p.message)).collect();
+    assert!(ours.iter().all(|(_, message)| !message.contains("more than 1 route")), "{ours:?}");
+    assert!(!ours.iter().any(|(id, _)| id.ends_with("-agent")), "{ours:?}");
 }

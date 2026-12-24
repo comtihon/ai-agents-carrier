@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use carrier_core::interrupt::{Resume, Waiting};
 use carrier_core::model::{RunPause, WorkflowDefinition};
 use carrier_core::ports::{Notifier, Suspension};
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo};
+use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,10 @@ impl StepType for AgentStep {
 
     fn aliases(&self) -> &'static [&'static str] {
         &["claude-agent"]
+    }
+
+    fn traits(&self) -> Traits {
+        Traits { multi_route: true, ..Traits::default() }
     }
 
     fn implicit_reads(&self, step: &Step, _: &WorkflowDefinition) -> Option<Vec<String>> {

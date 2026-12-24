@@ -7,6 +7,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::text::shorten;
 
+// Agents told to return every field write these when they have nothing to say.
+const NOTHING: [&str; 11] = ["", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"];
+
+fn says_nothing(text: &str) -> bool {
+    NOTHING.contains(&text.trim().to_lowercase().trim_matches('.'))
+}
+
+/// A field of an agent's output as text, if there is something in it.
+pub(crate) fn text_of(output: Option<&Object>, field: &str) -> Option<String> {
+    let value = output?.get(field).filter(|v| truthy(v))?;
+    Some(python_str(value).trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Pass,
+    Fail,
+    /// Neither word.
+    Unclear,
+    None,
+}
+
+/// What a validator decided.
+pub(crate) fn verdict_of(output: Option<&Object>) -> Verdict {
+    let verdict = output.and_then(|o| o.get("verdict")).filter(|v| !v.is_null()).map(python_str);
+    let verdict = verdict.map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty());
+    match verdict.as_deref() {
+        None => Verdict::None,
+        Some("fail" | "failed" | "reject" | "rejected" | "no") => Verdict::Fail,
+        Some("pass" | "passed" | "approve" | "approved" | "accept" | "accepted" | "ok" | "yes" | "true") => {
+            Verdict::Pass
+        }
+        Some(_) => Verdict::Unclear,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeStatus {
@@ -55,14 +91,18 @@ impl JobOutcome {
     }
 
     pub(crate) fn text(&self, field: &str) -> Option<String> {
-        let value = self.output.as_ref()?.get(field).filter(|v| truthy(v))?;
-        Some(python_str(value).trim().to_owned()).filter(|t| !t.is_empty())
+        text_of(self.output.as_ref(), field)
     }
 
     /// A validator's `verdict` turns the work down.
     pub(crate) fn turned_down(&self) -> bool {
-        let verdict = self.output.as_ref().and_then(|o| o.get("verdict")).map(python_str).unwrap_or_default();
-        matches!(verdict.trim().to_lowercase().as_str(), "fail" | "failed" | "reject" | "rejected" | "no")
+        verdict_of(self.output.as_ref()) == Verdict::Fail
+    }
+
+    /// `outside_change`: why no commit of the job can help.
+    pub(crate) fn outside_change(&self) -> Option<String> {
+        // A bare `true` gives no reason.
+        self.text("outside_change").filter(|why| !says_nothing(why) && !why.eq_ignore_ascii_case("true"))
     }
 
     /// `handback_to`: a list, or names separated by commas.
@@ -77,9 +117,6 @@ impl JobOutcome {
 
     /// `delegate`: what the agent wants to know from others.
     pub(crate) fn help_request(&self) -> Option<String> {
-        // Agents told to return every field write these when they need nothing.
-        const NOTHING: [&str; 11] =
-            ["", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"];
         let request = match self.output.as_ref()?.get("delegate").filter(|v| truthy(v))? {
             Value::Object(fields) => match fields.get("request").filter(|v| truthy(v)) {
                 Some(request) => python_str(request),
@@ -87,7 +124,7 @@ impl JobOutcome {
             },
             other => python_str(other).trim().to_owned(),
         };
-        (!NOTHING.contains(&request.to_lowercase().trim_matches('.'))).then_some(request)
+        (!says_nothing(&request)).then_some(request)
     }
 
     /// Why a person is needed. Agents often explain it in their output rather
@@ -118,6 +155,8 @@ pub enum News {
     Ended(Box<JobOutcome>),
     /// Its working agent asks and waits.
     Asked(String),
+    /// Its working agent used more tokens.
+    Used,
     /// Nobody works on it any more, and no result is known.
     Lost,
 }
