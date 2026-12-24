@@ -246,7 +246,8 @@ impl Default for AutoMergePolicy {
     }
 }
 
-fn is_protected(branch: &str) -> bool {
+/// Carrier writes to no branch with such a name.
+pub(super) fn is_protected(branch: &str) -> bool {
     PROTECTED_BRANCHES.contains(&branch.to_lowercase().as_str())
 }
 

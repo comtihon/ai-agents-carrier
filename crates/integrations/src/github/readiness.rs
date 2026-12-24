@@ -1,0 +1,158 @@
+//! Whether a pull request can be merged, and what its checks say.
+
+use std::collections::BTreeMap;
+
+use carrier_core::{json, Value};
+
+use super::api::{Installation, Repo};
+use super::events::GREEN_CONCLUSIONS;
+use super::gate::all_statuses;
+use super::pull_guard::{state_of, PullState};
+use crate::shared::http::ApiResult;
+use crate::shared::json::{first_text, text};
+
+/// What a step wants to know.
+pub(super) struct Question<'a> {
+    /// The only head that counts; the text may be empty when a template found
+    /// nothing, and then no head does.
+    pub expected_head: Option<&'a str>,
+    /// Wait for the checks, too.
+    pub wait_for_checks: bool,
+    /// Carrier's App, whose own checks are never waited for.
+    pub own_slug: &'a str,
+}
+
+pub(super) enum Look {
+    Done(Value),
+    /// The pull request was closed or merged.
+    Over(String),
+    /// Not known yet; the answer to give when there is no time left.
+    Wait(Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Green,
+    Pending,
+    Red,
+}
+
+struct Check {
+    name: String,
+    /// `github-actions`, or empty for a commit status.
+    app: String,
+    verdict: Verdict,
+    conclusion: String,
+    url: String,
+}
+
+/// Check runs and commit statuses of a commit, without those of `own_slug`.
+/// `None` when GitHub lists only a part.
+async fn checks(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -> ApiResult<Option<Vec<Check>>> {
+    let runs = client.check_runs(repo, sha).await?;
+    let Some(statuses) = all_statuses(client, repo, sha).await? else { return Ok(None) };
+    let of_run = |run: &Value| {
+        let conclusion = text(&run["conclusion"]);
+        let verdict = match conclusion.as_str() {
+            _ if run["status"] != "completed" => Verdict::Pending,
+            conclusion if GREEN_CONCLUSIONS.contains(&conclusion) => Verdict::Green,
+            _ => Verdict::Red,
+        };
+        let url = first_text([&run["html_url"], &run["details_url"]]);
+        Check { name: text(&run["name"]), app: text(&run["app"]["slug"]), verdict, conclusion, url }
+    };
+    let of_status = |status: &Value| {
+        let state = text(&status["state"]).to_lowercase();
+        let verdict = match state.as_str() {
+            "success" => Verdict::Green,
+            "pending" => Verdict::Pending,
+            _ => Verdict::Red,
+        };
+        let (name, url) = (text(&status["context"]), text(&status["target_url"]));
+        Check { name, app: String::new(), verdict, conclusion: state, url }
+    };
+    let own = |check: &Check| !check.app.is_empty() && check.app.eq_ignore_ascii_case(own_slug);
+    let all = runs.iter().map(of_run).filter(|check| !own(check)).chain(statuses.iter().map(of_status));
+    Ok(Some(all.collect()))
+}
+
+/// The `checks` of the answer. Each failing one says whether it also fails on
+/// the base branch: then the pull request did not break it.
+async fn describe(
+    client: &Installation,
+    repo: &Repo,
+    base: &str,
+    own_slug: &str,
+    head: Option<Vec<Check>>,
+) -> ApiResult<Value> {
+    let Some(head) = head else {
+        return Ok(json!({"state": "unknown", "failing": [], "pending": [], "only_base_failures": false}));
+    };
+    let with = |verdict| head.iter().filter(move |check| check.verdict == verdict);
+    let mut on_base = BTreeMap::new();
+    if with(Verdict::Red).next().is_some() {
+        let tip = client.branch_sha(repo, base).await?;
+        for check in checks(client, repo, &tip, own_slug).await?.unwrap_or_default() {
+            // Unknown while it still runs there.
+            let fails = (check.verdict != Verdict::Pending).then_some(check.verdict == Verdict::Red);
+            on_base.insert((check.app, check.name), fails);
+        }
+    }
+    let fails_on_base = |check: &Check| on_base.get(&(check.app.clone(), check.name.clone())).copied().flatten();
+    let failing: Vec<Value> = with(Verdict::Red)
+        .map(|check| {
+            json!({
+                "name": check.name, "conclusion": check.conclusion, "url": check.url,
+                "fails_on_base": fails_on_base(check),
+            })
+        })
+        .collect();
+    let pending: Vec<&str> = with(Verdict::Pending).map(|check| check.name.as_str()).collect();
+    let state = match (failing.is_empty(), pending.is_empty()) {
+        (false, _) => "red",
+        (true, false) => "pending",
+        (true, true) if head.is_empty() => "none",
+        (true, true) => "green",
+    };
+    let only_base_failures = !failing.is_empty() && with(Verdict::Red).all(|check| fails_on_base(check) == Some(true));
+    Ok(json!({"state": state, "failing": failing, "pending": pending, "only_base_failures": only_base_failures}))
+}
+
+/// Look at the pull request once.
+pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, question: &Question<'_>) -> ApiResult<Look> {
+    let pr = client.pull(repo, number).await?;
+    if let PullState::Over(reason) = state_of(&pr, repo, number) {
+        return Ok(Look::Over(reason));
+    }
+    let head = text(&pr["head"]["sha"]);
+    let state = text(&pr["mergeable_state"]);
+    let found = checks(client, repo, &head, question.own_slug).await?;
+    let unfinished =
+        found.as_ref().is_none_or(|all| all.is_empty() || all.iter().any(|check| check.verdict == Verdict::Pending));
+    let checks = describe(client, repo, &text(&pr["base"]["ref"]), question.own_slug, found).await?;
+    let answer = |mergeable: bool, state: &str, reason: Option<String>| json!({"mergeable": mergeable, "state": state, "head_sha": head, "reason": reason, "checks": checks});
+    if let Some(expected) = question.expected_head.filter(|expected| !expected.eq_ignore_ascii_case(&head)) {
+        let reason = if expected.is_empty() {
+            "expected_head_sha is empty, so no head is the expected one".to_owned()
+        } else {
+            format!("the head is {head} now, not {expected}")
+        };
+        return Ok(Look::Done(answer(false, &state, Some(reason))));
+    }
+    match pr["mergeable"].as_bool() {
+        None => {
+            let reason = "GitHub has not found out whether the pull request can be merged";
+            Ok(Look::Wait(answer(false, "unknown", Some(reason.into()))))
+        }
+        Some(false) => {
+            let reason = "the pull request conflicts with its base branch";
+            Ok(Look::Done(answer(false, &state, Some(reason.into()))))
+        }
+        Some(true) if question.wait_for_checks && unfinished => Ok(Look::Wait(answer(true, &state, None))),
+        Some(true) => Ok(Look::Done(answer(true, &state, None))),
+    }
+}
+
+#[cfg(test)]
+#[path = "readiness_tests.rs"]
+mod tests;

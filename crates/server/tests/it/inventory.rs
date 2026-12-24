@@ -97,5 +97,5 @@ async fn open_routes_are_the_public_paths() {
 async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
-    assert_eq!(jobs.len(), 12);
+    assert_eq!(jobs.len(), 13);
 }

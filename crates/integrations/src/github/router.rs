@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::model::RunStatus;
 use carrier_core::ports::{RunStarter, RunStore, StartRun};
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::Utc;
@@ -88,6 +89,19 @@ pub(super) enum Decision {
 pub(super) fn head_key(repo: &str, number: u64, sha: &str) -> String {
     format!("{repo}:{number}:{sha}")
 }
+
+/// Names a further attempt for the head `key` names; the first has the number 0
+/// and the key itself.
+pub(super) fn attempt_key(key: &str, attempt: u64) -> String {
+    if attempt == 0 {
+        key.to_owned()
+    } else {
+        format!("{key}:retry{attempt}")
+    }
+}
+
+/// How often a head whose runs are all cancelled is tried again.
+const AFTER_CANCEL: u64 = 3;
 
 /// Routes deliveries by the policy.
 pub struct Router {
@@ -240,18 +254,35 @@ impl Router {
         self.github.config().await.ok().flatten().map(|c| c.app_slug.clone()).unwrap_or_default()
     }
 
-    /// Whether a `dedupe: pr_head` rule already has a run for this head, or an
-    /// unfinished one for the pull request. Asked before any API call.
+    /// Whether a `dedupe: pr_head` rule may not start a run for this head: it
+    /// had one, or an unfinished one works on the pull request. Asked before any
+    /// API call.
     pub(super) async fn has_run(&self, rule: &Rule, event: &GitHubEvent) -> Result<bool> {
         let (Dedupe::PrHead, Some(number), false) = (rule.dedupe, event.pr_number, event.sha.is_empty()) else {
             return Ok(false);
         };
         let key = head_key(&event.repo, number, &event.sha);
-        if self.runs.find_by_dedup_key(&rule.workflow_id, &key).await?.is_some() {
+        if self.free_key(&rule.workflow_id, &key).await?.is_none() {
             return Ok(true);
         }
         let prefix = head_key(&event.repo, number, "");
         Ok(self.runs.find_active_by_dedup_prefix(&rule.workflow_id, &prefix).await?.is_some())
+    }
+
+    /// The dedup key for a new run for the head `key` names; `None` when the
+    /// head is dealt with. Only cancelled runs leave it open: they ended before
+    /// the work was done and nobody else repeats them. A completed run has
+    /// decided, and `github.reconcile` repeats failed ones.
+    async fn free_key(&self, workflow_id: &str, key: &str) -> Result<Option<String>> {
+        for attempt in 0..=AFTER_CANCEL {
+            let key = attempt_key(key, attempt);
+            match self.runs.find_by_dedup_key(workflow_id, &key).await? {
+                None => return Ok(Some(key)),
+                Some(run) if run.status == RunStatus::Cancelled => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// Start the rule's workflow unless it did for the same thing already.
@@ -262,7 +293,13 @@ impl Router {
         let target = target.or_else(|| Some(event.branch.clone()).filter(|b| !b.is_empty()));
         let target = target.or_else(|| event.alert_number.map(|n| n.to_string())).unwrap_or_else(|| "-".into());
         let head = event.pr_number.filter(|_| rule.dedupe == Dedupe::PrHead && !event.sha.is_empty());
-        let head = head.map(|number| head_key(&event.repo, number, &event.sha));
+        let head = match head.map(|number| head_key(&event.repo, number, &event.sha)) {
+            Some(key) => match self.free_key(&rule.workflow_id, &key).await? {
+                Some(key) => Some(key),
+                None => return outcome(Err("duplicate".into())),
+            },
+            None => None,
+        };
 
         // Per pull request and commit; per issue, so `opened` and `labeled` of
         // one new issue start one run; per comment.

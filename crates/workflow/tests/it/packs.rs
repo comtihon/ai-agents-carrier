@@ -17,13 +17,14 @@ use carrier_workflow::scheduler::schedules_of;
 
 use crate::support::{registry, user, workflow, TestAccess, World};
 
-const SYSTEM_JOBS: [&str; 12] = [
+const SYSTEM_JOBS: [&str; 13] = [
     "agents.volumes",
     "agents.warm_pods",
     "approvals.settle",
     "definition_repos.sync",
     "gbrain.poll_events",
     "github.reconcile",
+    "github.release_claims",
     "github.wait_checks",
     "quota.queue",
     "runners.proxy_release",

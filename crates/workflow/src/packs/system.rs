@@ -10,7 +10,7 @@ use super::pack::{Pack, PackWorkflow};
 use super::scopes::{IntegrationScopes, GLOBAL};
 use crate::maintenance::{MaintenanceJobs, SYSTEM};
 
-const FILES: [&str; 12] = [
+const FILES: [&str; 13] = [
     include_str!("system/waiting-agents.yaml"),
     include_str!("system/quota-queue.yaml"),
     include_str!("system/agent-volumes.yaml"),
@@ -19,6 +19,7 @@ const FILES: [&str; 12] = [
     include_str!("system/proxy-releases.yaml"),
     include_str!("system/github-wait-checks.yaml"),
     include_str!("system/github-reconcile.yaml"),
+    include_str!("system/github-release-claims.yaml"),
     include_str!("system/gbrain-events.yaml"),
     include_str!("system/approvals.yaml"),
     include_str!("system/data-streams.yaml"),

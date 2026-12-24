@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carrier_core::ports::MaintenanceJob;
 use carrier_core::{json, Error, Object, Result, Value};
+use chrono::{DateTime, Utc};
 
 use super::api::{Installation, Repo};
 use super::events::{EventKind, GitHubEvent};
@@ -13,6 +14,7 @@ use super::gate::{self, Gate};
 use super::merge;
 use super::policy::{GitHubPolicy, Rule};
 use super::router::{Outcome, Router};
+use super::settings::GitHub;
 use super::NAMESPACE;
 use crate::shared::json::text;
 
@@ -51,44 +53,50 @@ enum Swept {
     OutOfBudget,
 }
 
-struct Pull {
-    client: Installation,
-    repo: Repo,
-    event: GitHubEvent,
+/// An open pull request.
+pub(super) struct Pull {
+    pub client: Installation,
+    pub repo: Repo,
+    /// It, as the event its last check would have caused.
+    pub event: GitHubEvent,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// The open pull requests of every connected repository. What cannot be read
+/// is skipped.
+pub(super) async fn open_pulls(github: &GitHub, job: &str) -> Result<Vec<Pull>> {
+    let mut pulls = Vec::new();
+    for installation in github.installations().await? {
+        let id = installation.number();
+        if installation.details.suspended || installation.details.repositories.is_empty() {
+            continue;
+        }
+        let client = match github.client(id).await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(installation = id, %error, "{job}: installation skipped");
+                continue;
+            }
+        };
+        for name in &installation.details.repositories {
+            let Ok(repo) = Repo::parse(name) else { continue };
+            match client.open_pulls(&repo).await {
+                Ok(listed) => pulls.extend(listed.iter().filter_map(|pr| {
+                    let event = as_event(&repo, id, pr)?;
+                    let updated_at = text(&pr["updated_at"]).parse().ok();
+                    Some(Pull { client: client.clone(), repo: repo.clone(), event, updated_at })
+                })),
+                Err(error) => tracing::warn!(repo = name, %error, "{job}: repository skipped"),
+            }
+        }
+    }
+    Ok(pulls)
 }
 
 impl WaitChecksJob {
     /// The job on the same router as the webhook.
     pub fn new(router: Arc<Router>) -> Self {
         Self { router }
-    }
-
-    async fn open_pulls(&self) -> Result<Vec<Pull>> {
-        let mut pulls = Vec::new();
-        for installation in self.router.github.installations().await? {
-            let id = installation.number();
-            if installation.details.suspended || installation.details.repositories.is_empty() {
-                continue;
-            }
-            let client = match self.router.github.client(id).await {
-                Ok(client) => client,
-                Err(error) => {
-                    tracing::warn!(installation = id, %error, "github.wait_checks: installation skipped");
-                    continue;
-                }
-            };
-            for name in &installation.details.repositories {
-                let Ok(repo) = Repo::parse(name) else { continue };
-                match client.open_pulls(&repo).await {
-                    Ok(listed) => pulls.extend(listed.iter().filter_map(|pr| {
-                        let event = as_event(&repo, id, pr)?;
-                        Some(Pull { client: client.clone(), repo: repo.clone(), event })
-                    })),
-                    Err(error) => tracing::warn!(repo = name, %error, "github.wait_checks: repository skipped"),
-                }
-            }
-        }
-        Ok(pulls)
     }
 
     async fn sweep(
@@ -99,7 +107,7 @@ impl WaitChecksJob {
         counts: &mut Counts,
         budget: u64,
     ) -> Result<Swept> {
-        let Pull { client, repo, mut event } = pull;
+        let Pull { client, repo, mut event, .. } = pull;
         // Most pull requests of an organization concern no rule; they must not
         // use up the budget.
         if !rules.iter().any(|rule| rule.could_match(&event)) {
@@ -183,7 +191,7 @@ impl MaintenanceJob for WaitChecksJob {
         if self.router.github.installations().await?.is_empty() {
             return skipped("no installations");
         }
-        let mut pulls = self.open_pulls().await?;
+        let mut pulls = open_pulls(&self.router.github, self.name()).await?;
         let store = &self.router.github.deps.claims;
         let total = pulls.len();
         let cursor = store.get(NAMESPACE, CURSOR).await?.and_then(|v| v.as_u64()).unwrap_or_default() as usize;

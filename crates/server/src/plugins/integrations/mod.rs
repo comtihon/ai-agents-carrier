@@ -24,7 +24,7 @@ use carrier_integrations::gbrain::{
     GBRAIN_TRIGGER,
 };
 use carrier_integrations::github::{
-    GitHub, GitHubDeps, GitHubStep, GitHubTrigger, ReconcileJob, Router, WaitChecksJob,
+    GitHub, GitHubDeps, GitHubStep, GitHubTrigger, ReconcileJob, ReleaseClaimsJob, Router, WaitChecksJob,
 };
 use carrier_integrations::llm::{LlmClients, LlmEndpoint, Llms};
 use carrier_integrations::mcp::{McpDeps, McpRegistry, McpServers};
@@ -209,6 +209,7 @@ impl IntegrationsPlugin {
                 max_evaluations: base.settings.github.wait_checks_max_evaluations,
             }),
             Arc::new(ReconcileJob::new(Arc::clone(&parts.router))),
+            Arc::new(ReleaseClaimsJob::new(Arc::clone(&parts.router))),
             Arc::new(PollEventsJob::new(Arc::clone(&parts.brain_events))),
         ];
         if base.settings.definition_repos.enabled {

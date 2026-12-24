@@ -165,6 +165,54 @@ async fn agents_see_and_call_only_granted_tools() {
 }
 
 #[tokio::test]
+async fn merging_the_base_branch_needs_the_tool_the_repository_and_write_access() {
+    let hub = Hub::start().await;
+    hub.diverged(&[("a", "100644", "1")], &[("a", "100644", "2")], &[("a", "100644", "3")]);
+    let fake = FakeServer::start(&["get_file"]).await;
+    let grants = grants();
+    let tool = crate::github::ResolveTool::NAME;
+    let write = json!({"repositories": ["acme/api"], "permissions": {"contents": "write"}});
+    let cases = [
+        ("*", None, McpAuth::GithubApp, write.clone(), true),
+        ("*", None, McpAuth::GithubApp, json!({"repositories": ["acme/api"]}), true),
+        ("get_*", None, McpAuth::GithubApp, write.clone(), false),
+        ("*", Some("get_*"), McpAuth::GithubApp, write.clone(), false),
+        ("*", None, McpAuth::GithubApp, json!({"permissions": {"contents": "write"}}), false),
+        (
+            "*",
+            None,
+            McpAuth::GithubApp,
+            json!({"repositories": ["acme/api"], "permissions": {"contents": "read"}}),
+            false,
+        ),
+        ("*", None, McpAuth::GithubApp, json!({"repositories": ["acme/api"], "permissions": {}}), false),
+        ("*", None, McpAuth::None, write, false),
+    ];
+    for (granted, ceiling, auth, options, expected) in cases {
+        let case = format!("{granted} {ceiling:?} {auth:?} {options}");
+        let allowed_tools = ceiling.map(|glob| vec![glob.to_owned()]);
+        let github = McpIntegration { auth, allowed_tools, ..server("github", fake.url()) };
+        let servers = McpServers::new(vec![github], deps(Some(&hub)));
+        let proxy = McpBroker::new(gate(&grants, false), servers, Duration::from_secs(60));
+        let grant = AgentGrant {
+            mcp: [("github".to_owned(), vec![granted.to_owned()])].into(),
+            mcp_opts: [("github".to_owned(), object(options))].into(),
+            ..AgentGrant::default()
+        };
+        let bearer = format!("Bearer {}", grants.mint(grant, None).await.unwrap());
+        let session = proxy.admit("github", &sender(&bearer)).await.unwrap();
+        if let Ok(tools) = session.list_tools().await {
+            assert_eq!(tools.iter().any(|t| t["name"] == tool), expected, "{case}");
+        }
+        let arguments = object(json!({"owner": "acme", "repo": "api", "pullNumber": 7}));
+        let answer = session.call_tool(tool, arguments).await;
+        let listed = answer.is_ok_and(|answer| answer.to_string().contains("both sides changed the same lines"));
+        assert_eq!(listed, expected, "{case}");
+    }
+    assert!(hub.writes().await.is_empty());
+}
+
+#[tokio::test]
 async fn unreadable_limits_do_not_mean_no_limits() {
     let fake = FakeServer::start(&["read"]).await;
     let grants = grants();

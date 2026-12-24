@@ -596,6 +596,28 @@ Slack's own `ts` / `user` / `thread_ts` names added.
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
 credential never lives in a workflow, and errors are scrubbed of it.
 
+### `github` — one operation on a GitHub issue or pull request {#github}
+
+Acts as the connected GitHub App, without an agent: `get_issue` (default),
+`comment`, `add_labels`, `remove_labels`, `merge`, `check_pr_open`,
+`sync_branch` (bring a pull request's branch up to date) or `check_mergeable`
+(no conflicts, the expected head, and what its checks say). Fields and output
+are documented in [GitHub: the `github` step](github.md#the-github-step).
+
+```yaml
+- id: ready
+  type: github
+  operation: check_mergeable
+  expected_head_sha: "{sync.result.head_sha}"
+  wait_for_checks: true
+```
+
+**Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
+the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
+is set. `merge`, `sync_branch` and `check_mergeable` may wait; the run survives
+a restart meanwhile. The three and `check_pr_open` end the run as cancelled when
+the pull request is closed, except that `merge` fails.
+
 ### `sentry` — one operation on one Sentry issue {#sentry}
 
 Reads or updates a Sentry issue with the integration's credentials:

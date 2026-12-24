@@ -16,14 +16,18 @@ pub(super) enum PullState {
 }
 
 pub(super) async fn pull_state(client: &Installation, repo: &Repo, number: u64) -> ApiResult<PullState> {
-    let pr = client.pull(repo, number).await?;
+    Ok(state_of(&client.pull(repo, number).await?, repo, number))
+}
+
+/// [`pull_state`] of a pull request that was just read.
+pub(super) fn state_of(pr: &Value, repo: &Repo, number: u64) -> PullState {
     let merged = pr["merged"] == true;
     let state = text(&pr["state"]).to_lowercase();
     if merged || state == "closed" {
         let how = if merged { "merged" } else { "closed" };
-        return Ok(PullState::Over(format!("PR #{number} in {} is {how} — nothing to do", repo.as_str())));
+        return PullState::Over(format!("PR #{number} in {} is {how} — nothing to do", repo.as_str()));
     }
-    Ok(PullState::Open(if state.is_empty() { "open".into() } else { state }))
+    PullState::Open(if state.is_empty() { "open".into() } else { state })
 }
 
 /// Why the run of `trigger` has nothing left to do. Fails open: without a pull

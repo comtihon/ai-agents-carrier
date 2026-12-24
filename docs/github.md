@@ -254,14 +254,25 @@ head SHA. Set `dedupe: pr_head` on the rule:
 
 Carrier stores a `pr_head_dedup_key` on the run record
 (`owner/repo:pr_number:sha40`) and enforces uniqueness with a MongoDB partial
-index.  **This key is never released**, even if the run fails or is cancelled —
-one run per (repo, PR, head SHA) is an absolute guarantee.  A new commit on the
-same PR (new SHA) is a new key and starts a new run, but only once no run of
+index. What becomes of the run decides about the head:
+
+| Run for this head | Next event or sweep |
+|---|---|
+| unfinished | nothing; also for another head of the same pull request |
+| completed or rejected | nothing: the head is dealt with |
+| failed | nothing; `github.reconcile` tries again (below) |
+| cancelled | a new run, at most 3 times per head |
+
+A further run for a head has the key with `:retry1`, `:retry2`, … behind it.
+Cancelled runs do not block because they ended before the work was done and
+nothing else repeats them. To keep carrier from a pull request, give it a label
+the rule has in `exclude_labels` instead of cancelling its runs.
+
+A new commit is a new key and starts a new run, but only once no run of
 the workflow for that PR is still unfinished: a workflow that pushes to its own
-PR (an autodev coder) does not start a second run on the head it created; the
-next event or sweep after the run ends picks the new head up.  To re-run on the
-same SHA, use the UI's retry/restart button, which reuses the existing run record
-rather than creating a new one.
+PR does not start a second run on the head it created; the next event or sweep
+after the run ends picks the new head up. To re-run on the same SHA, use the
+UI's retry/restart button, which reuses the existing run record.
 
 ### Waiting for all CI checks: `wait_for_all_checks`
 
@@ -321,8 +332,8 @@ runs a periodic sweeper every `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` seconds
 
 - iterates all active installations and their repositories;
 - lists open PRs, enriches each one (author, update type, labels — identical to
-  the event path so rule matching is accurate), and skips PRs where a run already
-  exists for the `(repo, PR, head SHA)` key;
+  the event path so rule matching is accurate), and skips PRs whose head is
+  dealt with (the table above);
 - evaluates the same `wait_for_all_checks` gate, falling through to the next
   matching wait rule on the same terms as the event path;
 - starts a run through the normal path (dedup index prevents duplicates even if
@@ -332,6 +343,39 @@ runs a periodic sweeper every `GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S` seconds
 gate evaluations per pass to stay within GitHub rate limits.
 If Carrier cannot connect to GitHub to read a PR's details, the sweep uses
 the `major` update-type fallback and continues processing open PRs.
+
+### Reconcile: self-healing of failed runs
+
+The system workflow `github-reconcile` (job `github.reconcile`) starts a failed
+run of a `dedupe: pr_head` rule again while the pull request is open, still has
+that head and the rule still matches it, at most `max_attempts` (2) times per
+head and not before `min_age_minutes` (10). It stops when a later attempt for
+the head runs or got through.
+
+### Stale claims
+
+A workflow that claims a pull request with a label (`carrier-fixing`), which
+its rule has in `exclude_labels`, removes the label in `on_finish`. After a
+crash, or when a run was deleted, the label can stay, and nothing would ever
+pick the pull request up again. The system workflow `github-release-claims`
+(job `github.release_claims`, every 15 minutes) removes it when
+
+- the pull request is open and an enabled `dedupe: pr_head` rule would be about
+  it without the label;
+- it has none of `unless_labels`;
+- nothing changed on it for `min_age_minutes`;
+- no unfinished run of any workflow was started for it.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `label` | `carrier-fixing` | The claim. |
+| `unless_labels` | `[carrier-needs-human, carrier-approved]` | Such pull requests are left alone. |
+| `max_attempts` | `2` | Removals per head commit; after that a person has to look. |
+| `min_age_minutes` | `15` | Since the pull request last changed. |
+
+Then the rules above apply: the sweeper starts a run if the last one was
+cancelled or is gone, `github.reconcile` if it failed. A head with a completed
+run stays as it is.
 
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported
@@ -423,8 +467,9 @@ App created earlier must be updated (*Update an existing App* above).
 ### The `github` step
 
 One deterministic GitHub operation with the App's installation token, no
-agent involved: `operation: get_issue` (default), `comment` (`text`) or
-`add_labels` (`labels`: a list or comma-separated). `repo` defaults to the
+agent involved: `operation: get_issue` (default), `comment` (`text`),
+`add_labels` / `remove_labels` (`labels`: a list or comma-separated), or one of
+the operations on pull requests below. `repo` defaults to the
 event's (`{github_event.repo}`), `number` to its `issue_number`, else
 `pr_number` (pull requests are issues to GitHub, so it comments on pull
 requests too), `installation_id` to the event's, else the installation
@@ -471,6 +516,101 @@ flag is set in state).  Label-removal steps (`remove_labels`) still run so
 the claim label is released.  `ignore_errors: true` does **not** suppress
 this — the cancellation is intentional.  A GitHub API error while checking
 fails open (warning, step passes), like the trigger guard.
+
+**`operation: sync_branch`** brings a pull request's branch up to date with its
+base branch, without an agent:
+
+```yaml
+- id: sync
+  type: github
+  operation: sync_branch
+  wait_seconds: 600                # default 600, at most 7200
+  poll_seconds: 10                 # default 10
+```
+
+| `result.status` | What happened |
+|---|---|
+| `up_to_date` | The branch has everything of its base branch. |
+| `updated` | GitHub merged the base branch (*Update branch*). |
+| `merged` | Carrier merged and committed, with both sides as parents. |
+| `conflict` | Nothing was changed. `reason` says why, `conflicts` lists the files somebody must decide about; it is empty when the reason is another one. |
+
+`result.head_sha` is the head afterwards. The step waits until GitHub shows it.
+
+Carrier merges itself when GitHub reports a conflict and every file changed on
+both sides can be merged with certainty. No package manager runs:
+
+- `pyproject.toml`, `Cargo.toml`, `package.json` and `requirements*.txt`:
+  dependency by dependency. One changed on both sides keeps the pull request's
+  version, unless the base branch has a newer one: that is reported, so that
+  nothing is downgraded.
+- `uv.lock`, `Cargo.lock` and `package-lock.json` (`lockfileVersion: 3`):
+  package by package. The result counts only if every package in it stands, with
+  the exact versions of all it needs, in one of the two files. A combination no
+  resolver has seen is reported.
+- Other files: line by line, as git does.
+
+Everything else is a conflict: the same lines changed, a file changed here and
+deleted there, binary files, symlinks and submodules, other lock files.
+
+It writes to branches of the pull request's own repository only, never to
+`main`, `master` or a protected branch, and never with force: when the head
+moves meanwhile it starts again. The App needs **Contents: write**, and
+**Workflows: write** when the base branch changed files in `.github/workflows`;
+a refusal is reported as `conflict` with that reason. A closed pull request
+ends the run like `check_pr_open`; a branch that is not updated in time fails
+the step.
+
+**`merge_base_branch`** is how an agent finishes a `conflict`. GitHub's own
+tools make commits with one parent, after which the pull request still
+conflicts. Carrier adds this tool to a brokered GitHub MCP server
+(`auth: github_app`) for agents that
+
+- are granted a tool of that name, by the server's `allowed_tools` and the
+  agent's `tools` (`read_only` does not include it);
+- work in a step with `github_repositories`, and only for those;
+- have `contents: write`, or no limit on permissions.
+
+Called with `owner`, `repo` and `pullNumber` it changes nothing and returns
+`head_sha`, `base_sha`, `merge_base_sha` and the `conflicts`. Called again with
+these `head_sha` and `base_sha` and `files` (`path` with the complete `content`,
+or `delete: true`) for every conflict, it commits the merge. Files that are not
+in conflict are refused. The limits of `sync_branch` hold, and the token is the
+agent's own, so GitHub enforces its permissions as well.
+
+**`operation: check_mergeable`** answers whether the pull request can be merged
+as it is now:
+
+```yaml
+- id: ready
+  type: github
+  operation: check_mergeable
+  expected_head_sha: "{sync.result.head_sha}"   # optional
+  wait_for_checks: true                         # default false
+  wait_seconds: 3600                            # default 300, at most 7200
+  poll_seconds: 15                              # default 15
+```
+
+```json
+{"mergeable": true, "state": "unstable", "head_sha": "…", "reason": null,
+ "checks": {"state": "red", "pending": [], "only_base_failures": true,
+            "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
+```
+
+- `mergeable` is about conflicts and the head, not about checks. It is `false`
+  with a `reason` while GitHub does not know (`state: unknown`, after
+  `wait_seconds`), when there is a conflict, and when the head is not exactly
+  `expected_head_sha`. An expected head that renders to nothing never matches.
+- `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
+  `unknown` (too many to read). Carrier's own checks are left out.
+- `fails_on_base` says whether the same check fails on the head of the base
+  branch, too; `null` when it did not run or finish there. With
+  `only_base_failures` the repository is broken, not the pull request.
+- With `wait_for_checks` the step waits until all checks are done. When the time
+  is over it answers with what there is.
+- A closed pull request ends the run like `check_pr_open`.
+
+[`dependabot-fix`](workflows.md#on_finish-dependabot) uses all of these.
 
 **`github_trigger` PR-state guard.** When a workflow is triggered by a pull
 request event, `github_trigger` makes a fresh GitHub API call to check whether
