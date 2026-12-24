@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::model::{Caller, Run, WorkflowDefinition};
-use carrier_core::ports::{AccessPolicy, DataStreams, StartRun, StreamRetention};
+use carrier_core::ports::{AccessPolicy, DataStreams, KeyValueStore, RunStore, StartRun, StreamRetention};
 use carrier_core::step::StepType;
 use carrier_core::{json, Value};
 use carrier_datasources::BlobStreams;
+use carrier_graph::Checkpointer;
 use carrier_net::{HttpClient, HttpOptions};
 use carrier_steps::approvals::{ApprovalConfig, ApprovalDesk, ApprovalService};
 use carrier_steps::artifacts::DataArtifacts;
@@ -46,6 +47,28 @@ impl Ground {
     }
 }
 
+/// The storage a run service works with.
+pub struct Ports {
+    pub runs: Arc<dyn RunStore>,
+    pub checkpoints: Arc<dyn Checkpointer>,
+    pub values: Arc<dyn KeyValueStore>,
+}
+
+/// How a process differs from a healthy one with the built-in steps.
+pub struct Process {
+    pub types: Vec<Arc<dyn StepType>>,
+    pub config: RunConfig,
+    /// Puts something between the process and its storage.
+    pub storage: Box<dyn FnOnce(Ports) -> Ports + Send>,
+}
+
+impl Process {
+    pub fn new(name: &str) -> Self {
+        let config = RunConfig { heartbeat: Duration::from_millis(20), ..RunConfig::new(name) };
+        Self { types: Vec::new(), config, storage: Box::new(|ports| ports) }
+    }
+}
+
 /// One carrier process.
 pub struct World {
     pub ground: Ground,
@@ -64,24 +87,30 @@ impl World {
 
     /// Start a process called `name`.
     pub async fn on(ground: Ground, name: &str) -> Self {
-        Self::with_types(ground, name, Vec::new()).await
+        Self::start_process(ground, Process::new(name)).await
     }
 
-    pub async fn with_types(ground: Ground, name: &str, more: Vec<Arc<dyn StepType>>) -> Self {
+    pub async fn with_types(ground: Ground, name: &str, types: Vec<Arc<dyn StepType>>) -> Self {
+        Self::start_process(ground, Process { types, ..Process::new(name) }).await
+    }
+
+    pub async fn start_process(ground: Ground, process: Process) -> Self {
+        let Process { types: more, config, storage } = process;
         let store = ground.database.open().await;
+        let ports = Ports { runs: store.runs(), checkpoints: store.checkpointer(), values: store.key_values() };
+        let Ports { runs: run_store, checkpoints, values: key_values } = storage(ports);
         let blobs = Arc::new(ground.blobs.clone());
         let streams: Arc<dyn DataStreams> = Arc::new(BlobStreams::new(blobs.clone(), StreamRetention::default()));
         let window = Arc::new(Window(Arc::clone(&ground.outside), Arc::clone(&streams)));
         let http = HttpClient::trusted(HttpOptions::default()).unwrap();
-        let key_values = store.key_values();
         let library = ScriptLibrary::new(store.repository());
         let limit = Duration::from_secs(60);
         let python =
             PythonRunner::new(library.clone(), window.clone(), window.clone(), Arc::clone(&streams), None, limit);
         let artifacts =
             Arc::new(DataArtifacts::new(store.repository(), Arc::clone(&streams), StreamRetention::default()));
-        let config = ApprovalConfig::default();
-        let approvals = Arc::new(ApprovalService::new(store.repository(), store.repository(), None, None, config));
+        let approval = ApprovalConfig::default();
+        let approvals = Arc::new(ApprovalService::new(store.repository(), store.repository(), None, None, approval));
         let notify = NotifyConfig { base_url: "https://carrier.example".into(), ..NotifyConfig::default() };
         let notifier =
             SuspensionNotifier::new(http.clone(), None, window.clone(), Arc::clone(&key_values), None, notify);
@@ -112,9 +141,9 @@ impl World {
         let outputs = Arc::new(StepOutputs::new(blobs, OutputLimits::default()));
         let compiler = Compiler::new(Arc::new(registry), Some(Arc::clone(&outputs)));
         let deps = RunDeps {
-            runs: store.runs(),
+            runs: run_store,
             workflows: store.repository(),
-            checkpoints: store.checkpointer(),
+            checkpoints,
             values: key_values,
             compiler: compiler.clone(),
             outputs: Some(outputs),
@@ -122,7 +151,6 @@ impl World {
             runtimes: Vec::new(),
             listeners: vec![artifacts.clone(), approvals.clone()],
         };
-        let config = RunConfig { heartbeat: Duration::from_millis(20), ..RunConfig::new(name) };
         let service = RunService::new(deps, config);
         runs.connect(&service);
         let desk = ApprovalDesk::new(Arc::clone(&approvals), runs);

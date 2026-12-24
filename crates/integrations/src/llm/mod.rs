@@ -7,13 +7,14 @@
 mod anthropic;
 mod gemini;
 mod openai;
+mod streaming;
 mod transport;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_core::integrations::{ApiStyle, LlmAuth, LlmIntegration};
-use carrier_core::ports::{ChatRequest, ChatResponse, Llm, LlmProvider, SecretSource};
+use carrier_core::ports::{ChatRequest, ChatResponse, ChatStream, Llm, LlmProvider, SecretSource};
 use carrier_core::{Error, Result};
 use carrier_net::egress::check_google_target;
 use carrier_net::gcp::{AccessTokens, CLOUD_PLATFORM};
@@ -254,28 +255,44 @@ struct Client {
     clients: LlmClients,
 }
 
+impl Client {
+    async fn call(&self, request: ChatRequest) -> Result<transport::Call> {
+        let endpoint = &self.endpoint;
+        let credential = self.clients.credential(&endpoint.credential, &endpoint.name, &endpoint.base_url).await?;
+        let model = request.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| endpoint.default_model.clone());
+        Ok(transport::Call {
+            http: self.clients.http.clone(),
+            endpoint: endpoint.clone(),
+            credential,
+            model,
+            max_tokens: request.max_tokens.unwrap_or(MAX_TOKENS),
+            request,
+        })
+    }
+}
+
 #[async_trait]
 impl Llm for Client {
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        let endpoint = &self.endpoint;
-        let credential = self.clients.credential(&endpoint.credential, &endpoint.name, &endpoint.base_url).await?;
-        let model = request.model.as_deref().filter(|m| !m.is_empty()).unwrap_or(&endpoint.default_model);
-        let max_tokens = request.max_tokens.unwrap_or(MAX_TOKENS);
-        let call = transport::Call {
-            http: &self.clients.http,
-            endpoint,
-            credential: &credential,
-            model,
-            max_tokens,
-            request: &request,
-        };
-        match endpoint.api {
-            LlmApi::Anthropic => anthropic::chat(call).await,
-            LlmApi::OpenAi => openai::chat(call).await,
-            LlmApi::Gemini => gemini::chat(call).await,
+        let call = self.call(request).await?;
+        match call.endpoint.api {
+            LlmApi::Anthropic => anthropic::chat(&call).await,
+            LlmApi::OpenAi => openai::chat(&call).await,
+            LlmApi::Gemini => gemini::chat(&call).await,
+        }
+    }
+
+    async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
+        let call = self.call(request).await?;
+        match call.endpoint.api {
+            LlmApi::Anthropic => anthropic::stream(call).await,
+            LlmApi::OpenAi => openai::stream(call).await,
+            LlmApi::Gemini => gemini::stream(call).await,
         }
     }
 }
 
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod tests;

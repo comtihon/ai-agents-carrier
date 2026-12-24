@@ -142,7 +142,8 @@ async fn who_may_use_a_machine_can_change() {
     let api = api(&[]).await;
     let (id, _) = connected(&api).await;
     let path = format!("{RUNNERS}/{id}");
-    let changed = api.call("PATCH", &path, Some(&json!({ "visibility": "public", "name": " Desk " }))).await.expect(200);
+    let changed =
+        api.call("PATCH", &path, Some(&json!({ "visibility": "public", "name": " Desk " }))).await.expect(200);
     assert_eq!((&changed["visibility"], &changed["name"]), (&json!("public"), &json!("Desk")));
     assert!(changed.get("secret_hash").is_none(), "the hash of the credential is shown");
     let limited = api.call("PATCH", &path, Some(&json!({ "agent_concurrency": { "fake": 2 } }))).await.expect(200);
@@ -176,8 +177,8 @@ async fn proxies_refuse_whoever_has_no_grant() {
 }
 
 /// The API on a real socket, which WebSockets need.
-struct Served {
-    address: String,
+pub struct Served {
+    pub address: String,
     stop: CancellationToken,
 }
 
@@ -187,7 +188,7 @@ impl Drop for Served {
     }
 }
 
-async fn serve(app: App) -> Served {
+pub async fn serve(app: App) -> Served {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let stop = CancellationToken::new();
@@ -232,7 +233,8 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     }
 
     let mut control = dial(&served, "/connect", &token).await.unwrap();
-    let hello = json!({ "jsonrpc": "2.0", "id": "register", "method": "_proxy/register", "params": { "agents": ["fake"] } });
+    let hello =
+        json!({ "jsonrpc": "2.0", "id": "register", "method": "_proxy/register", "params": { "agents": ["fake"] } });
     control.send(Message::text(hello.to_string())).await.unwrap();
     let reply = loop {
         if let Message::Text(text) = control.next().await.unwrap().unwrap() {

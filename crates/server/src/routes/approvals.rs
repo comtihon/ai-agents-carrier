@@ -170,4 +170,3 @@ async fn veto(State(app): App, User(caller): User, Param(id): Param<String>, bod
     let case = app.desk.veto(&id, &by).await?.ok_or_else(closed)?;
     answer(case.to_response(false))
 }
-

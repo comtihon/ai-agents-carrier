@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use carrier_core::model::{Caller, WorkflowDefinition};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
-use carrier_core::{Result, Value};
+use carrier_core::{json, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_store::Store;
 use carrier_workflow::packs::Pack;
@@ -136,4 +136,19 @@ async fn shipped_workflows_can_be_saved_and_their_moved_days_are_listed() {
     let notices = world.definitions.check_stored(&*workflows).await.unwrap();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].message.contains("fired on Tue,Wed,Thu,Fri,Sat"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn readers_of_the_old_shape_of_answers_are_listed() {
+    let world = World::new(Database::Memory(Store::memory())).await;
+    let ask = json!({"id": "ask", "type": "ask_context", "questions": ["Where?"], "output_key": "answers"});
+    let old = json!({"id": "old", "type": "python", "code": "output = state['answers']['corrections']['0']"});
+    let gate = json!({"id": "gate", "type": "switch", "routes": [{"when": "answers.get('approved')", "next": "new"},
+        {"next": "END"}]});
+    let new = json!({"id": "new", "type": "python", "code": "output = state['answers']['0']"});
+    world.save(json!({"id": "wf", "steps": [ask, old, gate, new]})).await;
+    let notices = world.definitions.check_stored(&*world.store.repository()).await.unwrap();
+    let steps: Vec<_> = notices.iter().map(|n| n.step_id.as_deref().unwrap()).collect();
+    assert_eq!(steps, ["old", "gate"], "{notices:?}");
+    assert!(notices[0].message.contains("answers.corrections") && notices[0].message.contains("answers['0']"));
 }

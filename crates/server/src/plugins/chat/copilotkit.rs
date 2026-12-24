@@ -48,11 +48,7 @@ const ACTIONS: [Action; 5] = [
         description: "Start a new run of a workflow graph.",
         parameters: &[GRAPH, ("request", "The user request / task description")],
     },
-    Action {
-        name: "getGraphRun",
-        description: "Get the current status of a workflow run.",
-        parameters: &[GRAPH, RUN],
-    },
+    Action { name: "getGraphRun", description: "Get the current status of a workflow run.", parameters: &[GRAPH, RUN] },
     Action {
         name: "approveGraphRun",
         description: "Approve a workflow run that is waiting for human approval.",
@@ -90,13 +86,7 @@ async fn root(State(app): App, User(caller): User, method: Method, body: Bytes) 
     request.answer(&method, "").await
 }
 
-async fn below(
-    State(app): App,
-    User(caller): User,
-    Path(path): Path<String>,
-    method: Method,
-    body: Bytes,
-) -> Response {
+async fn below(State(app): App, User(caller): User, Path(path): Path<String>, method: Method, body: Bytes) -> Response {
     let request = Request { app: &app, caller: &caller, body: serde_json::from_slice(&body).ok() };
     request.answer(&method, &path).await
 }
@@ -110,9 +100,7 @@ fn failure(status: StatusCode, text: impl Into<String>) -> Response {
 }
 
 fn info() -> Response {
-    let parameter = |(name, description): &(&str, &str)| {
-        json!({ "name": name, "type": "string", "description": description, "required": true })
-    };
+    let parameter = |(name, description): &(&str, &str)| json!({ "name": name, "type": "string", "description": description, "required": true });
     let action = |action: &Action| {
         json!({
             "name": action.name,
@@ -120,9 +108,7 @@ fn info() -> Response {
             "parameters": action.parameters.iter().map(parameter).collect::<Vec<_>>(),
         })
     };
-    let agent = |(name, description): &(&str, &str)| {
-        json!({ "name": name, "description": description, "type": "langgraph_agui" })
-    };
+    let agent = |(name, description): &(&str, &str)| json!({ "name": name, "description": description, "type": "langgraph_agui" });
     axum::Json(json!({
         "actions": ACTIONS.iter().map(action).collect::<Vec<_>>(),
         "agents": AGENTS.iter().map(agent).collect::<Vec<_>>(),
@@ -202,9 +188,7 @@ impl Request<'_> {
         let run = match name {
             "listGraphs" => {
                 let graphs = app.workflows.list(caller).await?;
-                let graph = |w: &carrier_core::model::WorkflowDefinition| {
-                    json!({ "id": w.id, "name": w.name, "description": w.description })
-                };
+                let graph = |w: &carrier_core::model::WorkflowDefinition| json!({ "id": w.id, "name": w.name, "description": w.description });
                 return Ok(json!({ "graphs": graphs.iter().map(graph).collect::<Vec<_>>() }));
             }
             "startGraphRun" => {

@@ -7,7 +7,7 @@ use carrier_core::{json, Error, Object};
 use carrier_integrations::github::manifest::{CarrierUrls, ManifestRequest};
 use carrier_integrations::github::{GitHubSettingsRequest, InstallationView, SetupQuery};
 
-use super::{parts_of, super_admin, verified, Delivery, Integrations, Parts};
+use super::{opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
 use crate::app::Services;
 use crate::http::{Admitted, ApiError, ApiResult, App, Json, Param, Params, Proof, Routes, User};
 use crate::plugins::integrations::deployment::public_url;
@@ -85,6 +85,7 @@ fn to_ui(app: &Services, fragment: &str) -> Admitted {
 /// Where GitHub sends the browser after an installation. The sealed state in
 /// the query says that a super admin began it.
 async fn setup_done(app: Arc<Services>, mut request: Request) -> Result<Admitted, ApiError> {
+    opened_by_a_person(&request)?;
     let params = request.extract_parts::<Params>().await?;
     let text = |name| params.text(name).map(str::to_owned);
     let query = SetupQuery {
@@ -122,6 +123,7 @@ async fn start_manifest(
 /// Where GitHub sends the browser after it created the App; authenticated by
 /// its sealed state, too.
 async fn manifest_done(app: Arc<Services>, mut request: Request) -> Result<Admitted, ApiError> {
+    opened_by_a_person(&request)?;
     let params = request.extract_parts::<Params>().await?;
     let base = app.settings.app.base_url.trim_end_matches('/');
     let github = &parts_of(&request)?.github;

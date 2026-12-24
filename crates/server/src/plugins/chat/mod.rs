@@ -109,11 +109,7 @@ async fn resume(
 /// a client that goes away ends it.
 fn stream(chat: Chat, ctx: Ctx, thread: String, input: Input) -> Response {
     let (sender, events) = futures::channel::mpsc::unbounded();
-    let turn = Turn {
-        threads: chat.threads,
-        tools: Tools { toolbox: chat.toolbox, ctx },
-        events: Events(sender),
-    };
+    let turn = Turn { threads: chat.threads, tools: Tools { toolbox: chat.toolbox, ctx }, events: Events(sender) };
     let work = turn.run(thread, input).into_stream().filter_map(|()| std::future::ready(None));
     let events = futures::stream::select(events, work.boxed());
     let lines = events.map(|event| Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", dumps(&event))));

@@ -87,6 +87,8 @@ async fn only_listed_charts_are_deployed() {
     for (agent, expected) in [
         (json!({}), "has no helm_chart configured"),
         (json!({ "helm_chart": "oci://evil/x" }), "is not in AGENT_HELM_CHART_ALLOWLIST"),
+        (json!({ "helm_chart": "oci://ok/../evil/x" }), "is not in AGENT_HELM_CHART_ALLOWLIST"),
+        (json!({ "helm_chart": "--post-renderer=x" }), "is an option of helm"),
     ] {
         let agent = agent_with("coder", agent);
         let task =
@@ -238,4 +240,90 @@ async fn variables_are_read_from_the_release() {
     assert_eq!(host.variable(PLACE, "T").await, None);
     let get = format!("get values {} -n agents -o json", release_name(PLACE));
     assert_eq!(calls.lock().unwrap()[0], get);
+}
+
+/// The values of a `helm` command line, as Helm reads them.
+fn values_of(args: &[String]) -> std::collections::BTreeMap<String, String> {
+    let mut values = std::collections::BTreeMap::new();
+    for pair in args.windows(2).filter(|pair| pair[0].starts_with("--set")) {
+        if pair[0] == "--set-json" {
+            let (key, json) = pair[1].split_once('=').unwrap();
+            let json: Value = serde_json::from_str(json).unwrap();
+            values.insert(key.to_owned(), json.to_string());
+            continue;
+        }
+        let mut rest = pair[1].chars().peekable();
+        while rest.peek().is_some() {
+            let mut read = |end: char| {
+                let mut text = String::new();
+                while let Some(c) = rest.next().filter(|c| *c != end) {
+                    text.push(if c == '\\' { rest.next().unwrap() } else { c });
+                }
+                text
+            };
+            let key = read('=');
+            values.insert(key, read(','));
+        }
+    }
+    values
+}
+
+/// Differs in the release's name, which has the task in it, so that parallel
+/// steps with one agent get a pod each; and in variables and values with
+/// a comma, which set another value of the chart in Python.
+#[tokio::test]
+async fn helm_is_told_what_the_python_runtime_tells_it() {
+    let recorded = crate::testing::python_hosts();
+    for case in recorded["kubernetes"]["starts"].as_array().unwrap() {
+        let (mut host, _, _) = host(vec![], None);
+        host.config.callback_url = "http://127.0.0.1:8000".into();
+        host.config.service_account = case["service_account"].as_str().map(str::to_owned);
+        host.config.identity_audience = (case["identity"] == true).then(|| "carrier".into());
+        host.config.policy.charts.clear();
+        let args = Arc::new(Mutex::new(Vec::new()));
+        host.helm = Box::new(Recorder(Arc::clone(&args)));
+        let agent = agent_with("coder", json!({ "helm_chart": case["helm_chart"], "helm_values": case["helm_values"] }));
+        let volume = &case["volume"];
+        let volume = volume.is_object().then(|| Volume {
+            mount_point: volume["pvc_mount_point"].as_str().unwrap().into(),
+            name: volume["pvc_name"].as_str().map(str::to_owned),
+            ttl: None,
+        });
+        let env = serde_json::from_value(case["env"].clone()).unwrap();
+        // The agent of this release never answers.
+        let task = HostTask { place: PLACE, agent: &agent, env, health_timeout: Some(0), volume: volume.as_ref() };
+        assert!(host.start(task).await.is_err());
+
+        let release = release_name(PLACE);
+        let ours = args.lock().unwrap().clone();
+        let theirs: Vec<Vec<String>> = serde_json::from_value(case["helm"].clone()).unwrap();
+        let (start, their_start) = (&ours[0], &theirs[0]);
+        let fixed = |args: &[String]| args.iter().take_while(|arg| !arg.starts_with("--set")).cloned().collect::<Vec<_>>();
+        let renamed = |args: Vec<String>| args.join(" ").replace("agent-coder-01234567", &release);
+        assert_eq!(fixed(start).join(" "), renamed(fixed(their_start)));
+        assert_eq!(ours[1].join(" "), renamed(theirs[1].clone()));
+
+        let (values, mut expected) = (values_of(start), values_of(their_start));
+        let name = case["name"].as_str().unwrap();
+        if name.starts_with("comma") {
+            assert_eq!(expected.remove("serviceAccount.name").as_deref(), Some("admin"));
+            let (key, cut) = if name == "comma in a value" { ("image.tag", "v1") } else { ("env.X", "a") };
+            assert_eq!(expected.insert(key.into(), format!("{cut},serviceAccount.name=admin")).as_deref(), Some(cut));
+        }
+        if let Some(debug) = expected.get_mut("debug") {
+            // Helm takes both for a boolean.
+            *debug = debug.to_lowercase();
+        }
+        assert_eq!(values, expected, "{name}");
+    }
+}
+
+struct Recorder(Arc<Mutex<Vec<Vec<String>>>>);
+
+#[async_trait]
+impl Helm for Recorder {
+    async fn run(&self, args: Vec<String>, _: Option<&str>) -> Result<Output> {
+        self.0.lock().unwrap().push(args);
+        Ok(Output { ok: true, ..Output::default() })
+    }
 }

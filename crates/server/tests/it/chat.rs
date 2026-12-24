@@ -1,16 +1,21 @@
 //! The chat, with a model that follows a script.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use carrier_core::ports::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, LlmProvider, McpTools, ToolCall, ToolSpec, Usage};
+use carrier_core::ports::{
+    ChatEvent, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStream, Llm, LlmProvider, McpTools, ToolCall,
+    ToolSpec, Usage,
+};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_server::app::{Base, Extensions, Foundation, Plugin};
 use carrier_server::plugins::chat::ChatPlugin;
 use carrier_server::plugins::management::Toolbox;
 use carrier_server::plugins::Links;
 use carrier_store::Store;
+use futures::StreamExt;
 
 use crate::access::Guarded;
 use crate::support::{Api, Reply};
@@ -20,6 +25,29 @@ use crate::support::{Api, Reply};
 struct Script {
     answers: Arc<Mutex<VecDeque<ChatMessage>>>,
     asked: Arc<Mutex<Vec<ChatRequest>>>,
+    /// The pieces of the next answer, and whether it breaks off after them.
+    /// What is left out is given in one piece.
+    pieces: Arc<Mutex<Option<Pieces>>>,
+    /// Set when a stream is dropped before its end.
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Whole,
+    Broken,
+    /// Never: nothing comes after the pieces.
+    Silent,
+}
+
+type Pieces = (Vec<&'static str>, End);
+
+struct OnDrop(Arc<AtomicBool>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Script {
@@ -46,6 +74,28 @@ impl Llm for Script {
         let message = self.answers.lock().unwrap().pop_front();
         let message = message.ok_or_else(|| Error::Upstream("the model is out of answers".into()))?;
         Ok(ChatResponse { message, usage: Usage::default(), model: "m".into() })
+    }
+
+    async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
+        let answer = self.chat(request).await?;
+        let (pieces, end) = self.pieces.lock().unwrap().take().unwrap_or((Vec::new(), End::Whole));
+        let mut events: Vec<_> = pieces.iter().map(|piece| Ok(ChatEvent::Text((*piece).to_owned()))).collect();
+        if pieces.is_empty() && !answer.message.content.is_empty() {
+            events.push(Ok(ChatEvent::Text(answer.message.content.clone())));
+        }
+        match end {
+            End::Whole => events.push(Ok(ChatEvent::Done(answer))),
+            End::Broken => events.push(Err(Error::Unavailable("the answer broke off".into()))),
+            End::Silent => {
+                let guard = OnDrop(Arc::clone(&self.cancelled));
+                let silence = futures::stream::once(async move {
+                    let _guard = guard;
+                    std::future::pending().await
+                });
+                return Ok(futures::stream::iter(events).chain(silence).boxed());
+            }
+        }
+        Ok(futures::stream::iter(events).boxed())
     }
 }
 
@@ -159,6 +209,68 @@ async fn the_stream_has_the_form_clients_read() {
     assert!(matches!(named("list_workflows")[..], [tool] if tool.description != "theirs"));
 }
 
+/// One event per piece of the text, as the model writes it.
+#[tokio::test]
+async fn an_answer_is_shown_while_it_is_written() {
+    let script = Script::default();
+    let api = api(&script, &Store::memory()).await;
+    let pieces = vec!["Grüße. ", "Two ", "words\n"];
+    script.next(vec![text(&pieces.concat())]);
+    *script.pieces.lock().unwrap() = Some((pieces, End::Whole));
+    let reply = api.post("/api/v1/chat", json!({ "message": "hi", "thread_id": "t" })).await;
+    let expected = [
+        r#"data: {"type": "token", "content": "Gr\u00fc\u00dfe. "}"#,
+        r#"data: {"type": "token", "content": "Two "}"#,
+        r#"data: {"type": "token", "content": "words\n"}"#,
+        r#"data: {"type": "done", "thread_id": "t"}"#,
+        "",
+    ];
+    assert_eq!(String::from_utf8(reply.bytes).unwrap(), expected.join("\n\n"));
+}
+
+#[tokio::test]
+async fn a_secret_cut_in_two_is_shown_and_stored_masked() {
+    let script = Script::default();
+    let api = api(&script, &Store::memory()).await;
+    let pieces = vec!["It is ghp_0123456789abc", "defghijklmnopqrstuvwxyz", ", see"];
+    script.next(vec![text(&pieces.concat()), text("Bye")]);
+    *script.pieces.lock().unwrap() = Some((pieces, End::Whole));
+    let shown: String = say(&api, json!("t"), "tell me").await.iter().filter_map(|e| e["content"].as_str()).collect();
+    assert_eq!(shown, "It is [REDACTED], see");
+    say(&api, json!("t"), "again").await;
+    assert_eq!(script.last().messages[2].content, "It is [REDACTED], see");
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_an_error_and_not_kept() {
+    let script = Script::default();
+    let api = api(&script, &Store::memory()).await;
+    script.next(vec![calls("I will", &[("run_workflow", json!({}))]), text("Here")]);
+    *script.pieces.lock().unwrap() = Some((vec!["I ", "will"], End::Broken));
+    let events = say(&api, json!("t"), "one").await;
+    let token = |text: &str| json!({ "type": "token", "content": text });
+    assert_eq!(events, [token("I "), token("will"), json!({ "type": "error", "message": "the answer broke off" })]);
+    say(&api, json!("t"), "two").await;
+    let said: Vec<String> = script.last().messages[1..].iter().map(|m| m.content.clone()).collect();
+    assert_eq!(said, ["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_ends_the_request_to_the_model() {
+    let script = Script::default();
+    let api = api(&script, &Store::memory()).await;
+    script.next(vec![text("")]);
+    *script.pieces.lock().unwrap() = Some((vec!["Well, "], End::Silent));
+    let request = axum::http::Request::post("/api/v1/chat").header("content-type", "application/json");
+    let request = request.body(axum::body::Body::from(json!({ "message": "hi" }).to_string())).unwrap();
+    let response = tower::ServiceExt::oneshot(api.app.router(), request).await.unwrap();
+    let mut body = response.into_body().into_data_stream();
+    assert!(String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap().contains("Well, "));
+    assert!(!script.cancelled.load(Ordering::SeqCst));
+    drop(body);
+    assert!(script.cancelled.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn a_new_conversation_gets_an_id() {
     let script = Script::default();
@@ -219,7 +331,10 @@ async fn tools_run_with_the_permissions_of_the_caller() {
 
     let tools = [
         ("get_workflow", json!({ "workflow_id": "gate" })),
-        ("create_datasource", json!({ "source_id": "s", "name": "S", "base_url": "https://s.example.com", "operations_json": "[]" })),
+        (
+            "create_datasource",
+            json!({ "source_id": "s", "name": "S", "base_url": "https://s.example.com", "operations_json": "[]" }),
+        ),
         ("ds_shop_orders", json!({})),
     ];
     script.next(vec![calls("", &tools), text("No.")]);
@@ -242,9 +357,12 @@ async fn tools_run_with_the_permissions_of_the_caller() {
 async fn copilotkit_shows_its_actions_and_runs_them() {
     let api = api(&Script::default(), &Store::memory()).await;
     api.post("/api/v1/workflows", gate()).await.expect(201);
-    for (method, path, body) in [("GET", "/copilotkit", None), ("POST", "/copilotkit", None), ("POST", "/copilotkit/info", Some(json!({})))] {
+    for (method, path, body) in
+        [("GET", "/copilotkit", None), ("POST", "/copilotkit", None), ("POST", "/copilotkit/info", Some(json!({})))]
+    {
         let info = api.call(method, path, body.as_ref()).await.expect(200);
-        let names: Vec<&str> = info["actions"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> =
+            info["actions"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["listGraphs", "startGraphRun", "getGraphRun", "approveGraphRun", "rejectGraphRun"]);
         assert_eq!(info["agents"][1]["type"], "langgraph_agui");
     }
@@ -271,7 +389,8 @@ async fn copilotkit_shows_its_actions_and_runs_them() {
 async fn a_run_records_what_its_steps_asked_the_model() {
     let script = Script::default();
     let api = api(&script, &Store::memory()).await;
-    let workflow = json!({ "id": "wf", "name": "W", "steps": [{ "id": "ask", "type": "llm", "user_template": "hello" }] });
+    let workflow =
+        json!({ "id": "wf", "name": "W", "steps": [{ "id": "ask", "type": "llm", "user_template": "hello" }] });
     api.post("/api/v1/workflows", workflow).await.expect(201);
     script.next(vec![text("hi there")]);
     let run = api.post("/api/v1/workflows/runs", json!({ "workflow_id": "wf", "user_request": "go" })).await;

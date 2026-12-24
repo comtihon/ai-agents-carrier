@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptionsBuilder, KillContainerOptions, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    StartContainerOptions, WaitContainerOptions,
+    CreateContainerOptions, CreateImageOptionsBuilder, KillContainerOptions, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::Docker;
 use carrier_core::ports::{ScriptOutput, ScriptRequest};
@@ -178,7 +178,8 @@ mod tests {
     #[tokio::test]
     async fn a_missing_image_is_pulled_once() {
         for (image, tag) in [("python:3.12-slim", ""), ("registry:5000/python", "latest")] {
-            let progress = ResponseTemplate::new(200).set_body_string("{\"status\":\"Pulling\"}\n{\"status\":\"Done\"}\n");
+            let progress =
+                ResponseTemplate::new(200).set_body_string("{\"status\":\"Pulling\"}\n{\"status\":\"Done\"}\n");
             let (_server, docker) = daemon(progress, tag).await;
             assert_eq!(create(&docker, of(image)).await.unwrap(), "c1");
         }
@@ -189,7 +190,9 @@ mod tests {
         let refused = [
             ResponseTemplate::new(404).set_body_json(json!({"message": "manifest unknown"})),
             // Docker reports what happens after it began in the stream.
-            ResponseTemplate::new(200).set_body_string("{\"errorDetail\":{\"message\":\"manifest unknown\"},\"error\":\"manifest unknown\"}\n"),
+            ResponseTemplate::new(200).set_body_string(
+                "{\"errorDetail\":{\"message\":\"manifest unknown\"},\"error\":\"manifest unknown\"}\n",
+            ),
         ];
         for answer in refused {
             let (_server, docker) = daemon(answer, "").await;

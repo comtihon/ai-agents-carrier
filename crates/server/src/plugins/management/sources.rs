@@ -45,7 +45,11 @@ fn operations(text: &str) -> Outcome<Vec<OperationDefinition>> {
 }
 
 fn auth(text: &str) -> Outcome<Option<Value>> {
-    if text.is_empty() { Ok(None) } else { parsed("auth_json", text).map(Some) }
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        parsed("auth_json", text).map(Some)
+    }
 }
 
 fn kind(text: &str) -> Outcome<SourceKind> {
@@ -235,9 +239,7 @@ fn imported_line(op: &ImportedOperation) -> String {
     const TARGET_CHARS: usize = 90;
     let query = || op.query.iter().flat_map(|query| query.chars()).take(TARGET_CHARS).collect();
     let target: String = op.path.clone().filter(|path| !path.is_empty()).unwrap_or_else(query);
-    let param = |p: &carrier_datasources::model::ParamSpec| {
-        format!("{}{}", p.name, if p.required { "" } else { "?" })
-    };
+    let param = |p: &carrier_datasources::model::ParamSpec| format!("{}{}", p.name, if p.required { "" } else { "?" });
     let params: Vec<String> = op.params.iter().map(param).collect();
     let params = if params.is_empty() { String::new() } else { format!(" params: {}", params.join(", ")) };
     let summary = match op.summary.trim() {

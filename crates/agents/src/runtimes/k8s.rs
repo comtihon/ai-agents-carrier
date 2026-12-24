@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use super::helm::{Cluster, Helm, HelmCli, KubeCluster};
+use super::helm_policy::literal;
 use super::{AgentHost, AgentHttp, HelmPolicy, HostTask, Place, Server};
 use crate::model::{edit_or_insert, PvcLease, WarmPod};
 use crate::ports::Binding;
@@ -66,19 +67,6 @@ fn arguments<const N: usize>(args: [&str; N]) -> Vec<String> {
     args.map(str::to_owned).to_vec()
 }
 
-/// `text` in a `--set` expression. Unescaped, a comma in a variable would set
-/// further values of the chart.
-fn literal(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\\' | ',' | '.' | '=' | '[' | ']' | '{' | '}') {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
-}
-
 /// `agent-{agent}-{task}-{run}`, at most 44 of the 53 characters Helm allows.
 /// Parallel steps with one agent get a release each. Clean-up finds a run's
 /// releases by the ends of the name, which other versions share.
@@ -106,7 +94,7 @@ impl K8sHost {
                 "AGENT_HELM_CHART_ALLOWLIST is empty: agents may deploy any chart; list the charts they use"
             );
         }
-        let cluster = Box::new(KubeCluster { namespace: config.namespace.clone() });
+        let cluster = Box::new(KubeCluster::new(&config.namespace));
         Self { config, http, tokens, warm, volumes, runs, helm: Box::new(HelmCli), cluster }
     }
 
@@ -118,9 +106,9 @@ impl K8sHost {
         let (kept, dropped) = HelmPolicy::values(&agent.helm_values);
         if !dropped.is_empty() {
             let keys = dropped.join(", ");
-            tracing::warn!(agent = agent.id, keys, "helm_values an agent may not set were ignored");
+            tracing::warn!(agent = agent.id, keys, "helm_values that are maps or that an agent may not set were ignored");
         }
-        kept.into_iter().for_each(|value| set("--set", value));
+        kept.into_iter().for_each(|[flag, value]| set(&flag, value));
         if let Some(account) = self.config.service_account.as_deref().filter(|a| !a.is_empty()) {
             set("--set", "serviceAccount.create=false".into());
             set("--set", format!("serviceAccount.name={account}"));
@@ -338,6 +326,10 @@ impl AgentHost for K8sHost {
                 agent.id
             ))
         })?;
+        if chart.starts_with('-') {
+            let id = &agent.id;
+            return Err(Error::Invalid(format!("K8sRuntime: '{chart}' of agent '{id}' is an option of helm, not a chart")));
+        }
         if !self.config.policy.allows_chart(chart) {
             return Err(Error::Invalid(format!(
                 "K8sRuntime: chart '{chart}' of agent '{}' is not in AGENT_HELM_CHART_ALLOWLIST",

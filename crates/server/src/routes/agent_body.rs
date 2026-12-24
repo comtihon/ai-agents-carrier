@@ -127,7 +127,12 @@ impl AgentBody {
     }
 
     /// `stored` with what the body says.
-    pub async fn apply(self, app: &Services, stored: AgentDefinition, place: Placement) -> Result<AgentDefinition, Error> {
+    pub async fn apply(
+        self,
+        app: &Services,
+        stored: AgentDefinition,
+        place: Placement,
+    ) -> Result<AgentDefinition, Error> {
         let addons = match self.addons {
             Some(raw) => parse_addons(app, raw).await?,
             None => stored.addons,

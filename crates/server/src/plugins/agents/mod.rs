@@ -42,6 +42,7 @@ use carrier_core::Result;
 use carrier_steps::MetaLlm;
 use carrier_store::blob::{GcsUrlSigner, GcsWorkspaces};
 use carrier_store::Store;
+use carrier_workflow::trace::TracedLlms;
 
 use self::background::Presence;
 use self::broker::Broker;
@@ -122,16 +123,14 @@ fn desk(
             margin_s: quota.resume_margin.as_secs(),
             retry_s: quota.retry.as_secs(),
         },
-        judge: Judge {
-            llm: llms(support),
-            provider: llm.meta_provider.clone(),
-            model: Some(llm.meta_model.clone()),
-        },
+        judge: Judge { llm: llms(support), provider: llm.meta_provider.clone(), model: Some(llm.meta_model.clone()) },
     }
 }
 
-fn llms(support: &AgentSupport) -> Arc<dyn LlmProvider> {
-    support.llms.clone().unwrap_or_else(|| Arc::new(NoLlms))
+/// The models carrier itself asks about agents, with the calls in the trace of
+/// their run.
+pub(super) fn llms(support: &AgentSupport) -> Arc<dyn LlmProvider> {
+    Arc::new(TracedLlms::new(support.llms.clone().unwrap_or_else(|| Arc::new(NoLlms))))
 }
 
 fn k8s(base: &Base, http: &AgentHttp) -> K8sHost {
@@ -164,8 +163,7 @@ fn hosted(base: &Base, desk: &Desk, k8s: &Arc<K8sHost>, http: &AgentHttp) -> Vec
         Arc::new(HostedRuntime::new(desk.clone(), Arc::clone(k8s) as _, http.clone(), polling())),
     ];
     let login = agents.docker_registry_username.clone().zip(agents.docker_registry_password.as_ref());
-    let login =
-        login.map(|(username, password)| RegistryLogin { username, password: password.expose().to_owned() });
+    let login = login.map(|(username, password)| RegistryLogin { username, password: password.expose().to_owned() });
     match DockerHost::new(http.clone(), login, url) {
         Ok(docker) => {
             runtimes.push(Arc::new(HostedRuntime::new(desk.clone(), Arc::new(docker), http.clone(), polling())));
@@ -206,8 +204,7 @@ impl Fleet {
         let url = base.settings.runner_facing_url();
         let (hub, runners) = (Arc::clone(&self.hub), Arc::clone(&self.runners));
         let runner = Arc::new(RunnerRuntime::new(desk.clone(), hub, runners, url, config.wait));
-        let times =
-            PoolTimes { grace: config.pool_grace, wait: Some(config.pool_wait).filter(|wait| !wait.is_zero()) };
+        let times = PoolTimes { grace: config.pool_grace, wait: Some(config.pool_wait).filter(|wait| !wait.is_zero()) };
         let pool = PoolRuntime::new(desk.clone(), Arc::clone(&self.pools), Arc::clone(&runner), times);
         [runner, Arc::new(pool)]
     }
@@ -257,6 +254,7 @@ impl Plugin for AgentsPlugin {
 
         let fleet = Fleet::new(base);
         let slots = Slots::new(store.leases(), Arc::clone(&base.agents), Arc::clone(&fleet.runners));
+        let slots = slots.with_timing(settings.agents.concurrency_ttl, settings.agents.concurrency_poll);
         let signer = signer(base).await;
         let archives: Arc<dyn WorkspaceArchives> =
             Arc::new(GcsWorkspaces::new(signer.clone(), settings.runners.workspace_url_ttl));
@@ -329,12 +327,7 @@ impl Plugin for AgentsPlugin {
             slots,
             queue,
             release,
-            callbacks: AgentCallbacks {
-                runs,
-                tasks: store.repository(),
-                resumer,
-                notifier: Arc::clone(&notifier),
-            },
+            callbacks: AgentCallbacks { runs, tasks: store.repository(), resumer, notifier: Arc::clone(&notifier) },
             access: Arc::clone(&base.access),
             broker: Broker::new(base, &authority, support.upstreams.as_ref()),
             signer,

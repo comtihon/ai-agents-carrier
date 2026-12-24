@@ -9,6 +9,7 @@ use kube::api::{Api, DeleteParams, ListParams, PostParams};
 use kube::Client;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Output {
@@ -64,7 +65,8 @@ pub(super) trait Cluster: Send + Sync {
 }
 
 pub(super) struct KubeCluster {
-    pub namespace: String,
+    namespace: String,
+    client: OnceCell<Client>,
 }
 
 fn is_status(error: &kube::Error, code: u16) -> bool {
@@ -76,8 +78,13 @@ fn unavailable(error: kube::Error) -> Error {
 }
 
 impl KubeCluster {
+    pub fn new(namespace: &str) -> Self {
+        Self { namespace: namespace.to_owned(), client: OnceCell::new() }
+    }
+
+    /// Made when it is first needed: most deployments have no cluster.
     async fn client(&self) -> Result<Client> {
-        Client::try_default().await.map_err(unavailable)
+        self.client.get_or_try_init(Client::try_default).await.cloned().map_err(unavailable)
     }
 }
 
@@ -137,8 +144,58 @@ impl Cluster for KubeCluster {
 #[cfg(test)]
 mod tests {
     use carrier_core::{json, Value};
+    use carrier_net::test_server::TestServer;
 
     use super::*;
+    use crate::testing::{python_hosts, HttpCall};
+
+    #[tokio::test]
+    async fn the_cluster_is_asked_what_the_python_runtime_asks_it() {
+        let recorded = python_hosts()["kubernetes"].clone();
+        let server = TestServer::with(|request| {
+            let call = HttpCall::parse(request);
+            match (call.method.as_str(), call.path.rsplit('/').next().unwrap()) {
+                ("GET", "secrets") => (200, json!({ "metadata": {}, "items": [{ "metadata": { "name": "lock" } }] })),
+                ("GET", "pods") => (200, json!({ "metadata": {}, "items": [] })),
+                ("POST", _) => (409, json!({ "code": 409, "reason": "AlreadyExists", "message": "", "status": "Failure" })),
+                (_, "cache") => (404, json!({ "code": 404, "reason": "NotFound", "message": "", "status": "Failure" })),
+                _ => (200, json!({ "kind": "Status", "apiVersion": "v1", "status": "Success", "metadata": {} })),
+            }
+        })
+        .await;
+        let config = kube::Config::new(server.url().parse().unwrap());
+        let client = OnceCell::from(Client::try_from(config).unwrap());
+        let cluster = KubeCluster { namespace: "agents".into(), client };
+
+        let mut seen = 0;
+        let mut asked = |recorded: &Value| {
+            let calls: Vec<HttpCall> = server.requests()[seen..].iter().map(|r| HttpCall::parse(r)).collect();
+            seen += calls.len();
+            assert_eq!(calls.len(), recorded.as_array().unwrap().len(), "{calls:?}");
+            for (mut ours, theirs) in calls.into_iter().zip(HttpCall::list(recorded)) {
+                if ours.method == "DELETE" {
+                    // Options with nothing in them.
+                    assert_eq!(ours.body, json!({}));
+                    ours.body = Value::Null;
+                }
+                if let Some(body) = ours.body.as_object_mut() {
+                    // The Python client leaves out what the path says.
+                    assert_eq!(body.remove("kind"), Some(json!("PersistentVolumeClaim")));
+                    assert_eq!(body.remove("apiVersion"), Some(json!("v1")));
+                }
+                assert_eq!(ours, theirs);
+            }
+        };
+        cluster.create_claim("cache").await.unwrap();
+        let volume = recorded["starts"].as_array().unwrap().iter().find(|case| case["name"] == "volume").unwrap();
+        asked(&volume["kubernetes"]);
+        cluster.unlock("rel").await.unwrap();
+        asked(&recorded["unlock"]);
+        assert_eq!(cluster.pod_status("rel").await.unwrap(), None);
+        asked(&recorded["pod_status"]);
+        cluster.delete_claim("cache").await.unwrap();
+        asked(&recorded["delete_claim"]);
+    }
 
     #[test]
     fn the_reason_a_container_does_not_run_says_more_than_the_phase() {

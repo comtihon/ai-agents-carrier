@@ -2,8 +2,8 @@
 
 use carrier_core::{json, Value};
 
+use crate::jmes::search;
 use crate::model::{Paginate, PaginateType};
-use crate::template::search;
 
 /// Position in a walk over the pages of one operation.
 pub(crate) trait Pager: Send {

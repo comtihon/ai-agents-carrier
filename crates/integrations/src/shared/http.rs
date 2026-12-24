@@ -6,7 +6,7 @@ use carrier_core::{Error, Value};
 use carrier_net::mask::mask_text;
 use carrier_net::HttpClient;
 use futures::StreamExt;
-use reqwest::RequestBuilder;
+use reqwest::{RequestBuilder, Response};
 use serde::Serialize;
 
 use super::json::cut;
@@ -84,7 +84,11 @@ impl Reply {
 
 /// Send `request` and read the whole answer. `Err` only without an answer.
 pub async fn exchange(http: &HttpClient, request: RequestBuilder, timeout: Duration) -> Result<Reply, Error> {
-    let response = http.send(request.timeout(timeout)).await?;
+    read_reply(http.send(request.timeout(timeout)).await?).await
+}
+
+/// Read the rest of `response`.
+pub async fn read_reply(response: Response) -> Result<Reply, Error> {
     let status = response.status().as_u16();
     let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
     let retry_after = retry_after.map(Duration::from_secs);

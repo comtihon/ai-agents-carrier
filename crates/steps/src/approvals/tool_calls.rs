@@ -1,7 +1,6 @@
 //! Approvals for calls made outside a workflow step: tools of agents and the
 //! data source editor.
 
-
 use async_trait::async_trait;
 use carrier_core::model::Caller;
 use carrier_core::Result;

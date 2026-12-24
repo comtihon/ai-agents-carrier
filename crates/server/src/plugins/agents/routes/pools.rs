@@ -12,7 +12,7 @@ use carrier_core::model::{Caller, Visibility};
 use carrier_core::{json, Error, Result, Value};
 use serde::Deserialize;
 
-use super::{answer, Agents, AgentApi};
+use super::{answer, AgentApi, Agents};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Routes, User};
 use crate::routes::Presenter;
@@ -86,12 +86,7 @@ async fn create(
     Ok((StatusCode::CREATED, answer(present(&app, &api, &caller, &saved).await?)?))
 }
 
-async fn get(
-    State(app): App,
-    axum::Extension(api): Agents,
-    User(caller): User,
-    Param(id): Param<String>,
-) -> ApiResult {
+async fn get(State(app): App, axum::Extension(api): Agents, User(caller): User, Param(id): Param<String>) -> ApiResult {
     let pool = api.scoped_pools.get(&caller, &id).await?;
     answer(present(&app, &api, &caller, &pool).await?)
 }
@@ -126,11 +121,7 @@ async fn update(
     answer(present(&app, &api, &caller, &saved).await?)
 }
 
-async fn delete(
-    axum::Extension(api): Agents,
-    User(caller): User,
-    Param(id): Param<String>,
-) -> ApiResult<StatusCode> {
+async fn delete(axum::Extension(api): Agents, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
     let pool = api.scoped_pools.get(&caller, &id).await?;
     api.pools.check_deletable(&pool).await?;
     api.scoped_pools.delete(&caller, &id).await?;

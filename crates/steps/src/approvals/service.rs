@@ -9,7 +9,9 @@ use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{TimeDelta, Utc};
 use uuid::Uuid;
 
-use super::case::{history_key, Advice, ApprovalCase, CaseStatus, ChangePlan, DecisionSource, MetaLlmVerdict, Surface};
+use super::case::{
+    as_texts, history_key, Advice, ApprovalCase, CaseStatus, ChangePlan, DecisionSource, MetaLlmVerdict, Surface,
+};
 use super::{advice, announce};
 use crate::meta_llm::MetaLlm;
 
@@ -86,7 +88,7 @@ impl NewCase {
             targets: self.plan.targets,
             params: self.params,
             affected_rows: self.plan.affected_rows,
-            affected_sample: self.plan.sample,
+            affected_sample: as_texts(&self.plan.sample),
             affected_rows_label: self.plan.rows_label,
             change_kind: self.plan.change_kind,
             details: self.plan.details,

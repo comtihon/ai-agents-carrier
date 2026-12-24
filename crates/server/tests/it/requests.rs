@@ -39,7 +39,8 @@ async fn an_update_keeps_the_settings_it_does_not_mention() {
     assert_eq!(created["managed_by"], Value::Null);
     let created = api.get("/api/v1/workflows/wf").await.expect(200);
     let updated = api.call("PUT", "/api/v1/workflows/wf", Some(&gate("wf", json!({})))).await.expect(200);
-    for field in ["use_meta_llm", "fail_on_quota", "use_storage", "brain_access", "brain_write_prefixes", "created_at"] {
+    for field in ["use_meta_llm", "fail_on_quota", "use_storage", "brain_access", "brain_write_prefixes", "created_at"]
+    {
         assert_eq!(updated[field], created[field], "{field}");
     }
     assert_eq!(updated["description"], "");
@@ -113,6 +114,17 @@ async fn a_webhook_starts_a_run_for_whoever_proves_itself() {
     api.call("PUT", "/api/v1/workflows/signed", Some(&off)).await.expect(200);
     hook(&api, "signed", &[], body).await.expect(403);
     hook(&api, "signed", &[("x-webhook-signature", &shared)], body).await.expect(409);
+}
+
+/// The setting that is wrong may be the token, and the sender is a stranger.
+#[tokio::test]
+async fn a_webhook_does_not_quote_its_wrong_setting() {
+    let api = Api::new(&[]).await;
+    let step = json!({ "id": "hook", "type": "http", "auth_mode": "unit-test-token" });
+    let workflow = serde_json::from_value(json!({ "id": "w", "name": "w", "steps": [step] })).unwrap();
+    api.app.services.stored_workflows.put(&workflow).await.unwrap();
+    let refused = hook(&api, "w", &[("authorization", "Bearer x")], "{}").await.expect(503);
+    assert_eq!(refused, json!({ "detail": "The http trigger step 'hook' is not configured correctly" }));
 }
 
 #[tokio::test]

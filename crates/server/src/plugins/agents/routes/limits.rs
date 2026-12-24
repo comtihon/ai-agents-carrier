@@ -17,12 +17,8 @@ pub fn routes() -> Routes {
 }
 
 async fn concurrency(State(app): App, axum::Extension(api): Agents, User(caller): User, params: Params) -> ApiResult {
-    let viewer = Viewer {
-        caller: &caller,
-        visibility: &Rules,
-        workflows: &*app.stored_workflows,
-        policy: &*api.access,
-    };
+    let viewer =
+        Viewer { caller: &caller, visibility: &Rules, workflows: &*app.stored_workflows, policy: &*api.access };
     answer(api.slots.view(params.text("key"), &viewer).await?)
 }
 

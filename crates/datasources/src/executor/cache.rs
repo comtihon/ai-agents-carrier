@@ -6,11 +6,11 @@ use tokio::time::Instant;
 
 use carrier_core::model::DataRef;
 use carrier_core::{json, Object, Value};
+use carrier_expr::python_str;
 
 use crate::compute::canonical;
 use crate::source::Call;
 use crate::template::references;
-use crate::text::plain;
 
 /// Entries above which expired ones are swept.
 const SWEEP_ABOVE: usize = 500;
@@ -24,7 +24,7 @@ pub(super) struct Cache(Mutex<HashMap<String, (Instant, DataRef)>>);
 pub(super) fn key(call: &Call) -> String {
     let (source, op) = (&call.source, &call.op);
     let inputs = match source.cache.key_template.as_deref().filter(|t| !t.is_empty()) {
-        Some(template) => Value::String(plain(&call.scope.render_text(template))),
+        Some(template) => Value::String(python_str(&call.scope.render_text(template))),
         None => {
             let params: Object =
                 op.params.iter().filter_map(|p| Some((p.name.clone(), call.scope.param(&p.name)?.clone()))).collect();

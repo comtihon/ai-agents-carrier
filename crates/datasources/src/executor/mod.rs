@@ -24,11 +24,12 @@ use self::cache::Cache;
 use self::plan::Plan;
 use crate::compute::ComputePolicy;
 use crate::credentials::Credentials;
+use crate::jmes::search;
 use crate::model::{DataSourceDefinition, OperationDefinition};
 use crate::params;
 use crate::records::{iterate, load};
 use crate::source::{Adapters, Call, Cut, Fetched};
-use crate::template::{references, search, Reference, Scope, PARAMS};
+use crate::template::{references, Reference, Scope, PARAMS};
 
 /// Calls in flight when an operation runs once per upstream record.
 const FAN_OUT: usize = 5;

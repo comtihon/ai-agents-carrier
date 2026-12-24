@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use super::protocol::{answer, initialize_params, notification, request, Rpc, VERSION};
 use crate::shared::http::{context, ApiError, ApiResult};
 use crate::shared::json::cut;
+use crate::shared::sse::EventStream;
 
 const SESSION: &str = "mcp-session-id";
 const MAX_MESSAGE: usize = 32 << 20;
@@ -118,60 +119,12 @@ impl Rpc for HttpSession {
                     }
                 }
             }
-            if buffer.len().max(stream.pending.len()) > MAX_MESSAGE {
+            if buffer.len().max(stream.pending()) > MAX_MESSAGE {
                 return Err(Error::Upstream(format!("the MCP answer to {method} is too large")).into());
             }
         }
         let message = serde_json::from_slice(&buffer).unwrap_or_default();
         let missing = || Err(Error::Upstream(format!("the MCP server gave no answer to {method}")));
         Ok(answer(&message, id).unwrap_or_else(missing)?)
-    }
-}
-
-/// Splits server-sent events into the data of each.
-#[derive(Default)]
-struct EventStream {
-    pending: Vec<u8>,
-    data: Vec<String>,
-}
-
-impl EventStream {
-    fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        let searched = self.pending.len();
-        self.pending.extend_from_slice(chunk);
-        let mut events = Vec::new();
-        let mut start = 0;
-        let mut from = searched;
-        while let Some(end) = self.pending[from..].iter().position(|b| *b == b'\n').map(|i| from + i) {
-            let line = String::from_utf8_lossy(&self.pending[start..end]);
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    events.push(self.data.join("\n"));
-                    self.data.clear();
-                }
-            } else if let Some(data) = line.strip_prefix("data:") {
-                self.data.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
-            }
-            start = end + 1;
-            from = start;
-        }
-        self.pending.drain(..start);
-        events
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn events_arrive_in_any_pieces() {
-        let text = b": hi\r\nevent: message\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\nid: 3\ndata:x\n\n\n\ndata: unfinished";
-        for size in [1, 2, 7, text.len()] {
-            let mut stream = EventStream::default();
-            let events: Vec<_> = text.chunks(size).flat_map(|chunk| stream.feed(chunk)).collect();
-            assert_eq!(events, ["{\"a\":\n1}", "x"], "{size}");
-        }
     }
 }

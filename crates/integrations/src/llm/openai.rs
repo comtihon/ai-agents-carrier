@@ -1,18 +1,140 @@
 //! Chat completions of OpenAI and everything that copies them.
 
-use carrier_core::ports::{ChatMessage, ChatResponse, ChatRole, ToolCall, Usage};
+use carrier_core::ports::{ChatMessage, ChatResponse, ChatRole, ChatStream, ToolCall, Usage};
 use carrier_core::{json, Error, Result, Value};
 
-use super::transport::Call;
+use super::streaming::{self, Assemble};
+use super::transport::{Call, Wire};
 use crate::shared::json::{items, text};
 
-pub(super) async fn chat(call: Call<'_>) -> Result<ChatResponse> {
-    let url = format!("{}/chat/completions", call.endpoint.base_url.trim_end_matches('/'));
-    let answer = call.post(&url, &body(&call), |request| request.bearer_auth(call.credential)).await?;
-    read(&call, &answer)
+pub(super) async fn chat(call: &Call) -> Result<ChatResponse> {
+    read(call, &call.post(&wire(call, false)).await?)
 }
 
-fn body(call: &Call<'_>) -> Value {
+pub(super) async fn stream(call: Call) -> Result<ChatStream> {
+    let response = call.open(&wire(&call, true)).await?;
+    Ok(streaming::answer(call, response, Pieces::default(), read))
+}
+
+fn wire(call: &Call, streamed: bool) -> Wire {
+    let mut body = body(call);
+    if streamed {
+        body["stream"] = json!(true);
+        // Without it nothing says what the answer cost.
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    Wire {
+        url: format!("{}/chat/completions", call.endpoint.base_url.trim_end_matches('/')),
+        headers: vec![("authorization", format!("Bearer {}", call.credential))],
+        body,
+    }
+}
+
+/// The chunks of a streamed answer, put together again.
+#[derive(Default)]
+struct Pieces {
+    model: Value,
+    usage: Value,
+    finish_reason: Value,
+    content: String,
+    refusal: String,
+    calls: Vec<PartialCall>,
+    begun: bool,
+}
+
+#[derive(Default)]
+struct PartialCall {
+    index: Value,
+    id: String,
+    name: String,
+    /// JSON text in pieces, or the object itself.
+    arguments: Value,
+}
+
+impl Pieces {
+    /// Add to the call a piece belongs to. Some copies leave out the index, or
+    /// give every call the same one; there a new id is a new call.
+    fn add_call(&mut self, piece: &Value) {
+        let (index, id) = (&piece["index"], text(&piece["id"]));
+        let same = |call: &&mut PartialCall| {
+            let other = !id.is_empty() && !call.id.is_empty() && call.id != id;
+            !other && (index.is_null() || call.index == *index)
+        };
+        let known = self.calls.iter_mut().rev().find(same);
+        let mut new = PartialCall { index: index.clone(), ..PartialCall::default() };
+        let begun = known.is_some();
+        let call = known.unwrap_or(&mut new);
+        for (kept, given) in [(&mut call.id, id.clone()), (&mut call.name, text(&piece["function"]["name"]))] {
+            if kept.is_empty() {
+                *kept = given;
+            }
+        }
+        match &piece["function"]["arguments"] {
+            Value::String(more) => call.arguments = json!(text(&call.arguments) + more),
+            Value::Null => {}
+            whole => call.arguments = whole.clone(),
+        }
+        if !begun {
+            self.calls.push(new);
+        }
+    }
+}
+
+impl Assemble for Pieces {
+    fn take(&mut self, mut chunk: Value) -> String {
+        for (field, kept) in [("model", &mut self.model), ("usage", &mut self.usage)] {
+            if !chunk[field].is_null() {
+                *kept = chunk[field].take();
+            }
+        }
+        let choice = &chunk["choices"][0];
+        if !choice.is_object() {
+            return String::new();
+        }
+        self.begun = true;
+        if !choice["finish_reason"].is_null() {
+            self.finish_reason = choice["finish_reason"].clone();
+        }
+        let delta = &choice["delta"];
+        self.refusal.push_str(delta["refusal"].as_str().unwrap_or_default());
+        for piece in items(&delta["tool_calls"]) {
+            self.add_call(piece);
+        }
+        let more = content(&delta["content"]);
+        self.content.push_str(&more);
+        more
+    }
+
+    /// The usage comes after the last choice, so only the end of the stream
+    /// is the end.
+    fn ended(&self) -> bool {
+        false
+    }
+
+    fn whole(&self) -> bool {
+        !self.finish_reason.is_null()
+    }
+
+    fn finish(self) -> Value {
+        let call =
+            |call: PartialCall| json!({"id": call.id, "function": {"name": call.name, "arguments": call.arguments}});
+        let calls: Value = self.calls.into_iter().map(call).collect();
+        let message = json!({"content": self.content, "refusal": self.refusal, "tool_calls": calls});
+        let choice = json!({"finish_reason": self.finish_reason, "message": message});
+        let choices = if self.begun { json!([choice]) } else { json!([]) };
+        json!({"model": self.model, "usage": self.usage, "choices": choices})
+    }
+}
+
+/// Text, which some copies send in parts.
+fn content(content: &Value) -> String {
+    match content {
+        Value::Array(parts) => parts.iter().map(|p| text(&p["text"])).collect(),
+        other => text(other),
+    }
+}
+
+fn body(call: &Call) -> Value {
     let messages: Value = call.request.messages.iter().map(message).collect();
     let mut body = json!({"model": call.model, "messages": messages});
     // OpenAI's reasoning models refuse the old name, most copies do not know
@@ -54,7 +176,7 @@ fn message(message: &ChatMessage) -> Value {
     wire
 }
 
-fn read(call: &Call<'_>, answer: &Value) -> Result<ChatResponse> {
+fn read(call: &Call, answer: &Value) -> Result<ChatResponse> {
     let choice = &answer["choices"][0];
     let message = &choice["message"];
     if !message.is_object() {
@@ -86,10 +208,7 @@ fn read(call: &Call<'_>, answer: &Value) -> Result<ChatResponse> {
         };
         calls.push(ToolCall { id: text(&wire["id"]), name, arguments });
     }
-    let content = match &message["content"] {
-        Value::Array(parts) => parts.iter().map(|p| text(&p["text"])).collect(),
-        other => text(other),
-    };
+    let content = content(&message["content"]);
     let count = |value: &Value| value.as_u64().unwrap_or_default();
     let usage = &answer["usage"];
     let cached = count(&usage["prompt_tokens_details"]["cached_tokens"]);

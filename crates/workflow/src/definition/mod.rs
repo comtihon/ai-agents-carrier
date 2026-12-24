@@ -1,6 +1,7 @@
 //! What happens to a definition before it is stored or shown.
 
 pub mod layout;
+mod moved;
 pub mod normalize;
 mod prepare;
 mod stored;

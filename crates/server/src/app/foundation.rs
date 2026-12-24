@@ -17,6 +17,7 @@ use carrier_store::blob::{DirectoryBlobStore, GcsBlobStore, GcsConfig, GcsUrlSig
 use carrier_store::memory::MemoryBlobStore;
 use carrier_store::{Store, WorkflowFiles};
 
+use super::reporting;
 use super::vault::Vault;
 
 /// Carrier's own Google identity (Application Default Credentials).
@@ -86,8 +87,11 @@ impl Foundation {
         for warning in &settings.warnings {
             tracing::warn!("{warning}");
         }
+        reporting::install(&settings.error_reporting);
+        allow_template_env(&settings, &vars);
         let uri = settings.mongodb_uri()?;
         let store = Store::mongo(uri.expose(), &settings.mongodb.database).await?;
+        let store = store.with_unowned_grace(settings.run_ownership.unowned_grace);
         Ok(Self {
             workflows: workflows(&settings, &store),
             blobs: blobs(&settings, &adc, &tokens).await?,
@@ -113,7 +117,7 @@ impl Foundation {
         let trusted = HttpClient::trusted(HttpOptions::default())?;
         let tokens: Arc<dyn AccessTokens> = Arc::new(AdcTokens::new(trusted.clone(), AdcConfig::from_lookup(|_| None)));
         let secrets = Secrets::new(vars.clone(), Arc::new(GcpClient::new(trusted.clone(), tokens)))?;
-        let store = Store::memory();
+        let store = Store::memory().with_unowned_grace(settings.run_ownership.unowned_grace);
         Ok(Self {
             secrets: Arc::new(secrets),
             workflows: store.repository(),
@@ -136,6 +140,15 @@ impl Foundation {
         let sealer = self.google.as_ref().zip(key).map(|(google, key)| Sealer::new(google.client.clone(), key));
         Vault::new(Arc::clone(&self.secrets), sealer)
     }
+}
+
+/// Not for [`Foundation::memory`]: it holds for the whole process.
+fn allow_template_env(settings: &Settings, vars: &carrier_config::Vars) {
+    let env = settings.template_env(vars);
+    for name in &env.refused {
+        tracing::warn!("TEMPLATE_ENV_ALLOWLIST: {name} looks like a secret and stays hidden from templates");
+    }
+    carrier_expr::allow_env(env.allowed);
 }
 
 fn egress(settings: &Settings) -> EgressPolicy {

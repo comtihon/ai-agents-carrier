@@ -6,6 +6,7 @@ use carrier_core::step::{BuildContext, Step};
 use carrier_core::{Error, Result, Value};
 use serde::Serialize;
 
+use super::moved;
 use super::normalize::{check_ids, normalize_edges};
 use crate::compile::Compiler;
 use crate::on_finish;
@@ -67,12 +68,14 @@ impl Definitions {
             problems.extend(self.problems(&workflow).await);
             // A schedule that is wrong is among the problems already.
             for schedule in workflow.steps.iter().filter_map(|step| Schedule::of(&workflow.id, step).ok()?) {
-                problems.extend(schedule.config.moved_days().into_iter().map(|message| Problem {
-                    severity: Severity::Notice,
-                    workflow_id: workflow.id.clone(),
-                    step_id: Some(schedule.step_id.clone()),
-                    message,
-                }));
+                let days = schedule.config.moved_days().into_iter();
+                problems.extend(days.map(|message| notice(&workflow, &schedule.step_id, message)));
+            }
+            let steps = workflow.steps.iter();
+            let moved = steps.filter_map(|step| self.compiler.registry().get(&step.kind)?.moved_output(step));
+            for output in moved {
+                let readers = moved::readers(&workflow, &output).into_iter();
+                problems.extend(readers.map(|(step, message)| notice(&workflow, step, message)));
             }
         }
         Ok(problems)
@@ -155,6 +158,11 @@ impl Definitions {
             }
         }
     }
+}
+
+fn notice(workflow: &WorkflowDefinition, step_id: &str, message: String) -> Problem {
+    let (severity, workflow_id) = (Severity::Notice, workflow.id.clone());
+    Problem { severity, workflow_id, step_id: Some(step_id.to_owned()), message }
 }
 
 fn text<'a>(step: &'a Step, field: &str) -> Option<&'a str> {

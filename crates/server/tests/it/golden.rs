@@ -104,7 +104,8 @@ async fn answers_are_the_same_on_mongodb() {
 }
 
 async fn compare(api: &Api) {
-    let (script, answers) = (include_str!("../fixtures/golden/script.json"), include_str!("../fixtures/golden/answers.json"));
+    let (script, answers) =
+        (include_str!("../fixtures/golden/script.json"), include_str!("../fixtures/golden/answers.json"));
     compare_script(api, script, answers, DIFFERENT).await;
 }
 
@@ -132,7 +133,8 @@ pub async fn compare_script(api: &Api, script: &str, answers: &str, different: &
     let mut found = Vec::new();
     for step in &script {
         let name = step["name"].as_str().unwrap();
-        let (method, path) = ["get", "post", "put", "delete"].iter().find_map(|m| Some((m, step[m].as_str()?))).unwrap();
+        let (method, path) =
+            ["get", "post", "put", "delete"].iter().find_map(|m| Some((m, step[m].as_str()?))).unwrap();
         let mut path = path.to_owned();
         for (name, value) in &normaliser.saved {
             path = path.replace(&format!("{{{name}}}"), value);

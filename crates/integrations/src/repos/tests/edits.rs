@@ -133,7 +133,7 @@ async fn only_who_may_change_an_item_can_push_a_change() {
     let eve = user("u-eve", "Eve", false);
     let saved = world.service.before_save(&eve, &existing, &mut renamed(&existing), None).await;
     let deleted = world.service.before_delete(&eve, &existing).await;
-    for (refused, verb) in [(saved, "change"), (deleted, "delete")] {
+    for (refused, verb) in [(saved.map(drop), "change"), (deleted, "delete")] {
         let expected = format!("Only the owner of agent 'reviewer' (or a super admin) may {verb} it");
         assert_eq!(refused, Err(Error::Forbidden(expected)));
     }

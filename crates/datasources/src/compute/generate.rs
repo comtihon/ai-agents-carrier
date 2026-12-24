@@ -65,7 +65,7 @@ fn parse_reply(text: &str) -> Result<Reply> {
 fn text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
-        other => crate::text::plain(other).trim().to_owned(),
+        other => carrier_expr::python_str(other).trim().to_owned(),
     }
 }
 

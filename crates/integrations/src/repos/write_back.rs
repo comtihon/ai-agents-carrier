@@ -1,6 +1,6 @@
 //! Changes in carrier to items that came from a repository.
 
-use carrier_auth::visibility::{can_edit, can_manage};
+use carrier_auth::visibility::{can_edit, can_manage, team_of};
 use carrier_core::model::{Caller, ItemSource, Visibility};
 use carrier_core::{Error, Result};
 
@@ -23,9 +23,10 @@ fn one_line(text: &str) -> String {
 }
 
 impl DefinitionRepos {
-    /// Call before storing `new` over `existing`, once: what was pushed cannot
-    /// be taken back. Then store it with `Scoped::update_written_back`, which
-    /// keeps the source that is set here.
+    /// Call before storing `new` over `existing`, once everything else that
+    /// can refuse the change has been checked: what was pushed cannot be taken
+    /// back. True when the repository has the change now; it then has to be
+    /// stored with `Scoped::store_written_back`.
     ///
     /// What the repository does not define (on or off, a limit, the layout) may
     /// be changed freely. Anything else is refused for a read-only repository,
@@ -37,7 +38,7 @@ impl DefinitionRepos {
         existing: &T,
         new: &mut T,
         visibility: Option<Visibility>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let repo = match existing.source() {
             Some(source) => self.repos.get(&source.repo_id).await?,
             None => None,
@@ -45,10 +46,11 @@ impl DefinitionRepos {
         let (Some(repo), Some(source)) = (repo, existing.source()) else {
             // An ordinary item, or one whose repository is gone.
             new.set_source(None);
-            return Ok(());
+            return Ok(false);
         };
         let stored = existing.ownership();
-        if visibility.is_some_and(|asked| asked != stored.visibility) {
+        let moved = team_of(new.ownership()) != team_of(stored);
+        if moved || visibility.is_some_and(|asked| asked != stored.visibility) {
             return Err(Error::Forbidden(format!(
                 "{} '{}' gets its visibility from repository '{}'",
                 T::RESOURCE.label(),
@@ -59,13 +61,13 @@ impl DefinitionRepos {
         let grants = std::mem::take(&mut new.ownership_mut().grants);
         *new.ownership_mut() = stored.clone();
         new.ownership_mut().grants = grants;
-        let source = if canonical(existing)? == canonical(new)? {
-            source.clone()
-        } else {
-            self.write_back(&repo, caller, existing, source, Some(new)).await?
-        };
+        if canonical(existing)? == canonical(new)? {
+            new.set_source(Some(source.clone()));
+            return Ok(false);
+        }
+        let source = self.write_back(&repo, caller, existing, source, Some(new)).await?;
         new.set_source(Some(source));
-        Ok(())
+        Ok(true)
     }
 
     /// Call before deleting an item: the same for its file.
@@ -142,11 +144,12 @@ impl DefinitionRepos {
         }
         let author = Signature { name: author, email: &self.config.commit_email };
         let commit = session.commit(&head, path, content, message, author).await.map_err(failed)?;
+        // Nothing may fail once it is pushed.
+        let blob = session.blob_of(&commit, path).await.map_err(failed)?;
         session.push(&commit, &repo.git_ref).await.map_err(|error| match error {
             Error::Upstream(why) => Error::Upstream(format!("repository '{title}' refused the change: {why}")),
             other => other,
         })?;
-        let blob = session.blob_of(&commit, path).await.map_err(failed)?;
         Ok((commit, blob.unwrap_or_default()))
     }
 }

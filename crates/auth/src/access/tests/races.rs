@@ -207,3 +207,96 @@ fn an_edit_can_move_between_threads() {
     }
     let _ = check;
 }
+
+fn from_git(blob: &str) -> Value {
+    json!({"repo_id": "r", "repo_name": "R", "path": "a.yaml", "commit": blob, "blob": blob})
+}
+
+fn synced(fields: Value) -> AgentDefinition {
+    let mut item =
+        json!({"id": "a", "name": "old", "description": "old", "max_concurrency": 1, "source": from_git("c1")});
+    item.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+    serde_json::from_value(item).unwrap()
+}
+
+/// Ann changes the name to `new`, which is pushed as `c2`. Before it can be
+/// stored somebody else stores `theirs`, or deletes the agent.
+async fn pushed_too_late(ours: Value, theirs: Option<Value>) -> (Setup, Result<AgentDefinition>) {
+    let s = setup().await;
+    s.agents.create(&Caller::System, synced(json!({})), &scope(Visibility::Public)).await.unwrap();
+    let stored = s.store.repository::<AgentDefinition>();
+    let rival: Rival = Box::pin(async move {
+        match theirs {
+            Some(theirs) => stored.put(&synced(theirs)).await.unwrap(),
+            None => drop(stored.delete("a").await.unwrap()),
+        }
+    });
+    let agents = slower(&s, vec![rival]);
+    let read = agents.read(&Caller::System, "a").await.unwrap();
+    let mut change = agents.check_change(&Caller::System, synced(ours), read, &UNSAID).await.unwrap();
+    let source = serde_json::from_value(from_git("c2")).unwrap();
+    change.parts().1.source = Some(source);
+    let saved = agents.store_written_back(change).await;
+    (s, saved)
+}
+
+#[tokio::test]
+async fn what_was_pushed_is_joined_with_what_others_changed() {
+    let new = json!({"name": "new"});
+    // What somebody else stored; the refusal; name, limit and blob after it.
+    let cases = [
+        // A change repositories do not know.
+        (json!({"max_concurrency": 5}), None, ("new", Some(5), "c2")),
+        // The sync has our commit already.
+        (json!({"name": "new", "source": from_git("c2")}), None, ("new", Some(1), "c2")),
+        // Another file changed in git before our push.
+        (json!({"source": {"commit": "c0", "blob": "c1"}}), None, ("new", Some(1), "c2")),
+        // Git moved on after our push.
+        (
+            json!({"name": "git", "source": from_git("c3")}),
+            Some("409 Agent 'a' was changed again"),
+            ("git", Some(1), "c3"),
+        ),
+        // The repository let go of it.
+        (json!({"source": null}), None, ("new", Some(1), "")),
+    ];
+    for (theirs, refusal, expected) in cases {
+        let (s, saved) = pushed_too_late(new.clone(), Some(theirs.clone())).await;
+        match refusal {
+            Some(refusal) => assert_refused(saved, refusal),
+            None => drop(saved.unwrap()),
+        }
+        let stored = s.agents.get(&Caller::System, "a").await.unwrap();
+        let blob = stored.source.as_ref().map_or("", |s| s.blob.as_str());
+        assert_eq!((stored.name.as_str(), stored.max_concurrency, blob), expected, "{theirs}");
+    }
+}
+
+#[tokio::test]
+async fn a_field_two_people_changed_is_named_and_the_rest_is_stored() {
+    let ours = json!({"name": "new", "max_concurrency": 3});
+    let (s, saved) = pushed_too_late(ours, Some(json!({"max_concurrency": 5}))).await;
+    assert_refused(saved, "409 Agent 'a' was saved, except for max_concurrency: someone else changed that");
+    let stored = s.agents.get(&Caller::System, "a").await.unwrap();
+    assert_eq!((stored.name.as_str(), stored.max_concurrency), ("new", Some(5)));
+    assert_eq!(stored.source.unwrap().blob, "c2");
+}
+
+#[tokio::test]
+async fn a_pushed_change_of_something_deleted_is_a_conflict() {
+    let (s, saved) = pushed_too_late(json!({"name": "new"}), None).await;
+    assert_refused(saved, "409 Agent 'a' was deleted by someone else at the same moment");
+    assert_eq!(s.agents.find(&Caller::System, "a").await.unwrap(), None);
+}
+
+/// Until it is pushed, a change is to be made again on what is stored now.
+#[tokio::test]
+async fn an_outdated_change_is_not_stored() {
+    let (s, _) = shared_agent().await;
+    let read = s.agents.read(&ann(), "a").await.unwrap();
+    s.agents.grant(&ann(), "a", &to(User, "bob", Read)).await.unwrap();
+    let named = AgentDefinition { name: "saved".into(), ..agent("a") };
+    let change = s.agents.check_change(&ann(), named, read, &UNSAID).await.unwrap();
+    assert_eq!(s.agents.store_change(change).await.unwrap(), None);
+    assert_eq!(s.agents.get(&ann(), "a").await.unwrap().name, "a");
+}

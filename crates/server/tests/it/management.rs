@@ -58,7 +58,8 @@ async fn it_offers_the_published_tools() {
 async fn nobody_gets_in_without_a_key_or_a_token() {
     let api = api().await;
     for token in [None, Some("sk-unit-test-other")] {
-        let mut request = Request::post("/mcp/management").header("host", "localhost").header("content-type", "application/json");
+        let mut request =
+            Request::post("/mcp/management").header("host", "localhost").header("content-type", "application/json");
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -98,7 +99,11 @@ async fn an_assistant_builds_and_runs_a_workflow() {
         ("create_agent", agent, "Agent 'coder' already exists. Use update_agent to modify it."),
         ("update_agent", json!({ "agent_id": "cod", "description": "Codes" }), "Agent 'coder' updated."),
         ("list_agents", json!({}), "- **coder** (Coder): Codes"),
-        ("delete_agent", json!({ "agent_id": "cod" }), "Agent 'cod' not found. Use list_agents to see available agents."),
+        (
+            "delete_agent",
+            json!({ "agent_id": "cod" }),
+            "Agent 'cod' not found. Use list_agents to see available agents.",
+        ),
         ("create_event", event, "Event 'orders' created for topic 'orders-v1' (subscription created on first use)."),
         ("get_event", json!({ "event_id": "Orders" }), "Schema: (none — every message is accepted)"),
         ("list_pubsub_subscriptions", json!({}), "Pub/Sub triggers are disabled (PUBSUB_ENABLED is false)."),
@@ -147,7 +152,8 @@ async fn a_failed_call_says_so() {
 #[tokio::test]
 async fn a_user_has_their_own_permissions() {
     let guarded = Guarded::with(&[("MANAGEMENT_MCP_API_KEY", KEY)], plugins::all()).await;
-    let (ann, bob, rea) = (guarded.token("ann", "WRITER"), guarded.token("bob", "WRITER"), guarded.token("rea", "READER"));
+    let (ann, bob, rea) =
+        (guarded.token("ann", "WRITER"), guarded.token("bob", "WRITER"), guarded.token("rea", "READER"));
     let api = &guarded.api;
     let create = json!({
         "id": "mine", "name": "Mine", "visibility": "private",
@@ -166,14 +172,24 @@ async fn a_user_has_their_own_permissions() {
         "Not permitted: this operation requires the 'delete' permission and the calling identity does not hold a role \
          that grants it."
     );
-    let admin_only = answer(api, &ann, "create_datasource", json!({
-        "source_id": "s", "name": "S", "base_url": "https://s.example.com", "operations_json": "[]",
-    }));
+    let admin_only = answer(
+        api,
+        &ann,
+        "create_datasource",
+        json!({
+            "source_id": "s", "name": "S", "base_url": "https://s.example.com", "operations_json": "[]",
+        }),
+    );
     assert!(text(&admin_only.await).contains("'admin' permission"));
 
-    let shared = answer(api, &ann, "set_resource_visibility", json!({
-        "kind": "workflow", "resource": "mine", "visibility": "public",
-    }));
+    let shared = answer(
+        api,
+        &ann,
+        "set_resource_visibility",
+        json!({
+            "kind": "workflow", "resource": "mine", "visibility": "public",
+        }),
+    );
     assert_eq!(text(&shared.await), "Workflow 'mine' is now public (was: private). Owner: ann.");
     let granted = answer(api, &ann, "list_resource_grants", json!({ "kind": "workflow", "resource": "mine" })).await;
     assert_eq!(text(&granted), "Workflow 'mine' is not shared beyond its visibility.");

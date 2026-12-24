@@ -57,6 +57,8 @@ impl HostedRuntime {
     /// Start a server. What went wrong is told without the variables it got:
     /// a command line or the server's own output may quote them.
     pub(super) async fn start_server(&self, job: &Assignment, task: HostTask<'_>) -> Result<Server> {
+        // First: the end of the run looks for servers only where one may be.
+        self.desk.update(job, |record| record.host = Some(self.host.kind())).await?;
         let secrets: Vec<String> = task.env.values().filter(|v| v.len() >= SHORTEST_SECRET).cloned().collect();
         self.host.start(task).await.map_err(|error| job.at(error, &secrets))
     }
@@ -146,6 +148,10 @@ impl AgentRuntime for HostedRuntime {
     }
 
     async fn cleanup(&self, run_id: &str) -> Result<()> {
+        let records = self.desk.records_of(run_id).await?;
+        if !records.iter().any(|record| record.may_occupy(self.host.kind())) {
+            return Ok(());
+        }
         self.host.cleanup(run_id).await
     }
 }

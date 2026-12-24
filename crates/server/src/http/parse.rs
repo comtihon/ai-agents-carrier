@@ -40,7 +40,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
             let msg = "Input should be a valid dictionary or object to extract fields from";
             return Err(whole("model_attributes_type", msg.into()).into());
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|e| whole("json_invalid", format!("JSON decode error: {e}")))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|e| whole("json_invalid", format!("JSON decode error: {e}")))?;
         Ok(Self(typed(value)?))
     }
 }
@@ -142,9 +143,12 @@ impl Params {
         })?;
         match u64::try_from(number) {
             Ok(number) if range.contains(&number) => Ok(number),
-            Ok(number) if number > *range.end() => {
-                Err(invalid(name, "less_than_equal", format!("Input should be less than or equal to {}", range.end()), text))
-            }
+            Ok(number) if number > *range.end() => Err(invalid(
+                name,
+                "less_than_equal",
+                format!("Input should be less than or equal to {}", range.end()),
+                text,
+            )),
             _ => {
                 let msg = format!("Input should be greater than or equal to {}", range.start());
                 Err(invalid(name, "greater_than_equal", msg, text))

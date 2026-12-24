@@ -108,6 +108,20 @@ async fn a_link_decides_once_and_answers_with_a_page() {
     api.get("/api/v1/callbacks/nope/approve").await.expect(404);
 }
 
+/// A link checker, a preview or a browser that loads ahead decides nothing.
+#[tokio::test]
+async fn only_opening_a_link_decides() {
+    let (api, _) = with_chat().await;
+    let (run, path) = asking(&api, "release").await;
+    let link = format!("/api/v1/callbacks/{run}/approve");
+    api.call("HEAD", &link, None).await.expect(405);
+    for (name, value) in [("sec-purpose", "prefetch;prerender"), ("purpose", "prefetch"), ("x-moz", "prefetch")] {
+        let request = axum::http::Request::get(&link).header(name, value).body(axum::body::Body::empty()).unwrap();
+        api.send(request).await.expect(400);
+    }
+    assert_eq!(api.get(&path).await.expect(200)["status"], "waiting_approval");
+}
+
 #[tokio::test]
 async fn a_client_may_reject_with_or_without_a_reason() {
     let (api, _) = with_chat().await;

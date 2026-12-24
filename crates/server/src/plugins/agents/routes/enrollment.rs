@@ -18,7 +18,7 @@ use carrier_core::model::{Caller, Visibility};
 use carrier_core::{json, Value};
 use serde::Deserialize;
 
-use super::{answer, authorization, json_body, open, url_of, Agents, AgentApi};
+use super::{answer, authorization, json_body, open, url_of, AgentApi, Agents};
 use crate::app::Services;
 use crate::http::{header_text, Admitted, ApiError, ApiResult, App, Evidence, Json, Param, Proof, Routes, User};
 
@@ -56,9 +56,8 @@ async fn info(app: Arc<Services>, _: Request) -> Result<Admitted, ApiError> {
 
 async fn install(app: Arc<Services>, _: Request) -> Result<Admitted, ApiError> {
     let place = approve_url(&app).unwrap_or_else(|| "carrier UI → Runners → Approve device".into());
-    let text = include_str!("install.md")
-        .replace("{carrier}", app.settings.runner_facing_url())
-        .replace("{where}", &place);
+    let text =
+        include_str!("install.md").replace("{carrier}", app.settings.runner_facing_url()).replace("{where}", &place);
     let kind = [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")];
     Ok(Proof::public("instructions without anything of this deployment but its address").admit((kind, text)))
 }

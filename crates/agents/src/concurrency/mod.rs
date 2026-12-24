@@ -79,6 +79,8 @@ pub fn acp_agent(agent: &AgentDefinition, runner: Option<&Runner>) -> Option<Str
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// The agent task: the same step finds its place again after a restart.
+    /// It is the holder of the lease, so not one of the lease's details.
+    #[serde(skip)]
     pub id: String,
     pub run_id: String,
     pub step_id: String,
@@ -258,7 +260,7 @@ impl Slot {
     pub async fn describe(&self) {
         let Value::Object(details) = json!(self.entry) else { return };
         if let Err(error) = self.slots.leases.annotate(&self.key, &self.entry.id, details).await {
-            tracing::debug!(key = self.key, holder = self.entry.id, %error, "could not describe a slot");
+            tracing::warn!(key = self.key, holder = self.entry.id, %error, "could not describe a slot");
         }
     }
 

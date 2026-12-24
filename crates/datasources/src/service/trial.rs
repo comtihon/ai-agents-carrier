@@ -7,13 +7,13 @@ use carrier_auth::visibility::{caller_grant, can_edit, can_see_natively};
 use carrier_core::model::{Caller, Owned};
 use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole};
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::python_str;
 
 use super::{describe, ApprovalRequest, DataSourceService};
 use crate::credentials::{check_kept, stored_auth};
 use crate::model::{CachePolicy, DataSourceDefinition, OperationDefinition, SourceKind};
 use crate::risk::{is_destructive, operation_writes, DestructivePlan};
 use crate::sample::editor_sample;
-use crate::text::plain;
 
 /// Records fetched by a call that only reads: the editor shows three.
 const SAMPLE_RECORDS: u64 = 3;
@@ -185,7 +185,7 @@ impl DataSourceService {
                 method: op.verb(),
                 affected_rows,
                 targets,
-                affected_sample: sample.iter().map(plain).collect(),
+                affected_sample: sample.iter().map(python_str).collect(),
             };
             return Ok(Some(TrialReply { destructive: Some(needed), ..TrialReply::new("confirmation_required") }));
         }

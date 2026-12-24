@@ -11,10 +11,10 @@ use carrier_net::HttpClient;
 
 use super::{user_agent, Call, Cut, Fetched, SourceAdapter};
 use crate::credentials::{stored_auth, Credentials};
+use crate::jmes::search;
 use crate::model::{DataSourceAuth, DataSourceDefinition};
 use crate::paginate::{pager, Pager};
 use crate::response::{check_schema, read, RequestError};
-use crate::template::search;
 
 /// Arguments the pipeline adds to a request.
 #[derive(Default)]

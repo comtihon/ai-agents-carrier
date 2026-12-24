@@ -109,7 +109,8 @@ async fn probe(ctx: Ctx, args: Probe) -> Outcome {
     };
     let shown = json!(probe);
     let tabs = shown["tabs"].as_array().into_iter().flatten();
-    let tabs: Vec<String> = tabs.map(|tab| format!("{} ({})", text(tab, "title"), python_str(&tab["sheet_id"]))).collect();
+    let tabs: Vec<String> =
+        tabs.map(|tab| format!("{} ({})", text(tab, "title"), python_str(&tab["sheet_id"]))).collect();
     let ranges: Vec<&str> = probe.named_ranges.iter().map(|range| range.name.as_str()).collect();
     let mut lines = vec![
         format!("Spreadsheet: {}", request.file_id),
@@ -215,7 +216,10 @@ struct Preview {
 fn planned(binding: &SheetBinding, plan: &WritePreview) -> String {
     let name = &binding.name;
     if plan.status == PlanStatus::Skipped {
-        return format!("Binding '{name}' would write nothing: {}", plan.reason.as_deref().unwrap_or("no reason given"));
+        return format!(
+            "Binding '{name}' would write nothing: {}",
+            plan.reason.as_deref().unwrap_or("no reason given")
+        );
     }
     let row = plan.row_number.map_or_else(|| " (new row)".to_owned(), |row| format!(" row {row}"));
     let options = json!({ "input": plan.value_input_option, "blank": plan.blank_policy });

@@ -20,7 +20,13 @@ fn scoped<T: Document + Owned>(scoped: &Scoped<T>, c: &Caller, item: T, grant: &
     is_send(scoped.granted_to_workflow(c, ""));
     is_send(scoped.create(c, item.clone(), scope));
     is_send(scoped.update(c, item.clone(), scope));
-    is_send(scoped.update_written_back(c, item, scope));
+    is_send(async move {
+        let checked = scoped.check_change(c, item.clone(), scoped.read(c, "").await?, scope).await?;
+        scoped.store_change(checked).await?;
+        let checked = scoped.check_change(c, item, scoped.read(c, "").await?, scope).await?;
+        scoped.store_written_back(checked).await
+    });
+    is_send(async move { scoped.delete_written_back(&scoped.check_delete(c, "").await?).await });
     // A change that borrows, as those of services do.
     is_send(scoped.edit(c, "", scope, |stored| async move { scoped.get(c, stored.id()).await }));
     is_send(scoped.delete(c, ""));

@@ -16,7 +16,7 @@ use carrier_core::{json, Object, Result, Value};
 use carrier_datasources::service::{AgentTools, ToolAnswer};
 
 use crate::app::Services;
-use crate::http::{header_text, Admitted, ApiError, McpServer, ToolService, Proof, Routes};
+use crate::http::{header_text, Admitted, ApiError, McpServer, Proof, Routes, ToolService};
 
 pub fn routes() -> Routes {
     Routes::default().open_mcp("/mcp/datasources", serve)

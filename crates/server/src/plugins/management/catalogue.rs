@@ -59,7 +59,8 @@ impl Entry {
     /// the text is read as JSON.
     pub fn complete(&self, mut sent: Object) -> Result<Object> {
         let mut arguments = Object::new();
-        let required = |name: &str| self.input_schema["required"].as_array().is_some_and(|all| all.iter().any(|r| r == name));
+        let required =
+            |name: &str| self.input_schema["required"].as_array().is_some_and(|all| all.iter().any(|r| r == name));
         for (name, schema) in self.input_schema["properties"].as_object().into_iter().flatten() {
             let given = sent.swap_remove(name).filter(|value| !value.is_null() || accepts(schema, "null"));
             let value = match given {

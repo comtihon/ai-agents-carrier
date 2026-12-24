@@ -2,8 +2,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use carrier_auth::access::ScopeRequest;
-use carrier_core::model::{AgentDefinition, Caller};
 use carrier_config::settings::{AgentToolEnv, McpTransport, DATASOURCES_MCP};
+use carrier_core::model::{AgentDefinition, Caller};
 use carrier_core::{json, Error, Value};
 use serde::Deserialize;
 

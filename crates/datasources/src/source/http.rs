@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use reqwest::{Method, RequestBuilder};
 
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::python_str;
 use carrier_net::HttpClient;
 
 use super::paged::{Arguments, Protocol};
 use super::Call;
 use crate::model::PageLocation;
 use crate::template::{references, set_path};
-use crate::text::plain;
 
 /// Sent unless a source sets its own; some APIs refuse requests without one.
 pub(crate) fn user_agent() -> &'static str {
@@ -30,7 +30,7 @@ fn pairs(arguments: &BTreeMap<String, Value>) -> Vec<(&str, String)> {
     let text = |value: &Value| match value {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
-        other => plain(other),
+        other => python_str(other),
     };
     let mut pairs = Vec::new();
     for (name, value) in arguments {

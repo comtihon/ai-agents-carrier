@@ -83,7 +83,11 @@ async fn list_teams(State(app): App, User(caller): User) -> ApiResult {
     answer(app.teams.list(&caller).await?)
 }
 
-async fn create_team(State(app): App, User(caller): User, Json(body): Json<TeamRequest>) -> ApiResult<impl IntoResponse> {
+async fn create_team(
+    State(app): App,
+    User(caller): User,
+    Json(body): Json<TeamRequest>,
+) -> ApiResult<impl IntoResponse> {
     Ok((StatusCode::CREATED, answer(app.teams.create(&caller, &body.name).await?)?))
 }
 
@@ -111,11 +115,7 @@ async fn set_member(
     answer(app.teams.set_member(&caller, &id, &sub, role).await?)
 }
 
-async fn remove_member(
-    State(app): App,
-    User(caller): User,
-    Param((id, sub)): Param<(String, String)>,
-) -> ApiResult {
+async fn remove_member(State(app): App, User(caller): User, Param((id, sub)): Param<(String, String)>) -> ApiResult {
     answer(app.teams.remove_member(&caller, &id, &sub).await?)
 }
 

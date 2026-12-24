@@ -39,8 +39,8 @@ pub struct ResolvedFile {
     pub mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_edit: Option<bool>,
-    /// The address to share the document with.
-    pub service_account: Option<String>,
+    /// The address to share the document with; empty when there is none.
+    pub service_account: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl GoogleFiles {
     /// backend. Failures are statuses, "not shared yet" being the usual first
     /// answer.
     pub async fn resolve(&self, reference: &str) -> ResolvedFile {
-        let service_account = self.credentials.workspace_email().map(str::to_owned);
+        let service_account = self.credentials.workspace_email().unwrap_or_default().to_owned();
         let mut file = ResolvedFile {
             status: FileStatus::Ok,
             error: None,
@@ -142,7 +142,7 @@ impl GoogleFiles {
         // This token can read names and types, never a cell.
         let token = self.credentials.workspace_token(&[DRIVE_METADATA_SCOPE.to_owned()]).await.map_err(|error| {
             file.file_id = None;
-            let configured = file.service_account.is_some();
+            let configured = !file.service_account.is_empty();
             (if configured { FileStatus::Error } else { FileStatus::NotConfigured }, error.to_string())
         })?;
         // Without `supportsAllDrives` a file in a shared drive is a 404.
@@ -153,7 +153,10 @@ impl GoogleFiles {
         let status = response.status().as_u16();
         if matches!(status, 403 | 404) {
             tracing::info!(file = id, status, "Drive file is not visible to the service account");
-            let account = file.service_account.as_deref().unwrap_or("The backend service account");
+            let account = match file.service_account.as_str() {
+                "" => "The backend service account",
+                account => account,
+            };
             return Err((
                 FileStatus::NoAccess,
                 format!(

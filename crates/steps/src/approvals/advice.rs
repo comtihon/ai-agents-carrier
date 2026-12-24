@@ -1,6 +1,7 @@
 //! What the meta-LLM is asked about a case, and how its answer is read.
 
 use carrier_core::Value;
+use carrier_expr::python_str;
 
 use super::case::{Advice, ApprovalCase, CaseStatus, ChangeKind, DecisionSource};
 
@@ -36,9 +37,10 @@ pub fn prompt(case: &ApprovalCase, history: &[ApprovalCase], autonomous: bool) -
          the buttons."
             .to_owned()
     };
-    let sample = case.affected_sample.iter().take(10).map(plain).collect::<Vec<_>>().join(", ");
+    let sample = case.affected_sample.iter().take(10).map(String::as_str).collect::<Vec<_>>().join(", ");
     let sample = if sample.is_empty() { "(none captured)" } else { &sample };
-    let context: String = case.details.iter().map(|(label, value)| format!("{label}: {}\n", plain(value))).collect();
+    let context: String =
+        case.details.iter().map(|(label, value)| format!("{label}: {}\n", python_str(value))).collect();
     let workflow = [&*case.workflow_name, &case.workflow_id, "(none)"].into_iter().find(|w| !w.is_empty());
     let inputs: String = Value::Object(case.params.clone()).to_string().chars().take(1500).collect();
     format!(
@@ -69,10 +71,6 @@ fn history_line(case: &ApprovalCase) -> String {
     let via = via.as_ref().and_then(Value::as_str).unwrap_or("?");
     let reason = if case.reason.is_empty() { String::new() } else { format!(" — {}", case.reason) };
     format!("- {} ({} rows, by {who} via {via}){reason}", case.status.as_str().to_uppercase(), case.affected_rows)
-}
-
-fn plain(value: &Value) -> String {
-    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 
 /// Read the answer; anything that is not clearly a decision abstains.

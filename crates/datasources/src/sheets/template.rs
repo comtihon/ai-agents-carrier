@@ -110,7 +110,7 @@ pub fn google_sheets_template(service_account: Option<&str>) -> Value {
         "base_url": "https://sheets.googleapis.com",
         "auth": {"type": "google", "scopes": WORKSPACE_SCOPES},
         "operations": google_sheets_operations(),
-        "service_account": service_account,
+        "service_account": service_account.unwrap_or_default(),
         "default_value_input_option": DEFAULT_INPUT,
     })
 }

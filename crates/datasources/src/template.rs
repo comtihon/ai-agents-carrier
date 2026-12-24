@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::python_str;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
+use crate::jmes::search;
 use crate::model::OperationDefinition;
-use crate::text::{plain, py_repr};
+use crate::text::py_repr;
 
 /// Head of a reference to the caller's inputs.
 pub(crate) const PARAMS: &str = "params";
@@ -110,12 +112,6 @@ pub(crate) fn references(op: &OperationDefinition) -> BTreeSet<Reference> {
     found
 }
 
-/// JMESPath lookup; a bad expression or a missing field is null.
-pub(crate) fn search(expression: &str, data: &Value) -> Value {
-    let found = jmespath::compile(expression).and_then(|compiled| compiled.search(data));
-    found.ok().and_then(|value| serde_json::to_value(&*value).ok()).unwrap_or(Value::Null)
-}
-
 /// Nothing structural survives: `/`, `?` and `#` included.
 const PATH_VALUE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
@@ -156,7 +152,7 @@ impl Scope {
             Piece::Text(text) => text.to_owned(),
             Piece::Reference { reference, .. } => match self.resolve(&reference) {
                 Value::Null => String::new(),
-                value => plain(&value),
+                value => python_str(&value),
             },
         });
         Value::String(rendered.collect())
@@ -186,7 +182,7 @@ impl Scope {
                 Piece::Reference { source, reference } => {
                     let text = match self.resolve(&reference) {
                         Value::Null => continue,
-                        value => plain(&value),
+                        value => python_str(&value),
                     };
                     if text.split(['/', '\\']).any(|segment| matches!(segment.trim(), "." | "..")) {
                         return Err(Error::Invalid(format!(

@@ -137,7 +137,13 @@ struct List {
 fn line(grant: &Grant) -> String {
     let id = if who(grant) == grant.grantee_id { String::new() } else { format!(" (id: {})", grant.grantee_id) };
     let by = grant.granted_by_name.as_ref().map(|name| format!(", granted by {name}")).unwrap_or_default();
-    format!("- {} {}{id}: {}{by} [grant id: {}]", kind_of(grant.grantee_type), who(grant), level(grant.access), grant.id)
+    format!(
+        "- {} {}{id}: {}{by} [grant id: {}]",
+        kind_of(grant.grantee_type),
+        who(grant),
+        level(grant.access),
+        grant.id
+    )
 }
 
 async fn list(ctx: Ctx, args: List) -> Outcome {
@@ -159,7 +165,12 @@ struct Give {
     access: String,
 }
 
-async fn give<T: Owned>(ctx: &Ctx, of: &Scoped<T>, id: &str, request: &GrantRequest) -> Outcome<(Option<Grant>, Grant)> {
+async fn give<T: Owned>(
+    ctx: &Ctx,
+    of: &Scoped<T>,
+    id: &str,
+    request: &GrantRequest,
+) -> Outcome<(Option<Grant>, Grant)> {
     let before = of.find_grant(&ctx.caller, id, request.grantee_type, &request.grantee_id).await?;
     Ok((before, of.grant(&ctx.caller, id, request).await?))
 }

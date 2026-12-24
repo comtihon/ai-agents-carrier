@@ -11,7 +11,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use super::error::ApiError;
-use crate::app::Services;
+use crate::app::{reporting, Services};
 
 const REQUEST_ID: &str = "x-request-id";
 
@@ -53,6 +53,7 @@ pub(super) async fn log(request: Request, next: Next) -> Response {
     let begun = Instant::now();
     let mut response = next.run(request).instrument(span.clone()).await;
     let (status, ms) = (response.status().as_u16(), begun.elapsed().as_millis());
+    reporting::request(method.as_str(), &route, status, begun.elapsed());
     span.in_scope(|| {
         if status >= 500 {
             tracing::warn!(%method, route, status, ms, "answered");
@@ -74,7 +75,8 @@ pub(super) async fn notice_traffic(State(app): State<Arc<Services>>, request: Re
     if let Some(takeover) = &app.takeover {
         let path = request.uri().path().trim_end_matches('/');
         let below = |probe: &str| path.strip_prefix(probe).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        let probe = app.settings.instance_takeover.probe_paths.iter().any(|p| !p.is_empty() && below(p.trim_end_matches('/')));
+        let probe =
+            app.settings.instance_takeover.probe_paths.iter().any(|p| !p.is_empty() && below(p.trim_end_matches('/')));
         let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
         if !probe && !peer.is_some_and(|peer| peer.0.ip().to_canonical().is_loopback()) {
             takeover.saw_traffic();

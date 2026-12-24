@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_core::interrupt::{Resume, Waiting};
 use carrier_core::ports::{ChatAddon, Notifier, Suspension};
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError};
 use serde::Deserialize;
@@ -11,6 +11,10 @@ use serde::Deserialize;
 use crate::notify::split_number;
 use crate::outcome::{Outcome, Output};
 use crate::{fields, template};
+
+/// What the UI of carrier 1.x left around the answers.
+const MOVED: [&str; 7] =
+    ["corrections", "approved", "reason", "approver_name", "approver_id", "approver_source", "decided_at"];
 
 /// `ask_context`: suspends the run until a person answers questions.
 pub struct AskContext {
@@ -46,10 +50,19 @@ impl StepType for AskContext {
         Traits { uncounted: true, ..Traits::default() }
     }
 
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let key = output(step).key;
+        let instead = format!(
+            "'{key}' holds only the answers, by the index of their question: write {key}['0'] in a condition or \
+             script and {{{key}.0}} in a template. Who answered is not stored"
+        );
+        Some(MovedOutput { key, fields: &MOVED, instead })
+    }
+
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
         let config: Config = step.parse()?;
         Ok(Arc::new(AskContextNode {
-            output: Output::or(step, format!("{}_answers", step.id)),
+            output: output(step),
             addon: ChatAddon {
                 slack_notifications: true,
                 slack_channel: config.slack_channel.clone(),
@@ -59,6 +72,10 @@ impl StepType for AskContext {
             notifier: Arc::clone(&self.notifier),
         }))
     }
+}
+
+fn output(step: &Step) -> Output {
+    Output::or(step, format!("{}_answers", step.id))
 }
 
 struct AskContextNode {

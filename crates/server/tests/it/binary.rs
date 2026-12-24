@@ -56,3 +56,22 @@ fn a_health_check_of_nothing_fails() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     assert!(!carrier().arg("healthcheck").env("PORT", free.to_string()).output().unwrap().status.success());
 }
+
+/// All of it is said before the database is needed.
+#[test]
+fn it_names_what_it_ignores_or_refuses_in_the_environment() {
+    let output = carrier()
+        .arg("check")
+        .env("MONGODB_URI", "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=100&connectTimeoutMS=100")
+        .envs([("DEBUG", "true"), ("SENTRY_DSN", "unit-test-no-dsn"), ("UNIT_TEST_TOKEN", "unit-test-token-value")])
+        .env("TEMPLATE_ENV_ALLOWLIST", "REGION,UNIT_TEST_TOKEN")
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    for part in ["DEBUG has no effect", "SENTRY_DSN is not a valid DSN", "UNIT_TEST_TOKEN looks like a secret"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    for value in ["unit-test-no-dsn", "unit-test-token-value"] {
+        assert!(!log.contains(value), "{log}");
+    }
+}

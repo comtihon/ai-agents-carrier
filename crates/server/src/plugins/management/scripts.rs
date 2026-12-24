@@ -105,7 +105,8 @@ async fn delete(ctx: Ctx, args: Delete) -> Outcome {
     let script = resolve::script(&ctx, &args.script_id).await?;
     let mut users = Vec::new();
     for workflow in ctx.app.workflows.list(&ctx.caller).await? {
-        let uses = |step: &&carrier_core::step::Step| step.config.get("script_id").is_some_and(|id| *id == script.id.as_str());
+        let uses =
+            |step: &&carrier_core::step::Step| step.config.get("script_id").is_some_and(|id| *id == script.id.as_str());
         users.extend(workflow.steps.iter().filter(uses).map(|step| format!("{}:{}", workflow.id, step.id)));
     }
     if !users.is_empty() {

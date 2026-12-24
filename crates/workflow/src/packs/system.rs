@@ -57,8 +57,7 @@ pub fn system_pack(jobs: &MaintenanceJobs, intervals: &[(&str, Duration)]) -> Re
 pub fn system_jobs() -> Result<Vec<String>> {
     let workflows = FILES.iter().map(|text| PackWorkflow::parse(text)).collect::<Result<Vec<_>>>()?;
     let steps = workflows.iter().flat_map(|workflow| &workflow.definition.steps);
-    let mut jobs: Vec<String> =
-        steps.filter_map(|step| step.config.get("job")?.as_str().map(str::to_owned)).collect();
+    let mut jobs: Vec<String> = steps.filter_map(|step| step.config.get("job")?.as_str().map(str::to_owned)).collect();
     jobs.sort_unstable();
     Ok(jobs)
 }

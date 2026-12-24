@@ -3,10 +3,10 @@
 use chrono::DateTime;
 
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_expr::python_str;
 
 use crate::model::{OperationDefinition, ParamType};
 use crate::template::Scope;
-use crate::text::plain;
 
 /// The statement without comments, and the same with every literal and quoted
 /// identifier blanked.
@@ -120,7 +120,7 @@ pub(crate) fn bind(op: &OperationDefinition, scope: &Scope) -> Result<Vec<Value>
         };
         let value = scope.param(&spec.name).map(|value| match value {
             Value::Bool(b) => b.to_string(),
-            other => plain(other),
+            other => python_str(other),
         });
         Ok(json!({"name": spec.name, "parameterType": {"type": kind}, "parameterValue": {"value": value}}))
     });

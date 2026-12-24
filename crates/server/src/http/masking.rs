@@ -42,8 +42,8 @@ pub(super) async fn mask_response(request: Request, next: Next) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     }
     let promised = parts.headers.contains_key(header::CONTENT_LENGTH);
-    let chunks = body.into_data_stream().map(move |chunk| {
-        chunk.map(|bytes| masker().mask_bytes(&bytes, promised).map_or(bytes, Into::into))
-    });
+    let chunks = body
+        .into_data_stream()
+        .map(move |chunk| chunk.map(|bytes| masker().mask_bytes(&bytes, promised).map_or(bytes, Into::into)));
     Response::from_parts(parts, Body::from_stream(chunks))
 }

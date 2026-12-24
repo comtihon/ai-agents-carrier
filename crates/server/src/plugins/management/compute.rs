@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 use super::bindings::binding;
 use super::resolve::or;
-use super::tool::{parsed_object, say, spelled, Ctx, Outcome, Stop, Tool};
 use super::sources;
+use super::tool::{parsed_object, say, spelled, Ctx, Outcome, Stop, Tool};
 use crate::plugins::python_json::dumps_unicode;
 
 pub fn tools() -> Vec<Tool> {

@@ -187,8 +187,13 @@ impl Brains {
         }
         let entries = &self.shared.config.teams;
         let entry = entries.get(&team.id).or_else(|| entries.get(team.name.as_ref()?)).cloned();
+        let configured = entry.is_some();
         let brain = Arc::new(Brain::new(Some(team.clone()), entry, Arc::clone(&self.shared)));
-        known.insert(team.id, Arc::clone(&brain));
+        // A wake names its brain before it proves anything: ids nobody knows
+        // must not pile up.
+        if team.name.is_some() || configured {
+            known.insert(team.id, Arc::clone(&brain));
+        }
         brain
     }
 

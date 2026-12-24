@@ -177,7 +177,9 @@ async fn subscriptions(ctx: Ctx, _: Nothing) -> Outcome {
     let hidden = ctx.app.catalog.hidden_ids(&ctx.caller, ResourceKind::Workflow).await?;
     let mut lines = Vec::new();
     for (subscription, triggers) in subscriber.subscriptions().await {
-        let shown = triggers.into_iter().filter(|key| !hidden.iter().any(|id| key.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with(':'))));
+        let shown = triggers.into_iter().filter(|key| {
+            !hidden.iter().any(|id| key.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with(':')))
+        });
         lines.extend(shown.map(|key| format!("- **{key}** → {subscription}")));
     }
     lines.sort();

@@ -394,7 +394,7 @@ impl RunStore for Runs {
         self.0.lock().unwrap().push(run.clone());
         Ok(())
     }
-    async fn update(&self, _: &Run) -> Result<()> {
+    async fn update_changed(&self, _: &Run, _: &Run) -> Result<()> {
         unused()
     }
     async fn patch(&self, _: &str, _: Object) -> Result<()> {

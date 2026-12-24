@@ -6,6 +6,7 @@ mod compute;
 mod credentials;
 mod discovery;
 mod executor;
+mod jmes;
 pub mod model;
 mod paginate;
 mod params;

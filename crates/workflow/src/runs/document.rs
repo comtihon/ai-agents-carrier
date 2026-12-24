@@ -79,7 +79,7 @@ const ASKED_AT: [&str; 2] = ["_slack_ask_context_ts", "_slack_ask_context_channe
 /// The checkpoint's state plus what others write past it: live keys, the
 /// `on_finish` record, and where an open question of an agent was posted.
 /// Those are taken as stored, so a commit neither changes nor removes them.
-fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
+pub(super) fn merged_state(checkpoint: &Object, stored: &Object) -> Object {
     let asking = stored.get(PENDING_QUESTION).is_some_and(|question| !question.is_null());
     let past = |key: &str| {
         is_live(key) || key == on_finish::RECORD || (asking && ASKED_AT.contains(&key) && !checkpoint.contains_key(key))
@@ -264,10 +264,12 @@ pub(super) fn show_paused(run: &mut Run, waiting: &[(String, Waiting)]) {
     }
 }
 
-/// Fields of a run that is over.
+/// Fields of a run that is over. A failed one keeps the step it was at.
 pub(super) fn show_ended(run: &mut Run, status: RunStatus, error: Option<&str>) {
     run.status = status;
-    run.current_step = None;
+    if status != RunStatus::Failed {
+        run.current_step = None;
+    }
     run.waiting_transition = None;
     run.pause = None;
     if let Some(error) = error {

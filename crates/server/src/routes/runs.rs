@@ -121,8 +121,7 @@ struct StartRequest {
 }
 
 async fn start(State(app): App, User(caller): User, Json(body): Json<StartRequest>) -> ApiResult {
-    let request =
-        StartRun { workflow_id: body.workflow_id, user_request: body.user_request, ..StartRun::default() };
+    let request = StartRun { workflow_id: body.workflow_id, user_request: body.user_request, ..StartRun::default() };
     answer(run_view(&app.runs.start_as(&caller, request).await?, false))
 }
 

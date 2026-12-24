@@ -8,4 +8,5 @@ pub mod json;
 pub mod secrets;
 pub mod settings;
 pub mod signature;
+pub mod sse;
 pub mod steps;

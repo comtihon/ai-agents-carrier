@@ -57,7 +57,8 @@ fn step_view(step: &Value, run: &Run) -> Value {
     let nothing = Object::new();
     let output = run.step_outputs.get(id).and_then(Value::as_object).unwrap_or(&nothing);
     let status = run.step_statuses.get(id).copied().unwrap_or(StepStatus::Pending);
-    let error = if status == StepStatus::Failed {
+    let failed = status == StepStatus::Failed;
+    let error = if failed {
         let soft = output.get("__step_error__").filter(|marker| marker["step"] == id).map(|marker| &marker["error"]);
         let of_run = run.state.get("error").filter(|_| run.status == RunStatus::Failed);
         let candidates = [output.get("_meta_llm_rejection"), output.get("error"), soft, of_run];
@@ -65,7 +66,10 @@ fn step_view(step: &Value, run: &Run) -> Value {
     } else {
         Value::Null
     };
-    let shown = output.iter().filter(|(key, _)| !["__", "_combined_", REJECTED].iter().any(|own| key.starts_with(own)));
+    // The error of a failed step has a field of its own.
+    let own =
+        |key: &str| ["__", "_combined_", REJECTED].iter().any(|own| key.starts_with(own)) || (failed && key == "error");
+    let shown = output.iter().filter(|(key, _)| !own(key));
     let shown: Object = shown.map(|(key, value)| (key.clone(), value.clone())).collect();
     let mut view = json!({
         "id": id,
@@ -73,7 +77,7 @@ fn step_view(step: &Value, run: &Run) -> Value {
         "name": step.get("name").cloned().unwrap_or_else(|| id.into()),
         "status": status,
         "input": run.step_inputs.get(id),
-        "output": if shown.is_empty() { Value::Null } else { shown.into() },
+        "output": if shown.is_empty() && !failed { Value::Null } else { shown.into() },
         "summary": output.get("summary"),
         "error": error,
         "status_reason": status_reason(step, status, &error),
@@ -90,7 +94,11 @@ fn title(id: &str) -> String {
     let mut words = String::with_capacity(id.len());
     let mut inside = false;
     for c in id.chars().map(|c| if matches!(c, '-' | '_') { ' ' } else { c }) {
-        if inside { words.extend(c.to_lowercase()) } else { words.extend(c.to_uppercase()) }
+        if inside {
+            words.extend(c.to_lowercase())
+        } else {
+            words.extend(c.to_uppercase())
+        }
         inside = c.is_alphabetic();
     }
     words
@@ -111,7 +119,8 @@ pub fn run_view(run: &Run, partial: bool) -> Value {
     let snapshot = run.workflow_definition.as_ref().unwrap_or(&Value::Null);
     let name = recorded(snapshot.get("name")).cloned();
     let name = name.unwrap_or_else(|| {
-        if snapshot.is_null() { run.graph_id.clone() } else { title(snapshot["id"].as_str().unwrap_or(&run.graph_id)) }.into()
+        if snapshot.is_null() { run.graph_id.clone() } else { title(snapshot["id"].as_str().unwrap_or(&run.graph_id)) }
+            .into()
     });
     let no_steps = Vec::new();
     let steps = snapshot["steps"].as_array().unwrap_or(&no_steps);
@@ -189,12 +198,8 @@ pub async fn full_view(app: &Services, run: &Run) -> Result<Value> {
 
 /// The runs of a dynamic step's job attempts, by run id.
 async fn jobs(app: &Services, run_id: &str) -> Result<Object> {
-    let filter = RunFilter {
-        parent_run_id: Some(run_id.to_owned()),
-        include_jobs: true,
-        limit: 1000,
-        ..RunFilter::default()
-    };
+    let filter =
+        RunFilter { parent_run_id: Some(run_id.to_owned()), include_jobs: true, limit: 1000, ..RunFilter::default() };
     let mut jobs = Object::new();
     for listed in app.run_store.list(&filter).await?.0 {
         // Lists leave the state out. The run may be gone in between.
@@ -236,14 +241,21 @@ mod tests {
             { "id": "c", "type": "mcp" }, { "id": "d", "type": "http_call" }, { "id": "e", "type": "llm" },
         ]}));
         run.step_statuses = [
-            ("a", StepStatus::Skipped), ("b", StepStatus::Skipped), ("c", StepStatus::Failed), ("d", StepStatus::Failed),
-        ].map(|(id, status)| (id.to_owned(), status)).into();
+            ("a", StepStatus::Skipped),
+            ("b", StepStatus::Skipped),
+            ("c", StepStatus::Failed),
+            ("d", StepStatus::Failed),
+        ]
+        .map(|(id, status)| (id.to_owned(), status))
+        .into();
         run.step_outputs = super::super::fields(json!({
             "c": { "__step_error__": { "step": "c", "error": "no route" }, "x": 1 },
             "d": { "error": "from the step", "_meta_llm_rejection": "nicer" },
-        })).unwrap();
+        }))
+        .unwrap();
         let view = run_view(&run, false);
-        let reasons: Vec<_> = view["steps"].as_array().unwrap().iter().map(|step| step["status_reason"].clone()).collect();
+        let reasons: Vec<_> =
+            view["steps"].as_array().unwrap().iter().map(|step| step["status_reason"].clone()).collect();
         let expected = json!(["skipped: when 'state.x' was falsy", null, "no route", "nicer", null]);
         assert_eq!(Value::Array(reasons), expected);
         assert_eq!(view["steps"][2]["type"], "fetch");

@@ -3,10 +3,12 @@
 mod catalog;
 mod scoped;
 mod sharing;
+mod written_back;
 
 pub use catalog::{operation_denied, Catalog, Resource};
 pub use scoped::{CallerFields, ScopeRequest, Scoped};
 pub use sharing::{Candidates, GrantRequest, UserCandidate, WorkflowCandidate};
+pub use written_back::Checked;
 
 #[cfg(test)]
 mod tests;

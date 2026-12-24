@@ -52,6 +52,7 @@ async fn reject(
 
 /// A browser sends no credentials with a link: whoever has it may decide.
 async fn follow_link(app: Arc<Services>, mut request: Request, approved: bool) -> Result<Admitted, ApiError> {
+    super::opened_by_a_person(&request)?;
     let Param(id) = request.extract_parts::<Param<String>>().await?;
     let decided = if approved {
         app.runs.approve(&Caller::System, &id, from_message(None)).await

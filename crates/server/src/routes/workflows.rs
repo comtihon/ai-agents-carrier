@@ -270,12 +270,7 @@ async fn step_types(State(app): App, User(caller): User) -> ApiResult {
     answer(json!({ "step_types": app.integrations.step_catalogue(&caller).await }))
 }
 
-async fn defaults(
-    State(app): App,
-    User(caller): User,
-    Param(integration): Param<String>,
-    params: Params,
-) -> ApiResult {
+async fn defaults(State(app): App, User(caller): User, Param(integration): Param<String>, params: Params) -> ApiResult {
     answer(app.integrations.defaults(&caller, &integration, params.text("team_id")).await?)
 }
 

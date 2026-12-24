@@ -65,6 +65,17 @@ The chat (`plugins/chat`) is a loop over `Llm`, not a graph: it has one state, t
 and one place to wait, a question to the user. The thread is a document that is saved before and
 after each tool call.
 
+Its answers are streamed (`Llm::chat_stream`), one `token` event per piece. The text passes through
+`carrier_net::mask::MaskedStream`, which holds back what may still become a secret. What is stored is
+the whole answer, masked as one text. An answer that breaks off ends the turn with an `error` event
+and is not stored; a client that goes away cancels the request to the model.
+
+## Definitions from a repository
+
+A change of an agent or workflow that belongs to a repository is checked completely, then pushed, then
+stored (`routes/managed.rs`). A push cannot be taken back, so nothing may refuse the change after it:
+a change somebody else saved meanwhile is joined with it, field by field.
+
 ## Execution
 
 A workflow compiles to a `carrier_graph::Graph`. The engine moves tokens, one

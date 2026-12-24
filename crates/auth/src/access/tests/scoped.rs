@@ -279,7 +279,11 @@ async fn where_a_definition_comes_from_is_not_the_callers_to_say() {
     // A newer commit of the same file is a claim too, unless carrier pushed it.
     let pushed = || marked(&json!({"source": origin("c2")}));
     assert_eq!(shown(&s.workflows.update(&ann(), pushed(), &UNSAID).await.unwrap()), stored);
-    let saved = s.workflows.update_written_back(&ann(), pushed(), &UNSAID).await.unwrap();
+    let read = s.workflows.read(&ann(), "w").await.unwrap();
+    let mut change = s.workflows.check_change(&ann(), pushed(), read, &UNSAID).await.unwrap();
+    assert_eq!(shown(change.item()), stored);
+    change.parts().1.source = pushed().source;
+    let saved = s.workflows.store_written_back(change).await.unwrap();
     assert_eq!((&shown(&saved)["source"], &saved.managed_by), (&json!(pushed().source), &Some("integration:x".into())));
     // Carrier itself detaches it.
     assert_eq!(shown(&s.workflows.update(&Caller::System, marked(&none), &UNSAID).await.unwrap()), none);

@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use carrier_core::{Error, Result};
 use carrier_dynamic::{DeployedAgents, Dynamic, DynamicDeps, Pace, Planner};
 
-use super::Links;
-use crate::app::{Base, Closing, Extensions, NoLlms, Plugin};
+use super::{agents, Links};
+use crate::app::{Base, Closing, Extensions, Plugin};
 
 /// Extended after the agents, whose executor it uses.
 pub struct DynamicPlugin {
@@ -41,7 +41,7 @@ impl Plugin for DynamicPlugin {
     async fn extend(&self, base: &Base) -> Result<Extensions> {
         let missing = || Error::internal("the dynamic step needs the agents plugin before it");
         let parts = self.links.agents.get().cloned().ok_or_else(missing)?;
-        let llms = self.links.support.get().and_then(|support| support.llms.clone());
+        let support = self.links.support.get().cloned().unwrap_or_default();
         let meta = &base.settings.llm;
         // The step waits for quota itself, with the places of all its jobs in
         // the name of its run: so the jobs use the executor without the queue.
@@ -51,7 +51,7 @@ impl Plugin for DynamicPlugin {
             agents: Arc::clone(&executor.agents),
             runners: Arc::clone(&executor.runners),
             planner: Planner {
-                llms: llms.unwrap_or_else(|| Arc::new(NoLlms)),
+                llms: agents::llms(&support),
                 provider: meta.meta_provider.clone(),
                 model: Some(meta.meta_model.clone()),
             },

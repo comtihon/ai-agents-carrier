@@ -7,9 +7,9 @@ mod build;
 mod execution;
 pub mod extensions;
 mod foundation;
+pub(crate) mod reporting;
 mod run_jobs;
 mod vault;
-
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -78,6 +78,8 @@ pub struct Services {
     /// See [`Foundation::datasources_key_unusable`].
     pub datasources_key_unusable: bool,
     pub scheduler: Arc<Scheduler>,
+    /// Names of the jobs `maintenance` steps can run here.
+    pub maintenance_jobs: Vec<&'static str>,
     pub llms: Arc<dyn LlmProvider>,
     /// The tools of the connected MCP servers.
     pub mcp: Arc<dyn McpTools>,

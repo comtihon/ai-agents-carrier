@@ -1,10 +1,10 @@
-use carrier_core::model::Run;
-use carrier_core::ports::RunStore;
+use carrier_core::model::{Caller, Run, WorkflowDefinition};
+use carrier_core::ports::{AccessPolicy, RunStore};
 use carrier_core::Value;
 use carrier_store::memory::MemoryStore;
 
 use super::*;
-use crate::testing::agent_with;
+use crate::testing::{agent_with, Owners};
 
 struct World {
     store: MemoryStore,
@@ -133,4 +133,46 @@ fn limits_merge() {
     let merged = merge_limits(&current, &change(&[("claude", None), ("codex", Some(0)), (" new ", Some(4))])).unwrap();
     assert_eq!(merged, BTreeMap::from([("new".to_owned(), 4)]));
     assert!(merge_limits(&current, &change(&[(" ", Some(1))])).is_err());
+}
+
+struct Everybody;
+
+impl AccessPolicy for Everybody {
+    fn can_see(&self, _: &Caller, workflow: &WorkflowDefinition) -> bool {
+        workflow.id != "secret"
+    }
+    fn can_manage_integration(&self, _: &Caller, _: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn the_view_names_who_holds_and_who_waits() {
+    let world = world(&[json!({"id": "a", "max_concurrency": 1})], &[]).await;
+    let workflows = world.store.repository::<WorkflowDefinition>();
+    for id in ["w", "secret"] {
+        workflows.put(&serde_json::from_value(json!({"id": id, "name": id})).unwrap()).await.unwrap();
+    }
+    let agent = agent_with("a", json!({"max_concurrency": 1}));
+    let mut claims = Vec::new();
+    for (since, (id, workflow_id)) in (0..).zip([("one", "w"), ("two", "w"), ("three", "secret")]) {
+        let entry = Entry { workflow_id: workflow_id.into(), ..entry(id) };
+        let mut slot = world.slots.slot(&agent, None, entry, Utc::now() + chrono::TimeDelta::seconds(since)).await.unwrap();
+        if slot.try_acquire().await.unwrap().is_some() {
+            slot.describe().await;
+        }
+        claims.push(slot);
+    }
+    let viewer = Viewer { caller: &Caller::System, visibility: &Owners, workflows: &workflows, policy: &Everybody };
+    let rows = world.slots.view(None, &viewer).await.unwrap();
+    let named = |row: &Value, id: &str| {
+        assert_eq!(row["hidden"], false, "{row}");
+        assert_eq!((&row["id"], &row["step_id"]), (&json!(id), &json!(id)));
+        assert_eq!((&row["run_id"], &row["agent_id"], &row["workflow_id"]), (&json!("r"), &json!("a"), &json!("w")));
+    };
+    assert_eq!(rows.len(), 1);
+    named(&rows[0]["holders"][0], "one");
+    named(&rows[0]["queue"][0], "two");
+    let private = &rows[0]["queue"][1];
+    assert_eq!((&private["hidden"], &private["id"], &private["run_id"]), (&json!(true), &Value::Null, &Value::Null));
 }

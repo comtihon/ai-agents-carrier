@@ -11,7 +11,7 @@ use carrier_store::blob::SignRequest;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::{answer, Agents, AgentApi};
+use super::{answer, AgentApi, Agents};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Param, Params, Routes, User};
 
@@ -63,7 +63,8 @@ impl AgentApi {
     /// Objects of `bucket` whose names begin with `prefix`.
     async fn objects(&self, bucket: &str, prefix: &str) -> Result<Vec<Stored>> {
         let google = self.google.as_ref();
-        let google = google.ok_or_else(|| Error::Unavailable("carrier has no Google identity to read buckets with".into()))?;
+        let google =
+            google.ok_or_else(|| Error::Unavailable("carrier has no Google identity to read buckets with".into()))?;
         let bucket: String = url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect();
         let url = format!("{STORAGE}/{bucket}/o");
         let failed = |why: String| Error::Upstream(format!("listing gs://{bucket}/{prefix} failed: {why}"));

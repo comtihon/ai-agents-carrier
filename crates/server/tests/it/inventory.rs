@@ -11,8 +11,7 @@ use crate::support::Api;
 
 /// Not served yet, by who brings them. Empty in the end; the test fails when
 /// one of these is served, and when anything else is not.
-const MISSING: &[&str] = &[
-];
+const MISSING: &[&str] = &[];
 
 /// Not served on purpose, with the reason; `docs/api.md` says so as well.
 const DROPPED: &[(&str, &str)] = &[
@@ -60,7 +59,8 @@ async fn every_route_is_served_or_listed_as_missing() {
     let served: BTreeMap<String, RouteAuth> = served.collect();
     let python = python();
 
-    let missing: BTreeSet<&str> = python.keys().filter(|route| !served.contains_key(*route)).map(String::as_str).collect();
+    let missing: BTreeSet<&str> =
+        python.keys().filter(|route| !served.contains_key(*route)).map(String::as_str).collect();
     let listed: BTreeSet<&str> = MISSING.iter().copied().collect();
     assert_eq!(listed.len(), MISSING.len(), "a route is listed twice");
     let dropped: BTreeSet<&str> = DROPPED.iter().map(|(route, _)| *route).collect();
@@ -89,4 +89,13 @@ async fn open_routes_are_the_public_paths() {
         };
         assert_eq!(carrier_auth::public_paths::is_public(method, &path), route.auth == RouteAuth::Open, "{route:?}");
     }
+}
+
+/// Carrier starts its housekeeping by workflows only: a job without one never
+/// runs, and a workflow without its job does nothing.
+#[tokio::test]
+async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
+    let jobs = whole().await.app.services.maintenance_jobs.clone();
+    assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
+    assert_eq!(jobs.len(), 12);
 }

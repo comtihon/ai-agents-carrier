@@ -49,7 +49,8 @@ pub struct DeploymentGrants {
 pub fn authority(base: &Base) -> GrantAuthority {
     let config = &base.settings.agent_grants;
     let kms = config.kms_key_version.as_ref().zip(base.google.as_ref());
-    let kms = kms.map(|(version, google)| GrantKey::Kms { client: google.client.clone(), key_version: version.clone() });
+    let kms =
+        kms.map(|(version, google)| GrantKey::Kms { client: google.client.clone(), key_version: version.clone() });
     if config.kms_key_version.is_some() && kms.is_none() {
         tracing::error!("AGENT_GRANT_KMS_KEY_VERSION is set but carrier has no Google identity to use it with");
     }

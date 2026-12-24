@@ -139,7 +139,10 @@ fn upload_failed(error: MultipartError) -> ApiError {
 }
 
 /// The form field `kind` is accepted and ignored: the document says what it is.
-async fn upload_schema(State(app): App, form: Result<Multipart, axum::extract::multipart::MultipartRejection>) -> ApiResult {
+async fn upload_schema(
+    State(app): App,
+    form: Result<Multipart, axum::extract::multipart::MultipartRejection>,
+) -> ApiResult {
     let missing = || {
         let loc = vec!["body".into(), "file".into()];
         ApiError::from(Violation { kind: "missing", loc, msg: "Field required".into(), input: Value::Null })

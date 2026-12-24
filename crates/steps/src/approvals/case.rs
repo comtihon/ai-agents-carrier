@@ -1,7 +1,8 @@
 use carrier_core::model::Document;
 use carrier_core::{json, Object, Value};
+use carrier_expr::python_str;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,9 +143,11 @@ pub struct ApprovalCase {
     pub targets: Vec<String>,
     pub params: Object,
     pub affected_rows: u64,
-    /// Deleted rows, or before and after of written cells. Data values: only
-    /// for surfaces that authenticate the reader.
-    pub affected_sample: Vec<Value>,
+    /// Deleted rows, or before and after of written cells, each as text: the
+    /// UI shows them as they are. Data values: only for surfaces that
+    /// authenticate the reader.
+    #[serde(deserialize_with = "texts")]
+    pub affected_sample: Vec<String>,
     /// Which rows, without their contents.
     pub affected_rows_label: String,
     pub change_kind: ChangeKind,
@@ -169,6 +172,15 @@ pub struct ApprovalCase {
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+}
+
+/// Cases exist whose sample holds the rows themselves.
+fn texts<'de, D: Deserializer<'de>>(sample: D) -> Result<Vec<String>, D::Error> {
+    Ok(as_texts(&Vec::deserialize(sample)?))
+}
+
+pub(super) fn as_texts(sample: &[Value]) -> Vec<String> {
+    sample.iter().map(python_str).collect()
 }
 
 impl Document for ApprovalCase {
@@ -256,5 +268,20 @@ impl ApprovalCase {
             "meta_llm": self.meta_llm,
         });
         payload.as_object().cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_is_shown_as_texts_whichever_way_it_was_stored() {
+        for stored in [json!(["{'id': '1', 'n': None}", "7"]), json!([{"id": "1", "n": null}, 7])] {
+            let case: ApprovalCase = serde_json::from_value(json!({"id": "c", "affected_sample": stored})).unwrap();
+            let expected = json!(["{'id': '1', 'n': None}", "7"]);
+            assert_eq!(case.to_response(false)["affected_sample"], expected);
+            assert_eq!(case.interrupt_payload()["affected_sample"], expected);
+        }
     }
 }

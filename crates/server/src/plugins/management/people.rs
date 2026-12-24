@@ -92,10 +92,7 @@ pub fn one_user(users: Vec<UserInfo>, query: &str, unknown: &str) -> Outcome<Use
     match matches.len() {
         0 => say(unknown),
         1 => Ok(matches.swap_remove(0)),
-        _ => say(format!(
-            "Ambiguous user '{query}' — matches: {}. Use the email or id.",
-            listed(&matches, user_label)
-        )),
+        _ => say(format!("Ambiguous user '{query}' — matches: {}. Use the email or id.", listed(&matches, user_label))),
     }
 }
 
@@ -126,23 +123,19 @@ fn role(role: TeamRole) -> &'static str {
 }
 
 async fn who_am_i(ctx: Ctx, _: Nothing) -> Outcome {
-    let subject = match &ctx.caller {
-        Caller::System => {
-            return say(
+    let subject =
+        match &ctx.caller {
+            Caller::System => return say(
                 "No caller identity is bound (authentication is off, or this is the platform itself): every team and \
                  visibility check passes.",
-            )
-        }
-        Caller::ApiKey { .. } => {
-            return say(
+            ),
+            Caller::ApiKey { .. } => return say(
                 "Calling with the shared management API key: no user identity, not a super admin and in no team. Sees \
                  public resources only and cannot manage teams or users.",
-            )
-        }
-        Caller::User { subject, .. } => subject,
-    };
-    let mut lines =
-        vec![format!("You are {}.", label(&subject.id, subject.name.as_deref(), subject.email.as_deref()))];
+            ),
+            Caller::User { subject, .. } => subject,
+        };
+    let mut lines = vec![format!("You are {}.", label(&subject.id, subject.name.as_deref(), subject.email.as_deref()))];
     lines.push(if subject.is_super_admin {
         "Super admin: yes — may manage every team, user and resource.".into()
     } else {
@@ -223,9 +216,7 @@ async fn create(ctx: Ctx, args: Create) -> Outcome {
         Err(conflict @ Error::Conflict(_)) => {
             let name = args.name.trim();
             match ctx.app.directory.teams().await?.into_iter().find(|team| team.name == name) {
-                Some(team) => {
-                    Ok(format!("Team '{}' already exists (id: {}); nothing changed.", team.name, team.id))
-                }
+                Some(team) => Ok(format!("Team '{}' already exists (id: {}); nothing changed.", team.name, team.id)),
                 None => Err(conflict.into()),
             }
         }
@@ -307,9 +298,7 @@ async fn remove_member(ctx: Ctx, args: RemoveMember) -> Outcome {
     // Asked first in any case: it refuses callers who do not manage the team.
     match ctx.app.teams.remove_member(&ctx.caller, &team.id, &user.sub).await {
         Err(Error::Forbidden(why)) => say(format!("Refused: {why}")),
-        _ if elsewhere => {
-            Ok(format!("{} is not a member of team '{}'; nothing changed.", known(&user), team.name))
-        }
+        _ if elsewhere => Ok(format!("{} is not a member of team '{}'; nothing changed.", known(&user), team.name)),
         removed => {
             removed?;
             Ok(format!("{} removed from team '{}'; they are now in no team.", known(&user), team.name))

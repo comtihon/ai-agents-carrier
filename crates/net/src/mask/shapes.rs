@@ -9,7 +9,7 @@ use regex::Regex;
 pub const REDACTED: &str = "[REDACTED]";
 
 /// JSON keys whose value is a credential whatever it looks like.
-const SECRET_KEYS: [&str; 8] = [
+pub(super) const SECRET_KEYS: [&str; 8] = [
     "access_token",
     "id_token",
     "refresh_token",
@@ -40,10 +40,10 @@ const SHAPES: &str = concat!(
 
 // The patterns are literals, exercised by the tests below; `None` cannot happen
 // there and would only disable one of them.
-static SHAPE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(SHAPES).ok());
-static JSON_FIELD: LazyLock<Option<Regex>> =
+pub(super) static SHAPE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(SHAPES).ok());
+pub(super) static JSON_FIELD: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(&format!(r#"(?i)("(?:{})"\s*:\s*")(?:[^"\\]|\\.)+""#, SECRET_KEYS.join("|"))).ok());
-static URL_PASSWORD: LazyLock<Option<Regex>> =
+pub(super) static URL_PASSWORD: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@"']+:)[^/\s@"']+@"#).ok());
 
 fn replace<'a>(text: Cow<'a, str>, pattern: &LazyLock<Option<Regex>>, with: &str) -> Cow<'a, str> {

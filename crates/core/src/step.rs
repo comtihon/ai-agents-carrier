@@ -152,12 +152,29 @@ pub trait StepType: Send + Sync {
         None
     }
 
+    /// What carrier 1.x stored for `step` in another shape than this version.
+    /// Definitions that still read it are reported before a migration.
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let _ = step;
+        None
+    }
+
     /// Problems only a lookup can find (an unknown script or data source).
     /// Checked on save after [`Self::build`] succeeded, never on load.
     async fn check_references(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Vec<String>> {
         let _ = (step, ctx);
         Ok(Vec::new())
     }
+}
+
+/// Fields of a step's output that no longer exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedOutput {
+    /// The state key the step writes.
+    pub key: String,
+    pub fields: &'static [&'static str],
+    /// What to write in their place.
+    pub instead: String,
 }
 
 /// Whether an earlier execution of this visit may have left effects behind: it

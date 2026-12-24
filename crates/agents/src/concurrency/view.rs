@@ -97,7 +97,7 @@ impl Slots {
         };
         let named = entry.as_ref().filter(|_| shown);
         Ok(json!({
-            "id": named.map(|e| &e.id),
+            "id": named.map(|_| &info.lease.holder),
             "run_id": named.map(|e| &e.run_id),
             "step_id": named.map(|e| &e.step_id),
             "agent_id": named.map(|e| &e.agent_id),

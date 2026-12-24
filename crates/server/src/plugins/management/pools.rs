@@ -4,8 +4,8 @@ use carrier_core::model::Permission;
 use carrier_core::{json, Value};
 use serde::Deserialize;
 
-use super::tool::{say, Ctx, Nothing, Outcome, Stop, Tool};
 use super::resolve;
+use super::tool::{say, Ctx, Nothing, Outcome, Stop, Tool};
 use crate::http::{segment, Refused};
 use crate::plugins::python_json::pretty;
 

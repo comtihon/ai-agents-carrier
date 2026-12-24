@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use carrier_auth::access::ScopeRequest;
+use carrier_core::model::{Caller, Visibility};
 use carrier_core::ports::Repository;
 use carrier_core::{json, Value};
 use carrier_integrations::repos::DefinitionRepo;
@@ -11,6 +13,7 @@ use carrier_server::plugins::integrations::Endpoints;
 use tempfile::TempDir;
 
 use super::{api, deliver, hex_hmac, plugins};
+use crate::access::{Guarded, ADMINS_WRITE};
 use crate::support::Api;
 
 fn git(directory: &Path, arguments: &[&str]) -> String {
@@ -30,6 +33,13 @@ const SECRET: &str = "sk-unit-test-repo-hook";
 
 /// A repository with one agent and one workflow, connected for writing.
 async fn synced() -> (Api, TempDir) {
+    let (foundation, dir) = connected(Foundation::memory(&[("WEBHOOK_SECRET", SECRET)]).unwrap()).await;
+    let api = Api::from(foundation, plugins(Endpoints::default())).await;
+    api.post("/api/v1/definition-repos/market/sync", json!({})).await.expect(200);
+    (api, dir)
+}
+
+async fn connected(foundation: Foundation) -> (Foundation, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");
     git(dir.path(), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
@@ -46,16 +56,13 @@ async fn synced() -> (Api, TempDir) {
     git(&work, &["commit", "-qm", "first"]);
     git(&work, &["push", "-q", "../origin.git", "HEAD:main"]);
 
-    let foundation = Foundation::memory(&[("WEBHOOK_SECRET", SECRET)]).unwrap();
     // The API takes no file URL, so this one is connected behind its back.
     let url = url::Url::from_file_path(dir.path().join("origin.git")).unwrap().to_string();
     let repo = json!({ "id": "market", "name": "Market", "url": url, "mode": "read_write", "enabled": true });
     let repo: DefinitionRepo = serde_json::from_value(repo).unwrap();
     let repos: std::sync::Arc<dyn Repository<DefinitionRepo>> = foundation.store.repository();
     repos.put(&repo).await.unwrap();
-    let api = Api::from(foundation, plugins(Endpoints::default())).await;
-    api.post("/api/v1/definition-repos/market/sync", json!({})).await.expect(200);
-    (api, dir)
+    (foundation, dir)
 }
 
 fn head(dir: &TempDir) -> String {
@@ -94,6 +101,37 @@ async fn a_change_is_pushed_and_the_item_names_the_new_commit() {
     let files = git(&dir.path().join("origin.git"), &["ls-tree", "-r", "--name-only", "main"]);
     assert_eq!(files, "workflows/release.yaml");
     assert_ne!(first, head(&dir));
+}
+
+/// The release workflow is for everyone, the one it is to call is not.
+#[tokio::test]
+async fn a_forbidden_reference_reaches_neither_the_repository_nor_the_database() {
+    let (foundation, dir) = connected(Guarded::foundation(&ADMINS_WRITE)).await;
+    let guarded = Guarded::on(foundation, plugins(Endpoints::default())).await;
+    let (ann, root) = (guarded.token("ann", "WRITER"), guarded.token("root", "ADMIN"));
+    guarded.call(Some(&root), "POST", "/api/v1/definition-repos/market/sync", json!({})).await.expect(200);
+    let api = &guarded.api;
+    let hidden = serde_json::from_value(json!({
+        "id": "hidden", "name": "Hidden", "owner_id": "bob", "visibility": "private", "steps": [],
+    }));
+    api.app.services.workflows.create(&Caller::System, hidden.unwrap(), &private()).await.unwrap();
+    let path = "/api/v1/workflows/release";
+    let before = head(&dir);
+    let stored = guarded.call(Some(&ann), "GET", path, json!({})).await.expect(200);
+    let call = json!({ "id": "c", "type": "workflow", "workflow_id": "hidden" });
+    let refused = guarded.call(Some(&ann), "PUT", path, super::gated("release", Some(call))).await.expect(422);
+    assert!(refused.to_string().contains("'hidden' not found"), "{refused}");
+    assert_eq!(head(&dir), before);
+    assert_eq!(guarded.call(Some(&ann), "GET", path, json!({})).await.expect(200), stored);
+    // Without the reference it goes through.
+    let mut allowed = super::gated("release", None);
+    allowed["name"] = json!("Changed");
+    guarded.call(Some(&ann), "PUT", path, allowed).await.expect(200);
+    assert_ne!(head(&dir), before);
+}
+
+fn private() -> ScopeRequest {
+    ScopeRequest { visibility: Some(Visibility::Private), team_id: None }
 }
 
 #[tokio::test]

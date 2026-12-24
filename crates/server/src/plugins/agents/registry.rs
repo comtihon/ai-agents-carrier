@@ -123,7 +123,10 @@ mod tests {
         let registry = read(&[("AGENT_TOOLS", tools)]).unwrap();
         let gh = &registry.tools["gh"];
         assert_eq!(gh.env["GH_TOKEN"].permissions, Some(Permissions::from([("issues".into(), PermissionLevel::Read)])));
-        assert_eq!((gh.cli_tools["list"].timeout_seconds.0, gh.workspace_hook.as_ref().unwrap().timeout_seconds.0), (5, 120));
+        assert_eq!(
+            (gh.cli_tools["list"].timeout_seconds.0, gh.workspace_hook.as_ref().unwrap().timeout_seconds.0),
+            (5, 120)
+        );
     }
 
     #[test]

@@ -24,9 +24,11 @@ pub fn run_jobs(runs: &RunSlot) -> [Arc<dyn MaintenanceJob>; 2] {
         Arc::new(RunJob { name, description, make, runs: Arc::clone(runs) })
     };
     [
-        job("runs.waiting_agents", "Fails runs whose agent container is gone and will not report its output.", |runs| {
-            Box::new(WaitingAgents(runs))
-        }),
+        job(
+            "runs.waiting_agents",
+            "Fails runs whose agent container is gone and will not report its output.",
+            |runs| Box::new(WaitingAgents(runs)),
+        ),
         job("runs.orphan_jobs", "Stops jobs of dynamic steps whose run is no longer active.", |runs| {
             Box::new(OrphanJobs(runs))
         }),

@@ -269,3 +269,41 @@ impl Bench {
         self.desk.tasks.put(&record).await.unwrap();
     }
 }
+
+/// What the Python runtimes send; see `tests/fixtures/python_hosts.py`.
+pub fn python_hosts() -> Value {
+    serde_json::from_str(include_str!("../tests/fixtures/hosts.json")).unwrap()
+}
+
+/// A request to Docker or Kubernetes, without the API version of Docker.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct HttpCall {
+    pub method: String,
+    pub path: String,
+    pub query: Object,
+    pub body: Value,
+}
+
+impl HttpCall {
+    pub fn list(recorded: &Value) -> Vec<Self> {
+        serde_json::from_value(recorded.clone()).unwrap()
+    }
+
+    /// `request` as a [`carrier_net::test_server::TestServer`] saw it.
+    pub fn parse(request: &str) -> Self {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let mut line = head.split(' ');
+        let method = line.next().unwrap().to_owned();
+        let url = url::Url::parse(&format!("http://x{}", line.next().unwrap())).unwrap();
+        let path = match url.path().strip_prefix("/v1.").and_then(|rest| rest.split_once('/')) {
+            Some((_, path)) => format!("/{path}"),
+            None => url.path().to_owned(),
+        };
+        let read = |text: &str| match text.starts_with(['{', '[']) {
+            true => serde_json::from_str(text).unwrap(),
+            false => json!(text),
+        };
+        let query = url.query_pairs().map(|(name, value)| (name.into_owned(), read(&value))).collect();
+        Self { method, path, query, body: serde_json::from_str(body).unwrap_or_default() }
+    }
+}

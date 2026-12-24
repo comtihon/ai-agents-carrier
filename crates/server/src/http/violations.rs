@@ -135,7 +135,11 @@ mod tests {
         type Error = String;
 
         fn try_from(number: u32) -> Result<Self, String> {
-            if number % 2 == 0 { Ok(Self(number)) } else { Err("must be even".into()) }
+            if number % 2 == 0 {
+                Ok(Self(number))
+            } else {
+                Err("must be even".into())
+            }
         }
     }
 
@@ -159,7 +163,8 @@ mod tests {
     fn report(body: Value) -> Vec<String> {
         let all = typed::<Order>(&body).map(drop).unwrap_err();
         let line = |v: &Violation| {
-            let loc: Vec<String> = v.loc.iter().map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned)).collect();
+            let loc: Vec<String> =
+                v.loc.iter().map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned)).collect();
             format!("{} {} {}", v.kind, loc.join("."), v.input)
         };
         all.iter().map(line).collect()

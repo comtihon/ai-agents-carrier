@@ -4,12 +4,12 @@ use axum::body::Body;
 use axum::http::Request;
 use carrier_auth::oidc::{OidcConfig, TokenValidator};
 use carrier_core::{json, Value};
-use carrier_steps::approvals::{ApprovalCase, CaseStatus, DecisionSource, NewCase};
 use carrier_net::jws::RsaSigner;
 use carrier_net::test_keys::rsa;
 use carrier_net::test_server::TestServer;
 use carrier_server::app::{Foundation, Plugin};
 use carrier_server::http::RouteAuth;
+use carrier_steps::approvals::{ApprovalCase, CaseStatus, DecisionSource, NewCase};
 
 use crate::support::{Api, Reply};
 
@@ -24,6 +24,14 @@ const ENFORCED: [(&str, &str); 8] = [
     ("AUTH_ADMIN_ROLES", "[\"ADMIN\"]"),
 ];
 
+/// For [`Guarded`]: lets admins do what writers may, too.
+pub const ADMINS_WRITE: [(&str, &str); 4] = [
+    ("AUTH_ACCESS_ROLES", "[\"WRITER\", \"ADMIN\"]"),
+    ("AUTH_READ_ROLES", "[\"WRITER\", \"ADMIN\"]"),
+    ("AUTH_WRITE_ROLES", "[\"WRITER\", \"ADMIN\"]"),
+    ("AUTH_DELETE_ROLES", "[\"WRITER\", \"ADMIN\"]"),
+];
+
 /// An API with users, whose tokens [`token`] signs.
 pub struct Guarded {
     pub api: Api,
@@ -36,8 +44,16 @@ impl Guarded {
     }
 
     pub async fn with(vars: &[(&str, &str)], plugins: Vec<Box<dyn Plugin>>) -> Self {
+        Self::on(Self::foundation(vars), plugins).await
+    }
+
+    /// Enforces permissions; for tests that store something first.
+    pub fn foundation(vars: &[(&str, &str)]) -> Foundation {
+        Foundation::memory(&[&ENFORCED[..], vars].concat()).unwrap()
+    }
+
+    pub async fn on(mut foundation: Foundation, plugins: Vec<Box<dyn Plugin>>) -> Self {
         let provider = TestServer::with(|_| (200, json!({ "keys": [rsa().jwk("k1")] }))).await;
-        let mut foundation = Foundation::memory(&[&ENFORCED[..], vars].concat()).unwrap();
         let config = OidcConfig {
             issuer: Some(provider.url()),
             jwks_url: Some(format!("{}/keys", provider.url())),
@@ -126,7 +142,8 @@ async fn a_private_workflow_hides_its_runs() {
     for (method, path, body) in hidden {
         guarded.call(Some(&other), method, &path, body).await.expect(404);
     }
-    for path in ["/api/v1/workflows/runs", "/api/v1/workflows/runs?workflow_id=secret", "/api/v1/workflows/runs/groups"] {
+    for path in ["/api/v1/workflows/runs", "/api/v1/workflows/runs?workflow_id=secret", "/api/v1/workflows/runs/groups"]
+    {
         assert_eq!(guarded.call(Some(&other), "GET", path, json!({})).await.expect(200)["total"], 0, "{path}");
         assert_eq!(guarded.call(Some(&owner), "GET", path, json!({})).await.expect(200)["total"], 1, "{path}");
     }
@@ -138,7 +155,8 @@ async fn a_private_workflow_hides_its_runs() {
 async fn an_approval_names_who_gave_it() {
     let guarded = Guarded::new().await;
     let ann = guarded.token("ann", "WRITER");
-    let gate = json!({ "id": "gate", "name": "Gate", "steps": [{ "id": "ask", "type": "human_approval", "message": "Go?" }] });
+    let gate =
+        json!({ "id": "gate", "name": "Gate", "steps": [{ "id": "ask", "type": "human_approval", "message": "Go?" }] });
     guarded.call(Some(&ann), "POST", "/api/v1/workflows", gate).await.expect(201);
     let start = json!({ "workflow_id": "gate", "user_request": "go" });
     let run = guarded.call(Some(&ann), "POST", "/api/v1/workflows/runs", start).await.expect(200);
@@ -163,7 +181,8 @@ async fn an_approval_names_who_gave_it() {
 
 /// Opens a case, and answers it with `body` as `token`.
 async fn decided(api: &Api, answer: impl AsyncFn(String) -> Reply) -> Value {
-    let case = NewCase { workflow_id: "wf".into(), source: "shop".into(), operation: "wipe".into(), ..NewCase::default() };
+    let case =
+        NewCase { workflow_id: "wf".into(), source: "shop".into(), operation: "wipe".into(), ..NewCase::default() };
     let case = api.app.services.approvals.open(case).await.unwrap();
     answer(format!("/api/v1/approvals/{}", case.id)).await.expect(200)
 }

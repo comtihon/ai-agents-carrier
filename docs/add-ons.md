@@ -206,6 +206,21 @@ send approval requests to a Slack channel. The `human_approval` step's
 `notify` block targets Slack via webhook or the bot token. Agent questions
 also go to that channel when it is configured.
 
+**Always set `SLACK_SIGNING_SECRET`.** It is how carrier knows that a button click
+(`/api/v1/callbacks/slack/interactive`) or a thread reply
+(`/api/v1/callbacks/slack/events`) comes from Slack. These paths take no other
+credential. Without the secret:
+
+- With `SLACK_BOT_TOKEN` set, requests are accepted unchecked: anyone who can
+  reach these paths can approve, reject and answer in the name of any Slack user.
+  Carrier logs an error at every start.
+- Without `SLACK_BOT_TOKEN`, only the Approve and Reject buttons of a run work,
+  as sent by a `notify` block to a Slack webhook. They do what `{approve_url}` and
+  `{reject_url}` do. Everything else is refused with 403.
+
+`{approve_url}` and `{reject_url}` need no login: whoever has the link, or knows
+the id of the run, can decide. Send them only to people who may.
+
 ### OpenHands code execution
 
 Set `OPENHANDS_BASE_URL` and `OPENHANDS_API_KEY`, and `OPENHANDS_MOCK_MODE=false`

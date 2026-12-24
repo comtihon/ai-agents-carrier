@@ -11,6 +11,8 @@ use crate::shared::signature;
 /// Checks and reads requests from Slack.
 pub struct SlackInbound {
     signing_secret: String,
+    /// Whether carrier writes to Slack itself.
+    has_bot: bool,
 }
 
 /// What a button asks for. Its value is a run id, or a case id for `Case*`.
@@ -99,15 +101,31 @@ pub enum SlackEvent {
 }
 
 impl SlackInbound {
-    /// `signing_secret` is `SLACK_SIGNING_SECRET`. Without one requests are
-    /// not checked, which only suits a carrier Slack reaches through a proxy
-    /// that does.
-    pub fn new(signing_secret: impl Into<String>) -> Self {
+    /// `signing_secret` is `SLACK_SIGNING_SECRET`, `has_bot` whether there is a
+    /// `SLACK_BOT_TOKEN`.
+    ///
+    /// Without a secret nothing tells a request of Slack from anybody else's,
+    /// and only what a deployment may depend on is accepted: with a bot, what
+    /// is said about the bot's own messages. Without one the only buttons are
+    /// those a workflow sent through a webhook of Slack; they name a run, and
+    /// do what the open link to that run does, too.
+    pub fn new(signing_secret: impl Into<String>, has_bot: bool) -> Self {
         let signing_secret = signing_secret.into();
-        if signing_secret.is_empty() {
-            tracing::warn!("SLACK_SIGNING_SECRET is not set: requests to the Slack callbacks are not verified");
+        if signing_secret.is_empty() && has_bot {
+            tracing::error!(
+                "SLACK_SIGNING_SECRET is not set: anybody who reaches the Slack callbacks can approve, reject and \
+                 answer in the name of any Slack user. Set it to the signing secret of the Slack app"
+            );
         }
-        Self { signing_secret }
+        Self { signing_secret, has_bot }
+    }
+
+    /// Refuse what cannot come from Slack because carrier never wrote there.
+    fn expect_bot(&self) -> Result<()> {
+        if self.has_bot || !self.signing_secret.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Forbidden("Slack is not configured on this carrier: set SLACK_SIGNING_SECRET".into()))
     }
 
     /// Check `X-Slack-Request-Timestamp` and `X-Slack-Signature`; `now` is the
@@ -144,6 +162,9 @@ impl SlackInbound {
             tracing::warn!(action = id, "unknown Slack button");
             return Ok(None);
         };
+        if !matches!(action, ClickAction::Approve | ClickAction::Reject) {
+            self.expect_bot()?;
+        }
         Ok(Some(Click {
             action,
             target,
@@ -157,6 +178,7 @@ impl SlackInbound {
     /// The event in a body of `POST /callbacks/slack/events`. Messages of bots,
     /// edits and messages outside threads are ignored.
     pub fn event(&self, body: &[u8]) -> Result<SlackEvent> {
+        self.expect_bot()?;
         let data: Value = serde_json::from_slice(body).map_err(|_| Error::BadRequest("Invalid JSON".into()))?;
         if data["type"] == "url_verification" {
             return Ok(SlackEvent::Challenge(text(&data["challenge"])));

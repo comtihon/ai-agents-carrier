@@ -101,7 +101,14 @@ impl Routes {
     }
 
     /// Like [`Self::user`] for bodies of up to `limit` bytes.
-    pub fn user_with_limit<H, T>(self, method: Method, path: &str, permission: Permission, limit: usize, handler: H) -> Self
+    pub fn user_with_limit<H, T>(
+        self,
+        method: Method,
+        path: &str,
+        permission: Permission,
+        limit: usize,
+        handler: H,
+    ) -> Self
     where
         H: Handler<T, AppState>,
         T: 'static,
@@ -214,7 +221,10 @@ impl Routes {
             if *used != info.path {
                 return Err(Error::internal(format!("routes {used} and {} name one parameter differently", info.path)));
             }
-            let clash = |other: &RouteInfo| other.path == info.path && (other.method == info.method || other.method == "MCP" || info.method == "MCP");
+            let clash = |other: &RouteInfo| {
+                other.path == info.path
+                    && (other.method == info.method || other.method == "MCP" || info.method == "MCP")
+            };
             if infos.iter().any(clash) {
                 return Err(Error::internal(format!("route {} {} is declared twice", info.method, info.path)));
             }

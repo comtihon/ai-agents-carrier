@@ -11,7 +11,9 @@ use axum::response::Response;
 use axum::RequestExt;
 use carrier_auth::identity::{POD_TOKEN_HEADER, PROOF_HEADER};
 use carrier_core::{json, Error, Value};
-use carrier_integrations::mcp::broker::{Forwarded, GitCredentials, LlmProxy, LlmRequest, McpBroker, McpSession, Sender};
+use carrier_integrations::mcp::broker::{
+    Forwarded, GitCredentials, LlmProxy, LlmRequest, McpBroker, McpSession, Sender,
+};
 use carrier_integrations::mcp::respond;
 
 use super::{authorization, open, url_of, AgentApi};

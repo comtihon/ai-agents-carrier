@@ -46,7 +46,8 @@ fn taken(name: &str) -> Error {
 async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult {
     let summary = wants_summary(&params)?;
     let mut scripts = app.scripts.list(&caller).await?;
-    let label = |script: &ScriptDefinition| if script.name.is_empty() { &script.id } else { &script.name }.to_lowercase();
+    let label =
+        |script: &ScriptDefinition| if script.name.is_empty() { &script.id } else { &script.name }.to_lowercase();
     scripts.sort_by_cached_key(label);
     let present = Presenter::new(&app, &caller).await?;
     let entry = |script: &ScriptDefinition| -> carrier_core::Result<Value> {
@@ -54,7 +55,9 @@ async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult 
             return Ok(present.whole(script)?.into());
         }
         let mut entry = present.ownership(script)?;
-        for (name, value) in [("description", json!(script.description)), ("name", json!(script.name)), ("id", json!(script.id))] {
+        for (name, value) in
+            [("description", json!(script.description)), ("name", json!(script.name)), ("id", json!(script.id))]
+        {
             entry.shift_insert(0, name.into(), value);
         }
         Ok(entry.into())

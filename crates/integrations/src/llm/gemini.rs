@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
-use carrier_core::ports::{ChatMessage, ChatResponse, ChatRole, ToolCall, Usage};
+use carrier_core::ports::{ChatMessage, ChatResponse, ChatRole, ChatStream, ToolCall, Usage};
 use carrier_core::{json, Error, Result, Value};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
-use super::transport::Call;
+use super::streaming::{self, Assemble};
+use super::transport::{Call, Wire};
 use super::LlmCredential;
 use crate::shared::json::{items, text};
 
@@ -18,21 +19,89 @@ const SIGNATURE: char = '|';
 /// Model names keep their dashes and dots.
 const MODEL: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
 
-pub(super) async fn chat(call: Call<'_>) -> Result<ChatResponse> {
-    let base = call.endpoint.base_url.trim_end_matches('/');
-    let model = call.model.strip_prefix("models/").unwrap_or(call.model);
-    let model = utf8_percent_encode(model, MODEL).to_string();
-    let url = format!("{base}/models/{model}:generateContent");
-    let answer = call
-        .post(&url, &body(&call), |request| match call.endpoint.credential {
-            LlmCredential::Key(_) => request.header("x-goog-api-key", call.credential),
-            LlmCredential::GoogleAdc => request.bearer_auth(call.credential),
-        })
-        .await?;
-    read(&call, &answer)
+pub(super) async fn chat(call: &Call) -> Result<ChatResponse> {
+    read(call, &call.post(&wire(call, "generateContent")).await?)
 }
 
-fn body(call: &Call<'_>) -> Value {
+pub(super) async fn stream(call: Call) -> Result<ChatStream> {
+    let response = call.open(&wire(&call, "streamGenerateContent?alt=sse")).await?;
+    Ok(streaming::answer(call, response, Pieces::default(), read))
+}
+
+fn wire(call: &Call, method: &str) -> Wire {
+    let base = call.endpoint.base_url.trim_end_matches('/');
+    let model = call.model.strip_prefix("models/").unwrap_or(&call.model);
+    let model = utf8_percent_encode(model, MODEL).to_string();
+    let header = match call.endpoint.credential {
+        LlmCredential::Key(_) => ("x-goog-api-key", call.credential.clone()),
+        LlmCredential::GoogleAdc => ("authorization", format!("Bearer {}", call.credential)),
+    };
+    Wire { url: format!("{base}/models/{model}:{method}"), headers: vec![header], body: body(call) }
+}
+
+/// The chunks of a streamed answer, put together again. Each is an answer of
+/// its own with the next parts; a function call is never split.
+#[derive(Default)]
+struct Pieces {
+    parts: Vec<Value>,
+    finish_reason: Value,
+    usage: Value,
+    model: Value,
+    feedback: Value,
+    begun: bool,
+}
+
+impl Assemble for Pieces {
+    fn take(&mut self, mut chunk: Value) -> String {
+        let kept = [
+            ("usageMetadata", &mut self.usage),
+            ("modelVersion", &mut self.model),
+            ("promptFeedback", &mut self.feedback),
+        ];
+        for (field, kept) in kept {
+            if !chunk[field].is_null() {
+                *kept = chunk[field].take();
+            }
+        }
+        let candidate = &chunk["candidates"][0];
+        if !candidate.is_object() {
+            return String::new();
+        }
+        self.begun = true;
+        if !candidate["finishReason"].is_null() {
+            self.finish_reason = candidate["finishReason"].clone();
+        }
+        let parts = items(&candidate["content"]["parts"]);
+        self.parts.extend_from_slice(parts);
+        visible(parts)
+    }
+
+    /// The counts of the last chunk are the ones that hold.
+    fn ended(&self) -> bool {
+        false
+    }
+
+    fn whole(&self) -> bool {
+        !self.finish_reason.is_null() || !self.feedback["blockReason"].is_null()
+    }
+
+    fn finish(self) -> Value {
+        let candidate = json!({"finishReason": self.finish_reason, "content": {"parts": self.parts}});
+        json!({
+            "candidates": if self.begun { json!([candidate]) } else { json!([]) },
+            "promptFeedback": self.feedback,
+            "usageMetadata": self.usage,
+            "modelVersion": self.model,
+        })
+    }
+}
+
+/// The text of `parts` that is part of the answer.
+fn visible(parts: &[Value]) -> String {
+    parts.iter().filter(|p| p["thought"] != true).map(|p| text(&p["text"])).collect()
+}
+
+fn body(call: &Call) -> Value {
     let mut body = json!({
         "contents": contents(call.turns()),
         "generationConfig": {"maxOutputTokens": call.max_tokens},
@@ -100,7 +169,7 @@ fn call_part(call: &ToolCall) -> Value {
     part
 }
 
-fn read(call: &Call<'_>, answer: &Value) -> Result<ChatResponse> {
+fn read(call: &Call, answer: &Value) -> Result<ChatResponse> {
     let candidate = &answer["candidates"][0];
     if !candidate.is_object() {
         let why = text(&answer["promptFeedback"]["blockReason"]);
@@ -127,7 +196,7 @@ fn read(call: &Call<'_>, answer: &Value) -> Result<ChatResponse> {
             ToolCall { id, name: text(&function["name"]), arguments }
         })
         .collect();
-    let content: String = parts.iter().filter(|p| p["thought"] != true).map(|p| text(&p["text"])).collect();
+    let content = visible(parts);
     let reason = text(&candidate["finishReason"]);
     match reason.as_str() {
         "" | "STOP" => {}

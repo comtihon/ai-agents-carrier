@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::auth::DockerCredentials;
@@ -18,6 +19,8 @@ use super::{AgentHost, AgentHttp, HostTask, Place, Server};
 
 const PORT: &str = "8000";
 const PORT_KEY: &str = "8000/tcp";
+/// `gcloud` may wait for a network that is not there.
+const GCLOUD_TIMEOUT: Duration = Duration::from_secs(10);
 const RUN_LABEL: &str = "langgraph_run_id";
 const TASK_LABEL: &str = "carrier_task";
 /// User name of a Google registry login, whose password is a short-lived token.
@@ -40,6 +43,12 @@ pub struct DockerHost {
 
 fn failed(what: &str, error: impl std::fmt::Display) -> Error {
     Error::Upstream(format!("DockerRuntime: {what}: {error}"))
+}
+
+/// Whether `image` has a tag or a digest. A colon may also be that of the
+/// registry's port.
+fn names_version(image: &str) -> bool {
+    image.contains('@') || image.rsplit('/').next().is_some_and(|name| name.contains(':'))
 }
 
 struct Container {
@@ -83,8 +92,9 @@ impl DockerHost {
         let login = self.login.clone()?;
         let mut password = login.password;
         if login.username == GCLOUD_USER {
-            match Command::new("gcloud").args(["auth", "print-access-token"]).kill_on_drop(true).output().await {
-                Ok(output) if output.status.success() => {
+            let token = Command::new("gcloud").args(["auth", "print-access-token"]).kill_on_drop(true).output();
+            match tokio::time::timeout(GCLOUD_TIMEOUT, token).await {
+                Ok(Ok(output)) if output.status.success() => {
                     password = String::from_utf8_lossy(&output.stdout).trim().to_owned();
                 }
                 _ => tracing::warn!("no fresh token from gcloud, using the configured registry password"),
@@ -176,8 +186,12 @@ impl AgentHost for DockerHost {
         self.stop(task.place).await;
         // Always: the newest build of a moving tag, and a clear error for an
         // image that cannot be had.
-        let pull = CreateImageOptionsBuilder::new().from_image(image).build();
-        let pulled = self.docker.create_image(Some(pull), None, self.credentials().await).try_collect::<Vec<_>>().await;
+        let mut pull = CreateImageOptionsBuilder::new().from_image(image);
+        if !names_version(image) {
+            // Docker would pull every tag there is.
+            pull = pull.tag("latest");
+        }
+        let pulled = self.docker.create_image(Some(pull.build()), None, self.credentials().await).try_collect::<Vec<_>>().await;
         pulled.map_err(|e| failed(&format!("failed to pull image '{image}'"), e))?;
         let created = self.docker.create_container(None::<CreateContainerOptions>, self.body(image, &task)).await;
         let id = created.map_err(|e| failed("cannot create the container", e))?.id;
@@ -231,23 +245,5 @@ impl AgentHost for DockerHost {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::agent;
-
-    #[tokio::test]
-    async fn a_container_can_reach_carrier_on_its_host() {
-        let http = AgentHttp::new(carrier_net::HttpClient::trusted(Default::default()).unwrap());
-        let docker = Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION).unwrap();
-        let host = DockerHost { docker, ..DockerHost::new(http, None, "http://127.0.0.1:8000").unwrap() };
-        let agent = agent("a");
-        let place = Place { run_id: "r", task_id: "t", agent_id: "a", server: None };
-        let env = [("RUN_ID".to_owned(), "forged".to_owned()), ("X".to_owned(), "1".to_owned())].into();
-        let body = host.body("img", &HostTask { place, agent: &agent, env, health_timeout: None, volume: None });
-        assert_eq!(
-            body.env.unwrap(),
-            ["AGENT_PORT=8000", "BACKEND_CALLBACK_URL=http://host.docker.internal:8000", "RUN_ID=r", "X=1"]
-        );
-        assert_eq!(body.labels.unwrap()[RUN_LABEL], "r");
-    }
-}
+#[path = "docker_tests.rs"]
+mod tests;

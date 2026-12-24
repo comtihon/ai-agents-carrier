@@ -139,7 +139,8 @@ impl McpServer {
         // Not sent with `initialize`, which negotiates it.
         let version = text(request.headers(), VERSION_HEADER).filter(|version| !VERSIONS.contains(version));
         if let Some(version) = version {
-            let why = format!("Bad Request: Unsupported protocol version: {version}. Supported: {}", VERSIONS.join(", "));
+            let why =
+                format!("Bad Request: Unsupported protocol version: {version}. Supported: {}", VERSIONS.join(", "));
             return failure(StatusCode::BAD_REQUEST, Value::Null, Fault(INVALID_REQUEST, why));
         }
         let json_body = text(request.headers(), header::CONTENT_TYPE.as_str())
@@ -154,7 +155,11 @@ impl McpServer {
         let message: Value = match serde_json::from_slice(&content) {
             Ok(message) => message,
             Err(error) => {
-                return failure(StatusCode::BAD_REQUEST, Value::Null, Fault(PARSE_ERROR, format!("Parse error: {error}")))
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    Value::Null,
+                    Fault(PARSE_ERROR, format!("Parse error: {error}")),
+                )
             }
         };
         let valid = message.is_object() && message["jsonrpc"] == "2.0";

@@ -1,9 +1,10 @@
 //! Pure rules over a grid of cells: no I/O, no clock.
 
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::python_str;
 
 use crate::model::{Clause, FilterGroup, FilterOp, Junction};
-use crate::text::{plain, py_repr_list, sha256_hex};
+use crate::text::{py_repr_list, sha256_hex};
 
 /// Rows of cells as the Sheets API returns them.
 pub(crate) type Grid = Vec<Vec<Value>>;
@@ -63,7 +64,7 @@ pub(crate) fn check_fingerprint(headers: &[String], expected: &str) -> Result<()
 
 /// Column names of the first row.
 pub(crate) fn headers_of(grid: &[Vec<Value>]) -> Vec<String> {
-    grid.first().map(|row| row.iter().map(plain).collect()).unwrap_or_default()
+    grid.first().map(|row| row.iter().map(python_str).collect()).unwrap_or_default()
 }
 
 /// Rows below the header row as records.
@@ -97,7 +98,7 @@ fn as_text(value: &Value) -> String {
         Value::Null => String::new(),
         Value::Bool(true) => "TRUE".into(),
         Value::Bool(false) => "FALSE".into(),
-        other => plain(other),
+        other => python_str(other),
     }
 }
 

@@ -42,8 +42,8 @@ use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::mask::masker;
 
 use crate::app::{Base, Extensions, Plugin, Services};
-use crate::plugins::Links;
 use crate::http::{header_text, Admitted, ApiError, InProcess, McpServer, Proof, Routes, ToolService};
+use crate::plugins::Links;
 use catalogue::catalogue;
 use tool::{Stop, Tool};
 
@@ -187,9 +187,7 @@ async fn serve(
 ) -> Result<Admitted, ApiError> {
     let authorization = header_text(request.headers(), header::AUTHORIZATION.as_str());
     let caller = app.authenticator.management(authorization).await.map_err(|error| match error {
-        Error::Unauthorized(_) => {
-            ApiError::status(StatusCode::UNAUTHORIZED, "Missing or invalid Authorization header")
-        }
+        Error::Unauthorized(_) => ApiError::status(StatusCode::UNAUTHORIZED, "Missing or invalid Authorization header"),
         other => other.into(),
     })?;
     let proof = Proof::caller(&caller);

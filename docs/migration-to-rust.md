@@ -145,6 +145,19 @@ missing key, is now an error:
 An expression that is valid but names a key that is not in state still falls
 back to a plain key lookup.
 
+### Answers of `ask_context`
+
+The output of an `ask_context` step holds the answers by the index of their
+question, as the [documentation](nodes.md#ask_context) always said:
+`{"0": "staging"}`. When somebody answered in the UI, the Python version stored
+the whole decision instead: `{"approved": true, "corrections": {"0": "staging"},
+"approver_name": …}`. A step that reads `answers.corrections` has to read
+`answers` itself now, `{answers.0}` in a template and `answers['0']` in a
+condition or script. Who answered is not stored.
+
+`carrier check` prints a notice for each step concerned. It does not look into
+scripts of the script library.
+
 ### Scripts
 
 - `python` steps with `sandbox: false` run in a child process with the

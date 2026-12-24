@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Extension, Request};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use carrier_agents::setup::access::github_presets;
 use carrier_core::model::Caller;
 use carrier_core::{Error, Value};
@@ -90,6 +90,20 @@ impl Delivery {
     fn json(&self, _: &Proof) -> Result<Value, ApiError> {
         serde_json::from_slice(&self.body).map_err(|_| ApiError::status(StatusCode::BAD_REQUEST, "body is not JSON"))
     }
+}
+
+/// Refuse to act on a `GET` that is not somebody opening a link. The router
+/// answers `HEAD` with the handler of `GET`, and mail scanners and link previews
+/// ask that; browsers load ahead what may be clicked.
+fn opened_by_a_person(request: &Request) -> Result<(), ApiError> {
+    if request.method() != Method::GET {
+        return Err(ApiError::status(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"));
+    }
+    let ahead = |name: &str| header_text(request.headers(), name).is_some_and(|value| value.contains("prefetch"));
+    if ["sec-purpose", "purpose", "x-moz"].into_iter().any(ahead) {
+        return Err(ApiError::status(StatusCode::BAD_REQUEST, "this link acts when it is opened, not before"));
+    }
+    Ok(())
 }
 
 fn parts_of(request: &Request) -> Result<Arc<Parts>, ApiError> {

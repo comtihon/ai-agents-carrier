@@ -64,17 +64,17 @@ async fn a_task_queues_without_holding_anything() {
     };
     assert_eq!(admit("one").await, None);
     assert_eq!(admit("two").await, Some(Duration::from_secs(2)));
-    assert_eq!(admit("three").await, Some(Duration::from_secs(4)));
+    assert_eq!(admit("two_b").await, Some(Duration::from_secs(4)));
     let note = bench.state().await["_queue_wait_two"].clone();
     assert_eq!(
         (&note["key"], &note["position"], &note["holders"], &note["limit"], &note["agent_id"]),
         (&json!("agent:a"), &json!(1), &json!(1), &json!(1), &json!("a"))
     );
     // Freed with the run although it holds no slot yet.
-    assert_eq!(bench.record("three").await.slot.as_deref(), Some("agent:a"));
+    assert_eq!(bench.record("two_b").await.slot.as_deref(), Some("agent:a"));
 
     bench.desk.slots.release("agent:a", "one").await.unwrap();
-    assert!(admit("three").await.is_some(), "it came later");
+    assert!(admit("two_b").await.is_some(), "it came later");
     assert_eq!(bench.state().await["_queue_wait_two"], note, "written only when it changes");
     assert_eq!(admit("two").await, None);
     let state = bench.state().await;

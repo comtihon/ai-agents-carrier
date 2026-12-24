@@ -153,7 +153,11 @@ pub fn iso(time: DateTime<Utc>) -> String {
 
 /// A boolean as the texts spell it.
 pub fn spelled(value: bool) -> &'static str {
-    if value { "True" } else { "False" }
+    if value {
+        "True"
+    } else {
+        "False"
+    }
 }
 
 /// Like [`parsed`] for an object. An empty text is none.

@@ -6,7 +6,7 @@ use carrier_net::test_server::TestServer;
 use carrier_net::{HttpClient, HttpOptions};
 
 use super::*;
-use crate::model::{AgentTaskRecord, TaskStatus};
+use crate::model::{AgentSession, AgentTaskRecord, TaskStatus};
 use crate::runtimes::LaunchOptions;
 use crate::testing::{agent_with, Bench};
 
@@ -232,8 +232,35 @@ async fn a_stopped_run_leaves_the_agent_to_the_cleanup() {
     let job = task(false, &[]);
     assert!(trial.runtime.launch(job, cancel).await.is_err());
     assert_eq!(trial.record().await.status, TaskStatus::Working);
+    // No server was started, so none is looked for.
     trial.runtime.cleanup("r").await.unwrap();
-    assert_eq!(trial.calls(), ["cleanup"]);
+    assert!(trial.calls().is_empty());
+    trial.once(false).await.unwrap();
+    trial.runtime.cleanup("r").await.unwrap();
+    assert_eq!(trial.calls(), ["start", "cleanup"]);
+}
+
+#[tokio::test]
+async fn servers_are_looked_for_where_they_may_be() {
+    let (here, elsewhere, url) = (RuntimeKind::Docker, RuntimeKind::K8s, || Some("http://x".to_owned()));
+    let dialled = AgentSession { agent_url: url(), session_id: "s".into(), ..AgentSession::default() };
+    let connected = AgentSession { runner_id: Some("m".into()), session_id: "s".into(), ..AgentSession::default() };
+    for (host, agent_url, acp, looked) in [
+        (Some(here), None, None, true),
+        (Some(elsewhere), url(), None, false),
+        // Another version does not say where it started the server.
+        (None, url(), None, true),
+        (None, None, Some(dialled), true),
+        (None, None, Some(connected), false),
+    ] {
+        let trial = trial([]).await;
+        let record = AgentTaskRecord { host, agent_url, acp, ..trial.record().await };
+        trial.bench.desk.tasks.put(&record).await.unwrap();
+        trial.runtime.cleanup("r").await.unwrap();
+        assert_eq!(!trial.calls().is_empty(), looked, "{record:?}");
+        trial.runtime.cleanup("another run").await.unwrap();
+        assert!(trial.calls().len() <= 1);
+    }
 }
 
 /// How often the server was asked how it is doing.

@@ -10,9 +10,11 @@ use carrier_net::mask::MaskingWriter;
 use carrier_net::{HttpClient, HttpOptions};
 use carrier_workflow::definition::Severity;
 use tokio::net::TcpListener;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
-use crate::app::{shutdown_signal, App, Foundation, Plugin};
+use crate::app::{reporting, shutdown_signal, App, Foundation, Plugin};
 
 const USAGE: &str = "usage: carrier [command]
 
@@ -59,6 +61,8 @@ pub async fn run(args: &[String], plugins: Vec<Box<dyn Plugin>>) -> ExitCode {
         }
         Err(error) => Err(error),
     };
+    // On a thread that may block; a report that is lost changes nothing.
+    let _ = tokio::task::spawn_blocking(reporting::finish).await;
     match outcome {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -79,7 +83,23 @@ fn print(text: &str) {
 fn log_to(writer: impl Fn() -> Box<dyn std::io::Write> + Send + Sync + 'static) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let writer = move || MaskingWriter(writer());
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(writer).try_init();
+    let lines = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).with_filter(filter);
+    // Errors are reported whatever is logged.
+    let errors = reporting::layer().with_filter(LevelFilter::ERROR);
+    if tracing_subscriber::registry().with(lines).with(errors).try_init().is_ok() {
+        std::panic::set_hook(Box::new(log_panic));
+    }
+}
+
+/// A panic ends one task, not the process. Its message goes the way of every
+/// other error, which masks secrets.
+fn log_panic(panic: &std::panic::PanicHookInfo<'_>) {
+    let payload = panic.payload();
+    let message =
+        payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let location = panic.location().map(ToString::to_string).unwrap_or_default();
+    let backtrace = std::backtrace::Backtrace::capture();
+    tracing::error!(location, %backtrace, "a task panicked: {}", message.unwrap_or("no message"));
 }
 
 async fn serve(plugins: Vec<Box<dyn Plugin>>) -> Result<()> {

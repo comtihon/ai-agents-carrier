@@ -1,7 +1,7 @@
 //! Destructive calls that wait for a decision, for whoever is to decide.
 
+use carrier_core::json;
 use carrier_core::model::Permission;
-use carrier_core::{json, Value};
 use carrier_expr::python_str;
 use carrier_steps::approvals::{ApprovalCase, CaseFilter, CaseStatus, MetaLlmVerdict};
 use serde::Deserialize;
@@ -12,10 +12,7 @@ use super::tool::{iso, say, worded, Ctx, Outcome, Tool};
 use crate::routes::approvals::{case_for, visible};
 
 pub fn tools() -> Vec<Tool> {
-    vec![
-        Tool::new("list_pending_approvals", Permission::Read, list),
-        Tool::new("get_approval", Permission::Read, get),
-    ]
+    vec![Tool::new("list_pending_approvals", Permission::Read, list), Tool::new("get_approval", Permission::Read, get)]
 }
 
 /// More than this waiting is an answer in itself.
@@ -137,8 +134,7 @@ fn details(case: &ApprovalCase, parts: &mut Vec<String>) {
     if !case.affected_sample.is_empty() {
         let shown = &case.affected_sample[..case.affected_sample.len().min(SAMPLE_ROWS)];
         parts.push(format!("Affected sample ({} of {}):", shown.len(), case.affected_sample.len()));
-        let entry = |entry: &Value| entry.as_str().map_or_else(|| compact(entry), str::to_owned);
-        parts.extend(shown.iter().map(|row| format!("  {}", clip(&entry(row)))));
+        parts.extend(shown.iter().map(|row| format!("  {}", clip(row))));
     }
 }
 

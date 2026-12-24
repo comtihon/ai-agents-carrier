@@ -147,7 +147,9 @@ async fn set_auto_update(ctx: Ctx, args: AutoUpdate) -> Outcome {
     let body = json!({ "proxy_auto_update": args.enabled });
     worded(ctx.route(Method::PATCH, &path(id), Some(&body)).await, |why| why)?;
     if !args.enabled {
-        return Ok(format!("Runner '{name}': auto-update off; it keeps its version unless given a release of its own."));
+        return Ok(format!(
+            "Runner '{name}': auto-update off; it keeps its version unless given a release of its own."
+        ));
     }
     Ok(format!("Runner '{name}': auto-update on; {}", ask(&ctx, id).await?))
 }

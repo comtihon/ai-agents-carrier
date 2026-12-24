@@ -110,7 +110,7 @@ async fn errors_name_slacks_code_and_never_the_token() {
 
 #[test]
 fn request_signatures() {
-    let inbound = SlackInbound::new("secret");
+    let inbound = SlackInbound::new("secret", true);
     let good = format!("v0={}", sign("secret", b"v0:1000:body"));
     for (timestamp, signature, now, valid) in [
         ("1000", good.as_str(), 1100, true),
@@ -134,7 +134,7 @@ fn interactive(payload: &Value) -> Vec<u8> {
 
 #[test]
 fn clicks() {
-    let inbound = SlackInbound::new("s");
+    let inbound = SlackInbound::new("s", true);
     let click = |action: &str| {
         inbound.click(&interactive(&json!({
             "actions": [{"action_id": action, "value": "run-1"}], "user": {"id": "U1", "name": "kim"},
@@ -175,7 +175,7 @@ fn clicks() {
 
 #[test]
 fn events() {
-    let inbound = SlackInbound::new("s");
+    let inbound = SlackInbound::new("s", true);
     let message = |fields: Value| {
         let mut event = json!({"type": "message", "ts": "2.0", "thread_ts": "1.0", "text": " 1. yes "});
         event.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
@@ -211,5 +211,25 @@ fn answers() {
         let answers = parse_answers(reply, questions);
         assert_eq!(answers.values().map(String::as_str).collect::<Vec<_>>(), expected, "{reply}");
         assert!(answers.contains_key("0"));
+    }
+}
+
+/// Nothing can be checked then, so as little as possible is believed.
+#[test]
+fn without_a_signing_secret() {
+    let click = |action: &str| {
+        let payload = json!({"actions": [{"action_id": action, "value": "x"}]}).to_string();
+        url::form_urlencoded::Serializer::new(String::new()).append_pair("payload", &payload).finish()
+    };
+    let event = br#"{"type": "url_verification", "challenge": "c"}"#;
+    for (secret, has_bot, run, case) in [("", false, true, false), ("", true, true, true), ("s", false, true, true)] {
+        let inbound = SlackInbound::new(secret, has_bot);
+        assert_eq!(inbound.verify(b"x", None, None, 0).is_ok(), secret.is_empty());
+        for (action, allowed) in
+            [("approve", run), ("reject", run), ("ds_approval_approve", case), ("ds_approval_veto", case)]
+        {
+            assert_eq!(inbound.click(click(action).as_bytes()).is_ok(), allowed, "{action} {secret:?} {has_bot}");
+        }
+        assert_eq!(inbound.event(event).is_ok(), case, "{secret:?} {has_bot}");
     }
 }

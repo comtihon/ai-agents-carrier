@@ -1,4 +1,4 @@
-use carrier_core::model::Document;
+use carrier_core::model::{Document, RuntimeKind};
 use carrier_core::{Object, Value};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,9 @@ pub struct AgentTaskRecord {
     /// The server that has the HTTP task, by its host's name for it. Taken
     /// away when the server is given back, so that this happens once.
     pub server: Option<String>,
+    /// Where a server was, or was about to be, started for the task. `None`
+    /// with an address: another version started it.
+    pub host: Option<RuntimeKind>,
     /// The server was, or was about to be, given the task.
     pub handed_over: bool,
     /// Failed polls in a row.
@@ -111,6 +114,14 @@ pub struct AgentTaskRecord {
     pub closed: bool,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl AgentTaskRecord {
+    /// Whether a server in `kind` may exist because of this task.
+    pub fn may_occupy(&self, kind: RuntimeKind) -> bool {
+        let dialled = || self.agent_url.is_some() || self.acp.as_ref().is_some_and(|acp| acp.agent_url.is_some());
+        self.host.map_or_else(dialled, |host| host == kind)
+    }
 }
 
 /// A session another version wrote in a form we cannot attach to is none.

@@ -1,6 +1,7 @@
 //! Small text rules shared by messages and templates.
 
 use carrier_core::Value;
+use carrier_expr::python_str;
 
 /// A string as Python's `repr` prints it; messages of the existing API quote
 /// names this way.
@@ -47,15 +48,7 @@ pub(crate) fn type_name(value: &Value) -> &'static str {
 pub(crate) fn describe(value: &Value) -> String {
     match value {
         Value::String(text) => py_repr(text),
-        other => plain(other),
-    }
-}
-
-/// `str(value)`: how a value is spliced into a template.
-pub(crate) fn plain(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => carrier_expr::python_str(other),
+        other => python_str(other),
     }
 }
 

@@ -41,8 +41,7 @@ async fn synced(ctx: &Ctx, id: &str) -> Outcome<Value> {
     Ok(told(ctx.post(&format!("{}/sync", path(id)), &json!({})).await)?["status"].take())
 }
 
-const LISTED: [&str; 10] =
-    ["id", "name", "url", "ref", "path", "mode", "visibility", "team_id", "trusted", "enabled"];
+const LISTED: [&str; 10] = ["id", "name", "url", "ref", "path", "mode", "visibility", "team_id", "trusted", "enabled"];
 
 async fn list(ctx: Ctx, _: Nothing) -> Outcome {
     let found = told(ctx.get("/definition-repos").await)?;

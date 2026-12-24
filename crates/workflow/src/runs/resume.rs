@@ -2,14 +2,14 @@
 
 use async_trait::async_trait;
 use carrier_core::interrupt::{Decision, Resume, Waiting};
-use carrier_core::model::{Caller, Permission, Run, RunStatus};
+use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus};
 use carrier_core::ports::RunResumer;
 use carrier_core::{Error, Object, Result, Value};
 use carrier_graph::{Command, ResumeError};
 use carrier_net::mask::masker;
 use chrono::{SecondsFormat, Utc};
 
-use super::{label, seed, unknown_run, RunService};
+use super::{document, label, seed, unknown_run, RunService};
 use crate::compile::ending_rejection;
 
 const PAUSED: [RunStatus; 3] = [RunStatus::WaitingApproval, RunStatus::WaitingAgent, RunStatus::WaitingQuota];
@@ -52,7 +52,12 @@ impl RunService {
         };
         let value = if approved || continues { resume.into_value() } else { ending_rejection(resume) };
         self.deliver(&run, &step, value).await?;
-        self.deps().runs.get(run_id).await?.ok_or_else(unknown_run)
+        let mut run = self.deps().runs.get(run_id).await?.ok_or_else(unknown_run)?;
+        // The answer is stored, but the step may not have started again yet.
+        if run.status == RunStatus::Running && run.step_statuses.get(&step).is_some_and(|s| document::is_open(*s)) {
+            run.step_statuses.insert(step, StepStatus::Running);
+        }
+        Ok(run)
     }
 
     // ── agents ──────────────────────────────────────────────────────────

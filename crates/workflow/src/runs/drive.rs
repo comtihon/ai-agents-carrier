@@ -237,6 +237,7 @@ impl RunService {
         let fail = |run: &mut Run| {
             if let Some(step) = step {
                 fail_step(run, step, error);
+                run.current_step = Some(step.to_owned());
             }
             for status in run.step_statuses.values_mut().filter(|s| document::is_open(**s)) {
                 *status = StepStatus::Pending;

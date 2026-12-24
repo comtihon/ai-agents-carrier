@@ -154,6 +154,7 @@ impl IntegrationsPlugin {
             },
         );
         let signing_secret = settings.slack.signing_secret.as_ref().map_or("", |secret| secret.expose());
+        let has_bot = self.endpoints.chat.is_some() || settings.slack.bot_token.is_some();
         // Without a token there is nobody to tell, and the steps say so.
         let slack = || -> Option<Arc<dyn Messaging>> {
             settings.slack.bot_token.as_ref()?;
@@ -169,7 +170,7 @@ impl IntegrationsPlugin {
             brain_events: Arc::new(brain_events),
             events: Events::new(store.repository(), store.repository()),
             chat: self.endpoints.chat.clone().or_else(slack),
-            slack: SlackInbound::new(signing_secret),
+            slack: SlackInbound::new(signing_secret, has_bot),
             repos: self.repos.clone(),
         })
     }

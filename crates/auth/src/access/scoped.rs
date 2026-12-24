@@ -148,7 +148,7 @@ impl<T: Owned> Scoped<T> {
         let id = item.id().to_owned();
         let taken = || Error::Conflict(format!("The id '{id}' is already taken; choose another"));
         let Some(stored) = self.stored.get_versioned(&id).await? else {
-            Self::keep_origin(caller, &mut item, None, false);
+            Self::keep_origin(caller, &mut item, None);
             let item = self.prepared(caller, item, None, scope).await?;
             return match self.stored.insert(&item).await {
                 Ok(()) => Ok(item),
@@ -162,7 +162,7 @@ impl<T: Owned> Scoped<T> {
         }
         Self::check_changeable(caller, &stored.item)?;
         Self::check_editable(caller, &stored.item)?;
-        self.overwrite(caller, item, stored, scope, false).await
+        self.overwrite(caller, item, stored, scope).await
     }
 
     /// Replace a stored definition with one that was made without looking at
@@ -170,16 +170,7 @@ impl<T: Owned> Scoped<T> {
     /// meantime. A change of the stored definition is for [`Self::edit`].
     pub async fn update(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
         let stored = self.open(caller, item.id()).await?;
-        self.overwrite(caller, item, stored, scope, false).await
-    }
-
-    /// [`Self::update`] with a change that was already written to the
-    /// repository the definition comes from, or whose repository is gone. The
-    /// `source` in `item` is stored as it is, so it must be carrier's own
-    /// finding and never what a client sent.
-    pub async fn update_written_back(&self, caller: &Caller, item: T, scope: &ScopeRequest) -> Result<T> {
-        let stored = self.open(caller, item.id()).await?;
-        self.overwrite(caller, item, stored, scope, true).await
+        self.overwrite(caller, item, stored, scope).await
     }
 
     /// Change a stored definition without losing anybody else's change:
@@ -195,24 +186,17 @@ impl<T: Owned> Scoped<T> {
             let stored = self.open(caller, id).await?;
             Self::check_changeable(caller, &stored.item)?;
             let item = change(stored.item.clone()).await?;
-            if let Some(saved) = self.replace(caller, item, &stored, scope, false).await? {
+            if let Some(saved) = self.replace(caller, item, &stored, scope).await? {
                 return Ok(saved);
             }
         }
         Err(Self::too_many_races(id))
     }
 
-    async fn overwrite(
-        &self,
-        caller: &Caller,
-        item: T,
-        mut stored: Versioned<T>,
-        scope: &ScopeRequest,
-        written_back: bool,
-    ) -> Result<T> {
+    async fn overwrite(&self, caller: &Caller, item: T, mut stored: Versioned<T>, scope: &ScopeRequest) -> Result<T> {
         let id = item.id();
         for _ in 0..MAX_RACES {
-            if let Some(saved) = self.replace(caller, item.clone(), &stored, scope, written_back).await? {
+            if let Some(saved) = self.replace(caller, item.clone(), &stored, scope).await? {
                 return Ok(saved);
             }
             let now = self.open(caller, id).await?;
@@ -233,26 +217,30 @@ impl<T: Owned> Scoped<T> {
     async fn replace(
         &self,
         caller: &Caller,
-        mut item: T,
+        item: T,
         stored: &Versioned<T>,
         scope: &ScopeRequest,
-        written_back: bool,
     ) -> Result<Option<T>> {
-        let Versioned { item: stored, version } = stored;
+        let item = self.checked(caller, item, &stored.item, scope).await?;
+        Ok(self.stored.replace_version(&item, &stored.version).await?.then_some(item))
+    }
+
+    /// `item` as it may replace `stored`, or why it may not. Every reason
+    /// there is to refuse a change is found here.
+    pub(super) async fn checked(&self, caller: &Caller, mut item: T, stored: &T, scope: &ScopeRequest) -> Result<T> {
         Self::check_changeable(caller, stored)?;
-        Self::keep_origin(caller, &mut item, Some(stored), written_back);
+        Self::keep_origin(caller, &mut item, Some(stored));
         // The admins of its team may change who sees it, and nothing else.
         let only_scope = can_change_visibility(caller, stored.standing()) && same_content(stored, &item)?;
         if !only_scope {
             Self::check_editable(caller, stored)?;
         }
-        let item = self.prepared(caller, item, Some(stored), scope).await?;
-        Ok(self.stored.replace_version(&item, version).await?.then_some(item))
+        self.prepared(caller, item, Some(stored), scope).await
     }
 
-    fn keep_origin(caller: &Caller, item: &mut T, stored: Option<&T>, written_back: bool) {
+    fn keep_origin(caller: &Caller, item: &mut T, stored: Option<&T>) {
         if !matches!(caller, Caller::System) {
-            item.keep_origin(stored, written_back);
+            item.keep_origin(stored, false);
         }
     }
 
@@ -295,12 +283,20 @@ impl<T: Owned> Scoped<T> {
     }
 
     pub async fn delete(&self, caller: &Caller, id: &str) -> Result<()> {
-        let stored = self.get(caller, id).await?;
-        Self::check_changeable(caller, &stored)?;
-        if !can_manage(caller, stored.ownership()) {
-            let label = T::RESOURCE.label();
-            return Err(Error::Forbidden(format!("Only the owner of {label} '{id}' (or a super admin) may delete it")));
+        self.check_delete(caller, id).await?;
+        self.remove(id).await
+    }
+
+    pub(super) fn check_deletable(caller: &Caller, stored: &T) -> Result<()> {
+        Self::check_changeable(caller, stored)?;
+        if can_manage(caller, stored.ownership()) {
+            return Ok(());
         }
+        let (label, id) = (T::RESOURCE.label(), stored.id());
+        Err(Error::Forbidden(format!("Only the owner of {label} '{id}' (or a super admin) may delete it")))
+    }
+
+    pub(super) async fn remove(&self, id: &str) -> Result<()> {
         self.stored.delete(id).await?;
         if T::RESOURCE == ResourceKind::Workflow {
             self.catalog.forget_workflow(id).await?;

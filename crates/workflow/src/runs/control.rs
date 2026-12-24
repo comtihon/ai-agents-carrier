@@ -6,7 +6,7 @@ use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus, Workfl
 use carrier_core::{Error, Result};
 use carrier_graph::{Command, TokenStatus};
 
-use super::document::{fail_step, is_open, show_ended, RunWriter};
+use super::document::{fail_step, is_open, merged_state, show_ended, RunWriter};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
 
@@ -84,6 +84,8 @@ impl RunService {
         self.close_children(run_id, "Parent run was restarted").await;
         self.0.mailbox.clear(run_id).await?;
         let again: Vec<String> = workflow.steps[index..].iter().map(|s| s.id.clone()).collect();
+        let mut shown = merged_state(&state, &run.state);
+        seed::drop_per_attempt(&mut shown);
         let change = |run: &mut Run| {
             for step in again {
                 run.step_inputs.remove(&step);
@@ -91,7 +93,7 @@ impl RunService {
                 run.dynamic.remove(&step);
                 run.step_statuses.insert(step, StepStatus::Pending);
             }
-            seed::drop_per_attempt(&mut run.state);
+            run.state = shown;
             begin_again(run);
         };
         self.relaunch(&writer, workflow, Command::Seed { node: step_id.to_owned(), state }, change).await

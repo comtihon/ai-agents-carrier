@@ -113,12 +113,17 @@ impl App {
 
     /// Serve until `shutdown` resolves, then let go of everything in order:
     /// requests, runs, claims.
-    pub async fn serve(self, listener: TcpListener, shutdown: impl std::future::Future<Output = ()> + Send) -> Result<()> {
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<()> {
         let running = self.start().await?;
         let closing = CancellationToken::new();
         let stopped = closing.clone().cancelled_owned();
         let service = self.router().into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let mut server = tokio::spawn(async move { axum::serve(listener, service).with_graceful_shutdown(stopped).await });
+        let mut server =
+            tokio::spawn(async move { axum::serve(listener, service).with_graceful_shutdown(stopped).await });
         let outcome = tokio::select! {
             outcome = &mut server => Some(outcome),
             () = shutdown => None,

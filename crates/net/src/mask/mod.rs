@@ -8,6 +8,9 @@
 
 mod collect;
 mod shapes;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +23,7 @@ use regex::Regex;
 
 pub use collect::{is_credential_header, is_secret_name};
 pub use shapes::REDACTED;
+pub use stream::MaskedStream;
 
 /// What a known secret value is replaced with.
 pub const MASK: &str = "****";
@@ -84,6 +88,11 @@ const MAX_ADDED: usize = 1000;
 struct Compiled {
     values: Option<AhoCorasick>,
     params: Option<Regex>,
+    /// For [`MaskedStream`]: the same values, to search by their beginning,
+    /// the length of the longest, and a parameter that is not complete.
+    needles: BTreeSet<String>,
+    longest: usize,
+    open_params: Option<Regex>,
 }
 
 impl Compiled {
@@ -92,11 +101,14 @@ impl Compiled {
         let mut needles: BTreeSet<String> = raw.flat_map(|v| collect::variants(v)).collect();
         needles.extend(known.hosts.iter().filter(|h| h.len() >= collect::MIN_LEN).cloned());
         // Longest first, so a value that contains another is masked whole.
-        let values = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(needles).ok();
+        let values = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&needles).ok();
         let names: Vec<_> =
             SECRET_PARAMS.into_iter().chain(known.params.iter().map(String::as_str)).map(regex::escape).collect();
         let params = Regex::new(&format!(r#"(?i)((?:[?&]|%26|&amp;)(?:{})=)[^&\s'"\#<>]*"#, names.join("|"))).ok();
-        Self { values, params }
+        let open_params =
+            stream::open_params(&names.join("|"), names.iter().map(String::len).max().unwrap_or_default());
+        let longest = needles.iter().map(String::len).max().unwrap_or_default();
+        Self { values, params, needles, longest, open_params }
     }
 
     fn values<'a>(&self, text: Cow<'a, str>) -> Cow<'a, str> {

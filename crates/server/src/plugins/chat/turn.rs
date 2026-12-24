@@ -6,10 +6,11 @@
 //! process, stopped.
 
 use carrier_core::model::Caller;
-use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole, ToolCall};
+use carrier_core::ports::{ChatEvent, ChatMessage, ChatRequest, ChatRole, Llm, ToolCall};
 use carrier_core::{json, Error, Result, Value};
 use carrier_net::mask::masker;
 use futures::channel::mpsc::UnboundedSender;
+use futures::StreamExt;
 
 use super::thread::{Asked, Thread, Threads};
 use super::tools::{questions, Tools, ASK_USER};
@@ -87,11 +88,7 @@ impl Turn {
             let mut messages = vec![self.prompt().await?];
             messages.extend(thread.messages.iter().cloned());
             let request = ChatRequest { messages, tools: self.tools.specs().await?, ..ChatRequest::default() };
-            let mut message = llm.chat(request).await?.message;
-            message.content = masker().mask_text(&message.content);
-            if !message.content.is_empty() {
-                self.events.send(json!({ "type": "token", "content": message.content }));
-            }
+            let message = self.answer(&*llm, request).await?;
             let calls = message.tool_calls.clone();
             thread.messages.push(message);
             // Before any tool: of two requests for one conversation only the
@@ -109,6 +106,32 @@ impl Turn {
             "The assistant stopped after {MAX_ROUNDS} rounds of tool calls without an answer; send another message to \
              let it go on"
         )))
+    }
+
+    /// The next message of the model, shown while it is written. A client that
+    /// goes away drops this, which ends the request to the model.
+    async fn answer(&self, llm: &dyn Llm, request: ChatRequest) -> Result<ChatMessage> {
+        let mut parts = llm.chat_stream(request).await?;
+        // A secret may be cut in two between parts.
+        let mut masked = masker().stream();
+        let answer = loop {
+            match parts.next().await {
+                Some(Ok(ChatEvent::Text(text))) => self.show(masked.push(&text)),
+                Some(Ok(ChatEvent::Done(answer))) => break Ok(answer.message),
+                Some(Err(error)) => break Err(error),
+                None => break Err(Error::Upstream("The model's answer ended early; send the message again".into())),
+            }
+        };
+        self.show(masked.finish());
+        let mut message = answer?;
+        message.content = masker().mask_text(&message.content);
+        Ok(message)
+    }
+
+    fn show(&self, content: String) {
+        if !content.is_empty() {
+            self.events.send(json!({ "type": "token", "content": content }));
+        }
     }
 
     async fn run_tools(&self, thread: &mut Thread, calls: Vec<ToolCall>) -> Result<()> {

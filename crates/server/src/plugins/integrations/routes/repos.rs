@@ -5,11 +5,11 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Json as Body, RequestExt};
 use carrier_core::{json, Value};
-use carrier_integrations::repos::{RepoInput, WebhookProof};
+use carrier_integrations::repos::{RepoInput, WebhookAccepted, WebhookProof};
 
-use super::{Delivery, Integrations, Verified};
+use super::{Delivery, Integrations};
 use crate::app::Services;
-use crate::http::{Admitted, ApiError, ApiResult, Json, Param, Params, Proof, Routes, User};
+use crate::http::{Admitted, ApiError, ApiResult, Evidence, Json, Param, Params, Proof, Routes, User};
 use crate::routes::answer;
 
 /// Largest push notification that is read.
@@ -72,6 +72,9 @@ async fn rotate_secret(User(caller): User, Extension(parts): Integrations, Param
     answer(parts.repos.get()?.rotate_webhook_secret(&caller, &id).await?)
 }
 
+/// Given only to a notification that knew the secret of its repository.
+impl Evidence for WebhookAccepted {}
+
 async fn receive(_: Arc<Services>, mut request: Request) -> Result<Admitted, ApiError> {
     let Param(id) = request.extract_parts::<Param<String>>().await?;
     DefaultBodyLimit::max(WEBHOOK_BODY).apply(&mut request);
@@ -88,5 +91,5 @@ async fn receive(_: Arc<Services>, mut request: Request) -> Result<Admitted, Api
         gitlab_token: header("x-gitlab-token"),
     };
     let accepted = delivery.parts.repos.get()?.webhook(&id, &proof, &delivery.body).await?;
-    Ok(Proof::of(&Verified(())).admit((StatusCode::ACCEPTED, Body(accepted))))
+    Ok(Proof::of(&accepted).admit((StatusCode::ACCEPTED, Body(accepted))))
 }

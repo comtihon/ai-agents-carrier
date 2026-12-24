@@ -13,12 +13,14 @@ use carrier_auth::Authenticator;
 use carrier_config::Settings;
 use carrier_core::model::{AgentDefinition, WorkflowDefinition};
 use carrier_core::ports::{
-    LlmProvider, MaintenanceJob, McpTools, Messaging, Publisher, Repository, RunListener, ScriptRunner,
-    SecretSource, TopicPolicy,
+    LlmProvider, MaintenanceJob, McpTools, Messaging, Publisher, Repository, RunListener, ScriptRunner, SecretSource,
+    TopicPolicy,
 };
 use carrier_core::Result;
 use carrier_datasources::model::DataSourceDefinition;
-use carrier_datasources::service::{AgentTools, Approvals, DataSourceService, MappingModel, ServiceParts, WorkflowSources};
+use carrier_datasources::service::{
+    AgentTools, Approvals, DataSourceService, MappingModel, ServiceParts, WorkflowSources,
+};
 use carrier_datasources::{
     BlobStreams, ComputePolicy, CredentialPolicy, Credentials, Executor, GoogleAccess, SecretStorage, StreamSweep,
     WorkspaceAccount,
@@ -36,7 +38,7 @@ use carrier_workflow::outputs::{OutputLimits, StepOutputs};
 use carrier_workflow::packs::{system_pack, Integration, IntegrationDeps, IntegrationWorkflows, SystemIntegration};
 use carrier_workflow::trace::{TracedLlms, TracedTools};
 use carrier_workflow::{
-    Compiler, Definitions, DeferredRuns, RunConfig, RunDeps, RunService, Scheduler, SchedulerConfig, SchedulerDeps,
+    Compiler, DeferredRuns, Definitions, RunConfig, RunDeps, RunService, Scheduler, SchedulerConfig, SchedulerDeps,
     StepRegistry,
 };
 use uuid::Uuid;
@@ -94,7 +96,12 @@ async fn base(foundation: &Foundation, plugins: &[Box<dyn Plugin>]) -> Result<Ba
         .with::<ScriptDefinition>(store.repository());
     let catalog = plugins.iter().fold(catalog, |catalog, plugin| plugin.catalog(catalog, store));
     let grants = &settings.agent_grants;
-    let sender = SenderCheck::new(grants.identity_required, foundation.pods.clone(), grants.runner_proof_max_age, foundation.store.key_values());
+    let sender = SenderCheck::new(
+        grants.identity_required,
+        foundation.pods.clone(),
+        grants.runner_proof_max_age,
+        foundation.store.key_values(),
+    );
     let outputs = OutputLimits {
         inline_bytes: usize::try_from(settings.step_outputs.inline_max_bytes).unwrap_or(usize::MAX),
         resolve_bytes: settings.step_outputs.hydrate_max_bytes,
@@ -199,7 +206,8 @@ fn google_access(foundation: &Foundation) -> GoogleAccess {
     let settings = &foundation.settings.google;
     let account = |email: &String| WorkspaceAccount {
         email: email.clone(),
-        tokens: Arc::new(Impersonated::new(foundation.trusted.clone(), Arc::clone(&google.tokens), email)) as Arc<dyn AccessTokens>,
+        tokens: Arc::new(Impersonated::new(foundation.trusted.clone(), Arc::clone(&google.tokens), email))
+            as Arc<dyn AccessTokens>,
         scopes: settings.scopes.clone(),
     };
     GoogleAccess {
@@ -219,7 +227,8 @@ fn sources(base: &Base, foundation: &Foundation, sandbox: &Arc<dyn ScriptRunner>
         host_bindings: datasources.secret_host_bindings.clone(),
     };
     let vault = Arc::new(foundation.vault());
-    let credentials = Arc::new(Credentials::new(Arc::clone(&base.identities) as _, vault, google_access(foundation), policy));
+    let credentials =
+        Arc::new(Credentials::new(Arc::clone(&base.identities) as _, vault, google_access(foundation), policy));
     let compute = ComputePolicy {
         enabled: sheets_compute.enabled,
         writes_enabled: sheets_compute.writes_enabled,
@@ -253,6 +262,7 @@ fn approval_service(base: &Base, meta_llm: &MetaLlm, chat: Option<Arc<dyn Messag
         generated_write_probation: sheets_compute.write_probation_runs as usize,
         veto_window: approvals.veto_window,
         wait_timeout: approvals.wait_timeout,
+        poll: approvals.poll_interval,
         channel: slack.approvals_channel.clone(),
     };
     let (cases, workflows) = (base.store.repository(), Arc::clone(&base.workflows));
@@ -301,7 +311,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     let mcp = extensions.mcp.clone().unwrap_or_else(|| Arc::new(NoMcp));
     let mcp: Arc<dyn McpTools> = Arc::new(TracedTools::new(mcp));
     let chat = extensions.chats.first().cloned();
-    let meta_llm = MetaLlm::new(Arc::clone(&llms), settings.llm.meta_provider.clone(), Some(settings.llm.meta_model.clone()));
+    let meta_llm =
+        MetaLlm::new(Arc::clone(&llms), settings.llm.meta_provider.clone(), Some(settings.llm.meta_model.clone()));
 
     let (sandbox_config, sandbox_timeout) = sandbox(&settings);
     let host_scripts: Arc<dyn ScriptRunner> = Arc::new(HostScripts::new(&sandbox_config.python));
@@ -309,8 +320,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     let Sources { executor, credentials } = sources(&base, &foundation, &sandbox);
     let library = ScriptLibrary::new(store.repository());
     let approvals = approval_service(&base, &meta_llm, chat.clone());
-    let artifacts =
-        Arc::new(DataArtifacts::new(store.repository(), Arc::clone(&base.streams), retention(&settings)));
+    let artifacts = Arc::new(DataArtifacts::new(store.repository(), Arc::clone(&base.streams), retention(&settings)));
     let notifier = base.notifier(chat, meta_llm);
     let workflow_sources = WorkflowSources::new(store.repository(), Arc::clone(&base.catalog), executor.clone());
     let python = PythonRunner::new(
@@ -354,7 +364,9 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     for job in own.into_iter().chain(run_jobs(&run_slot)).chain(extensions.jobs) {
         jobs.register(job)?;
     }
-    let system = Integration { scopes: Arc::new(SystemIntegration), pack: Some(system_pack(&jobs, &intervals(&settings))?) };
+    let system =
+        Integration { scopes: Arc::new(SystemIntegration), pack: Some(system_pack(&jobs, &intervals(&settings))?) };
+    let maintenance_jobs = jobs.list().map(|(name, _)| name).collect();
     registry.register(Arc::new(MaintenanceStep::new(Arc::new(jobs))))?;
     let registry = Arc::new(registry);
 
@@ -362,7 +374,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     let stored_outputs = settings.step_outputs.offload.then(|| Arc::clone(&base.outputs));
     let compiler = Compiler::new(Arc::clone(&registry), stored_outputs.clone());
     let mut listeners: Vec<Arc<dyn RunListener>> = vec![Arc::clone(&artifacts) as _, Arc::clone(&approvals) as _];
-    listeners.extend(extensions.coding.map(|coding| Arc::new(ConversationCleanup::new(coding)) as Arc<dyn RunListener>));
+    listeners
+        .extend(extensions.coding.map(|coding| Arc::new(ConversationCleanup::new(coding)) as Arc<dyn RunListener>));
     listeners.extend(extensions.listeners);
     let ownership = &settings.run_ownership;
     let runs = Arc::new(RunService::new(
@@ -398,7 +411,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         SchedulerConfig {
             poll: settings.schedules.poll,
             misfire_grace: settings.schedules.misfire_grace,
-            ..SchedulerConfig::new(&base.instance_id)
+            claim_ttl: settings.schedules.claim_ttl,
+            instance_id: base.instance_id.clone(),
         },
     ));
 
@@ -471,6 +485,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         source_tools: AgentTools::new(store.repository(), executor, tool_approvals, store.runs()),
         datasources_key_unusable: foundation.datasources_key_unusable,
         scheduler,
+        maintenance_jobs,
         llms,
         mcp,
         chats: extensions.chats,
@@ -480,7 +495,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         secrets: base.secrets,
         settings: foundation.settings,
     });
-    let routes = Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
+    let routes =
+        Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
     let (router, routes) = serve_routes(routes, Arc::clone(&services))?;
     Ok(App { services, router, routes, execution, background: extensions.background })
 }
@@ -488,7 +504,11 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
 /// What the deployment sets for housekeeping people can change afterwards.
 fn intervals(settings: &Settings) -> [(&'static str, Duration); 3] {
     let at_least = |interval: Duration, least| {
-        if interval.is_zero() { interval } else { interval.max(Duration::from_secs(least)) }
+        if interval.is_zero() {
+            interval
+        } else {
+            interval.max(Duration::from_secs(least))
+        }
     };
     [
         ("quota.queue", at_least(settings.quota.queue_tick, 5)),

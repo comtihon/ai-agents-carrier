@@ -69,7 +69,8 @@ async fn a_grant_gives_what_it_names_and_no_more() {
     let tools = names(rpc(&api, REMOTE, Some(&token), list()).await);
     assert!(tools.len() == 1 && tools[0].contains("orders"), "{tools:?}");
     let guessed = tools[0].replace("orders", "refund");
-    let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": guessed, "arguments": {} } });
+    let call =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": guessed, "arguments": {} } });
     let refused = rpc(&api, REMOTE, Some(&token), call).await.expect(200);
     assert_eq!(refused["result"]["isError"], true);
     assert_eq!(refused["result"]["content"][0]["text"], format!("Operation not granted: {guessed}"));
@@ -93,7 +94,8 @@ async fn without_a_key_it_is_as_open_as_the_rest() {
 #[tokio::test]
 async fn it_speaks_the_protocol() {
     let api = with_source(&[]).await;
-    let hello = json!({ "jsonrpc": "2.0", "id": "x", "method": "initialize", "params": { "protocolVersion": "2025-03-26" } });
+    let hello =
+        json!({ "jsonrpc": "2.0", "id": "x", "method": "initialize", "params": { "protocolVersion": "2025-03-26" } });
     let hello = rpc(&api, LOCAL, None, hello).await.expect(200);
     assert_eq!((&hello["id"], &hello["result"]["protocolVersion"]), (&json!("x"), &json!("2025-03-26")));
     assert_eq!(hello["result"]["serverInfo"]["name"], "datasources");
@@ -107,9 +109,11 @@ async fn it_speaks_the_protocol() {
     ] {
         assert_eq!(rpc(&api, LOCAL, None, message).await.expect(status)["error"]["code"], code);
     }
-    for (name, value, status) in
-        [("host", "evil.example.com", 421), ("origin", "https://evil.example.com", 403), ("host", "localhost.evil.example", 421)]
-    {
+    for (name, value, status) in [
+        ("host", "evil.example.com", 421),
+        ("origin", "https://evil.example.com", 403),
+        ("host", "localhost.evil.example", 421),
+    ] {
         let mut request = Request::post("/mcp/datasources").header("content-type", "application/json");
         if name != "host" {
             request = request.header("host", "localhost");
@@ -125,7 +129,8 @@ async fn it_speaks_the_protocol() {
 async fn the_answer_has_a_form_the_client_accepts() {
     let api = with_source(&[]).await;
     let ask = async |headers: &[(&str, &str)]| {
-        let mut request = Request::post("/mcp/datasources").header("host", "localhost").header("content-type", "application/json");
+        let mut request =
+            Request::post("/mcp/datasources").header("host", "localhost").header("content-type", "application/json");
         for (name, value) in headers {
             request = request.header(*name, *value);
         }

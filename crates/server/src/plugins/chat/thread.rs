@@ -114,7 +114,8 @@ impl Thread {
     fn trim(&mut self) {
         let mut chars: usize = self.messages.iter().map(size).sum();
         let mut keep = 0;
-        let starts: Vec<usize> = (1..self.messages.len()).filter(|i| self.messages[*i].role == ChatRole::User).collect();
+        let starts: Vec<usize> =
+            (1..self.messages.len()).filter(|i| self.messages[*i].role == ChatRole::User).collect();
         for start in starts {
             if chars <= MAX_CHARS {
                 break;
@@ -205,7 +206,10 @@ mod tests {
         ];
         assert_eq!(thread.questions(), ["Which?", "When?", "Why?"]);
         thread.resume(&[("0".to_owned(), " this ".to_owned()), ("2".to_owned(), "so".to_owned())].into());
-        assert_eq!(thread.messages[1..], [result("a", "Q: Which?\nA: this"), result("b", "Q: When?\nA: \nQ: Why?\nA: so")]);
+        assert_eq!(
+            thread.messages[1..],
+            [result("a", "Q: Which?\nA: this"), result("b", "Q: When?\nA: \nQ: Why?\nA: so")]
+        );
         assert!(thread.asked.is_empty());
     }
 

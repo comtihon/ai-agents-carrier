@@ -47,7 +47,11 @@ pub fn search<T>(mut items: Vec<T>, query: &str, name: impl Fn(&T) -> (&str, &st
 }
 
 fn available(listed: String) -> String {
-    if listed.is_empty() { "none".into() } else { listed }
+    if listed.is_empty() {
+        "none".into()
+    } else {
+        listed
+    }
 }
 
 async fn all<T: Owned>(ctx: &Ctx, of: &Scoped<T>) -> Outcome<Vec<T>> {
@@ -87,5 +91,9 @@ pub fn text<'v>(item: &'v Value, field: &str) -> &'v str {
 
 /// `text`, or `other` when there is none.
 pub fn or<'t>(text: &'t str, other: &'t str) -> &'t str {
-    if text.is_empty() { other } else { text }
+    if text.is_empty() {
+        other
+    } else {
+        text
+    }
 }

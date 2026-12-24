@@ -9,11 +9,11 @@ use axum::Json as Body;
 use carrier_core::json;
 use carrier_core::model::Caller;
 use carrier_core::Error;
-use carrier_integrations::gbrain::{Brain, BrainSettingsRequest, WakeHeaders};
+use carrier_integrations::gbrain::{Brain, BrainSettingsRequest, WakeAccepted, WakeHeaders};
 
-use super::{seed, super_admin, Delivery, Integrations, Parts, Verified};
+use super::{seed, super_admin, Delivery, Integrations, Parts};
 use crate::app::Services;
-use crate::http::{Admitted, ApiError, ApiResult, App, Json, Param, Proof, Routes, User};
+use crate::http::{Admitted, ApiError, ApiResult, App, Evidence, Json, Param, Proof, Routes, User};
 use crate::routes::answer;
 
 pub(super) fn routes() -> Routes {
@@ -101,6 +101,9 @@ async fn delete_team(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Given only to a push whose signature, age and nonce were checked.
+impl Evidence for WakeAccepted {}
+
 /// "Look at the outbox now." It carries no work.
 async fn wake(_: Arc<Services>, request: Request) -> Result<Admitted, ApiError> {
     let delivery = Delivery::read(request).await?;
@@ -112,5 +115,5 @@ async fn wake(_: Arc<Services>, request: Request) -> Result<Admitted, ApiError> 
     let accepted = delivery.parts.brain_events.accept_wake(headers, &delivery.body).await.inspect_err(|error| {
         tracing::warn!(%error, "a gbrain wake was refused");
     })?;
-    Ok(Proof::of(&Verified(())).admit((StatusCode::ACCEPTED, Body(accepted))))
+    Ok(Proof::of(&accepted).admit((StatusCode::ACCEPTED, Body(accepted))))
 }

@@ -31,8 +31,7 @@ struct Start {
 
 async fn start(ctx: Ctx, args: Start) -> Outcome {
     let workflow = resolve::workflow(&ctx, &args.workflow_id).await?;
-    let request =
-        StartRun { workflow_id: workflow.id.clone(), user_request: args.request, ..StartRun::default() };
+    let request = StartRun { workflow_id: workflow.id.clone(), user_request: args.request, ..StartRun::default() };
     let run = worded(ctx.app.runs.start_as(&ctx.caller, request).await, |why| why)?;
     Ok(dumps(&json!({
         "__event__": STARTED,
@@ -98,10 +97,14 @@ struct Get {
 }
 
 async fn get(ctx: Ctx, args: Get) -> Outcome {
-    let run = worded(ctx.app.runs.get(&ctx.caller, &args.run_id).await, |_| format!("Run '{}' not found.", args.run_id))?;
+    let run =
+        worded(ctx.app.runs.get(&ctx.caller, &args.run_id).await, |_| format!("Run '{}' not found.", args.run_id))?;
     let (state_of_run, outcome) = (json!(run.status), json!(run.outcome()));
-    let mut parts =
-        vec![format!("Run: {}", run.id), format!("Workflow: {}", run.graph_id), format!("Status: {}", status(&state_of_run))];
+    let mut parts = vec![
+        format!("Run: {}", run.id),
+        format!("Workflow: {}", run.graph_id),
+        format!("Status: {}", status(&state_of_run)),
+    ];
     if outcome.is_string() && outcome != state_of_run {
         parts.push(format!("Outcome: {}", status(&outcome)));
     }

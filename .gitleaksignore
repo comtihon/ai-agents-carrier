@@ -4,3 +4,9 @@
 c3bffb6a764d2056fa0a3b0d3cc2cd9aa871bbad:tests/test_brain_identity.py:generic-api-key:23
 63ae7ded96940c3db56e43ccb73bcee3675e70be:tests/test_datasource_identity.py:generic-api-key:24
 542f6e4f1de52d2a7c2597771758632c1ec9108a:tests/unit/test_secret_isolation.py:generic-api-key:47
+# Made-up values in Rust tests of secret masking, settings and Google tokens;
+# none was ever valid.
+16727ef76d442a9c79afc3bf9be511bf68b7edb8:crates/agents/src/acp/summary.rs:curl-auth-header:107
+b95d6f8914f461ec0c30efa728b20a011634283e:crates/net/src/mask/shapes.rs:gcp-api-key:78
+b95d6f8914f461ec0c30efa728b20a011634283e:crates/config/src/settings/tests.rs:generic-api-key:63
+b95d6f8914f461ec0c30efa728b20a011634283e:crates/net/src/gcp/adc.rs:generic-api-key:293

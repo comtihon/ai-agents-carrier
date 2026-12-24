@@ -1,0 +1,48 @@
+//! What tests may do must not be possible in the binary that is shipped.
+
+use std::path::Path;
+use std::process::Command;
+
+/// Features that open a way around the network rules.
+const TEST_ONLY: [&str; 2] = ["test-upstreams", "test-server"];
+
+fn root() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+/// The features `cargo build -p carrier-server` enables, or with `edges`
+/// `normal,dev` those of its tests.
+fn features(edges: &str) -> String {
+    let output = Command::new(env!("CARGO"))
+        .args(["tree", "--locked", "--offline", "-p", "carrier-server", "--target", "all", "-e"])
+        .arg(format!("{edges},features"))
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn no_test_feature_is_in_a_build() {
+    let (built, tested) = (features("normal,build"), features("normal,build,dev"));
+    for feature in TEST_ONLY {
+        let line = format!("feature \"{feature}\"");
+        assert!(!built.contains(&line), "{feature} is in the release binary");
+        assert!(tested.contains(&line), "{feature} is not found where it is enabled: this test sees nothing");
+    }
+}
+
+/// `--workspace` or `--all-features` would enable them after all.
+#[test]
+fn the_image_builds_the_server_alone() {
+    let dockerfile = std::fs::read_to_string(root().join("Dockerfile")).unwrap();
+    let builds: Vec<&str> = dockerfile.lines().filter_map(|line| Some(&line[line.find("cargo build")?..])).collect();
+    assert!(!builds.is_empty());
+    for build in builds {
+        assert_eq!(build.trim(), "cargo build --release --locked -p carrier-server");
+    }
+    let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("resolver = \"2\""), "resolver 1 joins the features of tests and builds");
+    assert!(!manifest.contains("debug-assertions"), "the guard in carrier-integrations relies on their default");
+}

@@ -14,7 +14,7 @@ use carrier_core::model::{Caller, Owned, Permission, Visibility};
 use carrier_core::{Error, Result, Value};
 use serde::Deserialize;
 
-use super::{answer, Agents, AgentApi, Runners};
+use super::{answer, AgentApi, Agents, Runners};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Routes, User};
 use crate::routes::Presenter;
@@ -57,12 +57,7 @@ async fn list(State(app): App, axum::Extension(api): Agents, User(caller): User)
     answer(shown)
 }
 
-async fn get(
-    State(app): App,
-    axum::Extension(api): Agents,
-    User(caller): User,
-    Param(id): Param<String>,
-) -> ApiResult {
+async fn get(State(app): App, axum::Extension(api): Agents, User(caller): User, Param(id): Param<String>) -> ApiResult {
     let runners = api.runners()?;
     let runner = runners.machines.get(&caller, &id).await?;
     answer(present(&app, runners, &caller, &runner).await?)
@@ -146,11 +141,7 @@ async fn update(
     answer(present(&app, runners, &caller, &runner).await?)
 }
 
-async fn delete(
-    axum::Extension(api): Agents,
-    User(caller): User,
-    Param(id): Param<String>,
-) -> ApiResult<StatusCode> {
+async fn delete(axum::Extension(api): Agents, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
     api.runners()?.machines.revoke(&caller, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

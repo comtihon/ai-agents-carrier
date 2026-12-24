@@ -13,15 +13,15 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::RequestExt;
+use carrier_auth::bearer;
 use carrier_auth::grants::{CallbackGrant, CallbackKind, GrantRevocation, SignedGrant};
 use carrier_auth::identity::{Presented, POD_TOKEN_HEADER, PROOF_HEADER};
-use carrier_auth::bearer;
 use carrier_core::model::{Run, RunKind};
 use carrier_core::{json, Error, Object, Value};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::{answer, authorization, open, silent, url_of, Agents, AgentApi};
+use super::{answer, authorization, open, silent, url_of, AgentApi, Agents};
 use crate::app::Services;
 use crate::http::{header_text, Admitted, ApiError, ApiResult, App, Json, Param, Proof, Routes, User};
 
@@ -106,7 +106,12 @@ async fn authorize(app: &Services, request: &Parts, run: &Run, kind: CallbackKin
         if current.is_some_and(|current| !grant.step_id.is_empty() && current != grant.step_id) {
             // Parallel branches have several agents at work, and the run names
             // only one of their steps.
-            tracing::info!(run = run.id, step = grant.step_id, current, "callback of a step that is not the current one");
+            tracing::info!(
+                run = run.id,
+                step = grant.step_id,
+                current,
+                "callback of a step that is not the current one"
+            );
         }
         let expires_at = DateTime::from_timestamp(grant.envelope.expires_at, 0).unwrap_or_else(Utc::now);
         seen.put(&GrantRevocation { id: seen_key(&run.id, step_id), expires_at }).await?;
@@ -120,7 +125,8 @@ async fn authorize(app: &Services, request: &Parts, run: &Run, kind: CallbackKin
         return refuse(REQUIRED);
     }
     // The database removes expired entries late.
-    let presented_before = seen.get(&seen_key(&run.id, current)).await?.is_some_and(|entry| entry.expires_at > Utc::now());
+    let presented_before =
+        seen.get(&seen_key(&run.id, current)).await?.is_some_and(|entry| entry.expires_at > Utc::now());
     if presented_before {
         audit.log("none", current, None, None, "rejected: step already used a grant");
         return refuse(REQUIRED);

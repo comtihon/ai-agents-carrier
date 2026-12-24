@@ -6,6 +6,7 @@
 //! skipping.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod chaos;
 mod concurrency;
 mod database;
 mod definitions;

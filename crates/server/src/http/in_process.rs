@@ -33,9 +33,14 @@ impl Refused {
             Value::Array(violations) => {
                 let line = |violation: &Value| {
                     let place = violation["loc"].as_array().into_iter().flatten().skip(1);
-                    let place: Vec<_> = place.map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_owned)).collect();
+                    let place: Vec<_> =
+                        place.map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_owned)).collect();
                     let message = violation["msg"].as_str().unwrap_or_default();
-                    if place.is_empty() { message.to_owned() } else { format!("{}: {message}", place.join(".")) }
+                    if place.is_empty() {
+                        message.to_owned()
+                    } else {
+                        format!("{}: {message}", place.join("."))
+                    }
                 };
                 violations.iter().map(line).collect::<Vec<_>>().join("; ")
             }
@@ -56,8 +61,15 @@ impl InProcess {
     }
 
     /// The JSON answer of a route to `caller`; `null` when it has none.
-    pub async fn call(&self, caller: &Caller, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Refused> {
-        let failed = |error: Error| Refused { status: StatusCode::INTERNAL_SERVER_ERROR, detail: error.to_string().into() };
+    pub async fn call(
+        &self,
+        caller: &Caller,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Refused> {
+        let failed =
+            |error: Error| Refused { status: StatusCode::INTERNAL_SERVER_ERROR, detail: error.to_string().into() };
         let content = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
         let request = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json");
         let mut request = request.body(content).map_err(|error| failed(Error::internal(error)))?;

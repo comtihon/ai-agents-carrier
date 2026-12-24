@@ -9,6 +9,7 @@ use axum::Json;
 use axum::RequestExt;
 use carrier_core::ports::{RunStarter, StartRun};
 use carrier_core::{json, Error, Object, Value};
+use carrier_net::mask::masker;
 use carrier_steps::triggers::{HttpAuthMode, HttpTriggerConfig, TRIGGER_PAYLOAD};
 
 use crate::app::Services;
@@ -60,15 +61,25 @@ async fn receive(app: Arc<Services>, mut request: Request) -> Result<Admitted, A
     let workflow = workflow.ok_or_else(|| Error::NotFound(format!("Workflow '{id}' not found")))?;
     // Without an `http` step the deployment's secret still opens the webhook.
     let trigger = match workflow.steps.iter().find(|step| step.kind == "http") {
-        Some(step) => HttpTriggerConfig::of(step).map_err(|error| Error::Unavailable(error.to_string()))?,
+        Some(step) => HttpTriggerConfig::of(step).map_err(|error| {
+            // The reason may quote the setting that is wrong, and that may be
+            // the token. Nobody has proved anything yet.
+            tracing::error!(
+                workflow = id,
+                step = step.id,
+                error = masker().mask_text(&error.to_string()),
+                "unusable http trigger"
+            );
+            Error::Unavailable(format!("The http trigger step '{}' is not configured correctly", step.id))
+        })?,
         None => serde_json::from_value(json!({})).map_err(Error::internal)?,
     };
     let proof = authenticate(&app, &trigger, &headers, &body).inspect_err(|error| {
         tracing::warn!(workflow = id, %error, "webhook refused");
     })?;
 
-    let payload: Value = serde_json::from_slice(&body)
-        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&body) }));
+    let payload: Value =
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&body) }));
     let user_request = match payload.get("request") {
         Some(Value::String(text)) if !text.is_empty() => text.clone(),
         Some(other) if !other.is_string() && carrier_expr::truthy(other) => carrier_expr::python_str(other),

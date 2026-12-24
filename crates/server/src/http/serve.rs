@@ -15,9 +15,10 @@ use crate::app::Services;
 pub fn serve_routes(routes: Routes, app: Arc<Services>) -> Result<(Router, Vec<RouteInfo>)> {
     let (infos, paths) = routes.by_path()?;
     let router = paths.into_iter().fold(Router::new(), |router, (path, service)| router.route(&path, service));
-    let router = router
-        .fallback(|| async { ApiError::status(StatusCode::NOT_FOUND, "Not Found") })
-        .method_not_allowed_fallback(|| async { ApiError::status(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed") });
+    let router =
+        router.fallback(|| async { ApiError::status(StatusCode::NOT_FOUND, "Not Found") }).method_not_allowed_fallback(
+            || async { ApiError::status(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed") },
+        );
     let inside = InProcess::new(router.clone().with_state(Arc::clone(&app)));
     let router = router
         .layer(Extension(inside))
