@@ -303,6 +303,10 @@ The backend ships as two images built from the same `Dockerfile`:
 The unsuffixed tags stay slim, so an existing deployment keeps resolving to the
 image it always did; moving to `full` is a deliberate change of tag.
 
+Builds of the `staging` branch, for trying a version before its release, are
+`:staging` and `:vX.Y.Z-staging.N` (`-full` likewise). Neither image contains a
+compiler; the build fails if one gets in.
+
 `full` copies the agent out of the published `ghcr.io/comtihon/pi-cloud-agent`
 image rather than rebuilding it, so the two cannot drift. Pin a different one
 with `--build-arg PI_AGENT_IMAGE=ghcr.io/comtihon/pi-cloud-agent:v0.1.5`.

@@ -64,6 +64,8 @@ uvx --with-requirements docs/requirements.txt mkdocs build --strict   # docs
    - Add the `full-ci` label to any PR that touches the Docker or Kubernetes
      code, the Dockerfile, `helm/`, dependencies or the workflows. Main runs the full tier before it
      releases, so a red there blocks the release.
+   - **`staging`** (push to staging, after the full tier): images and chart
+     `X.Y.Z-staging.N`, not a release.
 5. `docs/` updated when you change config variables, API routes or behaviour users see.
    Keep `README.md` short: what carrier is, ecosystem, use cases, capabilities.
    Reference material goes in `docs/` (pages listed in `mkdocs.yml` `nav`).
