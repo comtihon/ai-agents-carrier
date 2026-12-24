@@ -1,12 +1,13 @@
 mod waiting;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -98,9 +99,7 @@ impl<'e> Execution<'e> {
                 return Ok(Progress::Completed(self.checkpoint.state.clone()));
             }
             if self.inbox.stop.is_cancelled() {
-                self.halt_steps().await;
-                self.commit().await?;
-                return Ok(Progress::Stopped);
+                return self.stop().await;
             }
             if let Some(progress) = self.launch().await? {
                 return Ok(progress);
@@ -133,7 +132,10 @@ impl<'e> Execution<'e> {
                         }
                         Err(error) => {
                             let Some(token_id) = self.running.remove(&error.id()) else { continue };
-                            (token_id, Err(NodeError::Fatal(crash_message(error))))
+                            // Nobody but a runtime that shuts down cancels a
+                            // step here: the process ends, the step did not fail.
+                            let Ok(panic) = error.try_into_panic() else { return self.stop().await };
+                            (token_id, Err(NodeError::Fatal(crash_message(&*panic))))
                         }
                     };
                     if let Some(progress) = self.settle(token_id, output).await? {
@@ -412,6 +414,13 @@ impl<'e> Execution<'e> {
         Ok(Progress::Failed { failure, state: self.checkpoint.state.clone() })
     }
 
+    /// Leave the run to whoever continues it.
+    async fn stop(&mut self) -> Result<Progress, EngineError> {
+        self.halt_steps().await;
+        self.commit().await?;
+        Ok(Progress::Stopped)
+    }
+
     /// Abort the running steps; they run again when the run is continued.
     async fn halt_steps(&mut self) {
         self.cancel.cancel();
@@ -429,8 +438,7 @@ fn after(delay: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
-fn crash_message(error: JoinError) -> String {
-    let Ok(panic) = error.try_into_panic() else { return "step was aborted".to_owned() };
+fn crash_message(panic: &(dyn Any + Send)) -> String {
     let text = panic
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())

@@ -226,11 +226,19 @@ async fn slack_threads_are_found_by_index() {
         store.runs().create(&run).await.unwrap();
         store.runs().create(&Run::new("s", "w", "")).await.unwrap();
         database.run_command(doc! {"profile": 2}).await.unwrap();
-        let found = store.runs().find_waiting_by_state("_slack_ask_context_ts", &json!("1.2")).await.unwrap();
-        assert_eq!(found.unwrap().id, "r");
-        database.run_command(doc! {"profile": 0}).await.unwrap();
         let profile = database.collection::<Document>("system.profile");
-        let query = profile.find_one(doc! {"command.find": "graph_runs"}).await.unwrap().unwrap();
+        // A busy server may leave a query out of its profile: ask again then.
+        let mut recorded = None;
+        for _ in 0..50 {
+            let found = store.runs().find_waiting_by_state("_slack_ask_context_ts", &json!("1.2")).await.unwrap();
+            assert_eq!(found.unwrap().id, "r");
+            recorded = profile.find_one(doc! {"command.find": "graph_runs"}).await.unwrap();
+            if recorded.is_some() {
+                break;
+            }
+        }
+        database.run_command(doc! {"profile": 0}).await.unwrap();
+        let query = recorded.expect("the server profiled none of 50 queries");
         assert!(query.get_str("planSummary").unwrap().contains("_slack_ask_context_ts"), "{query}");
         assert_eq!(query.get_i32("docsExamined").unwrap(), 1);
     })

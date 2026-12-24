@@ -186,3 +186,30 @@ async fn a_second_engine_fences_the_first_one_out() {
     assert_eq!(store.load_entry(RUN, "b").await.unwrap().unwrap()["a"], 1);
     assert_eq!(old.journal.count("finish a Done"), 0);
 }
+
+/// A runtime that shuts down cancels the steps, possibly before the engine.
+#[test]
+fn a_step_cancelled_by_the_end_of_the_process_has_not_failed() {
+    let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (began, begun) = std::sync::mpsc::channel();
+    let hang = step(move |ctx| {
+        let began = began.clone();
+        async move {
+            if began.send(()).is_ok() {
+                std::future::pending::<()>().await;
+            }
+            Ok(bump(&ctx))
+        }
+    });
+    let b = Bench::new(graph("a", Graph::builder().task("a", hang, to("END"))));
+    let dying = runtime();
+    let (engine, handle) = (b.engine.clone(), dying.handle().clone());
+    let (_control, inbox) = control();
+    let run = std::thread::spawn(move || handle.block_on(engine.execute(RUN, Command::Start(State::new()), inbox)));
+    begun.recv().unwrap();
+    dying.shutdown_background();
+    assert!(matches!(run.join().unwrap(), Ok(Progress::Stopped)));
+
+    drop(begun);
+    completed(runtime().block_on(b.run(Command::Recover)));
+}

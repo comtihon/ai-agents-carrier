@@ -76,17 +76,22 @@ async fn a_killed_process_loses_only_the_step_it_was_in(database: Database) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(saved, "the first process did not get to the step it is killed in");
-    process.shutdown_background();
     drop(first);
+    // Waits for its threads, so that it cannot act any more from here on.
+    tokio::task::spawn_blocking(move || process.shutdown_timeout(Duration::from_secs(10))).await.unwrap();
     ground.outside.stuck.lock().unwrap().clear();
 
     // What happens by itself once the lease has run out.
     let run = next.get(&id).await;
-    let owner = run.owner_id.clone().unwrap();
-    assert_eq!((run.status, owner.as_str()), (RunStatus::Running, "first"));
-    next.store.runs().release(&id, &owner, run.epoch, true).await.unwrap();
+    assert_eq!(run.status, RunStatus::Running);
+    // It may have had the time to let go of the run itself.
+    if let Some(owner) = &run.owner_id {
+        assert_eq!(owner, "first");
+        next.store.runs().release(&id, owner, run.epoch, true).await.unwrap();
+    }
     assert_eq!(next.runs.take_over_abandoned().await.unwrap(), std::slice::from_ref(&id));
-    assert_eq!(next.settled(&id).await.status, RunStatus::WaitingApproval);
+    let run = next.settled(&id).await;
+    assert_eq!(run.status, RunStatus::WaitingApproval, "{:?} {:?}", run.state.get("error"), run.step_statuses);
     next.runs.approve(&Caller::System, &id, Decision::default()).await.unwrap();
     let run = next.settled(&id).await;
     assert_eq!((run.status, &run.state["ship"]), (RunStatus::Completed, &json!([1000, 1000, "r"])));
