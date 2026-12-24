@@ -19,7 +19,8 @@
 #       action: workflow, workflow_id: dependabot-fix, dedupe: pr_head,
 #       wait_for_all_checks: true
 #   - Agent `coder` with the GitHub MCP server and contents: write. For
-#     conflicts it needs the server's tool `merge_base_branch`.
+#     conflicts it needs the server's tool `merge_base_branch`, for lock files
+#     `upload_files`.
 #   - Agent `tester` with the GitHub MCP server, read-only.
 #   - Change `github_repositories` (twice) to your repository.
 #   - Optional: `limits: {token_budget: 30000000}` in both dynamic steps ends
@@ -117,7 +118,8 @@ steps:
         prompt: >-
           Make the pull request in the request work on its own branch. If files are in conflict, finish
           the merge with the tool merge_base_branch first. Then fix what fails because of the update or
-          what QA found, and leave alone what also fails on the base branch. Never push to another
+          what QA found, and leave alone what also fails on the base branch. Commit large or generated
+          files, such as lock files, with the tool upload_files. Never push to another
           branch. Report head_sha: the full id of the last commit of the branch. If no commit to this
           pull request can help, change nothing and say why in outside_change.
       - id: qa

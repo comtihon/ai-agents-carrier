@@ -104,7 +104,8 @@ pub(super) async fn merge(
             }
         }
     }
-    conflicts.extend(files_that_are_directories(&present));
+    let both = |path| Conflict { path, reason: "it is a file on one side and a directory on the other".into() };
+    conflicts.extend(files_that_are_directories(&present).into_iter().map(both));
     let unknown = resolutions.keys().filter(|path| !both_changed(path, &base, &ours, &theirs));
     conflicts.extend(unknown.map(|path| Conflict { path: path.clone(), reason: "it is not in conflict".into() }));
     Ok(if conflicts.is_empty() { Merge::Clean(merged) } else { Merge::Conflicts(conflicts) })
@@ -115,8 +116,9 @@ fn both_changed(path: &str, base: &Tree, ours: &Tree, theirs: &Tree) -> bool {
     ours != theirs && ours != base && theirs != base
 }
 
-/// A path can be a file for one side and a directory for the other.
-fn files_that_are_directories(present: &BTreeSet<&str>) -> Vec<Conflict> {
+/// Files among `present` that others are below: two changes that do not fit
+/// together can make a path both.
+pub(super) fn files_that_are_directories(present: &BTreeSet<&str>) -> Vec<String> {
     let is_file = |path: &str| {
         let mut above = path;
         while let Some((parent, _)) = above.rsplit_once('/') {
@@ -128,8 +130,7 @@ fn files_that_are_directories(present: &BTreeSet<&str>) -> Vec<Conflict> {
         None
     };
     let found: BTreeSet<String> = present.iter().filter_map(|path| is_file(path)).collect();
-    let conflict = |path| Conflict { path, reason: "it is a file on one side and a directory on the other".into() };
-    found.into_iter().map(conflict).collect()
+    found.into_iter().collect()
 }
 
 /// What a path becomes; the inner error says why it is in conflict.
@@ -208,5 +209,5 @@ pub(super) async fn commit(
     } else {
         client.create_tree(repo, &merged.base_tree, merged.changes).await?
     };
-    client.create_commit(repo, message, &tree, [&commits.ours, &commits.theirs]).await
+    client.create_commit(repo, message, &tree, &[&commits.ours, &commits.theirs]).await
 }

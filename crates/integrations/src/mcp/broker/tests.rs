@@ -11,6 +11,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use super::*;
 use crate::github::fixture::Hub;
+use crate::github::{ResolveTool, UploadTool};
 use crate::llm::{LlmApi, LlmClients, LlmCredential, LlmEndpoint};
 use crate::mcp::tests::{deps, server, FakeServer};
 use crate::mcp::{McpServers, McpService};
@@ -48,17 +49,21 @@ impl Device {
     }
 }
 
-fn grants() -> Arc<GrantAuthority> {
+pub(super) fn grants() -> Arc<GrantAuthority> {
     let key = GrantKey::Hmac("grant-signing-secret".into());
     Arc::new(GrantAuthority::new(Some(key), Duration::from_secs(3600), Arc::new(MemoryRepo::default())))
 }
 
-fn gate(grants: &Arc<GrantAuthority>, required: bool) -> Gate {
+pub(super) fn gate(grants: &Arc<GrantAuthority>, required: bool) -> Gate {
     let nonces = Arc::new(MemoryKv::default());
     Gate::new(grants.clone(), Arc::new(SenderCheck::new(required, None, Duration::from_secs(120), nonces)))
 }
 
-fn sender(authorization: &str) -> Sender<'_> {
+fn tickets() -> Arc<MemoryKv> {
+    Arc::default()
+}
+
+pub(super) fn sender(authorization: &str) -> Sender<'_> {
     Sender { method: "POST", url: URL, authorization: Some(authorization), ..Sender::default() }
 }
 
@@ -83,7 +88,7 @@ fn broker(gate: Gate, servers: &[(&str, bool)], fake: &FakeServer) -> McpBroker 
         broker: if *brokered { McpBrokerMode::Proxy } else { McpBrokerMode::Direct },
         ..server(name, fake.url())
     });
-    McpBroker::new(gate, McpServers::new(list.collect(), deps(None)), Duration::from_secs(60))
+    McpBroker::new(gate, McpServers::new(list.collect(), deps(None)), tickets(), Duration::from_secs(60))
 }
 
 #[tokio::test]
@@ -124,7 +129,7 @@ async fn agents_see_and_call_only_granted_tools() {
         ..server("github", fake.url())
     };
     let servers = McpServers::new(vec![github], deps(Some(&hub)));
-    let proxy = McpBroker::new(gate(&grants, false), servers, Duration::from_secs(60));
+    let proxy = McpBroker::new(gate(&grants, false), servers, tickets(), Duration::from_secs(60));
     let grant = AgentGrant {
         mcp: [("github".to_owned(), vec!["*".to_owned()])].into(),
         mcp_layers: [("github".to_owned(), vec![vec!["*_file*".to_owned(), "create_*".to_owned()]])].into(),
@@ -165,12 +170,20 @@ async fn agents_see_and_call_only_granted_tools() {
 }
 
 #[tokio::test]
-async fn merging_the_base_branch_needs_the_tool_the_repository_and_write_access() {
+async fn carriers_own_tools_need_a_grant_the_repository_and_write_access() {
     let hub = Hub::start().await;
     hub.diverged(&[("a", "100644", "1")], &[("a", "100644", "2")], &[("a", "100644", "3")]);
     let fake = FakeServer::start(&["get_file"]).await;
     let grants = grants();
-    let tool = crate::github::ResolveTool::NAME;
+    let pull = json!({"owner": "acme", "repo": "api", "pullNumber": 7});
+    let mut files = pull.clone();
+    files["head_sha"] = json!("abc123");
+    files["message"] = json!("m");
+    files["files"] = json!([{"path": "a"}]);
+    let tools = [
+        (ResolveTool::NAME, pull, "both sides changed the same lines"),
+        (UploadTool::NAME, files, "waiting_for_files"),
+    ];
     let write = json!({"repositories": ["acme/api"], "permissions": {"contents": "write"}});
     let cases = [
         ("*", None, McpAuth::GithubApp, write.clone(), true),
@@ -193,7 +206,7 @@ async fn merging_the_base_branch_needs_the_tool_the_repository_and_write_access(
         let allowed_tools = ceiling.map(|glob| vec![glob.to_owned()]);
         let github = McpIntegration { auth, allowed_tools, ..server("github", fake.url()) };
         let servers = McpServers::new(vec![github], deps(Some(&hub)));
-        let proxy = McpBroker::new(gate(&grants, false), servers, Duration::from_secs(60));
+        let proxy = McpBroker::new(gate(&grants, false), servers, tickets(), Duration::from_secs(60));
         let grant = AgentGrant {
             mcp: [("github".to_owned(), vec![granted.to_owned()])].into(),
             mcp_opts: [("github".to_owned(), object(options))].into(),
@@ -201,13 +214,16 @@ async fn merging_the_base_branch_needs_the_tool_the_repository_and_write_access(
         };
         let bearer = format!("Bearer {}", grants.mint(grant, None).await.unwrap());
         let session = proxy.admit("github", &sender(&bearer)).await.unwrap();
-        if let Ok(tools) = session.list_tools().await {
-            assert_eq!(tools.iter().any(|t| t["name"] == tool), expected, "{case}");
+        if let Ok(listed) = session.list_tools().await {
+            for (tool, ..) in &tools {
+                assert_eq!(listed.iter().any(|t| t["name"] == *tool), expected, "{tool} {case}");
+            }
         }
-        let arguments = object(json!({"owner": "acme", "repo": "api", "pullNumber": 7}));
-        let answer = session.call_tool(tool, arguments).await;
-        let listed = answer.is_ok_and(|answer| answer.to_string().contains("both sides changed the same lines"));
-        assert_eq!(listed, expected, "{case}");
+        for (tool, arguments, answer) in &tools {
+            let called = session.call_tool(tool, object(arguments.clone())).await;
+            let works = called.is_ok_and(|called| called.to_string().contains(answer));
+            assert_eq!(works, expected, "{tool} {case}");
+        }
     }
     assert!(hub.writes().await.is_empty());
 }
@@ -264,7 +280,7 @@ impl Git {
             ..server("github", "https://unused.example")
         };
         let servers = McpServers::new(vec![github], deps(Some(&self.hub)));
-        let proxy = McpBroker::new(gate(&self.grants, false), servers, Duration::ZERO);
+        let proxy = McpBroker::new(gate(&self.grants, false), servers, tickets(), Duration::ZERO);
         let grant = AgentGrant {
             mcp: [("github".to_owned(), vec!["*".to_owned()])].into(),
             mcp_opts: [("github".to_owned(), object(options))].into(),

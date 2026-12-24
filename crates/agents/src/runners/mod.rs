@@ -41,7 +41,7 @@ fn matches(hashed: &str, secret: &str) -> bool {
 }
 
 /// 256 random bits for a URL or a header.
-pub(crate) fn random_secret() -> Result<String> {
+pub fn random_secret() -> Result<String> {
     use ring::rand::SecureRandom;
     let mut bytes = [0u8; 32];
     ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| Error::internal("no randomness available"))?;

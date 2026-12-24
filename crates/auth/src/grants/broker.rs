@@ -182,16 +182,23 @@ impl GrantAuthority {
         }
         let grant: AgentGrant =
             serde_json::from_value(claims.into()).map_err(|_| refused("grant payload does not match the schema"))?;
-        if grant.jti.is_empty() || grant.iat == 0 || grant.exp <= Utc::now().timestamp() {
-            return Err(refused("invalid grant (expired)"));
-        }
         if !matches!(grant.v, 1 | 2) {
             return Err(refused("unsupported grant version"));
         }
-        if self.revocations.any_revoked(&grant).await {
+        self.still_valid(&grant).await?;
+        Ok(grant)
+    }
+
+    /// Whether a grant that was verified before has neither expired nor been
+    /// revoked since; else [`Error::Unauthorized`].
+    pub async fn still_valid(&self, grant: &AgentGrant) -> Result<()> {
+        if grant.jti.is_empty() || grant.iat == 0 || grant.exp <= Utc::now().timestamp() {
+            return Err(refused("invalid grant (expired)"));
+        }
+        if self.revocations.any_revoked(grant).await {
             return Err(refused("grant revoked"));
         }
-        Ok(grant)
+        Ok(())
     }
 
     /// End the grants of one step attempt now.

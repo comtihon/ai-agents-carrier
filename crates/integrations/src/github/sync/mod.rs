@@ -5,6 +5,7 @@
 //! package manager, and commits the result with both sides as parents. Anything
 //! else is reported and left as it is. A branch is only ever moved forward.
 
+mod access;
 mod cargo_lock;
 mod entries;
 mod git;
@@ -15,6 +16,7 @@ mod resolve;
 mod text;
 mod toml;
 mod tree;
+mod upload;
 mod uv_lock;
 
 use carrier_core::Value;
@@ -27,7 +29,9 @@ use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
 use tree::{Commits, Conflict, Merge, Resolutions};
 
+pub(crate) use access::AgentAccess;
 pub(crate) use resolve::ResolveTool;
+pub(crate) use upload::{Plan, UploadTool};
 
 /// How often one step starts over because the branch or GitHub's view of it
 /// changed under it.

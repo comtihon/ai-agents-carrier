@@ -102,11 +102,18 @@ impl Installation {
         Ok(STANDARD.decode(packed).ok().and_then(|bytes| String::from_utf8(bytes).ok()))
     }
 
+    /// Store the content of a file; its id.
+    pub(super) async fn create_blob(&self, repo: &Repo, content: &[u8]) -> ApiResult<String> {
+        let body = json!({"encoding": "base64", "content": STANDARD.encode(content)});
+        let path = format!("/repos/{}/git/blobs", repo.as_str());
+        created(&self.call(Method::POST, &path, "storing a file", Some(body)).await?)
+    }
+
     /// `base` with `changes`; the id of the new tree.
     pub(super) async fn create_tree(&self, repo: &Repo, base: &str, changes: Vec<Value>) -> ApiResult<String> {
         let body = json!({"base_tree": base, "tree": changes});
         let path = format!("/repos/{}/git/trees", repo.as_str());
-        created(&self.call(Method::POST, &path, "creating the merged files", Some(body)).await?)
+        created(&self.call(Method::POST, &path, "creating the files", Some(body)).await?)
     }
 
     pub(super) async fn create_commit(
@@ -114,11 +121,11 @@ impl Installation {
         repo: &Repo,
         message: &str,
         tree: &str,
-        parents: [&str; 2],
+        parents: &[&str],
     ) -> ApiResult<String> {
         let body = json!({"message": message, "tree": tree, "parents": parents});
         let path = format!("/repos/{}/git/commits", repo.as_str());
-        created(&self.call(Method::POST, &path, "creating the merge commit", Some(body)).await?)
+        created(&self.call(Method::POST, &path, "creating the commit", Some(body)).await?)
     }
 
     /// Move a branch forward. GitHub refuses when `commit` does not contain
