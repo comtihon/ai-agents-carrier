@@ -117,7 +117,8 @@ impl World {
             runtimes: Vec::new(),
             listeners: Vec::new(),
         };
-        let mut workflow: WorkflowDefinition = serde_norway::from_str(EXAMPLE).unwrap();
+        let example = EXAMPLE.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
+        let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         let runs = RunService::new(deps, RunConfig::new("test"));
@@ -330,16 +331,45 @@ async fn a_head_qa_did_not_see_has_to_pass_first() {
 }
 
 #[tokio::test]
+async fn a_base_branch_that_moves_costs_no_second_validation() {
+    let world = World::new(green()).await;
+    world.visit("validate", |hub| {
+        hub.compared("tip", "abc123", 3);
+        answer(true, json!({"qa": qa("pass")}))
+    });
+    world.run().await;
+    assert_eq!(world.labels().await, ["carrier-approved"]);
+    assert!(world.hub.api.calls(&format!("PUT {REPO}/pulls/7/update-branch")).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_conflict_that_appears_during_the_validation_is_resolved_before_the_approval() {
+    let world = World::new(green()).await;
+    world.visit("validate", |hub| {
+        hub.head("abc123", json!(false));
+        hub.compared("tip", "abc123", 1);
+        answer(true, json!({"qa": qa("pass")}))
+    });
+    world.visit("repair", |hub| {
+        pushed(hub, "merged");
+        answer(true, json!({"coder": coder(Some("merged")), "qa": qa("pass")}))
+    });
+    world.run().await;
+    assert_eq!(world.labels().await, ["carrier-approved"]);
+}
+
+#[tokio::test]
 async fn a_push_right_before_the_approval_counts_too() {
     let world = World::new(red()).await;
     world.visit("repair", |hub| {
         pushed(hub, "fixed");
-        // While the branch is compared for the last time.
+        // While the last step waits for the checks of the coder's commit.
+        hub.checks("fixed", json!([{"name": "test", "status": "in_progress", "app": {"slug": "github-actions"}}]));
         let mut pr = pull();
         pr["head"]["sha"] = json!("newer");
         hub.checks("newer", green());
         hub.compared("tip", "newer", 0);
-        hub.api.when(&format!("GET {REPO}/compare/tip...fixed"), &format!("GET {REPO}/pulls/7"), 200, pr);
+        hub.api.when(&format!("GET {REPO}/commits/fixed/check-runs"), &format!("GET {REPO}/pulls/7"), 200, pr);
         answer(true, json!({"coder": coder(Some("fixed")), "qa": qa("pass")}))
     });
     world.visit("validate", |_| answer(false, json!({"qa": qa("unclear")})));

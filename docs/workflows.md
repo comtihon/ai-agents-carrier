@@ -295,8 +295,7 @@ process the pull request again
 | `before` | `check_mergeable` waits for the checks and fixes the head QA will see. Checks that fail on the base branch, too, are reported as a problem of the repository, and no agent starts. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
 | `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
-| `sync_again` | The base branch may have moved. A head QA has not passed goes back to `before`. |
-| `final` | `check_mergeable` with `expected_head_sha`: approved is only this very commit, without conflicts and without red checks. |
+| `final`, `decide` | `check_mergeable` again. Approved is only the commit QA passed on, without conflicts and without red checks. Another head, or a conflict that came up meanwhile, goes back to `sync_first`; a base branch that merely moved does not, which would cost another validation. |
 | `release`, `approve` | The claim goes first: merge rules refuse pull requests that carry it. |
 
 QA's answer is the `verdict` of the latest validation job, never a text such as
@@ -308,7 +307,7 @@ routes:
       approved and
       [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['status'] == 'finished' and
       [j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['output']['verdict'] == 'pass'
-    next: sync_again
+    next: final
 ```
 
 and the part that must run whatever happens:
