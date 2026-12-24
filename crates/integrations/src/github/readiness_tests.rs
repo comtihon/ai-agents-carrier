@@ -60,6 +60,24 @@ async fn unknown_is_never_mergeable() {
 }
 
 #[tokio::test]
+async fn a_cancelled_check_counts_until_a_newer_one_replaces_it() {
+    let hub = Hub::start().await;
+    let run = |id: u64, conclusion| with(check("test", conclusion), json!({"id": id}));
+    for (runs, state) in [
+        (json!([run(1, "cancelled"), run(2, "success")]), "green"),
+        (json!([run(2, "success"), run(1, "cancelled")]), "green"),
+        (json!([run(1, "cancelled"), with(running("test"), json!({"id": 2}))]), "pending"),
+        (json!([run(1, "success"), run(2, "cancelled")]), "red"),
+        (json!([run(1, "failure"), run(2, "success")]), "red"),
+        (json!([run(1, "cancelled"), with(check("lint", "success"), json!({"id": 2}))]), "red"),
+    ] {
+        hub.checks("abc123", runs.clone());
+        base(&hub, json!([]));
+        assert_eq!(answer(&hub, json!({})).await["checks"]["state"], state, "{runs}");
+    }
+}
+
+#[tokio::test]
 async fn waits_for_checks_when_told_to() {
     let hub = Hub::start().await;
     hub.checks("abc123", json!([running("test")]));
