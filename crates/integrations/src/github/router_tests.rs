@@ -287,11 +287,11 @@ async fn a_failed_delivery_can_be_redelivered() {
     broken["issue"] = json!({"number": 1});
     let doc = hub.settings.0.lock().unwrap().get("github").cloned().unwrap();
     hub.settings.0.lock().unwrap().get_mut("github").unwrap().fields.insert("api_url".into(), json!("ftp://x"));
-    hub.github.invalidate().await;
+    hub.github.main.invalidate().await;
     let comment = issue_event("created", 1, Some(1), "bob");
     assert!(hub.router.accept("issue_comment", Some("d"), &comment).await.is_err());
     hub.settings.0.lock().unwrap().insert("github".into(), doc);
-    hub.github.invalidate().await;
+    hub.github.main.invalidate().await;
     let again = hub.router.accept("issue_comment", Some("d"), &comment).await.unwrap();
     assert_eq!(again, Accepted::Accepted { subjects: 1 });
 }

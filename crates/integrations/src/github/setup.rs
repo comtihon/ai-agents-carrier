@@ -144,7 +144,7 @@ impl GitHub {
         }
         let code = query.code.as_deref().filter(|c| !c.is_empty());
         if let Some(code) = code.filter(|_| !(config.client_id.is_empty() || config.client_secret.is_empty())) {
-            let rest = self.rest(config.source, &config.api_url);
+            let rest = self.main.rest(config.source, &config.api_url);
             let credentials = (config.client_id.as_str(), config.client_secret.as_str());
             if !user_sees_installation(&rest, &config.web_url, credentials, code, id).await? {
                 return Err(Error::Forbidden("the installing user cannot see this installation".into()));
@@ -165,7 +165,7 @@ impl GitHub {
 
     async fn read_installation(&self, id: u64, actor: Option<String>) -> Result<InstallationView> {
         let known = self.installation(id).await?;
-        let tokens = self.tokens(&*self.require().await?)?;
+        let tokens = self.main.tokens(&*self.require().await?)?;
         let api = AppApi(&tokens);
         let failed = |error: ApiError| match error.status {
             Some(404) => Error::BadRequest("this installation does not belong to the configured GitHub App".into()),
@@ -180,7 +180,7 @@ impl GitHub {
     }
 
     async fn app_configured(&self) -> Result<bool> {
-        Ok(self.overrides.load().await?.is_some() || self.deployment.configured())
+        Ok(self.main.overrides.load().await?.is_some() || self.main.deployment.configured())
     }
 
     /// Begin "Create GitHub App". Everything that could prevent storing the
@@ -191,13 +191,13 @@ impl GitHub {
         urls: &CarrierUrls,
         actor: Option<&str>,
     ) -> Result<ManifestStart> {
-        self.overrides.require_store()?;
+        self.main.overrides.require_store()?;
         if !request.replace && self.app_configured().await? {
             return Err(Error::Conflict(
                 "a GitHub App is already configured; remove it first or replace it explicitly".into(),
             ));
         }
-        if !self.overrides.codec().can_encrypt() {
+        if !self.main.overrides.codec().can_encrypt() {
             return Err(Error::Invalid(
                 "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the App's \
                  private key could not be stored; set one, or create the App by hand"
@@ -209,11 +209,11 @@ impl GitHub {
         }
         let given = |url: &Option<String>| url.as_deref().map(str::trim).unwrap_or_default().to_owned();
         let (web, api) = (given(&request.web_url), given(&request.api_url));
-        let web_url = github_url(if web.is_empty() { &self.deployment.web_url } else { &web }, DEFAULT_WEB_URL)?;
+        let web_url = github_url(if web.is_empty() { &self.main.deployment.web_url } else { &web }, DEFAULT_WEB_URL)?;
         let api_url = if !api.is_empty() {
             github_url(&api, DEFAULT_API_URL)?
-        } else if web.is_empty() && !self.deployment.api_url.trim().is_empty() {
-            github_url(&self.deployment.api_url, DEFAULT_API_URL)?
+        } else if web.is_empty() && !self.main.deployment.api_url.trim().is_empty() {
+            github_url(&self.main.deployment.api_url, DEFAULT_API_URL)?
         } else if url_host(&web_url) == url_host(DEFAULT_WEB_URL) {
             DEFAULT_API_URL.to_owned()
         } else {
@@ -227,7 +227,7 @@ impl GitHub {
         state.insert("w".into(), json!(web_url));
         state.insert("u".into(), json!(api_url));
         let state = json!(state).to_string();
-        let state = self.overrides.codec().seal(STATE_FIELD, &state, &urls.base).await?;
+        let state = self.main.overrides.codec().seal(STATE_FIELD, &state, &urls.base).await?;
         Ok(ManifestStart {
             post_url: manifest::new_app_url(&web_url, &organization, &state)?,
             manifest: manifest::build(&name, request.public, urls),
@@ -236,7 +236,7 @@ impl GitHub {
 
     async fn open_manifest_state(&self, state: Option<&str>, base_url: &str) -> Result<Object> {
         let opened = match state.filter(|s| !s.is_empty() && s.len() <= 4096) {
-            Some(state) => self.overrides.codec().open(STATE_FIELD, state, base_url).await,
+            Some(state) => self.main.overrides.codec().open(STATE_FIELD, state, base_url).await,
             None => None,
         };
         let claims = opened.and_then(|text| serde_json::from_str::<Object>(&text).ok());
@@ -264,7 +264,7 @@ impl GitHub {
         let code = code.filter(|c| !c.is_empty());
         let code = code.ok_or_else(|| Error::BadRequest("GitHub sent no manifest code".into()))?;
         let api_url = github_url(&claim("u"), DEFAULT_API_URL)?;
-        let app = convert_manifest(&self.rest(Source::Ui, &api_url), code).await;
+        let app = convert_manifest(&self.main.rest(Source::Ui, &api_url), code).await;
         let app = app.map_err(|e| Error::Upstream(e.to_string()))?;
         let (id, slug) = (text(&app["id"]), text(&app["slug"]));
         let secrets = ["pem", "webhook_secret", "client_secret"].map(|field| text(&app[field]));

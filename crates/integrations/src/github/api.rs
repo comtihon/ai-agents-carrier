@@ -8,7 +8,7 @@ use carrier_net::HttpClient;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::Method;
 
-use super::tokens::{AppTokens, Permissions};
+use super::tokens::{AppTokens, Scope};
 use crate::shared::http::{context, exchange, ApiError, ApiResult};
 use crate::shared::json::{cut, items, text};
 
@@ -124,7 +124,7 @@ impl AppApi<'_> {
 
     /// Full names of the repositories an installation covers, sorted.
     pub async fn repositories(&self, id: u64) -> ApiResult<Vec<String>> {
-        let token = self.0.token(id, &[], &Permissions::new()).await?;
+        let token = self.0.token(&Scope::everything(id)).await?;
         let what = "listing the installation's repositories";
         let mut names = Vec::new();
         for page in 1..=MAX_PAGES {
@@ -161,21 +161,25 @@ pub struct NewPull {
 #[derive(Clone)]
 pub struct Installation {
     pub(super) tokens: Arc<AppTokens>,
-    pub(super) id: u64,
-    /// What the token is limited to; empty = everything the App may do.
-    pub(super) repositories: Vec<String>,
-    pub(super) permissions: Permissions,
+    pub(super) scope: Scope,
 }
 
 impl Installation {
+    pub(super) async fn token(&self) -> Result<String, Error> {
+        self.tokens.token(&self.scope).await
+    }
+
+    pub(super) async fn forget_token(&self) {
+        self.tokens.invalidate(&self.scope).await;
+    }
+
     pub(super) async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
-        let (repositories, permissions) = (&self.repositories, &self.permissions);
-        let token = self.tokens.token(self.id, repositories, permissions).await?;
+        let token = self.token().await?;
         let first = self.tokens.rest().call(method.clone(), path, &token, what, body.as_ref()).await;
         match first {
             Err(error) if error.is(401) => {
-                self.tokens.invalidate(self.id, repositories, permissions).await;
-                let token = self.tokens.token(self.id, repositories, permissions).await?;
+                self.forget_token().await;
+                let token = self.token().await?;
                 self.tokens.rest().call(method, path, &token, what, body.as_ref()).await
             }
             other => other,

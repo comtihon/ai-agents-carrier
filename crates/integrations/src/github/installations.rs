@@ -151,7 +151,7 @@ impl GitHub {
     /// `GITHUB_APP_INSTALLATION_ID` names an installation of the deployment's
     /// App, not of one saved in the UI.
     fn default_installation(&self, config: &GitHubConfig) -> Option<u64> {
-        (config.source == Source::Env).then(|| self.deployment.installation_id.trim().parse().ok()).flatten()
+        (config.source == Source::Env).then(|| self.main.deployment.installation_id.trim().parse().ok()).flatten()
     }
 
     /// The installation that serves `repositories`: the one on their owner's
