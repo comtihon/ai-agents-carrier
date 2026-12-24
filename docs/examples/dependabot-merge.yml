@@ -15,10 +15,12 @@
 #   It merges only that head (--match-head-commit).
 #
 # When
-#   As soon as the label is added, and every hour for what could not be merged
-#   then, for example because CI was not done.
+#   Every ten minutes, which costs nothing in a public repository. In a private
+#   one, where minutes count, use the trigger pull_request_target below, which
+#   merges as soon as the label is added, and an hourly schedule for what could
+#   not be merged then. In public repositories GitHub refuses that trigger
+#   ("startup failure") unless a policy allows it; there is no need to.
 #
-# Why pull_request_target is safe here
 #   The job has a token that can write and never checks out or runs anything of
 #   the pull request. Keep it that way. Names and labels only reach the script
 #   as environment variables.
@@ -29,10 +31,10 @@
 name: Dependabot merge
 
 on:
-  pull_request_target:
-    types: [labeled]
+  # pull_request_target:
+  #   types: [labeled]
   schedule:
-    - cron: "17 * * * *"
+    - cron: "*/10 * * * *" # private repository: "17 * * * *"
   workflow_dispatch:
 
 permissions: {}
