@@ -135,3 +135,51 @@ async fn settings_show_where_github_reaches_carrier_and_no_secret() {
     assert_eq!(api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.status.as_u16(), 204);
     api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.expect(404);
 }
+
+#[tokio::test]
+async fn additional_apps_show_their_names_and_never_a_key() {
+    let github = MockServer::start().await;
+    let vars = [
+        ("GITHUB_API_URL", github.uri()),
+        ("GITHUB_EXTRA_APPS", "workflows,half".into()),
+        ("GITHUB_EXTRA_APP_WORKFLOWS_ID", "99".into()),
+        ("GITHUB_EXTRA_APP_WORKFLOWS_PRIVATE_KEY", rsa().pem.clone()),
+    ];
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let api = api(&vars).await;
+    let names = api.get("/api/v1/integrations/github/app-names").await.expect(200);
+    assert_eq!(names, json!({ "names": ["half", "workflows"] }));
+    let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
+    assert!(!shown.to_string().contains("PRIVATE KEY"), "{shown}");
+    let [half, workflows] = [0, 1].map(|at| &shown["apps"][at]);
+    assert_eq!((&workflows["app_id"], &workflows["source"]), (&json!("99"), &json!("env")));
+    assert_eq!((&workflows["private_key"], &half["source"]), (&json!("deployment"), &json!("env")));
+    assert!(half["detail"].as_str().unwrap().contains("GITHUB_EXTRA_APP_HALF_ID"), "{half}");
+
+    let put = |name: &str, body: Value| {
+        let path = format!("/api/v1/integrations/github/apps/{name}");
+        let api = &api;
+        async move { api.call("PUT", &path, Some(&body)).await }
+    };
+    for (name, body) in [
+        ("main", json!({ "app_id": "1", "private_key": { "value": rsa().pem } })),
+        ("Workflows", json!({ "app_id": "1", "private_key": { "value": rsa().pem } })),
+        ("other", json!({ "app_id": "x", "private_key": { "value": rsa().pem } })),
+        ("other", json!({ "app_id": "1", "private_key": { "value": "sk-unit-test-no-key" } })),
+        ("other", json!({ "app_id": "1" })),
+    ] {
+        let refused = put(name, body).await.expect(422);
+        assert!(!refused.to_string().contains("sk-unit-test"), "{refused}");
+    }
+    let kms = json!({ "app_id": "7", "kms_key_version": "projects/p/keys/k/1" });
+    let saved = put("other", kms).await.expect(200);
+    assert_eq!((&saved["name"], &saved["source"], &saved["app_id"]), (&json!("other"), &json!("ui"), &json!("7")));
+    let gone = |name: &str| {
+        let path = format!("/api/v1/integrations/github/apps/{name}");
+        let api = &api;
+        async move { api.call("DELETE", &path, None).await }
+    };
+    assert_eq!(gone("other").await.status.as_u16(), 204);
+    gone("other").await.expect(404);
+    api.post("/api/v1/integrations/github/apps/other/test", json!({})).await.expect(404);
+}

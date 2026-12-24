@@ -22,6 +22,16 @@ const DROPPED: &[(&str, &str)] = &[
 ];
 const GENERATED: &str = "a generated description of the API that no client reads; docs/api.md describes it";
 
+/// What the Python app never had.
+const NEW: &[(&str, Permission)] = &[
+    ("GET /api/v1/integrations/github/app-names", Permission::Read),
+    ("GET /api/v1/integrations/github/apps", Permission::Read),
+    ("PUT /api/v1/integrations/github/apps/{}", Permission::Write),
+    ("DELETE /api/v1/integrations/github/apps/{}", Permission::Delete),
+    ("POST /api/v1/integrations/github/apps/{}/manifest", Permission::Write),
+    ("POST /api/v1/integrations/github/apps/{}/test", Permission::Write),
+];
+
 /// The program with every plugin.
 async fn whole() -> Api {
     Api::from(Foundation::memory(&[]).unwrap(), carrier_server::plugins::all()).await
@@ -57,7 +67,10 @@ async fn every_route_is_served_or_listed_as_missing() {
     let api = whole().await;
     let served = api.app.routes().iter().map(|route| (named(&route.method, &route.path), route.auth));
     let served: BTreeMap<String, RouteAuth> = served.collect();
-    let python = python();
+    let mut python = python();
+    for (route, permission) in NEW {
+        assert!(python.insert((*route).to_owned(), RouteAuth::User(*permission)).is_none(), "{route} is not new");
+    }
 
     let missing: BTreeSet<&str> =
         python.keys().filter(|route| !served.contains_key(*route)).map(String::as_str).collect();

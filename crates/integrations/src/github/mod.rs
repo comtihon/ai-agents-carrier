@@ -10,6 +10,7 @@
 pub mod api;
 mod app;
 mod apps;
+mod apps_admin;
 mod config;
 pub mod events;
 #[cfg(test)]
@@ -35,6 +36,7 @@ mod tokens;
 pub mod update_type;
 
 pub use api::{Installation as InstallationClient, Repo};
+pub use apps_admin::{AppManifestRequest, AppRequest, AppView, AppsView};
 pub use config::ExtraApp;
 pub use installations::{GitHubInstallation, InstallationView};
 pub use pull_guard::closed_pull_request;

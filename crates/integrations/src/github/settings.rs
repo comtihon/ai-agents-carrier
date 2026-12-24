@@ -202,7 +202,7 @@ impl GitHub {
         plain.app_slug = app_slug.unwrap_or(plain.app_slug);
         let fields = GitHubView {
             can_install,
-            can_create_app: self.main.overrides.editable() && self.main.overrides.codec().can_encrypt(),
+            can_create_app: self.main.can_store_keys(),
             webhook_url: webhook_url.to_owned(),
             setup_url: setup_url.to_owned(),
             plain,

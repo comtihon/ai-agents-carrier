@@ -20,7 +20,7 @@ use crate::shared::http::ApiResult;
 
 const INSTALLED_TTL: Duration = Duration::from_secs(600);
 /// Id of a stored App in the `integrations` collection, before its name.
-const STORED: &str = "github_app:";
+pub(super) const STORED: &str = "github_app:";
 /// What people may call the App that has no name.
 const MAIN: &str = "main";
 const MAX_NAME: usize = 32;
@@ -61,7 +61,7 @@ impl Needs {
 /// and in the store.
 pub(super) struct Apps {
     /// Of the deployment, by name.
-    deployed: BTreeMap<String, GitHubDeployment>,
+    pub(super) deployed: BTreeMap<String, GitHubDeployment>,
     addresses: GitHubDeployment,
     used: Mutex<BTreeMap<String, Arc<AppSettings>>>,
 }
@@ -136,7 +136,7 @@ async fn installed(tokens: &AppTokens, repo: &Repo, needs: &Needs) -> ApiResult<
 
 impl GitHub {
     /// The App called `name`, whether or not it is set up.
-    fn app(&self, name: &str) -> Arc<AppSettings> {
+    pub(super) fn app(&self, name: &str) -> Arc<AppSettings> {
         let mut used = self.apps.used.lock().unwrap_or_else(PoisonError::into_inner);
         let app = used.entry(name.to_owned()).or_insert_with(|| {
             let deployment = self.apps.deployed.get(name).unwrap_or(&self.apps.addresses).clone();
@@ -145,15 +145,18 @@ impl GitHub {
         Arc::clone(app)
     }
 
+    pub(super) fn what_is_missing(&self, name: &str) -> String {
+        if !self.apps.deployed.contains_key(name) {
+            return "this carrier has no App of that name".into();
+        }
+        let variable = name.to_uppercase().replace('-', "_");
+        format!("GITHUB_EXTRA_APP_{variable}_ID or its _PRIVATE_KEY / _KMS_KEY_VERSION is not set")
+    }
+
     async fn tokens_of(&self, name: &str, api_url: &str) -> Result<Arc<AppTokens>, Error> {
         let app = self.app(name);
         let Some(config) = app.config().await? else {
-            let variable = name.to_uppercase().replace('-', "_");
-            return Err(Error::Conflict(if self.apps.deployed.contains_key(name) {
-                format!("GITHUB_EXTRA_APP_{variable}_ID or its _PRIVATE_KEY / _KMS_KEY_VERSION is not set")
-            } else {
-                "this carrier has no App of that name".into()
-            }));
+            return Err(Error::Conflict(self.what_is_missing(name)));
         };
         if config.api_url != api_url {
             return Err(Error::Conflict("it belongs to another GitHub than the main App".into()));

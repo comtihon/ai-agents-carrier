@@ -169,6 +169,15 @@ impl AppSettings {
         }
     }
 
+    /// Whether a key that GitHub hands over can be stored.
+    pub fn can_store_keys(&self) -> bool {
+        self.overrides.editable() && self.overrides.codec().can_encrypt()
+    }
+
+    pub async fn configured(&self) -> Result<bool> {
+        Ok(self.overrides.load().await?.is_some() || self.deployment.configured())
+    }
+
     /// The plain settings to show and to start changes from.
     pub fn plain(&self, doc: Option<&IntegrationDoc>) -> PlainSettings {
         match doc {
