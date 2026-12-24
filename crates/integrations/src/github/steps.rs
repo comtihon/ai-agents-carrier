@@ -36,6 +36,8 @@ const TRIGGER: EventTrigger =
     });
 /// Longest wait of one step: it must not hold a run for days.
 const MAX_WAIT: Duration = Duration::from_secs(7200);
+/// GitHub takes 65536 characters.
+const MAX_COMMENT: usize = 65_000;
 /// Shortest time between two looks at a pull request.
 const MIN_POLL: Duration = Duration::from_secs(1);
 
@@ -281,7 +283,8 @@ impl GitHubNode {
         let result = match self.config.operation {
             Operation::GetIssue => client.issue(&repo, number).await?,
             Operation::Comment => {
-                let body = render(self.config.text.as_ref(), state);
+                // Agents write long texts, and GitHub refuses more.
+                let body = cut(&render(self.config.text.as_ref(), state), MAX_COMMENT);
                 if body.is_empty() {
                     return Err(Error::Invalid("comment needs a non-empty text".into()));
                 }

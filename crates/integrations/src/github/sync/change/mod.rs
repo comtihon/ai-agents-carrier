@@ -144,7 +144,13 @@ impl Task<'_> {
     pub async fn check(&self) -> ApiResult<Answer> {
         let ready = match self.look().await? {
             Look::Over(reason) => return Ok(Answer::Over(reason)),
-            Look::Refused(Refusal { status, reason, head_sha }) => {
+            Look::Refused(Refusal { mut status, mut reason, head_sha }) => {
+                // Updating the branch is of no use when nobody could commit afterwards.
+                if status == Status::Outdated {
+                    if let Err(why) = self.writer().await? {
+                        (status, reason) = (Status::Unavailable, why);
+                    }
+                }
                 return Ok(Answer::Done(json!({
                     "status": status, "reason": reason, "head_sha": head_sha, "base_sha": null, "digest": null,
                     "files": [], "diff": "",
