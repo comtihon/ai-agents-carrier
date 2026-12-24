@@ -280,7 +280,7 @@ jobs:
           echo "path=$RUNNER_TEMP/$NAME.tar.gz" >> "$GITHUB_OUTPUT"
           ls -la "$RUNNER_TEMP/$NAME.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.unchanged.outputs.skip != 'true'
         with:
           name: ${{ steps.meta.outputs.name }}
