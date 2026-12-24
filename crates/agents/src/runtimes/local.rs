@@ -18,7 +18,9 @@ use super::{AgentHost, AgentHttp, HostTask, Place, Server};
 const TAIL_LINES: usize = 30;
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
-/// Agents as child processes of carrier, one per task. They end with it.
+/// Agents as child processes of carrier, one per task. They end with it, but
+/// not when it is killed: such a process is known by its address only, which
+/// is therefore the name of a server here.
 pub struct LocalHost {
     dir: Option<PathBuf>,
     command: Vec<String>,
@@ -128,11 +130,9 @@ impl AgentHost for LocalHost {
     }
 
     async fn running(&self, place: Place<'_>) -> Option<Server> {
-        let process = lock(&self.processes).get(place.task_id).cloned()?;
-        self.http
-            .is_healthy(&process.url)
-            .await
-            .then(|| Server { url: process.url.clone(), name: place.task_id.to_owned() })
+        let known = lock(&self.processes).get(place.task_id).map(|process| process.url.clone());
+        let url = known.or_else(|| place.server.map(str::to_owned))?;
+        self.http.is_healthy(&url).await.then(|| Server { name: url.clone(), url })
     }
 
     async fn start(&self, task: HostTask<'_>) -> Result<Server> {
@@ -182,7 +182,7 @@ impl AgentHost for LocalHost {
             self.stop(task.place).await;
             return Err(Error::Upstream(format!("LocalRuntime: agent process {error}")));
         }
-        Ok(Server { url, name: task.place.task_id.to_owned() })
+        Ok(Server { name: url.clone(), url })
     }
 
     async fn variable(&self, place: Place<'_>, name: &str) -> Option<String> {
@@ -191,8 +191,10 @@ impl AgentHost for LocalHost {
 
     async fn stop(&self, place: Place<'_>) {
         let process = lock(&self.processes).remove(place.task_id);
-        if let Some(process) = process {
-            self.end(process).await;
+        match (process, place.server) {
+            (Some(process), _) => self.end(process).await,
+            (None, Some(url)) => self.http.terminate(url).await,
+            (None, None) => {}
         }
     }
 
@@ -264,6 +266,16 @@ mod tests {
         assert!(host.running(PLACE).await.is_some());
         host.cleanup("r").await.unwrap();
         assert_eq!(host.running(PLACE).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_outlived_carrier_is_found_and_ended_by_its_address() {
+        let left = carrier_net::test_server::TestServer::json(carrier_core::json!({})).await;
+        let (host, url) = (host(&[]), left.url());
+        let place = Place { server: Some(&url), ..PLACE };
+        assert_eq!(host.running(place).await.unwrap().url, url);
+        host.stop(place).await;
+        assert!(left.requests().last().unwrap().starts_with("POST /terminate"));
     }
 
     #[tokio::test]

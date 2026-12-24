@@ -209,6 +209,8 @@ async fn dial(served: &Served, path: &str, token: &str) -> Result<Socket, u16> {
     }
 }
 
+const HELLO: &str = r#"{"jsonrpc":"2.0","id":"register","method":"_proxy/register","params":{"agents":["fake"]}}"#;
+
 async fn close_code(socket: &mut Socket) -> u16 {
     let wait = async {
         while let Some(Ok(message)) = socket.next().await {
@@ -233,9 +235,7 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     }
 
     let mut control = dial(&served, "/connect", &token).await.unwrap();
-    let hello =
-        json!({ "jsonrpc": "2.0", "id": "register", "method": "_proxy/register", "params": { "agents": ["fake"] } });
-    control.send(Message::text(hello.to_string())).await.unwrap();
+    control.send(Message::text(HELLO)).await.unwrap();
     let reply = loop {
         if let Message::Text(text) = control.next().await.unwrap().unwrap() {
             break serde_json::from_str::<Value>(&text).unwrap();
@@ -260,4 +260,23 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     assert_eq!(gone.status().as_u16(), 204);
     assert_eq!(close_code(&mut control).await, 4403);
     assert_eq!(dial(&served, "/connect", &token).await.err(), Some(403));
+}
+
+#[tokio::test]
+async fn a_message_may_have_32_mebibytes() {
+    let api = api(&[]).await;
+    let (_, token) = connected(&api).await;
+    let served = serve(api.app).await;
+    let mut control = dial(&served, "/connect", &token).await.unwrap();
+    // White space after a JSON document is part of the message only.
+    let hello = |bytes: usize| Message::text(format!("{HELLO}{}", " ".repeat(bytes - HELLO.len())));
+    control.send(hello(32 << 20)).await.unwrap();
+    let answered = async {
+        while !matches!(control.next().await.unwrap().unwrap(), Message::Text(text) if text.contains("runner_id")) {}
+    };
+    tokio::time::timeout(Duration::from_secs(20), answered).await.expect("not answered");
+    // The connection may end before all of it is sent.
+    let _ = control.send(hello((32 << 20) + 1)).await;
+    let ended = async { while let Some(Ok(_)) = control.next().await {} };
+    tokio::time::timeout(Duration::from_secs(20), ended).await.expect("the connection is still open");
 }

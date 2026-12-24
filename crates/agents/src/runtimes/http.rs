@@ -72,11 +72,12 @@ impl AgentHttp {
         Self { http }
     }
 
-    async fn post(&self, url: String, body: &Value, timeout: u64) -> Result<()> {
+    async fn post(&self, url: String, body: &Value, timeout: u64) -> Result<Value> {
         let request = self.http.request(Method::POST, &url).json(body).timeout(Duration::from_secs(timeout));
         let response = self.http.send(request).await?;
         if response.status().is_success() {
-            return Ok(());
+            // Not every agent says something.
+            return Ok(response.json().await.unwrap_or_default());
         }
         Err(Error::Upstream(format!("{url} answered with HTTP {}", response.status().as_u16())))
     }
@@ -87,9 +88,12 @@ impl AgentHttp {
         response.is_ok_and(|r| r.status().as_u16() == 200)
     }
 
-    /// Give the agent its task; it answers at once and works on.
-    pub async fn start(&self, agent_url: &str, task: &Value) -> Result<()> {
-        self.post(format!("{agent_url}/start"), task, 10).await
+    /// Give the agent its task; it answers at once and works on. False when it
+    /// takes the task for one it has had: pi-cloud-agent tells tasks apart by
+    /// their run only.
+    pub async fn start(&self, agent_url: &str, task: &Value) -> Result<bool> {
+        let answer = self.post(format!("{agent_url}/start"), task, 10).await?;
+        Ok(answer["status"] != "already_processed")
     }
 
     pub async fn poll(&self, agent_url: &str) -> Result<Poll> {

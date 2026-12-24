@@ -169,7 +169,7 @@ async fn housekeeping_removes_what_nobody_needs() {
         host.volumes.put(&lease).await.unwrap();
     }
     let host = Arc::new(host);
-    assert_eq!(WarmPods(Arc::clone(&host)).run(Object::new()).await.unwrap(), json!({ "removed": 1 }));
+    assert_eq!(host.expire_warm_pods().await.unwrap(), 1);
     assert_eq!(AgentVolumes(Arc::clone(&host)).run(Object::new()).await.unwrap(), json!({ "removed": 1 }));
     let over = release_name(Place { run_id: "over", ..PLACE });
     assert_eq!(*calls.lock().unwrap(), [format!("uninstall {over} -n agents"), "delete old".into()]);
@@ -177,6 +177,15 @@ async fn housekeeping_removes_what_nobody_needs() {
 
     host.cleanup("live").await.unwrap();
     assert!(host.warm.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_release_that_stays_is_told() {
+    let listed = Output { ok: true, stdout: json!([{ "name": "agent-a-b-c" }]).to_string(), ..Output::default() };
+    let refused = Output { ok: false, stderr: "Kubernetes cluster unreachable".into(), ..Output::default() };
+    let (host, _, _) = host(vec![("list", listed), ("uninstall", refused)], None);
+    let error = host.cleanup("r").await.unwrap_err().to_string();
+    assert_eq!(error, "K8sRuntime: could not remove agent-a-b-c");
 }
 
 #[test]
@@ -282,7 +291,8 @@ async fn helm_is_told_what_the_python_runtime_tells_it() {
         host.config.policy.charts.clear();
         let args = Arc::new(Mutex::new(Vec::new()));
         host.helm = Box::new(Recorder(Arc::clone(&args)));
-        let agent = agent_with("coder", json!({ "helm_chart": case["helm_chart"], "helm_values": case["helm_values"] }));
+        let agent =
+            agent_with("coder", json!({ "helm_chart": case["helm_chart"], "helm_values": case["helm_values"] }));
         let volume = &case["volume"];
         let volume = volume.is_object().then(|| Volume {
             mount_point: volume["pvc_mount_point"].as_str().unwrap().into(),
@@ -298,7 +308,8 @@ async fn helm_is_told_what_the_python_runtime_tells_it() {
         let ours = args.lock().unwrap().clone();
         let theirs: Vec<Vec<String>> = serde_json::from_value(case["helm"].clone()).unwrap();
         let (start, their_start) = (&ours[0], &theirs[0]);
-        let fixed = |args: &[String]| args.iter().take_while(|arg| !arg.starts_with("--set")).cloned().collect::<Vec<_>>();
+        let fixed =
+            |args: &[String]| args.iter().take_while(|arg| !arg.starts_with("--set")).cloned().collect::<Vec<_>>();
         let renamed = |args: Vec<String>| args.join(" ").replace("agent-coder-01234567", &release);
         assert_eq!(fixed(start).join(" "), renamed(fixed(their_start)));
         assert_eq!(ours[1].join(" "), renamed(theirs[1].clone()));

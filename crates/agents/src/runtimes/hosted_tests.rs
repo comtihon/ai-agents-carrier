@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
+use carrier_core::model::RunStatus;
 use carrier_core::{json, Object, Value};
 use carrier_net::test_server::TestServer;
 use carrier_net::{HttpClient, HttpOptions};
@@ -15,6 +16,10 @@ struct Shelf {
     url: String,
     /// Fail to start, quoting what the server was to be started with.
     broken: bool,
+    /// Fail to clean up, once.
+    stuck: Mutex<bool>,
+    /// Another server, which an earlier step of the run has used.
+    warm: Mutex<Option<String>>,
     /// What the server was started with.
     env: Mutex<BTreeMap<String, String>>,
     /// `start`, `stop`, `finished`, `cleanup`, in order.
@@ -30,7 +35,8 @@ impl AgentHost for Shelf {
         "http://carrier".into()
     }
     async fn running(&self, _: Place<'_>) -> Option<Server> {
-        None
+        let warm = self.warm.lock().unwrap().take()?;
+        Some(Server { url: warm, name: "warm".into() })
     }
     async fn start(&self, task: HostTask<'_>) -> Result<Server> {
         self.calls.lock().unwrap().push("start");
@@ -52,6 +58,9 @@ impl AgentHost for Shelf {
     }
     async fn cleanup(&self, _: &str) -> Result<()> {
         self.calls.lock().unwrap().push("cleanup");
+        if std::mem::take(&mut *self.stuck.lock().unwrap()) {
+            return Err(Error::Unavailable("no daemon".into()));
+        }
         Ok(())
     }
 }
@@ -80,7 +89,14 @@ async fn trial_on(polls: impl IntoIterator<Item = Value>, broken: bool) -> Trial
     let bench = Bench::new().await;
     let record = AgentTaskRecord { id: "t1".into(), run_id: "r".into(), step_id: "s".into(), ..Default::default() };
     bench.desk.tasks.insert(&record).await.unwrap();
-    let host = Arc::new(Shelf { url: server.url(), broken, env: Mutex::default(), calls: Mutex::default() });
+    let host = Arc::new(Shelf {
+        url: server.url(),
+        broken,
+        stuck: Mutex::default(),
+        warm: Mutex::default(),
+        env: Mutex::default(),
+        calls: Mutex::default(),
+    });
     let http = AgentHttp::new(HttpClient::trusted(HttpOptions::default()).unwrap());
     let polling = Polling { interval: Duration::from_millis(1), max_loops: 3 };
     let runtime = HostedRuntime::new(bench.desk.clone(), host.clone(), http, polling);
@@ -196,6 +212,10 @@ async fn an_agent_that_lost_its_task_gets_it_again() {
 async fn failures_remove_the_server() {
     for (polls, expected) in [
         (vec![json!({"status": "failed"})], "[step 's'] agent reported failure"),
+        (
+            vec![json!({"status": "failed", "outputs": [last(json!({"error": "no key"}))]})],
+            "[step 's'] Agent error: no key",
+        ),
         (vec![], "[step 's'] agent unreachable after 3 poll attempts"),
     ] {
         let trial = trial(polls).await;
@@ -237,7 +257,7 @@ async fn a_stopped_run_leaves_the_agent_to_the_cleanup() {
     assert!(trial.calls().is_empty());
     trial.once(false).await.unwrap();
     trial.runtime.cleanup("r").await.unwrap();
-    assert_eq!(trial.calls(), ["start", "cleanup"]);
+    assert_eq!(trial.calls(), ["start", "stop", "cleanup"]);
 }
 
 #[tokio::test]
@@ -261,6 +281,28 @@ async fn servers_are_looked_for_where_they_may_be() {
         trial.runtime.cleanup("another run").await.unwrap();
         assert!(trial.calls().len() <= 1);
     }
+}
+
+#[tokio::test]
+async fn servers_a_run_left_behind_are_removed_later() {
+    let trial = trial([]).await;
+    let (runs, tasks) = (&trial.bench.desk.runs, &trial.bench.desk.tasks);
+    for (id, status) in [("over", RunStatus::Failed), ("live", RunStatus::Running)] {
+        runs.create(&Run { status, ..Run::new(id, "w", "") }).await.unwrap();
+    }
+    for run_id in ["deleted", "live", "over"] {
+        let host = Some(RuntimeKind::Docker);
+        let record = AgentTaskRecord { id: run_id.into(), run_id: run_id.into(), host, ..Default::default() };
+        tasks.insert(&record).await.unwrap();
+    }
+    let (now, later) = (Utc::now(), Utc::now() + TimeDelta::hours(1));
+    *trial.host.stuck.lock().unwrap() = true;
+    assert_eq!(trial.runtime.sweep(now).await.unwrap(), 0, "the host did not answer, and one run just ended");
+    assert_eq!(trial.runtime.sweep(now).await.unwrap(), 1, "tried again");
+    assert_eq!(trial.runtime.sweep(later).await.unwrap(), 1);
+    assert_eq!(trial.runtime.sweep(later).await.unwrap(), 0);
+    assert_eq!(trial.calls().len(), 3);
+    assert!(!tasks.get("live").await.unwrap().unwrap().cleaned);
 }
 
 /// How often the server was asked how it is doing.
@@ -304,6 +346,29 @@ async fn an_agent_is_not_given_its_task_twice() {
         trial.once(true).await.unwrap();
         assert_eq!(trial.starts().len(), starts, "{poll}");
     }
+}
+
+/// As pi-cloud-agent answers `/start` and `/poll` of a run it knows.
+#[tokio::test]
+async fn a_warm_server_does_not_answer_for_the_step_before() {
+    let earlier = TestServer::with(|request| {
+        let told = json!({"run_id": "r", "status": "already_processed"});
+        let output = json!({"run_id": "r", "status": "finished", "outputs": [last(json!("of the step before"))]});
+        (200, if request.starts_with("POST /start") { told } else { output })
+    })
+    .await;
+    let trial = trial([json!({"status": "finished", "outputs": [last(json!("own"))]})]).await;
+    *trial.host.warm.lock().unwrap() = Some(earlier.url());
+    assert_eq!(trial.launch().await.unwrap()["result"], "own");
+    assert_eq!((trial.calls(), trial.starts().len()), (vec!["stop", "start", "finished"], 1));
+}
+
+#[tokio::test]
+async fn an_output_that_is_sent_with_every_poll_is_kept_once() {
+    let again = || json!({"status": "working", "outputs": [last(json!("ok"))]});
+    let trial = trial([again(), again(), json!({"status": "finished", "outputs": [last(json!("ok"))]})]).await;
+    assert_eq!(trial.launch().await.unwrap()["result"], "ok");
+    assert_eq!(trial.record().await.outputs.len(), 1);
 }
 
 #[tokio::test]

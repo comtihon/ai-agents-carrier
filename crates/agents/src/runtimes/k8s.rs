@@ -106,7 +106,11 @@ impl K8sHost {
         let (kept, dropped) = HelmPolicy::values(&agent.helm_values);
         if !dropped.is_empty() {
             let keys = dropped.join(", ");
-            tracing::warn!(agent = agent.id, keys, "helm_values that are maps or that an agent may not set were ignored");
+            tracing::warn!(
+                agent = agent.id,
+                keys,
+                "helm_values that are maps or that an agent may not set were ignored"
+            );
         }
         kept.into_iter().for_each(|[flag, value]| set(&flag, value));
         if let Some(account) = self.config.service_account.as_deref().filter(|a| !a.is_empty()) {
@@ -208,14 +212,19 @@ impl K8sHost {
         format!("http://{service}.{namespace}.svc.cluster.local:{PORT}")
     }
 
-    async fn uninstall(&self, release: &str) {
+    /// Whether the release is gone.
+    async fn uninstall(&self, release: &str) -> bool {
         let uninstall = arguments(["uninstall", release, "-n", &self.config.namespace]);
         match self.helm.run(uninstall, None).await {
-            Ok(output) if output.ok => tracing::info!(release, "agent release removed"),
-            Ok(output) if output.stderr.contains("not found") => {}
+            Ok(output) if output.ok => {
+                tracing::info!(release, "agent release removed");
+                return true;
+            }
+            Ok(output) if output.stderr.contains("not found") => return true,
             Ok(output) => tracing::warn!(release, error = output.stderr.trim(), "helm uninstall failed"),
             Err(error) => tracing::warn!(release, %error, "helm uninstall failed"),
         }
+        false
     }
 
     async fn lease(&self, claim: &str, task: &HostTask<'_>) -> Result<()> {
@@ -238,7 +247,7 @@ impl K8sHost {
     }
 
     /// Remove warm pods past their time or whose run is over.
-    async fn expire_warm_pods(&self) -> Result<u32> {
+    pub(super) async fn expire_warm_pods(&self) -> Result<u32> {
         let mut removed = 0;
         for pod in self.warm.list().await? {
             let run = self.runs.get(pod.run_id()).await?;
@@ -328,7 +337,9 @@ impl AgentHost for K8sHost {
         })?;
         if chart.starts_with('-') {
             let id = &agent.id;
-            return Err(Error::Invalid(format!("K8sRuntime: '{chart}' of agent '{id}' is an option of helm, not a chart")));
+            return Err(Error::Invalid(format!(
+                "K8sRuntime: '{chart}' of agent '{id}' is an option of helm, not a chart"
+            )));
         }
         if !self.config.policy.allows_chart(chart) {
             return Err(Error::Invalid(format!(
@@ -391,31 +402,19 @@ impl AgentHost for K8sHost {
             return Err(Error::Upstream(format!("K8sRuntime: helm list failed: {}", listed.stderr.trim())));
         }
         let releases: Value = serde_json::from_str(&listed.stdout).unwrap_or_else(|_| json!([]));
+        let mut left = Vec::new();
         for release in releases.as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()) {
-            self.uninstall(release).await;
+            if !self.uninstall(release).await {
+                left.push(release);
+            }
         }
         for pod in self.warm.list().await?.iter().filter(|p| p.run_id() == run_id) {
             self.warm.delete(&pod.id).await?;
         }
+        if !left.is_empty() {
+            return Err(Error::Upstream(format!("K8sRuntime: could not remove {}", left.join(", "))));
+        }
         Ok(())
-    }
-}
-
-/// Removes pods that were kept for a next step which never came.
-pub struct WarmPods(pub Arc<K8sHost>);
-
-#[async_trait]
-impl MaintenanceJob for WarmPods {
-    fn name(&self) -> &'static str {
-        "agents.warm_pods"
-    }
-
-    fn description(&self) -> &'static str {
-        "Removes warm agent pods whose run is over or that nobody used for a day."
-    }
-
-    async fn run(&self, _: Object) -> Result<Value> {
-        Ok(json!({ "removed": self.0.expire_warm_pods().await? }))
     }
 }
 

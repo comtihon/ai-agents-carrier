@@ -26,8 +26,8 @@ use carrier_agents::runners::{
     Enrollments, Machines, ProxyUpdates, ReleasePolicy, ReleaseWatch, RunnerHub, RunnerSockets, RunnerWorkspaces,
 };
 use carrier_agents::runtimes::{
-    AgentHttp, AgentVolumes, Desk, DockerHost, HelmPolicy, HostedRuntime, K8sConfig, K8sHost, LocalHost, Polling,
-    PoolRuntime, PoolTimes, RegistryLogin, RunnerRuntime, Runtimes, WarmPods,
+    AgentHttp, AgentServers, AgentVolumes, Desk, DockerHost, HelmPolicy, HostedRuntime, K8sConfig, K8sHost, LocalHost,
+    Polling, PoolRuntime, PoolTimes, RegistryLogin, RunnerRuntime, Runtimes,
 };
 use carrier_agents::step::{AgentExecutor, AgentStep, Provisions, QueuedExecutor};
 use carrier_auth::access::{Catalog, Scoped};
@@ -54,11 +54,17 @@ use crate::app::{Base, Extensions, NoLlms, Plugin};
 /// See the module documentation.
 pub struct AgentsPlugin {
     links: Arc<Links>,
+    storage: String,
 }
 
 impl AgentsPlugin {
     pub fn new(links: Arc<Links>) -> Self {
-        Self { links }
+        Self { links, storage: "https://storage.googleapis.com".into() }
+    }
+
+    /// Look for the files of agents at another endpoint than Google's.
+    pub fn with_storage(self, endpoint: &str) -> Self {
+        Self { storage: endpoint.trim_end_matches('/').to_owned(), ..self }
     }
 }
 
@@ -86,6 +92,8 @@ struct AgentApi {
     broker: Option<Broker>,
     /// Signs downloads of files agents left in a bucket.
     signer: Option<GcsUrlSigner>,
+    /// Where those buckets are.
+    storage: String,
     google: Option<crate::app::Google>,
     trusted: carrier_net::HttpClient,
 }
@@ -153,12 +161,12 @@ fn k8s(base: &Base, http: &AgentHttp) -> K8sHost {
 }
 
 /// The runtimes whose servers carrier starts itself.
-fn hosted(base: &Base, desk: &Desk, k8s: &Arc<K8sHost>, http: &AgentHttp) -> Vec<Arc<dyn AgentRuntime>> {
+fn hosted(base: &Base, desk: &Desk, k8s: &Arc<K8sHost>, http: &AgentHttp) -> Vec<Arc<HostedRuntime>> {
     let agents = &base.settings.agents;
     let url = base.settings.agent_facing_url();
     let polling = || Polling { interval: agents.poll_interval, max_loops: agents.max_loops };
     let local = LocalHost::new(agents.local_dir.clone().map(Into::into), &agents.local_command, url, http.clone());
-    let mut runtimes: Vec<Arc<dyn AgentRuntime>> = vec![
+    let mut runtimes = vec![
         Arc::new(HostedRuntime::new(desk.clone(), Arc::new(local), http.clone(), polling())),
         Arc::new(HostedRuntime::new(desk.clone(), Arc::clone(k8s) as _, http.clone(), polling())),
     ];
@@ -255,7 +263,7 @@ impl Plugin for AgentsPlugin {
         let fleet = Fleet::new(base);
         let slots = Slots::new(store.leases(), Arc::clone(&base.agents), Arc::clone(&fleet.runners));
         let slots = slots.with_timing(settings.agents.concurrency_ttl, settings.agents.concurrency_poll);
-        let signer = signer(base).await;
+        let signer = signer(base).await.map(|signer| signer.with_endpoint(&self.storage));
         let archives: Arc<dyn WorkspaceArchives> =
             Arc::new(GcsWorkspaces::new(signer.clone(), settings.runners.workspace_url_ttl));
         // One for minting, revoking and checking: a revocation that cannot be
@@ -266,7 +274,8 @@ impl Plugin for AgentsPlugin {
         // Agents have addresses inside the cluster or on this machine.
         let http = AgentHttp::new(base.trusted.clone());
         let k8s = Arc::new(k8s(base, &http));
-        let mut runtimes = hosted(base, &desk, &k8s, &http);
+        let hosted = hosted(base, &desk, &k8s, &http);
+        let mut runtimes: Vec<_> = hosted.iter().map(|runtime| Arc::clone(runtime) as Arc<dyn AgentRuntime>).collect();
         runtimes.extend(fleet.runtimes(base, &desk));
 
         let github = Arc::new(AppTokens(support.github.clone()));
@@ -297,8 +306,11 @@ impl Plugin for AgentsPlugin {
         let release = Arc::new(QuotaRelease::new(queue.clone(), Arc::clone(&resumer)));
         let runners = fleet.api(base, &support);
 
-        let mut jobs: Vec<Arc<dyn MaintenanceJob>> =
-            vec![Arc::clone(&release) as _, Arc::new(WarmPods(Arc::clone(&k8s))), Arc::new(AgentVolumes(k8s))];
+        let mut jobs: Vec<Arc<dyn MaintenanceJob>> = vec![
+            Arc::clone(&release) as _,
+            Arc::new(AgentServers { runtimes: hosted, k8s: Arc::clone(&k8s) }),
+            Arc::new(AgentVolumes(k8s)),
+        ];
         jobs.extend(runners.iter().filter(|r| r.watch.policy.enabled).map(|r| Arc::clone(&r.watch) as _));
 
         let targets = Targets {
@@ -322,6 +334,7 @@ impl Plugin for AgentsPlugin {
             return Err(carrier_core::Error::internal("the agents plugin was extended twice"));
         }
         let api = AgentApi {
+            storage: self.storage.clone(),
             scoped_pools: Scoped::new(store.repository(), Arc::clone(&base.catalog)),
             pools: fleet.pools,
             slots,

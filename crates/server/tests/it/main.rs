@@ -4,7 +4,11 @@
 mod access;
 mod agents;
 mod agents_brokers;
+mod agents_files;
+mod agents_local;
+mod agents_machines;
 mod agents_proxy;
+mod agents_world;
 mod binary;
 mod chat;
 mod dynamic;

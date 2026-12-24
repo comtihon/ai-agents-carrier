@@ -162,6 +162,7 @@ fn context(state: Value) -> NodeContext {
     NodeContext {
         run_id: "r".into(),
         node: "s".into(),
+        id: 1,
         state: Arc::new(state.as_object().unwrap().clone()),
         visit: 1,
         attempt: 1,

@@ -297,6 +297,7 @@ impl Router {
             parent_run_id: None,
             trigger_message_id: delivery.map(|d| format!("github/{d}/{}/{target}", rule.name)),
             pr_head_dedup_key: head,
+            ..StartRun::default()
         };
         match self.starter.start(request).await {
             Ok(run) => outcome(Ok(run)),

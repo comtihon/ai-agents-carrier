@@ -121,10 +121,7 @@ mod tests {
         });
         let (kept, dropped) = HelmPolicy::values(values.as_object().unwrap());
         let kept: Vec<String> = kept.iter().map(|argument| argument.join(" ")).collect();
-        assert_eq!(
-            kept,
-            ["--set image.tag=v1", "--set replicas=2", "--set debug=true", "--set environment=prod"]
-        );
+        assert_eq!(kept, ["--set image.tag=v1", "--set replicas=2", "--set debug=true", "--set environment=prod"]);
         assert_eq!(
             dropped,
             [

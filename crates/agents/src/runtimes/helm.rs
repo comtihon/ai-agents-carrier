@@ -36,6 +36,8 @@ impl Helm for HelmCli {
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // A run that is stopped removes its releases right after.
+            .kill_on_drop(true)
             .spawn()
             .map_err(failed)?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
@@ -157,7 +159,9 @@ mod tests {
             match (call.method.as_str(), call.path.rsplit('/').next().unwrap()) {
                 ("GET", "secrets") => (200, json!({ "metadata": {}, "items": [{ "metadata": { "name": "lock" } }] })),
                 ("GET", "pods") => (200, json!({ "metadata": {}, "items": [] })),
-                ("POST", _) => (409, json!({ "code": 409, "reason": "AlreadyExists", "message": "", "status": "Failure" })),
+                ("POST", _) => {
+                    (409, json!({ "code": 409, "reason": "AlreadyExists", "message": "", "status": "Failure" }))
+                }
                 (_, "cache") => (404, json!({ "code": 404, "reason": "NotFound", "message": "", "status": "Failure" })),
                 _ => (200, json!({ "kind": "Status", "apiVersion": "v1", "status": "Success", "metadata": {} })),
             }

@@ -105,6 +105,8 @@ pub struct AgentTaskRecord {
     /// Where a server was, or was about to be, started for the task. `None`
     /// with an address: another version started it.
     pub host: Option<RuntimeKind>,
+    /// The run ended and its servers were removed.
+    pub cleaned: bool,
     /// The server was, or was about to be, given the task.
     pub handed_over: bool,
     /// Failed polls in a row.
@@ -119,6 +121,9 @@ pub struct AgentTaskRecord {
 impl AgentTaskRecord {
     /// Whether a server in `kind` may exist because of this task.
     pub fn may_occupy(&self, kind: RuntimeKind) -> bool {
+        if self.cleaned {
+            return false;
+        }
         let dialled = || self.agent_url.is_some() || self.acp.as_ref().is_some_and(|acp| acp.agent_url.is_some());
         self.host.map_or_else(dialled, |host| host == kind)
     }

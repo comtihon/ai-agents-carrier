@@ -8,7 +8,7 @@ use super::HostedRuntime;
 use crate::concurrency::Slot;
 use crate::model::{edit, AgentTaskRecord, TaskStatus};
 use crate::runtimes::http::{final_output, AgentState};
-use crate::runtimes::{Assignment, Desk, Place};
+use crate::runtimes::{Assignment, Desk, Place, Server};
 
 impl HostedRuntime {
     /// Do what can be done for the task now. `whole`: `job` has everything an
@@ -88,10 +88,24 @@ impl HostedRuntime {
         }
         // First, so that it is never given twice without a look at it.
         self.desk.update(job, |record| record.handed_over = true).await?;
+        if self.first_hand_over(job, &server).await? || record.handed_over {
+            return Ok(server.url);
+        }
+        // It worked for an earlier step of this run, and would answer with the
+        // output of that.
+        self.host.stop(Place { server: Some(&server.name), ..job.place() }).await;
+        let server = self.start_server(job, Self::host_task(job, job.place())).await?;
+        self.desk.update(job, |record| record.server = Some(server.name.clone())).await?;
+        if self.first_hand_over(job, &server).await? {
+            return Ok(server.url);
+        }
+        Err(job.error(format!("the new agent at {} refuses its task", server.url)))
+    }
+
+    async fn first_hand_over(&self, job: &Assignment, server: &Server) -> Result<bool> {
         let place = Place { server: Some(&server.name), ..job.place() };
         let given = self.hand_over(job, place, &server.url).await;
-        given.map_err(|error| job.error(format!("Failed to start agent at {}: {error}", server.url)))?;
-        Ok(server.url)
+        given.map_err(|error| job.error(format!("Failed to start agent at {}: {error}", server.url)))
     }
 
     /// Whether an agent that may have been given the task did get it.
@@ -104,7 +118,7 @@ impl HostedRuntime {
         Ok(poll.status == AgentState::Working || final_output(&poll.outputs).is_some())
     }
 
-    async fn hand_over(&self, job: &Assignment, place: Place<'_>, agent_url: &str) -> Result<()> {
+    async fn hand_over(&self, job: &Assignment, place: Place<'_>, agent_url: &str) -> Result<bool> {
         let callback = self.host.callback_url();
         let binding = self.host.binding(place);
         let mut config = self.desk.issue(job, binding.clone(), &callback).await.config;
@@ -147,12 +161,14 @@ impl HostedRuntime {
             job.notes.add(line).await;
         }
         if !poll.outputs.is_empty() || record.unreachable > 0 {
-            // Each is delivered once, a final one maybe before the agent says
-            // that it finished.
+            // Progress is delivered once; a final output maybe before the agent
+            // says that it finished, and maybe again with every poll.
             self.desk
                 .update(job, |record| {
                     record.unreachable = 0;
-                    record.outputs.extend(poll.outputs.iter().cloned());
+                    let new = poll.outputs.iter().filter(|o| o["type"] != "final" || record.outputs.last() != Some(o));
+                    let new: Vec<_> = new.cloned().collect();
+                    record.outputs.extend(new);
                 })
                 .await?;
         }
@@ -164,7 +180,13 @@ impl HostedRuntime {
                 }
                 self.finish(job, output.unwrap_or_default()).await.map(Some)
             }
-            AgentState::Failed => Err(job.error("agent reported failure")),
+            AgentState::Failed => {
+                let output = final_output(&self.desk.record(job).await?.outputs).unwrap_or_default();
+                Err(job.error(match output.get("error").map(carrier_expr::python_str) {
+                    Some(error) if !error.is_empty() => format!("Agent error: {error}"),
+                    _ => "agent reported failure".into(),
+                }))
+            }
             AgentState::Idle if !whole => Ok(None),
             AgentState::Idle => self.recover(job, agent_url).await,
             AgentState::Working | AgentState::Unknown => Ok(self.poll_again()),

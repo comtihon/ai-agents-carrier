@@ -16,7 +16,6 @@ use crate::app::Services;
 use crate::http::{ApiResult, App, Param, Params, Routes, User};
 
 const URL_TTL: Duration = Duration::from_secs(900);
-const STORAGE: &str = "https://storage.googleapis.com/storage/v1/b";
 
 pub fn routes() -> Routes {
     Routes::default().get("/agents/{id}/s3/files", files).get("/agents/{id}/s3/download", download)
@@ -66,7 +65,7 @@ impl AgentApi {
         let google =
             google.ok_or_else(|| Error::Unavailable("carrier has no Google identity to read buckets with".into()))?;
         let bucket: String = url::form_urlencoded::byte_serialize(bucket.as_bytes()).collect();
-        let url = format!("{STORAGE}/{bucket}/o");
+        let url = format!("{}/storage/v1/b/{bucket}/o", self.storage);
         let failed = |why: String| Error::Upstream(format!("listing gs://{bucket}/{prefix} failed: {why}"));
         let (mut found, mut next) = (Vec::new(), None::<String>);
         loop {

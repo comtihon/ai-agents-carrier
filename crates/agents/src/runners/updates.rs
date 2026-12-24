@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use carrier_core::model::Document;
 use carrier_core::ports::Repository;
@@ -22,6 +23,8 @@ use crate::text::{clip, pattern};
 static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"));
 
 const DEFAULT_PROXY: &str = "default_proxy";
+/// How soon after it connected a machine tells how its last update went.
+const REPORTS_WITHIN: Duration = Duration::from_secs(15);
 
 pub(super) fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -232,6 +235,12 @@ impl ProxyUpdates {
 
     /// [`Self::ask`] for a machine that just connected.
     pub(super) async fn ask_connected(&self, runner_id: &str) {
+        // It went to try a new build. Asked again before it reports that this
+        // one failed, it would try the same one for ever.
+        let restarting = |r: Runner| r.update_status.is_some_and(|s| s.state == UpdateState::Restarting);
+        if self.hub.runners.get(runner_id).await.is_ok_and(|runner| runner.is_some_and(restarting)) {
+            tokio::time::sleep(REPORTS_WITHIN).await;
+        }
         match self.ask(runner_id, false).await {
             Ok(outcome) if outcome == "no target version" || outcome == "up to date" => {}
             Ok(outcome) => tracing::info!(runner_id, outcome, "runner update"),

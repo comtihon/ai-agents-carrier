@@ -157,7 +157,8 @@ async fn the_view_names_who_holds_and_who_waits() {
     let mut claims = Vec::new();
     for (since, (id, workflow_id)) in (0..).zip([("one", "w"), ("two", "w"), ("three", "secret")]) {
         let entry = Entry { workflow_id: workflow_id.into(), ..entry(id) };
-        let mut slot = world.slots.slot(&agent, None, entry, Utc::now() + chrono::TimeDelta::seconds(since)).await.unwrap();
+        let mut slot =
+            world.slots.slot(&agent, None, entry, Utc::now() + chrono::TimeDelta::seconds(since)).await.unwrap();
         if slot.try_acquire().await.unwrap().is_some() {
             slot.describe().await;
         }

@@ -150,6 +150,34 @@ async fn a_machine_that_keeps_registering_is_asked_once() {
     assert_eq!((asked, answered), (1, 5));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_went_back_is_not_sent_forth_again() {
+    let world = world();
+    let runner = add(&world, json!({"id": "r"})).await;
+    world.updates.set_target(Some(&release("v1.2.3")), None).await.unwrap();
+    let old = json!({"commit": OLD});
+    let told = |state: &str| {
+        let params = json!({"state": state, "ref": "v1.2.3", "sha": NEW, "error": "rolled back"});
+        json!({"method": "_proxy/update_status", "params": params})
+    };
+    let mut machine = connect(&world, &runner, old.clone()).await;
+    let ask = next(&mut machine).await;
+    say(&mut machine, json!({"id": ask["id"], "result": {"accepted": true, "state": "accepted"}})).await;
+    say(&mut machine, told("restarting")).await;
+    say(&mut machine, json!({"id": 1, "method": "sync"})).await;
+    next(&mut machine).await;
+    drop(machine);
+
+    // The new build failed, which it says a moment after it is back.
+    let mut machine = connect(&world, &runner, old).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    say(&mut machine, told("failed")).await;
+    let quiet = tokio::time::timeout(Duration::from_secs(60), next(&mut machine)).await;
+    assert!(quiet.is_err(), "asked again: {quiet:?}");
+    let status = world.hub.runners.get("r").await.unwrap().unwrap().update_status.unwrap();
+    assert_eq!(status.state, UpdateState::Failed);
+}
+
 #[tokio::test]
 async fn the_watcher_never_undoes_a_choice() {
     let world = world();

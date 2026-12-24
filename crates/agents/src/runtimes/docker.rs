@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::auth::DockerCredentials;
+use bollard::errors::Error as DockerError;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptionsBuilder, InspectContainerOptions, ListContainersOptionsBuilder,
@@ -121,13 +122,19 @@ impl DockerHost {
         Ok(format!("http://localhost:{port}"))
     }
 
-    async fn remove(&self, id: &str) {
+    async fn remove(&self, id: &str) -> Result<()> {
         if let Ok(url) = self.url(id).await {
             self.http.terminate(&url).await;
         }
         let options = RemoveContainerOptionsBuilder::new().force(true).v(true).build();
-        if let Err(error) = self.docker.remove_container(id, Some(options)).await {
-            tracing::warn!(container = id, %error, "could not remove an agent container");
+        match self.docker.remove_container(id, Some(options)).await {
+            Ok(()) => Ok(()),
+            // Gone, or on its way.
+            Err(DockerError::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
+            Err(error) => {
+                tracing::warn!(container = id, %error, "could not remove an agent container");
+                Err(failed("cannot remove a container", error))
+            }
         }
     }
 
@@ -191,7 +198,8 @@ impl AgentHost for DockerHost {
             // Docker would pull every tag there is.
             pull = pull.tag("latest");
         }
-        let pulled = self.docker.create_image(Some(pull.build()), None, self.credentials().await).try_collect::<Vec<_>>().await;
+        let pulled =
+            self.docker.create_image(Some(pull.build()), None, self.credentials().await).try_collect::<Vec<_>>().await;
         pulled.map_err(|e| failed(&format!("failed to pull image '{image}'"), e))?;
         let created = self.docker.create_container(None::<CreateContainerOptions>, self.body(image, &task)).await;
         let id = created.map_err(|e| failed("cannot create the container", e))?.id;
@@ -208,7 +216,7 @@ impl AgentHost for DockerHost {
         };
         let result = healthy.await;
         if result.is_err() {
-            self.remove(&id).await;
+            let _ = self.remove(&id).await;
         }
         result
     }
@@ -229,7 +237,7 @@ impl AgentHost for DockerHost {
         match self.find(TASK_LABEL, place.task_id, true).await {
             Ok(containers) => {
                 for id in &containers {
-                    self.remove(id).await;
+                    let _ = self.remove(id).await;
                 }
             }
             Err(error) => tracing::warn!(task = place.task_id, %error, "could not stop an agent container"),
@@ -238,7 +246,7 @@ impl AgentHost for DockerHost {
 
     async fn cleanup(&self, run_id: &str) -> Result<()> {
         for id in self.find(RUN_LABEL, run_id, true).await? {
-            self.remove(&id).await;
+            self.remove(&id).await?;
         }
         Ok(())
     }

@@ -244,6 +244,7 @@ pub fn context(state: Value) -> NodeContext {
     NodeContext {
         run_id: "run-1".into(),
         node: "step".into(),
+        id: 1,
         state: Arc::new(object(state)),
         visit: 1,
         attempt: 1,

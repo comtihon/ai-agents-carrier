@@ -1,18 +1,21 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carrier_core::model::{AgentProtocol, RuntimeKind};
-use carrier_core::ports::{AgentRuntime, AgentTask, Launched};
-use carrier_core::{Error, Result};
+use carrier_core::model::{AgentProtocol, Run, RuntimeKind};
+use carrier_core::ports::{AgentRuntime, AgentTask, Launched, MaintenanceJob};
+use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::mask::REDACTED;
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
 
 use super::http::AgentHttp;
-use super::{AgentHost, Assignment, Desk, HostTask, Place, Server};
+use super::{AgentHost, Assignment, Desk, HostTask, K8sHost, Place, Server};
 use crate::acp::site::{Address, Site};
 use crate::acp::{session, Dial, WebSocketDial};
+use crate::model::edit;
 use crate::ports::Binding;
 use crate::runners::random_secret;
 
@@ -22,6 +25,38 @@ mod polled;
 const PROXY_TOKEN: &str = "ACP_PROXY_TOKEN";
 /// Shorter values are flags and numbers.
 const SHORTEST_SECRET: usize = 8;
+
+/// The end of a run removes its servers itself, and a retry begins soon if at
+/// all: the sweep keeps out of the way of both.
+const SETTLED: TimeDelta = TimeDelta::minutes(5);
+
+/// Removes the servers of agents that nobody needs any more.
+pub struct AgentServers {
+    /// The runtimes whose servers carrier starts.
+    pub runtimes: Vec<Arc<HostedRuntime>>,
+    pub k8s: Arc<K8sHost>,
+}
+
+#[async_trait]
+impl MaintenanceJob for AgentServers {
+    /// As workflows stored by other versions call it.
+    fn name(&self) -> &'static str {
+        "agents.warm_pods"
+    }
+
+    fn description(&self) -> &'static str {
+        "Removes agent servers whose run is over, and warm pods that nobody used for a day."
+    }
+
+    async fn run(&self, _: Object) -> Result<Value> {
+        let removed = self.k8s.expire_warm_pods().await?;
+        let mut left_behind = 0;
+        for runtime in &self.runtimes {
+            left_behind += runtime.sweep(Utc::now()).await?;
+        }
+        Ok(json!({ "removed": removed, "left_behind": left_behind }))
+    }
+}
 
 /// How agents that speak the HTTP protocol are followed.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +79,32 @@ impl HostedRuntime {
         Self { desk, host, http, polling }
     }
 
+    /// Remove servers of runs that are over: what [`AgentRuntime::cleanup`]
+    /// could not remove, or was not asked to by a process that died.
+    async fn sweep(&self, now: DateTime<Utc>) -> Result<u32> {
+        let servers = json!({ "host": self.host.kind(), "cleaned": false });
+        let records = self.desk.tasks.find(servers.as_object().cloned().unwrap_or_default()).await?;
+        let runs: BTreeSet<String> = records.into_iter().map(|record| record.run_id).collect();
+        let (mut removed, mut failed) = (0, None);
+        for run_id in runs {
+            let run = self.desk.runs.get(&run_id).await?;
+            let over = |run: Run| run.status.is_terminal() && run.updated_at < now - SETTLED;
+            if !run.is_none_or(over) {
+                continue;
+            }
+            match self.cleanup(&run_id).await {
+                Ok(()) => removed += 1,
+                Err(error) => failed = Some((run_id, error)),
+            }
+        }
+        // Tried again on the next pass. One line: an environment that is gone
+        // fails for every run.
+        if let Some((run_id, error)) = failed {
+            tracing::warn!(kind = ?self.host.kind(), run_id, %error, "agents of runs that are over could not be removed");
+        }
+        Ok(removed)
+    }
+
     fn host_task<'a>(job: &'a Assignment, place: Place<'a>) -> HostTask<'a> {
         HostTask {
             place,
@@ -58,7 +119,7 @@ impl HostedRuntime {
     /// a command line or the server's own output may quote them.
     pub(super) async fn start_server(&self, job: &Assignment, task: HostTask<'_>) -> Result<Server> {
         // First: the end of the run looks for servers only where one may be.
-        self.desk.update(job, |record| record.host = Some(self.host.kind())).await?;
+        self.desk.update(job, |record| (record.host, record.cleaned) = (Some(self.host.kind()), false)).await?;
         let secrets: Vec<String> = task.env.values().filter(|v| v.len() >= SHORTEST_SECRET).cloned().collect();
         self.host.start(task).await.map_err(|error| job.at(error, &secrets))
     }
@@ -148,11 +209,20 @@ impl AgentRuntime for HostedRuntime {
     }
 
     async fn cleanup(&self, run_id: &str) -> Result<()> {
-        let records = self.desk.records_of(run_id).await?;
-        if !records.iter().any(|record| record.may_occupy(self.host.kind())) {
+        let mut records = self.desk.records_of(run_id).await?;
+        records.retain(|record| record.may_occupy(self.host.kind()));
+        if records.is_empty() {
             return Ok(());
         }
-        self.host.cleanup(run_id).await
+        for record in records.iter().filter(|record| record.server.is_some()) {
+            let (task_id, agent_id) = (&record.id, &record.agent_id);
+            self.host.stop(Place { run_id, task_id, agent_id, server: record.server.as_deref() }).await;
+        }
+        self.host.cleanup(run_id).await?;
+        for record in &records {
+            edit(&*self.desk.tasks, &record.id, |record| !std::mem::replace(&mut record.cleaned, true)).await?;
+        }
+        Ok(())
     }
 }
 
