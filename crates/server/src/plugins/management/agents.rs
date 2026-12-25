@@ -5,6 +5,7 @@ use carrier_core::{json, Value};
 use serde::Deserialize;
 
 use super::resolve::{self, or};
+use super::setups::listed;
 use super::tool::{parsed, parsed_object, say, worded, Ctx, Nothing, Outcome, Tool};
 use super::workflow_edit::check_brain_access;
 use crate::http::segment;
@@ -74,6 +75,7 @@ struct Create {
     max_concurrency: Option<i64>,
     runner_id: Option<String>,
     pool_id: Option<String>,
+    roles: String,
 }
 
 async fn create(ctx: Ctx, args: Create) -> Outcome {
@@ -107,6 +109,7 @@ async fn create(ctx: Ctx, args: Create) -> Outcome {
         "max_concurrency": limit(args.max_concurrency)?,
         "runner_id": args.runner_id.filter(|_| runtime == "runner"),
         "pool_id": args.pool_id.filter(|_| runtime == "pool"),
+        "roles": listed(&args.roles),
     });
     ctx.post("/agents", &body).await?;
     Ok(format!("Agent '{id}' created."))
@@ -126,6 +129,7 @@ struct Update {
     max_concurrency: Option<i64>,
     runner_id: Option<String>,
     pool_id: Option<String>,
+    roles: Option<String>,
 }
 
 /// What is left out stays as stored; an empty text clears a machine, a pool
@@ -185,6 +189,7 @@ async fn update(ctx: Ctx, args: Update) -> Outcome {
         "runner_id": runner_id,
         "pool_id": pool_id,
         "brain_access": args.brain_access,
+        "roles": args.roles.as_deref().map(listed),
     });
     if args.max_concurrency.is_some() {
         body["max_concurrency"] = limit(args.max_concurrency)?;

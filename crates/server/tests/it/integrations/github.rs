@@ -15,6 +15,10 @@ const SECRET: &str = "sk-unit-test-github";
 
 /// An App whose installation 42 is connected, with a rule for new issues.
 async fn connected(github: &MockServer) -> Api {
+    connected_with(github, &[]).await
+}
+
+async fn connected_with(github: &MockServer, more: &[(&str, &str)]) -> Api {
     let token = json!({ "token": "ghs_unit", "expires_at": "2099-01-01T00:00:00Z" });
     Mock::given(method("POST"))
         .and(path("/app/installations/42/access_tokens"))
@@ -28,7 +32,7 @@ async fn connected(github: &MockServer) -> Api {
         ("GITHUB_APP_WEBHOOK_SECRET", SECRET),
         ("GITHUB_API_URL", &github.uri()),
     ];
-    let foundation = Foundation::memory(&vars).unwrap();
+    let foundation = Foundation::memory(&[&vars[..], more].concat()).unwrap();
     let installation = json!({ "id": "42", "account": "acme", "repositories": ["acme/api"] });
     let installation: GitHubInstallation = serde_json::from_value(installation).unwrap();
     let installations: std::sync::Arc<dyn Repository<GitHubInstallation>> = foundation.store.repository();
@@ -209,4 +213,62 @@ async fn with_a_local_key_a_typed_app_key_is_stored_and_used() {
     assert!(!saved.to_string().contains("PRIVATE KEY") && !saved.to_string().contains("local1:"), "{saved}");
     let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
     assert_eq!(shown["can_create_app"], true);
+}
+
+const SETUPS: &str = "/api/v1/integrations/github/setups";
+
+#[tokio::test]
+async fn setups_say_what_is_missing_and_install_nothing_before() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["targets"]), (&json!(true), &json!(["acme/api"])), "{shown}");
+    let selection = json!({ "setups": ["review"], "targets": ["acme/api"] });
+    let refused = api.post(SETUPS, selection).await.expect(409);
+    assert!(refused["detail"].as_str().unwrap().contains("MCP_INTEGRATIONS"), "{refused}");
+    api.get("/api/v1/workflows/github-review-pull-requests").await.expect(404);
+
+    api.post(&format!("{SETUPS}/skip"), json!({ "skipped": true })).await.expect(200);
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["skipped"]), (&json!(false), &json!(true)));
+    api.get("/api/v1/integrations/sentry/setups").await.expect(404);
+}
+
+#[tokio::test]
+async fn a_selected_setup_is_ready_to_work() {
+    let github = MockServer::start().await;
+    for (at, answer) in [("/app", json!({ "slug": "carrier-test" })), ("/app/installations", json!([]))] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&github)
+            .await;
+    }
+    let servers = json!([{ "name": "github", "url": "https://mcp.example.com/", "auth": "github_app" }]).to_string();
+    let vars = [("MCP_INTEGRATIONS", servers.as_str()), ("MCP_BROKER_ENABLED", "true")];
+    let api = connected_with(&github, &vars).await;
+    let selection = json!({ "setups": ["review", "autofix"], "targets": ["acme/api"] });
+    let applied = api.post(SETUPS, selection).await.expect(200);
+    assert_eq!(applied["workflows"].as_array().unwrap().len(), 2, "{applied}");
+    for id in ["github-review-pull-requests", "github-fix-pull-requests"] {
+        let workflow = api.get(&format!("/api/v1/workflows/{id}")).await.expect(200);
+        assert_eq!((&workflow["enabled"], &workflow["integration"]), (&json!(true), &json!("github")));
+    }
+    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
+    assert_eq!(
+        (&agent["roles"], &agent["managed_by"]),
+        (&json!(["reviewer", "validator"]), &json!("integration:github"))
+    );
+    let rules = api.get("/api/v1/integrations/github/policy").await.expect(200)["rules"].clone();
+    // What was there decides first.
+    assert_eq!((rules.as_array().unwrap().len(), &rules[0]["name"]), (3, &json!("new issues")));
+
+    // Whoever edits the agent cannot take its origin away.
+    let edited =
+        json!({ "name": "Strict", "default_runtime": "local", "roles": [" Reviewer", "reviewer"], "managed_by": null });
+    api.call("PUT", "/api/v1/agents/github-reviewer", Some(&edited)).await.expect(200);
+    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
+    assert_eq!((&agent["roles"], &agent["managed_by"]), (&json!(["reviewer"]), &json!("integration:github")));
+    let mine = json!({ "id": "mine", "name": "Mine", "managed_by": "integration:github" });
+    assert!(api.post("/api/v1/agents", mine).await.expect(201)["managed_by"].is_null());
 }

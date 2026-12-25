@@ -7,7 +7,7 @@ use carrier_core::{json, Value};
 use carrier_server::app::Foundation;
 use carrier_server::plugins;
 
-use crate::access::Guarded;
+use crate::access::{Guarded, ADMINS_WRITE};
 use crate::support::Api;
 
 const KEY: &str = "sk-unit-test-management";
@@ -215,4 +215,32 @@ async fn a_user_has_their_own_permissions() {
     }
     let given = &shown["intermediate_outputs"]["approval_history"][0];
     assert_eq!((&given["approver_id"], &given["approver_source"]), (&json!("bob"), &json!("mcp")), "{shown}");
+}
+
+/// The same as the wizard of the UI, for the same people.
+#[tokio::test]
+async fn an_administrators_assistant_sets_up_what_an_integration_ships() {
+    let vars = [&ADMINS_WRITE[..], &[("MANAGEMENT_MCP_API_KEY", KEY)]].concat();
+    let guarded = Guarded::with(&vars, plugins::all()).await;
+    let (api, root, writer) = (&guarded.api, guarded.token("root", "ADMIN"), guarded.token("wri", "WRITER"));
+    let github = json!({ "integration": "github" });
+    let selection = json!({ "integration": "github", "setups": "review", "targets": "acme/api" });
+    for (tool, arguments) in [
+        ("list_integration_setups", &github),
+        ("apply_integration_setups", &selection),
+        ("skip_integration_setups", &github),
+    ] {
+        for token in [KEY, &writer] {
+            let refused = answer(api, token, tool, arguments.clone()).await;
+            assert!(text(&refused).contains("Only administrators of the github integration"), "{tool}: {refused}");
+        }
+    }
+    let list = answer(api, &root, "list_integration_setups", github.clone()).await;
+    let shown: Value = serde_json::from_str(text(&list)).unwrap();
+    let keys: Vec<&str> = shown["setups"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
+    assert_eq!((keys, &shown["configured"]), (vec!["review", "autofix", "autobump"], &json!(false)));
+    let refused = answer(api, &root, "apply_integration_setups", selection).await;
+    assert!(text(&refused).contains("not configured"), "{refused}");
+    let skipped = answer(api, &root, "skip_integration_setups", github).await;
+    assert!(text(&skipped).contains("no longer suggested"));
 }

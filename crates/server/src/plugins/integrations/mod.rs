@@ -23,6 +23,7 @@ use carrier_integrations::gbrain::{
     BrainCallStep, BrainDeps, BrainEvents, BrainMaintenanceStep, BrainNextItemStep, Brains, PollEventsJob,
     GBRAIN_TRIGGER,
 };
+use carrier_integrations::github::setups::{self, GitHubScopes, GitHubSetups};
 use carrier_integrations::github::{
     GitHub, GitHubDeps, GitHubStep, GitHubTrigger, ReconcileJob, ReleaseClaimsJob, Router, WaitChecksJob,
 };
@@ -234,16 +235,27 @@ fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
 }
 
 /// The integrations with default workflows of their own.
-fn integrations(base: &Base, parts: &Parts) -> Vec<Integration> {
+fn integrations(base: &Base, parts: &Parts) -> Result<Vec<Integration>> {
     let packs = Path::new(&base.settings.app.integration_packs_path);
     let with_pack = |scopes: Arc<dyn IntegrationScopes>| {
         let pack = Pack::load(&packs.join(scopes.name()), scopes.name());
-        Integration { scopes, pack }
+        Integration { scopes, pack, offer: None }
     };
-    vec![
+    let github = GitHubSetups {
+        github: Arc::clone(&parts.github),
+        mcp: parts.mcp.clone(),
+        broker_enabled: base.settings.agent_grants.broker_enabled,
+    };
+    let shipped = setups::pack()?;
+    Ok(vec![
+        Integration {
+            scopes: Arc::new(GitHubScopes(Arc::clone(&parts.github))),
+            offer: Some(setups::offer(&shipped, github)?),
+            pack: Some(shipped),
+        },
         with_pack(Arc::new(BrainScopes { brains: Arc::clone(&parts.brains), directory: Arc::clone(&base.directory) })),
         with_pack(Arc::new(SentryScopes(Arc::clone(&parts.sentry)))),
-    ]
+    ])
 }
 
 impl From<Status> for Health {
@@ -319,7 +331,7 @@ impl Plugin for IntegrationsPlugin {
             workspaces,
             step_types: step_types(base, &parts),
             jobs: self.jobs(base, &parts),
-            integrations: integrations(base, &parts),
+            integrations: integrations(base, &parts)?,
             managed: Some(Arc::new(self.repos.clone())),
             probes: [
                 ("brain", Arc::new(BrainProbe(Arc::clone(&parts.brains))) as Arc<dyn Probe>),

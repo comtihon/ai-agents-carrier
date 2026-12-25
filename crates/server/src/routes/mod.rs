@@ -15,6 +15,7 @@ mod run_data;
 mod run_view;
 mod runs;
 mod scripts;
+mod setups;
 mod webhooks;
 mod workflows;
 
@@ -36,6 +37,7 @@ pub fn all(api: &str) -> Routes {
         run_data::routes(),
         runs::routes(),
         scripts::routes(),
+        setups::routes(),
         webhooks::routes(),
         workflows::routes(),
     ];
