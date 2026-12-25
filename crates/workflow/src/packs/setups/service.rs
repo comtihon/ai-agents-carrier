@@ -1,15 +1,17 @@
 //! Listing, applying and skipping setups.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::model::{AgentDefinition, Caller, WorkflowDefinition};
-use carrier_core::{json, Error, Object, Result};
+use carrier_core::{json, Error, Object, Result, Value};
 use chrono::Utc;
 
 use super::casting::{castings, Staffed};
 use super::{
-    Applied, Installed, InstalledItem, Need, NeedStatus, Offer, Scope, Selection, Setup, SetupView, SetupsView,
+    known_target, Applied, Installed, InstalledItem, Need, NeedStatus, Offer, OptionView, Place, Scope, Selection,
+    Setup, SetupView, SetupsView,
 };
+use crate::definition::{change_stored, Written};
 use crate::packs::{
     build, default_workflow, state_of, workflow_id, DefaultState, Integration, IntegrationWorkflows, Pack,
     PackWorkflow, GLOBAL,
@@ -59,7 +61,9 @@ impl IntegrationWorkflows {
         let (integration, pack, offer) = self.offer(caller, name)?;
         let configured = integration.scopes.configured_scope(None).await?.is_some();
         let targets = if configured { offer.support.targets().await? } else { Vec::new() };
-        let scope = Scope { targets: known_targets(&scope.targets, &targets)?, options: scope.options.clone() };
+        let options = self.options(pack, offer).await?;
+        let given = given_options(offer, &scope.options, &options, &targets)?;
+        let scope = Scope { targets: known_targets(&scope.targets, &targets)?, options: in_effect(&options, &given) };
         let agents = self.agents_with(pack, caller).await?;
         let mut setups = Vec::new();
         for setup in offer.setups.iter() {
@@ -86,6 +90,7 @@ impl IntegrationWorkflows {
                 installed: there && offer.support.has_rules(&rules_of(&parts)).await?,
                 workflows,
                 agents: castings(&staffed, &agents),
+                options: options_of(&parts, &options),
                 needs,
             });
         }
@@ -123,11 +128,17 @@ impl IntegrationWorkflows {
             return Err(Error::Invalid("select at least one setup".into()));
         }
         let parts = offer.setups.with_included(&selection.setups)?;
-        let targets = known_targets(&selection.scope.targets, &offer.support.targets().await?)?;
-        if targets.is_empty() {
+        let known = offer.support.targets().await?;
+        let targets = known_targets(&selection.scope.targets, &known)?;
+        let rules = rules_of(&parts);
+        // Workflows without a rule, such as scheduled ones, find their work themselves.
+        if targets.is_empty() && !rules.is_empty() {
             return Err(Error::Invalid("targets is empty: say where the workflows shall work".into()));
         }
-        let scope = Scope { targets, options: selection.scope.options.clone() };
+        let options = self.options(pack, offer).await?;
+        let chosen = given_options(offer, &selection.scope.options, &options, &known)?;
+        let scope = Scope { targets, options: in_effect(&options, &chosen) };
+        let chosen = placed(offer, &chosen);
         let needs = unique(parts.iter().flat_map(|s| &s.needs));
         let blocking = |need: &Need| need.required && need.status != NeedStatus::Done;
         let missing: Vec<String> =
@@ -135,8 +146,9 @@ impl IntegrationWorkflows {
         if !missing.is_empty() {
             return Err(Error::Conflict(format!("not possible yet. {}", missing.join(" "))));
         }
-        let rules = rules_of(&parts);
-        offer.support.check_rules(&rules, &scope.targets).await?;
+        if !rules.is_empty() {
+            offer.support.check_rules(&rules, &scope.targets).await?;
+        }
         let workflows = workflows_of(pack, &parts);
         let agents: Vec<&AgentDefinition> = pack.agents.iter().filter(|agent| is_used(agent, &parts)).collect();
         self.check_free(pack, &agents, &workflows).await?;
@@ -151,10 +163,12 @@ impl IntegrationWorkflows {
             applied.agents.push(InstalledItem { id: agent.id.clone(), outcome });
         }
         for workflow in workflows {
-            applied.workflows.push(self.install(pack, workflow, caller).await?);
+            applied.workflows.push(self.install(pack, workflow, &chosen, caller).await?);
         }
         // Last: they start the workflows.
-        applied.rules = offer.support.install_rules(&rules, &scope.targets, actor(caller)).await?;
+        if !rules.is_empty() {
+            applied.rules = offer.support.install_rules(&rules, &scope.targets, actor(caller)).await?;
+        }
         if selection.propose_changes {
             applied.proposals = offer.support.propose(&needs, &scope).await?;
         }
@@ -165,16 +179,37 @@ impl IntegrationWorkflows {
         Ok(applied)
     }
 
-    async fn install(&self, pack: &Pack, workflow: &PackWorkflow, caller: &Caller) -> Result<InstalledItem> {
+    /// Of a workflow that is there only the fields of `chosen` are touched.
+    async fn install(
+        &self,
+        pack: &Pack,
+        workflow: &PackWorkflow,
+        chosen: &[(&Place, &Value)],
+        caller: &Caller,
+    ) -> Result<InstalledItem> {
+        let choose = |definition: &mut WorkflowDefinition| {
+            let ours = chosen.iter().filter(|(place, _)| place.workflow == workflow.default_key);
+            ours.fold(false, |changed, (place, value)| place.write(definition, value) || changed)
+        };
         let mut fresh = build(pack, workflow, GLOBAL, None);
         fresh.ownership.owner_id = owner(caller).map(str::to_owned);
         fresh.ownership.owner_name = caller.subject().and_then(|subject| subject.name.clone());
+        choose(&mut fresh);
         let outcome = match self.deps.workflows.insert(&fresh).await {
             Ok(()) => Installed::Created,
-            Err(Error::Conflict(_)) => match self.deps.workflows.get(&fresh.id).await? {
-                Some(stored) if !stored.enabled => Installed::SwitchedOff,
-                _ => Installed::Kept,
-            },
+            Err(Error::Conflict(_)) => {
+                let update = |stored: Option<&WorkflowDefinition>| {
+                    let mut new = stored?.clone();
+                    new.updated_at = Utc::now();
+                    choose(&mut new).then_some(new)
+                };
+                let written = change_stored(&*self.deps.workflows, &fresh.id, update).await?;
+                match self.deps.workflows.get(&fresh.id).await? {
+                    Some(stored) if !stored.enabled => Installed::SwitchedOff,
+                    _ if written == Written::Replaced => Installed::Updated,
+                    _ => Installed::Kept,
+                }
+            }
             Err(error) => return Err(error),
         };
         Ok(InstalledItem { id: fresh.id, outcome })
@@ -204,6 +239,27 @@ impl IntegrationWorkflows {
         Ok(())
     }
 
+    /// Every option of the offer and how it stands.
+    async fn options(&self, pack: &Pack, offer: &Offer) -> Result<Vec<OptionView>> {
+        let mut stored = BTreeMap::new();
+        let mut options = Vec::new();
+        for option in offer.setups.options() {
+            let default = option.default_in(pack).unwrap_or_default();
+            let mut value = default.clone();
+            if let Some(place) = &option.sets {
+                if !stored.contains_key(&place.workflow) {
+                    let id = workflow_id(&pack.integration, &place.workflow, GLOBAL);
+                    stored.insert(&place.workflow, self.deps.workflows.get(&id).await?);
+                }
+                if let Some(Some(workflow)) = stored.get(&place.workflow) {
+                    value = place.read(&workflow.steps).unwrap_or_default();
+                }
+            }
+            options.push(OptionView { option: option.clone(), default, value });
+        }
+        Ok(options)
+    }
+
     /// Every agent, and those of the pack as they would be installed.
     async fn agents_with(&self, pack: &Pack, caller: &Caller) -> Result<Vec<AgentDefinition>> {
         let mut agents = self.deps.agents.list().await?;
@@ -224,14 +280,58 @@ fn text(need: Need) -> String {
 fn known_targets(asked: &[String], known: &[String]) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     for target in asked.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
-        let Some(found) = known.iter().find(|k| k.eq_ignore_ascii_case(target)) else {
-            return Err(Error::Invalid(format!("carrier has no access to '{target}'")));
-        };
-        if !targets.contains(found) {
-            targets.push(found.clone());
+        let found = known_target(target, known)?;
+        if !targets.contains(&found) {
+            targets.push(found);
         }
     }
     Ok(targets)
+}
+
+/// What of `asked` was answered, checked. An answer that is what stands already
+/// is no change, even if it would not be accepted any more.
+fn given_options(offer: &Offer, asked: &Object, options: &[OptionView], targets: &[String]) -> Result<Object> {
+    let mut given = Object::new();
+    for (key, value) in asked.iter().filter(|(_, value)| !value.is_null()) {
+        let Some(view) = options.iter().find(|view| view.option.key == *key) else {
+            let known: Vec<&str> = offer.setups.options().into_iter().map(|option| option.key.as_str()).collect();
+            return Err(Error::Invalid(format!("unknown option '{key}'; use {}", known.join(", "))));
+        };
+        if *value == view.value {
+            continue;
+        }
+        if view.option.sets.is_some() && view.value.is_null() {
+            let why = "its step was removed from the workflow; change the workflow itself, or reset it";
+            return Err(Error::Conflict(format!("option '{key}': {why}")));
+        }
+        given.insert(key.clone(), view.option.checked(value, targets)?);
+    }
+    Ok(given)
+}
+
+/// `given`, and what stands of the other options.
+fn in_effect(options: &[OptionView], given: &Object) -> Object {
+    let standing = options.iter().filter(|view| !view.value.is_null());
+    let mut all: Object = standing.map(|view| (view.option.key.clone(), view.value.clone())).collect();
+    all.extend(given.clone());
+    all
+}
+
+/// Where the workflows have the options of `given`.
+fn placed<'a>(offer: &'a Offer, given: &'a Object) -> Vec<(&'a Place, &'a Value)> {
+    let options = offer.setups.options().into_iter();
+    options.filter_map(|option| Some((option.sets.as_ref()?, given.get(&option.key)?))).collect()
+}
+
+fn options_of(parts: &[&Setup], options: &[OptionView]) -> Vec<OptionView> {
+    // In the order of the setup, also when another one declares some of them, too.
+    let mut views: Vec<OptionView> = Vec::new();
+    for option in parts.iter().flat_map(|setup| &setup.options) {
+        if !views.iter().any(|view| view.option.key == option.key) {
+            views.extend(options.iter().find(|view| view.option.key == option.key).cloned());
+        }
+    }
+    views
 }
 
 fn workflows_of<'a>(pack: &'a Pack, parts: &[&'a Setup]) -> Vec<&'a PackWorkflow> {

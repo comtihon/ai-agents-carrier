@@ -3,6 +3,7 @@
 use carrier_core::{Error, Object, Result};
 use serde::Deserialize;
 
+use super::SetupOption;
 use crate::packs::Pack;
 
 /// A selectable piece: workflows, the agents that work in them, the rules that
@@ -29,6 +30,9 @@ pub struct Setup {
     /// What starts the workflows, in the integration's own terms.
     #[serde(default)]
     pub rules: Vec<Object>,
+    /// What can be chosen. Setups that share a key mean the same option.
+    #[serde(default)]
+    pub options: Vec<SetupOption>,
 }
 
 /// The setups of one integration, in the order they are shown.
@@ -56,12 +60,30 @@ impl Setups {
             if let Some(id) = setup.agents.iter().find(|id| !shipped(id)) {
                 return unknown("agent", id);
             }
+            for option in &setup.options {
+                option.check(pack).map_err(|e| invalid(format!("'{}': {e}", setup.key)))?;
+                let mut others = setups[..at].iter().flat_map(|s| &s.options);
+                if others.any(|other| other.key == option.key && other != option) {
+                    return Err(invalid(format!("'{}' has another option '{}'", setup.key, option.key)));
+                }
+            }
         }
         Ok(Self(setups))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Setup> {
         self.0.iter()
+    }
+
+    /// Every option, each once.
+    pub fn options(&self) -> Vec<&SetupOption> {
+        let mut options: Vec<&SetupOption> = Vec::new();
+        for option in self.0.iter().flat_map(|setup| &setup.options) {
+            if !options.iter().any(|known| known.key == option.key) {
+                options.push(option);
+            }
+        }
+        options
     }
 
     /// `keys` and what comes with them, each once and in order.

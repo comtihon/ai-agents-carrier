@@ -8,15 +8,17 @@
 
 mod casting;
 mod manifest;
+mod options;
 mod service;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_core::{Object, Result};
+use carrier_core::{Error, Object, Result};
 use serde::{Deserialize, Serialize};
 
 pub use manifest::{Setup, Setups};
+pub use options::{Choice, OptionKind, OptionView, Place, SettingField, SetupOption};
 
 /// The setups of an integration and who carries them out.
 pub struct Offer {
@@ -30,8 +32,16 @@ pub struct Offer {
 pub struct Scope {
     /// Where the workflows shall work, such as repositories.
     pub targets: Vec<String>,
-    /// Answers only a person knows, by names the prerequisites give.
+    /// Answers and choices by the key of a [`SetupOption`]. The integration gets
+    /// them with what is stored, or else the default, for those not given.
     pub options: Object,
+}
+
+/// `asked` in the spelling of `known`.
+fn known_target(asked: &str, known: &[String]) -> Result<String> {
+    let asked = asked.trim();
+    let found = known.iter().find(|name| name.eq_ignore_ascii_case(asked));
+    found.cloned().ok_or_else(|| Error::Invalid(format!("carrier has no access to '{asked}'")))
 }
 
 /// Who gets a prerequisite done.
@@ -143,6 +153,8 @@ pub struct SetupView {
     pub installed: bool,
     pub workflows: Vec<super::DefaultWorkflow>,
     pub agents: Vec<Casting>,
+    /// Those of the setups it includes, too.
+    pub options: Vec<OptionView>,
     pub needs: Vec<Need>,
 }
 
@@ -179,6 +191,8 @@ pub enum Installed {
     Created,
     /// There already, and left as it is.
     Kept,
+    /// There already, and has the options that were chosen now.
+    Updated,
     /// There already and switched off: whoever did it switches it on again.
     SwitchedOff,
 }

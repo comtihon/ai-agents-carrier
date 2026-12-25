@@ -42,6 +42,14 @@ steps:
       - {agent_id: hub-coder, role: coder, categories: [execution]}
       - {agent_id: hub-reviewer, role: reviewer, categories: [validation]}
 ";
+const NIGHTLY: &str = r#"
+default_key: nightly
+pack_version: 1
+enabled: true
+steps:
+  - {id: clock, type: cron, schedule: "0 0 * * *", timezone: UTC}
+  - {id: sweep, type: work, mode: auto, places: [], settings: {}}
+"#;
 const AGENTS: [&str; 2] = ["{id: hub-reviewer, roles: [reviewer]}", "{id: hub-coder, roles: [coder]}"];
 const SETUPS: &str = "
 - key: watch
@@ -56,6 +64,25 @@ const SETUPS: &str = "
   workflows: [repair]
   agents: [hub-coder, hub-reviewer]
   rules: [{name: repair}]
+- key: nightly
+  name: Nightly
+  workflows: [nightly]
+  needs: [door]
+  options:
+    - {key: schedule, name: When, type: schedule, sets: {workflow: nightly, step: clock, field: schedule}}
+    - {key: zone, name: Zone, type: time_zone, sets: {workflow: nightly, step: clock, field: timezone}}
+    - key: mode
+      name: Which
+      type: choice
+      choices: [{value: auto, name: All}, {value: only, name: Listed}]
+      sets: {workflow: nightly, step: sweep, field: mode}
+    - {key: places, name: Places, type: targets, sets: {workflow: nightly, step: sweep, field: places}}
+    - key: settings
+      name: Settings
+      type: target_settings
+      fields: [{key: branch, name: Branch}, {key: follow, name: Follow, choices: [{value: tip, name: Tip}]}]
+      sets: {workflow: nightly, step: sweep, field: settings}
+    - {key: build, name: Build, type: text}
 ";
 
 /// An integration whose door is open or not.
@@ -63,6 +90,8 @@ struct HubSupport {
     open: bool,
     rules: Mutex<Vec<String>>,
     proposed: Mutex<Vec<String>>,
+    /// The options the prerequisites were asked with last.
+    options: Mutex<Object>,
 }
 
 #[async_trait]
@@ -71,7 +100,8 @@ impl SetupSupport for HubSupport {
         Ok(vec!["acme/api".into()])
     }
 
-    async fn needs(&self, keys: &[&str], _: &Scope) -> Result<Vec<Need>> {
+    async fn needs(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Need>> {
+        *self.options.lock().unwrap() = scope.options.clone();
         let need = |key: &&str| Need {
             key: (*key).to_owned(),
             target: None,
@@ -95,6 +125,7 @@ impl SetupSupport for HubSupport {
     }
 
     async fn install_rules(&self, rules: &[&Object], _: &[String], _: Option<&str>) -> Result<Vec<String>> {
+        assert!(!rules.is_empty(), "there is nothing to install");
         let mut there = self.rules.lock().unwrap();
         let names = rules.iter().map(|rule| rule["name"].as_str().unwrap().to_owned());
         let new: Vec<String> = names.filter(|name| !there.contains(name)).collect();
@@ -141,8 +172,9 @@ struct Fixture {
 
 fn fixture(configured: bool, open: bool) -> Fixture {
     let world = World::new();
-    let support = Arc::new(HubSupport { open, rules: Mutex::default(), proposed: Mutex::default() });
-    let pack = Pack::embedded("hub", &[WATCH, REPAIR], &AGENTS).unwrap();
+    let support =
+        Arc::new(HubSupport { open, rules: Mutex::default(), proposed: Mutex::default(), options: Mutex::default() });
+    let pack = Pack::embedded("hub", &[WATCH, REPAIR, NIGHTLY], &AGENTS).unwrap();
     let offer = Offer { setups: Setups::parse(SETUPS, &pack).unwrap(), support: support.clone() };
     let deps = IntegrationDeps {
         registry: Arc::new(registry(&world.script)),
@@ -318,7 +350,94 @@ fn a_manifest_that_names_what_is_not_there_is_refused() {
         "[{key: a, name: A, includes: [b]}, {key: b, name: B}]",
         "[{key: a, name: A}, {key: a, name: A}]",
         "[{key: a, name: A, typo: 1}]",
+        "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: nope, step: a, field: b}}]}]",
+        "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: watch, step: a, field: b}}]}]",
+        "[{key: a, name: A, options: [{key: x, name: X, type: text}]},
+          {key: b, name: B, options: [{key: x, name: Y, type: text}]}]",
     ] {
         assert!(Setups::parse(bad, &pack).is_err(), "{bad}");
     }
+}
+
+impl Fixture {
+    async fn nightly(&self, options: Value) -> Result<Applied> {
+        let selection: Selection = serde_json::from_value(json!({"setups": ["nightly"], "options": options})).unwrap();
+        self.service.apply_setups(&admin(), "hub", &selection).await
+    }
+
+    /// `[default, value]` of an option.
+    async fn option(&self, key: &str) -> Value {
+        let view = self.view().await;
+        let found = view.setups[2].options.iter().find(|view| view.option.key == key).unwrap();
+        json!([found.default, found.value])
+    }
+}
+
+#[tokio::test]
+async fn a_scheduled_workflow_needs_no_targets_and_is_installed_as_chosen() {
+    let hub = fixture(true, true);
+    assert_eq!(hub.option("schedule").await, json!(["0 0 * * *", "0 0 * * *"]));
+    let chosen = json!({"schedule": " 30 3 * * * ", "places": ["ACME/api", "acme/api"], "mode": null, "build": "b.yml",
+        "settings": {"Acme/Api": {"branch": " staging ", "follow": ""}}});
+    let applied = hub.nightly(chosen).await.unwrap();
+    assert_eq!(json!(applied.workflows), json!([{"id": "hub-nightly", "outcome": "created"}]));
+    let steps = hub.workflow("hub-nightly").await.unwrap().steps;
+    assert_eq!((&steps[0].config["schedule"], &steps[0].config["timezone"]), (&json!("30 3 * * *"), &json!("UTC")));
+    assert_eq!((&steps[1].config["places"], &steps[1].config["mode"]), (&json!(["acme/api"]), &json!("auto")));
+    assert_eq!(steps[1].config["settings"], json!({"acme/api": {"branch": "staging"}}));
+    // The prerequisites are asked with everything that is in effect.
+    let asked = hub.support.options.lock().unwrap().clone();
+    assert_eq!((&asked["mode"], &asked["build"]), (&json!("auto"), &json!("b.yml")));
+    assert_eq!(hub.option("build").await, json!([null, null]));
+}
+
+#[tokio::test]
+async fn only_options_that_were_changed_are_written_into_an_installed_workflow() {
+    let hub = fixture(true, true);
+    hub.nightly(json!({})).await.unwrap();
+    let workflows = hub.world.store.repository::<WorkflowDefinition>();
+    let mut edited = hub.workflow("hub-nightly").await.unwrap();
+    edited.description = "Mine".into();
+    edited.steps[0].config.insert("schedule".into(), json!("0 5 * * *"));
+    // Carrier lost its access since; saying it again is no change.
+    edited.steps[1].config.insert("places".into(), json!(["acme/gone"]));
+    workflows.put(&edited).await.unwrap();
+    assert_eq!(hub.option("schedule").await, json!(["0 0 * * *", "0 5 * * *"]));
+
+    let outcome = |applied: Applied| json!(applied.workflows[0].outcome);
+    let same = json!({"schedule": "0 5 * * *", "places": ["acme/gone"]});
+    assert_eq!(outcome(hub.nightly(same).await.unwrap()), "kept");
+    let applied = hub.nightly(json!({"zone": "Europe/Berlin", "places": ["acme/gone"]})).await.unwrap();
+    assert_eq!(outcome(applied), "updated");
+    let stored = hub.workflow("hub-nightly").await.unwrap();
+    assert_eq!((stored.description.as_str(), &stored.steps[0].config["schedule"]), ("Mine", &json!("0 5 * * *")));
+    assert_eq!(stored.steps[0].config["timezone"], "Europe/Berlin");
+
+    // A step somebody removed does not come back by itself.
+    edited.steps.remove(0);
+    workflows.put(&edited).await.unwrap();
+    assert_eq!(hub.option("zone").await, json!(["UTC", null]));
+    assert!(matches!(hub.nightly(json!({"zone": "UTC"})).await, Err(Error::Conflict(why)) if why.contains("zone")));
+    assert_eq!(outcome(hub.nightly(json!({"zone": null})).await.unwrap()), "kept");
+}
+
+#[tokio::test]
+async fn an_option_that_makes_no_sense_installs_nothing() {
+    let hub = fixture(true, true);
+    for (bad, why) in [
+        (json!({"typo": 1}), "unknown option 'typo'"),
+        (json!({"schedule": "daily"}), "5 fields"),
+        (json!({"schedule": 5}), "a text"),
+        (json!({"zone": "Berlin"}), "Europe/Berlin"),
+        (json!({"mode": "some"}), "use auto, only"),
+        (json!({"places": ["evil/api"]}), "no access to 'evil/api'"),
+        (json!({"places": "acme/api"}), "a list"),
+        (json!({"settings": {"acme/api": {"typo": "x"}}}), "unknown setting 'typo'"),
+        (json!({"settings": {"acme/api": {"follow": "x"}}}), "one of tip"),
+        (json!({"settings": {"evil/api": {"branch": "x"}}}), "no access"),
+    ] {
+        let refused = hub.nightly(bad.clone()).await;
+        assert!(matches!(&refused, Err(Error::Invalid(text)) if text.contains(why)), "{bad}: {refused:?}");
+    }
+    assert!(hub.workflow("hub-nightly").await.is_none());
 }
