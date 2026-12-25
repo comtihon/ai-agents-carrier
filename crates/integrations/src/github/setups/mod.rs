@@ -22,10 +22,11 @@ use super::settings::GitHub;
 use crate::mcp::McpServers;
 use needs::places;
 
-const WORKFLOWS: [&str; 3] = [
+const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/review-pull-requests.yaml"),
     include_str!("../../../packs/github/fix-pull-requests.yaml"),
     include_str!("../../../packs/github/update-forks.yaml"),
+    include_str!("../../../packs/github/check-fork-update.yaml"),
 ];
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),

@@ -11,10 +11,11 @@ use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::update::{Look, Outcome, State, Updater, Working};
+use super::update::{Look, Outcome, State, Task, Updater, Working};
 use super::{Chosen, Selection};
 use crate::github::apps::check_name;
 use crate::github::router::Router;
+use crate::shared::http::ApiError;
 use crate::shared::steps::{flag, Recorder};
 
 /// How often one fork is tried when GitHub does not answer.
@@ -39,6 +40,10 @@ fn poll() -> f64 {
 struct Fields {
     /// Works on the pull request of a fork.
     workflow_id: String,
+    /// Looks at what upstream changed in files that Actions run, before it is
+    /// pushed. Without it every such change is for a person.
+    #[serde(default)]
+    check_workflow_id: String,
     #[serde(default)]
     fallback_app: Option<String>,
     /// What the agents have to know about the update; `{upstream.repo}`,
@@ -78,6 +83,19 @@ struct Batch {
     waiting: VecDeque<Waiting>,
     working: Vec<Working>,
     done: Vec<Outcome>,
+    /// GitHub takes no requests before.
+    #[serde(default)]
+    paused: Option<DateTime<Utc>>,
+}
+
+impl Batch {
+    /// Whether `error` says that GitHub wants to be left alone for a while.
+    /// Whatever is tried meanwhile fails as well, so nothing is.
+    fn pause(&mut self, error: &ApiError) -> bool {
+        let Some(wait) = error.wait else { return false };
+        self.paused = Some(Utc::now() + wait);
+        true
+    }
 }
 
 impl ForksNode {
@@ -108,6 +126,7 @@ impl ForksNode {
             waiting: chosen.into_iter().map(|chosen| Waiting { chosen, tries: 0 }).collect(),
             working: Vec::new(),
             done: silent.into_iter().map(failed).collect(),
+            paused: None,
         })
     }
 
@@ -117,32 +136,46 @@ impl ForksNode {
             router,
             selection: &self.selection,
             workflow_id: self.fields.workflow_id.trim(),
+            check_workflow_id: Some(self.fields.check_workflow_id.trim()).filter(|id| !id.is_empty()),
             fallback_app: self.fields.fallback_app.as_deref(),
             brief: &self.fields.brief,
         };
+        batch.paused = None;
         for working in std::mem::take(&mut batch.working) {
+            if batch.paused.is_some() {
+                batch.working.push(working);
+                continue;
+            }
             let run = router.runs.get(&working.run_id).await?;
             if run.as_ref().is_some_and(|run| !run.status.is_terminal()) {
                 batch.working.push(working);
                 continue;
             }
+            if let Task::Check { listed } = working.task {
+                // Its answer is read when the fork is looked at again.
+                let chosen = Chosen { repo: working.repo, listed };
+                batch.waiting.push_front(Waiting { chosen, tries: 0 });
+                continue;
+            }
             let Some(run) = run else {
-                batch.done.push(Outcome::new(working.repo(), State::Failed, Some("its run was deleted".into())));
+                batch.done.push(Outcome::new(&working.repo, State::Failed, Some("its run was deleted".into())));
                 continue;
             };
             match updater.after(&working, run.status).await {
                 Ok(outcome) => batch.done.push(outcome),
-                Err(error) if error.is_transient() && Utc::now() < batch.until => batch.working.push(working),
-                Err(error) => batch.done.push(Outcome::new(working.repo(), State::Failed, Some(error.to_string()))),
+                Err(error) if batch.pause(&error) => batch.working.push(working),
+                Err(error) if error.error.is_transient() && Utc::now() < batch.until => batch.working.push(working),
+                Err(error) => batch.done.push(Outcome::new(&working.repo, State::Failed, Some(error.to_string()))),
             }
         }
         let mut later = Vec::new();
-        while batch.working.len() < self.fields.max_parallel {
+        while batch.paused.is_none() && batch.working.len() < self.fields.max_parallel {
             let Some(Waiting { chosen, tries }) = batch.waiting.pop_front() else { break };
             match updater.look(&chosen).await {
                 Ok(Look::Done(outcome)) => batch.done.push(outcome),
                 Ok(Look::Working(working)) => batch.working.push(working),
-                Err(error) if error.is_transient() && tries + 1 < TRIES => {
+                Err(error) if batch.pause(&error) => batch.waiting.push_front(Waiting { chosen, tries }),
+                Err(error) if error.error.is_transient() && tries + 1 < TRIES => {
                     later.push(Waiting { chosen, tries: tries + 1 });
                 }
                 // One fork must not keep the others from their update.
@@ -156,7 +189,7 @@ impl ForksNode {
     fn finish(&self, ctx: &NodeContext, mut batch: Batch) -> Result<NodeOutcome, NodeError> {
         let late = || Some("there was no time left; the next pass goes on".to_owned());
         batch.done.extend(batch.waiting.iter().map(|w| Outcome::new(&w.chosen.repo, State::Skipped, late())));
-        batch.done.extend(batch.working.iter().map(|w| Outcome::new(w.repo(), State::Skipped, late())));
+        batch.done.extend(batch.working.iter().map(|w| Outcome::new(&w.repo, State::Skipped, late())));
         for outcome in &batch.done {
             tracing::info!(run = ctx.run_id, repo = outcome.repo, state = ?outcome.state, reason = outcome.reason, "fork");
         }
@@ -203,6 +236,8 @@ impl Node for ForksNode {
         if (batch.working.is_empty() && batch.waiting.is_empty()) || Utc::now() >= batch.until {
             return self.finish(&ctx, batch);
         }
-        Ok(NodeOutcome::again(Duration::from_secs_f64(self.fields.poll_seconds), json!(batch)))
+        let poll = Duration::from_secs_f64(self.fields.poll_seconds);
+        let paused = batch.paused.and_then(|until| (until - Utc::now()).to_std().ok()).unwrap_or_default();
+        Ok(NodeOutcome::again(poll.max(paused), json!(batch)))
     }
 }

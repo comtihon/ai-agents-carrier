@@ -433,7 +433,7 @@ async fn the_setup_for_forks_needs_no_repositories_and_proposes_its_merge_workfl
     let options = json!({"schedule": "30 2 * * *", "time_zone": "Europe/Berlin", "forks_mode": "only",
         "forks": ["ACME/api"]});
     let applied = world.apply_forks(options).await.unwrap();
-    let ids = ["github-fix-pull-requests".to_owned(), "github-update-forks".to_owned()];
+    let ids = ["github-check-fork-update", "github-fix-pull-requests", "github-update-forks"].map(str::to_owned);
     assert_eq!((world.ids().await.1, applied.rules.len()), (ids.to_vec(), 0));
     let workflows: Arc<dyn Repository<WorkflowDefinition>> = world.store.repository();
     let steps = workflows.get("github-update-forks").await.unwrap().unwrap().steps;

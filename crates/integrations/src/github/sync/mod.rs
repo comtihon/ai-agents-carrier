@@ -19,6 +19,7 @@ mod text;
 mod toml;
 mod tree;
 mod upload;
+mod upstream;
 mod uv_lock;
 mod workflows;
 
@@ -39,7 +40,7 @@ use tree::{Conflict, Merge, Resolutions};
 use workflows::{brings_workflows, merge_into_update};
 
 pub(crate) use access::AgentAccess;
-pub(super) use change::{Answer, Kind, Policy, Task};
+pub(super) use change::{Answer, Incoming, Kind, Policy, Task};
 pub(super) use forward::forward;
 #[cfg(test)]
 pub(super) use git::Entry;
@@ -47,6 +48,7 @@ pub(super) use git::Tree;
 pub(crate) use resolve::ResolveTool;
 pub(super) use tree::Commits;
 pub(crate) use upload::{Plan, UploadTool};
+pub(super) use upstream::{disputed, News};
 
 /// For an agent that would have to push a workflow file.
 const PROPOSE: &str = "agents may not change workflow files. Leave the file out and report the exact edits as \

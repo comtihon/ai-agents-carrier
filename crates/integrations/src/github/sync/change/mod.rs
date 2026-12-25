@@ -7,6 +7,7 @@
 
 mod diff;
 mod edits;
+mod incoming;
 mod rules;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ use crate::shared::signature::hex;
 use edits::Change;
 use rules::{RuleSet, Versions};
 
+pub(in crate::github) use incoming::Incoming;
 pub(in crate::github) use rules::Kind;
 
 /// Where GitHub keeps workflow files.
@@ -100,7 +102,7 @@ struct Prepared {
     branches: Branches,
     base_sha: String,
     /// Path → mode, content on the base branch, new content.
-    files: BTreeMap<String, File>,
+    files: Files,
     merged: Merged,
     parents: Vec<String>,
 }
@@ -133,10 +135,6 @@ impl Prepared {
         let (repo, head) = (task.repo.as_str().to_lowercase(), &self.branches.head_sha);
         hex(&sha256(json!([repo, task.number, head, is_merge, task.policy, files]).to_string()))
     }
-
-    fn diff(&self) -> String {
-        self.files.iter().map(|(path, file)| diff::unified(path, &file.before, &file.after)).collect()
-    }
 }
 
 impl Task<'_> {
@@ -158,7 +156,7 @@ impl Task<'_> {
             }
             Look::Ready(ready) => ready,
         };
-        let diff = ready.diff();
+        let diff = diff_of(&ready.files);
         let (status, reason) = match self.verdict(&ready, &diff).await? {
             Err(reason) => (Status::Refused, Some(reason)),
             Ok(()) => match self.writer().await? {
@@ -200,7 +198,7 @@ impl Task<'_> {
             }
             return answer(Status::Outdated, Some(format!("the branch is at {now} now")), now);
         }
-        if let Err(reason) = self.verdict(&ready, &ready.diff()).await? {
+        if let Err(reason) = self.verdict(&ready, &diff_of(&ready.files)).await? {
             return answer(Status::Refused, Some(reason), now);
         }
         if ready.digest(self) != digest {
@@ -271,42 +269,15 @@ impl Task<'_> {
 
     /// Hold the new files against the rules.
     async fn verdict(&self, ready: &Prepared, diff: &str) -> ApiResult<Result<(), String>> {
-        let mut violations = Vec::new();
-        let known = if ready.files.values().any(|file| has_new_pin(&file.before, &file.after)) {
-            self.pins(ready).await?
-        } else {
-            BTreeSet::new()
-        };
-        for (path, file) in &ready.files {
-            match RuleSet::of(path) {
-                Ok(rules) => {
-                    let versions = Versions { path, before: &file.before, after: &file.after };
-                    let found = rules.check(&versions, &self.policy.allow, &known);
-                    violations.extend(found.iter().map(ToString::to_string));
-                }
-                Err(why) => violations.push(format!("{path}: {why}")),
+        let mut known = BTreeSet::new();
+        if has_new_pins(&ready.files) {
+            for commit in [&ready.branches.head_sha, &ready.base_sha] {
+                let Some((_, tree)) = self.client.tree(self.repo, commit).await? else { continue };
+                known.extend(pins(self.client, self.repo, &tree).await?);
             }
         }
-        if diff.len() > MAX_DIFF {
-            violations.push(format!("the change is too large to be reviewed (more than {MAX_DIFF} bytes)"));
-        }
+        let violations = violations(&ready.files, &self.policy.allow, &known, diff);
         Ok(if violations.is_empty() { Ok(()) } else { Err(violations.join("\n")) })
-    }
-
-    /// The actions and images that workflows use now, in the pull request or
-    /// on the base branch.
-    async fn pins(&self, ready: &Prepared) -> ApiResult<BTreeSet<String>> {
-        let mut blobs = BTreeSet::new();
-        for commit in [&ready.branches.head_sha, &ready.base_sha] {
-            let Some((_, tree)) = self.client.tree(self.repo, commit).await? else { continue };
-            let files = tree.into_iter().filter(|(path, entry)| RuleSet::of(path).is_ok() && entry.is_file());
-            blobs.extend(files.map(|(_, entry)| entry.sha));
-        }
-        let mut known = BTreeSet::new();
-        for blob in blobs {
-            known.extend(rules::pins(&self.client.file_text(self.repo, &blob).await?.unwrap_or_default()));
-        }
-        Ok(known)
     }
 
     /// Make the new files of the change, in memory.
@@ -348,7 +319,7 @@ impl Task<'_> {
             return refused("the repository has more files than GitHub lists in one answer".into());
         };
 
-        let mut files = BTreeMap::new();
+        let mut files = Files::new();
         let (mut merged, parents, mut current) = if workflows_differ(&last, &base) {
             let conflicts = match tree::merge(client, repo, &commits, &Resolutions::new()).await? {
                 Merge::Clean(_) => {
@@ -430,6 +401,45 @@ impl Task<'_> {
         let after = edits::apply(&now, edits);
         Ok(after.map(|after| File { mode: ours.mode.clone(), before, after }))
     }
+}
+
+type Files = BTreeMap<String, File>;
+
+/// Every rule that `files` break. `known` are the [`pins`] in use.
+fn violations(files: &Files, allow: &BTreeSet<Kind>, known: &BTreeSet<String>, diff: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (path, file) in files {
+        match RuleSet::of(path) {
+            Ok(rules) => {
+                let versions = Versions { path, before: &file.before, after: &file.after };
+                violations.extend(rules.check(&versions, allow, known).iter().map(ToString::to_string));
+            }
+            Err(why) => violations.push(format!("{path}: {why}")),
+        }
+    }
+    if diff.len() > MAX_DIFF {
+        violations.push(format!("the change is too large to be reviewed (more than {MAX_DIFF} bytes)"));
+    }
+    violations
+}
+
+fn diff_of(files: &Files) -> String {
+    files.iter().map(|(path, file)| diff::unified(path, &file.before, &file.after)).collect()
+}
+
+/// The actions and images that the workflows of a commit use.
+async fn pins(client: &Installation, repo: &Repo, tree: &Tree) -> ApiResult<BTreeSet<String>> {
+    let files = tree.iter().filter(|(path, entry)| RuleSet::of(path).is_ok() && entry.is_file());
+    let blobs: BTreeSet<&String> = files.map(|(_, entry)| &entry.sha).collect();
+    let mut known = BTreeSet::new();
+    for blob in blobs {
+        known.extend(rules::pins(&client.file_text(repo, blob).await?.unwrap_or_default()));
+    }
+    Ok(known)
+}
+
+fn has_new_pins(files: &Files) -> bool {
+    files.values().any(|file| has_new_pin(&file.before, &file.after))
 }
 
 /// Whether a changed line pins something to a commit or a digest.

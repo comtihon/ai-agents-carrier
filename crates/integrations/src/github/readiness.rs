@@ -111,6 +111,12 @@ async fn checks(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -
     Ok(Some(all.collect()))
 }
 
+/// Names of the checks that failed on `sha`.
+pub(super) async fn failing(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -> ApiResult<Vec<String>> {
+    let all = checks(client, repo, sha, own_slug).await?.unwrap_or_default();
+    Ok(all.into_iter().filter(|check| check.verdict == Verdict::Red).map(|check| check.name).collect())
+}
+
 /// The `checks` of the answer. Each failing one says whether it also fails on
 /// the base branch: then the pull request did not break it.
 async fn describe(

@@ -21,6 +21,14 @@
 #   change of upstream goes to the same pull request. For the same two commits
 #   no agent starts again.
 #
+#   First of all it looks at files that GitHub Actions run, because those run
+#   with the fork's secrets as soon as they are pushed. What upstream changed in
+#   workflows and local actions has to pass fixed rules and a reviewer that can
+#   only read (`check-fork-update`). If it does not, nothing is pushed, and one
+#   issue in the fork says what to look at and how to let exactly that commit
+#   through. A workflow file the fork changed or deleted stays as it is there;
+#   the pull request lists those upstream changed as well.
+#
 # What can be changed: `schedule` and `timezone`, and in the step `forks`
 #   mode          auto: forks with changes of their own on which the App is
 #                 installed; only: those in `repositories`; except: as auto,
@@ -51,6 +59,8 @@ steps:
     settings: {}
     max_parallel: 2
     workflow_id: github-fix-pull-requests
+    # Looks at files that Actions run before they are pushed.
+    check_workflow_id: github-check-fork-update
     # The App for files in .github/workflows; it only brings what upstream has.
     fallback_app: workflows
     brief: |

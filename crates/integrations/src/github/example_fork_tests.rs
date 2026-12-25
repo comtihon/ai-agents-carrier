@@ -4,8 +4,10 @@
 use super::*;
 use crate::github::fixture::{fork_update, SYNC_PATH};
 use crate::testing::{build, context};
+use carrier_core::model::StepStatus;
 
 const UPDATE: &str = include_str!("../../packs/github/update-forks.yaml");
+const CHECK: &str = include_str!("../../packs/github/check-fork-update.yaml");
 const TARGET: &str = "PATCH /repos/acme/api/git/refs/heads/staging";
 const OPEN: &str = "POST /repos/acme/api/pulls";
 
@@ -37,7 +39,8 @@ impl World {
         let looked = build(&kind, step, json!([])).unwrap().run(context(json!({}))).await;
         assert!(looked.is_ok(), "{looked:?}");
         let request = self.hub.starter.requests().get(before)?.clone();
-        assert_eq!(request.workflow_id, "github-fix-pull-requests");
+        let expected = if self.workflow == CHECK { "github-check-fork-update" } else { "github-fix-pull-requests" };
+        assert_eq!(request.workflow_id, expected);
         let run = self.run_for(request.state["trigger_payload"].clone()).await;
         self.hub.starter.runs.0.lock().unwrap().last_mut().unwrap().status = run.status;
         Some(run)
@@ -196,4 +199,34 @@ async fn checks_that_fail_on_the_fork_too_do_not_stop_its_update() {
     world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
     world.night().await.unwrap();
     assert_eq!(world.moved().await.len(), 1);
+}
+
+/// `update-forks` goes on only when the step `passed` was reached.
+#[tokio::test]
+async fn only_a_reviewers_pass_lets_workflow_files_in() {
+    let use_of = |version: &str| format!("jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{version}\n");
+    let (old, new) = (use_of("v4"), use_of("v5"));
+    let answered = |approved: bool, verdict: &str, status: &str| {
+        let jobs = json!({"guard": with(qa(verdict), json!({"status": status}))});
+        Ok(object(json!({"guard": {"jobs": jobs}, "guard_approved": approved})))
+    };
+    for (answer, passed) in [
+        (answered(true, "pass", "finished"), true),
+        (answered(true, "fail", "finished"), false),
+        (answered(false, "pass", "finished"), false),
+        (answered(true, "pass", "cancelled"), false),
+    ] {
+        let world = World { workflow: CHECK, ..World::forked(true).await };
+        let ci = |content| [("a", FILE, "1"), (".github/workflows/ci.yml", FILE, content)];
+        world.hub.files("last", &ci(&old));
+        world.hub.files("tip", &[("a", FILE, "2"), (".github/workflows/ci.yml", FILE, &old)]);
+        world.hub.files("abc123", &ci(&new));
+        world.visit("guard", move |_| answer);
+        let run = world.night().await.unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(run.step_statuses.get("passed") == Some(&StepStatus::Finished), passed, "{:?}", run.step_statuses);
+        let request = world.hub.starter.requests()[0].user_request.clone();
+        assert!(request.contains("acme/api"), "{request}");
+        assert!(world.hub.writes().await.is_empty());
+    }
 }

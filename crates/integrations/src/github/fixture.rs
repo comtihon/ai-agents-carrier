@@ -210,20 +210,25 @@ impl Hub {
             .on(&format!("PUT {REPO}/pulls/7/update-branch"), 202, json!({}));
         self.compared("tip", "abc123", 1);
         for (commit, files) in [("last", last), ("abc123", head), ("tip", tip)] {
-            let entry = |(path, mode, content): &(&str, &str, &str)| {
-                let sha = blob_id(content);
-                let blob = json!({"encoding": "base64", "content": STANDARD.encode(latin1(content))});
-                self.api.on(&format!("GET {REPO}/git/blobs/{sha}"), 200, blob);
-                json!({"path": path, "mode": mode, "type": if *mode == "160000" { "commit" } else { "blob" }, "sha": sha})
-            };
-            let entries: Vec<Value> = files.iter().map(entry).collect();
-            let tree = format!("{commit}tree");
-            self.api.on(&format!("GET {REPO}/git/trees/{tree}"), 200, json!({"truncated": false, "tree": entries})).on(
-                &format!("GET {REPO}/git/commits/{commit}"),
-                200,
-                json!({"tree": {"sha": tree}}),
-            );
+            self.files(commit, files);
         }
+    }
+
+    /// What `commit` has.
+    pub fn files(&self, commit: &str, files: Files<'_>) {
+        let entry = |(path, mode, content): &(&str, &str, &str)| {
+            let sha = blob_id(content);
+            let blob = json!({"encoding": "base64", "content": STANDARD.encode(latin1(content))});
+            self.api.on(&format!("GET {REPO}/git/blobs/{sha}"), 200, blob);
+            json!({"path": path, "mode": mode, "type": if *mode == "160000" { "commit" } else { "blob" }, "sha": sha})
+        };
+        let entries: Vec<Value> = files.iter().map(entry).collect();
+        let tree = format!("{commit}tree");
+        self.api.on(&format!("GET {REPO}/git/trees/{tree}"), 200, json!({"truncated": false, "tree": entries})).on(
+            &format!("GET {REPO}/git/commits/{commit}"),
+            200,
+            json!({"tree": {"sha": tree}}),
+        );
     }
 
     /// acme/api is a fork of upstream/api, whose `main` is at `abc123`. Both have
@@ -247,7 +252,8 @@ impl Hub {
             .on(&format!("POST {REPO}/git/refs"), 201, json!({}))
             .on(&format!("PATCH {REPO}/git/refs/heads/{SYNC_PATH}"), 200, json!({}))
             .on(&format!("PATCH {REPO}/git/refs/heads/staging"), 200, json!({}))
-            .on(&format!("POST {REPO}/pulls"), 201, fork_update());
+            .on(&format!("POST {REPO}/pulls"), 201, fork_update())
+            .on(&format!("PATCH {REPO}/pulls/7"), 200, json!({}));
         self.compared("abc123", "tip", 3);
         // Before anybody merged anything, the branch has all of upstream.
         self.compared("abc123", "abc123", 0);

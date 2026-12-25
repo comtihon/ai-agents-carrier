@@ -5,9 +5,13 @@ use carrier_core::{json, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use crate::github::events::{EventKind, GitHubEvent};
-use crate::github::fixture::{fork_update, pull, with, Hub, REPO, SECOND};
+use crate::github::fixture::{check, fork_update, pull, with, Hub, REPO, SECOND};
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, fatal};
+
+mod branch;
+mod gate;
+mod pulls;
 
 const TARGET: &str = "PATCH /repos/acme/api/git/refs/heads/staging";
 const OPEN: &str = "POST /repos/acme/api/pulls";
@@ -57,6 +61,20 @@ impl Hub {
     /// Every run started so far ended like this.
     fn ended(&self, status: RunStatus) {
         self.starter.runs.0.lock().unwrap().iter_mut().for_each(|run| run.status = status);
+    }
+
+    /// Upstream's `main` is at `sha` with this in the file `a`.
+    fn upstream(&self, sha: &str, content: &str) {
+        self.files(sha, &[("a", "100644", content)]);
+        self.main(sha);
+    }
+
+    /// Upstream's `main` is at `sha`, of which nobody has anything yet.
+    fn main(&self, sha: &str) {
+        self.api.on("GET /repos/upstream/api/git/ref/heads/main", 200, json!({"object": {"sha": sha}}));
+        self.compared(sha, "tip", 4);
+        self.compared(sha, "abc123", 1);
+        self.compared(sha, sha, 0);
     }
 
     /// The fork has nothing upstream did not have.
@@ -112,27 +130,16 @@ async fn what_was_decided_costs_nothing_until_something_changes() {
     assert_eq!((hub.started().len(), hub.writes().await.len()), (1, writes));
 
     // Upstream goes on: the same pull request gets it, and a new run.
-    hub.api
-        .on("GET /repos/upstream/api/git/ref/heads/main", 200, json!({"object": {"sha": "def456"}}))
-        .on(&format!("POST {REPO}/merges"), 201, json!({"sha": "m"}))
-        .on(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dneeds%2Dhuman"), 200, json!([]));
-    hub.compared("def456", "tip", 4);
-    hub.compared("def456", "abc123", 1);
+    hub.api.on(&format!("POST {REPO}/merges"), 201, json!({"sha": "m"})).on(
+        &format!("DELETE {REPO}/issues/7/labels/carrier%2Dneeds%2Dhuman"),
+        200,
+        json!([]),
+    );
+    hub.upstream("def456", "4");
     waiting(look(&hub, json!({}), None).await);
     let merge = &hub.api.bodies(&format!("POST {REPO}/merges")).await[0];
     assert_eq!((&merge["base"], &merge["head"]), (&json!("carrier/upstream-sync-abc123"), &json!("def456")));
     assert_eq!((hub.started().len(), hub.api.bodies(OPEN).await.len()), (2, 1));
-}
-
-#[tokio::test]
-async fn an_approved_update_waits_for_its_merge() {
-    let hub = Hub::forked().await;
-    hub.update(labelled(&["carrier-approved"]));
-    assert_eq!(pass(&hub, json!({})).await, json!([["acme/api", "ready"]]));
-    assert!(hub.started().is_empty() && hub.writes().await.is_empty());
-    // Somebody pushed to the fork, and it conflicts now.
-    hub.update(with(labelled(&["carrier-approved"]), json!({"mergeable": false})));
-    waiting(look(&hub, json!({}), None).await);
 }
 
 #[tokio::test]
@@ -291,34 +298,6 @@ async fn branches_and_releases_can_be_chosen() {
     assert!(fatal(look(&hub, release, None).await).contains("not find the latest release of upstream/api"));
     let missing = json!({"settings": {"acme/api": {"upstream": "develop"}}});
     assert!(fatal(look(&hub, missing, None).await).contains("upstream/api (develop)"));
-}
-
-#[tokio::test]
-async fn workflow_files_of_upstream_come_with_the_other_app() {
-    let hub = Hub::with_second_app().await;
-    hub.fork();
-    let ci = |content| [("a", "100644", "1\n"), (".github/workflows/ci.yml", "100644", content)];
-    hub.diverged(&ci("1"), &ci("2"), &ci("1"));
-    hub.update(fork_update());
-    hub.api.on(&format!("GET {REPO}/pulls"), 200, json!([])).on(REFS, 403, json!({})).then(REFS, 201, json!({}));
-    waiting(look(&hub, json!({"mode": "auto", "fallback_app": SECOND}), None).await);
-    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43", "ghs_inst42"]);
-
-    // GitHub does not list all files of a large repository: nothing is assumed.
-    let hub = Hub::with_second_app().await;
-    hub.fork();
-    hub.api.on(REFS, 403, json!({"message": "refusing"}));
-    for tree in ["lasttree", "abc123tree", "tiptree"] {
-        hub.api.on(&format!("GET {REPO}/git/trees/{tree}"), 200, json!({"truncated": true, "tree": []}));
-    }
-    assert!(fatal(look(&hub, json!({"fallback_app": SECOND}), None).await).contains("HTTP 403"));
-    assert_eq!(hub.writers().await, ["ghs_inst42"]);
-
-    // Without it nothing is half done.
-    let hub = Hub::forked().await;
-    hub.api.on(REFS, 403, json!({"message": "refusing"}));
-    assert!(fatal(look(&hub, json!({}), None).await).contains("HTTP 403"));
-    assert!(hub.api.bodies(OPEN).await.is_empty() && hub.started().is_empty());
 }
 
 #[tokio::test]

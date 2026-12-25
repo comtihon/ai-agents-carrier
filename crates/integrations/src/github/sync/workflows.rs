@@ -19,7 +19,7 @@ fn brought<'a>(last: &'a Tree, ours: &Tree, theirs: &'a Tree) -> Vec<&'a String>
     paths.filter(|path| is_workflow(path)).filter(changed).collect()
 }
 
-async fn trees(
+pub(super) async fn trees(
     client: &Installation,
     repo: &Repo,
     commits: &Commits,

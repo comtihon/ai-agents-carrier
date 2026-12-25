@@ -97,7 +97,7 @@
     resolves conflicts so that your own changes survive, a reviewer validates
     the result, and only then the branch of the fork changes. When upstream has
     nothing new, no agent starts. No repositories have to be selected for it.
-  workflows: [update-forks, fix-pull-requests]
+  workflows: [update-forks, fix-pull-requests, check-fork-update]
   agents: [github-coder, github-reviewer]
   needs: [app, repositories, permissions, tool_server, forks, fork_merge_workflow, workflows_app]
   options:

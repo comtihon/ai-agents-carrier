@@ -3,11 +3,16 @@
 //! [`batch`] is the step: it takes every fork once and works on a few at a time.
 //! [`update`] looks at one of them. When its upstream has something new, that is
 //! put on a branch of carrier's own in the fork, with a pull request into the
-//! branch that is kept up to date, and the workflow that fixes pull requests
-//! merges, repairs and validates it like any other. Without anything new no
-//! agent starts.
+//! branch that is kept up to date ([`pulls`]), and the workflow that fixes pull
+//! requests merges, repairs and validates it like any other. Changes of files
+//! that Actions run have to pass before anything is pushed ([`gate`]), or a
+//! person lets them through ([`issue`]). Without anything new no agent starts.
 
 mod batch;
+mod gate;
+mod issue;
+mod pulls;
+mod runs;
 mod update;
 
 use std::collections::BTreeMap;
@@ -158,6 +163,7 @@ enum Source {
     LatestRelease,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct Fork {
     repo: Repo,
     parent: Repo,
