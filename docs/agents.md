@@ -17,6 +17,8 @@ MCP (`create_agent`, `update_agent`, …) and the UI.
 | `id` | Unique id. Steps reference it as `agent_id`. |
 | `name` | Display name. |
 | `description` | What the agent is for. Shown in the UI and given to the dynamic-workflow dispatcher, which picks agents for jobs by it. **Not** sent to the agent. |
+| `roles` | What the agent can work as, such as `[reviewer, tester]`. Workflows that ask for a role find it by them. See [Roles](#roles). |
+| `managed_by` | `integration:<name>` on an agent an integration [ships](integration-packs.md#setups), else `null`. Set by the server only. |
 | `default_runtime` | Where the agent runs: `local`, `docker`, `k8s`, `runner` or `pool`. See [Runtimes](#runtimes). Default `local`. |
 | `protocol` | How carrier talks to the agent process: `http-poll` (the pi-cloud-agent HTTP API, the default) or `acp` ([Agent Client Protocol](acp-agents.md) through acp-web-proxy). `runner` and `pool` agents are always `acp`. |
 | `acp_agent` | ACP only: which agent of the proxy's config to launch (`claude`, `codex`, `pi`, …). Empty: the proxy's default agent. |
@@ -30,6 +32,22 @@ MCP (`create_agent`, `update_agent`, …) and the UI.
 | `brain_access` | Shared memory clearance: `none` (default), `read` or `write`. See [gbrain](gbrain.md). |
 | `max_concurrency` | Most runs of this agent's runtime at once, across all workflows and users. `null`: no limit. See [Concurrency limits](#concurrency-limits). |
 | `visibility`, `team_id` | Sharing, like every owned resource. See [Access control](access-control.md#ownership-and-visibility). |
+
+## Roles
+
+A `dynamic` step can ask for a [role](nodes.md#dynamic-roles) instead of naming an agent.
+An agent has the roles in `roles`; one whose id is the name of a role has that role,
+too. When several fit, carrier takes the first by this order:
+
+1. agents people made before shipped ones;
+2. the role the workflow lists first;
+3. agents that declare the role before those that are only called like it;
+4. agents of the workflow's owner before those of nobody;
+5. by id.
+
+A workflow with an owner does not use agents of other people, nor public agents
+without an owner: everybody who may write could change what those do. To use such
+an agent anyway, name it in the workflow, or let the workflow's owner make their own.
 
 ## The built-in default agent
 

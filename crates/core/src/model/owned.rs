@@ -268,6 +268,7 @@ impl Owned for AgentDefinition {
     }
 
     fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        self.managed_by = stored.and_then(|s| s.managed_by.clone());
         if !written_back {
             self.source = stored.and_then(|s| s.source.clone());
         }
