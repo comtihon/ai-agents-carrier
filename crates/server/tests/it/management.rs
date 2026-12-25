@@ -238,8 +238,12 @@ async fn an_administrators_assistant_sets_up_what_an_integration_ships() {
     let list = answer(api, &root, "list_integration_setups", github.clone()).await;
     let shown: Value = serde_json::from_str(text(&list)).unwrap();
     let keys: Vec<&str> = shown["setups"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
-    assert_eq!((keys, &shown["configured"]), (vec!["review", "autofix", "autobump"], &json!(false)));
+    assert_eq!((keys, &shown["configured"]), (vec!["review", "autofix", "autobump", "forks"], &json!(false)));
     let refused = answer(api, &root, "apply_integration_setups", selection).await;
+    assert!(text(&refused).contains("not configured"), "{refused}");
+    // Without targets, which this one does not need.
+    let forks = json!({ "integration": "github", "setups": "forks", "options_json": "{\"forks_mode\": \"auto\"}" });
+    let refused = answer(api, &root, "apply_integration_setups", forks).await;
     assert!(text(&refused).contains("not configured"), "{refused}");
     let skipped = answer(api, &root, "skip_integration_setups", github).await;
     assert!(text(&skipped).contains("no longer suggested"));

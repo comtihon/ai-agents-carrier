@@ -6,6 +6,7 @@
 //! carrier only ever proposes as a pull request ([`proposal`]).
 
 mod files;
+mod forks;
 mod needs;
 mod proposal;
 mod rules;
@@ -19,10 +20,12 @@ use carrier_workflow::packs::{IntegrationScopes, Pack, GLOBAL};
 
 use super::settings::GitHub;
 use crate::mcp::McpServers;
+use needs::places;
 
-const WORKFLOWS: [&str; 2] = [
+const WORKFLOWS: [&str; 3] = [
     include_str!("../../../packs/github/review-pull-requests.yaml"),
     include_str!("../../../packs/github/fix-pull-requests.yaml"),
+    include_str!("../../../packs/github/update-forks.yaml"),
 ];
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),
@@ -82,10 +85,11 @@ impl SetupSupport for GitHubSetups {
 
     async fn propose(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Proposal>> {
         let mut proposals = Vec::new();
-        for target in &scope.targets {
-            let proposal = self.propose_in(target, keys, &scope.options).await;
+        let forks = self.forks_of(keys, scope).await?;
+        for place in places(keys, scope, &forks) {
+            let proposal = self.propose_in(&place, &scope.options).await;
             proposals.push(proposal.unwrap_or_else(|error| Proposal {
-                target: target.clone(),
+                target: place.target.to_owned(),
                 url: None,
                 detail: format!("carrier could not open a pull request: {error}"),
             }));

@@ -5,6 +5,7 @@ use carrier_core::{json, Object, Result, Value};
 use carrier_workflow::packs::setups::{NeedStatus, Proposal, ProposedFile};
 
 use super::files::{Snapshot, WORKFLOWS};
+use super::needs::Place;
 use super::{GitHubSetups, WORKFLOWS_APP};
 use crate::github::api::{Installation, NewPull, Repo};
 use crate::github::apps::Needs;
@@ -12,12 +13,12 @@ use crate::shared::json::text;
 
 /// Branches of proposals begin with this.
 const BRANCH: &str = "carrier/setup-github";
-const TITLE: &str = "ci: let carrier keep dependencies up to date";
+const TITLE: &str = "ci: add the files carrier needs here";
 
 fn body(files: &[ProposedFile]) -> String {
     let list: Vec<String> = files.iter().map(|file| format!("- `{}`", file.path)).collect();
     format!(
-        "Files the carrier setup \"Keep dependencies up to date\" needs in this repository:\n\n{}\n\nThe comments in \
+        "Files the setup you chose in carrier needs in this repository:\n\n{}\n\nThe comments in \
          them say what they do. Please check the values before you merge. Nothing changes until then.",
         list.join("\n")
     )
@@ -34,7 +35,8 @@ impl GitHubSetups {
         Ok(main.open_pulls(repo).await?.into_iter().find(ours))
     }
 
-    pub(super) async fn propose_in(&self, target: &str, keys: &[&str], options: &Object) -> Result<Proposal> {
+    pub(super) async fn propose_in(&self, place: &Place<'_>, options: &Object) -> Result<Proposal> {
+        let target = place.target;
         let said = |url: Option<String>, detail: &str| Proposal { target: target.into(), url, detail: detail.into() };
         let repo = Repo::parse(target)?;
         let main = self.github.client_for("", target).await?;
@@ -45,7 +47,7 @@ impl GitHubSetups {
             Ok(at) => at,
             Err(why) => return Ok(said(None, &why)),
         };
-        let needs = self.plan(&main, &repo, &at, keys, options).await?;
+        let needs = self.plan(&main, &repo, &at, place, options).await?;
         let possible = needs.into_iter().filter(|need| need.status == NeedStatus::Carrier);
         let files: Vec<ProposedFile> = possible.flat_map(|need| need.files).collect();
         if files.is_empty() {

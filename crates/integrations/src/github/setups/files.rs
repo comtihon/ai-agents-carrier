@@ -6,15 +6,52 @@ use std::fmt::Write;
 use carrier_core::{json, Object};
 use carrier_workflow::packs::setups::ProposedFile;
 
+use crate::github::forks::BRANCH;
 use crate::github::sync::Tree;
+
+/// What is merged once carrier approved it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Merging<'a> {
+    /// Pull requests of Dependabot into the default branch.
+    Updates,
+    /// Those that bring this branch of a fork up to date.
+    Fork(&'a str),
+}
+
+impl Merging<'_> {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Updates => MERGE,
+            Self::Fork(_) => FORK_MERGE,
+        }
+    }
+}
 
 pub(super) const DEPENDABOT: &str = ".github/dependabot.yml";
 const DEPENDABOT_NAMES: [&str; 2] = [DEPENDABOT, ".github/dependabot.yaml"];
 pub(super) const WORKFLOWS: &str = ".github/workflows/";
 const MERGE: &str = ".github/workflows/dependabot-merge.yml";
+const FORK_MERGE: &str = ".github/workflows/carrier-fork-merge.yml";
 const APPROVED: &str = ".github/workflows/carrier-approved.yml";
 const MERGE_TEXT: &str = include_str!("../../../packs/github/repository/dependabot-merge.yml");
 const APPROVED_TEXT: &str = include_str!("../../../packs/github/repository/carrier-approved.yml");
+
+const FORK_HEADER: &str = "\
+# Fork update merge: merges what carrier approved
+#
+# carrier keeps this fork up to date with the repository it comes from. It never
+# writes to this branch itself: it opens a pull request, and when everything in
+# it is merged and validated, it adds the label `carrier-approved`. This merges
+# such a pull request when
+# - carrier's own App opened it from a branch of its own in this repository;
+# - carrier's App added the label, last, and after the head commit was made;
+# - no label says that carrier is still at work or that a person is needed;
+# - the latest run of CI_WORKFLOW for exactly this head succeeded.
+#
+# The job has a token that can write and never checks out or runs anything of
+# the pull request. Keep it that way. GitHub switches Actions off in new forks:
+# switch them on under \"Actions\", or merge by hand.
+";
 
 /// File that shows a package manager → Dependabot's name for it. Of several in
 /// one directory for the same kind of package, the first counts.
@@ -50,7 +87,7 @@ pub(super) struct Snapshot {
 
 /// The workflow whose success the merge waits for, or what to ask.
 pub(super) fn ci_workflow(files: &Tree, options: &Object) -> Result<String, String> {
-    let ours = [MERGE, APPROVED];
+    let ours = [MERGE, FORK_MERGE, APPROVED];
     let names: Vec<&str> = files
         .keys()
         .filter(|path| !ours.contains(&path.as_str()))
@@ -77,23 +114,40 @@ pub(super) fn ci_workflow(files: &Tree, options: &Object) -> Result<String, Stri
 }
 
 /// The merge workflow and the one that starts it, without those that are there.
-pub(super) fn merge_files(at: &Snapshot, bot: &str, ci: &str) -> Vec<ProposedFile> {
+pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, ci: &str) -> Vec<ProposedFile> {
+    let (text, base) = match merging {
+        Merging::Updates => (MERGE_TEXT.to_owned(), at.branch.as_str()),
+        Merging::Fork(target) => (fork_merge(bot), target),
+    };
     // JSON strings are YAML strings: no name can break out of its value.
-    let mut text = MERGE_TEXT
+    let mut text = text
         .replace("CARRIER_BOT: acme-carrier[bot]", &format!("CARRIER_BOT: {}", json!(bot)))
         .replace("CI_WORKFLOW: ci.yml", &format!("CI_WORKFLOW: {}", json!(ci)))
-        .replace("BASE: main", &format!("BASE: {}", json!(at.branch)));
+        .replace("BASE: main", &format!("BASE: {}", json!(base)));
     if at.private {
         // Its minutes are paid for.
         text = text.replace(r#"- cron: "*/10 * * * *" # private repository: "17 * * * *""#, r#"- cron: "17 * * * *""#);
     }
-    let files = [(MERGE, text), (APPROVED, APPROVED_TEXT.to_owned())];
+    let files = [(merging.path(), text), (APPROVED, APPROVED_TEXT.to_owned())];
     let missing = files.into_iter().filter(|(path, _)| !at.files.contains_key(*path));
     missing.map(|(path, content)| ProposedFile { path: path.to_owned(), content }).collect()
 }
 
-pub(super) fn has_merge_files(files: &Tree) -> bool {
-    [MERGE, APPROVED].iter().all(|path| files.contains_key(*path))
+/// The merge workflow for the pull requests `bot` opens in a fork: the same
+/// checks, another author and only its own branches.
+fn fork_merge(bot: &str) -> String {
+    let body = MERGE_TEXT.split_once("\nname: ").map_or(MERGE_TEXT, |(_, body)| body);
+    let body = body
+        .replacen("Dependabot merge", "Fork update merge", 1)
+        .replace("AUTHOR: dependabot[bot]", &format!("AUTHOR: {}", json!(bot)))
+        .replace("HEADS: \"\"", &format!("HEADS: {}", json!(BRANCH)))
+        // In a condition of GitHub, where a quote is written twice.
+        .replace("'dependabot[bot]'", &format!("'{}'", bot.replace('\'', "''")));
+    format!("{FORK_HEADER}name: {body}")
+}
+
+pub(super) fn has_merge_files(files: &Tree, merging: Merging<'_>) -> bool {
+    [merging.path(), APPROVED].iter().all(|path| files.contains_key(*path))
 }
 
 /// `dependabot.yml` for the package managers `files` show; `None` when it is

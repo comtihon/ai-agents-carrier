@@ -263,6 +263,20 @@ async fn a_selected_setup_is_ready_to_work() {
     // What was there decides first.
     assert_eq!((rules.as_array().unwrap().len(), &rules[0]["name"]), (3, &json!("new issues")));
 
+    // A setup that runs by the clock takes no repositories, and keeps its options in the workflow.
+    let nightly = json!({ "setups": ["forks"], "options": { "schedule": "0 4 * * *" } });
+    let applied = api.post(SETUPS, nightly).await.expect(200);
+    let outcomes = [&applied["workflows"][0]["outcome"], &applied["workflows"][1]["outcome"]];
+    assert_eq!(outcomes, ["created", "kept"], "{applied}");
+    let workflow = api.get("/api/v1/workflows/github-update-forks").await.expect(200);
+    assert_eq!(workflow["steps"][0]["schedule"], "0 4 * * *");
+    let shown = api.get(SETUPS).await.expect(200);
+    let option = &shown["setups"][3]["options"][0];
+    assert_eq!((&option["type"], &option["value"]), (&json!("schedule"), &json!("0 4 * * *")));
+    assert_eq!(option["default"], "0 0 * * *");
+    let bad = json!({ "setups": ["forks"], "options": { "time_zone": "Mars" } });
+    api.post(SETUPS, bad).await.expect(422);
+
     // Whoever edits the agent cannot take its origin away.
     let edited =
         json!({ "name": "Strict", "default_runtime": "local", "roles": [" Reviewer", "reviewer"], "managed_by": null });

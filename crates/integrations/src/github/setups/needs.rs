@@ -4,7 +4,8 @@ use carrier_core::integrations::McpAuth;
 use carrier_core::{Error, Object, Result};
 use carrier_workflow::packs::setups::{Need, NeedStatus, ProposedFile, Scope};
 
-use super::files::{self, Snapshot};
+use super::files::{self, Merging, Snapshot};
+use super::forks::Forks;
 use super::{GitHubSetups, WORKFLOWS_APP};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
@@ -15,8 +16,41 @@ use crate::shared::json::text;
 
 /// The tool server the shipped agents and workflows use.
 const TOOL_SERVER: &str = "github";
+/// The merge workflow in forks whose branch carrier does not write to.
+const FORK_MERGE: &str = "fork_merge_workflow";
 
-fn need(key: &str, title: &str, status: NeedStatus, detail: impl Into<String>) -> Need {
+/// A repository and the prerequisites that are files in it.
+pub(super) struct Place<'a> {
+    pub target: &'a str,
+    pub keys: Vec<&'a str>,
+    /// Of a fork.
+    merged_into: Option<&'a str>,
+}
+
+/// Where files can be missing: in what was selected, and in the forks. A
+/// repository may be both and still gets one proposal.
+pub(super) fn places<'a>(keys: &[&'a str], scope: &'a Scope, forks: &'a Forks) -> Vec<Place<'a>> {
+    let wanted: Vec<&str> =
+        keys.iter().copied().filter(|key| matches!(*key, "dependabot" | "merge_workflow")).collect();
+    let mut places: Vec<Place<'_>> = Vec::new();
+    if !wanted.is_empty() {
+        let place = |target| Place { target, keys: wanted.clone(), merged_into: None };
+        places.extend(scope.targets.iter().map(|target| place(target.as_str())));
+    }
+    for fork in forks.updated().filter(|_| keys.contains(&FORK_MERGE)) {
+        let Some(branch) = fork.merged_into.as_deref() else { continue };
+        match places.iter_mut().find(|place| place.target == fork.repo) {
+            Some(place) => {
+                place.keys.push(FORK_MERGE);
+                place.merged_into = Some(branch);
+            }
+            None => places.push(Place { target: &fork.repo, keys: vec![FORK_MERGE], merged_into: Some(branch) }),
+        }
+    }
+    places
+}
+
+pub(super) fn need(key: &str, title: &str, status: NeedStatus, detail: impl Into<String>) -> Need {
     Need {
         key: key.to_owned(),
         target: None,
@@ -34,25 +68,37 @@ fn required(need: Need) -> Need {
 }
 
 impl GitHubSetups {
+    /// The forks `scope` chooses, if one of `keys` is about them.
+    pub(super) async fn forks_of(&self, keys: &[&str], scope: &Scope) -> Result<Forks> {
+        if keys.contains(&"forks") || keys.contains(&FORK_MERGE) {
+            self.forks(&scope.options).await
+        } else {
+            Ok(Forks::default())
+        }
+    }
+
     pub(super) async fn look(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Need>> {
         let mut needs = Vec::new();
+        let forks = self.forks_of(keys, scope).await?;
+        // Forks find themselves; the others were selected.
+        let mut targets = scope.targets.clone();
+        targets.extend(forks.updated().map(|fork| fork.repo.clone()).filter(|repo| !scope.targets.contains(repo)));
         for key in keys {
             match *key {
                 "app" => needs.push(self.app().await),
                 "repositories" => needs.push(self.repositories().await?),
-                "permissions" => needs.extend(self.permissions(&scope.targets).await?),
+                "permissions" => needs.extend(self.permissions(&targets).await?),
                 "tool_server" => needs.push(self.tool_server().await),
                 "researcher" => needs.extend(self.researcher(&scope.targets).await?),
-                "workflows_app" => needs.extend(self.workflows_app(&scope.targets).await?),
-                // Both are about the files of each repository; see below.
-                "dependabot" | "merge_workflow" => {}
+                "workflows_app" => needs.extend(self.workflows_app(&targets).await?),
+                "forks" => needs.extend(forks.needs()),
+                // These are about the files of each repository; see below.
+                "dependabot" | "merge_workflow" | FORK_MERGE => {}
                 other => return Err(Error::internal(format!("setups.yaml names the unknown prerequisite '{other}'"))),
             }
         }
-        if keys.iter().any(|key| matches!(*key, "dependabot" | "merge_workflow")) {
-            for target in &scope.targets {
-                needs.extend(self.files(target, keys, &scope.options).await);
-            }
+        for place in places(keys, scope, &forks) {
+            needs.extend(self.files(&place, &scope.options).await);
         }
         Ok(needs)
     }
@@ -219,13 +265,14 @@ impl GitHubSetups {
         })
     }
 
-    /// The prerequisites that are files of `target`.
-    async fn files(&self, target: &str, keys: &[&str], options: &Object) -> Vec<Need> {
+    /// The prerequisites that are files of `place`.
+    async fn files(&self, place: &Place<'_>, options: &Object) -> Vec<Need> {
+        let Place { target, keys, .. } = place;
         let looked = async {
             let repo = Repo::parse(target)?;
             let main = self.github.client_for("", target).await?;
             let plan = match self.snapshot(&main, &repo).await? {
-                Ok(at) => self.plan(&main, &repo, &at, keys, options).await?,
+                Ok(at) => self.plan(&main, &repo, &at, place, options).await?,
                 Err(why) => return Ok((keys.iter().map(|key| unknown(key, &why)).collect(), None)),
             };
             let proposed = self.open_proposal(&main, &repo).await?;
@@ -235,9 +282,8 @@ impl GitHubSetups {
         let (mut needs, proposed) = looked.await.unwrap_or_else(|error| {
             (keys.iter().map(|key| unknown(key, &error.to_string())).collect::<Vec<_>>(), None)
         });
-        needs.retain(|need| matches!(need.key.as_str(), "dependabot" | "merge_workflow"));
         for need in &mut needs {
-            need.target = Some(target.to_owned());
+            need.target = Some((*target).to_owned());
             if let Some(url) = proposed.as_ref().filter(|_| need.status == NeedStatus::Carrier) {
                 need.status = NeedStatus::User;
                 need.detail = "carrier opened a pull request with it: review and merge it.".into();
@@ -247,28 +293,38 @@ impl GitHubSetups {
         needs
     }
 
-    /// The prerequisites `keys` that are files, with the files that are missing.
+    /// The prerequisites of `place`, with the files that are missing.
     pub(super) async fn plan(
         &self,
         main: &Installation,
         repo: &Repo,
         at: &Snapshot,
-        keys: &[&str],
+        place: &Place<'_>,
         options: &Object,
     ) -> Result<Vec<Need>> {
         let mut needs = Vec::new();
-        if keys.contains(&"dependabot") {
-            needs.push(dependabot(at));
-        }
-        if keys.contains(&"merge_workflow") {
-            needs.push(self.merge_workflow(main, repo, at, options).await?);
+        for key in &place.keys {
+            needs.push(match (*key, place.merged_into) {
+                ("dependabot", _) => dependabot(at),
+                (FORK_MERGE, Some(branch)) => {
+                    self.merge_workflow(main, repo, at, (FORK_MERGE, Merging::Fork(branch)), options).await?
+                }
+                (key, _) => self.merge_workflow(main, repo, at, (key, Merging::Updates), options).await?,
+            });
         }
         Ok(needs)
     }
 
-    async fn merge_workflow(&self, main: &Installation, repo: &Repo, at: &Snapshot, options: &Object) -> Result<Need> {
-        let with = |status, detail: String| need("merge_workflow", "Merging approved updates", status, detail);
-        if files::has_merge_files(&at.files) {
+    async fn merge_workflow(
+        &self,
+        main: &Installation,
+        repo: &Repo,
+        at: &Snapshot,
+        (key, merging): (&str, Merging<'_>),
+        options: &Object,
+    ) -> Result<Need> {
+        let with = |status, detail: String| need(key, title_of(key), status, detail);
+        if files::has_merge_files(&at.files, merging) {
             return Ok(with(NeedStatus::Done, "The workflow that merges approved updates is there.".into()));
         }
         let ci = match files::ci_workflow(&at.files, options) {
@@ -278,8 +334,9 @@ impl GitHubSetups {
         let Some(slug) = self.github.status().await.app_slug.filter(|slug| !slug.is_empty()) else {
             return Ok(with(NeedStatus::User, "GitHub does not say what carrier's App is called; try again.".into()));
         };
-        let files = files::merge_files(at, &format!("{slug}[bot]"), &ci);
-        let what = format!("They merge an approved update into {} when {ci} succeeded.", at.branch);
+        let files = files::merge_files(at, merging, &format!("{slug}[bot]"), &ci);
+        let base = if let Merging::Fork(target) = merging { target } else { &at.branch };
+        let what = format!("They merge an approved update into {base} when {ci} succeeded.");
         let need = match self.workflows_writer(main, repo).await? {
             Ok(_) => with(NeedStatus::Carrier, format!("carrier can propose the workflow files. {what}")),
             Err(why) => with(NeedStatus::User, format!("Add these files by hand: {why}. {what}")),
@@ -293,10 +350,10 @@ fn unknown(key: &str, why: &str) -> Need {
 }
 
 fn title_of(key: &str) -> &'static str {
-    if key == "dependabot" {
-        "Dependabot"
-    } else {
-        "Merging approved updates"
+    match key {
+        "dependabot" => "Dependabot",
+        FORK_MERGE => "Merging updates of forks",
+        _ => "Merging approved updates",
     }
 }
 
