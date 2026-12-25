@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use carrier_core::{json, Error, Value};
 use carrier_net::HttpClient;
+use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::Method;
 
 use super::tokens::{AppTokens, Scope};
-use crate::shared::http::{context, exchange, ApiError, ApiResult};
+use crate::shared::http::{context, exchange, ApiError, ApiResult, Reply};
 use crate::shared::json::{cut, items, text};
 
 const API_VERSION: &str = "2022-11-28";
@@ -17,6 +18,9 @@ const API_VERSION: &str = "2022-11-28";
 const BYTES_PER_SECOND: usize = 128 << 10;
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
+/// The least GitHub asks for after a rate limit, and longer than any lasts.
+const SHORT_WAIT: Duration = Duration::from_secs(60);
+const LONG_WAIT: Duration = Duration::from_secs(3700);
 /// Tokens are replaced this long before they expire.
 pub(super) const REFRESH_BEFORE: Duration = Duration::from_secs(300);
 
@@ -94,8 +98,25 @@ impl Rest {
         }
         let message = cut(&text(&reply.json()["message"]), 200);
         let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
-        Err(ApiError::refused(reply.status, format!("GitHub {what} failed: HTTP {}{suffix}", reply.status)))
+        let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
+        Err(match limit(&reply, &message) {
+            Some(wait) => ApiError::limited(wait, why),
+            None => ApiError::refused(reply.status, why),
+        })
     }
+}
+
+/// How long to wait when the answer is about too many requests. GitHub sends
+/// 403 as well for that, with a header or only the text to tell it from a
+/// missing permission.
+fn limit(reply: &Reply, message: &str) -> Option<Duration> {
+    if !matches!(reply.status, 403 | 429) {
+        return None;
+    }
+    let until_reset = |at: i64| Duration::from_secs(u64::try_from(at - Utc::now().timestamp()).unwrap_or_default());
+    let named = reply.retry_after.or(reply.exhausted_until.map(until_reset));
+    let is_told = reply.status == 429 || message.to_lowercase().contains("rate limit");
+    named.or(is_told.then_some(SHORT_WAIT)).map(|wait| wait.clamp(SHORT_WAIT, LONG_WAIT))
 }
 
 /// What carrier asks as the App itself.
@@ -363,4 +384,37 @@ fn without_superseded(runs: Vec<Value>) -> Vec<Value> {
         *latest = id(run).max(*latest);
     }
     runs.into_iter().filter(|run| run["conclusion"] != "cancelled" || id(run) >= newest[&key(run)]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::clients;
+
+    /// GitHub sends 403 for a rate limit and for a missing permission.
+    #[tokio::test]
+    async fn a_rate_limit_is_no_missing_permission() {
+        let reset = (Utc::now().timestamp() + 600).to_string();
+        for (status, headers, message, waits) in [
+            (403, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", Some(500..=600)),
+            (403, vec![("retry-after", "120")], "", Some(120..=120)),
+            (403, vec![], "You have exceeded a secondary rate limit.", Some(60..=60)),
+            (429, vec![], "", Some(60..=60)),
+            (403, vec![("x-ratelimit-remaining", "7"), ("x-ratelimit-reset", reset.as_str())], "No.", None),
+            (404, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", None),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let answer = wiremock::ResponseTemplate::new(status).set_body_json(json!({"message": message}));
+            let answer = headers.iter().fold(answer, |answer, (name, value)| answer.insert_header(*name, *value));
+            wiremock::Mock::given(wiremock::matchers::any()).respond_with(answer).mount(&server).await;
+            let rest = Rest { http: clients().trusted, api_url: server.uri(), timeout: Duration::from_secs(5) };
+            let error = rest.call(Method::GET, "/x", "", "asking", None).await.unwrap_err();
+            let Some(expected) = waits else {
+                assert!(error.is(status) && error.wait.is_none() && !error.error.is_transient(), "{error:?}");
+                continue;
+            };
+            assert!(error.wait.is_some_and(|wait| expected.contains(&wait.as_secs())), "{error:?}");
+            assert!(error.error.is_transient() && !error.is(403), "{error:?}");
+        }
+    }
 }
