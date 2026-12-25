@@ -79,7 +79,7 @@ impl JobTask {
             "type": "langgraph-agent",
             "agent_id": job.agent_id,
             "input_mapping": same(&mut payload.keys().map(String::as_str).filter(|key| *key != ANSWERS)),
-            "output_mapping": same(&mut output_fields(job.category).iter().copied()),
+            "output_mapping": same(&mut output_fields(job)),
             "success_criteria": { "required": required_fields(job.category) },
         });
         if !config.github_repositories.is_empty() {

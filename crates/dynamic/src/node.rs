@@ -23,6 +23,7 @@ use carrier_net::mask::masker;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::casting::Cast;
 use crate::config::DynamicConfig;
 use crate::crew::{Crew, Kept, Room};
 use crate::dag::{lifted_outputs, reset_for_retry, result_of, Dag, Launch, QuotaNews, Scope};
@@ -73,12 +74,12 @@ impl Node for DynamicNode {
             }
         }
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
-        let scope = match self.scope(&ctx, &run).await? {
+        let (mut record, leftover) = self.record(&ctx, &run)?;
+        let scope = match self.scope(&ctx, &run, &mut record.cast).await? {
             Ok(scope) => scope,
             Err(error) => return Ok(failed(Object::new(), error)),
         };
         let room = self.crew.find(&ctx.run_id, &self.step_id).filter(|_| carrier_core::step::is_replay(&ctx));
-        let (record, leftover) = self.record(&ctx, &run)?;
         for child in leftover {
             self.crew.end(&child, "Superseded by a retry of the run").await?;
         }
@@ -129,23 +130,35 @@ impl DynamicNode {
         Ok((record, leftover))
     }
 
-    /// What this execution works with; the inner error fails the step.
-    async fn scope(&self, ctx: &NodeContext, run: &Run) -> Result<Result<Scope, String>> {
+    /// What this execution works with; the inner error fails the step. `cast`
+    /// is who works in this plan; it is filled when the plan is new.
+    async fn scope(&self, ctx: &NodeContext, run: &Run, cast: &mut Cast) -> Result<Result<Scope, String>> {
+        let failed = |problem: String| Ok(Err(format!("dynamic step '{}': {problem}", self.step_id)));
         let mut config = self.config.clone();
+        if let Err(problem) = config.render_repositories(&ctx.state) {
+            return failed(problem);
+        }
+        if cast.is_empty() && config.asks_for_roles() {
+            match config.cast(&self.deps.agents.list().await?, self.owner_id.as_deref()) {
+                Ok(found) => *cast = found,
+                Err(problem) => return failed(problem),
+            }
+        }
+        config.assign(cast);
         if config.wants_default() && self.deps.agents.get(DEFAULT_AGENT_ID).await?.is_some() {
-            let runtime = match &self.deps.owners {
-                Some(owners) => owners.of(self.owner_id.as_deref()).await?,
-                None => RuntimeSelection::Default,
-            };
-            config.offer_default(runtime);
+            config.offer_default(self.owners_runtime().await?);
         }
         let (mut agents, mut keys) = (Vec::new(), BTreeMap::new());
-        for entry in &config.agent_pool {
+        for entry in &mut config.agent_pool {
             let id = &entry.agent_id;
             let Some(agent) = self.deps.agents.get(id).await? else {
-                let step = &self.step_id;
-                return Ok(Err(format!("dynamic step '{step}': agent '{id}' in the pool does not exist")));
+                return failed(format!("agent '{id}' in the pool does not exist"));
             };
+            let unplaced = agent.default_runtime == RuntimeKind::Local && entry.runtime == RuntimeSelection::Default;
+            if agent.managed_by.is_some() && unplaced {
+                // Nobody has said yet where the shipped agent runs.
+                entry.runtime = self.owners_runtime().await?;
+            }
             let agent = entry.usage().apply(agent)?;
             keys.insert(id.clone(), self.account(agent.clone()).await?);
             agents.push(agent);
@@ -163,6 +176,14 @@ impl DynamicNode {
             keys,
             fail_on_quota: self.workflow.fail_on_quota,
         }))
+    }
+
+    /// Where an agent without a runtime of its own runs.
+    async fn owners_runtime(&self) -> Result<RuntimeSelection> {
+        match &self.deps.owners {
+            Some(owners) => owners.of(self.owner_id.as_deref()).await,
+            None => Ok(RuntimeSelection::Default),
+        }
     }
 
     /// Whose quota the agent spends.

@@ -86,6 +86,16 @@ impl Automation {
 #[serde(default)]
 pub struct PoolAgent {
     pub agent_id: String,
+    /// Take an agent that has one of these roles, the best first. `agent_id`
+    /// then names the place for the plan and is the agent to use when nobody
+    /// has the role; without it the place is called like the first role.
+    #[serde(deserialize_with = "names")]
+    pub role: Vec<String>,
+    /// The place may stay empty when nobody has the role.
+    pub optional: bool,
+    /// The agent the author named next to `role`.
+    #[serde(skip)]
+    pub fallback: Option<String>,
     /// Jobs it may do at a time.
     #[serde(deserialize_with = "count")]
     pub max_instances: Option<u32>,
@@ -256,6 +266,11 @@ pub struct JobSpec {
     /// Ids from the step's `datasources`.
     #[serde(default)]
     pub datasources: Vec<String>,
+    /// The agent of the pool that looks up what this job asks for with
+    /// `delegate`, once, without asking the meta-agent. Empty: nobody does,
+    /// and the job is told to go on without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
 }
 
 /// A `dynamic` step's own fields. Unknown ones are ignored.
@@ -278,7 +293,8 @@ pub struct DynamicConfig {
     pub dispatcher_instructions: String,
     pub shared_volume: Option<SharedVolume>,
     pub repo: Option<RepoConfig>,
-    /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to.
+    /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to. May
+    /// be templates, such as `{github_event.repo}`.
     pub github_repositories: Vec<String>,
     /// Narrows the MCP servers of every job; `null` denies a server.
     pub mcp_access: Object,
@@ -330,6 +346,22 @@ fn budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     })
 }
 
+/// One name or a list of them.
+fn names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        One(String),
+        Many(Vec<String>),
+    }
+    let names = match Option::<Names>::deserialize(d)? {
+        None => Vec::new(),
+        Some(Names::One(name)) => vec![name],
+        Some(Names::Many(names)) => names,
+    };
+    Ok(names.into_iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty()).collect())
+}
+
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     number(d).map(Some)
 }
@@ -353,7 +385,8 @@ impl DynamicConfig {
     /// names the step.
     pub fn parse(step: &Step) -> Result<Self, Vec<String>> {
         let named = |problem: String| format!("step '{}': {problem}", step.id);
-        let config: Self = read(step.config.clone()).map_err(|problem| vec![named(problem)])?;
+        let mut config: Self = read(step.config.clone()).map_err(|problem| vec![named(problem)])?;
+        config.name_places();
         let problems = config.problems();
         if problems.is_empty() {
             Ok(config)
@@ -365,6 +398,16 @@ impl DynamicConfig {
     /// [`Self::parse`] with all problems in one error.
     pub fn of(step: &Step) -> Result<Self> {
         Self::parse(step).map_err(|problems| Error::Invalid(problems.join("; ")))
+    }
+
+    fn name_places(&mut self) {
+        for entry in self.agent_pool.iter_mut().filter(|entry| !entry.role.is_empty()) {
+            if entry.agent_id.trim().is_empty() {
+                entry.agent_id.clone_from(&entry.role[0]);
+            } else {
+                entry.fallback = Some(entry.agent_id.clone());
+            }
+        }
     }
 
     fn problems(&self) -> Vec<String> {
@@ -416,6 +459,9 @@ impl DynamicConfig {
             if agent.agent_id.trim().is_empty() {
                 found.push(format!("agent_pool[{at}]: agent_id is missing"));
             }
+            if agent.optional && (agent.role.is_empty() || agent.fallback.is_some()) {
+                found.push(format!("agent_pool[{at}]: optional is for a role without an agent_id"));
+            }
             if let Err(error) = access(&agent.mcp_access) {
                 found.push(format!("agent_pool[{at}]: {error}"));
             }
@@ -434,6 +480,22 @@ impl DynamicConfig {
             found.push("plan is empty: list the jobs, or leave plan out to let the meta-agent plan".into());
         }
         found
+    }
+
+    /// Fill in the templates of `github_repositories`. One that names no
+    /// repository is an error: an empty list means all of them.
+    pub(crate) fn render_repositories(&mut self, state: &Object) -> Result<(), String> {
+        for repository in self.github_repositories.iter_mut().filter(|name| name.contains('{')) {
+            let name = carrier_expr::render(repository, state).trim().to_owned();
+            let part = |part: &str| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            if !name.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo)) {
+                return Err(format!("github_repositories: '{repository}' names no repository (owner/name)"));
+            }
+            *repository = name;
+        }
+        Ok(())
     }
 
     /// Add the built-in agent, unless the author listed it or forbade it;

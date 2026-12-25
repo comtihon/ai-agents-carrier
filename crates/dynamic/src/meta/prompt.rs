@@ -31,8 +31,8 @@ How to orchestrate:
   job an "owns" list (file globs or named parts). A validator of a part depends on that part only.
 - Pick for each job the agent whose description and capabilities fit, and grant it the data sources (from the
   enabled list) it needs, by source id. Do not grant sources a job does not need.
-- A roster entry marked LOWEST PRIORITY is carrier's general-purpose default agent. Give it a job only when no
-  other agent in the roster fits that job; prefer any fitting agent over it.
+- A roster entry marked LOWEST PRIORITY came with carrier or an integration. Give it a job only when no other
+  agent in the roster fits that job; prefer any fitting agent over it.
 - When a validator requests changes or an agent asks something, think about where the problem really is.
   Answer from what is already known when you can. Otherwise rewind to the job that has to change — the coder,
   or further back to a researcher with a precise new question — and everything after it runs again; rearrange
@@ -250,7 +250,7 @@ pub(crate) fn roster(config: &DynamicConfig, agents: &[AgentDefinition]) -> Stri
         let categories: Vec<&str> = entry.categories.iter().map(|c| c.name()).collect();
         let categories = if categories.is_empty() { "any".to_owned() } else { categories.join(", ") };
         let name = if agent.name.is_empty() { &agent.id } else { &agent.name };
-        let priority = if agent.builtin { " | LOWEST PRIORITY: only when no other agent fits" } else { "" };
+        let priority = if agent.is_shipped() { " | LOWEST PRIORITY: only when no other agent fits" } else { "" };
         let described = agent.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
         let line = format!(
             "- agent_id: {} | name: {name} | categories: {categories} | max parallel instances: {}{priority}\n  {} [{}]",
@@ -259,9 +259,9 @@ pub(crate) fn roster(config: &DynamicConfig, agents: &[AgentDefinition]) -> Stri
             described.unwrap_or("(no description)"),
             capabilities(agent)
         );
-        lines.push((agent.builtin, line));
+        lines.push((agent.is_shipped(), line));
     }
     // The fallback comes after every agent the author chose.
-    lines.sort_by_key(|(builtin, _)| *builtin);
+    lines.sort_by_key(|(shipped, _)| *shipped);
     or_else(lines.into_iter().map(|(_, line)| line).collect(), "(empty pool)")
 }

@@ -9,5 +9,6 @@ mod planning;
 mod quota;
 mod restarts;
 mod review;
+mod roles;
 mod support;
 mod wire;
