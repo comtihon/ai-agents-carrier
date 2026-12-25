@@ -2,6 +2,7 @@
 
 mod change;
 mod options;
+mod trigger;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
-use carrier_steps::triggers::{EventTrigger, TRIGGER_PAYLOAD};
+use carrier_steps::triggers::TRIGGER_PAYLOAD;
 use carrier_steps::{EffectKey, Effects};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,85 +22,23 @@ use super::api::{Installation, Repo};
 use super::apps::Needs;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
-use super::pull_guard::{over, pull_state, PullState};
+use super::pull_guard::{pull_state, PullState};
 use super::settings::GitHub;
-use super::{readiness, sync};
+use super::{readiness, reviews, sync};
 use crate::shared::json::{cut, string_list, text};
 use crate::shared::steps::{flag, render, text_field, trigger_key, Recorder};
 use options::Options;
+pub use trigger::GitHubTrigger;
+pub(super) use trigger::TRIGGER_TYPE;
 
-pub(super) const TRIGGER_TYPE: &str = "github_trigger";
+/// Where the trigger puts the event, which the step works on by default.
 const EVENT_KEY: &str = "github_event";
-const TRIGGER: EventTrigger =
-    EventTrigger::payload(TRIGGER_TYPE, "GitHub Trigger", Some("github"), EVENT_KEY, |step| {
-        step.parse::<TriggerConfig>().map(drop)
-    });
 /// Longest wait of one step: it must not hold a run for days.
 const MAX_WAIT: Duration = Duration::from_secs(7200);
 /// GitHub takes 65536 characters.
 const MAX_COMMENT: usize = 65_000;
 /// Shortest time between two looks at a pull request.
 const MIN_POLL: Duration = Duration::from_secs(1);
-
-/// `github_trigger`: publishes the event a routing rule started the run for.
-///
-/// The delivery may be minutes old, so the pull request is read again; if it
-/// was closed or merged meanwhile the run is cancelled before any work.
-pub struct GitHubTrigger {
-    github: Arc<GitHub>,
-}
-
-impl GitHubTrigger {
-    /// The step type.
-    pub fn new(github: Arc<GitHub>) -> Self {
-        Self { github }
-    }
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct TriggerConfig {
-    #[serde(default = "yes")]
-    skip_if_pr_closed: bool,
-}
-
-struct GuardedTrigger {
-    github: Arc<GitHub>,
-    publish: Arc<dyn Node>,
-}
-
-impl StepType for GitHubTrigger {
-    fn info(&self) -> StepTypeInfo {
-        TRIGGER.info()
-    }
-
-    fn traits(&self) -> Traits {
-        TRIGGER.traits()
-    }
-
-    fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
-        let publish = TRIGGER.build(step, ctx)?;
-        if !step.parse::<TriggerConfig>()?.skip_if_pr_closed {
-            return Ok(publish);
-        }
-        Ok(Arc::new(GuardedTrigger { github: Arc::clone(&self.github), publish }))
-    }
-}
-
-#[async_trait]
-impl Node for GuardedTrigger {
-    async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
-        if let Some(event) = ctx.state.get(TRIGGER_PAYLOAD) {
-            if let Some(reason) = over(&self.github, event).await {
-                return Err(NodeError::CancelRun(reason));
-            }
-        }
-        self.publish.run(ctx).await
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +54,8 @@ enum Operation {
     CheckMergeable,
     CheckChange,
     CommitChange,
+    SubmitReview,
+    DismissReviews,
 }
 
 impl Operation {
@@ -130,6 +71,8 @@ impl Operation {
             Self::CheckMergeable => "check_mergeable",
             Self::CheckChange => "check_change",
             Self::CommitChange => "commit_change",
+            Self::SubmitReview => "submit_review",
+            Self::DismissReviews => "dismiss_reviews",
         }
     }
 
@@ -184,6 +127,9 @@ struct GitHubConfig {
     paths: Value,
     #[serde(default)]
     allow: Option<BTreeSet<sync::Kind>>,
+    /// Of `submit_review`.
+    #[serde(default)]
+    verdict: Option<reviews::Verdict>,
 }
 
 /// `github`: one operation on one issue or pull request.
@@ -322,6 +268,24 @@ impl GitHubNode {
             Operation::CheckChange | Operation::CommitChange => {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.change(state, &client, &repo, waiting).await;
+            }
+            Operation::SubmitReview => {
+                let expected = render(self.config.expected_head_sha.as_ref(), state);
+                let text = cut(&render(self.config.text.as_ref(), state), MAX_COMMENT);
+                let verdict = self.config.verdict.unwrap_or(reviews::Verdict::Comment);
+                let review = reviews::Review { verdict, head: &expected, text: &text };
+                let client = self.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
+                let pull = reviews::Pull { client: &client.map_err(Error::Conflict)?, repo: &repo, number };
+                match reviews::submit(&pull, &review, (&self.effects, &EffectKey::of(ctx, "review"))).await? {
+                    reviews::Submitted::Over(reason) => return Ok(Done::Cancel(reason)),
+                    reviews::Submitted::Done(result) => result,
+                }
+            }
+            Operation::DismissReviews => {
+                let config = self.github.require().await?;
+                let client = self.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
+                let pull = reviews::Pull { client: &client.map_err(Error::Conflict)?, repo: &repo, number };
+                reviews::dismiss_outdated(&pull, &config.app_slug).await?
             }
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {

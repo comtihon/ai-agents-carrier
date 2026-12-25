@@ -13,7 +13,11 @@ use crate::shared::json::string_list;
 impl Operation {
     /// Whether it writes, or looks at what another step will write.
     fn takes_app(self) -> bool {
-        !matches!(self, Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable)
+        // Reviews are always the main App's: it must know its own again.
+        !matches!(
+            self,
+            Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable | Self::SubmitReview | Self::DismissReviews
+        )
     }
 
     fn takes_change(self) -> bool {
@@ -48,6 +52,13 @@ impl Options {
         };
         let app = name("app", &config.app, operation.takes_app())?;
         let fallback_app = name("fallback_app", &config.fallback_app, operation == Operation::SyncBranch)?;
+        let reviews = operation == Operation::SubmitReview;
+        if reviews && (config.verdict.is_none() || config.expected_head_sha.is_none()) {
+            return invalid("submit_review needs verdict and expected_head_sha: the commit that was reviewed".into());
+        }
+        if !reviews && config.verdict.is_some() {
+            return invalid(format!("{} takes no verdict", operation.as_str()));
+        }
         let paths = string_list(&config.paths);
         if !operation.takes_change() {
             let given = [&config.change, &config.checked, &config.paths].iter().any(|value| !value.is_null());

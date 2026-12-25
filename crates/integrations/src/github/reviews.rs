@@ -1,0 +1,171 @@
+//! Reviews of pull requests, given for exactly the commit that was reviewed.
+//!
+//! GitHub keeps counting an approval after a push unless the repository
+//! dismisses stale ones, so carrier takes back its own.
+
+use carrier_core::{json, Error, Result, Value};
+use carrier_steps::{EffectKey, Effects};
+use reqwest::Method;
+use serde::Deserialize;
+
+use super::api::{Installation, Repo};
+use super::pull_guard::{state_of, PullState};
+use crate::shared::http::ApiResult;
+use crate::shared::json::{items, text};
+
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 10;
+
+/// What a review says. Fixed when the workflow is stored: which step runs is
+/// for routes to decide, not for a text an agent wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Verdict {
+    Approve,
+    Comment,
+    RequestChanges,
+}
+
+impl Verdict {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::Comment => "COMMENT",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+/// The pull request, and who writes to it.
+pub(super) struct Pull<'a> {
+    pub client: &'a Installation,
+    pub repo: &'a Repo,
+    pub number: u64,
+}
+
+pub(super) struct Review<'a> {
+    pub verdict: Verdict,
+    /// The commit that was reviewed.
+    pub head: &'a str,
+    pub text: &'a str,
+}
+
+pub(super) enum Submitted {
+    Done(Value),
+    /// The pull request was closed or merged.
+    Over(String),
+}
+
+impl Pull<'_> {
+    fn path(&self) -> String {
+        format!("/repos/{}/pulls/{}/reviews", self.repo.as_str(), self.number)
+    }
+
+    async fn post(&self, review: &Review<'_>, verdict: Verdict) -> ApiResult<Value> {
+        let body = json!({"commit_id": review.head, "event": verdict.event(), "body": review.text});
+        self.client.call(Method::POST, &self.path(), "reviewing the pull request", Some(body)).await
+    }
+
+    async fn dismiss(&self, review: u64, why: &str) -> ApiResult<()> {
+        let path = format!("{}/{review}/dismissals", self.path());
+        let body = json!({"message": why, "event": "DISMISS"});
+        self.client.call(Method::PUT, &path, "dismissing a review", Some(body)).await.map(drop)
+    }
+
+    /// Of the pull request as it is now.
+    async fn head(&self) -> Result<Result<String, String>> {
+        let pr = self.client.pull(self.repo, self.number).await?;
+        Ok(match state_of(&pr, self.repo, self.number) {
+            PullState::Over(reason) => Err(reason),
+            PullState::Open(_) => Ok(text(&pr["head"]["sha"])),
+        })
+    }
+}
+
+fn outdated(review: &Review<'_>, head: &str) -> Value {
+    let reason = if review.head.is_empty() {
+        "expected_head_sha is empty, so no commit counts as reviewed".to_owned()
+    } else {
+        format!("the head is {head} now, not {}", review.head)
+    };
+    json!({"status": "outdated", "approved": false, "head_sha": head, "reason": reason})
+}
+
+/// Post `review` if the head still is what was reviewed. An approval that a
+/// push overtook is taken back.
+pub(super) async fn submit(
+    pull: &Pull<'_>,
+    review: &Review<'_>,
+    (effects, key): (&Effects, &EffectKey),
+) -> Result<Submitted> {
+    if review.text.is_empty() {
+        return Err(Error::Invalid("submit_review needs a non-empty text: there is no review to post".into()));
+    }
+    let head = match pull.head().await? {
+        Ok(head) => head,
+        Err(over) => return Ok(Submitted::Over(over)),
+    };
+    let same = |head: &str| !review.head.is_empty() && head.eq_ignore_ascii_case(review.head);
+    if !same(&head) && effects.recall(key).await?.is_none() {
+        return Ok(Submitted::Done(outdated(review, &head)));
+    }
+    let post = async {
+        let (verdict, answer) = match pull.post(review, review.verdict).await {
+            // GitHub lets nobody approve a pull request of their own.
+            Err(refused) if refused.is(422) && review.verdict != Verdict::Comment => {
+                tracing::info!(repo = pull.repo.as_str(), number = pull.number, %refused, "commenting instead");
+                (Verdict::Comment, pull.post(review, Verdict::Comment).await?)
+            }
+            answer => (review.verdict, answer?),
+        };
+        Ok(json!({"id": answer["id"], "approved": verdict == Verdict::Approve}))
+    };
+    let posted = effects.once(key, post).await?;
+    let approved = posted["approved"] == true;
+    if approved {
+        // Somebody may have pushed between the look and the approval.
+        let now = match pull.head().await? {
+            Ok(head) => head,
+            Err(over) => return Ok(Submitted::Over(over)),
+        };
+        if !same(&now) {
+            let id = posted["id"].as_u64();
+            let id = id.ok_or_else(|| Error::Upstream("GitHub's answer names no review".into()))?;
+            pull.dismiss(id, "The branch changed while carrier approved it.").await?;
+            return Ok(Submitted::Done(outdated(review, &now)));
+        }
+    }
+    Ok(Submitted::Done(json!({
+        "status": "posted", "approved": approved, "review_id": posted["id"], "head_sha": review.head, "reason": null,
+    })))
+}
+
+/// Take back approvals of `slug`, carrier's App, for any commit but the head.
+pub(super) async fn dismiss_outdated(pull: &Pull<'_>, slug: &str) -> Result<Value> {
+    if slug.is_empty() {
+        return Err(Error::Conflict("the GitHub App's slug is not known, so carrier cannot find its reviews".into()));
+    }
+    let Ok(head) = pull.head().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
+    let own = format!("{slug}[bot]");
+    let mut dismissed = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
+        let listed = pull.client.get(&path, "listing the reviews").await?;
+        for review in items(&listed) {
+            let ours = text(&review["user"]["login"]).eq_ignore_ascii_case(&own) && review["state"] == "APPROVED";
+            let id = review["id"].as_u64().filter(|_| ours && text(&review["commit_id"]) != head);
+            if let Some(id) = id {
+                pull.dismiss(id, "New commits were pushed after this approval.").await?;
+                dismissed.push(id);
+            }
+        }
+        if items(&listed).len() < PAGE {
+            break;
+        }
+    }
+    Ok(json!({"dismissed": dismissed, "head_sha": head}))
+}
+
+#[cfg(test)]
+#[path = "reviews_tests.rs"]
+mod tests;

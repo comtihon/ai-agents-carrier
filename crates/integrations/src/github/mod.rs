@@ -25,6 +25,7 @@ pub mod policy;
 mod pull_guard;
 mod readiness;
 mod reconcile;
+mod reviews;
 mod router;
 pub mod settings;
 mod setup;
