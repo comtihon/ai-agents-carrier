@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 
 use super::conflict::{self, Limits};
 use super::events::{EventKind, GitHubEvent};
-use super::policy::{Dedupe, Rule};
+use super::policy::{Dedupe, GitHubPolicy, Rule};
 use super::router::{attempt_key, head_key, split_key, trigger_pull, Router};
 use crate::shared::json::text;
 
@@ -43,7 +43,7 @@ impl ReconcileJob {
     }
 
     /// Whether the pull request still is what the failed run worked on.
-    async fn still_wanted(&self, rule: &Rule, head: &str, trigger: &Value) -> Result<bool> {
+    async fn still_wanted(&self, policy: &GitHubPolicy, rule: &Rule, head: &str, trigger: &Value) -> Result<bool> {
         let Some((repo, number, installation)) = trigger_pull(trigger) else { return Ok(false) };
         let client = self.router.github.client_for(&installation, repo.as_str()).await?;
         let pr = client.pull(&repo, number).await?;
@@ -55,10 +55,10 @@ impl ReconcileJob {
         event.set_pull_request(&pr);
         event.branch = event.head_branch.clone();
         let same_head = head_key(repo.as_str(), number, &event.sha) == head;
-        Ok(pr["state"] == "open" && same_head && rule.could_restart(&event))
+        Ok(pr["state"] == "open" && same_head && policy.could_restart(rule, &event))
     }
 
-    async fn restart(&self, rule: &Rule, failed: &Run, max_attempts: u64) -> Result<bool> {
+    async fn restart(&self, policy: &GitHubPolicy, rule: &Rule, failed: &Run, max_attempts: u64) -> Result<bool> {
         let Some(stored_key) = &failed.pr_head_dedup_key else { return Ok(false) };
         let key = stored_key.split(":retry").next().unwrap_or(stored_key);
         let runs = &self.router.runs;
@@ -69,7 +69,7 @@ impl ReconcileJob {
         // The summary has no state.
         let Some(run) = runs.get(&failed.id).await? else { return Ok(false) };
         let Some(trigger) = run.state.get("trigger_payload") else { return Ok(false) };
-        if !self.still_wanted(rule, head, trigger).await? {
+        if !self.still_wanted(policy, rule, head, trigger).await? {
             return Ok(false);
         }
         for attempt in 1..=max_attempts {
@@ -172,7 +172,7 @@ impl MaintenanceJob for ReconcileJob {
             let (failed, _) = self.router.runs.list(&filter).await?;
             for run in failed.iter().filter(|r| r.updated_at <= before && r.pr_head_dedup_key.is_some()) {
                 examined += 1;
-                match self.restart(rule, run, max_attempts).await {
+                match self.restart(&policy, rule, run, max_attempts).await {
                     Ok(true) => started += 1,
                     Ok(false) => {}
                     Err(error) => {

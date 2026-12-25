@@ -23,6 +23,7 @@ pub mod installations;
 pub mod manifest;
 mod merge;
 pub mod policy;
+mod precedence;
 mod pull_guard;
 mod readiness;
 mod reconcile;

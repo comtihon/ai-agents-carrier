@@ -245,6 +245,7 @@ the event's branch; globs), `conclusions`, `authors` (pull request author),
 handed to a person is not picked up again on its next push),
 `skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
 does not say: anybody can open one), `skip_drafts`,
+[`yields_to`](#yields-to),
 `pull_request` (`true`: pull request subjects only, `false`: none),
 `on_pull_requests` (issue events about a pull request; default `false`).
 `authors` is the pull request's author, for `issues` the issue's author and
@@ -283,6 +284,21 @@ The rules of carrier's own workflows (`carrier: …`) are added at the end by
 decide first. They carry an `origin`, by which the setup finds them again after you
 renamed or changed them. Keep it when you store the policy; a rule without it would be
 taken for one of your own and be added again.
+
+### Making room for another rule: `yields_to` {#yields-to}
+
+`yields_to: ["setup:github:autobump"]` keeps a rule away from pull requests the named
+rules are about, wherever these stand in the list and whatever event they wait for. The
+shipped review rule uses it: an update of Dependabot is validated by `fix-pull-requests`
+already, and a review on top would cost its tokens twice.
+
+- A rule is named by its `name` or its `origin`. The `origin` still fits after somebody
+  renamed it.
+- It counts only while it exists and is `enabled`, and only for what its `repos`,
+  `branches`, `authors`, `labels`, `update_types`, `skip_forks` and `skip_drafts` let
+  through. Its `exclude_labels` do not matter: they say how far its workflow is. Whether
+  the workflow itself is switched on is not looked at: switch off the rule.
+- A rule that yields cannot be named by another one.
 
 ### Permanent dedup: `dedupe: pr_head`
 

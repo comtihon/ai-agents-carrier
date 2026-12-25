@@ -135,6 +135,11 @@ pub struct Rule {
     /// what the workflow approved can no longer be merged.
     #[serde(default, deserialize_with = "clean", skip_serializing_if = "Vec::is_empty")]
     pub restart_ignores_labels: Vec<String>,
+    /// Rules, by name or origin, this one makes room for: it leaves alone the
+    /// pull requests they are about, as long as they are there and switched on
+    /// (see [`super::precedence`]).
+    #[serde(default, deserialize_with = "clean", skip_serializing_if = "Vec::is_empty")]
+    pub yields_to: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -142,7 +147,7 @@ fn is_off(option: &bool) -> bool {
     !option
 }
 
-fn contains(list: &[String], value: &str) -> bool {
+pub(super) fn contains(list: &[String], value: &str) -> bool {
     list.iter().any(|item| item.to_lowercase() == value.to_lowercase())
 }
 
@@ -273,6 +278,7 @@ impl GitHubPolicy {
             serde_json::from_value(value).map_err(|e| Error::Invalid(format!("invalid GitHub policy: {e}")))?;
         policy.rules.iter_mut().try_for_each(Rule::normalize)?;
         policy.auto_merge.validate()?;
+        policy.check_yielding()?;
         let mut names = BTreeSet::new();
         if let Some(twice) = policy.rules.iter().find(|r| !names.insert(r.name.as_str())) {
             return Err(Error::Invalid(format!("rule names must be unique: '{}'", twice.name)));
@@ -288,7 +294,7 @@ impl GitHubPolicy {
 
     /// Every rule that matches, in policy order.
     pub fn matching<'a>(&'a self, event: &'a GitHubEvent) -> impl Iterator<Item = &'a Rule> {
-        self.rules.iter().filter(|rule| rule.matches(event))
+        self.rules.iter().filter(|rule| rule.matches(event) && !self.yields(rule, event))
     }
 
     /// Whether a rule looks at pull request details a check event does not
@@ -300,6 +306,7 @@ impl GitHubPolicy {
                     || r.skip_forks
                     || r.skip_drafts
                     || r.on_conflict
+                    || !r.yields_to.is_empty()
                     || !(r.authors.is_empty()
                         && r.labels.is_empty()
                         && r.exclude_labels.is_empty()

@@ -450,7 +450,10 @@ repository do not use one that reads confidential tickets.
 **Doing it again** only adds what is missing, such as another repository. What
 you changed stays as it is, and a workflow you switched off stays off.
 
-**What is reviewed.** Forks and drafts are left out. carrier approves only the
+**What is reviewed.** Forks and drafts are left out. So are Dependabot's pull requests
+in repositories with *Keep dependencies up to date*, which validates them itself. When
+you switch off or delete its rule `carrier: dependency updates`, they are reviewed
+again ([`yields_to`](github.md#yields-to)). carrier approves only the
 commit that was reviewed, when its checks are green and it can be merged; a push
 takes the approval back. Also turn on *Dismiss stale pull request approvals* in the
 branch's ruleset, so that this does not depend on carrier. carrier's approval

@@ -78,7 +78,12 @@ pub(super) async fn was_started(router: &Router, rule: &Rule, head: &str) -> Res
 }
 
 /// Start the workflow again if GitHub says that the pull request conflicts.
-async fn restart_one(router: &Router, rule: &Rule, earlier: &Run, pull: &Pull, restarts: u64) -> Result<bool> {
+async fn restart_one(
+    router: &Router,
+    policy: &GitHubPolicy,
+    (rule, earlier, pull): (&Rule, &Run, &Pull),
+    restarts: u64,
+) -> Result<bool> {
     let Pull { client, repo, event, .. } = pull;
     let Some(number) = event.pr_number else { return Ok(false) };
     let pr = client.pull(repo, number).await?;
@@ -86,7 +91,7 @@ async fn restart_one(router: &Router, rule: &Rule, earlier: &Run, pull: &Pull, r
     let mut event = as_event_of(rule, event);
     event.set_pull_request(&pr);
     event.branch = event.head_branch.clone();
-    if event.pr_state != "open" || !event.pr_conflicts || event.sha.is_empty() || !rule.could_restart(&event) {
+    if event.pr_state != "open" || !event.pr_conflicts || event.sha.is_empty() || !policy.could_restart(rule, &event) {
         return Ok(false);
     }
     // The summary has no state.
@@ -150,7 +155,7 @@ pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Lim
             let name = head_key(pull.repo.as_str(), pull.event.pr_number.unwrap_or_default(), "").to_lowercase();
             let Some(run) = runs.get(name.trim_end_matches(':')) else { continue };
             let supposed = GitHubEvent { pr_conflicts: true, ..as_event_of(rule, &pull.event) };
-            if rule.could_restart(&supposed) {
+            if policy.could_restart(rule, &supposed) {
                 candidates.push((*rule, run, pull));
             }
         }
@@ -166,7 +171,7 @@ pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Lim
     let budget = usize::try_from(limits.checks).unwrap_or(usize::MAX).min(total);
     for (rule, run, pull) in candidates.into_iter().take(budget) {
         counts.checked += 1;
-        match restart_one(router, rule, run, pull, limits.restarts).await {
+        match restart_one(router, policy, (rule, run, pull), limits.restarts).await {
             Ok(started) => counts.started += u64::from(started),
             Err(error) => {
                 counts.errors += 1;
