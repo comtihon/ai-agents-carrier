@@ -84,6 +84,7 @@ impl JobTask {
         });
         if !config.github_repositories.is_empty() {
             step["github_repositories"] = json!(config.github_repositories);
+            step["github_fallback_app"] = json!(config.github_fallback_app);
         }
         if let Some(agent) = config.agent(&job.agent_id) {
             step["runtime"] = json!(agent.runtime);

@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::outcome::{Criteria, OutputPolicy};
 use crate::runtimes::Volume;
-use crate::setup::access::{parse_access, AccessMap};
+use crate::setup::access::{check_fallback_app, parse_access, AccessMap};
 use crate::setup::{Compression, EnvVar};
 use crate::usage::AgentUse;
 
@@ -31,6 +31,9 @@ pub struct AgentConfig {
     pub env_vars: Vec<EnvVar>,
     #[serde(deserialize_with = "or_default")]
     pub github_repositories: Vec<String>,
+    /// GitHub App that commits merges which bring workflow files along.
+    #[serde(deserialize_with = "text")]
+    pub github_fallback_app: Option<String>,
     pub mcp_access: Option<Value>,
     #[serde(deserialize_with = "keyword")]
     pub compression_level: Option<Compression>,
@@ -93,6 +96,8 @@ impl AgentConfig {
             spec.validate().map_err(|e| invalid(format!("on_start_publish: {e}")))?;
         }
         config.access().map_err(|e| invalid(e.to_string()))?;
+        check_fallback_app(config.github_fallback_app.as_deref(), &config.github_repositories)
+            .map_err(|e| invalid(e.to_string()))?;
         config.policy(&step.id, None).map_err(|e| invalid(e.to_string()))?;
         Ok(config)
     }
@@ -190,6 +195,11 @@ mod tests {
             (json!({"agent_id": "a", "runtime": {"kind": "moon"}}), "moon"),
             (json!({"agent_id": "a", "mcp_access": ["jira"]}), "mcp_access must be a mapping"),
             (json!({"agent_id": "a", "mcp_access": {"jira": {"tools": "x"}}}), "mcp_access.jira"),
+            (json!({"agent_id": "a", "github_fallback_app": "workflows"}), "needs github_repositories"),
+            (
+                json!({"agent_id": "a", "github_fallback_app": "{app}", "github_repositories": ["o/r"]}),
+                "github_fallback_app: '{app}'",
+            ),
             (json!({"agent_id": "a", "success_criteria": {"must": 1}}), "success_criteria"),
             (json!({"agent_id": "a", "on_start_publish": {"topic": ""}}), "on_start_publish: 'topic' is required"),
         ] {

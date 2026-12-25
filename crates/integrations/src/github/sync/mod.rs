@@ -14,6 +14,7 @@ mod lock;
 mod manifest;
 mod npm_lock;
 mod resolve;
+mod sides;
 mod text;
 mod toml;
 mod tree;
@@ -30,6 +31,7 @@ use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
+use sides::Sides;
 use tree::{Commits, Conflict, Merge, Resolutions};
 
 pub(crate) use access::AgentAccess;
@@ -159,7 +161,7 @@ pub(super) struct Writers<'a> {
     /// Writes instead of the main App.
     pub app: Option<&'a str>,
     /// Writes when that is refused because of workflow files, which the base
-    /// branch has already.
+    /// branch or the pull request has already.
     pub fallback: Option<&'a str>,
 }
 
@@ -216,12 +218,6 @@ pub(super) async fn workflows_outdated(
     Ok(Some(change::workflows_differ(&last, &head) && change::workflows_differ(&last, &base)))
 }
 
-/// Whether the base branch changed workflow files since the last common commit.
-async fn brings_workflows(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<bool> {
-    let trees = tokio::try_join!(client.tree(repo, &commits.base), client.tree(repo, &commits.theirs))?;
-    Ok(matches!(trees, (Some((_, last)), Some((_, base))) if change::workflows_differ(&last, &base)))
-}
-
 /// One look at the pull request, and the next thing to do about it.
 pub(super) async fn look(
     client: &Installation,
@@ -276,7 +272,12 @@ pub(super) async fn look(
         },
     };
     if let (Err(error), Some(_)) = (&tried, writers.fallback) {
-        if may_lack_workflows(error) && brings_workflows(client, repo, &commits).await? {
+        // In a merge of its own carrier also names the pull request's workflow files.
+        let because_of_workflows = |sides: Sides| match &update {
+            Update::Theirs => sides.brings_workflows(),
+            Update::Ours(_) => sides.touches_workflows(),
+        };
+        if may_lack_workflows(error) && Sides::of(client, repo, &commits).await?.is_some_and(because_of_workflows) {
             tried = match writers.github.writer(writers.fallback, client, repo, &Needs::WORKFLOWS).await? {
                 Ok(writer) => update.write(&writer, repo, &branches, &commits).await,
                 Err(why) => {

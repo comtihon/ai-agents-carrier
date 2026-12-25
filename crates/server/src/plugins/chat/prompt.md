@@ -117,7 +117,7 @@ MCP tools once saved, so you can call one immediately to verify it works.
   `agent_pool` (list of {agent_id, max_instances, categories}), `jobs`
   (min/max per category: planning, execution, validation, integration),
   `automation` (ask | plan | auto | bypass), optional `limits`, `repo`,
-  `shared_volume`, `github_repositories`, `dispatcher_instructions`, `output_key`. Agents are picked
+  `shared_volume`, `github_repositories`, `github_fallback_app`, `dispatcher_instructions`, `output_key`. Agents are picked
   by their description and addons, so describe agents well. A workflow made
   of a single dynamic step (optionally after a trigger) is a "dynamic workflow".
 

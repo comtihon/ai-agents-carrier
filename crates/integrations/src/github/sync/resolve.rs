@@ -11,9 +11,11 @@ use carrier_core::{json, Error, Object, Result, Value};
 use serde::Deserialize;
 
 use super::change::is_workflow;
-use super::tree::{self, Commits, Merge, Resolution, Resolutions};
-use super::{brings_workflows, explain, is_forbidden, no_permission, write, AgentAccess, PROPOSE};
+use super::tree::{self, Commits, Merge, Merged, Resolution, Resolutions};
+use super::{explain, is_forbidden, no_permission, write, AgentAccess, Branches, Sides, PROPOSE};
 use crate::github::api::{Installation, Repo};
+use crate::github::apps::{Needs, MAIN};
+use crate::shared::http::ApiError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,9 +45,11 @@ static DESCRIPTION: LazyLock<Value> = LazyLock::new(|| {
         "name": ResolveTool::NAME,
         "description": "Merge the base branch into a pull request's branch as a real merge commit. Call it without \
             files first: it changes nothing and returns head_sha, base_sha, merge_base_sha and the files in conflict \
-            (manifests and lock files that can be merged safely are not among them). Read each file at those commits, \
+            (manifests and lock files that can be merged safely are not among them, nor are workflow files that only \
+            the base branch changed: carrier brings those along). Read each file at those commits, \
             then call it again with the same head_sha and base_sha and the complete new content of every file in \
-            conflict. Use this instead of pushing the resolved files, which leaves the conflict in place.",
+            conflict. Use this instead of pushing the resolved files, which leaves the conflict in place. Files in \
+            .github/workflows are refused.",
         "inputSchema": {
             "type": "object",
             "required": ["owner", "repo", "pullNumber"],
@@ -75,6 +79,13 @@ static DESCRIPTION: LazyLock<Value> = LazyLock::new(|| {
     })
 });
 
+/// Commits a merge that has workflow files, which the agent may not push.
+struct Stronger<'a> {
+    app: &'a str,
+    writer: Installation,
+    sides: Sides,
+}
+
 /// The tool for agents with this access.
 pub(crate) struct ResolveTool<'a>(pub AgentAccess<'a>);
 
@@ -101,6 +112,9 @@ impl ResolveTool<'_> {
                 (None, true) => Resolution::Delete,
                 _ => return Err(Error::Invalid(format!("{}: give either content or delete: true", file.path))),
             };
+            if is_workflow(&file.path) && !self.0.can_change_workflows() {
+                return Err(Error::Forbidden(format!("{}: {PROPOSE}", file.path)));
+            }
             resolutions.insert(file.path, resolution);
         }
 
@@ -122,11 +136,12 @@ impl ResolveTool<'_> {
         }
         let commits = Commits { base: compared.merge_base, ours: branches.head_sha.clone(), theirs: base_sha };
         // GitHub would refuse the merge at the end, after all the work.
-        if !self.0.can_change_workflows() && brings_workflows(&client, &repo, &commits).await? {
-            return Err(self.refuse_workflows(&client, &repo, &commits).await?);
-        }
+        let stronger = self.stronger(&client, &repo, &commits, &tip).await?;
         let merged = match tree::merge(&client, &repo, &commits, &resolutions).await? {
             Merge::Clean(merged) => merged,
+            Merge::Conflicts(found) if stronger.is_some() && found.iter().any(|c| is_workflow(&c.path)) => {
+                return Err(self.refuse_workflows(&client, &repo, &commits, None).await?);
+            }
             Merge::Conflicts(conflicts) => {
                 return Ok(json!({
                     "status": "conflict", "head_sha": commits.ours, "base_sha": commits.theirs,
@@ -141,6 +156,10 @@ impl ResolveTool<'_> {
                 "reason": "nothing needs a decision: call the tool again with head_sha and base_sha to commit the merge",
             }));
         }
+        if let Some(stronger) = stronger {
+            let commit = stronger.write(&client, &repo, &branches, &commits, &merged).await?;
+            return Ok(json!({"status": "merged", "head_sha": commit, "app": stronger.app}));
+        }
         match write(&client, &repo, &branches, &commits, &merged, &branches.message()).await {
             Ok(commit) => Ok(json!({"status": "merged", "head_sha": commit})),
             Err(error) if is_forbidden(&error) => Err(Error::Forbidden(no_permission(&error))),
@@ -148,24 +167,125 @@ impl ResolveTool<'_> {
         }
     }
 
-    /// What the agent can do instead, by what is in conflict.
-    async fn refuse_workflows(&self, client: &Installation, repo: &Repo, commits: &Commits) -> Result<Error> {
+    /// Who commits the merge if the agent's token is not enough for the
+    /// workflow files in it. An error when that takes a person.
+    async fn stronger(
+        &self,
+        client: &Installation,
+        repo: &Repo,
+        commits: &Commits,
+        tip: &str,
+    ) -> Result<Option<Stronger<'_>>> {
+        if self.0.can_change_workflows() {
+            return Ok(None);
+        }
+        let Some(sides) = Sides::of(client, repo, commits).await?.filter(Sides::touches_workflows) else {
+            return Ok(None);
+        };
+        let Some(app) = self.0.fallback_app else {
+            if sides.brings_workflows() {
+                return Err(self.refuse_workflows(client, repo, commits, None).await?);
+            }
+            return Ok(None);
+        };
+        // The agent names the commit: it must not bring back an old workflow.
+        if commits.theirs != tip {
+            let now = client.tree(repo, tip).await?;
+            if !now.is_some_and(|(_, now)| sides.has_workflows_of(&now)) {
+                let why = "the base branch changed workflow files after base_sha: call the tool without files again";
+                return Err(Error::Conflict(why.into()));
+            }
+        }
+        let named = Some(app).filter(|app| *app != MAIN);
+        match self.0.github.writer(named, client, repo, &Needs::WORKFLOWS).await? {
+            Ok(writer) => Ok(Some(Stronger { app, writer, sides })),
+            Err(why) if sides.brings_workflows() => {
+                Err(self.refuse_workflows(client, repo, commits, Some(&why)).await?)
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// What the agent can do instead, by what is in conflict. `why` is what
+    /// keeps the App for it from being used.
+    async fn refuse_workflows(
+        &self,
+        client: &Installation,
+        repo: &Repo,
+        commits: &Commits,
+        why: Option<&str>,
+    ) -> Result<Error> {
         let found = match tree::merge(client, repo, commits, &Resolutions::new()).await? {
             Merge::Conflicts(found) => found,
             Merge::Clean(_) => Vec::new(),
         };
         let (workflows, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|c| is_workflow(&c.path));
         let changed = "the base branch changed files in .github/workflows, which this merge would bring along";
-        Ok(Error::Forbidden(if !others.is_empty() {
+        let forbidden = format!("agents may not push those{}", why.map(|why| format!(" ({why})")).unwrap_or_default());
+        Ok(Error::Forbidden(if !others.is_empty() && !workflows.is_empty() {
             format!(
-                "{changed}, and agents may not push those. A person has to merge the base branch: {}",
+                "workflow files and others are in conflict, which cannot be resolved one after the other. A person has \
+                 to merge the base branch: {}; {}",
+                explain(&workflows),
                 explain(&others)
             )
+        } else if !others.is_empty() {
+            format!("{changed}, and {forbidden}. A person has to merge the base branch: {}", explain(&others))
         } else if workflows.is_empty() {
-            format!("{changed}, and agents may not push those. Nothing is in conflict: leave the merge to carrier")
+            format!("{changed}, and {forbidden}. Nothing is in conflict: leave the merge to carrier")
         } else {
             format!("{}. {changed}: {PROPOSE}", explain(&workflows))
         }))
+    }
+}
+
+impl Stronger<'_> {
+    /// Commit the merge, after a look at the files it really has.
+    async fn write(
+        &self,
+        client: &Installation,
+        repo: &Repo,
+        branches: &Branches,
+        commits: &Commits,
+        merged: &Merged,
+    ) -> Result<String> {
+        let refused = |error: ApiError| match error.status {
+            Some(409 | 422) => {
+                Error::Conflict(format!("{error}. If the branch moved, call the tool without files again"))
+            }
+            _ if is_forbidden(&error) => Error::Forbidden(no_permission(&error)),
+            _ => error.into(),
+        };
+        let tree = merged.create(&self.writer, repo).await.map_err(refused)?;
+        let files = client.files_of(repo, &tree).await?;
+        let checked = files.map_or_else(|| Err("GitHub does not list all its files".into()), |f| self.sides.check(&f));
+        if let Err(why) = checked {
+            tracing::warn!(
+                repo = repo.as_str(),
+                branch = branches.head,
+                app = self.app,
+                tree,
+                why,
+                "merge not committed"
+            );
+            return Err(Error::Forbidden(format!("nothing was committed, a person has to look at the merge: {why}")));
+        }
+        let parents = [commits.ours.as_str(), &commits.theirs];
+        let commit = self.writer.create_commit(repo, &branches.message(), &tree, &parents).await.map_err(refused)?;
+        // GitHub would also accept the commit for a branch that was set back.
+        let now = client.branch_sha(repo, &branches.head).await?;
+        if now != commits.ours {
+            return Err(Error::Conflict(format!("the branch is at {now} now: call the tool without files again")));
+        }
+        self.writer.move_branch(repo, &branches.head, &commit).await.map_err(refused)?;
+        tracing::info!(
+            repo = repo.as_str(),
+            branch = branches.head,
+            app = self.app,
+            commit,
+            "GitHub: merged the base branch for an agent"
+        );
+        Ok(commit)
     }
 }
 

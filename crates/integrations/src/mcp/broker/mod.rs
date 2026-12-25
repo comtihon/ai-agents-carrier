@@ -129,6 +129,14 @@ impl<'a> Audit<'a> {
         Self { kind, target, started: Instant::now() }
     }
 
+    /// The line of a write that carrier made as the GitHub App `app` instead
+    /// of with the agent's token.
+    fn record_as(&self, app: &str, sender: &Admitted, item: &str, outcome: &str) -> Value {
+        let mut record = self.record(Some(sender), item, outcome, None);
+        record["app"] = json!(app);
+        record
+    }
+
     fn log(&self, sender: Option<&Admitted>, item: &str, outcome: &str, status: Option<u16>) {
         tracing::info!("broker_audit {}", self.record(sender, item, outcome, status));
     }
