@@ -100,6 +100,26 @@ pub(super) fn attempt_key(key: &str, attempt: u64) -> String {
     }
 }
 
+const CONFLICT: &str = ":conflict-";
+
+/// Names the work on a conflict of the head `head` names with the commit `base`
+/// of its base branch.
+pub(super) fn conflict_key(head: &str, base: &str) -> String {
+    format!("{head}{CONFLICT}{base}")
+}
+
+pub(super) fn is_conflict_key(key: &str) -> bool {
+    key.contains(CONFLICT)
+}
+
+/// The pull request (`{repo}:{pr}`) and the head a run's key names, whatever
+/// the run was started for.
+pub(super) fn split_key(key: &str) -> Option<(&str, &str)> {
+    let mut colons = key.match_indices(':').map(|(at, _)| at).skip(1);
+    let pull = colons.next()?;
+    Some((&key[..pull], &key[..colons.next().unwrap_or(key.len())]))
+}
+
 /// How often a head whose runs are all cancelled is tried again.
 const AFTER_CANCEL: u64 = 3;
 
@@ -273,7 +293,7 @@ impl Router {
     /// head is dealt with. Only cancelled runs leave it open: they ended before
     /// the work was done and nobody else repeats them. A completed run has
     /// decided, and `github.reconcile` repeats failed ones.
-    async fn free_key(&self, workflow_id: &str, key: &str) -> Result<Option<String>> {
+    pub(super) async fn free_key(&self, workflow_id: &str, key: &str) -> Result<Option<String>> {
         for attempt in 0..=AFTER_CANCEL {
             let key = attempt_key(key, attempt);
             match self.runs.find_by_dedup_key(workflow_id, &key).await? {

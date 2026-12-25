@@ -27,7 +27,10 @@
 #       events: [check_run], pull_request: true, authors: ["dependabot[bot]"],
 #       exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved],
 #       action: workflow, workflow_id: dependabot-fix, dedupe: pr_head,
-#       wait_for_all_checks: true
+#       wait_for_all_checks: true,
+#       restart_on_conflict: true, restart_ignores_labels: [carrier-approved]
+#     The last line is for an approved pull request that gets a conflict because
+#     another one was merged first: it is worked on and approved again.
 #   - Agent `coder` with the GitHub MCP server and contents: write. For
 #     conflicts it needs the server's tool `merge_base_branch`, for lock files
 #     `upload_files`.
@@ -47,6 +50,10 @@ use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
   - {id: check_open, type: github, operation: check_pr_open}
+  # An approval of an earlier run is void from here on, and must be gone for
+  # GitHub to report the new one: a label that is already there causes no event.
+  # First, so that a run that ends in between leaves nothing that looks approved.
+  - {id: unapprove, type: github, operation: remove_labels, labels: [carrier-approved]}
   - {id: claim, type: github, operation: add_labels, labels: [carrier-fixing]}
 
   # Before any agent: no tokens for a branch that is out of date.

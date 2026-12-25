@@ -299,11 +299,12 @@ index. What becomes of the run decides about the head:
 | Run for this head | Next event or sweep |
 |---|---|
 | unfinished | nothing; also for another head of the same pull request |
-| completed or rejected | nothing: the head is dealt with |
+| completed or rejected | nothing: the head is dealt with, unless it gets a conflict and the rule has [`restart_on_conflict`](#restart-on-conflict) |
 | failed | nothing; `github.reconcile` tries again (below) |
 | cancelled | a new run, at most 3 times per head |
 
-A further run for a head has the key with `:retry1`, `:retry2`, … behind it.
+A further run for a head has the key with `:retry1`, `:retry2`, … behind it, one
+for a conflict `:conflict-<commit of the base branch>`.
 Cancelled runs do not block because they ended before the work was done and
 nothing else repeats them. To keep carrier from a pull request, give it a label
 the rule has in `exclude_labels` instead of cancelling its runs.
@@ -392,6 +393,50 @@ that head and the rule still matches it, at most `max_attempts` (2) times per
 head and not before `min_age_minutes` (10). It stops when a later attempt for
 the head runs or got through.
 
+### Conflicts after a completed run: `restart_on_conflict` {#restart-on-conflict}
+
+A workflow approves five pull requests, four are merged, and the fifth thereby
+gets a conflict. GitHub sends no event for that, runs no checks on it, and its
+head is dealt with. With this in a `dedupe: pr_head` rule, `github.reconcile`
+starts the workflow again:
+
+```yaml
+  exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+  restart_on_conflict: true                    # default false
+  restart_ignores_labels: [carrier-approved]   # must be in exclude_labels
+```
+
+`restart_ignores_labels` are the labels of `exclude_labels` that do not count for
+a pull request with a conflict. Name the label that says "done", never the ones
+that say "at work" or "needs a person". All other filters of the rule count as
+they are now. A run starts only when
+
+- the pull request is open and GitHub reports `mergeable: false` (`null` means
+  that GitHub does not know yet; the next pass looks again);
+- the last run this rule started for the pull request completed at least
+  `min_age_minutes` ago. It need not have been for this head: a workflow that
+  pushes leaves another one behind;
+- no run of the workflow works on the pull request;
+- there was no run for this head and this commit of the base branch, and fewer
+  than `max_conflict_restarts` for this head.
+
+It does not wait for checks, which GitHub does not run on a conflict. If the run
+fails or is cancelled, it is repeated as in the table above.
+
+| Parameter of `github.reconcile` | Default | Meaning |
+|---|---|---|
+| `max_conflict_restarts` | `2` | Per head commit, however often the base branch moves. |
+| `max_conflict_checks` | `20` | Pull requests read per pass; the next pass goes on with the others. |
+
+Each pass also lists the open pull requests of the repositories the latest 100
+runs of the workflow were about.
+
+**The workflow has to remove its old approval before it works.** Otherwise the
+label stands on commits nobody validated, and adding it again causes no `labeled`
+event. `unapprove` in
+[`dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
+does that.
+
 ### Stale claims
 
 A workflow that claims a pull request with a label (`carrier-fixing`), which
@@ -415,7 +460,7 @@ pick the pull request up again. The system workflow `github-release-claims`
 
 Then the rules above apply: the sweeper starts a run if the last one was
 cancelled or is gone, `github.reconcile` if it failed. A head with a completed
-run stays as it is.
+run stays as it is, but for [conflicts](#restart-on-conflict).
 
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported

@@ -49,14 +49,20 @@ fn has_label(event: &GitHubEvent, label: &str) -> bool {
     event.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
 }
 
-/// Whether `rule` would start its workflow for the pull request if it did not
-/// carry `label`. The claim outlived the event, so the rule's own kind of event
-/// is assumed.
-fn covers(rule: &Rule, event: &GitHubEvent, label: &str) -> bool {
+/// A listed pull request as the kind of event `rule` is about, for work that
+/// outlived the event.
+pub(super) fn as_event_of(rule: &Rule, event: &GitHubEvent) -> GitHubEvent {
     let mut event = event.clone();
-    event.labels.retain(|l| !l.eq_ignore_ascii_case(label));
     event.event = rule.events.first().copied().unwrap_or(event.event);
     event.action = rule.actions.first().cloned().unwrap_or(event.action);
+    event
+}
+
+/// Whether `rule` would start its workflow for the pull request if it did not
+/// carry `label`.
+fn covers(rule: &Rule, event: &GitHubEvent, label: &str) -> bool {
+    let mut event = as_event_of(rule, event);
+    event.labels.retain(|l| !l.eq_ignore_ascii_case(label));
     rule.action == RuleAction::Workflow && rule.dedupe == Dedupe::PrHead && rule.could_match(&event)
 }
 
@@ -145,7 +151,7 @@ impl MaintenanceJob for ReleaseClaimsJob {
         if !policy.rules.iter().any(|rule| rule.enabled && rule.dedupe == Dedupe::PrHead) {
             return answer(0, 0, 0);
         }
-        let mut pulls = open_pulls(&self.router.github, self.name()).await?;
+        let mut pulls = open_pulls(&self.router.github, self.name(), None).await?;
         pulls.retain(|pull| {
             let event = &pull.event;
             has_label(event, &limits.label)

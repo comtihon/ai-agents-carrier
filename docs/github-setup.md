@@ -478,11 +478,15 @@ rules:
     exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
     wait_for_all_checks: true
     dedupe: pr_head
+    restart_on_conflict: true
+    restart_ignores_labels: [carrier-approved]
     action: workflow
     workflow_id: dependabot-fix
 ```
 
-It starts once per head commit, when all its checks are done.
+It starts once per head commit, when all its checks are done. When another merge
+gives an approved pull request a conflict, `restart_on_conflict` starts it again
+([details](github.md#restart-on-conflict)).
 
 ### 5. The repository
 

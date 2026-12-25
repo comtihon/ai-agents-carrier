@@ -88,6 +88,12 @@ fn unsafe_or_incomplete_rules_are_refused() {
         (json!({"action": "auto_merge", "pull_request": true, "dedupe": head}), "only to action: workflow"),
         (json!({"events": ["push"], "dedupe": head}), "targets pull requests"),
         (json!({"dedupe": head}), "targets pull requests"),
+        (json!({"restart_on_conflict": true}), "restart_on_conflict requires dedupe: pr_head"),
+        (json!({"exclude_labels": ["done"], "restart_ignores_labels": ["done"]}), "only with restart_on_conflict"),
+        (
+            json!({"pull_request": true, "dedupe": head, "restart_on_conflict": true, "restart_ignores_labels": ["x"]}),
+            "'x' is not in exclude_labels",
+        ),
     ] {
         let error = rule(changes.clone()).unwrap_err().to_string();
         assert!(error.contains(message), "{changes}: {error}");
