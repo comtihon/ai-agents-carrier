@@ -3,12 +3,12 @@
 use std::collections::BTreeSet;
 
 use carrier_core::model::{AgentDefinition, Caller, WorkflowDefinition};
-use carrier_core::selection::{choose, passed_over, Wanted};
 use carrier_core::{json, Error, Object, Result};
 use chrono::Utc;
 
+use super::casting::{castings, Staffed};
 use super::{
-    Applied, Casting, Installed, InstalledItem, Need, NeedStatus, Offer, Scope, Selection, Setup, SetupView, SetupsView,
+    Applied, Installed, InstalledItem, Need, NeedStatus, Offer, Scope, Selection, Setup, SetupView, SetupsView,
 };
 use crate::packs::{
     build, default_workflow, state_of, workflow_id, DefaultState, Integration, IntegrationWorkflows, Pack,
@@ -65,13 +65,15 @@ impl IntegrationWorkflows {
         for setup in offer.setups.iter() {
             let parts = offer.setups.with_included(std::slice::from_ref(&setup.key))?;
             let mut workflows = Vec::new();
-            let mut workflow_owner = owner(caller).map(str::to_owned);
+            let mut staffed = Vec::new();
             for workflow in workflows_of(pack, &parts) {
                 let stored = self.deps.workflows.get(&workflow_id(name, &workflow.default_key, GLOBAL)).await?;
                 let row = default_workflow(pack, workflow, GLOBAL, stored.as_ref());
-                if let Some(stored) = stored.filter(|_| row.state != DefaultState::Missing) {
-                    workflow_owner = stored.ownership.owner_id;
-                }
+                let (steps, owner_id) = match stored.filter(|_| row.state != DefaultState::Missing) {
+                    Some(stored) => (stored.steps, stored.ownership.owner_id),
+                    None => (workflow.definition.steps.clone(), owner(caller).map(str::to_owned)),
+                };
+                staffed.push(Staffed { key: workflow.default_key.clone(), steps, owner_id });
                 workflows.push(row);
             }
             let needs = offer.support.needs(&unique(parts.iter().flat_map(|s| &s.needs)), &scope).await?;
@@ -83,7 +85,7 @@ impl IntegrationWorkflows {
                 includes: setup.includes.clone(),
                 installed: there && offer.support.has_rules(&rules_of(&parts)).await?,
                 workflows,
-                agents: castings(&parts, &agents, workflow_owner.as_deref()),
+                agents: castings(&staffed, &agents),
                 needs,
             });
         }
@@ -241,23 +243,5 @@ fn rules_of<'a>(parts: &[&'a Setup]) -> Vec<&'a Object> {
 }
 
 fn is_used(agent: &AgentDefinition, parts: &[&Setup]) -> bool {
-    parts.iter().flat_map(|s| &s.agents).any(|place| place.agent.as_ref() == Some(&agent.id))
-}
-
-/// Who works in each place, chosen as the workflows will do it.
-fn castings(parts: &[&Setup], agents: &[AgentDefinition], owner_id: Option<&str>) -> Vec<Casting> {
-    let mut taken = BTreeSet::new();
-    let place = |place: &super::Place| {
-        let wanted = Wanted { roles: &place.roles, owner_id };
-        let named = |id: &String| agents.iter().find(|agent| agent.id == *id);
-        let chosen = choose(agents, wanted, &taken).or_else(|| place.agent.as_ref().and_then(named));
-        taken.extend(chosen.map(|agent| agent.id.clone()));
-        Casting {
-            roles: place.roles.clone(),
-            agent_id: chosen.map(|agent| agent.id.clone()),
-            shipped: chosen.is_some_and(AgentDefinition::is_shipped),
-            passed_over: passed_over(agents, wanted).into_iter().map(|agent| agent.id.clone()).collect(),
-        }
-    };
-    parts.iter().flat_map(|setup| &setup.agents).map(place).collect()
+    parts.iter().flat_map(|s| &s.agents).any(|id| *id == agent.id)
 }

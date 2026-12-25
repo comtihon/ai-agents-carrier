@@ -438,7 +438,9 @@ assistant does the same with the [management MCP](mcp-integrations.md) tools
 **Your agents come first.** The workflows ask for [roles](agents.md#roles), not for
 certain agents: `coder` or `developer`, and `reviewer`, `validator` or `tester`. The
 shipped `github-coder` and `github-reviewer` work only when none of your agents
-has the role. The wizard shows who would work.
+has the role. The wizard shows who would work in each step. Whoever proposes a change of
+workflow files never passes it: if no other agent has a fitting role, carrier asks a
+person on the pull request.
 
 **Tickets.** When a pull request names a ticket or a document, the reviewer asks
 an agent with the role `researcher` to look it up. carrier ships none, because

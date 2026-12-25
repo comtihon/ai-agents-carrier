@@ -20,25 +20,15 @@ pub struct Setup {
     /// `default_key` of workflows of the pack.
     #[serde(default)]
     pub workflows: Vec<String>,
+    /// Agents of the pack its workflows name for places nobody else takes.
     #[serde(default)]
-    pub agents: Vec<Place>,
+    pub agents: Vec<String>,
     /// Names of prerequisites; the integration knows what they mean.
     #[serde(default)]
     pub needs: Vec<String>,
     /// What starts the workflows, in the integration's own terms.
     #[serde(default)]
     pub rules: Vec<Object>,
-}
-
-/// A place the workflows fill by role.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Place {
-    /// The shipped agent that takes it when no other does; without one the
-    /// place may stay empty.
-    #[serde(default)]
-    pub agent: Option<String>,
-    pub roles: Vec<String>,
 }
 
 /// The setups of one integration, in the order they are shown.
@@ -63,7 +53,7 @@ impl Setups {
                 return unknown("workflow", key);
             }
             let shipped = |id: &&String| pack.agents.iter().any(|agent| agent.id == **id);
-            if let Some(id) = setup.agents.iter().filter_map(|p| p.agent.as_ref()).find(|id| !shipped(id)) {
+            if let Some(id) = setup.agents.iter().find(|id| !shipped(id)) {
                 return unknown("agent", id);
             }
         }

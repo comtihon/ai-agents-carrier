@@ -18,27 +18,43 @@ default_key: watch
 pack_version: 1
 enabled: true
 fail_on_quota: false
-steps: [{id: a, type: work}]
+steps:
+  - {id: a, type: work}
+  - id: look
+    type: dynamic
+    agent_pool:
+      - {agent_id: hub-reviewer, role: [reviewer, tester], categories: [validation]}
+      - {role: researcher, optional: true, when: a}
 ";
 const REPAIR: &str = "
 default_key: repair
 pack_version: 1
 enabled: true
-steps: [{id: a, type: work}]
+steps:
+  - {id: a, type: work}
+  - id: guard
+    type: dynamic
+    independent_of: [fix]
+    agent_pool: [{agent_id: hub-reviewer, role: reviewer, categories: [validation]}]
+  - id: fix
+    type: dynamic
+    agent_pool:
+      - {agent_id: hub-coder, role: coder, categories: [execution]}
+      - {agent_id: hub-reviewer, role: reviewer, categories: [validation]}
 ";
 const AGENTS: [&str; 2] = ["{id: hub-reviewer, roles: [reviewer]}", "{id: hub-coder, roles: [coder]}"];
 const SETUPS: &str = "
 - key: watch
   name: Watch
   workflows: [watch]
-  agents: [{agent: hub-reviewer, roles: [reviewer, tester]}, {roles: [researcher]}]
+  agents: [hub-reviewer]
   needs: [door]
   rules: [{name: watch}]
 - key: repair
   name: Repair
   includes: [watch]
   workflows: [repair]
-  agents: [{agent: hub-coder, roles: [coder]}]
+  agents: [hub-coder, hub-reviewer]
   rules: [{name: repair}]
 ";
 
@@ -235,6 +251,29 @@ async fn the_view_says_who_will_work() {
     assert_eq!(places(hub.view().await), [json!(["strict", false, []]), json!([null, false, ["open"]])]);
 }
 
+/// The coder of a step may be the only other reviewer: not of its own work.
+#[tokio::test]
+async fn the_view_says_for_each_step_who_will_work() {
+    let hub = fixture(true, true);
+    let places = |view: SetupsView| -> Vec<Value> {
+        let row = |a: &carrier_workflow::packs::setups::Casting| {
+            let steps: Vec<&str> = a.steps.iter().filter(|s| s.workflow == "repair").map(|s| s.step.as_str()).collect();
+            json!([a.roles[0], a.agent_id, steps])
+        };
+        view.setups[1].agents.iter().map(row).filter(|row| row[2] != json!([])).collect()
+    };
+    let shipped = [json!(["reviewer", "hub-reviewer", ["guard", "fix"]]), json!(["coder", "hub-coder", ["fix"]])];
+    assert_eq!(places(hub.view().await), shipped);
+    let both = |id: &str| json!({"id": id, "roles": ["coder", "reviewer"], "owner_id": "eve"});
+    hub.agent(both("all-rounder")).await;
+    let expected = [json!(["reviewer", "hub-reviewer", ["guard", "fix"]]), json!(["coder", "all-rounder", ["fix"]])];
+    assert_eq!(places(hub.view().await), expected);
+    // Optional places are told apart, and those the case at hand decides about.
+    let watch = &hub.view().await.setups[0].agents;
+    let kinds: Vec<_> = watch.iter().map(|a| (a.optional, a.conditional)).collect();
+    assert_eq!(kinds, [(false, false), (true, true)]);
+}
+
 #[tokio::test]
 async fn a_missing_requirement_or_a_bad_selection_installs_nothing() {
     let closed = fixture(true, false);
@@ -275,7 +314,7 @@ fn a_manifest_that_names_what_is_not_there_is_refused() {
     let pack = Pack::embedded("hub", &[WATCH], &AGENTS).unwrap();
     for bad in [
         "[{key: a, name: A, workflows: [nope]}]",
-        "[{key: a, name: A, agents: [{agent: nope, roles: [x]}]}]",
+        "[{key: a, name: A, agents: [nope]}]",
         "[{key: a, name: A, includes: [b]}, {key: b, name: B}]",
         "[{key: a, name: A}, {key: a, name: A}]",
         "[{key: a, name: A, typo: 1}]",

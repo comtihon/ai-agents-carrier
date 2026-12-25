@@ -1,8 +1,8 @@
 # What the GitHub integration offers to set up, in the order it is shown.
 # Nothing here is installed before somebody selects it.
 #
-# `agents`: the places the workflows fill by role and the agent that is shipped
-# for each. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
+# `agents`: the shipped agents its workflows name for the places nobody else
+# takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
 # `rules`: routing rules as in docs/github.md, without the repositories; the
 # selected ones are added when a rule is installed. `origin` tells which stored
 # rule it became, also after people renamed and edited it: never change one.
@@ -15,9 +15,7 @@
     Updates of Dependabot are left to
     "Keep dependencies up to date" where that is set up.
   workflows: [review-pull-requests]
-  agents:
-    - {agent: github-reviewer, roles: [reviewer, validator, tester]}
-    - {roles: [researcher]}
+  agents: [github-reviewer]
   needs: [app, repositories, permissions, tool_server, researcher]
   rules:
     - name: "carrier: review pull requests"
@@ -40,9 +38,7 @@
     When the checks of a pull request fail or it conflicts with its base branch,
     a coder repairs it on its own branch and a reviewer validates the result.
   workflows: [fix-pull-requests]
-  agents:
-    - {agent: github-coder, roles: [coder, developer]}
-    - {agent: github-reviewer, roles: [reviewer, validator, tester]}
+  agents: [github-coder, github-reviewer]
   needs: [app, repositories, permissions, tool_server, workflows_app]
   rules:
     - name: "carrier: failed builds and conflicts"

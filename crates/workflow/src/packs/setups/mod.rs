@@ -6,6 +6,7 @@
 //! all: nothing is installed unselected, nothing a user made is changed, and
 //! applying a selection again only adds what is missing.
 
+mod casting;
 mod manifest;
 mod service;
 
@@ -15,7 +16,7 @@ use async_trait::async_trait;
 use carrier_core::{Object, Result};
 use serde::{Deserialize, Serialize};
 
-pub use manifest::{Place, Setup, Setups};
+pub use manifest::{Setup, Setups};
 
 /// The setups of an integration and who carries them out.
 pub struct Offer {
@@ -103,7 +104,8 @@ pub trait SetupSupport: Send + Sync {
     async fn propose(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Proposal>>;
 }
 
-/// An agent people made for a role, or the shipped one.
+/// Who works where a workflow asks for a role: an agent people made, or the
+/// shipped one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Casting {
     pub roles: Vec<String>,
@@ -114,6 +116,21 @@ pub struct Casting {
     /// Fitting agents that are not used because others than the owner of the
     /// workflow may change them.
     pub passed_over: Vec<String>,
+    /// The workflow does without when nobody fits. Else a missing agent stops
+    /// it, or a person is asked.
+    pub optional: bool,
+    /// Asked only when the workflow allows it for the case at hand, such as a
+    /// private repository.
+    pub conditional: bool,
+    /// The steps this is about.
+    pub steps: Vec<WorkPlace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkPlace {
+    /// `default_key` of the workflow.
+    pub workflow: String,
+    pub step: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

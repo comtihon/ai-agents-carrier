@@ -80,8 +80,8 @@ need, the rules that start them, and the prerequisites. The files are part of th
 binary, and nothing is installed before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
-(other setups it brings along), `workflows`, `agents` (roles, and the agent shipped for
-them), `needs` and `rules`, each with an `origin` that never changes. carrier's core knows nothing about what is in there. What
+(other setups it brings along), `workflows`, `agents` (the shipped ones its workflows
+name for [roles](agents.md#roles) nobody else has), `needs` and `rules`, each with an `origin` that never changes. carrier's core knows nothing about what is in there. What
 only the integration can do is behind one interface, `SetupSupport`
 (`crates/workflow/src/packs/setups/`): list targets, check prerequisites, install rules,
 propose changes. Another integration gets the API, the MCP tools and the wizard by
