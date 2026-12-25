@@ -1,12 +1,12 @@
-//! `docs/examples/dependabot-fix.yaml`: it can be saved, and pull requests
-//! take the right way through it. Agents are scripted, the rest is real.
+//! The workflows in `packs/github`: they can be saved, and pull requests
+//! take the right way through them. Agents are scripted, the rest is real.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{Caller, Run, RunStatus, WorkflowDefinition};
-use carrier_core::ports::{AccessPolicy, StartRun};
+use carrier_core::ports::{AccessPolicy, MaintenanceJob, StartRun};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Object, Result, Value};
 use carrier_dynamic::DynamicConfig;
@@ -15,10 +15,11 @@ use carrier_store::Store;
 use carrier_workflow::{Compiler, Definitions, RunConfig, RunDeps, RunService, StepRegistry};
 
 use super::fixture::{check, pull, with, Hub, BRANCH_PATH, REPO, SECOND};
+use super::router::{Decision, Outcome, Router};
 use super::{GitHubStep, GitHubTrigger};
 use crate::testing::object;
 
-const EXAMPLE: &str = include_str!("../../../../docs/examples/dependabot-fix.yaml");
+const EXAMPLE: &str = include_str!("../../packs/github/fix-pull-requests.yaml");
 const FILE: &str = "100644";
 
 struct Everybody;
@@ -36,12 +37,15 @@ impl AccessPolicy for Everybody {
 /// What a dynamic step does when it is visited: change GitHub, answer.
 type Visit = Box<dyn FnOnce(&Hub) -> Result<Object, NodeError> + Send>;
 type Script = Arc<Mutex<HashMap<String, VecDeque<Visit>>>>;
+/// Deliveries that arrive while an agent works.
+type Mail = Arc<Mutex<Vec<(Arc<Router>, Value)>>>;
 
 /// `dynamic` with its real configuration and scripted agents.
 #[derive(Clone)]
 struct Agents {
     hub: Arc<Hub>,
     script: Script,
+    mail: Mail,
     step: String,
 }
 
@@ -65,13 +69,30 @@ impl Node for Agents {
     async fn run(&self, _: NodeContext) -> Result<NodeOutcome, NodeError> {
         let visit = self.script.lock().unwrap().get_mut(&self.step).and_then(VecDeque::pop_front);
         let visit = visit.unwrap_or_else(|| panic!("nobody expected '{}' to start", self.step));
-        visit(&self.hub).map(NodeOutcome::Done)
+        let outcome = visit(&self.hub).map(NodeOutcome::Done);
+        let mail = std::mem::take(&mut *self.mail.lock().unwrap());
+        for (router, payload) in mail {
+            deliver(&router, &payload).await;
+        }
+        outcome
+    }
+}
+
+/// Route a `pull_request` event.
+async fn deliver(router: &Router, payload: &Value) -> Vec<Outcome> {
+    match router.receive("pull_request", None, payload).await.unwrap() {
+        Decision::Route { installation, events } => router.route(installation, events).await.unwrap(),
+        Decision::Answer(answer) => panic!("not routed: {answer:?}"),
     }
 }
 
 struct World {
     hub: Arc<Hub>,
     script: Script,
+    mail: Mail,
+    /// Of the pull request.
+    author: &'static str,
+    workflow: &'static str,
 }
 
 impl World {
@@ -91,7 +112,8 @@ impl World {
             .on(&format!("POST {issue}/labels"), 200, json!([]))
             .on(&format!("POST {issue}/comments"), 201, json!({"id": 1}))
             .on(&format!("DELETE {issue}/labels/carrier%2Dfixing"), 200, json!([]));
-        Self { hub: Arc::new(hub), script: Script::default() }
+        let (script, mail) = (Script::default(), Mail::default());
+        Self { hub: Arc::new(hub), script, mail, author: "dependabot[bot]", workflow: EXAMPLE }
     }
 
     fn visit(&self, step: &str, visit: impl FnOnce(&Hub) -> Result<Object, NodeError> + Send + 'static) {
@@ -99,7 +121,15 @@ impl World {
     }
 
     async fn run(&self) -> Run {
-        let agents = Agents { hub: self.hub.clone(), script: self.script.clone(), step: String::new() };
+        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
+                             "pr_author": self.author});
+        self.run_for(payload).await
+    }
+
+    /// The workflow, stored and ready to run.
+    async fn service(&self) -> (Store, Arc<RunService>, String) {
+        let agents =
+            Agents { hub: self.hub.clone(), script: self.script.clone(), mail: self.mail.clone(), step: String::new() };
         let mut registry = StepRegistry::new();
         let types: [Arc<dyn StepType>; 3] = [
             Arc::new(GitHubTrigger::new(self.hub.github.clone())),
@@ -120,22 +150,28 @@ impl World {
             runtimes: Vec::new(),
             listeners: Vec::new(),
         };
-        let example = EXAMPLE.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
+        let example = self.workflow.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
         let example = example.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
-        let runs = RunService::new(deps, RunConfig::new("test"));
-        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging"});
-        let request = StartRun {
-            workflow_id: workflow.id.clone(),
-            state: object(json!({ "trigger_payload": payload })),
-            ..StartRun::default()
-        };
+        (store, Arc::new(RunService::new(deps, RunConfig::new("test"))), workflow.id)
+    }
+
+    async fn run_for(&self, payload: Value) -> Run {
+        let (store, runs, workflow_id) = self.service().await;
+        let request =
+            StartRun { workflow_id, state: object(json!({ "trigger_payload": payload })), ..StartRun::default() };
         let id = runs.start_as(&Caller::System, request).await.unwrap().id;
         runs.idle().await;
         let run = store.runs().get(&id).await.unwrap().unwrap();
+        self.assert_visited();
+        assert!(self.workflow != EXAMPLE || self.released().await, "the claim was left behind");
+        run
+    }
+
+    fn assert_visited(&self) {
         let left: Vec<String> = self
             .script
             .lock()
@@ -144,13 +180,11 @@ impl World {
             .filter(|(_, visits)| !visits.is_empty())
             .map(|(s, _)| s.clone())
             .collect();
-        assert!(left.is_empty(), "never started: {left:?}; {:?}", run.state);
-        assert!(self.released().await, "the claim was left behind");
-        run
+        assert!(left.is_empty(), "never started: {left:?}");
     }
 
     async fn released(&self) -> bool {
-        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/")).await.is_empty()
+        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing")).await.is_empty()
     }
 
     /// Labels added after the claim.
@@ -233,6 +267,19 @@ async fn a_red_update_goes_to_a_coder_at_once() {
     });
     world.run().await;
     assert_eq!(world.labels().await, ["carrier-approved"]);
+}
+
+/// Its author asked for a repair, and people approve it.
+#[tokio::test]
+async fn a_pull_request_of_a_person_gets_no_approval_label() {
+    let world = World { author: "ada", ..World::new(red()).await };
+    world.visit("repair", |hub| {
+        pushed(hub, "fixed");
+        answer(true, json!({"coder": coder(Some("fixed")), "qa": qa("pass")}))
+    });
+    let run = world.run().await;
+    assert_eq!(run.status, RunStatus::Completed);
+    assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
 }
 
 #[tokio::test]
@@ -435,6 +482,15 @@ async fn a_cancelled_run_releases_the_claim_and_says_nothing_about_a_closed_pull
     assert_eq!(world.run().await.status, RunStatus::Cancelled);
     assert!(world.labels().await.is_empty());
 }
+
+#[path = "example_review_tests.rs"]
+mod reviews;
+
+#[path = "example_push_tests.rs"]
+mod pushes;
+
+#[path = "example_conflict_tests.rs"]
+mod conflicts;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;

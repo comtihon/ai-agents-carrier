@@ -85,6 +85,9 @@ pub struct DynamicRecord {
     pub step_id: String,
     pub status: DynamicStatus,
     pub jobs: Vec<Job>,
+    /// Which agent took each place of the pool that asks for a role.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cast: BTreeMap<String, String>,
     pub decisions: Vec<Decision>,
     pub events: Vec<DagEvent>,
     /// Not decided yet.
@@ -157,8 +160,8 @@ impl DynamicRecord {
     }
 
     /// Whether the meta-agent is given time before it is asked again.
-    pub(crate) fn meta_rests(&self) -> bool {
-        self.meta_retry_at.is_some_and(|at| at > Utc::now())
+    pub(crate) fn meta_rests(&self, now: DateTime<Utc>) -> bool {
+        self.meta_retry_at.is_some_and(|at| at > now)
     }
 
     pub(crate) fn meta_answered(&mut self) {

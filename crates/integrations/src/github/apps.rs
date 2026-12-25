@@ -36,6 +36,10 @@ pub(super) struct Needs {
 impl Needs {
     /// Comments and labels, on issues or pull requests.
     pub const TALK: Self = Self { every: &[], some: &["issues", "pull_requests"] };
+    /// Reviews of pull requests.
+    pub const REVIEW: Self = Self { every: &["pull_requests"], some: &[] };
+    /// Commits without workflow files.
+    pub const FILES: Self = Self { every: &["contents"], some: &[] };
     /// Commits that may bring workflow files along.
     pub const COMMIT: Self = Self { every: &["contents"], some: &[WORKFLOWS] };
     /// Commits that change workflow files.

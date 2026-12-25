@@ -676,7 +676,7 @@
   {
    "name": "create_agent",
    "permission": "write",
-   "description": "Create a new agent definition. agent_input_json is a JSON object of default input overrides.\n\n        protocol: \"http-poll\" (pi-cloud-agent /start + /poll, the default) or\n        \"acp\" (ACP over WebSocket through acp-web-proxy). acp_agent names the\n        agent in the proxy's config (e.g. pi, claude, codex); empty = proxy default.\n        brain_access: shared company memory (gbrain) clearance, \"none\" (default),\n        \"read\" or \"write\"; a workflow step gets the lower of this and the\n        workflow's brain_access.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); omit or 0 = no limit.\n        runner_id: with default_runtime \"runner\", the connected machine\n        (Runners panel, e.g. \"rnr-...\"); protocol becomes \"acp\" and acp_agent\n        must be one the runner offers.\n        pool_id: with default_runtime \"pool\", the runtime pool (list_runtime_pools)\n        whose members run this agent: each workflow run takes the next online\n        member and keeps it for all its steps. protocol becomes \"acp\"; the\n        member decides the machine and its ACP agent.\n        ",
+   "description": "Create a new agent definition. agent_input_json is a JSON object of default input overrides.\n\n        protocol: \"http-poll\" (pi-cloud-agent /start + /poll, the default) or\n        \"acp\" (ACP over WebSocket through acp-web-proxy). acp_agent names the\n        agent in the proxy's config (e.g. pi, claude, codex); empty = proxy default.\n        brain_access: shared company memory (gbrain) clearance, \"none\" (default),\n        \"read\" or \"write\"; a workflow step gets the lower of this and the\n        workflow's brain_access.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); omit or 0 = no limit.\n        runner_id: with default_runtime \"runner\", the connected machine\n        (Runners panel, e.g. \"rnr-...\"); protocol becomes \"acp\" and acp_agent\n        must be one the runner offers.\n        pool_id: with default_runtime \"pool\", the runtime pool (list_runtime_pools)\n        whose members run this agent: each workflow run takes the next online\n        member and keeps it for all its steps. protocol becomes \"acp\"; the\n        member decides the machine and its ACP agent.\n        roles: what the agent may be chosen for in workflows that ask for a role,\n        with commas between (e.g. \"reviewer, tester\"). Your agents are chosen\n        before the ones an integration ships.\n        ",
    "inputSchema": {
     "properties": {
      "agent_id": {
@@ -731,6 +731,11 @@
       "default": null,
       "title": "Pool Id",
       "type": "string"
+     },
+     "roles": {
+      "default": "",
+      "title": "Roles",
+      "type": "string"
      }
     },
     "required": [
@@ -757,7 +762,7 @@
   {
    "name": "update_agent",
    "permission": "write",
-   "description": "Update an existing agent definition. Only provided fields are changed; others preserved.\n\n        protocol: \"http-poll\" or \"acp\". acp_agent: the proxy's agent name for\n        ACP agents (pi, claude, codex); \"\" resets it to the proxy default.\n        addons_json: the agent's full addon list (replaces it; \"[]\" clears),\n        read the current one with get_agent first. Types: s3 {bucket, path --\n        \"{workflow_id}\" is the run id; the run's workspace archive lives at\n        <path>/workspace.tar.gz}, mcp {servers: {name: bool | access level\n        {preset, tools: [globs], permissions: {github_permission: read|write},\n        git_read}}}, tools {tools: {name: bool}}, datasource {source_id,\n        allowed_operations}.\n        brain_access: shared company memory clearance (\"none\" | \"read\" |\n        \"write\"); omit to keep current.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); 0 = no limit, omit\n        to keep current.\n        runner_id: the connected machine for default_runtime \"runner\"\n        (\"\" clears it); omit to keep current.\n        pool_id: the runtime pool for default_runtime \"pool\" (\"\" clears it);\n        omit to keep current.\n        ",
+   "description": "Update an existing agent definition. Only provided fields are changed; others preserved.\n\n        protocol: \"http-poll\" or \"acp\". acp_agent: the proxy's agent name for\n        ACP agents (pi, claude, codex); \"\" resets it to the proxy default.\n        addons_json: the agent's full addon list (replaces it; \"[]\" clears),\n        read the current one with get_agent first. Types: s3 {bucket, path --\n        \"{workflow_id}\" is the run id; the run's workspace archive lives at\n        <path>/workspace.tar.gz}, mcp {servers: {name: bool | access level\n        {preset, tools: [globs], permissions: {github_permission: read|write},\n        git_read}}}, tools {tools: {name: bool}}, datasource {source_id,\n        allowed_operations}.\n        brain_access: shared company memory clearance (\"none\" | \"read\" |\n        \"write\"); omit to keep current.\n        max_concurrency: most runs of this agent's runtime executing at once,\n        across all workflows and users (more runs queue); 0 = no limit, omit\n        to keep current.\n        runner_id: the connected machine for default_runtime \"runner\"\n        (\"\" clears it); omit to keep current.\n        pool_id: the runtime pool for default_runtime \"pool\" (\"\" clears it);\n        omit to keep current.\n        roles: what it may be chosen for in workflows that ask for a role, with\n        commas between (\"\" clears them); omit to keep current.\n        ",
    "inputSchema": {
     "properties": {
      "agent_id": {
@@ -817,6 +822,11 @@
      "pool_id": {
       "default": null,
       "title": "Pool Id",
+      "type": "string"
+     },
+     "roles": {
+      "default": null,
+      "title": "Roles",
       "type": "string"
      }
     },
@@ -3965,6 +3975,134 @@
      "result"
     ],
     "title": "revoke_resource_accessOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_integration_setups",
+   "permission": "write",
+   "description": "What an integration ships (agents, workflows, routing rules) and offers to\n        set up, e.g. for \"github\": reviewing pull requests, fixing failed builds,\n        automatic dependency updates. Changes nothing. Each setup says whether it is\n        installed, which agent takes each role (yours before the shipped ones) and\n        how its prerequisites stand: \"done\", \"carrier\" (carrier can do it after the\n        user agreed) or \"user\" (only a person can, see detail, link and files).\n        Super admins only.\n\n        Args:\n            integration: \"github\".\n            targets: Repositories (owner/name) with commas between, to check the\n                prerequisites in each; the answer lists the possible ones.\n            options_json: Answers a prerequisite asks for, e.g.\n                {\"ci_workflow\": \"build.yml\"}.\n        ",
+   "inputSchema": {
+    "properties": {
+     "integration": {
+      "title": "Integration",
+      "type": "string"
+     },
+     "targets": {
+      "default": "",
+      "title": "Targets",
+      "type": "string"
+     },
+     "options_json": {
+      "default": "{}",
+      "title": "Options Json",
+      "type": "string"
+     }
+    },
+    "required": [
+     "integration"
+    ],
+    "title": "list_integration_setupsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_integration_setupsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "apply_integration_setups",
+   "permission": "write",
+   "description": "Install setups from list_integration_setups: their agents, workflows\n        (switched on) and routing rules, for the given targets. Ask the user which\n        ones they want first. Nothing somebody made or edited is changed, and\n        applying again only adds what is missing. Super admins only.\n\n        Args:\n            integration: \"github\".\n            setups: Keys with commas between, e.g. \"review, autobump\".\n            targets: Repositories (owner/name) with commas between.\n            options_json: As in list_integration_setups.\n            propose_changes: True only when the user explicitly agreed: carrier\n                then opens a pull request in each repository with the files that\n                are missing there. It never pushes to a default branch.\n        ",
+   "inputSchema": {
+    "properties": {
+     "integration": {
+      "title": "Integration",
+      "type": "string"
+     },
+     "setups": {
+      "title": "Setups",
+      "type": "string"
+     },
+     "targets": {
+      "title": "Targets",
+      "type": "string"
+     },
+     "options_json": {
+      "default": "{}",
+      "title": "Options Json",
+      "type": "string"
+     },
+     "propose_changes": {
+      "default": false,
+      "title": "Propose Changes",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "integration",
+     "setups",
+     "targets"
+    ],
+    "title": "apply_integration_setupsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "apply_integration_setupsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "skip_integration_setups",
+   "permission": "write",
+   "description": "Remember that the user does not want an integration's setups to be\n        suggested, or suggest them again. They can still be applied. Super admins\n        only.\n\n        Args:\n            integration: \"github\".\n            skipped: False suggests them again.\n        ",
+   "inputSchema": {
+    "properties": {
+     "integration": {
+      "title": "Integration",
+      "type": "string"
+     },
+     "skipped": {
+      "default": true,
+      "title": "Skipped",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "integration"
+    ],
+    "title": "skip_integration_setupsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "skip_integration_setupsOutput",
     "type": "object"
    }
   }

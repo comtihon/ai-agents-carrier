@@ -88,6 +88,12 @@ fn unsafe_or_incomplete_rules_are_refused() {
         (json!({"action": "auto_merge", "pull_request": true, "dedupe": head}), "only to action: workflow"),
         (json!({"events": ["push"], "dedupe": head}), "targets pull requests"),
         (json!({"dedupe": head}), "targets pull requests"),
+        (json!({"restart_on_conflict": true}), "restart_on_conflict requires dedupe: pr_head"),
+        (json!({"exclude_labels": ["done"], "restart_ignores_labels": ["done"]}), "only with restart_on_conflict"),
+        (
+            json!({"pull_request": true, "dedupe": head, "restart_on_conflict": true, "restart_ignores_labels": ["x"]}),
+            "'x' is not in exclude_labels",
+        ),
     ] {
         let error = rule(changes.clone()).unwrap_err().to_string();
         assert!(error.contains(message), "{changes}: {error}");
@@ -166,4 +172,28 @@ fn check_states() {
         assert_eq!(state, wanted, "{runs:?} {status}");
         assert!(why.contains(text), "{why}");
     }
+}
+
+#[test]
+fn a_fork_or_an_unknown_origin_does_not_pass_skip_forks() {
+    let skips = json!({"skip_forks": true});
+    assert!(on(skips.clone(), &event()));
+    for from_fork in [Some(true), None] {
+        assert!(!on(skips.clone(), &GitHubEvent { pr_from_fork: from_fork, ..event() }));
+        assert!(on(json!({}), &GitHubEvent { pr_from_fork: from_fork, ..event() }));
+    }
+    assert!(!on(json!({"skip_drafts": true}), &GitHubEvent { pr_draft: true, ..event() }));
+    assert!(rule(json!({"on_conflict": true})).is_err());
+    // Policies that do not use them are stored as before.
+    let stored = json!(rule(json!({})).unwrap());
+    assert!(["skip_forks", "skip_drafts", "on_conflict"].iter().all(|key| stored.get(key).is_none()));
+}
+
+#[test]
+fn only_named_repositories_are_an_exception_for_internal_sources() {
+    let parse = |repos: Value| GitHubPolicy::parse(json!({"research_in_public_repos": repos}));
+    assert_eq!(parse(json!([" acme/api ", ""])).unwrap().research_in_public_repos, ["acme/api"]);
+    assert!(json!(GitHubPolicy::default()).get("research_in_public_repos").is_none());
+    // "Everywhere" is no answer to give by accident.
+    assert!(parse(json!(["*"])).is_err());
 }

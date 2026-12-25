@@ -1,6 +1,6 @@
 # Integration workflow packs
 
-An integration (gbrain and Sentry today; GitHub can follow) can ship
+An integration (gbrain, Sentry and GitHub) can ship
 **default workflows**: ready-made workflows created for an admin the first
 time the integration is connected, so nobody builds them from scratch.
 
@@ -24,6 +24,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.
@@ -71,6 +72,33 @@ default workflow keeps them.
 Errors: 403 for a caller who may not modify the integration, 404 for an
 unknown integration (or one without a pack), 409 when the integration is not
 configured for the scope.
+
+## Setups
+
+A setup is a selection an admin makes: some workflows of the pack, the agents they
+need, the rules that start them, and the prerequisites. The files are part of the
+binary, and nothing is installed before somebody selects it.
+
+`setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
+(other setups it brings along), `workflows`, `agents` (the shipped ones its workflows
+name for [roles](agents.md#roles) nobody else has), `needs` and `rules`, each with an `origin` that never changes. carrier's core knows nothing about what is in there. What
+only the integration can do is behind one interface, `SetupSupport`
+(`crates/workflow/src/packs/setups/`): list targets, check prerequisites, install rules,
+propose changes. Another integration gets the API, the MCP tools and the wizard by
+shipping a `setups.yaml` and implementing it.
+
+- **Nothing of yours changes.** Agents, workflows and rules that are there are kept,
+  edited or not. When an id belongs to something people made, the setup is refused
+  before anything is written. Applying it again adds only what is missing.
+- **Upgrades.** A new version of a shipped workflow does not replace the installed one;
+  *recreate* does, for installed ones.
+- **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
+  everybody who may write could change what a reviewer does.
+- **Changes outside carrier**, such as files of a repository, are proposed for a person
+  to accept, and only when `propose_changes` is set.
+
+The routes are in the [API reference](api.md); [GitHub's setups](github-setup.md#set-up-default-workflows)
+show how they are used.
 
 ## Workflow backends
 

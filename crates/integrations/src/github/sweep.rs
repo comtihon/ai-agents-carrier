@@ -1,5 +1,6 @@
 //! `github.wait_checks`: starts what a lost `check_run` delivery left behind.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,11 +10,12 @@ use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 
 use super::api::{Installation, Repo};
+use super::conflict;
 use super::events::{EventKind, GitHubEvent};
 use super::gate::{self, Gate};
 use super::merge;
 use super::policy::{GitHubPolicy, Rule};
-use super::router::{Outcome, Router};
+use super::router::{head_key, Outcome, Router};
 use super::settings::GitHub;
 use super::NAMESPACE;
 use crate::shared::json::text;
@@ -62,13 +64,14 @@ pub(super) struct Pull {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// The open pull requests of every connected repository. What cannot be read
-/// is skipped.
-pub(super) async fn open_pulls(github: &GitHub, job: &str) -> Result<Vec<Pull>> {
+/// The open pull requests of every connected repository, or of those in `only`
+/// (names in lower case). What cannot be read is skipped.
+pub(super) async fn open_pulls(github: &GitHub, job: &str, only: Option<&HashSet<String>>) -> Result<Vec<Pull>> {
+    let wanted = |name: &&String| only.is_none_or(|only| only.contains(&name.to_lowercase()));
     let mut pulls = Vec::new();
     for installation in github.installations().await? {
         let id = installation.number();
-        if installation.details.suspended || installation.details.repositories.is_empty() {
+        if installation.details.suspended || !installation.details.repositories.iter().any(|name| wanted(&name)) {
             continue;
         }
         let client = match github.client(id).await {
@@ -78,7 +81,7 @@ pub(super) async fn open_pulls(github: &GitHub, job: &str) -> Result<Vec<Pull>> 
                 continue;
             }
         };
-        for name in &installation.details.repositories {
+        for name in installation.details.repositories.iter().filter(wanted) {
             let Ok(repo) = Repo::parse(name) else { continue };
             match client.open_pulls(&repo).await {
                 Ok(listed) => pulls.extend(listed.iter().filter_map(|pr| {
@@ -138,6 +141,14 @@ impl WaitChecksJob {
             if counts.evaluations >= budget {
                 return Ok(Swept::OutOfBudget);
             }
+            if rule.on_conflict && event.pr_conflicts {
+                let head = head_key(repo.as_str(), event.pr_number.unwrap_or_default(), &event.sha);
+                if conflict::was_started(&self.router, rule, &head).await? {
+                    return Ok(Swept::Existing);
+                }
+                let started = matches!(self.router.start(rule, &event).await?, Outcome::Workflow { run: Ok(_), .. });
+                return Ok(if started { Swept::Started } else { Swept::NotOurs });
+            }
             counts.evaluations += 1;
             match gate::check(&client, rule, &self.router.own_slug().await, &repo, &event.sha).await {
                 Gate::Open(runs) => {
@@ -191,7 +202,7 @@ impl MaintenanceJob for WaitChecksJob {
         if self.router.github.installations().await?.is_empty() {
             return skipped("no installations");
         }
-        let mut pulls = open_pulls(&self.router.github, self.name()).await?;
+        let mut pulls = open_pulls(&self.router.github, self.name(), None).await?;
         let store = &self.router.github.deps.claims;
         let total = pulls.len();
         let cursor = store.get(NAMESPACE, CURSOR).await?.and_then(|v| v.as_u64()).unwrap_or_default() as usize;

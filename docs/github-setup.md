@@ -407,12 +407,82 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
     [Routing rules](github.md#routing-rules) and
     [The `github` step](github.md#the-github-step).
 
+## Set up default workflows
+
+carrier ships workflows and agents for pull requests. Once the App is
+configured, **Administration → GitHub** suggests to set them up. *Skip* is
+remembered; *Set up workflows* on the same page starts it at any time. An
+assistant does the same with the [management MCP](mcp-integrations.md) tools
+`list_integration_setups`, `apply_integration_setups` and
+`skip_integration_setups`.
+
+| Setup | What it does | What it needs besides the App |
+|---|---|---|
+| **Review pull requests** | A reviewer reads every pull request. carrier approves it, or comments what has to change | — |
+| **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it | the App `workflows`, if carrier shall repair workflow files, too |
+| **Keep dependencies up to date** | The previous one, and every update of Dependabot is validated, repaired and approved, then merged by GitHub Actions | `dependabot.yml` and two workflow files in the repository |
+
+1. **Select** setups and repositories. Nothing is selected for you.
+2. **Check prerequisites.** Each is done, something carrier can do, or something
+   only you can do, with a link or the file to add. All setups need the MCP server
+   `github` with `auth: github_app` and `MCP_BROKER_ENABLED=true`
+   ([why](github.md#agent-access-levels)). While something required is missing,
+   nothing is installed.
+3. **Set up.** This creates the agents, workflows and
+   [routing rules](github.md#routing-rules) that are missing. If you allow it,
+   carrier also opens **one pull request** in each repository with the files it
+   lacks. carrier never pushes them to your default branch. Files in
+   `.github/workflows` need the [App `workflows`](#1-the-apps); without it you get
+   their contents to add by hand.
+
+**Your agents come first.** The workflows ask for [roles](agents.md#roles), not for
+certain agents: `coder` or `developer`, and `reviewer`, `validator` or `tester`. The
+shipped `github-coder` and `github-reviewer` work only when none of your agents
+has the role. The wizard shows who would work in each step. Whoever proposes a change of
+workflow files never passes it: if no other agent has a fitting role, carrier asks a
+person on the pull request.
+
+**Tickets.** When a pull request names a ticket or a document, the reviewer asks
+an agent with the role `researcher` to look it up. carrier ships none, because
+only you know where your tickets are: give the role to an agent that can *read*
+them. Without one the review goes on and says what it could not look up.
+
+What the researcher finds can end up in a comment on the pull request. So carrier asks
+one only where members alone read those comments and wrote the pull request: in private
+repositories, for a pull request that a person opened from a branch of the repository.
+Never for bots, whose texts contain release notes of strangers. In a public repository, or
+when GitHub does not say, nobody is asked, and an agent that also has the role
+`researcher` does not review either. To allow it in a public repository anyway, name it in
+the [GitHub policy](github.md#routing-rules):
+`research_in_public_repos: ["acme/website"]`. This is about the *role*: a reviewer of your
+own that can read tickets by itself is not held back, so do not give such an agent the
+role `reviewer` when you have public repositories.
+
+**Doing it again** only adds what is missing, such as another repository. What
+you changed stays as it is, and a workflow you switched off stays off.
+
+**What is reviewed.** Forks and drafts are left out. So are Dependabot's pull requests
+in repositories with *Keep dependencies up to date*, which validates them itself. When
+you switch off or delete its rule `carrier: dependency updates`, they are reviewed
+again ([`yields_to`](github.md#yields-to)). carrier approves only the
+commit that was reviewed, for the base branch it was reviewed for, when its checks are
+green and it can be merged. A push or another base branch takes the approval back and
+starts a new review, also while one is running. If only the checks or a conflict were in
+the way, the approval follows by itself, at most ten minutes after they are not, without
+another review. Also turn on *Dismiss stale pull request approvals* in the
+branch's ruleset, so that this does not depend on carrier. carrier's approval
+counts towards required reviews: if a person has to look, require two, or a code
+owner.
+
+The rest of this page does the same for Dependabot by hand and explains the parts.
+
 ## Dependabot, from zero
 
 At the end of this section Dependabot's pull requests are updated, validated,
 fixed if needed, approved and merged into `main` without you, and only what needs
-a decision reaches a person. It uses the files of
-[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples)
+a decision reaches a person. The setup *Keep dependencies up to date* does steps 3
+to 5 for you. It uses the files of
+[`crates/integrations/packs/github/`](https://github.com/comtihon/ai-agents-carrier/tree/main/crates/integrations/packs/github)
 and `acme/api` as the repository.
 
 ### 1. The Apps
@@ -425,7 +495,7 @@ GitHub lets an App write only with **Workflows: write**. Two ways:
 |---|---|---|
 | Setup | give the main App **Workflows: write** and accept the new permission on the installation | add a second App named `workflows` |
 | Who holds the permission | the App whose tokens agents get; carrier leaves the permission out of them | an App no agent ever gets a token of |
-| In `dependabot-fix.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
+| In `fix-pull-requests.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
 
 For B: in **Administration → GitHub → Additional Apps** add `workflows` with
 *Create on GitHub* and the permissions **Contents: write** and **Workflows:
@@ -446,23 +516,24 @@ changes of workflow files.
 
 ### 2. The agents
 
-Three [agents](agents.md) with the GitHub MCP server
-([access levels](github.md#agent-access-levels)):
+[Agents](agents.md) with the GitHub MCP server
+([access levels](github.md#agent-access-levels)) and these [roles](agents.md#roles):
 
-| Agent | Access | Its part |
+| Role | Access | Its part |
 |---|---|---|
 | `coder` | `read_write`, and the tools `merge_base_branch` and `upload_files` | fixes the update on its branch |
-| `tester` | `read_only` | validates |
-| `workflow-guard` | `read_only` | reviews changes of workflow files after the [rules](github.md#changes-agents-may-not-push) allowed them |
+| `reviewer`, `validator` or `tester` | `read_only` | validates, and reviews changes of workflow files after the [rules](github.md#changes-agents-may-not-push) allowed them |
+
+The workflow narrows the second one to reading, whatever the agent itself may do.
 
 Do not add `workflows: write` to any of them.
 
 ### 3. The workflow
 
 Import
-[`dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
-([how](examples.md#installing-an-example)) after
-replacing `acme/api` in the three `github_repositories`.
+[`fix-pull-requests.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/fix-pull-requests.yaml)
+([how](examples.md#installing-an-example)). It works in the repository of the
+pull request that started it.
 
 ### 4. The rule that starts it
 
@@ -477,27 +548,32 @@ rules:
     authors: ["dependabot[bot]"]
     exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
     wait_for_all_checks: true
+    on_conflict: true
     dedupe: pr_head
+    restart_on_conflict: true
+    restart_ignores_labels: [carrier-approved]
     action: workflow
-    workflow_id: dependabot-fix
+    workflow_id: fix-pull-requests
 ```
 
-It starts once per head commit, when all its checks are done.
+It starts once per head commit, when all its checks are done. When another merge
+gives an approved pull request a conflict, `restart_on_conflict` starts it again
+([details](github.md#restart-on-conflict)).
 
 ### 5. The repository
 
 - `.github/dependabot.yml`: start from
-  [`dependabot.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot.yml).
+  [`dependabot.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/dependabot.yml).
   Keep all actions in **one group**. Their updates change the same few files, so
   with a pull request each, every merge makes the others out of date, and each
   needs another update, CI run and validation.
 - `.github/workflows/dependabot-merge.yml`: copy
-  [`dependabot-merge.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-merge.yml)
+  [`dependabot-merge.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/dependabot-merge.yml)
   and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
   Carrier itself never merges into `main` or `master`. This merges what carrier's
   App labelled `carrier-approved`, when CI of exactly that head succeeded.
 - `.github/workflows/carrier-approved.yml`: copy
-  [`carrier-approved.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/carrier-approved.yml)
+  [`carrier-approved.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/carrier-approved.yml)
   as it is. It starts the merge as soon as carrier adds the label. Without it
   only the schedule merges, and GitHub often runs that hours late. A private
   repository can use the trigger `pull_request_target` in `dependabot-merge.yml`
@@ -510,7 +586,7 @@ It starts once per head commit, when all its checks are done.
 
 1. *Insights → Dependency graph → Dependabot → Check for updates* opens a pull
    request, or take an open one and rerun a check of it.
-2. When its checks are done, a run of `dependabot-fix` starts and the pull request
+2. When its checks are done, a run of `fix-pull-requests` starts and the pull request
    gets the label `carrier-fixing`. If not: the delivery's response (*Advanced →
    Recent Deliveries*) says why.
 3. A green update ends with `carrier-approved`, and *Actions → Dependabot merge*

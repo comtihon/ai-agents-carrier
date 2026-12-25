@@ -34,6 +34,9 @@ use tree::{Commits, Conflict, Merge, Resolutions};
 
 pub(crate) use access::AgentAccess;
 pub(super) use change::{Answer, Kind, Policy, Task};
+#[cfg(test)]
+pub(super) use git::Entry;
+pub(super) use git::Tree;
 pub(crate) use resolve::ResolveTool;
 pub(crate) use upload::{Plan, UploadTool};
 

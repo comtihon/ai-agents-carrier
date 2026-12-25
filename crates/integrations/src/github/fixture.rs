@@ -115,8 +115,12 @@ impl Hub {
     /// [`Self::start`], and the deployment has the App [`SECOND`], installed on
     /// acme/api as installation 43 with what it needs to change workflows.
     pub async fn with_second_app() -> Self {
+        Self::with_named_app(SECOND).await
+    }
+
+    pub async fn with_named_app(name: &str) -> Self {
         let second = ExtraApp {
-            name: SECOND.into(),
+            name: name.into(),
             app_id: "99".into(),
             kms_key_version: KEY_VERSION.into(),
             private_key: String::new(),

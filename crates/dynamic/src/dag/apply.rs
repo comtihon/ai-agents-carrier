@@ -38,7 +38,7 @@ impl Dag<'_> {
         if !problems.is_empty() {
             return problems;
         }
-        let mut trial = Dag::new(self.scope, self.record.clone());
+        let mut trial = Dag::new(self.scope, self.record.clone(), self.now);
         trial.live.clone_from(&self.live);
         if let Err(problem) = trial.perform(decision, CreatedBy::Meta) {
             return vec![problem];

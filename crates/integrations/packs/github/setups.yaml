@@ -1,0 +1,83 @@
+# What the GitHub integration offers to set up, in the order it is shown.
+# Nothing here is installed before somebody selects it.
+#
+# `agents`: the shipped agents its workflows name for the places nobody else
+# takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
+# `rules`: routing rules as in docs/github.md, without the repositories; the
+# selected ones are added when a rule is installed. `origin` tells which stored
+# rule it became, also after people renamed and edited it: never change one.
+- key: review
+  name: Review pull requests
+  description: >-
+    A reviewer reads every pull request, then carrier approves it or comments
+    what has to change. It looks up tickets named in the description when you
+    have an agent with the role "researcher", but not in public repositories.
+    Updates of Dependabot are left to
+    "Keep dependencies up to date" where that is set up.
+  workflows: [review-pull-requests]
+  agents: [github-reviewer]
+  needs: [app, repositories, permissions, tool_server, researcher]
+  rules:
+    - name: "carrier: review pull requests"
+      origin: setup:github:review
+      events: [pull_request]
+      # `edited`: it may have got another base branch.
+      actions: [opened, synchronize, reopened, ready_for_review, edited]
+      action: workflow
+      workflow_id: github-review-pull-requests
+      dedupe: pr_head
+      catch_up: true
+      # That workflow validates them already.
+      yields_to: ["setup:github:autobump"]
+      skip_forks: true
+      skip_drafts: true
+
+- key: autofix
+  name: Fix failed builds and conflicts
+  description: >-
+    When the checks of a pull request fail or it conflicts with its base branch,
+    a coder repairs it on its own branch and a reviewer validates the result.
+  workflows: [fix-pull-requests]
+  agents: [github-coder, github-reviewer]
+  needs: [app, repositories, permissions, tool_server, workflows_app]
+  rules:
+    - name: "carrier: failed builds and conflicts"
+      origin: setup:github:autofix
+      events: [check_run]
+      pull_request: true
+      conclusions: [failure, timed_out]
+      exclude_labels: [carrier-fixing, carrier-needs-human]
+      action: workflow
+      workflow_id: github-fix-pull-requests
+      dedupe: pr_head
+      wait_for_all_checks: true
+      on_conflict: true
+      restart_on_conflict: true
+      skip_forks: true
+      skip_drafts: true
+
+- key: autobump
+  name: Keep dependencies up to date
+  description: >-
+    Dependabot opens pull requests for updates. carrier validates every one,
+    repairs what breaks and approves it; a GitHub Actions workflow in the
+    repository merges what was approved.
+  includes: [autofix]
+  needs: [dependabot, merge_workflow]
+  rules:
+    # Green ones, too: nobody else looks at them.
+    - name: "carrier: dependency updates"
+      origin: setup:github:autobump
+      events: [check_run]
+      pull_request: true
+      authors: ["dependabot[bot]"]
+      exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+      action: workflow
+      workflow_id: github-fix-pull-requests
+      dedupe: pr_head
+      wait_for_all_checks: true
+      on_conflict: true
+      # Another update was merged first: work on it and approve it again.
+      restart_on_conflict: true
+      restart_ignores_labels: [carrier-approved]
+      skip_forks: true

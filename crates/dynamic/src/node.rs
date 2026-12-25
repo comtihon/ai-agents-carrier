@@ -4,20 +4,16 @@
 //! done. So the node keeps nothing that matters: whichever process executes it
 //! next goes on from the record and finds the attempts by their job runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_agents::concurrency::acp_agent;
-use carrier_agents::default_agent::DEFAULT_AGENT_ID;
-use carrier_agents::limits::{llm_quota_key, quota_key};
+use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
-use carrier_agents::usage::RuntimeSelection;
 use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting};
-use carrier_core::model::{AgentDefinition, Run, RunPause, RuntimeKind};
+use carrier_core::model::{Run, RunPause};
 use carrier_core::ports::{ChatAddon, Suspension};
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_expr::{python_str, render};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
 use chrono::{DateTime, Utc};
@@ -27,8 +23,7 @@ use crate::config::DynamicConfig;
 use crate::crew::{Crew, Kept, Room};
 use crate::dag::{lifted_outputs, reset_for_retry, result_of, Dag, Launch, QuotaNews, Scope};
 use crate::job::JobTask;
-use crate::ledger::Account;
-use crate::meta::{roster, LlmMetaAgent};
+use crate::meta::LlmMetaAgent;
 use crate::outcome::{JobEvent, News};
 use crate::pass::{Next, Pass, Resolution};
 use crate::quota::{Entry, StepQuota};
@@ -73,12 +68,12 @@ impl Node for DynamicNode {
             }
         }
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
-        let scope = match self.scope(&ctx, &run).await? {
+        let (mut record, leftover) = self.record(&ctx, &run)?;
+        let scope = match self.scope(&ctx, &run, &mut record.cast).await? {
             Ok(scope) => scope,
             Err(error) => return Ok(failed(Object::new(), error)),
         };
         let room = self.crew.find(&ctx.run_id, &self.step_id).filter(|_| carrier_core::step::is_replay(&ctx));
-        let (record, leftover) = self.record(&ctx, &run)?;
         for child in leftover {
             self.crew.end(&child, "Superseded by a retry of the run").await?;
         }
@@ -96,7 +91,8 @@ impl DynamicNode {
     /// A look at a plan that waits for its jobs; `None` = there is something
     /// to do.
     async fn glance(&self, ctx: &NodeContext) -> Result<Option<NodeOutcome>> {
-        let Some(room) = self.crew.find(&ctx.run_id, &self.step_id).filter(|room| room.is_quiet()) else {
+        let Some(room) = self.crew.find(&ctx.run_id, &self.step_id).filter(|room| room.is_quiet(self.deps.queue.now()))
+        else {
             return Ok(None);
         };
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
@@ -106,7 +102,7 @@ impl DynamicNode {
 
     /// Run the step again soon, or as soon as a job may start.
     fn look_again(&self, wake_at: Option<DateTime<Utc>>, update: Object) -> NodeOutcome {
-        let wake = wake_at.map(|at| (at - Utc::now()).to_std().unwrap_or_default());
+        let wake = wake_at.map(|at| (at - self.deps.queue.now()).to_std().unwrap_or_default());
         let after = wake.map_or(self.deps.pace.step, |wake| wake.min(self.deps.pace.step));
         NodeOutcome::Again { after, update, scratch: json!(Scratch { watching: true, ..Scratch::default() }) }
     }
@@ -127,51 +123,6 @@ impl DynamicNode {
         }
         let leftover = reset_for_retry(&mut record);
         Ok((record, leftover))
-    }
-
-    /// What this execution works with; the inner error fails the step.
-    async fn scope(&self, ctx: &NodeContext, run: &Run) -> Result<Result<Scope, String>> {
-        let mut config = self.config.clone();
-        if config.wants_default() && self.deps.agents.get(DEFAULT_AGENT_ID).await?.is_some() {
-            let runtime = match &self.deps.owners {
-                Some(owners) => owners.of(self.owner_id.as_deref()).await?,
-                None => RuntimeSelection::Default,
-            };
-            config.offer_default(runtime);
-        }
-        let (mut agents, mut keys) = (Vec::new(), BTreeMap::new());
-        for entry in &config.agent_pool {
-            let id = &entry.agent_id;
-            let Some(agent) = self.deps.agents.get(id).await? else {
-                let step = &self.step_id;
-                return Ok(Err(format!("dynamic step '{step}': agent '{id}' in the pool does not exist")));
-            };
-            let agent = entry.usage().apply(agent)?;
-            keys.insert(id.clone(), self.account(agent.clone()).await?);
-            agents.push(agent);
-        }
-        let request = match &self.request_template {
-            Some(template) => render(template, &ctx.state),
-            None => ctx.state.get("request").filter(|r| !r.is_null()).map(python_str).unwrap_or_default(),
-        };
-        Ok(Ok(Scope {
-            run_id: ctx.run_id.clone(),
-            account: Account::of(run, &self.step_id),
-            roster: roster(&config, &agents),
-            config,
-            request,
-            keys,
-            fail_on_quota: self.workflow.fail_on_quota,
-        }))
-    }
-
-    /// Whose quota the agent spends.
-    async fn account(&self, mut agent: AgentDefinition) -> Result<String> {
-        if let (RuntimeKind::Runner, Some(id)) = (agent.default_runtime, &agent.runner_id) {
-            let runner = self.deps.runners.get(id).await?;
-            agent.acp_agent = acp_agent(&agent, runner.as_ref());
-        }
-        Ok(quota_key(&agent))
     }
 }
 
@@ -235,7 +186,7 @@ impl<'a> Execution<'a> {
         Self {
             node,
             ctx,
-            dag: Dag::new(scope, record),
+            dag: Dag::new(scope, record, deps.queue.now()),
             meta: LlmMetaAgent { llms: Arc::clone(&planner.llms), provider, model },
             meta_key,
             quota,
@@ -259,6 +210,9 @@ impl<'a> Execution<'a> {
                 let step = &self.ctx.node;
                 return Err(Error::Internal(format!("step '{step}' waits for a decision, not for this answer")));
             }
+        }
+        if let Some(question) = self.dag.scope.vacancy.as_ref().filter(|_| !self.dag.record.status.is_over()) {
+            self.dag.needs_human(question);
         }
         self.take_up().await?;
         loop {

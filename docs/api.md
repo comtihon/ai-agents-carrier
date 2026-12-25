@@ -102,8 +102,8 @@ DELETE /api/v1/integrations/github/apps/{name}  remove what the UI stored; the d
 POST   /api/v1/integrations/github/apps/{name}/test      ask GitHub about it anew (super admin)
 POST   /api/v1/integrations/github/apps/{name}/manifest  "Create on GitHub": manifest with only the permissions asked for, no webhook (super admin)
 GET    /api/v1/integrations/github/app-names  their names, for the workflow editor (write permission; nothing else about them)
-GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards (super admin)
-PUT    /api/v1/integrations/github/policy     store them (super admin)
+GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards, and their `revision` (super admin)
+PUT    /api/v1/integrations/github/policy     store them; with the `revision` they were made from, 409 when somebody changed them since (super admin)
 GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
 GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
 GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
@@ -114,6 +114,10 @@ DELETE /api/v1/integrations/gbrain            remove the override: the deploymen
 POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
 GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
 POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
+GET    /api/v1/integrations/{integration}/setups        what the integration can set up: {configured, suggested, skipped, targets, setups: [{key, installed, agents, needs, ...}]} (super admin)
+POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}: the same with the prerequisites of these targets; changes nothing (super admin)
+POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
+POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)

@@ -7,6 +7,7 @@ use carrier_core::{json, Value};
 use super::api::{Installation, Repo};
 use super::events::GREEN_CONCLUSIONS;
 use super::gate::all_statuses;
+use super::policy::any_glob;
 use super::pull_guard::{state_of, PullState};
 use super::sync;
 use crate::shared::http::ApiResult;
@@ -17,8 +18,12 @@ pub(super) struct Question<'a> {
     /// The only head that counts; the text may be empty when a template found
     /// nothing, and then no head does.
     pub expected_head: Option<&'a str>,
+    /// The same for the base branch.
+    pub expected_base: Option<&'a str>,
     /// Wait for the checks, too.
     pub wait_for_checks: bool,
+    /// Public repositories where agents may use internal sources all the same.
+    pub research_in: &'a [String],
     /// Carrier's App, whose own checks are never waited for.
     pub own_slug: &'a str,
 }
@@ -31,6 +36,16 @@ pub(super) struct Answer {
 }
 
 impl Answer {
+    /// Nothing is in the way of the merge.
+    pub fn is_ready(&self) -> bool {
+        self.value["mergeable"] == true && self.value["checks"]["state"] == "green"
+    }
+
+    /// Whether it is about this commit and base branch.
+    pub fn is_about(&self, head: &str, base: &str) -> bool {
+        self.base == base && text(&self.value["head_sha"]).eq_ignore_ascii_case(head)
+    }
+
     pub async fn complete(mut self, client: &Installation, repo: &Repo) -> Value {
         let head = text(&self.value["head_sha"]);
         let outdated = sync::workflows_outdated(client, repo, &self.base, &head).await.unwrap_or_else(|error| {
@@ -138,6 +153,20 @@ async fn describe(
     Ok(json!({"state": state, "failing": failing, "pending": pending, "only_base_failures": only_base_failures}))
 }
 
+/// Whether agents that work on the pull request may look into tickets and
+/// internal documents: what they find can end up in a comment. Only when
+/// nobody but members of the repository reads it, or an administrator allowed
+/// it, and a person of the repository wrote the text that asks for it. A bot
+/// passes on what strangers wrote, such as release notes.
+fn may_use_internal_sources(pr: &Value, repo: &Repo, allowed: &[String]) -> bool {
+    let author = text(&pr["user"]["login"]);
+    let person = pr["user"]["type"] == "User" && !author.is_empty() && !author.to_lowercase().ends_with("[bot]");
+    let base = &pr["base"]["repo"];
+    let name = text(&base["full_name"]);
+    let own_branch = !name.is_empty() && text(&pr["head"]["repo"]["full_name"]) == name;
+    person && own_branch && (base["private"] == true || any_glob(allowed, repo.as_str()))
+}
+
 /// Look at the pull request once.
 pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, question: &Question<'_>) -> ApiResult<Look> {
     let pr = client.pull(repo, number).await?;
@@ -151,9 +180,11 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
         found.as_ref().is_none_or(|all| all.is_empty() || all.iter().any(|check| check.verdict == Verdict::Pending));
     let base = text(&pr["base"]["ref"]);
     let checks = describe(client, repo, &base, question.own_slug, found).await?;
+    let internal_sources = may_use_internal_sources(&pr, repo, question.research_in);
     let answer = |mergeable: bool, state: &str, reason: Option<String>| {
         let value = json!({
-            "mergeable": mergeable, "state": state, "head_sha": head, "reason": reason, "checks": checks,
+            "mergeable": mergeable, "state": state, "head_sha": head, "base_branch": base, "reason": reason,
+            "internal_sources": internal_sources, "checks": checks,
         });
         Answer { value, base: base.clone() }
     };
@@ -163,6 +194,10 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
         } else {
             format!("the head is {head} now, not {expected}")
         };
+        return Ok(Look::Done(answer(false, &state, Some(reason))));
+    }
+    if let Some(expected) = question.expected_base.filter(|expected| *expected != base) {
+        let reason = format!("the base branch is '{base}' now, not '{expected}'");
         return Ok(Look::Done(answer(false, &state, Some(reason))));
     }
     match pr["mergeable"].as_bool() {

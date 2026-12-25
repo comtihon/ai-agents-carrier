@@ -90,6 +90,16 @@ pub struct GitHubEvent {
     pub pr_state: String,
     pub pr_draft: bool,
     pub pr_merged: bool,
+    /// Whether its branch is in another repository, whose owner decides what
+    /// is in it. `null`: not known, which must be treated like `true`.
+    pub pr_from_fork: Option<bool>,
+    /// GitHub says it cannot be merged. Not for workflows, which ask again.
+    #[serde(skip)]
+    pub pr_conflicts: bool,
+    /// Set when the event says that the base branch is another one now: names
+    /// this change for the deduplication, as the head commit stays the same.
+    #[serde(skip)]
+    pub retargeted: Option<String>,
     pub labels: Vec<String>,
     pub update_type: Option<UpdateType>,
     pub update_type_source: Option<UpdateSource>,
@@ -145,6 +155,9 @@ impl GitHubEvent {
             pr_state: empty(),
             pr_draft: false,
             pr_merged: false,
+            pr_from_fork: None,
+            pr_conflicts: false,
+            retargeted: None,
             labels: Vec::new(),
             update_type: None,
             update_type_source: None,
@@ -185,6 +198,10 @@ impl GitHubEvent {
         self.pr_state = text(&pr["state"]);
         self.pr_draft = pr["draft"].as_bool().unwrap_or_default();
         self.pr_merged = pr["merged"].as_bool().unwrap_or_default() || !pr["merged_at"].is_null();
+        // The repository of a fork that was deleted is `null`.
+        let base = text(&pr["base"]["repo"]["full_name"]);
+        self.pr_from_fork = (!base.is_empty()).then(|| text(&pr["head"]["repo"]["full_name"]) != base);
+        self.pr_conflicts = pr["mergeable"] == false;
         self.labels = label_names(pr);
     }
 
@@ -280,7 +297,7 @@ pub fn events(kind: EventKind, payload: &Value, delivery_id: &str) -> Vec<GitHub
     match kind {
         EventKind::CheckRun | EventKind::CheckSuite => checks(base, &payload[kind.as_str()], kind),
         EventKind::Issues | EventKind::IssueComment => issue(base, payload).into_iter().collect(),
-        EventKind::PullRequest => pull_request(base, &payload["pull_request"]).into_iter().collect(),
+        EventKind::PullRequest => pull_request(base, payload).into_iter().collect(),
         EventKind::Push => push(base, payload).into_iter().collect(),
         EventKind::DependabotAlert => alert(base, &payload["alert"]).into_iter().collect(),
     }
@@ -357,10 +374,16 @@ fn issue(mut event: GitHubEvent, payload: &Value) -> Option<GitHubEvent> {
     Some(event)
 }
 
-fn pull_request(mut event: GitHubEvent, pr: &Value) -> Option<GitHubEvent> {
+fn pull_request(mut event: GitHubEvent, payload: &Value) -> Option<GitHubEvent> {
+    let pr = &payload["pull_request"];
     pr["number"].as_u64()?;
     event.set_pull_request(pr);
     event.branch = event.head_branch.clone();
+    if event.action == "edited" && payload["changes"]["base"]["ref"]["from"].is_string() {
+        // With the time: it may come back to a branch it had before.
+        let at: String = text(&pr["updated_at"]).chars().filter(char::is_ascii_alphanumeric).collect();
+        event.retargeted = Some(format!("{}@{at}", event.base_branch));
+    }
     Some(event)
 }
 

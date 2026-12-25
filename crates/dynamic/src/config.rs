@@ -7,8 +7,10 @@ use carrier_agents::default_agent::DEFAULT_AGENT_ID;
 use carrier_agents::setup::access::{parse_access, AccessMap};
 use carrier_agents::usage::{AgentUse, RuntimeSelection};
 use carrier_core::model::AgentAddon;
+use carrier_core::selection::role_names;
 use carrier_core::step::Step;
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::{Condition, Missing};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -86,6 +88,18 @@ impl Automation {
 #[serde(default)]
 pub struct PoolAgent {
     pub agent_id: String,
+    /// Take an agent that has one of these roles, the best first. `agent_id`
+    /// then names the place for the plan and is the agent to use when nobody
+    /// has the role; without it the place is called like the first role.
+    #[serde(deserialize_with = "role_names")]
+    pub role: Vec<String>,
+    /// The place may stay empty when nobody has the role.
+    pub optional: bool,
+    /// Of an optional place: it stays empty unless this holds for the state.
+    pub when: Option<String>,
+    /// The agent the author named next to `role`.
+    #[serde(skip)]
+    pub fallback: Option<String>,
     /// Jobs it may do at a time.
     #[serde(deserialize_with = "count")]
     pub max_instances: Option<u32>,
@@ -99,6 +113,15 @@ pub struct PoolAgent {
 }
 
 impl PoolAgent {
+    /// Whether nobody may take the place now. What cannot be told is no
+    /// permission.
+    pub(crate) fn is_closed(&self, state: &Object) -> bool {
+        let holds = |when: &String| {
+            Condition::parse(when).is_ok_and(|when| when.try_eval(state, Missing::Fallback).unwrap_or(false))
+        };
+        !self.when.as_ref().is_none_or(holds)
+    }
+
     /// Carrier's own agent as it is offered when the author did not list it.
     pub fn fallback(runtime: RuntimeSelection) -> Self {
         Self { agent_id: DEFAULT_AGENT_ID.into(), max_instances: Some(2), runtime, ..Self::default() }
@@ -256,6 +279,11 @@ pub struct JobSpec {
     /// Ids from the step's `datasources`.
     #[serde(default)]
     pub datasources: Vec<String>,
+    /// The agent of the pool that looks up what this job asks for with
+    /// `delegate`, once, without asking the meta-agent. Empty: nobody does,
+    /// and the job is told to go on without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
 }
 
 /// A `dynamic` step's own fields. Unknown ones are ignored.
@@ -263,6 +291,9 @@ pub struct JobSpec {
 #[serde(default)]
 pub struct DynamicConfig {
     pub agent_pool: Vec<PoolAgent>,
+    /// Dynamic steps whose workers must not work here: nobody checks what they
+    /// made themselves.
+    pub independent_of: Vec<String>,
     /// Offer carrier's built-in agent for jobs no other agent fits.
     pub default_agent: bool,
     #[serde(rename = "jobs")]
@@ -278,7 +309,8 @@ pub struct DynamicConfig {
     pub dispatcher_instructions: String,
     pub shared_volume: Option<SharedVolume>,
     pub repo: Option<RepoConfig>,
-    /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to.
+    /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to. May
+    /// be templates, such as `{github_event.repo}`.
     pub github_repositories: Vec<String>,
     /// Narrows the MCP servers of every job; `null` denies a server.
     pub mcp_access: Object,
@@ -288,6 +320,7 @@ impl Default for DynamicConfig {
     fn default() -> Self {
         Self {
             agent_pool: Vec::new(),
+            independent_of: Vec::new(),
             default_agent: true,
             slots: JobSlots::default(),
             plan: None,
@@ -353,7 +386,8 @@ impl DynamicConfig {
     /// names the step.
     pub fn parse(step: &Step) -> Result<Self, Vec<String>> {
         let named = |problem: String| format!("step '{}': {problem}", step.id);
-        let config: Self = read(step.config.clone()).map_err(|problem| vec![named(problem)])?;
+        let mut config: Self = read(step.config.clone()).map_err(|problem| vec![named(problem)])?;
+        config.name_places();
         let problems = config.problems();
         if problems.is_empty() {
             Ok(config)
@@ -365,6 +399,16 @@ impl DynamicConfig {
     /// [`Self::parse`] with all problems in one error.
     pub fn of(step: &Step) -> Result<Self> {
         Self::parse(step).map_err(|problems| Error::Invalid(problems.join("; ")))
+    }
+
+    fn name_places(&mut self) {
+        for entry in self.agent_pool.iter_mut().filter(|entry| !entry.role.is_empty()) {
+            if entry.agent_id.trim().is_empty() {
+                entry.agent_id.clone_from(&entry.role[0]);
+            } else {
+                entry.fallback = Some(entry.agent_id.clone());
+            }
+        }
     }
 
     fn problems(&self) -> Vec<String> {
@@ -416,6 +460,17 @@ impl DynamicConfig {
             if agent.agent_id.trim().is_empty() {
                 found.push(format!("agent_pool[{at}]: agent_id is missing"));
             }
+            if agent.optional && (agent.role.is_empty() || agent.fallback.is_some()) {
+                found.push(format!("agent_pool[{at}]: optional is for a role without an agent_id"));
+            }
+            if let Some(when) = &agent.when {
+                if !agent.optional {
+                    found.push(format!("agent_pool[{at}]: when is for an optional role"));
+                }
+                if let Err(error) = Condition::parse(when) {
+                    found.push(format!("agent_pool[{at}].when: {error}"));
+                }
+            }
             if let Err(error) = access(&agent.mcp_access) {
                 found.push(format!("agent_pool[{at}]: {error}"));
             }
@@ -434,6 +489,22 @@ impl DynamicConfig {
             found.push("plan is empty: list the jobs, or leave plan out to let the meta-agent plan".into());
         }
         found
+    }
+
+    /// Fill in the templates of `github_repositories`. One that names no
+    /// repository is an error: an empty list means all of them.
+    pub(crate) fn render_repositories(&mut self, state: &Object) -> Result<(), String> {
+        for repository in self.github_repositories.iter_mut().filter(|name| name.contains('{')) {
+            let name = carrier_expr::render(repository, state).trim().to_owned();
+            let part = |part: &str| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            if !name.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo)) {
+                return Err(format!("github_repositories: '{repository}' names no repository (owner/name)"));
+            }
+            *repository = name;
+        }
+        Ok(())
     }
 
     /// Add the built-in agent, unless the author listed it or forbade it;

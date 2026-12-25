@@ -1,12 +1,15 @@
 //! Waiting for the quota of runtimes and of the model.
 
+use std::sync::{Arc, Mutex};
+
 use carrier_agents::limits::{LimitKind, LimitPolicy, UsageLimit, RESUME_NOTE};
-use carrier_agents::quota::Claim;
+use carrier_agents::quota::{Claim, Clock};
 use carrier_core::model::{Run, RunStatus, StepStatus};
 use carrier_core::{json, Error};
 use carrier_dynamic::outcome::{JobOutcome, Spent};
 use carrier_dynamic::record::JobStatus;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::future::join_all;
 
 use crate::support::*;
 
@@ -16,13 +19,37 @@ fn limited(agent: &str) -> JobOutcome {
     JobOutcome { spent: Some(Spent { key: format!("agent:{agent}"), limit }), ..failed("You've hit your usage limit") }
 }
 
-/// Until `limited` jobs can go on at `ms` from now.
-fn briefly(agent: &str, ms: i64) -> JobOutcome {
+/// Out of quota until `at`.
+fn limited_until(agent: &str, at: DateTime<Utc>) -> JobOutcome {
     let mut outcome = limited(agent);
-    let at = Utc::now() + TimeDelta::milliseconds(ms);
     let spent = outcome.spent.as_mut().unwrap();
     (spent.limit.resets_at, spent.limit.resume_at) = (Some(at), at);
     outcome
+}
+
+const HOUR: TimeDelta = TimeDelta::hours(1);
+
+/// Time that passes only when a test says so.
+#[derive(Clone)]
+struct Time(Arc<Mutex<DateTime<Utc>>>);
+
+impl Time {
+    fn stopped() -> Self {
+        Self(Arc::new(Mutex::new(Utc::now())))
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+
+    fn pass(&self, time: TimeDelta) {
+        *self.0.lock().unwrap() += time;
+    }
+
+    fn clock(&self) -> Clock {
+        let time = self.clone();
+        Arc::new(move || time.now())
+    }
 }
 
 fn parked(run: &Run, key: &str) {
@@ -63,20 +90,81 @@ async fn a_step_that_can_only_wait_for_quota_holds_nothing() {
 
 #[tokio::test]
 async fn while_others_work_the_step_takes_its_turn_itself() {
-    let world = World::new().await;
+    let time = Time::stopped();
+    let world = World::at(time.clock()).await;
     world.workers.hold("other");
     world.model.will(add(&[code("a", &[]), check("other", &[])]));
     world.model.will(finish());
-    world.workers.will("a", briefly("coder", 80));
+    world.workers.will("a", limited_until("coder", time.now() + HOUR));
     let id = world.start(json!({})).await;
     eventually("the pause is shown", || async { world.get(&id).await.pause.is_some() }).await;
     let run = world.get(&id).await;
     assert_eq!((run.status, run.pause.unwrap().job_ids), (RunStatus::Running, vec!["a".to_owned()]));
+    assert_eq!(world.workers.ran("a"), 1);
+    time.pass(HOUR);
     world.started("a", 2).await;
     world.workers.release("other");
     let run = world.settled(&id).await;
     completed(&run);
     assert_eq!((reasons(&run, "a"), run.pause), (vec!["initial", "resume"], None));
+}
+
+/// Time and a clock that goes on a millisecond with every look, so that what
+/// happens between two looks takes a while, as on a busy machine.
+fn ticking() -> (Time, Clock) {
+    let time = Time::stopped();
+    let clock = time.clone();
+    let clock = Arc::new(move || {
+        clock.pass(TimeDelta::milliseconds(1));
+        clock.now()
+    });
+    (time, clock)
+}
+
+#[tokio::test]
+async fn a_limit_may_end_at_any_moment_while_others_work() {
+    let limits = (1..40).map(|ms| async move {
+        let (time, clock) = ticking();
+        let world = World::at(clock).await;
+        world.workers.hold("other");
+        world.workers.will("a", limited_until("coder", time.now() + TimeDelta::milliseconds(ms)));
+        let id = world.start(json!({"plan": [code("a", &[]), check("other", &[])]})).await;
+        // Nothing but its own clock wakes the step: the other job works on.
+        eventually(&format!("a limit of {ms} ms is over"), || async { world.workers.ran("a") == 2 }).await;
+        world.workers.release("other");
+        let run = world.settled(&id).await;
+        completed(&run);
+        assert_eq!((reasons(&run, "a"), world.model.asked()), (vec!["initial", "resume"], 0), "{ms} ms");
+    });
+    join_all(limits).await;
+}
+
+#[tokio::test]
+async fn a_limit_may_end_at_any_moment_when_nothing_else_works() {
+    let limits = (1..40).map(|ms| async move {
+        let (time, clock) = ticking();
+        let world = World::at(clock).await;
+        world.workers.will("a", limited_until("coder", time.now() + TimeDelta::milliseconds(ms)));
+        let mut run = world.run(json!({"plan": [code("a", &[])]})).await;
+        if run.status == RunStatus::WaitingQuota {
+            time.pass(HOUR);
+            world.releases().advance("agent:coder").await.unwrap();
+            run = world.settled(&run.id).await;
+        }
+        completed(&run);
+        assert_eq!((reasons(&run, "a"), world.model.asked()), (vec!["initial", "resume"], 0), "{ms} ms");
+    });
+    join_all(limits).await;
+}
+
+#[tokio::test]
+async fn the_rest_of_the_model_may_end_during_a_pass() {
+    let world = World::at(ticking().1).await;
+    // Unusable: it is asked again 2 ms later.
+    (0..3).for_each(|_| world.model.will(json!("no idea")));
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(finish());
+    completed(&world.run(json!({})).await);
 }
 
 #[tokio::test]
