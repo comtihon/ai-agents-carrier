@@ -76,11 +76,8 @@ impl SetupSupport for GitHubSetups {
     }
 
     async fn install_rules(&self, rules: &[&Object], targets: &[String], actor: Option<&str>) -> Result<Vec<String>> {
-        let (policy, changed) = rules::merge(self.github.policy_to_change().await?, rules::parse(rules)?, targets)?;
-        if !changed.is_empty() {
-            self.github.store_policy(&policy, actor).await?;
-        }
-        Ok(changed)
+        let rules = rules::parse(rules)?;
+        self.github.change_policy(actor, |policy| rules::merge(policy, rules.clone(), targets)).await
     }
 
     async fn propose(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Proposal>> {

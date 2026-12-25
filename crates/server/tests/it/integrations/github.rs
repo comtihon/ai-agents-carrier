@@ -272,3 +272,16 @@ async fn a_selected_setup_is_ready_to_work() {
     let mine = json!({ "id": "mine", "name": "Mine", "managed_by": "integration:github" });
     assert!(api.post("/api/v1/agents", mine).await.expect(201)["managed_by"].is_null());
 }
+
+#[tokio::test]
+async fn two_people_who_edit_the_rules_do_not_undo_each_others_work() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let path = "/api/v1/integrations/github/policy";
+    let policy = api.call("GET", path, None).await.expect(200);
+    let stored = api.call("PUT", path, Some(&policy)).await.expect(200);
+    assert_ne!(stored["revision"], policy["revision"]);
+    api.call("PUT", path, Some(&policy)).await.expect(409);
+    // Without a revision nothing is compared.
+    api.call("PUT", path, Some(&json!({ "rules": policy["rules"] }))).await.expect(200);
+}
