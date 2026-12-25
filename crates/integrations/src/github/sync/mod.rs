@@ -29,13 +29,14 @@ use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::apps::Needs;
+use super::forks::BRANCH;
 use super::policy::is_protected;
 use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
 use tree::{Conflict, Merge, Resolutions};
-use workflows::brings_workflows;
+use workflows::{brings_workflows, merge_into_update};
 
 pub(crate) use access::AgentAccess;
 pub(super) use change::{Answer, Kind, Policy, Task};
@@ -120,6 +121,14 @@ impl Branches {
             return Ok(Err(format!("'{}' is a protected branch", branches.head)));
         }
         Ok(Ok(branches))
+    }
+
+    /// What the base branch would make of the head.
+    async fn merge(&self, client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Merge> {
+        if self.head.starts_with(BRANCH) {
+            return merge_into_update(client, repo, commits).await;
+        }
+        tree::merge(client, repo, commits, &Resolutions::new()).await
     }
 
     fn message(&self) -> String {
@@ -208,7 +217,8 @@ impl Writers<'_> {
         W: Future<Output = ApiResult<()>>,
     {
         let may_help = self.fallback.is_some() && may_lack_workflows(&error);
-        if !may_help || !brings_workflows(main, repo, commits).await? {
+        // Not known is no reason to give up: GitHub checks the other App as well.
+        if !may_help || brings_workflows(main, repo, commits).await? == Some(false) {
             return Err(error);
         }
         match self.named(self.fallback, main, repo, &Needs::WORKFLOWS).await {
@@ -319,7 +329,7 @@ pub(super) async fn look(
         // GitHub is still looking.
         None => return Ok(Look::Again(Progress { awaited: None, ..progress })),
         Some(true) => Update::Theirs,
-        Some(false) => match tree::merge(client, repo, &commits, &Resolutions::new()).await? {
+        Some(false) => match branches.merge(client, repo, &commits).await? {
             Merge::Conflicts(found) => {
                 if progress.starts < MAX_STARTS
                     && workflows::bring_ahead((client, writers), repo, &branches, &commits, &found).await?

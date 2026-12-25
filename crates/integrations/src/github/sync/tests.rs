@@ -356,6 +356,12 @@ async fn the_fallback_app_brings_workflow_files_of_the_base_branch() {
     waiting(look(&node(&hub, fallback()), None).await);
     assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43", "ghs_inst43", "ghs_inst43"]);
 
+    // GitHub does not list all files, so carrier cannot know: it tries.
+    let hub = workflows_ahead(true).await;
+    hub.api.on(&format!("GET {REPO}/git/trees/tiptree"), 200, json!({"truncated": true, "tree": []}));
+    waiting(look(&node(&hub, fallback()), None).await);
+    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43"]);
+
     // Without one it is as before.
     let hub = workflows_ahead(true).await;
     assert_eq!(sync(&hub).await["status"], "conflict");

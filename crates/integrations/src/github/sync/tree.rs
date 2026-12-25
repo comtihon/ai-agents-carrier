@@ -31,6 +31,9 @@ pub(super) struct Conflict {
 pub(super) enum Resolution {
     Content(String),
     Delete,
+    /// As it is on that side, also when it is not there.
+    Ours,
+    Theirs,
 }
 
 /// Content for files that are in conflict, by path.
@@ -169,6 +172,11 @@ async fn decide(
     if ours == base {
         return Ok(Ok(File::Same(theirs.cloned())));
     }
+    match resolution {
+        Some(Resolution::Ours) => return Ok(Ok(File::Same(ours.cloned()))),
+        Some(Resolution::Theirs) => return Ok(Ok(File::Same(theirs.cloned()))),
+        _ => {}
+    }
     let plain = [ours, theirs].into_iter().flatten().all(Entry::is_file);
     if !plain {
         return Ok(Err("a symlink or submodule changed on both sides".into()));
@@ -179,7 +187,7 @@ async fn decide(
             let mode = ours.or(theirs).map_or(FILE, |entry| &entry.mode).to_owned();
             return Ok(Ok(File::Text { mode, content: content.clone() }));
         }
-        None => {}
+        _ => {}
     }
     let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
         let why = if base.is_none() { "both sides added it" } else { "one side deleted it, the other changed it" };

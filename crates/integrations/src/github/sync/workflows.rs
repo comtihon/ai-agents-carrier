@@ -5,7 +5,7 @@ use carrier_core::{json, Value};
 
 use super::change::is_workflow;
 use super::git::{Tree, FILE};
-use super::tree::{Commits, Conflict};
+use super::tree::{self, Commits, Conflict, Merge, Resolution, Resolutions};
 use super::{Branches, Writers};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
@@ -19,7 +19,11 @@ fn brought<'a>(last: &'a Tree, ours: &Tree, theirs: &'a Tree) -> Vec<&'a String>
     paths.filter(|path| is_workflow(path)).filter(changed).collect()
 }
 
-async fn trees(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Option<[(String, Tree); 3]>> {
+async fn trees(
+    client: &Installation,
+    repo: &Repo,
+    commits: &Commits,
+) -> ApiResult<Option<[(String, Tree); 3]>> {
     let trees = tokio::try_join!(
         client.tree(repo, &commits.base),
         client.tree(repo, &commits.ours),
@@ -31,10 +35,25 @@ async fn trees(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResu
     })
 }
 
-/// Whether merging `theirs` changes workflow files of `ours`.
-pub(super) async fn brings_workflows(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<bool> {
+/// Whether merging `theirs` changes workflow files of `ours`. `None` when
+/// GitHub does not list all files.
+pub(super) async fn brings_workflows(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Option<bool>> {
     let trees = trees(client, repo, commits).await?;
-    Ok(trees.is_some_and(|[(_, last), (_, ours), (_, theirs)]| !brought(&last, &ours, &theirs).is_empty()))
+    Ok(trees.map(|[(_, last), (_, ours), (_, theirs)]| !brought(&last, &ours, &theirs).is_empty()))
+}
+
+/// [`tree::merge`] of the base branch into an update of its fork. In workflow
+/// files the fork's side counts, which the base branch has: it runs there
+/// already, and nobody has to look at it.
+pub(super) async fn merge_into_update(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Merge> {
+    let merge = tree::merge(client, repo, commits, &Resolutions::new()).await?;
+    let Merge::Conflicts(found) = &merge else { return Ok(merge) };
+    let workflows = found.iter().filter(|conflict| is_workflow(&conflict.path));
+    let fork_side: Resolutions = workflows.map(|c| (c.path.clone(), Resolution::Theirs)).collect();
+    if fork_side.is_empty() {
+        return Ok(merge);
+    }
+    tree::merge(client, repo, commits, &fork_side).await
 }
 
 /// Commit the workflow files of the base branch before somebody resolves
@@ -71,7 +90,7 @@ pub(super) async fn bring_ahead(
     match write.await {
         Ok(()) => Ok(true),
         // The conflict is reported as it is; whoever solves it learns about these files.
-        Err(error) if error.status.is_some_and(|status| (400..500).contains(&status)) => {
+        Err(error) if error.status.is_some_and(|status| (400..500).contains(&status) && status != 429) => {
             tracing::info!(repo = repo.as_str(), %error, "GitHub: workflow files of the base branch were not brought");
             Ok(false)
         }

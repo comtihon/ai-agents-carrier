@@ -122,7 +122,7 @@ impl ResolveTool<'_> {
         }
         let commits = Commits { base: compared.merge_base, ours: branches.head_sha.clone(), theirs: base_sha };
         // GitHub would refuse the merge at the end, after all the work.
-        if !self.0.can_change_workflows() && brings_workflows(&client, &repo, &commits).await? {
+        if !self.0.can_change_workflows() && brings_workflows(&client, &repo, &commits).await? == Some(true) {
             return Err(self.refuse_workflows(&client, &repo, &commits).await?);
         }
         let merged = match tree::merge(&client, &repo, &commits, &resolutions).await? {
