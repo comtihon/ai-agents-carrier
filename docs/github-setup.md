@@ -495,7 +495,7 @@ GitHub lets an App write only with **Workflows: write**. Two ways:
 |---|---|---|
 | Setup | give the main App **Workflows: write** and accept the new permission on the installation | add a second App named `workflows` |
 | Who holds the permission | the App whose tokens agents get; carrier leaves the permission out of them | an App no agent ever gets a token of |
-| In `fix-pull-requests.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
+| In `fix-pull-requests.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows`, and write `github_fallback_app: main` | nothing to change |
 
 For B: in **Administration → GitHub → Additional Apps** add `workflows` with
 *Create on GitHub* and the permissions **Contents: write** and **Workflows:
@@ -512,7 +512,16 @@ GITHUB_EXTRA_APP_WORKFLOWS_PRIVATE_KEY=<the whole .pem file>
 ```
 
 With neither, everything below works as well, except that a person gets the
-changes of workflow files.
+changes of workflow files, and conflicts in pull requests whose base branch has
+newer workflow files.
+
+A `fix-pull-requests` that you imported before carrier had `github_fallback_app`
+asks a person for these conflicts, too. Add this line to its step `repair`, below
+`github_repositories`:
+
+```yaml
+    github_fallback_app: workflows
+```
 
 ### 2. The agents
 
@@ -614,6 +623,7 @@ again if the head is new.
 | Issue rules never fire; `github` steps on issues get 403 | The App was created without the **Issues** permission and events. Add them and have the installation owner accept: [Update an existing App](github.md#update-an-existing-app-new-permissions-or-events) |
 | Agents cannot read CI logs | Add the optional **Actions** read permission (B1) and accept the new permissions on the installation |
 | Agents cannot push a change under `.github/workflows/` | On purpose. Let them [propose it](github.md#changes-agents-may-not-push), or give that agent `workflows: write` in its access level, if the App has it |
+| An agent reports *the base branch changed files in .github/workflows … A person has to merge the base branch* | Its step names no App for such merges: add [`github_fallback_app`](github.md#merges-with-workflow-files). If it names one, the message says why that App cannot be used |
 | A step says *the GitHub App 'x' cannot be used* | The rest of the message says why: no App of that name, a missing setting, not installed on the repository, or a missing permission. After a change on GitHub, *Test* it |
 | *Create GitHub App* is disabled | No key for typed-in secrets: set `INTEGRATION_SECRET_LOCAL_KEY` (or `GITHUB_SECRET_KMS_KEY` / `INTEGRATION_SECRET_KMS_KEY`), or use [path B](#path-b-by-hand-configured-through-the-environment) |
 | GitHub returns to a wrong host after creating or installing | `UI_BASE_URL` (or `BASE_URL`) points elsewhere. Set it to the URL you open carrier's UI at |

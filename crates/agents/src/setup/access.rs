@@ -89,6 +89,19 @@ pub fn parse_access(value: &Value) -> Result<AccessMap> {
     servers.iter().map(parse).collect()
 }
 
+/// Check a step's `github_fallback_app`. The name is fixed when the workflow is
+/// saved: a template must not choose an App.
+pub fn check_fallback_app(name: Option<&str>, repositories: &[String]) -> Result<()> {
+    let Some(name) = name.filter(|name| !name.trim().is_empty()) else { return Ok(()) };
+    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(Error::Invalid(format!("github_fallback_app: '{name}' is not the name of a GitHub App")));
+    }
+    if repositories.is_empty() {
+        return Err(Error::Invalid("github_fallback_app needs github_repositories: where the App may write".into()));
+    }
+    Ok(())
+}
+
 /// What an agent may do on one server in one step.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectiveAccess {

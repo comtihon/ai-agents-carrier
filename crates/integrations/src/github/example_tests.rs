@@ -40,13 +40,18 @@ type Script = Arc<Mutex<HashMap<String, VecDeque<Visit>>>>;
 /// Deliveries that arrive while an agent works.
 type Mail = Arc<Mutex<Vec<(Arc<Router>, Value)>>>;
 
+/// Calls of `merge_base_branch` the next agent makes first, and the answers.
+type Merges = Arc<Mutex<(Vec<Value>, Vec<Result<Value>>)>>;
+
 /// `dynamic` with its real configuration and scripted agents.
 #[derive(Clone)]
 struct Agents {
     hub: Arc<Hub>,
     script: Script,
     mail: Mail,
+    merges: Merges,
     step: String,
+    config: Arc<DynamicConfig>,
 }
 
 impl StepType for Agents {
@@ -59,14 +64,19 @@ impl StepType for Agents {
     }
 
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
-        DynamicConfig::of(step)?;
-        Ok(Arc::new(Self { step: step.id.clone(), ..self.clone() }))
+        let config = Arc::new(DynamicConfig::of(step)?);
+        Ok(Arc::new(Self { step: step.id.clone(), config, ..self.clone() }))
     }
 }
 
 #[async_trait]
 impl Node for Agents {
     async fn run(&self, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+        let calls = std::mem::take(&mut self.merges.lock().unwrap().0);
+        for call in calls {
+            let answer = self.merge(call).await;
+            self.merges.lock().unwrap().1.push(answer);
+        }
         let visit = self.script.lock().unwrap().get_mut(&self.step).and_then(VecDeque::pop_front);
         let visit = visit.unwrap_or_else(|| panic!("nobody expected '{}' to start", self.step));
         let outcome = visit(&self.hub).map(NodeOutcome::Done);
@@ -90,6 +100,7 @@ struct World {
     hub: Arc<Hub>,
     script: Script,
     mail: Mail,
+    merges: Merges,
     /// Of the pull request.
     author: &'static str,
     workflow: &'static str,
@@ -112,8 +123,8 @@ impl World {
             .on(&format!("POST {issue}/labels"), 200, json!([]))
             .on(&format!("POST {issue}/comments"), 201, json!({"id": 1}))
             .on(&format!("DELETE {issue}/labels/carrier%2Dfixing"), 200, json!([]));
-        let (script, mail) = (Script::default(), Mail::default());
-        Self { hub: Arc::new(hub), script, mail, author: "dependabot[bot]", workflow: EXAMPLE }
+        let (script, mail, merges) = (Script::default(), Mail::default(), Merges::default());
+        Self { hub: Arc::new(hub), script, mail, merges, author: "dependabot[bot]", workflow: EXAMPLE }
     }
 
     fn visit(&self, step: &str, visit: impl FnOnce(&Hub) -> Result<Object, NodeError> + Send + 'static) {
@@ -128,8 +139,14 @@ impl World {
 
     /// The workflow, stored and ready to run.
     async fn service(&self) -> (Store, Arc<RunService>, String) {
-        let agents =
-            Agents { hub: self.hub.clone(), script: self.script.clone(), mail: self.mail.clone(), step: String::new() };
+        let agents = Agents {
+            hub: self.hub.clone(),
+            script: self.script.clone(),
+            mail: self.mail.clone(),
+            merges: self.merges.clone(),
+            step: String::new(),
+            config: Arc::default(),
+        };
         let mut registry = StepRegistry::new();
         let types: [Arc<dyn StepType>; 3] = [
             Arc::new(GitHubTrigger::new(self.hub.github.clone())),

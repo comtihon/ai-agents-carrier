@@ -58,6 +58,9 @@ pub struct SetupContext {
     pub mcp_access: Vec<AccessMap>,
     /// `owner/name` or `name`; empty = whatever the installation covers.
     pub github_repositories: Vec<String>,
+    /// GitHub App that carrier commits an agent's merges with when they bring
+    /// workflow files along. Only the broker learns of it, through the grant.
+    pub github_fallback_app: Option<String>,
     /// Source id → operations a dynamic step grants on top of the add-ons.
     pub data_sources: BTreeMap<String, Vec<String>>,
     pub brain_access: BrainAccess,

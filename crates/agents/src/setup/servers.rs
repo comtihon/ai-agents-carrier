@@ -64,7 +64,7 @@ impl AgentSetup {
     ) -> Result<()> {
         let name = &server.name;
         if server.brokered() && from.grants.broker_active() {
-            self.add_brokered(server, access, &ctx.github_repositories);
+            self.add_brokered(server, access, ctx);
             return Ok(());
         }
         if server.broker_only() {
@@ -102,7 +102,8 @@ impl AgentSetup {
     }
 
     /// The agent gets carrier's proxy and a grant, never the credential.
-    pub(super) fn add_brokered(&mut self, server: &McpIntegration, access: EffectiveAccess, repositories: &[String]) {
+    pub(super) fn add_brokered(&mut self, server: &McpIntegration, access: EffectiveAccess, ctx: &SetupContext) {
+        let repositories = ctx.github_repositories.as_slice();
         let name = server.name.clone();
         let github = server.auth == McpAuth::GithubApp;
         // Clone credentials are for listed repositories only, never for
@@ -123,6 +124,9 @@ impl AgentSetup {
         let mut options = Object::new();
         if github && !repositories.is_empty() {
             options.insert("repositories".into(), json!(repositories));
+            if let Some(app) = &ctx.github_fallback_app {
+                options.insert("fallback_app".into(), json!(app));
+            }
         }
         if let Some(permissions) = access.permissions.filter(|_| github) {
             options.insert("permissions".into(), json!(permissions));

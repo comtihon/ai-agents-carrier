@@ -168,15 +168,24 @@ impl McpSession {
         writes.then_some(limits)
     }
 
-    async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<Value> {
-        let access = own_access(&self.upstream, limits)?;
+    /// The App the step's author named for merges with workflow files.
+    fn fallback_app(&self) -> Option<&str> {
+        self.sender.grant.mcp_opts.get(&self.upstream.server.name)?.get("fallback_app")?.as_str()
+    }
+
+    /// The answer, and the App that wrote instead of the agent's token.
+    async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<(Value, Option<String>)> {
+        let access = AgentAccess { fallback_app: self.fallback_app(), ..own_access(&self.upstream, limits)? };
         let answer = match tool {
             UploadTool::NAME => self.announce(access, arguments).await,
             _ => ResolveTool(access).call(arguments).await,
         };
         match answer {
-            Ok(answer) => Ok(json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false})),
-            Err(error) if Self::is_for_the_agent(&error) => Ok(failed_call(&error.to_string())),
+            Ok(answer) => {
+                let app = answer["app"].as_str().map(str::to_owned);
+                Ok((json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false}), app))
+            }
+            Err(error) if Self::is_for_the_agent(&error) => Ok((failed_call(&error.to_string()), None)),
             Err(error) => Err(error),
         }
     }
@@ -189,7 +198,7 @@ impl McpSession {
 
 pub(super) fn own_access<'a>(upstream: &'a Upstream, limits: &'a Narrowing) -> Result<AgentAccess<'a>> {
     let Narrowing { repositories, permissions } = limits;
-    Ok(AgentAccess { github: upstream.github()?, repositories, permissions })
+    Ok(AgentAccess { github: upstream.github()?, repositories, permissions, fallback_app: None })
 }
 
 #[async_trait]
@@ -232,15 +241,19 @@ impl McpService for McpSession {
         }
         let called = async {
             if !self.is_own(tool) {
-                return self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await;
+                return Ok((self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await?, None));
             }
             match self.own_limits(tool) {
                 Some(limits) => self.call_own(tool, &limits, arguments).await,
-                None => Ok(failed_call("this tool needs github_repositories and contents: write")),
+                None => Ok((failed_call("this tool needs github_repositories and contents: write"), None)),
             }
         };
         match called.await {
-            Ok(result) => {
+            Ok((result, Some(app))) => {
+                tracing::info!("broker_audit {}", audit.record_as(&app, &self.sender, tool, "ok"));
+                Ok(result)
+            }
+            Ok((result, None)) => {
                 log(if result["isError"] == true { "error" } else { "ok" });
                 Ok(result)
             }

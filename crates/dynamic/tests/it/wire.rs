@@ -105,6 +105,7 @@ async fn a_job_is_told_where_and_how_to_work() {
         "repo": {"url": "https://git/x.git", "verify": ["make test"]},
         "shared_volume": {"mount_point": "/shared"},
         "github_repositories": ["o/r"],
+        "github_fallback_app": "workflows",
         "mcp_access": {"jira": null},
     });
     let run = world.run(more).await;
@@ -123,6 +124,7 @@ async fn a_job_is_told_where_and_how_to_work() {
     assert_eq!((&task.input["request"], &task.input["task"]), (&json!("build A and B"), &json!("do a")));
     let config = &task.step.config;
     assert_eq!(config["github_repositories"], json!(["o/r"]));
+    assert_eq!(config["github_fallback_app"], "workflows");
     assert_eq!(config["pvc_name"], format!("pvc-{}", &run.id[..12]));
     assert_eq!(config["success_criteria"], json!({"required": []}));
     assert_eq!(config["output_mapping"]["head_sha"], "head_sha");

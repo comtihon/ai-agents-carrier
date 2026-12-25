@@ -10,7 +10,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use super::*;
-use crate::github::fixture::Hub;
+use crate::github::fixture::{Hub, SECOND};
 use crate::github::{ResolveTool, UploadTool};
 use crate::llm::{LlmApi, LlmClients, LlmCredential, LlmEndpoint};
 use crate::mcp::tests::{deps, server, FakeServer};
@@ -228,6 +228,49 @@ async fn carriers_own_tools_need_a_grant_the_repository_and_write_access() {
     assert!(hub.writes().await.is_empty());
 }
 
+/// The App comes from the grant, so from the workflow, and nowhere else.
+#[tokio::test]
+async fn the_grant_names_the_app_for_merges_with_workflow_files() {
+    let ci = ".github/workflows/ci.yml";
+    let file = |path: &'static str, content: &'static str| (path, "100644", content);
+    let hub = Hub::with_second_app().await;
+    hub.diverged(&[file("a", "1"), file(ci, "1")], &[file("a", "2"), file(ci, "1")], &[file("a", "3"), file(ci, "2")]);
+    hub.merged_files(&[file("a", "23"), file(ci, "2")]);
+    let fake = FakeServer::start(&["get_file"]).await;
+    let grants = grants();
+    let github = McpIntegration { auth: McpAuth::GithubApp, ..server("github", fake.url()) };
+    let proxy = McpBroker::new(
+        gate(&grants, false),
+        McpServers::new(vec![github], deps(Some(&hub))),
+        tickets(),
+        Duration::from_secs(60),
+    );
+    let call = json!({"owner": "acme", "repo": "api", "pullNumber": 7, "head_sha": "abc123", "base_sha": "tip",
+                      "files": [{"path": "a", "content": "23"}]});
+    let mut chosen = call.clone();
+    chosen["fallback_app"] = json!(SECOND);
+    let named = json!({"repositories": ["acme/api"], "permissions": {"contents": "write"}, "fallback_app": SECOND});
+    let mut unnamed = named.clone();
+    unnamed.as_object_mut().unwrap().remove("fallback_app");
+    for (options, arguments, answer) in [
+        (unnamed.clone(), call.clone(), "A person has to merge the base branch"),
+        (unnamed, chosen, "unknown field"),
+        (named, call, "merged"),
+    ] {
+        assert!(hub.writes().await.is_empty());
+        let grant = AgentGrant {
+            mcp: [("github".to_owned(), vec!["*".to_owned()])].into(),
+            mcp_opts: [("github".to_owned(), object(options))].into(),
+            ..AgentGrant::default()
+        };
+        let bearer = format!("Bearer {}", grants.mint(grant, None).await.unwrap());
+        let session = proxy.admit("github", &sender(&bearer)).await.unwrap();
+        let result = session.call_tool(ResolveTool::NAME, object(arguments)).await.unwrap().to_string();
+        assert!(result.contains(answer) && !result.contains("ghs_"), "{answer}: {result}");
+    }
+    assert_eq!(hub.writers().await, ["ghs_inst43"; 3]);
+}
+
 #[tokio::test]
 async fn unreadable_limits_do_not_mean_no_limits() {
     let fake = FakeServer::start(&["read"]).await;
@@ -259,6 +302,8 @@ fn the_audit_line_names_the_agent_but_not_the_grant() {
             "target": "github", "item": "get_file", "outcome": "ok", "status": 200,
         })
     );
+    let record = Audit::new("mcp", "github").record_as("workflows", &sender, "merge_base_branch", "ok");
+    assert_eq!((&record["app"], &record["run_id"]), (&json!("workflows"), &json!("r")));
 }
 
 struct Git {

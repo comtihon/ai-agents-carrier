@@ -50,7 +50,8 @@ static DESCRIPTION: LazyLock<Value> = LazyLock::new(|| {
             arguments. Use it for large or generated files such as lock files. Name the files here; the answer is a \
             shell command that sends them. Run it once, within ten minutes, in the root of your checkout: it makes \
             one commit with all the files, byte for byte, and prints the new head_sha. Files keep their mode, new \
-            ones are not executable. Files in .github/workflows are refused.",
+            ones are not executable. Files in .github/workflows are refused; the base branch's changes of them come \
+            with merge_base_branch.",
         "inputSchema": {
             "type": "object",
             "required": ["owner", "repo", "pullNumber", "head_sha", "message", "files"],
@@ -260,7 +261,10 @@ fn check_path(path: &str) -> Result<()> {
         return Err(Error::Invalid(format!("{path:?} is not a plain path relative to the repository's root")));
     }
     if is_workflow(path) {
-        return Err(Error::Forbidden(format!("{path}: {PROPOSE}")));
+        let merge = super::ResolveTool::NAME;
+        return Err(Error::Forbidden(format!(
+            "{path}: {PROPOSE}. What only the base branch changed is not yours to report: {merge} brings it along"
+        )));
     }
     Ok(())
 }
