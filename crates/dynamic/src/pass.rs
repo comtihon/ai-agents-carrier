@@ -10,7 +10,7 @@ use carrier_core::model::RunPause;
 use carrier_core::ports::Usage;
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_expr::{python_str, truthy};
-use chrono::{TimeDelta, Utc};
+use chrono::TimeDelta;
 
 use crate::config::JobSpec;
 use crate::dag::{kind_of, situations_of, Dag};
@@ -77,6 +77,7 @@ impl Pass<'_, '_> {
         if self.dag.record.status.is_over() {
             return Ok(Next::Over);
         }
+        self.dag.now = self.quota.now();
         for event in events {
             self.dag.ingest(event);
         }
@@ -103,7 +104,7 @@ impl Pass<'_, '_> {
             if parked.is_some() || self.dag.failed() || self.dag.has_open_decision() {
                 break;
             }
-            if !self.dag.record.situations.is_empty() && self.dag.record.meta_rests() {
+            if !self.dag.record.situations.is_empty() && self.dag.meta_rests() {
                 // What the meta-agent is not needed for goes on.
                 self.launch_ready().await?;
                 break;
@@ -146,7 +147,7 @@ impl Pass<'_, '_> {
         if let Some(pause) = parked {
             return Next::Park(pause);
         }
-        if !dag.record.situations.is_empty() && dag.record.meta_rests() {
+        if !dag.record.situations.is_empty() && dag.meta_rests() {
             // It is asked again when its time comes.
             dag.record.status = DynamicStatus::Running;
             return Next::Watch;
@@ -198,7 +199,7 @@ impl Pass<'_, '_> {
                 Entry::Open => self.dag.launch(&id),
                 Entry::Queued(pause) => {
                     let retry = TimeDelta::seconds(i64::try_from(self.limits.retry_s).unwrap_or(3600));
-                    let now = Utc::now();
+                    let now = self.quota.now();
                     // Past already: the quota is back, but others were first.
                     let until = if pause.resume_at > now { pause.resume_at } else { now + retry };
                     self.dag.wait_for_quota(&id, &key, until);
@@ -225,7 +226,7 @@ impl Pass<'_, '_> {
         if let Some(detail) = rejection {
             self.dag.situation(SituationKind::Rejected, None, detail);
         }
-        if self.dag.record.meta_rests() || self.over_budget(Asking::MayStart).await? {
+        if self.dag.meta_rests() || self.over_budget(Asking::MayStart).await? {
             return Ok(None);
         }
         // Asked now, so nothing is left to wait for.
@@ -270,7 +271,7 @@ impl Pass<'_, '_> {
     }
 
     async fn unreachable(&mut self, error: Error) -> Result<Option<Box<RunPause>>> {
-        let Some(limit) = UsageLimit::of_error(&error, None, Utc::now(), self.limits) else {
+        let Some(limit) = UsageLimit::of_error(&error, None, self.quota.now(), self.limits) else {
             // Says nothing about the quota.
             self.quota.done(self.meta_key, false).await?;
             if matches!(error, Error::Unavailable(_)) {
@@ -308,7 +309,7 @@ impl Pass<'_, '_> {
         }
         record.meta_failures = failures;
         let wait = self.retry * 4_u32.pow(failures - 1);
-        record.meta_retry_at = Some(Utc::now() + wait);
+        record.meta_retry_at = Some(self.quota.now() + wait);
         let detail = format!("asking the meta-agent again in {}s (retry {failures} of {META_RETRIES})", wait.as_secs());
         record.log("meta_retry", None, &detail);
     }

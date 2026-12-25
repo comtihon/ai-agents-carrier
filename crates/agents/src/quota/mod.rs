@@ -50,16 +50,31 @@ pub enum Admission {
     Refused(String),
 }
 
+/// Tells the time.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 /// The queue of every runtime that is out of quota.
 #[derive(Clone)]
 pub struct QuotaQueue {
     locks: Arc<dyn Repository<QuotaLock>>,
     capacity: Arc<dyn Capacity>,
+    clock: Clock,
 }
 
 impl QuotaQueue {
     pub fn new(locks: Arc<dyn Repository<QuotaLock>>, capacity: Arc<dyn Capacity>) -> Self {
-        Self { locks, capacity }
+        Self { locks, capacity, clock: Arc::new(Utc::now) }
+    }
+
+    /// Limits pass by `clock` instead of the system's.
+    #[must_use]
+    pub fn with_clock(self, clock: Clock) -> Self {
+        Self { clock, ..self }
+    }
+
+    /// The time by which limits pass. Who waits for one reads it here, too.
+    pub fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
     }
 
     pub async fn list(&self) -> Result<Vec<QuotaLock>> {
@@ -77,7 +92,7 @@ impl QuotaQueue {
 
     /// Before the step uses its runtime.
     pub async fn admit(&self, claim: Claim<'_>) -> Result<Admission> {
-        let now = Utc::now();
+        let now = self.now();
         let Some(lock) = self.locks.get(claim.key).await? else { return Ok(Admission::Proceed) };
         let limited = lock.limited(now);
         if lock.admits(claim.run_id, claim.step_id, now) || (limited && self.has_capacity(claim.key).await) {
@@ -122,7 +137,7 @@ impl QuotaQueue {
 
     /// The runtime answered with a usage limit.
     pub async fn hit(&self, claim: Claim<'_>, limit: &UsageLimit) -> Result<Admission> {
-        let now = Utc::now();
+        let now = self.now();
         let lock = edit_or_insert(
             &*self.locks,
             claim.key,
@@ -157,7 +172,7 @@ impl QuotaQueue {
     /// The step used the runtime and is over. `answered`: the runtime did its
     /// work, so if this was the probe the whole queue may go on the next pass.
     pub async fn done(&self, key: &str, run_id: &str, step_id: &str, answered: bool) -> Result<()> {
-        let now = Utc::now();
+        let now = self.now();
         edit(&*self.locks, key, |lock| {
             let waited = lock.queue.iter().any(|e| e.is(run_id, step_id));
             let probe = lock.forget(run_id, step_id);
@@ -178,7 +193,7 @@ impl QuotaQueue {
     /// Forget everything about a runtime nobody waits for. Emptied, not
     /// deleted: a step that queues at the same moment would be lost.
     async fn clear_idle(&self, key: &str) -> Result<()> {
-        let now = Utc::now();
+        let now = self.now();
         let clear = |lock: &mut QuotaLock| {
             let used = lock.idle(now) && !lock.empty();
             if used {
@@ -191,7 +206,7 @@ impl QuotaQueue {
 
     /// The owner says the runtime has quota again; false without such a lock.
     pub async fn unlock(&self, key: &str) -> Result<bool> {
-        let now = Utc::now();
+        let now = self.now();
         let mut locked = false;
         edit(&*self.locks, key, |lock| {
             locked = !lock.empty();
@@ -300,7 +315,7 @@ impl QuotaRelease {
             }
         }
         let mut resumed = 0;
-        let now = Utc::now();
+        let now = self.queue.now();
         match locks.get(key).await? {
             // A probe that was never resumed, or parked without saying so.
             Some(QuotaLock { active: Some(probe), .. }) => {
@@ -330,7 +345,7 @@ impl QuotaRelease {
         let locks = &*self.queue.locks;
         let mut claimed = false;
         edit(locks, key, |lock| {
-            claimed = lock.due(Utc::now()) && lock.queue.iter().any(|e| e.is(&entry.run_id, &entry.step_id));
+            claimed = lock.due(self.queue.now()) && lock.queue.iter().any(|e| e.is(&entry.run_id, &entry.step_id));
             if claimed {
                 lock.forget(&entry.run_id, &entry.step_id);
                 lock.active = probe.then(|| entry.clone());
@@ -358,7 +373,7 @@ impl QuotaRelease {
         edit_or_insert(
             locks,
             key,
-            || QuotaLock::new(key, Utc::now()),
+            || QuotaLock::new(key, self.queue.now()),
             |lock| {
                 // Resumed by someone else and waiting again: that entry is newer.
                 let waits_again = lock.queue.iter().any(|e| e.is(&entry.run_id, &entry.step_id));
@@ -373,7 +388,7 @@ impl QuotaRelease {
                         "could not be resumed {MAX_ATTEMPTS} times, moved to the end of the queue"
                     );
                     let after_last = lock.queue.last().map(|e| e.enqueued_at + TimeDelta::milliseconds(1));
-                    entry.enqueued_at = after_last.unwrap_or(entry.enqueued_at).max(Utc::now());
+                    entry.enqueued_at = after_last.unwrap_or(entry.enqueued_at).max(self.queue.now());
                     entry.attempts = 0;
                 }
                 // Releasing everyone must stay possible for those not yet tried.

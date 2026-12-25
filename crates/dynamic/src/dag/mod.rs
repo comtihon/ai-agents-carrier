@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_agents::limits::UsageLimit;
 use carrier_core::{json, Object, Value};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::config::DynamicConfig;
 use crate::ledger::{Account, Used};
@@ -94,19 +94,23 @@ pub(crate) struct Dag<'a> {
     pub scope: &'a Scope,
     pub record: DynamicRecord,
     pub orders: Orders,
+    /// The moment waits are judged by, set once per pass. If each question
+    /// read the clock, a limit could pass between two of them: not over when
+    /// the jobs are started, over when the step decides what to wait for.
+    pub now: DateTime<Utc>,
     /// Jobs whose agent waits for the answer to a question.
     live: BTreeSet<String>,
 }
 
 impl<'a> Dag<'a> {
-    pub fn new(scope: &'a Scope, record: DynamicRecord) -> Self {
+    pub fn new(scope: &'a Scope, record: DynamicRecord, now: DateTime<Utc>) -> Self {
         let live_job = |situation: &Situation| {
             (situation.kind == SituationKind::LiveQuestion).then(|| situation.job_id.clone()).flatten()
         };
         let mut live: BTreeSet<String> = record.situations.iter().filter_map(live_job).collect();
         // Those already shown to the meta-agent, whose answer waits for a person.
         live.extend(record.open_decisions().flat_map(situations_of).filter_map(|s| live_job(&s)));
-        Self { scope, record, orders: Orders::default(), live }
+        Self { scope, record, orders: Orders::default(), now, live }
     }
 
     pub fn failed(&self) -> bool {
@@ -134,6 +138,11 @@ impl<'a> Dag<'a> {
         self.record.log("failed", None, &error);
         self.record.status = DynamicStatus::Failed;
         self.record.error = Some(error);
+    }
+
+    /// Whether the meta-agent is given time before it is asked again.
+    pub fn meta_rests(&self) -> bool {
+        self.record.meta_rests(self.now)
     }
 
     /// End the step without failing it: a person must act, and the workflow

@@ -96,7 +96,8 @@ impl DynamicNode {
     /// A look at a plan that waits for its jobs; `None` = there is something
     /// to do.
     async fn glance(&self, ctx: &NodeContext) -> Result<Option<NodeOutcome>> {
-        let Some(room) = self.crew.find(&ctx.run_id, &self.step_id).filter(|room| room.is_quiet()) else {
+        let Some(room) = self.crew.find(&ctx.run_id, &self.step_id).filter(|room| room.is_quiet(self.deps.queue.now()))
+        else {
             return Ok(None);
         };
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
@@ -106,7 +107,7 @@ impl DynamicNode {
 
     /// Run the step again soon, or as soon as a job may start.
     fn look_again(&self, wake_at: Option<DateTime<Utc>>, update: Object) -> NodeOutcome {
-        let wake = wake_at.map(|at| (at - Utc::now()).to_std().unwrap_or_default());
+        let wake = wake_at.map(|at| (at - self.deps.queue.now()).to_std().unwrap_or_default());
         let after = wake.map_or(self.deps.pace.step, |wake| wake.min(self.deps.pace.step));
         NodeOutcome::Again { after, update, scratch: json!(Scratch { watching: true, ..Scratch::default() }) }
     }
@@ -235,7 +236,7 @@ impl<'a> Execution<'a> {
         Self {
             node,
             ctx,
-            dag: Dag::new(scope, record),
+            dag: Dag::new(scope, record, deps.queue.now()),
             meta: LlmMetaAgent { llms: Arc::clone(&planner.llms), provider, model },
             meta_key,
             quota,
