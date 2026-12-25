@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::api::{Installation, Repo};
 use super::events::{events, EventKind, GitHubEvent};
+use super::forks::may_be_fork_update;
 use super::gate::{self, Gate};
 use super::merge::{self, Merge};
 use super::policy::{Dedupe, GitHubPolicy, Rule, RuleAction};
@@ -236,7 +237,7 @@ impl Router {
         let mut outcomes = Vec::with_capacity(events.len());
         for mut event in events {
             let repo = Repo::parse(&event.repo)?;
-            if policy.needs_pull_request() {
+            if policy.needs_pull_request() || may_be_fork_update(&event) {
                 merge::enrich(&client, &repo, &mut event, &policy).await;
             }
             outcomes.push(self.apply(&client, &repo, &policy, &event).await?);

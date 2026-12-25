@@ -9,6 +9,7 @@ mod access;
 mod cargo_lock;
 mod change;
 mod entries;
+mod forward;
 mod git;
 mod lock;
 mod manifest;
@@ -19,6 +20,9 @@ mod toml;
 mod tree;
 mod upload;
 mod uv_lock;
+mod workflows;
+
+use std::future::Future;
 
 use carrier_core::Value;
 use serde::{Deserialize, Serialize};
@@ -30,14 +34,17 @@ use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
-use tree::{Commits, Conflict, Merge, Resolutions};
+use tree::{Conflict, Merge, Resolutions};
+use workflows::brings_workflows;
 
 pub(crate) use access::AgentAccess;
 pub(super) use change::{Answer, Kind, Policy, Task};
+pub(super) use forward::forward;
 #[cfg(test)]
 pub(super) use git::Entry;
 pub(super) use git::Tree;
 pub(crate) use resolve::ResolveTool;
+pub(super) use tree::Commits;
 pub(crate) use upload::{Plan, UploadTool};
 
 /// For an agent that would have to push a workflow file.
@@ -163,6 +170,65 @@ pub(super) struct Writers<'a> {
     pub fallback: Option<&'a str>,
 }
 
+impl Writers<'_> {
+    /// Write what `theirs` of `commits` has.
+    pub(super) async fn write<F, W>(
+        &self,
+        main: &Installation,
+        repo: &Repo,
+        commits: &Commits,
+        write: F,
+    ) -> ApiResult<()>
+    where
+        F: Fn(Installation) -> W,
+        W: Future<Output = ApiResult<()>>,
+    {
+        let writer = match self.app {
+            None => main.clone(),
+            Some(_) => self.named(self.app, main, repo, &Needs::COMMIT).await?,
+        };
+        match write(writer).await {
+            Err(error) => self.again(main, repo, commits, error, write).await,
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Write once more with the fallback App if `error` says that the first one
+    /// may not write the workflow files `theirs` of `commits` brings.
+    async fn again<F, W>(
+        &self,
+        main: &Installation,
+        repo: &Repo,
+        commits: &Commits,
+        error: ApiError,
+        write: F,
+    ) -> ApiResult<()>
+    where
+        F: FnOnce(Installation) -> W,
+        W: Future<Output = ApiResult<()>>,
+    {
+        let may_help = self.fallback.is_some() && may_lack_workflows(&error);
+        if !may_help || !brings_workflows(main, repo, commits).await? {
+            return Err(error);
+        }
+        match self.named(self.fallback, main, repo, &Needs::WORKFLOWS).await {
+            Ok(writer) => write(writer).await,
+            Err(why) if why.is(403) => Err(ApiError::refused(403, format!("{error}; {why}"))),
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn named(
+        &self,
+        app: Option<&str>,
+        main: &Installation,
+        repo: &Repo,
+        needs: &Needs,
+    ) -> ApiResult<Installation> {
+        self.github.writer(app, main, repo, needs).await?.map_err(|why| ApiError::refused(403, why))
+    }
+}
+
 /// What brings the branch up to date.
 enum Update {
     /// GitHub merges.
@@ -216,12 +282,6 @@ pub(super) async fn workflows_outdated(
     Ok(Some(change::workflows_differ(&last, &head) && change::workflows_differ(&last, &base)))
 }
 
-/// Whether the base branch changed workflow files since the last common commit.
-async fn brings_workflows(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<bool> {
-    let trees = tokio::try_join!(client.tree(repo, &commits.base), client.tree(repo, &commits.theirs))?;
-    Ok(matches!(trees, (Some((_, last)), Some((_, base))) if change::workflows_differ(&last, &base)))
-}
-
 /// One look at the pull request, and the next thing to do about it.
 pub(super) async fn look(
     client: &Installation,
@@ -261,13 +321,20 @@ pub(super) async fn look(
         Some(true) => Update::Theirs,
         Some(false) => match tree::merge(client, repo, &commits, &Resolutions::new()).await? {
             Merge::Conflicts(found) => {
+                if progress.starts < MAX_STARTS
+                    && workflows::bring_ahead((client, writers), repo, &branches, &commits, &found).await?
+                {
+                    // The new head still lacks the merge, so the next look goes on with it.
+                    let awaited = Awaited { from: head_sha, base: commits.theirs, status: Status::Merged };
+                    return Ok(Look::Again(Progress { starts: progress.starts + 1, awaited: Some(awaited) }));
+                }
                 let reason = explain(&found);
                 return Ok(conflict(head_sha, paths(found), reason));
             }
             Merge::Clean(merged) => Update::Ours(merged),
         },
     };
-    let mut tried = match (writers.app, &update) {
+    let tried = match (writers.app, &update) {
         (None, Update::Theirs) => client.update_branch(repo, number, &head_sha).await,
         (None, Update::Ours(_)) => update.write(client, repo, &branches, &commits).await,
         (app, _) => match writers.github.writer(app, client, repo, &Needs::COMMIT).await? {
@@ -275,16 +342,14 @@ pub(super) async fn look(
             Err(reason) => return Ok(conflict(head_sha, Vec::new(), reason)),
         },
     };
-    if let (Err(error), Some(_)) = (&tried, writers.fallback) {
-        if may_lack_workflows(error) && brings_workflows(client, repo, &commits).await? {
-            tried = match writers.github.writer(writers.fallback, client, repo, &Needs::WORKFLOWS).await? {
-                Ok(writer) => update.write(&writer, repo, &branches, &commits).await,
-                Err(why) => {
-                    return Ok(conflict(head_sha, Vec::new(), format!("{}; {why}", no_permission(error))));
-                }
-            };
+    let tried = match tried {
+        Err(error) => {
+            let (update, branches, commits) = (&update, &branches, &commits);
+            let write = |writer: Installation| async move { update.write(&writer, repo, branches, commits).await };
+            writers.again(client, repo, commits, error, write).await
         }
-    }
+        Ok(()) => Ok(()),
+    };
     let status = update.status();
     let starts = progress.starts + 1;
     match tried {

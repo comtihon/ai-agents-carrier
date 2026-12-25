@@ -27,6 +27,9 @@ pub const BRANCH: &str = "dependabot/uv/httpx-0.28.1";
 /// The same in the path of a request.
 pub const BRANCH_PATH: &str = "dependabot/uv/httpx%2D0%2E28%2E1";
 
+/// The branch with what upstream has in [`Hub::fork`], in the path of a request.
+pub const SYNC_PATH: &str = "carrier/upstream%2Dsync%2Dabc123";
+
 /// Files of a commit: path, mode and content.
 pub type Files<'a> = &'a [(&'a str, &'a str, &'a str)];
 
@@ -47,6 +50,13 @@ pub fn pull() -> Value {
         "head": {"ref": BRANCH, "sha": "abc123", "repo": {"full_name": "acme/api"}},
         "labels": [{"name": "dependencies"}],
     })
+}
+
+/// The pull request that brings the fork of [`Hub::fork`] up to date.
+pub fn fork_update() -> Value {
+    let head = json!({"ref": "carrier/upstream-sync-abc123", "sha": "abc123", "repo": {"full_name": "acme/api"}});
+    let user = json!({"login": "carrier-test[bot]"});
+    with(pull(), json!({"title": "Merge main of upstream/api", "head": head, "user": user, "labels": []}))
 }
 
 /// `base` with the keys of `changes` replaced.
@@ -214,6 +224,40 @@ impl Hub {
                 json!({"tree": {"sha": tree}}),
             );
         }
+    }
+
+    /// acme/api is a fork of upstream/api, whose `main` is at `abc123`. Both have
+    /// changes since `last`; `staging` is what is kept up to date. There is no
+    /// pull request yet; the next one is [`fork_update`].
+    pub fn fork(&self) {
+        let file = |content| [("a", "100644", content)];
+        self.diverged(&file("1\n"), &file("2\n"), &file("3\n"));
+        let view = json!({"fork": true, "archived": false, "default_branch": "staging",
+            "parent": {"full_name": "upstream/api", "default_branch": "main"}});
+        let listed = json!({"repositories": [
+            {"full_name": "acme/api", "fork": true}, {"full_name": "acme/web", "fork": false},
+            {"full_name": "acme/old", "fork": true, "archived": true}]});
+        self.api
+            .on("GET /installation/repositories", 200, listed)
+            .on(&format!("GET {REPO}"), 200, view)
+            .on("GET /repos/upstream/api/git/ref/heads/main", 200, json!({"object": {"sha": "abc123"}}))
+            .on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": false}))
+            .on(&format!("GET {REPO}/branches/{SYNC_PATH}"), 200, json!({"protected": false}))
+            .on(&format!("GET {REPO}/git/matching-refs/heads/{SYNC_PATH}").replace("abc123", ""), 200, json!([]))
+            .on(&format!("POST {REPO}/git/refs"), 201, json!({}))
+            .on(&format!("PATCH {REPO}/git/refs/heads/{SYNC_PATH}"), 200, json!({}))
+            .on(&format!("PATCH {REPO}/git/refs/heads/staging"), 200, json!({}))
+            .on(&format!("POST {REPO}/pulls"), 201, fork_update());
+        self.compared("abc123", "tip", 3);
+        // Before anybody merged anything, the branch has all of upstream.
+        self.compared("abc123", "abc123", 0);
+        self.update(fork_update());
+        self.api.on(&format!("GET {REPO}/pulls"), 200, json!([]));
+    }
+
+    /// The pull request that updates the fork is open and looks like this.
+    pub fn update(&self, pr: Value) {
+        self.pulls(&[pr]);
     }
 
     /// `head` lacks `behind` commits of `base`.

@@ -13,7 +13,7 @@ use crate::shared::http::ApiResult;
 
 /// The two commits to merge and the last one they share.
 #[derive(Debug, Clone)]
-pub(super) struct Commits {
+pub(in crate::github) struct Commits {
     pub base: String,
     pub ours: String,
     pub theirs: String,

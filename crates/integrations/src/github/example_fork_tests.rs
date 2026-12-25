@@ -1,0 +1,199 @@
+//! `packs/github/update-forks.yaml` and what `fix-pull-requests.yaml` makes of
+//! the pull requests it opens: acme/api is a fork of upstream/api.
+
+use super::*;
+use crate::github::fixture::{fork_update, SYNC_PATH};
+use crate::testing::{build, context};
+
+const UPDATE: &str = include_str!("../../packs/github/update-forks.yaml");
+const TARGET: &str = "PATCH /repos/acme/api/git/refs/heads/staging";
+const OPEN: &str = "POST /repos/acme/api/pulls";
+
+impl World {
+    /// Upstream has something new, and nothing is in conflict unless
+    /// `mergeable` says so.
+    async fn forked(mergeable: bool) -> Self {
+        let world = Self { workflow: EXAMPLE, ..Self::new(green()).await };
+        world.hub.fork();
+        world.shows("abc123", mergeable);
+        world.hub.api.on(&format!("GET {REPO}/pulls"), 200, json!([]));
+        world.hub.checks("abc123", green());
+        world
+    }
+
+    /// The pull request is at `sha`.
+    fn shows(&self, sha: &str, mergeable: bool) {
+        shows(&self.hub, sha, mergeable, "staging");
+    }
+
+    /// One night: the shipped step, and what it starts.
+    async fn night(&self) -> Option<Run> {
+        let workflow: Value = serde_norway::from_str(UPDATE).unwrap();
+        let mut step = workflow["steps"][1].clone();
+        step["fallback_app"] = json!(SECOND);
+        let kind =
+            GitHubStep::new(self.hub.github.clone(), self.hub.effects.clone()).starting_runs(self.hub.router.clone());
+        let before = self.hub.started().len();
+        let looked = build(&kind, step, json!([])).unwrap().run(context(json!({}))).await;
+        assert!(looked.is_ok(), "{looked:?}");
+        let request = self.hub.starter.requests().get(before)?.clone();
+        assert_eq!(request.workflow_id, "github-fix-pull-requests");
+        let run = self.run_for(request.state["trigger_payload"].clone()).await;
+        self.hub.starter.runs.0.lock().unwrap().last_mut().unwrap().status = run.status;
+        Some(run)
+    }
+
+    async fn moved(&self) -> Vec<Value> {
+        self.hub.api.bodies(TARGET).await
+    }
+}
+
+fn shows(hub: &Hub, sha: &str, mergeable: bool, base: &str) {
+    let mut pr = fork_update();
+    pr["head"]["sha"] = json!(sha);
+    let base = json!({"ref": base, "repo": {"full_name": "acme/api"}});
+    hub.update(with(pr, json!({"mergeable": mergeable, "base": base})));
+    hub.api.on(&format!("GET {REPO}/git/ref/heads/{SYNC_PATH}"), 200, json!({"object": {"sha": sha}}));
+}
+
+/// Both sides are on the branch now, at `sha`, and its checks are green.
+fn merged(hub: &Hub, sha: &str, tip: &str) {
+    shows(hub, sha, true, "staging");
+    hub.compared(tip, sha, 0);
+    hub.checks(sha, green());
+}
+
+/// GitHub merges the fork's branch into the update when it is asked to.
+fn merges_cleanly(hub: &Hub) {
+    let mut pr = fork_update();
+    pr["head"]["sha"] = json!("both");
+    let call = format!("PUT {REPO}/pulls/7/update-branch");
+    hub.api.when(&call, &format!("GET {REPO}/pulls/7"), 200, pr);
+    hub.compared("tip", "both", 0);
+    hub.checks("both", green());
+    hub.commit("both", "Merge");
+}
+
+#[tokio::test]
+async fn a_night_without_news_starts_no_agent() {
+    let world = World::forked(true).await;
+    world.hub.compared("abc123", "tip", 0);
+    assert!(world.night().await.is_none());
+    assert!(world.hub.writes().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_clean_merge_needs_only_a_reviewer() {
+    let world = World::forked(true).await;
+    merges_cleanly(&world.hub);
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    let run = world.night().await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    let brief = run.state["github_event"]["brief"].as_str().unwrap();
+    assert!(brief.contains("the fork acme/api up to date with\nupstream/api, `main` at abc123"), "{brief}");
+    assert!(!brief.contains('{'), "{brief}");
+    // Exactly the validated commit, without force.
+    assert_eq!(world.moved().await, [json!({"sha": "both", "force": false})]);
+    assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_conflict_goes_to_a_coder_and_a_lost_side_back_to_it() {
+    let world = World::forked(false).await;
+    world.visit("repair", |hub| {
+        merged(hub, "both", "tip");
+        answer(true, json!({"coder": coder(Some("both")), "qa": qa("pass")}))
+    });
+    world.night().await.unwrap();
+    assert_eq!(world.moved().await, [json!({"sha": "both", "force": false})]);
+
+    // The merge is clean, but the reviewer misses the fork's feature.
+    let world = World::forked(true).await;
+    merges_cleanly(&world.hub);
+    world.visit("validate", |_| answer(false, json!({"qa": qa("fail")})));
+    world.visit("repair", |hub| {
+        assert!(hub.started().len() == 1);
+        merged(hub, "restored", "tip");
+        answer(true, json!({"coder": coder(Some("restored")), "qa": qa("pass")}))
+    });
+    world.night().await.unwrap();
+    assert_eq!(world.moved().await, [json!({"sha": "restored", "force": false})]);
+}
+
+#[tokio::test]
+async fn what_cannot_be_solved_stays_one_pull_request() {
+    let world = World::forked(false).await;
+    world.visit("repair", |_| answer(false, json!({"coder": coder(None)})));
+    world.night().await.unwrap();
+    world.asked("carrier needs a person").await;
+    assert!(world.moved().await.is_empty());
+
+    // The next nights: no other pull request, comment or agent.
+    let labels = json!([{"name": "carrier-needs-human"}]);
+    world.hub.update(with(fork_update(), json!({"mergeable": false, "labels": labels})));
+    assert!(world.night().await.is_none() && world.night().await.is_none());
+    assert_eq!((world.comments().await.len(), world.hub.api.bodies(OPEN).await.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_target_that_moves_meanwhile_is_merged_again_first() {
+    let world = World::forked(false).await;
+    world.visit("repair", |hub| {
+        merged(hub, "both", "tip");
+        // GitHub refuses the move, because somebody pushed to the fork.
+        hub.api.on(TARGET, 422, json!({"message": "Update is not a fast forward"})).then(TARGET, 200, json!({}));
+        hub.api.when(TARGET, &format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": "newer"}}));
+        hub.compared("newer", "both", 1);
+        let mut pr = fork_update();
+        pr["head"]["sha"] = json!("all");
+        let update = format!("PUT {REPO}/pulls/7/update-branch");
+        hub.api.when(&update, &format!("GET {REPO}/pulls/7"), 200, pr);
+        hub.compared("newer", "all", 0);
+        hub.checks("all", green());
+        hub.commit("all", "Merge");
+        answer(true, json!({"coder": coder(Some("both")), "qa": qa("pass")}))
+    });
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    world.night().await.unwrap();
+    let moves: Vec<Value> = world.moved().await.into_iter().map(|body| body["sha"].clone()).collect();
+    assert_eq!(moves, ["both", "all"]);
+}
+
+#[tokio::test]
+async fn main_gets_an_approved_pull_request_and_no_push() {
+    let world = World::forked(true).await;
+    let view = json!({"fork": true, "default_branch": "main",
+        "parent": {"full_name": "upstream/api", "default_branch": "main"}});
+    let open = with(fork_update(), json!({"base": {"ref": "main", "repo": {"full_name": "acme/api"}}}));
+    world
+        .hub
+        .api
+        .on(&format!("GET {REPO}"), 200, view)
+        .on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "tip"}}))
+        .on(OPEN, 201, open.clone());
+    merges_cleanly(&world.hub);
+    let update = format!("PUT {REPO}/pulls/7/update-branch");
+    let mut pr = open;
+    world.hub.update(pr.clone());
+    world.hub.api.on(&format!("GET {REPO}/pulls"), 200, json!([]));
+    pr["head"]["sha"] = json!("both");
+    world.hub.api.when(&update, &format!("GET {REPO}/pulls/7"), 200, pr);
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    world.night().await.unwrap();
+    assert_eq!(world.labels().await, ["carrier-approved"]);
+    let writes = world.hub.writes().await;
+    assert!(!writes.iter().any(|call| call.starts_with("PATCH") || call.contains("/merge")), "{writes:?}");
+}
+
+/// Many checks need secrets a fork does not have.
+#[tokio::test]
+async fn checks_that_fail_on_the_fork_too_do_not_stop_its_update() {
+    let world = World::forked(true).await;
+    merges_cleanly(&world.hub);
+    let broken = json!([check("deploy", "failure"), check("test", "success")]);
+    world.hub.checks("tip", broken.clone());
+    world.hub.checks("both", broken);
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    world.night().await.unwrap();
+    assert_eq!(world.moved().await.len(), 1);
+}

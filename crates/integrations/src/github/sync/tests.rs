@@ -442,3 +442,42 @@ async fn an_agent_learns_at_once_that_it_cannot_push_workflow_files() {
         assert!(hub.writes().await.is_empty());
     }
 }
+
+/// Only code is in conflict, but the merge would bring a workflow file, which
+/// no agent may push: carrier commits that one first.
+#[tokio::test]
+async fn workflow_files_of_the_base_branch_go_ahead_of_a_conflict_in_code() {
+    let sides =
+        |code: [&'static str; 3], ci: [&'static str; 3]| [0, 1, 2].map(|i| [("a", FILE, code[i]), (CI, FILE, ci[i])]);
+    let fallback = || json!({"fallback_app": SECOND});
+    let hub = Hub::with_second_app().await;
+    let [last, head, tip] = sides(["1", "2", "3"], ["1", "1", "3"]);
+    hub.diverged(&last, &head, &tip);
+    let scratch = waiting(look(&node(&hub, fallback()), None).await);
+    let tree = &hub.api.bodies(&format!("POST {REPO}/git/trees")).await[0];
+    let taken = json!([{"path": CI, "mode": FILE, "type": "blob", "sha": blob_id("3")}]);
+    assert_eq!((&tree["base_tree"], &tree["tree"]), (&json!("abc123tree"), &taken));
+    let commit = &hub.api.bodies(&format!("POST {REPO}/git/commits")).await[0];
+    assert_eq!(commit["parents"], json!(["abc123"]));
+    assert!(hub.writers().await.iter().all(|token| token == "ghs_inst43"));
+
+    // Then the conflict is as an agent can solve it.
+    let [last, head, tip] = sides(["1", "2", "3"], ["1", "3", "3"]);
+    hub.diverged(&last, &head, &tip);
+    let mut pr = with(pull(), json!({"mergeable": false}));
+    pr["head"]["sha"] = json!("ahead");
+    hub.pulls(&[pr]);
+    hub.compared("tip", "ahead", 1);
+    hub.api.on(&format!("GET {REPO}/git/commits/ahead"), 200, json!({"tree": {"sha": "abc123tree"}}));
+    let report = result(look(&node(&hub, fallback()), Some(scratch)).await);
+    assert_eq!((&report["status"], &report["conflicts"]), (&json!("conflict"), &json!(["a"])));
+    hub.diverged(&last, &head, &tip);
+    assert!(resolve(&hub, json!({"contents": "write"}), json!({})).await.is_ok());
+
+    // A workflow file both sides changed is for a person or the workflow guard.
+    let hub = Hub::with_second_app().await;
+    let [last, head, tip] = sides(["1", "2", "3"], ["1", "2", "3"]);
+    hub.diverged(&last, &head, &tip);
+    assert_eq!(result(look(&node(&hub, fallback()), None).await)["status"], "conflict");
+    assert!(hub.writes().await.is_empty());
+}

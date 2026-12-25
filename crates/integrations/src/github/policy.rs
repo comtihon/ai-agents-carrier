@@ -15,6 +15,7 @@ use carrier_core::{Error, Result, Value};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::events::{EventKind, GitHubEvent};
+use super::forks::is_fork_update;
 use super::update_type::UpdateType;
 use crate::shared::json::string_list;
 
@@ -244,6 +245,7 @@ impl Rule {
         let has_author = is_pr || event.event.is_issue();
         let labelled = |wanted: &[String]| wanted.iter().any(|label| contains(&event.labels, label));
         self.enabled
+            && !is_fork_update(event)
             && (!event.issue_is_pr || self.on_pull_requests)
             && (!self.skip_forks || !is_pr || event.pr_from_fork == Some(false))
             && !(self.skip_drafts && event.pr_draft)

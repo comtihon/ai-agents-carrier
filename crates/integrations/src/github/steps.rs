@@ -1,6 +1,7 @@
 //! The `github_trigger` and `github` step types.
 
 mod change;
+mod forward;
 mod options;
 mod review;
 mod trigger;
@@ -21,9 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::apps::Needs;
+use super::forks::ForksNode;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
 use super::pull_guard::{pull_state, PullState};
+use super::router::Router;
 use super::settings::GitHub;
 use super::{readiness, reviews, sync};
 use crate::shared::json::{cut, string_list, text};
@@ -57,6 +60,9 @@ enum Operation {
     CommitChange,
     SubmitReview,
     DismissReviews,
+    /// See [`ForksNode`]: about no single pull request.
+    SyncForks,
+    ForwardBase,
 }
 
 impl Operation {
@@ -74,6 +80,8 @@ impl Operation {
             Self::CommitChange => "commit_change",
             Self::SubmitReview => "submit_review",
             Self::DismissReviews => "dismiss_reviews",
+            Self::SyncForks => "sync_forks",
+            Self::ForwardBase => "forward_base",
         }
     }
 
@@ -143,16 +151,23 @@ struct GitHubConfig {
     all: bool,
 }
 
-/// `github`: one operation on one issue or pull request.
+/// `github`: one operation on one issue or pull request, or `sync_forks`.
 pub struct GitHubStep {
     github: Arc<GitHub>,
     effects: Effects,
+    router: Option<Arc<Router>>,
 }
 
 impl GitHubStep {
     /// The step type.
     pub fn new(github: Arc<GitHub>, effects: Effects) -> Self {
-        Self { github, effects }
+        Self { github, effects, router: None }
+    }
+
+    /// With `router`, which `sync_forks` starts its runs with.
+    #[must_use]
+    pub fn starting_runs(self, router: Arc<Router>) -> Self {
+        Self { router: Some(router), ..self }
     }
 }
 
@@ -181,6 +196,9 @@ impl StepType for GitHubStep {
 
     fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
         let config: GitHubConfig = step.parse()?;
+        if config.operation == Operation::SyncForks {
+            return Ok(Arc::new(ForksNode::new(step, self.router.clone())?));
+        }
         let what = format!("github {}", config.operation.as_str());
         Ok(Arc::new(GitHubNode {
             github: Arc::clone(&self.github),
@@ -282,6 +300,8 @@ impl GitHubNode {
             }
             Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
             Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,
+            Operation::ForwardBase => return self.forward(state, &client, &repo, number).await,
+            Operation::SyncForks => return Err(Error::internal("sync_forks is about no pull request")),
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
                 Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),

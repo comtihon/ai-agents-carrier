@@ -121,24 +121,6 @@ impl AppApi<'_> {
     pub async fn installation(&self, id: u64) -> ApiResult<Value> {
         self.0.app_get(&format!("/app/installations/{id}"), "reading the installation").await
     }
-
-    /// Full names of the repositories an installation covers, sorted.
-    pub async fn repositories(&self, id: u64) -> ApiResult<Vec<String>> {
-        let token = self.0.token(&Scope::everything(id)).await?;
-        let what = "listing the installation's repositories";
-        let mut names = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let path = paged("/installation/repositories", page);
-            let answer = self.0.rest().call(Method::GET, &path, &token, what, None).await?;
-            let batch = items(&answer["repositories"]);
-            names.extend(batch.iter().map(|r| text(&r["full_name"])).filter(|n| !n.is_empty()));
-            if batch.len() < PAGE {
-                break;
-            }
-        }
-        names.sort_unstable();
-        Ok(names)
-    }
 }
 
 /// A new pull request.
@@ -188,6 +170,21 @@ impl Installation {
 
     pub(super) async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
         self.call(Method::GET, path, what, None).await
+    }
+
+    /// The repositories the installation covers.
+    pub async fn repositories(&self) -> ApiResult<Vec<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = paged("/installation/repositories", page);
+            let answer = self.get(&path, "listing the installation's repositories").await?;
+            let batch = items(&answer["repositories"]);
+            all.extend_from_slice(batch);
+            if batch.len() < PAGE {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// A pull request.
@@ -275,6 +272,24 @@ impl Installation {
         let branch: Vec<_> = branch.split('/').map(encoded).collect();
         let path = format!("/repos/{}/git/ref/heads/{}", repo.0, branch.join("/"));
         Ok(text(&self.get(&path, "reading the branch").await?["object"]["sha"]))
+    }
+
+    /// The branches that begin with `prefix`, with the commits they point to.
+    pub async fn branches_like(&self, repo: &Repo, prefix: &str) -> ApiResult<Vec<(String, String)>> {
+        let prefix: Vec<_> = prefix.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/matching-refs/heads/{}", repo.0, prefix.join("/"));
+        let found = self.get(&path, "listing branches").await?;
+        let branch = |entry: &Value| {
+            Some((entry["ref"].as_str()?.strip_prefix("refs/heads/")?.to_owned(), text(&entry["object"]["sha"])))
+        };
+        Ok(items(&found).iter().filter_map(branch).collect())
+    }
+
+    /// Delete a branch.
+    pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> ApiResult<()> {
+        let branch: Vec<_> = branch.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/refs/heads/{}", repo.0, branch.join("/"));
+        self.call(Method::DELETE, &path, "deleting the branch", None).await.map(drop)
     }
 
     /// Create a branch at `sha`.

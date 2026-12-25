@@ -52,7 +52,11 @@ impl Options {
             Ok(Some(name.to_owned()))
         };
         let app = name("app", &config.app, operation.takes_app())?;
-        let fallback_app = name("fallback_app", &config.fallback_app, operation == Operation::SyncBranch)?;
+        let brings = matches!(operation, Operation::SyncBranch | Operation::ForwardBase);
+        let fallback_app = name("fallback_app", &config.fallback_app, brings)?;
+        if operation == Operation::ForwardBase && config.expected_head_sha.is_none() {
+            return invalid("forward_base needs expected_head_sha: the commit that was validated".into());
+        }
         let reviews = operation == Operation::SubmitReview;
         let subject = [&config.expected_head_sha, &config.expected_base_branch];
         if reviews && (config.verdict.is_none() || subject.iter().any(|field| field.is_none())) {
