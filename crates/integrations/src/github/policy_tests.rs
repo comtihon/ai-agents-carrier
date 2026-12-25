@@ -167,3 +167,18 @@ fn check_states() {
         assert!(why.contains(text), "{why}");
     }
 }
+
+#[test]
+fn a_fork_or_an_unknown_origin_does_not_pass_skip_forks() {
+    let skips = json!({"skip_forks": true});
+    assert!(on(skips.clone(), &event()));
+    for from_fork in [Some(true), None] {
+        assert!(!on(skips.clone(), &GitHubEvent { pr_from_fork: from_fork, ..event() }));
+        assert!(on(json!({}), &GitHubEvent { pr_from_fork: from_fork, ..event() }));
+    }
+    assert!(!on(json!({"skip_drafts": true}), &GitHubEvent { pr_draft: true, ..event() }));
+    assert!(rule(json!({"on_conflict": true})).is_err());
+    // Policies that do not use them are stored as before.
+    let stored = json!(rule(json!({})).unwrap());
+    assert!(["skip_forks", "skip_drafts", "on_conflict"].iter().all(|key| stored.get(key).is_none()));
+}

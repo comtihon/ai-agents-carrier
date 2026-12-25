@@ -111,6 +111,21 @@ pub struct Rule {
     /// App slugs whose checks are not waited for; carrier's own always.
     #[serde(default, deserialize_with = "clean")]
     pub wait_exclude_checks: Vec<String>,
+    /// Leave out pull requests from forks: anybody can open one.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub skip_forks: bool,
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub skip_drafts: bool,
+    /// Of a waiting rule: start, too, when the pull request conflicts with its
+    /// base branch, whatever its checks say. No event tells about that, so
+    /// `github.wait_checks` looks for it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub on_conflict: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_off(option: &bool) -> bool {
+    !option
 }
 
 fn contains(list: &[String], value: &str) -> bool {
@@ -148,12 +163,20 @@ impl Rule {
                  per commit)",
             );
         }
+        if self.on_conflict && !self.wait_for_all_checks {
+            return invalid("on_conflict requires wait_for_all_checks");
+        }
         Ok(())
     }
 
     fn targets_pull_requests(&self) -> bool {
         let about_prs = |kind: &EventKind| matches!(kind, EventKind::CheckRun | EventKind::PullRequest);
         self.pull_request == Some(true) || (!self.events.is_empty() && self.events.iter().all(about_prs))
+    }
+
+    /// Whether events of `repository` concern the rule.
+    pub(super) fn is_for(&self, repository: &str) -> bool {
+        self.repos.is_empty() || any_glob(&self.repos, repository)
     }
 
     /// Whether the rule waits for every check before it starts its workflow.
@@ -180,10 +203,12 @@ impl Rule {
         let labelled = |wanted: &[String]| wanted.iter().any(|label| contains(&event.labels, label));
         self.enabled
             && (!event.issue_is_pr || self.on_pull_requests)
+            && (!self.skip_forks || !is_pr || event.pr_from_fork == Some(false))
+            && !(self.skip_drafts && event.pr_draft)
             && self.pull_request.is_none_or(|wanted| wanted == is_pr)
             && (self.events.is_empty() || self.events.contains(&event.event))
             && (self.actions.is_empty() || contains(&self.actions, &event.action))
-            && (self.repos.is_empty() || any_glob(&self.repos, &event.repo))
+            && self.is_for(&event.repo)
             && (self.branches.is_empty() || any_glob(&self.branches, event.rule_branch()))
             && (self.authors.is_empty() || (has_author && contains(&self.authors, event.author())))
             && (self.labels.is_empty() || labelled(&self.labels))
@@ -386,6 +411,9 @@ impl GitHubPolicy {
         self.rules.iter().any(|r| {
             r.enabled
                 && (r.action == RuleAction::AutoMerge
+                    || r.skip_forks
+                    || r.skip_drafts
+                    || r.on_conflict
                     || !(r.authors.is_empty()
                         && r.labels.is_empty()
                         && r.exclude_labels.is_empty()

@@ -138,6 +138,10 @@ impl WaitChecksJob {
             if counts.evaluations >= budget {
                 return Ok(Swept::OutOfBudget);
             }
+            if rule.on_conflict && event.pr_conflicts {
+                let started = matches!(self.router.start(rule, &event).await?, Outcome::Workflow { run: Ok(_), .. });
+                return Ok(if started { Swept::Started } else { Swept::NotOurs });
+            }
             counts.evaluations += 1;
             match gate::check(&client, rule, &self.router.own_slug().await, &repo, &event.sha).await {
                 Gate::Open(runs) => {

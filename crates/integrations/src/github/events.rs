@@ -90,6 +90,12 @@ pub struct GitHubEvent {
     pub pr_state: String,
     pub pr_draft: bool,
     pub pr_merged: bool,
+    /// Whether its branch is in another repository, whose owner decides what
+    /// is in it. `null`: not known, which must be treated like `true`.
+    pub pr_from_fork: Option<bool>,
+    /// GitHub says it cannot be merged. Not for workflows, which ask again.
+    #[serde(skip)]
+    pub pr_conflicts: bool,
     pub labels: Vec<String>,
     pub update_type: Option<UpdateType>,
     pub update_type_source: Option<UpdateSource>,
@@ -145,6 +151,8 @@ impl GitHubEvent {
             pr_state: empty(),
             pr_draft: false,
             pr_merged: false,
+            pr_from_fork: None,
+            pr_conflicts: false,
             labels: Vec::new(),
             update_type: None,
             update_type_source: None,
@@ -185,6 +193,10 @@ impl GitHubEvent {
         self.pr_state = text(&pr["state"]);
         self.pr_draft = pr["draft"].as_bool().unwrap_or_default();
         self.pr_merged = pr["merged"].as_bool().unwrap_or_default() || !pr["merged_at"].is_null();
+        // The repository of a fork that was deleted is `null`.
+        let base = text(&pr["base"]["repo"]["full_name"]);
+        self.pr_from_fork = (!base.is_empty()).then(|| text(&pr["head"]["repo"]["full_name"]) != base);
+        self.pr_conflicts = pr["mergeable"] == false;
         self.labels = label_names(pr);
     }
 

@@ -243,6 +243,8 @@ the event's branch; globs), `conclusions`, `authors` (pull request author),
 `update_types`, `labels` (any of these labels on the pull request or issue),
 `exclude_labels` (none of these labels, e.g. `needs_human` so a pull request
 handed to a person is not picked up again on its next push),
+`skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
+does not say: anybody can open one), `skip_drafts`,
 `pull_request` (`true`: pull request subjects only, `false`: none),
 `on_pull_requests` (issue events about a pull request; default `false`).
 `authors` is the pull request's author, for `issues` the issue's author and
@@ -276,6 +278,10 @@ auto_merge:
 dependabot_groups: {minor-and-patch: minor}
 ```
 
+The rules of carrier's own workflows (`carrier: …`) are added at the end by
+[Set up default workflows](github-setup.md#set-up-default-workflows), so yours
+decide first.
+
 ### Permanent dedup: `dedupe: pr_head`
 
 For check-run-triggered workflows you usually want **at most one run per commit**,
@@ -288,7 +294,7 @@ head SHA. Set `dedupe: pr_head` on the rule:
   pull_request: true
   authors: ["dependabot[bot]"]
   action: workflow
-  workflow_id: dependabot-fix
+  workflow_id: fix-pull-requests
   dedupe: pr_head
 ```
 
@@ -326,7 +332,7 @@ when **all other CI checks for the head SHA are complete**:
   authors: ["dependabot[bot]"]
   conclusions: [success, failure, timed_out, cancelled]
   action: workflow
-  workflow_id: dependabot-fix
+  workflow_id: fix-pull-requests
   dedupe: pr_head
   wait_for_all_checks: true
   wait_exclude_checks: [carrier-bot]   # your GitHub App slug (auto-added too)
@@ -362,6 +368,15 @@ periodic sweeper (below) covers them once the PR data is available.
 **Known limit:** checks created by chained workflows (e.g. carrier itself)
 may not appear in the check list if they started after the last finisher's
 event.  `wait_exclude_checks` excludes them.
+
+#### Conflicts: `on_conflict`
+
+GitHub sends no event when a merge into the base branch makes a pull request
+conflict, and runs no checks for it. A rule with `wait_for_all_checks: true` and
+`on_conflict: true` also starts for a conflicting pull request, whatever its checks
+say; the job `github.wait_checks` looks for them. With `dedupe: pr_head` this is once
+for each head commit: a conflict that appears after a run for the same commit waits
+for the next push.
 
 ### Sweeper: recovering missed webhooks
 
@@ -544,6 +559,17 @@ a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
 
+**`operation: submit_review`** gives a review: `verdict` is `approve`, `comment` or
+`request_changes`, `text` its body. The verdict is fixed in the workflow and is not a
+template, so routes decide and not a text an agent wrote. `expected_head_sha` is
+required: when the head is another commit by now, nothing is given. An approval is
+tied to that commit, and is taken back when a push arrives in the same moment. A
+review is given once, also when the step is repeated.
+
+**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier.
+GitHub keeps counting them after a push unless the branch's rules dismiss stale
+approvals. Reviews of others are not touched.
+
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive
 operations so carrier does not do work on a PR that is already gone:
@@ -692,7 +718,7 @@ as it is now:
   is over it answers with what there is.
 - A closed pull request ends the run like `check_pr_open`.
 
-[`dependabot-fix`](workflows.md#on_finish-dependabot) uses all of these.
+[`fix-pull-requests`](workflows.md#on_finish-dependabot) uses all of these.
 
 #### Changes agents may not push
 
