@@ -182,6 +182,24 @@ async fn what_people_changed_or_made_stays() {
     assert_eq!((rules.len(), &rules[0]["enabled"]), (1, &json!(false)));
     assert_eq!(rules[0]["repos"], json!(["acme/web", "acme/api"]));
 
+    // Renamed and changed: still ours, and not added again without the change.
+    let mut policy = json!(world.hub.github.policy().await.unwrap());
+    policy["rules"][0]["name"] = json!("reviews of the web team");
+    policy["rules"][0]["labels"] = json!(["web"]);
+    policy["rules"][0]["workflow_id"] = json!("our-copy");
+    world.hub.policy(policy).await;
+    assert!(world.apply(&["review"], false).await.unwrap().rules.is_empty());
+    assert_eq!(names(&world.rules().await), ["reviews of the web team"]);
+    assert!(world.look(json!({})).await.setups[0].installed);
+
+    // Split up by repository: each copy covers its own.
+    let mut policy = json!(world.hub.github.policy().await.unwrap());
+    policy["rules"][0]["repos"] = json!(["acme/web"]);
+    let copy = with(policy["rules"][0].clone(), json!({"name": "copy", "repos": ["acme/api"], "labels": []}));
+    policy["rules"].as_array_mut().unwrap().push(copy);
+    world.hub.policy(policy).await;
+    assert!(world.apply(&["review"], false).await.unwrap().rules.is_empty());
+
     // A rule for something else under a name of ours stops it before anything is written.
     let world = World::new().await;
     let theirs =

@@ -4,7 +4,8 @@
 # `agents`: the places the workflows fill by role and the agent that is shipped
 # for each. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
 # `rules`: routing rules as in docs/github.md, without the repositories; the
-# selected ones are added when a rule is installed.
+# selected ones are added when a rule is installed. `origin` tells which stored
+# rule it became, also after people renamed and edited it: never change one.
 - key: review
   name: Review pull requests
   description: >-
@@ -18,6 +19,7 @@
   needs: [app, repositories, permissions, tool_server]
   rules:
     - name: "carrier: review pull requests"
+      origin: setup:github:review
       events: [pull_request]
       actions: [opened, synchronize, reopened, ready_for_review]
       action: workflow
@@ -38,6 +40,7 @@
   needs: [app, repositories, permissions, tool_server, workflows_app]
   rules:
     - name: "carrier: failed builds and conflicts"
+      origin: setup:github:autofix
       events: [check_run]
       pull_request: true
       conclusions: [failure, timed_out]
@@ -62,6 +65,7 @@
   rules:
     # Green ones, too: nobody else looks at them.
     - name: "carrier: dependency updates"
+      origin: setup:github:autobump
       events: [check_run]
       pull_request: true
       authors: ["dependabot[bot]"]

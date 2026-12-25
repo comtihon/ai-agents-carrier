@@ -280,7 +280,9 @@ dependabot_groups: {minor-and-patch: minor}
 
 The rules of carrier's own workflows (`carrier: …`) are added at the end by
 [Set up default workflows](github-setup.md#set-up-default-workflows), so yours
-decide first.
+decide first. They carry an `origin`, by which the setup finds them again after you
+renamed or changed them. Keep it when you store the policy; a rule without it would be
+taken for one of your own and be added again.
 
 ### Permanent dedup: `dedupe: pr_head`
 
