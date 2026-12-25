@@ -8,6 +8,7 @@ use carrier_agents::images::{self, ImageRef};
 use carrier_core::model::{Caller, Run, RunStatus};
 use carrier_core::ports::{AgentChoice, KeyValueStore, RunStarter, StartRun};
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_workflow::outputs::OutputRef;
 use serde::Deserialize;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -18,6 +19,7 @@ use crate::app::Services;
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
 const LOOKS: Duration = Duration::from_millis(400);
 const MAX_IMAGES: usize = 4;
+const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const INPUT: &str = "input";
 
 #[derive(Deserialize)]
@@ -109,28 +111,49 @@ fn is_stuck(status: RunStatus) -> bool {
     matches!(status, RunStatus::WaitingApproval | RunStatus::WaitingAgent)
 }
 
-/// What the steps wrote.
-fn output(run: &Run) -> Object {
+/// What the steps wrote. Values that carrier keeps in a file are read from it,
+/// as an app cannot do that.
+async fn output(services: &Services, run: &Run) -> Result<Object> {
     let own = |key: &&String| !key.starts_with('_') && !["request", INPUT, "error"].contains(&key.as_str());
-    run.state.iter().filter(|(key, _)| own(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+    let files = format!("runs/{}/", run.id);
+    let mut output = Object::new();
+    let mut size = 0;
+    for (key, value) in run.state.iter().filter(|(key, _)| own(key)) {
+        // An agent could make up a reference to a file of another run.
+        let value = match OutputRef::of(value).filter(|reference| reference.key.starts_with(&files)) {
+            Some(reference) => {
+                size += reference.bytes;
+                if size > MAX_OUTPUT_BYTES {
+                    return Err(Error::Invalid("The workflow wrote more than an app can get".into()));
+                }
+                services.outputs.value(&reference).await?
+            }
+            None => value.clone(),
+        };
+        output.insert(key.clone(), value);
+    }
+    Ok(output)
 }
 
-fn shown(run: &Run) -> Value {
+async fn shown(services: &Services, run: &Run) -> Result<Value> {
     let error = match run.status {
         RunStatus::Failed => Some(run.state.get("error").and_then(Value::as_str).unwrap_or("the workflow failed")),
         RunStatus::Cancelled | RunStatus::Rejected => Some("the run was stopped in carrier"),
         status if is_stuck(status) => Some("the workflow waits for a person in carrier"),
         _ => None,
     };
-    let done = run.status == RunStatus::Completed;
-    json!({
+    let output = match run.status {
+        RunStatus::Completed => Some(output(services, run).await?),
+        _ => None,
+    };
+    Ok(json!({
         "run_id": run.id,
         "status": run.status,
         "finished": run.status.is_terminal() || is_stuck(run.status),
         "waiting_for": run.pause.as_ref().map(|pause| &pause.message),
-        "output": done.then(|| output(run)),
+        "output": output,
         "error": error,
-    })
+    }))
 }
 
 /// The run once it has ended, or as it is after `wait`.
@@ -150,7 +173,7 @@ pub async fn look(
                 let stored = run.state.get(INPUT).map(|input| input["images"].clone()).unwrap_or_default();
                 forget(values, &serde_json::from_value::<Vec<ImageRef>>(stored).unwrap_or_default()).await;
             }
-            return Ok(shown(&run));
+            return shown(services, &run).await;
         }
         tokio::time::sleep(LOOKS).await;
     }

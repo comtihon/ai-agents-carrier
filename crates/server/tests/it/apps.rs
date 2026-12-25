@@ -11,6 +11,7 @@ use carrier_server::app::{Foundation, Plugin};
 use carrier_server::plugins::agents::AgentsPlugin;
 use carrier_server::plugins::apps::AppsPlugin;
 use carrier_server::plugins::Links;
+use carrier_workflow::outputs::Origin;
 
 use crate::support::{Api, Reply};
 
@@ -214,14 +215,21 @@ async fn an_app_shows_what_the_steps_of_a_run_wrote() {
     let (id, token) = connected(&api, &agent).await;
     let mut run = Run::new(format!("{id}-1"), format!("{id}-chat"), "hi");
     run.status = carrier_core::model::RunStatus::Completed;
-    run.state = json!({ "request": "hi", "input": { "prompt": "secret" }, "_x": 1, "reply": "Hello", "actions": [] })
-        .as_object()
-        .cloned()
-        .unwrap();
+    let long = "Hello ".repeat(1000);
+    let origin = |run_id| Origin { run_id, step_id: "answer", step_type: "agent", visit: 1 };
+    let wrote = |value: Value| json!({ "reply": value }).as_object().cloned().unwrap();
+    let outputs = &api.app.services.outputs;
+    let own = outputs.offload(origin(&run.id), wrote(json!(long))).await.unwrap()["reply"].clone();
+    let other = outputs.offload(origin("someone-elses"), wrote(json!(long))).await.unwrap()["reply"].clone();
+    assert_eq!((&own["__ref__"], &other["__ref__"]), (&json!(true), &json!(true)));
+    let state = json!({
+        "request": "hi", "input": { "prompt": "secret" }, "_x": 1, "reply": own, "actions": [], "made_up": other,
+    });
+    run.state = state.as_object().cloned().unwrap();
     api.app.services.run_store.create(&run).await.unwrap();
     let shown = send(&api, "GET", &format!("/self/runs/{id}-1?wait=20"), &token, Value::Null).await.expect(200);
     assert_eq!((&shown["finished"], &shown["error"]), (&json!(true), &Value::Null));
-    assert_eq!(shown["output"], json!({ "reply": "Hello", "actions": [] }));
+    assert_eq!(shown["output"], json!({ "reply": long, "actions": [], "made_up": other }));
 }
 
 #[tokio::test]
