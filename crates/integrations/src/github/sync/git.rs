@@ -18,7 +18,7 @@ const EXECUTABLE: &str = "100755";
 
 /// What a tree has at a path: a file, a symlink or a submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Entry {
+pub(in crate::github) struct Entry {
     pub mode: String,
     /// `blob`, or `commit` for a submodule.
     pub kind: String,
@@ -33,7 +33,7 @@ impl Entry {
 }
 
 /// Path → entry; directories are left out.
-pub(super) type Tree = BTreeMap<String, Entry>;
+pub(in crate::github) type Tree = BTreeMap<String, Entry>;
 
 /// How a branch relates to the commit it should contain.
 pub(super) struct Comparison {
@@ -83,7 +83,7 @@ impl Installation {
 
     /// Every file of a commit and the id of its tree; `None` when GitHub
     /// lists only a part.
-    pub(super) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {
+    pub(in crate::github) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {
         let path = format!("/repos/{}/git/commits/{}", repo.as_str(), encoded(commit));
         let id = text(&self.get(&path, "reading the commit").await?["tree"]["sha"]);
         let path = format!("/repos/{}/git/trees/{}?recursive=1", repo.as_str(), encoded(&id));
@@ -117,13 +117,18 @@ impl Installation {
     }
 
     /// `base` with `changes`; the id of the new tree.
-    pub(super) async fn create_tree(&self, repo: &Repo, base: &str, changes: Vec<Value>) -> ApiResult<String> {
+    pub(in crate::github) async fn create_tree(
+        &self,
+        repo: &Repo,
+        base: &str,
+        changes: Vec<Value>,
+    ) -> ApiResult<String> {
         let body = json!({"base_tree": base, "tree": changes});
         let path = format!("/repos/{}/git/trees", repo.as_str());
         created(&self.call(Method::POST, &path, "creating the files", Some(body)).await?)
     }
 
-    pub(super) async fn create_commit(
+    pub(in crate::github) async fn create_commit(
         &self,
         repo: &Repo,
         message: &str,

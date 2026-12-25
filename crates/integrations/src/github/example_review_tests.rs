@@ -1,0 +1,86 @@
+//! `packs/github/review-pull-requests.yaml`: what becomes of a verdict.
+
+use super::*;
+
+const REVIEW: &str = include_str!("../../packs/github/review-pull-requests.yaml");
+
+fn verdict(verdict: &str, feedback: &str) -> Result<Object, NodeError> {
+    let output = json!({"verdict": verdict, "summary": "Adds a button.", "feedback": feedback});
+    let approved = verdict == "pass";
+    Ok(object(json!({"review": {"jobs": {"review": {"output": output}}}, "approved": approved})))
+}
+
+impl World {
+    async fn reviewing(checks: Value) -> Self {
+        let world = Self { workflow: REVIEW, author: "ada", ..Self::new(checks).await };
+        world.hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, json!([])).on(
+            &format!("POST {REPO}/pulls/7/reviews"),
+            200,
+            json!({"id": 5}),
+        );
+        world
+    }
+
+    /// Event, commit and text of what was posted.
+    async fn posted(&self) -> Vec<(String, String, String)> {
+        let of = |body: &Value| {
+            ["event", "commit_id", "body"].map(|key| body[key].as_str().unwrap_or_default().to_owned()).into()
+        };
+        self.hub.api.bodies(&format!("POST {REPO}/pulls/7/reviews")).await.iter().map(of).collect()
+    }
+}
+
+#[tokio::test]
+async fn what_the_reviewer_passed_is_approved_for_its_commit() {
+    let world = World::reviewing(green()).await;
+    world.visit("review", |_| verdict("pass", ""));
+    let run = world.run().await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
+    assert_eq!(world.posted().await, [("APPROVE".into(), "abc123".into(), "Adds a button.".into())]);
+    assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
+}
+
+#[tokio::test]
+async fn findings_become_a_comment() {
+    for answer in ["fail", "unclear"] {
+        let world = World::reviewing(green()).await;
+        world.visit("review", move |_| verdict(answer, "a.rs:3 panics"));
+        world.run().await;
+        assert_eq!(world.posted().await, [("COMMENT".into(), "abc123".into(), "a.rs:3 panics".into())]);
+    }
+}
+
+#[tokio::test]
+async fn a_push_during_the_review_leaves_nothing_behind() {
+    for answer in ["pass", "fail"] {
+        let world = World::reviewing(green()).await;
+        world.visit("review", move |hub| {
+            pushed(hub, "newer");
+            verdict(answer, "a.rs:3 panics")
+        });
+        let run = world.run().await;
+        assert_eq!((run.status, world.posted().await.len()), (RunStatus::Completed, 0));
+    }
+}
+
+/// Neither approved nor handed to a person: a fix starts a new review.
+#[tokio::test]
+async fn red_checks_hold_the_approval_back() {
+    let world = World::reviewing(red()).await;
+    world.visit("review", |_| verdict("pass", ""));
+    world.run().await;
+    let posted = world.posted().await;
+    assert_eq!((posted.len(), posted[0].0.as_str()), (1, "COMMENT"));
+    assert!(posted[0].2.contains("Checks: red") && posted[0].2.contains("Adds a button."), "{posted:?}");
+    assert!(world.labels().await.is_empty());
+}
+
+/// The job `github.reconcile` starts failed runs again.
+#[tokio::test]
+async fn a_review_that_did_not_happen_fails_the_run() {
+    let world = World::reviewing(green()).await;
+    world.visit("review", |_| verdict("unclear", ""));
+    let run = world.run().await;
+    assert_eq!((run.status, world.posted().await.len()), (RunStatus::Failed, 0));
+    assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
+}

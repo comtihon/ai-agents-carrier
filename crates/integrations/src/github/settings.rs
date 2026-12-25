@@ -229,6 +229,14 @@ impl GitHub {
         }))
     }
 
+    /// The stored policy for adding to it: one that is invalid is not replaced
+    /// unasked, because the rules in it would be lost.
+    pub(super) async fn policy_to_change(&self) -> Result<GitHubPolicy> {
+        let Some(doc) = self.policy.load().await? else { return Ok(GitHubPolicy::default()) };
+        GitHubPolicy::parse(doc.fields.into())
+            .map_err(|error| Error::Conflict(format!("the stored GitHub policy is invalid, repair it first: {error}")))
+    }
+
     /// The policy page.
     pub async fn describe_policy(&self) -> Result<PolicyView> {
         let doc = self.policy.load().await?;
@@ -247,7 +255,10 @@ impl GitHub {
         let known = ["rules", "auto_merge", "dependabot_groups"];
         let body: Object =
             body.iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let policy = GitHubPolicy::parse(body.into())?;
+        self.store_policy(&GitHubPolicy::parse(body.into())?, actor).await
+    }
+
+    pub(super) async fn store_policy(&self, policy: &GitHubPolicy, actor: Option<&str>) -> Result<()> {
         let Value::Object(fields) = json!(policy) else { return Err(Error::internal("policy is not an object")) };
         self.policy.save(fields, actor).await
     }

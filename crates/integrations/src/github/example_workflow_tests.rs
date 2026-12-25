@@ -1,4 +1,4 @@
-//! The part of `docs/examples/dependabot-fix.yaml` that changes workflow files.
+//! The part of `packs/github/fix-pull-requests.yaml` that changes workflow files.
 
 use super::*;
 

@@ -8,12 +8,10 @@ next to the data source they share,
 Every file starts with a comment block: what it does, what to configure, and
 which systems it touches.
 
-[Dependabot pull requests](workflows.md#on_finish-dependabot), which uses the
-GitHub App, is in
-[`docs/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/docs/examples),
-with a `dependabot.yml` and a GitHub Actions workflow that merges what carrier
-approved. [Dependabot, from zero](github-setup.md#dependabot-from-zero) puts them
-together.
+The workflows for pull requests (review, repair, Dependabot) are not examples:
+carrier ships them with its GitHub integration and
+[sets them up for you](github-setup.md#set-up-default-workflows). Their files are in
+[`crates/integrations/packs/github/`](https://github.com/comtihon/ai-agents-carrier/tree/main/crates/integrations/packs/github).
 
 | Example | Trigger | Nodes it shows |
 |---|---|---|

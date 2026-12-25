@@ -29,6 +29,7 @@ mod reviews;
 mod router;
 pub mod settings;
 mod setup;
+pub mod setups;
 mod stale;
 mod steps;
 mod sweep;
