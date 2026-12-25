@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_agents::limits::LimitPolicy;
-use carrier_agents::quota::{Capacity, QuotaQueue, QuotaRelease};
+use carrier_agents::quota::{Capacity, Clock, QuotaQueue, QuotaRelease};
 use carrier_core::interrupt::Decision;
 use carrier_core::model::{AgentDefinition, Caller, Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::ports::{
@@ -17,6 +17,7 @@ use carrier_dynamic::record::{DynamicRecord, Job};
 use carrier_dynamic::{Dynamic, DynamicDeps, JobAgent, JobTask, Pace, Planner};
 use carrier_store::Store;
 use carrier_workflow::{Compiler, RunConfig, RunDeps, RunService, StepRegistry};
+use chrono::Utc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -300,6 +301,15 @@ impl World {
         world
     }
 
+    /// One whose limits pass by `clock`.
+    pub async fn at(clock: Clock) -> Self {
+        let workers = Arc::<Workers>::default();
+        let world = Self::with_clock(Store::memory(), "a", workers.clone(), clock);
+        let world = Self { workers, ..world };
+        world.prepare().await;
+        world
+    }
+
     pub async fn prepare(&self) {
         for id in ["researcher", "coder", "tester"] {
             let agent = json!({
@@ -318,8 +328,12 @@ impl World {
 
     /// One whose jobs are done by `agents` instead of [`Self::workers`].
     pub fn with_agents(store: Store, name: &str, agents: Arc<dyn JobAgent>) -> Self {
+        Self::with_clock(store, name, agents, Arc::new(Utc::now))
+    }
+
+    fn with_clock(store: Store, name: &str, agents: Arc<dyn JobAgent>, clock: Clock) -> Self {
         let (model, chat) = (Arc::<Model>::default(), Arc::<Chat>::default());
-        let queue = QuotaQueue::new(store.repository(), Arc::new(NoPools));
+        let queue = QuotaQueue::new(store.repository(), Arc::new(NoPools)).with_clock(clock);
         let dynamic = Dynamic::new(DynamicDeps {
             runs: store.runs(),
             tokens: store.repository(),

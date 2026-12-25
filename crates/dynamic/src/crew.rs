@@ -97,8 +97,8 @@ impl Room {
     }
 
     /// Whether the step has nothing to do yet.
-    pub fn is_quiet(&self) -> bool {
-        let due = lock(&self.kept).as_ref().and_then(|kept| kept.wake_at).is_some_and(|at| at <= Utc::now());
+    pub fn is_quiet(&self, now: DateTime<Utc>) -> bool {
+        let due = lock(&self.kept).as_ref().and_then(|kept| kept.wake_at).is_some_and(|at| at <= now);
         !due && lock(&self.events).is_empty()
     }
 
