@@ -50,7 +50,7 @@ pub fn system_pack(jobs: &MaintenanceJobs, intervals: &[(&str, Duration)]) -> Re
             set_interval(workflow, *interval);
         }
     }
-    Ok(Pack { integration: SYSTEM.to_owned(), workflows, agents: Vec::new() })
+    Ok(Pack { integration: SYSTEM.to_owned(), workflows, agents: Vec::new(), on_request: false })
 }
 
 /// The jobs the shipped workflows run, sorted, whether this deployment has them

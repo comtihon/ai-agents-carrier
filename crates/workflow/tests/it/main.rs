@@ -12,5 +12,6 @@ mod packs;
 mod recovery;
 mod routing;
 mod scheduler;
+mod setups;
 mod sleeping;
 mod support;
