@@ -426,6 +426,14 @@ async def _close_openhands_conversations(runner: YamlGraphRunner, state: dict) -
 _EMPTY_UPDATE_IS_FINISHED: frozenset = frozenset({"data"})
 
 
+class UpstreamStepFailedError(RuntimeError):
+    """Stop execution after a step has already recorded a failure in state."""
+
+    def __init__(self, step_id: str, failed_step: str, reason: str | None) -> None:
+        super().__init__(f"step '{step_id}' aborted — upstream step '{failed_step}' already failed")
+        self.reason: str = reason or f"step '{failed_step}' failed"
+
+
 def step_status_from_output(
     node_name: str, output: Any, *, step_type: str | None = None, ran: bool = False
 ) -> str:
@@ -841,7 +849,12 @@ async def _stream_graph_to_pause(
         await _pr_closed_teardown(runner, run, run_repository, state=current_state)
         return
     except Exception as exc:
-        logger.exception("run %s: graph execution failed", run.id)
+        if isinstance(exc, UpstreamStepFailedError):
+            logger.warning("run %s: %s", run.id, exc)
+            error_msg = exc.reason
+        else:
+            logger.exception("run %s: graph execution failed", run.id)
+            error_msg = f"{type(exc).__name__}: {exc}"
         # Attribute the failure to a specific step only when we can identify
         # one with confidence: either the node body raised mid-execution
         # (its wrapper left it "running"), or a previous node recorded a
@@ -849,7 +862,6 @@ async def _stream_graph_to_pause(
         # step_statuses untouched — the run-level error message is the
         # authoritative signal, and falsely flagging the next forward step
         # as failed misleads the UI when the failure is in a retry loop.
-        error_msg = f"{type(exc).__name__}: {exc}"
         running_sid = next(
             (sid for sid, st in run.step_statuses.items() if st == "running"),
             None,
@@ -2156,14 +2168,8 @@ class YamlGraphRunner:
                 # the checkpoint carries this step's own previous failure sentinel —
                 # that happens on restart where the run resumes from the failed step
                 # itself.  Blocking self-restart would make every retry instant-fail.
-                logger.error(
-                    "[%s] step '%s' aborted — upstream step '%s' already failed; "
-                    "halting graph execution",
-                    graph_id, step_id, failed,
-                )
-                raise RuntimeError(
-                    f"step '{step_id}' aborted — upstream step '{failed}' already failed"
-                )
+                reason = state.get("error")
+                raise UpstreamStepFailedError(step_id, failed, str(reason) if reason else None)
             if failed == step_id:
                 logger.info(
                     "[%s] step '%s' restarting (own failure sentinel cleared)",

@@ -39,6 +39,7 @@ from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import build_runner_from_definition
 from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.orchestration.yaml_graph import (
+    UpstreamStepFailedError,
     YamlGraphRunner,
     fail_run_ending_on_failed_step,
     merge_out_of_band_state,
@@ -571,7 +572,12 @@ async def _stream_graph_unheld(
         await park_run(runner, run, container.run_repository, parked)
         return
     except Exception as exc:
-        logger.exception("run %s: graph execution failed", run.id)
+        if isinstance(exc, UpstreamStepFailedError):
+            logger.warning("run %s: %s", run.id, exc)
+            error_msg = exc.reason
+        else:
+            logger.exception("run %s: graph execution failed", run.id)
+            error_msg = str(exc)
         # Attribute the failure only to a step we can identify with confidence:
         # one currently "running" (its wrapper marked it so before raising) or
         # one tagged via the __failed_step__ sentinel. Anything else (e.g. a
@@ -617,10 +623,10 @@ async def _stream_graph_unheld(
             _checkpoint_state = {}
         run.state = await merge_out_of_band_state(
             container.run_repository, run.id,
-            {**_fresh_state, **current_state, **_checkpoint_state, "error": str(exc)},
+            {**_fresh_state, **current_state, **_checkpoint_state, "error": error_msg},
         )
         run.current_step = None
-        _persist_trace(extra_errors=[str(exc)])
+        _persist_trace(extra_errors=[error_msg])
         run.touch()
         await container.run_repository.update(run)
         await run_on_finish(runner, run, container.run_repository)

@@ -122,6 +122,10 @@ steps:
   - {id: implement, type: claude-agent, agent_id: engineer, output_key: result}
 ```
 
+When a step records a failure that stops the run, the run details show the
+recorded failure reason, if available. The guard stops execution before running
+the downstream step.
+
 ## Routing: `routes` and `switch`
 
 `routes` is a list of `{when, next, wait_seconds}` entries. They are checked in

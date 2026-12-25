@@ -127,6 +127,44 @@ async def _setup(steps=STEPS):
     return runner, run, repo
 
 
+@pytest.mark.parametrize("api_stream", [False, True], ids=["webhook", "api"])
+async def test_dynamic_failure_preserves_cause_and_stops_before_verdict(
+    api_stream: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.api.routes.workflows import _stream_graph
+
+    reason = "qa-validate could not complete because the agent hit its usage limit"
+    meta = _meta_llm(
+        add(_job("qa-validate", "validation", "tester")),
+        {"kind": "fail", "text": reason},
+    )
+
+    async def quota_exhausted(*args: object, **kwargs: object) -> dict:
+        raise RuntimeError("The agent hit its usage limit")
+
+    steps = [
+        {**STEPS[0], "id": "fix", "automation": "auto", "limits": {"max_retries": 1}},
+        {**STEPS[1], "id": "verdict"},
+    ]
+    runner, run, repo = await _setup(steps)
+    run.step_statuses = {step["id"]: "pending" for step in steps}
+    p1, p2, p3 = _patched(meta, quota_exhausted)
+    with p1, p2, p3:
+        if api_stream:
+            await _stream_graph(runner, run, SimpleNamespace(run_repository=repo), {"request": "r"})
+        else:
+            await stream_graph_to_pause(runner, run, repo, {"request": "r"})
+
+    saved = repo.runs[run.id]
+    assert saved.status == "failed"
+    assert saved.current_step is None
+    assert saved.step_statuses == {"fix": "failed", "verdict": "pending"}
+    assert "verdict" not in saved.step_outputs
+    assert len(saved.dynamic["fix"]["jobs"][0]["attempts"]) == 2
+    assert saved.state["error"] == reason
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
 def test_dynamic_step_is_a_single_workflow_node():
     assert [s["id"] for s in _runner().steps] == ["orchestrator", "after"]
 
