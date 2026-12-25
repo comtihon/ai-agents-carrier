@@ -94,6 +94,9 @@ impl Dag<'_> {
         }
         match (outcome.status, spent) {
             (OutcomeStatus::NeedsInput, _) => {
+                if self.no_help_from(job_id, &outcome.questions.join(" / ")) {
+                    return;
+                }
                 self.set_status(job_id, JobStatus::Waiting);
                 let detail = Object::from_iter([("questions".to_owned(), json!(outcome.questions))]);
                 self.situation(SituationKind::Question, Some((job_id, n)), detail);
@@ -124,6 +127,9 @@ impl Dag<'_> {
         }
         self.record.log("attempt_failed", Some(job_id), error);
         if outcome.needs_human {
+            if self.no_help_from(job_id, &outcome.human_reason()) {
+                return;
+            }
             // No retry and no other plan grants a permission; working around
             // it would hide what is missing.
             return self.needs_human(&format!("job {job_id}: {}", outcome.human_reason()));
@@ -164,7 +170,13 @@ impl Dag<'_> {
             self.queue(job_id, AttemptReason::Message);
             return self.record.log("messages_unread", Some(job_id), clip(&outcome.unread.join(" / "), 500));
         }
-        if let Some(request) = outcome.help_request() {
+        let looks_up = self.record.job(job_id).is_some_and(|j| j.delegated_by.is_some());
+        let may_ask = self.record.job(job_id).is_some_and(|j| j.helper.is_some());
+        if let Some(request) = outcome.help_request().filter(|_| may_ask) {
+            if self.ask_helper(job_id, &request) {
+                return;
+            }
+        } else if let Some(request) = outcome.help_request().filter(|_| !looks_up) {
             let next = self.addressed(job_id, category, outcome, &request);
             if next.is_empty() {
                 self.set_status(job_id, JobStatus::Waiting);

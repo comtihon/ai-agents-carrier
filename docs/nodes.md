@@ -399,16 +399,17 @@ it when the work does not have a fixed shape.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). |
+| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). `role`, `optional` and `when`: see [roles](#dynamic-roles). |
+| `independent_of` | no | `[]` | Dynamic steps whose workers must not work in this one. See [roles](#dynamic-roles). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
-| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`). When set, the meta-agent does not plan; it only reacts to events. |
+| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
 | `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
-| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
+| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
 | `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
@@ -437,6 +438,39 @@ fails on the base branch, too, or for something outside the change, the coder
 returns `outside_change: "<why>"` instead. That ends the step as `completed`
 with `approved: false` and the reason in `blocked_by_repository`, so that the
 workflow can report it once. Next to a new `head_sha` the field is ignored.
+
+**Roles:**{#dynamic-roles} an entry of `agent_pool` can ask for a role, or for one of several in
+order of preference. `agent_id` then names the place for the `plan` and is the agent
+to use when nobody has the role:
+
+```yaml
+agent_pool:
+  - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
+  - role: researcher
+    optional: true
+    categories: [planning]
+    when: "look['result']['internal_sources'] == True"
+```
+
+[Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
+two places. Without an agent for a role and without `agent_id` the step fails, unless
+the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
+changed by others than the workflow's owner, unless an integration shipped it: somebody
+could have made another agent of that name.
+
+`independent_of: [<step id>, …]` on the step keeps out every agent that did more than
+validate in those dynamic steps of the run, so that nobody checks their own work. When
+nobody else is left for a place, the step ends with `needs_human` and `approved: false`.
+
+`when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
+unless it holds, also when it cannot be evaluated, and an agent that has the role then
+takes no other place of the pool either.
+
+**Asking another agent:**{#dynamic-helper} a job of the `plan` with `helper: <agent_id or role>` can
+answer once with `delegate: "<what to look up>"`. The helper gets the request as a job
+of its own, and the job that asked runs again with the result, without a decision of
+the meta-agent. When the helper fails, or nobody has its role, the job is told so and
+goes on.
 
 **Files a job may not push:**{#proposed-change} a coder that needs a change in such a file pushes
 the rest and returns the exact edits:

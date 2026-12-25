@@ -8,15 +8,18 @@ use crate::record::{AttemptReason, Job, JobAttempt};
 use crate::text::bounded;
 
 /// Fields an agent is asked to return.
-pub(crate) fn output_fields(category: JobCategory) -> &'static [&'static str] {
-    match category {
+pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
+    let fields: &'static [&'static str] = match job.category {
         JobCategory::Planning => &["summary", "plan", "delegate"],
         JobCategory::Execution => {
             &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change"]
         }
         JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
         JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
-    }
+    };
+    // A validator may only ask when somebody is there to answer it.
+    let asks = (job.category == JobCategory::Validation && job.helper.is_some()).then_some("delegate");
+    fields.iter().copied().chain(asks)
 }
 
 /// Fields it must return. The others stay optional: an agent must not make up
@@ -65,6 +68,10 @@ fn instructions(category: JobCategory) -> &'static str {
     }
 }
 
+const MAY_ASK: &str = "\n\nIf you need information you cannot reach yourself, return `delegate` with one precise request, \
+    and `verdict`: \"fail\" for now. Somebody looks it up, then you are started again with the answer in `upstream` or a \
+    note that nobody could find it, and decide. You can ask once, so ask for everything you need.";
+
 const REWORK: &str = "\n\nYou are reworking a previous submission. Continue from the branch's current state, address \
     the findings in your feedback, push your changes, and report the new commit SHA as `head_sha` in your output \
     (required: a rework without a new `head_sha` is escalated to a human). Only when no commit of yours can help, \
@@ -87,7 +94,12 @@ impl Dag<'_> {
                 "id": job.id, "category": job.category, "title": job.title, "attempt": attempt.n, "owns": job.owns,
             }),
         );
-        add("instructions", (instructions(job.category).to_owned() + if rework { REWORK } else { "" }).into());
+        let extra = match (rework, job.category == JobCategory::Validation && job.may_ask_helper()) {
+            (true, _) => REWORK,
+            (_, true) => MAY_ASK,
+            _ => "",
+        };
+        add("instructions", (instructions(job.category).to_owned() + extra).into());
         let upstream: Object = job
             .depends_on
             .iter()

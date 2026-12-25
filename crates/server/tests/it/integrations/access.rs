@@ -81,7 +81,10 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         let refused = call(&writer, method, path).await.expect(403);
         assert_eq!(refused, json!({ "detail": "Integration settings need super admin" }), "{method} {path}");
     }
-    for path in ["github", "github/apps", "github/policy", "sentry", "gbrain"] {
+    for (method, path) in [("GET", ""), ("POST", ""), ("POST", "/check"), ("POST", "/skip")] {
+        call(&writer, method, &format!("github/setups{path}")).await.expect(403);
+    }
+    for path in ["github", "github/apps", "github/policy", "github/setups", "sentry", "gbrain"] {
         call(&root, "GET", path).await.expect(200);
     }
     assert_eq!(call(&writer, "GET", "gbrain/brains").await.expect(200)["can_configure"], false);

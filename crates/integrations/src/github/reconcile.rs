@@ -1,5 +1,6 @@
 //! `github.reconcile`: another attempt for pull requests whose run failed, or
-//! that got a conflict after it completed (see [`super::conflict`]).
+//! that got a conflict after it completed (see [`super::conflict`]), and what
+//! runs left to be done (see [`super::followups`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,8 @@ use chrono::{DateTime, Utc};
 
 use super::conflict::{self, Limits};
 use super::events::{EventKind, GitHubEvent};
-use super::policy::{Dedupe, Rule};
+use super::followups;
+use super::policy::{Dedupe, GitHubPolicy, Rule};
 use super::router::{attempt_key, head_key, split_key, trigger_pull, Router};
 use crate::shared::json::text;
 
@@ -32,6 +34,10 @@ pub(super) const RECENT_RUNS: u32 = 100;
 /// conflicts with its base branch although its last run completed:
 /// `max_conflict_restarts` (2) per head commit, one per commit of the base
 /// branch, and `max_conflict_checks` (20) pull requests looked at per pass.
+///
+/// A push that arrived while a run worked on the pull request gets a run of
+/// its own when that is over, and an approval that was held back for the checks
+/// is given when they are green.
 pub struct ReconcileJob {
     router: Arc<Router>,
 }
@@ -43,7 +49,7 @@ impl ReconcileJob {
     }
 
     /// Whether the pull request still is what the failed run worked on.
-    async fn still_wanted(&self, rule: &Rule, head: &str, trigger: &Value) -> Result<bool> {
+    async fn still_wanted(&self, policy: &GitHubPolicy, rule: &Rule, head: &str, trigger: &Value) -> Result<bool> {
         let Some((repo, number, installation)) = trigger_pull(trigger) else { return Ok(false) };
         let client = self.router.github.client_for(&installation, repo.as_str()).await?;
         let pr = client.pull(&repo, number).await?;
@@ -55,10 +61,12 @@ impl ReconcileJob {
         event.set_pull_request(&pr);
         event.branch = event.head_branch.clone();
         let same_head = head_key(repo.as_str(), number, &event.sha) == head;
-        Ok(pr["state"] == "open" && same_head && rule.could_restart(&event, pr["mergeable"] == false))
+        // A rule that hears of a new base branch starts a run for it.
+        let retargeted = rule.hears("edited") && text(&trigger["base_branch"]) != event.base_branch;
+        Ok(pr["state"] == "open" && same_head && !retargeted && policy.could_restart(rule, &event))
     }
 
-    async fn restart(&self, rule: &Rule, failed: &Run, max_attempts: u64) -> Result<bool> {
+    async fn restart(&self, policy: &GitHubPolicy, rule: &Rule, failed: &Run, max_attempts: u64) -> Result<bool> {
         let Some(stored_key) = &failed.pr_head_dedup_key else { return Ok(false) };
         let key = stored_key.split(":retry").next().unwrap_or(stored_key);
         let runs = &self.router.runs;
@@ -69,7 +77,7 @@ impl ReconcileJob {
         // The summary has no state.
         let Some(run) = runs.get(&failed.id).await? else { return Ok(false) };
         let Some(trigger) = run.state.get("trigger_payload") else { return Ok(false) };
-        if !self.still_wanted(rule, head, trigger).await? {
+        if !self.still_wanted(policy, rule, head, trigger).await? {
             return Ok(false);
         }
         for attempt in 1..=max_attempts {
@@ -148,7 +156,8 @@ impl MaintenanceJob for ReconcileJob {
     }
 
     fn description(&self) -> &'static str {
-        "Starts pull request runs again that failed, or whose pull request got a conflict afterwards"
+        "Starts runs for pull requests again after a failure, a conflict or a push during the run, and gives approvals \
+         that waited for the checks"
     }
 
     async fn run(&self, params: Object) -> Result<Value> {
@@ -172,7 +181,7 @@ impl MaintenanceJob for ReconcileJob {
             let (failed, _) = self.router.runs.list(&filter).await?;
             for run in failed.iter().filter(|r| r.updated_at <= before && r.pr_head_dedup_key.is_some()) {
                 examined += 1;
-                match self.restart(rule, run, max_attempts).await {
+                match self.restart(&policy, rule, run, max_attempts).await {
                     Ok(true) => started += 1,
                     Ok(false) => {}
                     Err(error) => {
@@ -183,12 +192,15 @@ impl MaintenanceJob for ReconcileJob {
             }
         }
         let conflicts = conflict::restart(&self.router, &policy, &limits, self.name()).await?;
+        let left = followups::run(&self.router, &policy).await?;
         Ok(json!({
             "started": started,
             "examined": examined,
+            "missed_started": left.started,
+            "approved": left.approved,
             "conflicts_started": conflicts.started,
             "conflicts_checked": conflicts.checked,
-            "errors": errors + conflicts.errors,
+            "errors": errors + conflicts.errors + left.errors,
         }))
     }
 }

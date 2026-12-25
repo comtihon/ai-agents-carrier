@@ -19,6 +19,7 @@
 //! suspension for approvals and quota, recovery, retry and cancellation. The
 //! plan is one record on the run, so there is one place to recover from.
 
+mod casting;
 mod checks;
 pub mod config;
 mod crew;
@@ -32,6 +33,7 @@ mod pass;
 mod proposal;
 mod quota;
 pub mod record;
+mod scope;
 mod step;
 mod text;
 

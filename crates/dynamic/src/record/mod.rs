@@ -85,6 +85,9 @@ pub struct DynamicRecord {
     pub step_id: String,
     pub status: DynamicStatus,
     pub jobs: Vec<Job>,
+    /// Which agent took each place of the pool that asks for a role.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cast: BTreeMap<String, String>,
     pub decisions: Vec<Decision>,
     pub events: Vec<DagEvent>,
     /// Not decided yet.

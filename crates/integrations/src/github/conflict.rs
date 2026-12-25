@@ -66,19 +66,32 @@ async fn finished(router: &Router, rule: &Rule, before: DateTime<Utc>) -> Result
     Ok(latest)
 }
 
+fn claim_key(rule: &Rule, head: &str, restart: u64) -> String {
+    format!("conflict:{}:{head}:{restart}", rule.workflow_id)
+}
+
+/// Whether this job has started the rule's workflow for a conflict of the head
+/// `head` names. Then the head is its business, and nobody starts another run
+/// for the same conflict.
+pub(super) async fn was_started(router: &Router, rule: &Rule, head: &str) -> Result<bool> {
+    router.github.claims.is_held(&claim_key(rule, head, 1)).await
+}
+
 /// Start the workflow again if GitHub says that the pull request conflicts.
-async fn restart_one(router: &Router, rule: &Rule, earlier: &Run, pull: &Pull, restarts: u64) -> Result<bool> {
+async fn restart_one(
+    router: &Router,
+    policy: &GitHubPolicy,
+    (rule, earlier, pull): (&Rule, &Run, &Pull),
+    restarts: u64,
+) -> Result<bool> {
     let Pull { client, repo, event, .. } = pull;
     let Some(number) = event.pr_number else { return Ok(false) };
     let pr = client.pull(repo, number).await?;
     // `null`: GitHub has not worked it out; the next pass asks again.
-    if pr["state"] != "open" || pr["mergeable"] != false {
-        return Ok(false);
-    }
     let mut event = as_event_of(rule, event);
     event.set_pull_request(&pr);
     event.branch = event.head_branch.clone();
-    if event.sha.is_empty() || !rule.could_restart(&event, true) {
+    if event.pr_state != "open" || !event.pr_conflicts || event.sha.is_empty() || !policy.could_restart(rule, &event) {
         return Ok(false);
     }
     // The summary has no state.
@@ -100,7 +113,7 @@ async fn restart_one(router: &Router, rule: &Rule, earlier: &Run, pull: &Pull, r
     let Some(key) = router.free_key(&rule.workflow_id, &conflict_key(&head, &base)).await? else { return Ok(false) };
     for restart in 1..=restarts {
         // Counts also when the run is deleted or the base branch moves on.
-        let claim = format!("conflict:{}:{head}:{restart}", rule.workflow_id);
+        let claim = claim_key(rule, &head, restart);
         if router.github.claims.claim(&claim, REMEMBER).await? {
             let why = ("conflict_with", json!(base));
             return start_again(router, &run, refreshed(trigger, &event), why, key, &claim).await;
@@ -141,7 +154,8 @@ pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Lim
         for pull in &pulls {
             let name = head_key(pull.repo.as_str(), pull.event.pr_number.unwrap_or_default(), "").to_lowercase();
             let Some(run) = runs.get(name.trim_end_matches(':')) else { continue };
-            if rule.could_restart(&as_event_of(rule, &pull.event), true) {
+            let supposed = GitHubEvent { pr_conflicts: true, ..as_event_of(rule, &pull.event) };
+            if policy.could_restart(rule, &supposed) {
                 candidates.push((*rule, run, pull));
             }
         }
@@ -157,7 +171,7 @@ pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Lim
     let budget = usize::try_from(limits.checks).unwrap_or(usize::MAX).min(total);
     for (rule, run, pull) in candidates.into_iter().take(budget) {
         counts.checked += 1;
-        match restart_one(router, rule, run, pull, limits.restarts).await {
+        match restart_one(router, policy, (rule, run, pull), limits.restarts).await {
             Ok(started) => counts.started += u64::from(started),
             Err(error) => {
                 counts.errors += 1;

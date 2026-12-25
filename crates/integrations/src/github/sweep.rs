@@ -10,11 +10,12 @@ use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 
 use super::api::{Installation, Repo};
+use super::conflict;
 use super::events::{EventKind, GitHubEvent};
 use super::gate::{self, Gate};
 use super::merge;
 use super::policy::{GitHubPolicy, Rule};
-use super::router::{Outcome, Router};
+use super::router::{head_key, Outcome, Router};
 use super::settings::GitHub;
 use super::NAMESPACE;
 use crate::shared::json::text;
@@ -139,6 +140,14 @@ impl WaitChecksJob {
             }
             if counts.evaluations >= budget {
                 return Ok(Swept::OutOfBudget);
+            }
+            if rule.on_conflict && event.pr_conflicts {
+                let head = head_key(repo.as_str(), event.pr_number.unwrap_or_default(), &event.sha);
+                if conflict::was_started(&self.router, rule, &head).await? {
+                    return Ok(Swept::Existing);
+                }
+                let started = matches!(self.router.start(rule, &event).await?, Outcome::Workflow { run: Ok(_), .. });
+                return Ok(if started { Swept::Started } else { Swept::NotOurs });
             }
             counts.evaluations += 1;
             match gate::check(&client, rule, &self.router.own_slug().await, &repo, &event.sha).await {

@@ -7,13 +7,18 @@ use carrier_core::{Error, Result};
 
 use super::{GitHubConfig, Operation};
 use crate::github::apps::check_name;
+use crate::github::reviews::Verdict;
 use crate::github::sync::{Kind, Policy};
 use crate::shared::json::string_list;
 
 impl Operation {
     /// Whether it writes, or looks at what another step will write.
     fn takes_app(self) -> bool {
-        !matches!(self, Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable)
+        // Reviews are always the main App's: it must know its own again.
+        !matches!(
+            self,
+            Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable | Self::SubmitReview | Self::DismissReviews
+        )
     }
 
     fn takes_change(self) -> bool {
@@ -48,6 +53,21 @@ impl Options {
         };
         let app = name("app", &config.app, operation.takes_app())?;
         let fallback_app = name("fallback_app", &config.fallback_app, operation == Operation::SyncBranch)?;
+        let reviews = operation == Operation::SubmitReview;
+        let subject = [&config.expected_head_sha, &config.expected_base_branch];
+        if reviews && (config.verdict.is_none() || subject.iter().any(|field| field.is_none())) {
+            let needs = "submit_review needs verdict, expected_head_sha and expected_base_branch: what was reviewed";
+            return invalid(needs.into());
+        }
+        if config.approve_when_ready.is_some() && config.verdict != Some(Verdict::Comment) {
+            return invalid("approve_when_ready is for submit_review with verdict comment".into());
+        }
+        if config.all && operation != Operation::DismissReviews {
+            return invalid(format!("{} takes no all", operation.as_str()));
+        }
+        if !reviews && config.verdict.is_some() {
+            return invalid(format!("{} takes no verdict", operation.as_str()));
+        }
         let paths = string_list(&config.paths);
         if !operation.takes_change() {
             let given = [&config.change, &config.checked, &config.paths].iter().any(|value| !value.is_null());

@@ -1,6 +1,6 @@
 //! The GitHub integration: settings, secrets, tokens and the connection test.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use carrier_core::ports::{KeyValueStore, Repository};
 use carrier_core::{json, Error, Object, Result, Value};
@@ -12,6 +12,7 @@ use super::api::Installation;
 use super::app::AppSettings;
 pub use super::app::GitHubStatus;
 use super::apps::Apps;
+use super::followups::Followups;
 use super::installations::GitHubInstallation;
 use super::policy::GitHubPolicy;
 use super::tokens::{AppTokens, Permissions, Scope};
@@ -175,6 +176,22 @@ impl GitHub {
         self.main.probe().await.status
     }
 
+    /// What GitHub calls the App, which is how its reviews are signed. The
+    /// configured name may be missing or wrong, so it counts only while GitHub
+    /// does not say.
+    pub(super) async fn app_slug(&self) -> Result<String> {
+        let configured = self.require().await?.app_slug.clone();
+        let slug = self.status().await.app_slug.unwrap_or(configured);
+        if slug.is_empty() {
+            return Err(Error::Unavailable("GitHub does not say what carrier's App is called; try again".into()));
+        }
+        Ok(slug)
+    }
+
+    pub(super) fn followups(&self) -> Followups {
+        Followups::new(Arc::clone(&self.deps.claims))
+    }
+
     /// [`Self::status`] asked anew.
     pub async fn test_connection(&self) -> GitHubStatus {
         self.main.probe_again().await.status
@@ -222,35 +239,105 @@ impl GitHub {
 
     /// The routing policy. A stored one that is invalid routes nothing.
     pub async fn policy(&self) -> Result<GitHubPolicy> {
-        let Some(doc) = self.policy.load().await? else { return Ok(GitHubPolicy::default()) };
-        Ok(GitHubPolicy::parse(doc.fields.into()).unwrap_or_else(|error| {
-            tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
-            GitHubPolicy::default()
-        }))
+        Ok(in_effect(self.policy.load().await?.as_ref()))
+    }
+
+    /// The stored policy for adding to it.
+    pub(super) async fn policy_to_change(&self) -> Result<GitHubPolicy> {
+        to_change(self.policy.load().await?.as_ref())
+    }
+
+    /// Change the stored policy, whoever else changes it at the same time.
+    /// `change` may be asked more than once; what it returns comes from the
+    /// call whose policy was stored.
+    pub(super) async fn change_policy<T: Send>(
+        &self,
+        actor: Option<&str>,
+        change: impl Fn(GitHubPolicy) -> Result<(GitHubPolicy, T)> + Send + Sync,
+    ) -> Result<T> {
+        let result = Mutex::new(None);
+        let apply = |doc: Option<&IntegrationDoc>| {
+            let before = to_change(doc)?;
+            let (after, answer) = change(before.clone())?;
+            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            if after == before {
+                Ok(None)
+            } else {
+                fields_of(&after).map(Some)
+            }
+        };
+        self.policy.change(actor, apply).await?;
+        let answer = result.into_inner().unwrap_or_else(PoisonError::into_inner);
+        answer.ok_or_else(|| Error::internal("the policy was not changed"))
     }
 
     /// The policy page.
     pub async fn describe_policy(&self) -> Result<PolicyView> {
         let doc = self.policy.load().await?;
         Ok(PolicyView {
-            policy: self.policy().await?,
+            policy: in_effect(doc.as_ref()),
             known_events: super::events::EventKind::ALL.iter().map(|k| k.as_str()).collect(),
             editable: self.policy.editable(),
+            revision: revision_of(doc.as_ref()),
             updated_by: doc.as_ref().and_then(|d| d.updated_by.clone()),
             updated_at: doc.and_then(|d| d.updated_at).map(|t| t.to_rfc3339()),
         })
     }
 
-    /// Validate and store a policy. Unknown top-level keys are ignored.
+    /// Validate and store a policy. Unknown top-level keys are ignored. With
+    /// the `revision` it was made from, a policy that somebody changed since is
+    /// not replaced.
     pub async fn save_policy(&self, body: &Object, actor: Option<&str>) -> Result<()> {
         self.policy.require_store()?;
-        let known = ["rules", "auto_merge", "dependabot_groups"];
+        let from = match body.get("revision") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(revision)) => Some(revision),
+            Some(_) => return Err(Error::Invalid("revision is not a text".into())),
+        };
+        let known = ["rules", "auto_merge", "dependabot_groups", "research_in_public_repos"];
         let body: Object =
             body.iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let policy = GitHubPolicy::parse(body.into())?;
-        let Value::Object(fields) = json!(policy) else { return Err(Error::internal("policy is not an object")) };
-        self.policy.save(fields, actor).await
+        let fields = fields_of(&GitHubPolicy::parse(body.into())?)?;
+        let replace = |stored: Option<&IntegrationDoc>| {
+            if from.is_some_and(|from| *from != revision_of(stored)) {
+                let why = "somebody changed the GitHub policy in the meantime: load it again and repeat your change";
+                return Err(Error::Conflict(why.into()));
+            }
+            Ok(Some(fields.clone()))
+        };
+        self.policy.change(actor, replace).await
     }
+}
+
+fn in_effect(doc: Option<&IntegrationDoc>) -> GitHubPolicy {
+    let Some(doc) = doc else { return GitHubPolicy::default() };
+    GitHubPolicy::parse(doc.fields.clone().into()).unwrap_or_else(|error| {
+        tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
+        GitHubPolicy::default()
+    })
+}
+
+/// One that is invalid is not replaced unasked, because the rules in it would
+/// be lost.
+fn to_change(doc: Option<&IntegrationDoc>) -> Result<GitHubPolicy> {
+    let Some(doc) = doc else { return Ok(GitHubPolicy::default()) };
+    GitHubPolicy::parse(doc.fields.clone().into())
+        .map_err(|error| Error::Conflict(format!("the stored GitHub policy is invalid, repair it first: {error}")))
+}
+
+fn fields_of(policy: &GitHubPolicy) -> Result<Object> {
+    match json!(policy) {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(Error::internal("policy is not an object")),
+    }
+}
+
+/// Names what is stored, whoever wrote it: a counter would not notice a writer
+/// that does not count.
+fn revision_of(doc: Option<&IntegrationDoc>) -> String {
+    let Some(doc) = doc else { return "none".into() };
+    let digest = jws::hmac_sha256(b"carrier-github-policy", json!([doc.fields, doc.updated_at]).to_string().as_bytes());
+    digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The policy page.
@@ -263,6 +350,9 @@ pub struct PolicyView {
     pub known_events: Vec<&'static str>,
     /// Whether it can be saved.
     pub editable: bool,
+    /// Send it back when storing a change, so that it does not undo anybody
+    /// else's.
+    pub revision: String,
     /// Who saved it.
     pub updated_by: Option<String>,
     /// When, RFC 3339.

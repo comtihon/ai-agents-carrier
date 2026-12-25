@@ -8,6 +8,7 @@
 mod apply;
 mod commits;
 mod events;
+mod help;
 mod input;
 mod launch;
 mod result;
@@ -34,6 +35,8 @@ pub(crate) use result::{lifted_outputs, reset_for_retry, result_of};
 
 /// What does not change while the step runs.
 pub(crate) struct Scope {
+    /// Nobody independent is left for a place: a person has to do it.
+    pub vacancy: Option<String>,
     pub run_id: String,
     /// Whom the tokens are counted for.
     pub account: Account,
@@ -189,6 +192,9 @@ impl<'a> Dag<'a> {
 
     /// The job waits for a decision about its failure.
     fn give_up_on(&mut self, job_id: &str, attempt: u32, problem: &str) {
+        if self.no_help_from(job_id, problem) {
+            return;
+        }
         let Some(job) = self.record.job_mut(job_id) else { return };
         job.status = JobStatus::Waiting;
         let attempts = job.attempts.len();

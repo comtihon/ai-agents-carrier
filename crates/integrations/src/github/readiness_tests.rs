@@ -138,3 +138,60 @@ async fn workflow_files_that_both_sides_changed_are_reported() {
         assert_eq!(answer(&hub, json!({})).await["workflows_outdated"], json!(null));
     }
 }
+
+/// The shipped review asks a researcher only if this is `true`.
+#[tokio::test]
+async fn internal_sources_are_only_for_people_in_private_repositories() {
+    let hub = Hub::start().await;
+    let shipped: Value = serde_norway::from_str(include_str!("../../packs/github/review-pull-requests.yaml")).unwrap();
+    let steps = shipped["steps"].as_array().unwrap();
+    let pool = &steps.iter().find(|step| step["id"] == "review").unwrap()["agent_pool"];
+    let researcher = pool.as_array().unwrap().iter().find(|entry| entry["role"] == "researcher").unwrap();
+    let when = carrier_expr::Condition::parse(researcher["when"].as_str().unwrap()).unwrap();
+
+    let repo = |visibility: Value| with(json!({"full_name": "acme/api"}), visibility);
+    let by = |user: Value, base: Value, head: &str| {
+        with(
+            pull(),
+            json!({
+                "user": user, "base": {"ref": "staging", "repo": base},
+                "head": {"ref": "feature", "sha": "abc123", "repo": {"full_name": head}},
+            }),
+        )
+    };
+    let ada = json!({"login": "ada", "type": "User"});
+    let private = repo(json!({"private": true}));
+    let public = repo(json!({"private": false}));
+    let bots = [
+        json!({"login": "dependabot[bot]", "type": "Bot"}),
+        json!({"login": "renovate[bot]", "type": "User"}),
+        json!({"login": "ada"}),
+        json!({"login": "", "type": "User"}),
+        json!(null),
+    ];
+    // Without the setting, then with it for this repository.
+    let mut cases = vec![
+        (by(ada.clone(), private.clone(), "acme/api"), [true, true]),
+        (by(ada.clone(), public.clone(), "acme/api"), [false, true]),
+        // GitHub does not say.
+        (by(ada.clone(), repo(json!({})), "acme/api"), [false, true]),
+        (by(ada.clone(), repo(json!({"private": "true"})), "acme/api"), [false, true]),
+        (by(ada.clone(), private.clone(), "eve/api"), [false, false]),
+        (by(ada.clone(), private.clone(), ""), [false, false]),
+    ];
+    for bot in bots {
+        cases.push((by(bot.clone(), private.clone(), "acme/api"), [false, false]));
+        cases.push((by(bot, public.clone(), "acme/api"), [false, false]));
+    }
+    for (at, policy) in [json!({}), json!({"research_in_public_repos": ["ACME/*"]})].into_iter().enumerate() {
+        hub.policy(policy).await;
+        for (pull, expected) in &cases {
+            hub.pulls(std::slice::from_ref(pull));
+            let answer = answer(&hub, json!({})).await;
+            assert_eq!(answer["internal_sources"], expected[at], "{pull}");
+            let state = json!({"look": {"result": answer}});
+            let asked = when.try_eval(state.as_object().unwrap(), carrier_expr::Missing::Fallback).unwrap();
+            assert_eq!(asked, expected[at]);
+        }
+    }
+}

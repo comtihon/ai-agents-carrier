@@ -279,10 +279,11 @@ also what keeps the steps from running twice. It is stored before the first
 step starts, so each runs at most once: after a crash in between, they are not
 repeated.
 
-#### Example: `dependabot-fix` {#on_finish-dependabot}
+#### Example: `fix-pull-requests` {#on_finish-dependabot}
 
-[`docs/examples/dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
-is a complete definition to import. It claims a pull request with the label
+[`fix-pull-requests.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/fix-pull-requests.yaml)
+is a complete definition, shipped with the
+[GitHub integration](github-setup.md#set-up-default-workflows). It claims a pull request with the label
 `carrier-fixing`, which its routing rule excludes, and always gives it back in
 `on_finish`: without that, a failed run would leave the label and nobody would
 process the pull request again

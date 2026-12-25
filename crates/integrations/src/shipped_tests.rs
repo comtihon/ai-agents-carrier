@@ -139,7 +139,7 @@ fn workflow(source: &str, text: &str) -> Option<WorkflowDefinition> {
 async fn shipped_and_documented_workflows_compile() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (mut yaml, mut markdown) = (Vec::new(), Vec::new());
-    ["graphs", "examples", "docs/examples"]
+    ["graphs", "examples", "crates/integrations/packs"]
         .iter()
         .for_each(|directory| files(&root.join(directory), "yaml", &mut yaml));
     files(&root.join("docs"), "md", &mut markdown);

@@ -243,6 +243,10 @@ the event's branch; globs), `conclusions`, `authors` (pull request author),
 `update_types`, `labels` (any of these labels on the pull request or issue),
 `exclude_labels` (none of these labels, e.g. `needs_human` so a pull request
 handed to a person is not picked up again on its next push),
+`skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
+does not say: anybody can open one), `skip_drafts`,
+[`yields_to`](#yields-to), [`catch_up`](#permanent-dedup-dedupe-pr_head)
+(a push during a run gets a run of its own afterwards),
 `pull_request` (`true`: pull request subjects only, `false`: none),
 `on_pull_requests` (issue events about a pull request; default `false`).
 `authors` is the pull request's author, for `issues` the issue's author and
@@ -274,7 +278,31 @@ auto_merge:
   update_types: [patch, minor]
   merge_method: squash
 dependabot_groups: {minor-and-patch: minor}
+# Public repositories whose reviews may use tickets and internal documents.
+# Default: none. Everybody can read what a review says there.
+research_in_public_repos: []
 ```
+
+The rules of carrier's own workflows (`carrier: …`) are added at the end by
+[Set up default workflows](github-setup.md#set-up-default-workflows), so yours
+decide first. They carry an `origin`, by which the setup finds them again after you
+renamed or changed them. Keep it when you store the policy; a rule without it would be
+taken for one of your own and be added again.
+
+### Making room for another rule: `yields_to` {#yields-to}
+
+`yields_to: ["setup:github:autobump"]` keeps a rule away from pull requests the named
+rules are about, wherever these stand in the list and whatever event they wait for. The
+shipped review rule uses it: an update of Dependabot is validated by `fix-pull-requests`
+already, and a review on top would cost its tokens twice.
+
+- A rule is named by its `name` or its `origin`. The `origin` still fits after somebody
+  renamed it.
+- It counts only while it exists and is `enabled`, and only for what its `repos`,
+  `branches`, `authors`, `labels`, `update_types`, `skip_forks` and `skip_drafts` let
+  through. Its `exclude_labels` do not matter: they say how far its workflow is. Whether
+  the workflow itself is switched on is not looked at: switch off the rule.
+- A rule that yields cannot be named by another one.
 
 ### Permanent dedup: `dedupe: pr_head`
 
@@ -288,7 +316,7 @@ head SHA. Set `dedupe: pr_head` on the rule:
   pull_request: true
   authors: ["dependabot[bot]"]
   action: workflow
-  workflow_id: dependabot-fix
+  workflow_id: fix-pull-requests
   dedupe: pr_head
 ```
 
@@ -309,10 +337,17 @@ Cancelled runs do not block because they ended before the work was done and
 nothing else repeats them. To keep carrier from a pull request, give it a label
 the rule has in `exclude_labels` instead of cancelling its runs.
 
+A new base branch is new work, too, although the head stays the same: a rule whose
+`actions` have `edited` starts a run for it, with `:onto-<branch>@<time>` behind the key.
+Other edits, such as a new title, start nothing for a head that is dealt with.
+
 A new commit is a new key and starts a new run, but only once no run of
 the workflow for that PR is still unfinished: a workflow that pushes to its own
 PR does not start a second run on the head it created; the next event or sweep
-after the run ends picks the new head up. To re-run on the same SHA, use the
+after the run ends picks the new head up. For a workflow that does not push, set
+`catch_up: true`: what arrives while a run is at work gets its own run when that is over
+(`github.reconcile`), unless the run itself gave a review for the new commit and base
+branch. To re-run on the same SHA, use the
 UI's retry/restart button, which reuses the existing run record.
 
 ### Waiting for all CI checks: `wait_for_all_checks`
@@ -327,7 +362,7 @@ when **all other CI checks for the head SHA are complete**:
   authors: ["dependabot[bot]"]
   conclusions: [success, failure, timed_out, cancelled]
   action: workflow
-  workflow_id: dependabot-fix
+  workflow_id: fix-pull-requests
   dedupe: pr_head
   wait_for_all_checks: true
   wait_exclude_checks: [carrier-bot]   # your GitHub App slug (auto-added too)
@@ -364,6 +399,16 @@ periodic sweeper (below) covers them once the PR data is available.
 may not appear in the check list if they started after the last finisher's
 event.  `wait_exclude_checks` excludes them.
 
+#### Conflicts: `on_conflict`
+
+GitHub sends no event when a merge into the base branch makes a pull request
+conflict, and runs no checks for it. A rule with `wait_for_all_checks: true` and
+`on_conflict: true` also starts for a conflicting pull request, whatever its checks
+say; the job `github.wait_checks` looks for them. This is for a head commit no run
+has worked on. For a conflict that appears after a run completed, add
+[`restart_on_conflict`](#restart-on-conflict). With both, whichever job sees a
+conflict first starts the one run for it.
+
 ### Sweeper: recovering missed webhooks
 
 GitHub delivers `check_run.completed` webhooks at-least-once but not
@@ -391,7 +436,8 @@ The system workflow `github-reconcile` (job `github.reconcile`) starts a failed
 run of a `dedupe: pr_head` rule again while the pull request is open, still has
 that head and the rule still matches it, at most `max_attempts` (2) times per
 head and not before `min_age_minutes` (10). It stops when a later attempt for
-the head runs or got through.
+the head runs or got through. It also starts the runs `catch_up` rules still owe, and
+gives approvals that [waited for the checks](#github-steps-review).
 
 ### Conflicts after a completed run: `restart_on_conflict` {#restart-on-conflict}
 
@@ -434,7 +480,7 @@ runs of the workflow were about.
 **The workflow has to remove its old approval before it works.** Otherwise the
 label stands on commits nobody validated, and adding it again causes no `labeled`
 event. `unapprove` in
-[`dependabot-fix.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/docs/examples/dependabot-fix.yaml)
+[`fix-pull-requests.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/fix-pull-requests.yaml)
 does that.
 
 ### Stale claims
@@ -589,6 +635,27 @@ a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
 
+**`operation: submit_review`**{#github-steps-review} gives a review: `verdict` is `approve`, `comment` or
+`request_changes`, `text` its body. The verdict is fixed in the workflow and is not a
+template, so routes decide and not a text an agent wrote. `expected_head_sha` and
+`expected_base_branch` are required and say what was reviewed (`check_mergeable` returns
+both). When the pull request has another head or another base branch by now, nothing is
+given and `status` is `outdated` instead of `posted`. An approval is taken back when that
+happens in the same moment. A review is given once, also when the step is repeated.
+
+A `comment` can hold an approval back for the checks: with
+`approve_when_ready: "<text>"` the job `github.reconcile` approves with that text as soon
+as the checks of this commit are green and the pull request can be merged, without another
+run. It forgets about it when the head or the base branch changed, the pull request was
+closed, the run's rule was switched off, another review was given, or after 7 days.
+
+**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier.
+GitHub keeps counting them after a push unless the branch's rules dismiss stale
+approvals, and always after the base branch was changed. By default it takes back those for
+other commits than the head; with `expected_base_branch` all of them if the pull request
+has another base branch now; with `all: true` all of them, before a new review. Reviews of others are not touched. Carrier recognises its own by the name
+GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does not answer.
+
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive
 operations so carrier does not do work on a PR that is already gone:
@@ -709,13 +776,16 @@ as it is now:
   type: github
   operation: check_mergeable
   expected_head_sha: "{sync.result.head_sha}"   # optional
+  expected_base_branch: staging                 # optional
   wait_for_checks: true                         # default false
   wait_seconds: 3600                            # default 300, at most 7200
   poll_seconds: 15                              # default 15
 ```
 
 ```json
-{"mergeable": true, "state": "unstable", "head_sha": "…", "reason": null, "workflows_outdated": false,
+{"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
+ "internal_sources": false,
+ "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
 ```
@@ -723,7 +793,12 @@ as it is now:
 - `mergeable` is about conflicts and the head, not about checks. It is `false`
   with a `reason` while GitHub does not know (`state: unknown`, after
   `wait_seconds`), when there is a conflict, and when the head is not exactly
-  `expected_head_sha`. An expected head that renders to nothing never matches.
+  `expected_head_sha`, or the base branch not `expected_base_branch`. An expected value
+  that renders to nothing never matches.
+- `internal_sources`: whether agents may look into tickets and internal documents for this
+  pull request. `true` only for one that a person opened from a branch of the repository,
+  in a private repository or one listed in the policy's `research_in_public_repos`. What
+  GitHub does not say counts as public.
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base
@@ -737,7 +812,7 @@ as it is now:
   is over it answers with what there is.
 - A closed pull request ends the run like `check_pr_open`.
 
-[`dependabot-fix`](workflows.md#on_finish-dependabot) uses all of these.
+[`fix-pull-requests`](workflows.md#on_finish-dependabot) uses all of these.
 
 #### Changes agents may not push
 

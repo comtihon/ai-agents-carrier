@@ -119,3 +119,37 @@ async fn a_cancelled_run_is_started_again() {
     assert_eq!(hub.starter.requests()[1].pr_head_dedup_key.as_deref(), Some("acme/api:7:abc123:retry1"));
     assert_eq!(sweep(&hub, 50).await["skipped_existing"], 1);
 }
+
+/// No event tells that a merge into the base branch made a conflict.
+#[tokio::test]
+async fn a_conflict_starts_a_rule_that_asks_for_it_whatever_the_checks_say() {
+    for (option, started) in [(json!({"conclusions": ["failure"]}), 0), (json!({"on_conflict": true}), 1)] {
+        let hub = hub(json!([rule(option)])).await;
+        hub.checks("abc123", json!([running("t")]));
+        let conflicting = with(pull(), json!({"mergeable": false}));
+        hub.pulls(std::slice::from_ref(&conflicting));
+        // The list does not say whether a pull request can be merged.
+        let mut listed = conflicting;
+        listed.as_object_mut().unwrap().remove("mergeable");
+        hub.api.on(&format!("GET {REPO}/pulls"), 200, json!([listed]));
+        assert_eq!(sweep(&hub, 50).await["started"], started);
+        assert_eq!(sweep(&hub, 50).await["started"], 0, "once for each commit");
+    }
+}
+
+#[tokio::test]
+async fn forks_and_drafts_are_left_out_where_a_rule_says_so() {
+    let fork = json!({"ref": "b", "sha": "abc123", "repo": {"full_name": "evil/api"}});
+    let gone = json!({"ref": "b", "sha": "abc123", "repo": null});
+    for (option, changes) in [
+        ("skip_forks", json!({"head": fork})),
+        ("skip_forks", json!({"head": gone})),
+        ("skip_drafts", json!({"draft": true})),
+    ] {
+        for (skips, started) in [(true, 0), (false, 1)] {
+            let hub = hub(json!([rule(json!({option: skips}))])).await;
+            hub.pulls(&[with(pull(), changes.clone())]);
+            assert_eq!(sweep(&hub, 50).await["started"], started, "{option} {changes}");
+        }
+    }
+}

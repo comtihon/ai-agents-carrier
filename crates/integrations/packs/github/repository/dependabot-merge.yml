@@ -5,7 +5,7 @@
 # "Dependabot, from zero", has the rest.
 #
 # What it does
-#   carrier's `dependabot-fix` ends with the label `carrier-approved`. This
+#   carrier's workflow `fix-pull-requests` ends with the label `carrier-approved`. This
 #   merges such a pull request of Dependabot when
 #   - carrier's own App added the label, last, and after the head commit was
 #     made: anybody with triage access can add a label, and a commit pushed

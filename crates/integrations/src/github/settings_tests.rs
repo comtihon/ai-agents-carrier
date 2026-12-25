@@ -1,5 +1,5 @@
 use super::*;
-use crate::github::fixture::{installation, Hub, KEY_VERSION, WEBHOOK_SECRET};
+use crate::github::fixture::{installation, with, Hub, KEY_VERSION, WEBHOOK_SECRET};
 use crate::shared::secrets::SecretInput;
 use crate::shared::settings::Source;
 
@@ -272,4 +272,54 @@ async fn an_agents_token_reaches_workflow_files_only_when_told_to() {
     hub.api.on(mint, 201, minted(json!({"workflows": "write"})));
     let refused = hub.github.installation_token(&repositories, &Permissions::new()).await;
     assert!(message(refused).contains("no permission an agent may use"));
+}
+
+fn policy_with(names: &[&str]) -> Value {
+    let rule = |name: &&str| json!({"name": name, "events": ["push"], "action": "workflow", "workflow_id": "w"});
+    json!({"rules": names.iter().map(rule).collect::<Vec<_>>()})
+}
+
+fn names_in(view: &Value) -> Vec<&str> {
+    view["rules"].as_array().unwrap().iter().map(|rule| rule["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_policy_somebody_changed_since_is_not_replaced() {
+    let hub = Hub::start().await;
+    let look = || async { json!(hub.github.describe_policy().await.unwrap()) };
+    let save = |names: &'static [&str], revision: Value| {
+        let body = with(policy_with(names), json!({"revision": revision}));
+        let github = hub.github.clone();
+        async move { github.save_policy(body.as_object().unwrap(), None).await }
+    };
+    // Nothing is stored yet, and that is a revision, too.
+    let first = look().await["revision"].clone();
+    save(&["a"], first.clone()).await.unwrap();
+    assert!(matches!(save(&["b"], first).await, Err(Error::Conflict(why)) if why.contains("load it again")));
+    let stored = look().await;
+    assert_eq!(names_in(&stored), ["a"]);
+    save(&["a", "b"], stored["revision"].clone()).await.unwrap();
+    // Clients that do not know about it replace what is there, as ever.
+    save(&["c"], Value::Null).await.unwrap();
+    assert!(matches!(save(&["a"], stored["revision"].clone()).await, Err(Error::Conflict(_))));
+    assert!(matches!(save(&["a"], json!(1)).await, Err(Error::Invalid(_))));
+    assert_eq!(names_in(&look().await), ["c"]);
+}
+
+#[tokio::test]
+async fn a_rule_stored_at_the_same_moment_is_not_lost() {
+    let hub = Hub::start().await;
+    hub.policy(policy_with(&["a"])).await;
+    let theirs = policy_with(&["a", "theirs"]).as_object().cloned().unwrap();
+    *hub.settings.1.lock().unwrap() = Some(Box::new(move |stored| {
+        stored.get_mut("github_policy").unwrap().fields = theirs;
+    }));
+    let add = |mut policy: GitHubPolicy| {
+        let rule = GitHubPolicy::parse(policy_with(&["ours"]))?.rules.remove(0);
+        policy.rules.push(rule);
+        let count = policy.rules.len();
+        Ok((policy, count))
+    };
+    assert_eq!(hub.github.change_policy(None, add).await.unwrap(), 3);
+    assert_eq!(names_in(&json!(hub.github.describe_policy().await.unwrap())), ["a", "theirs", "ours"]);
 }

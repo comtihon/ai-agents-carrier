@@ -1,4 +1,4 @@
-//! The part of `docs/examples/dependabot-fix.yaml` that changes workflow files.
+//! The part of `packs/github/fix-pull-requests.yaml` that changes workflow files.
 
 use super::*;
 
@@ -104,6 +104,19 @@ async fn nothing_is_committed_against_the_guard() {
         assert!(world.comments().await[0].contains("+          node-version: 24"));
         assert!(world.commits().await.is_empty());
     }
+}
+
+#[tokio::test]
+async fn without_an_independent_guard_a_person_decides() {
+    let world = World::needing_node_24().await;
+    world.proposes("node-version: 22", "node-version: 24");
+    world.visit("workflow_guard", |_| {
+        let nobody = json!({"guard": {"jobs": {}}, "guard_approved": false, "guard_question": "Nobody is left."});
+        Ok(object(nobody))
+    });
+    world.run().await;
+    world.asked("Nobody is left.").await;
+    assert!(world.commits().await.is_empty());
 }
 
 #[tokio::test]

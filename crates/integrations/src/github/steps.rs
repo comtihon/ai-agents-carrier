@@ -2,6 +2,8 @@
 
 mod change;
 mod options;
+mod review;
+mod trigger;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
-use carrier_steps::triggers::{EventTrigger, TRIGGER_PAYLOAD};
+use carrier_steps::triggers::TRIGGER_PAYLOAD;
 use carrier_steps::{EffectKey, Effects};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,85 +23,23 @@ use super::api::{Installation, Repo};
 use super::apps::Needs;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
-use super::pull_guard::{over, pull_state, PullState};
+use super::pull_guard::{pull_state, PullState};
 use super::settings::GitHub;
-use super::{readiness, sync};
+use super::{readiness, reviews, sync};
 use crate::shared::json::{cut, string_list, text};
 use crate::shared::steps::{flag, render, text_field, trigger_key, Recorder};
 use options::Options;
+pub use trigger::GitHubTrigger;
+pub(super) use trigger::TRIGGER_TYPE;
 
-pub(super) const TRIGGER_TYPE: &str = "github_trigger";
+/// Where the trigger puts the event, which the step works on by default.
 const EVENT_KEY: &str = "github_event";
-const TRIGGER: EventTrigger =
-    EventTrigger::payload(TRIGGER_TYPE, "GitHub Trigger", Some("github"), EVENT_KEY, |step| {
-        step.parse::<TriggerConfig>().map(drop)
-    });
 /// Longest wait of one step: it must not hold a run for days.
 const MAX_WAIT: Duration = Duration::from_secs(7200);
 /// GitHub takes 65536 characters.
 const MAX_COMMENT: usize = 65_000;
 /// Shortest time between two looks at a pull request.
 const MIN_POLL: Duration = Duration::from_secs(1);
-
-/// `github_trigger`: publishes the event a routing rule started the run for.
-///
-/// The delivery may be minutes old, so the pull request is read again; if it
-/// was closed or merged meanwhile the run is cancelled before any work.
-pub struct GitHubTrigger {
-    github: Arc<GitHub>,
-}
-
-impl GitHubTrigger {
-    /// The step type.
-    pub fn new(github: Arc<GitHub>) -> Self {
-        Self { github }
-    }
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct TriggerConfig {
-    #[serde(default = "yes")]
-    skip_if_pr_closed: bool,
-}
-
-struct GuardedTrigger {
-    github: Arc<GitHub>,
-    publish: Arc<dyn Node>,
-}
-
-impl StepType for GitHubTrigger {
-    fn info(&self) -> StepTypeInfo {
-        TRIGGER.info()
-    }
-
-    fn traits(&self) -> Traits {
-        TRIGGER.traits()
-    }
-
-    fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
-        let publish = TRIGGER.build(step, ctx)?;
-        if !step.parse::<TriggerConfig>()?.skip_if_pr_closed {
-            return Ok(publish);
-        }
-        Ok(Arc::new(GuardedTrigger { github: Arc::clone(&self.github), publish }))
-    }
-}
-
-#[async_trait]
-impl Node for GuardedTrigger {
-    async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
-        if let Some(event) = ctx.state.get(TRIGGER_PAYLOAD) {
-            if let Some(reason) = over(&self.github, event).await {
-                return Err(NodeError::CancelRun(reason));
-            }
-        }
-        self.publish.run(ctx).await
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +55,8 @@ enum Operation {
     CheckMergeable,
     CheckChange,
     CommitChange,
+    SubmitReview,
+    DismissReviews,
 }
 
 impl Operation {
@@ -130,6 +72,8 @@ impl Operation {
             Self::CheckMergeable => "check_mergeable",
             Self::CheckChange => "check_change",
             Self::CommitChange => "commit_change",
+            Self::SubmitReview => "submit_review",
+            Self::DismissReviews => "dismiss_reviews",
         }
     }
 
@@ -167,6 +111,9 @@ struct GitHubConfig {
     /// `None` = any head will do; a template that finds nothing is not that.
     #[serde(default, deserialize_with = "text_field")]
     expected_head_sha: Option<String>,
+    /// The same for the base branch.
+    #[serde(default, deserialize_with = "text_field")]
+    expected_base_branch: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     wait_for_checks: bool,
     #[serde(default, deserialize_with = "flag")]
@@ -184,6 +131,16 @@ struct GitHubConfig {
     paths: Value,
     #[serde(default)]
     allow: Option<BTreeSet<sync::Kind>>,
+    /// Of `submit_review`.
+    #[serde(default)]
+    verdict: Option<reviews::Verdict>,
+    /// Of a comment that holds an approval back: the text to approve with when
+    /// the checks are green.
+    #[serde(default, deserialize_with = "text_field")]
+    approve_when_ready: Option<String>,
+    /// Of `dismiss_reviews`: also those for the current head.
+    #[serde(default, deserialize_with = "flag")]
+    all: bool,
 }
 
 /// `github`: one operation on one issue or pull request.
@@ -323,6 +280,8 @@ impl GitHubNode {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.change(state, &client, &repo, waiting).await;
             }
+            Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
+            Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
                 Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),
@@ -428,10 +387,14 @@ impl GitHubNode {
     ) -> Result<Done> {
         let every = self.every(state)?;
         let expected = self.config.expected_head_sha.as_ref().map(|template| render(Some(template), state));
+        let base = self.config.expected_base_branch.as_ref().map(|template| render(Some(template), state));
         let config = self.github.config().await?;
+        let policy = self.github.policy().await?;
         let question = readiness::Question {
             expected_head: expected.as_deref(),
+            expected_base: base.as_deref(),
             wait_for_checks: self.config.wait_for_checks,
+            research_in: &policy.research_in_public_repos,
             own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
         };
         let so_far = match readiness::look(client, repo, waiting.number, &question).await {

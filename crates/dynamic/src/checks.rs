@@ -36,6 +36,11 @@ pub(crate) fn jobs(proposed: &[JobSpec], config: &DynamicConfig, existing: &[Job
             problems.push(format!("job id '{}' is already used", job.id));
         }
         problems.extend(assignment(&job.id, job.category, &job.agent_id, &job.datasources, config));
+        if let Some(helper) = job.helper.as_deref().filter(|helper| !helper.is_empty()) {
+            if !config.agent(helper).is_some_and(|agent| agent.may_fill(JobCategory::Planning)) {
+                problems.push(format!("job '{}': helper '{helper}' is not in the pool for planning jobs", job.id));
+            }
+        }
         if job.prompt.trim().is_empty() {
             problems.push(format!("job '{}': prompt is empty", job.id));
         }
