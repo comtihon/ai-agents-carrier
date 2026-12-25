@@ -607,7 +607,7 @@ event's (`{github_event.repo}`), `number` to its `issue_number`, else
 requests too), `installation_id` to the event's, else the installation
 connected for the repository. `app` (not a template) names an
 [additional App](#additional-apps) that writes instead of the main one, for
-`comment`, labels, `merge`, `sync_branch` and the operations on changes. All
+`comment`, labels, `merge`, `sync_branch`, `forward_base` and the operations on changes. All
 others are `{key}` templates; set `repo` and
 `number` in a workflow not started by a rule. The result is under
 `output_key` (default the step id) as `{ok, operation, repo, number,
@@ -717,9 +717,45 @@ With `fallback_app: <name>` an [additional App](#additional-apps) does the merge
 when the main one is refused for that; it only brings what the base branch has
 already. Any other refusal is reported as `conflict` with that reason. A
 workflow file that both sides changed is always a conflict: carrier does not
-make up a version nobody wrote. A closed pull request
+make up a version nobody wrote. When only other files are in conflict, that App
+commits the workflow files of the base branch first, unchanged and only those the
+pull request did not touch, so that an agent, which may not push them, can finish the merge. A closed pull request
 ends the run like `check_pr_open`; a branch that is not updated in time fails
 the step.
+
+**`operation: sync_forks`**{#github-steps-sync-forks} keeps forks up to date with their
+upstream; it is about no single pull request. The setup
+[*Keep forks up to date*](github-setup.md#forks) installs a workflow with it:
+
+```yaml
+- id: forks
+  type: github
+  operation: sync_forks
+  mode: auto                       # or only / except, with repositories: [owner/name]
+  settings:
+    acme/api: {target: staging, upstream: main}   # or follow: release
+  workflow_id: github-fix-pull-requests           # works on each pull request
+  fallback_app: workflows
+  max_parallel: 2                  # default 2, at most 10
+  brief: "Bring {fork.repo} up to date with {upstream.repo}"
+```
+
+It opens a pull request for each fork that lacks something, or adds to the open one, and
+starts `workflow_id` with the event of that pull request. In the event are also `brief`,
+rendered with `fork` (`repo`, `target`) and `upstream` (`repo`, `name`, `sha`,
+`last_common`), and `upstream` itself, by which the workflow recognises such a run. The
+step waits for the runs, at most `wait_seconds` (default and most 72000) and looks every
+`poll_seconds` (60). `result.forks` has for each fork `repo`, `state` (`up_to_date`,
+`updated`, `ready`, `needs_person`, `declined`, `skipped`, `failed`), `reason`, `pull_request`
+and `run_id`. One fork that fails does not stop the others; the step fails when all are
+done. Routing rules leave these pull requests alone.
+
+**`operation: forward_base`** ends such a run: it moves the base branch forward to the head
+of the pull request, which must be `expected_head_sha`, the validated commit, and
+contain everything the base branch has. `result.status` is `moved`, `protected` (`main`,
+`master` or a protected branch: nothing was written), `outdated` (one of the branches
+moved) or `refused`, with a `reason`. It works only for pull requests `sync_forks` opened, and
+takes `fallback_app` as `sync_branch` does.
 
 **`merge_base_branch`** is how an agent finishes a `conflict`. When the merge
 would change workflow files and the agent may not write them, it says so at once. GitHub's own

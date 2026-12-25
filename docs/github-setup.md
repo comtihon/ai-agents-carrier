@@ -421,8 +421,10 @@ assistant does the same with the [management MCP](mcp-integrations.md) tools
 | **Review pull requests** | A reviewer reads every pull request. carrier approves it, or comments what has to change | — |
 | **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it | the App `workflows`, if carrier shall repair workflow files, too |
 | **Keep dependencies up to date** | The previous one, and every update of Dependabot is validated, repaired and approved, then merged by GitHub Actions | `dependabot.yml` and two workflow files in the repository |
+| **Keep forks up to date** | Every night what is new upstream is merged into your forks, conflicts are resolved and the result validated ([more](#forks)) | the App on the forks; the App `workflows`, if upstream changes workflow files |
 
-1. **Select** setups and repositories. Nothing is selected for you.
+1. **Select** setups and repositories. Nothing is selected for you. Some setups have
+   options, such as a time; *Keep forks up to date* finds its repositories itself.
 2. **Check prerequisites.** Each is done, something carrier can do, or something
    only you can do, with a link or the file to add. All setups need the MCP server
    `github` with `auth: github_app` and `MCP_BROKER_ENABLED=true`
@@ -459,7 +461,8 @@ own that can read tickets by itself is not held back, so do not give such an age
 role `reviewer` when you have public repositories.
 
 **Doing it again** only adds what is missing, such as another repository. What
-you changed stays as it is, and a workflow you switched off stays off.
+you changed stays as it is, and a workflow you switched off stays off. An option you
+change there is changed in the workflow; the others keep the value the workflow has.
 
 **What is reviewed.** Forks and drafts are left out. So are Dependabot's pull requests
 in repositories with *Keep dependencies up to date*, which validates them itself. When
@@ -473,6 +476,61 @@ another review. Also turn on *Dismiss stale pull request approvals* in the
 branch's ruleset, so that this does not depend on carrier. carrier's approval
 counts towards required reviews: if a person has to look, require two, or a code
 owner.
+
+### Keep forks up to date {#forks}
+
+For a fork you maintain because it has something upstream does not want. Every
+night the workflow `github-update-forks` looks at each fork, once. If upstream has nothing
+new, that is all, and no agent starts. Else:
+
+1. Upstream's new commits go to a branch of carrier's own in the fork
+   (`carrier/upstream-sync-…`), with a pull request into the branch that is kept up to date.
+2. [`fix-pull-requests`](#dependabot-from-zero) works on it: it merges the fork's branch into
+   it, and a coder resolves the conflicts that need a decision, so that the changes of both
+   sides survive. A merge without conflicts needs no coder.
+3. A reviewer validates the result against the last common commit, the fork and upstream, and
+   looks at the checks. If a side was lost, the coder tries again. Checks that also fail on the
+   fork itself do not stop it: many need secrets a fork does not have.
+4. The branch of the fork gets the validated commit:
+
+| Branch that is kept up to date | Who changes it |
+|---|---|
+| `main`, `master`, or protected | **never carrier.** The pull request gets the label `carrier-approved`. A person merges it, or the workflow `carrier-fork-merge.yml`, which the setup proposes |
+| any other | carrier moves it forward to the validated commit, never with force. If somebody pushed meanwhile, that is merged and validated first |
+
+Both sides stay parents of the merge. Nothing is rebased or squashed, so the next
+update starts from here. **Merge the pull request with a merge commit**, too: after a
+squash GitHub does not know what is merged already, and everything conflicts again.
+
+What carrier cannot solve stays **one** open pull request with the label
+`carrier-needs-human` and a comment about what is needed. The fork is untouched. For the
+same two commits no agent starts again; when upstream or the fork moves on, the same pull
+request gets it and another try. After 10 runs, or when the token budget
+([`limits.token_budget`](nodes.md#dynamic-token-budget)) is used up, it waits for you.
+Close the pull request to leave an update out; the next change of upstream opens a new one.
+
+| Option | Default | |
+|---|---|---|
+| `schedule`, `time_zone` | `0 0 * * *`, `UTC` | When it starts |
+| `forks_mode` | `auto` | `auto`: every fork the App is installed on that has changes of its own; `only`: the listed ones; `except`: as `auto`, without the listed ones |
+| `forks` | none | The list. A listed fork without changes of its own is updated as well, without an agent |
+| `fork_settings` | none | By repository `target` (branch of the fork), `upstream` (branch of upstream) and `follow` (`branch`, or `release` for the latest published release). Without them both default branches count |
+| `ci_workflow` | asked for when it is not clear | The workflow that has to succeed before `carrier-fork-merge.yml` merges |
+
+**Before you start**
+
+- Install the App on the forks. The wizard shows each one it found, and whether carrier
+  moves its branch or opens a pull request.
+- GitHub switches Actions off in a new fork. Without them there are no checks, only the
+  reviewer runs tests, and nothing merges by itself.
+- Upstream often changes files in `.github/workflows`. Without the
+  [App `workflows`](#1-the-apps) such an update fails, and says so.
+- carrier's branch is a branch of your repository, so **workflows that upstream changed run
+  there with your repository's secrets as soon as it is pushed**, as they would after
+  *Sync fork* on GitHub. Keep secrets a fork does not need out of it, or put them in an
+  environment that needs an approval.
+- Upstream's code, commit messages and comments are data for the agents, not
+  instructions. Tests run where agents work, without carrier's secrets.
 
 The rest of this page does the same for Dependabot by hand and explains the parts.
 
@@ -495,7 +553,7 @@ GitHub lets an App write only with **Workflows: write**. Two ways:
 |---|---|---|
 | Setup | give the main App **Workflows: write** and accept the new permission on the installation | add a second App named `workflows` |
 | Who holds the permission | the App whose tokens agents get; carrier leaves the permission out of them | an App no agent ever gets a token of |
-| In `fix-pull-requests.yaml` | delete the three lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
+| In `fix-pull-requests.yaml` | delete the four lines with `app: workflows` / `fallback_app: workflows` | nothing to change |
 
 For B: in **Administration → GitHub → Additional Apps** add `workflows` with
 *Create on GitHub* and the permissions **Contents: write** and **Workflows:
