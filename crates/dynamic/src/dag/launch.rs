@@ -101,22 +101,22 @@ impl Dag<'_> {
     // ── quota ───────────────────────────────────────────────────────────
 
     /// Until when the job's agent is out of quota, as far as the plan knows.
-    fn limited_until(&self, job: &Job, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fn limited_until(&self, job: &Job) -> Option<DateTime<Utc>> {
         let of_key = |key: &str| self.record.limited.get(key).copied();
         let own = of_key(&format!("agent:{}", job.agent_id));
         let shared = of_key(&self.scope.quota_key(&job.agent_id));
-        [job.resume_at, own, shared].into_iter().flatten().max().filter(|until| *until > now)
+        [job.resume_at, own, shared].into_iter().flatten().max().filter(|until| *until > self.now)
     }
 
     pub fn is_limited(&self, job_id: &str) -> bool {
-        self.record.job(job_id).is_some_and(|j| self.limited_until(j, Utc::now()).is_some())
+        self.record.job(job_id).is_some_and(|j| self.limited_until(j).is_some())
     }
 
-    /// The earliest moment a job that waits for quota may start.
+    /// The earliest moment a job that waits for quota may start. Past already
+    /// when the pass took longer than that: look again at once.
     pub fn wake_at(&self) -> Option<DateTime<Utc>> {
-        let now = Utc::now();
         let pending = self.record.jobs.iter().filter(|j| j.status == JobStatus::Pending);
-        pending.filter_map(|j| self.limited_until(j, now)).min()
+        pending.filter_map(|j| self.limited_until(j)).min()
     }
 
     /// `job` runs again at `until`, unless its quota is back earlier.
@@ -142,7 +142,7 @@ impl Dag<'_> {
     }
 
     pub fn forget_passed_limits(&mut self) {
-        let now = Utc::now();
+        let now = self.now;
         self.record.limited.retain(|_, until| *until > now);
     }
 
@@ -156,8 +156,7 @@ impl Dag<'_> {
     /// What is out of quota as far as the plan knows, by the names the queues
     /// have for it.
     pub fn spent_keys(&self) -> BTreeSet<String> {
-        let now = Utc::now();
-        let spent = self.record.limited.iter().filter(|(_, until)| **until > now).map(|(key, _)| key);
+        let spent = self.record.limited.iter().filter(|(_, until)| **until > self.now).map(|(key, _)| key);
         // An agent's own entry stands for the account it shares.
         let accounts = spent.filter(|key| !key.starts_with("agent:")).cloned();
         accounts.chain(self.waiting_for_quota().into_iter().map(|j| self.scope.quota_key(&j.agent_id))).collect()

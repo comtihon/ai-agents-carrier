@@ -46,6 +46,10 @@ impl StepQuota {
         Self { queue, run_id: run_id.into(), step_id: step_id.into(), fail_on_quota, since, touched }
     }
 
+    pub fn now(&self) -> DateTime<Utc> {
+        self.queue.now()
+    }
+
     pub fn since(&self) -> Option<DateTime<Utc>> {
         self.since
     }
@@ -85,7 +89,7 @@ impl StepQuota {
     }
 
     async fn is_next(&self, key: &str) -> Result<bool> {
-        let now = Utc::now();
+        let now = self.now();
         let lock = self.queue.list().await?.into_iter().find(|lock| lock.id == key);
         let first = |lock: &carrier_agents::model::QuotaLock| {
             lock.queue.first().is_some_and(|entry| entry.is(&self.run_id, &self.step_id))
