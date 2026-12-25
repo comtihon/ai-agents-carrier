@@ -443,9 +443,18 @@ has the role. The wizard shows who would work.
 **Tickets.** When a pull request names a ticket or a document, the reviewer asks
 an agent with the role `researcher` to look it up. carrier ships none, because
 only you know where your tickets are: give the role to an agent that can *read*
-them. Without one the review goes on and says what it could not look up. What the
-researcher finds can shape a comment on the pull request, so on a public
-repository do not use one that reads confidential tickets.
+them. Without one the review goes on and says what it could not look up.
+
+What the researcher finds can end up in a comment on the pull request. So carrier asks
+one only where members alone read those comments and wrote the pull request: in private
+repositories, for a pull request that a person opened from a branch of the repository.
+Never for bots, whose texts contain release notes of strangers. In a public repository, or
+when GitHub does not say, nobody is asked, and an agent that also has the role
+`researcher` does not review either. To allow it in a public repository anyway, name it in
+the [GitHub policy](github.md#routing-rules):
+`research_in_public_repos: ["acme/website"]`. This is about the *role*: a reviewer of your
+own that can read tickets by itself is not held back, so do not give such an agent the
+role `reviewer` when you have public repositories.
 
 **Doing it again** only adds what is missing, such as another repository. What
 you changed stays as it is, and a workflow you switched off stays off.

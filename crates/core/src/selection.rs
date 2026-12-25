@@ -65,6 +65,11 @@ pub fn choose<'a>(
     agents.iter().filter_map(rank).min_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, agent)| agent)
 }
 
+/// Whether the agent has one of the roles, as [`choose`] sees it.
+pub fn has_role(agent: &AgentDefinition, roles: &[String]) -> bool {
+    fit(agent, roles).is_some()
+}
+
 /// Agents people made for one of the roles that [`choose`] leaves out because
 /// others may change them, for telling the owner why.
 pub fn passed_over<'a>(agents: &'a [AgentDefinition], wanted: Wanted<'_>) -> Vec<&'a AgentDefinition> {

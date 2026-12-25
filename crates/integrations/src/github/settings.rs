@@ -294,7 +294,7 @@ impl GitHub {
             Some(Value::String(revision)) => Some(revision),
             Some(_) => return Err(Error::Invalid("revision is not a text".into())),
         };
-        let known = ["rules", "auto_merge", "dependabot_groups"];
+        let known = ["rules", "auto_merge", "dependabot_groups", "research_in_public_repos"];
         let body: Object =
             body.iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         let fields = fields_of(&GitHubPolicy::parse(body.into())?)?;

@@ -156,7 +156,7 @@ pub(super) fn contains(list: &[String], value: &str) -> bool {
     list.iter().any(|item| item.to_lowercase() == value.to_lowercase())
 }
 
-fn any_glob(patterns: &[String], value: &str) -> bool {
+pub(super) fn any_glob(patterns: &[String], value: &str) -> bool {
     patterns.iter().any(|p| glob_match(&p.to_lowercase(), &value.to_lowercase()))
 }
 
@@ -282,6 +282,10 @@ pub struct GitHubPolicy {
     /// Dependabot group name → the largest update type the group allows.
     #[serde(default)]
     pub dependabot_groups: BTreeMap<String, UpdateType>,
+    /// Public repositories (globs) where a review may use tickets and internal
+    /// documents, although everybody can read its comments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub research_in_public_repos: Vec<String>,
 }
 
 impl GitHubPolicy {
@@ -292,6 +296,12 @@ impl GitHubPolicy {
         policy.rules.iter_mut().try_for_each(Rule::normalize)?;
         policy.auto_merge.validate()?;
         policy.check_yielding()?;
+        let allowed = std::mem::take(&mut policy.research_in_public_repos);
+        policy.research_in_public_repos =
+            allowed.into_iter().map(|repo| repo.trim().to_owned()).filter(|repo| !repo.is_empty()).collect();
+        if let Some(bad) = policy.research_in_public_repos.iter().find(|repo| !repo.contains('/')) {
+            return Err(Error::Invalid(format!("research_in_public_repos: '{bad}' is not owner/name")));
+        }
         let mut names = BTreeSet::new();
         if let Some(twice) = policy.rules.iter().find(|r| !names.insert(r.name.as_str())) {
             return Err(Error::Invalid(format!("rule names must be unique: '{}'", twice.name)));

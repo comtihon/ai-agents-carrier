@@ -11,13 +11,14 @@
   description: >-
     A reviewer reads every pull request, then carrier approves it or comments
     what has to change. It looks up tickets named in the description when you
-    have an agent with the role "researcher". Updates of Dependabot are left to
+    have an agent with the role "researcher", but not in public repositories.
+    Updates of Dependabot are left to
     "Keep dependencies up to date" where that is set up.
   workflows: [review-pull-requests]
   agents:
     - {agent: github-reviewer, roles: [reviewer, validator, tester]}
     - {roles: [researcher]}
-  needs: [app, repositories, permissions, tool_server]
+  needs: [app, repositories, permissions, tool_server, researcher]
   rules:
     - name: "carrier: review pull requests"
       origin: setup:github:review

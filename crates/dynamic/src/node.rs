@@ -139,7 +139,7 @@ impl DynamicNode {
             return failed(problem);
         }
         if cast.is_empty() && config.asks_for_roles() {
-            match config.cast(&self.deps.agents.list().await?, self.owner_id.as_deref()) {
+            match config.cast(&self.deps.agents.list().await?, self.owner_id.as_deref(), &ctx.state) {
                 Ok(found) => *cast = found,
                 Err(problem) => return failed(problem),
             }

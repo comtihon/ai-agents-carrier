@@ -389,10 +389,12 @@ impl GitHubNode {
         let expected = self.config.expected_head_sha.as_ref().map(|template| render(Some(template), state));
         let base = self.config.expected_base_branch.as_ref().map(|template| render(Some(template), state));
         let config = self.github.config().await?;
+        let policy = self.github.policy().await?;
         let question = readiness::Question {
             expected_head: expected.as_deref(),
             expected_base: base.as_deref(),
             wait_for_checks: self.config.wait_for_checks,
+            research_in: &policy.research_in_public_repos,
             own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
         };
         let so_far = match readiness::look(client, repo, waiting.number, &question).await {

@@ -277,6 +277,9 @@ auto_merge:
   update_types: [patch, minor]
   merge_method: squash
 dependabot_groups: {minor-and-patch: minor}
+# Public repositories whose reviews may use tickets and internal documents.
+# Default: none. Everybody can read what a review says there.
+research_in_public_repos: []
 ```
 
 The rules of carrier's own workflows (`carrier: …`) are added at the end by
@@ -780,6 +783,7 @@ as it is now:
 
 ```json
 {"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
+ "internal_sources": false,
  "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
@@ -790,6 +794,10 @@ as it is now:
   `wait_seconds`), when there is a conflict, and when the head is not exactly
   `expected_head_sha`, or the base branch not `expected_base_branch`. An expected value
   that renders to nothing never matches.
+- `internal_sources`: whether agents may look into tickets and internal documents for this
+  pull request. `true` only for one that a person opened from a branch of the repository,
+  in a private repository or one listed in the policy's `research_in_public_repos`. What
+  GitHub does not say counts as public.
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base

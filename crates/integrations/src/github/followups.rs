@@ -222,6 +222,7 @@ async fn approve(router: &Router, policy: &GitHubPolicy, notes: &Followups, key:
         expected_head: Some(&held.head),
         expected_base: Some(&held.base),
         wait_for_checks: true,
+        research_in: &[],
         own_slug: &own_slug,
     };
     match readiness::look(&client, &repo, held.number, &question).await? {

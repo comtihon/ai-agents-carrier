@@ -9,6 +9,7 @@ use super::{GitHubSetups, WORKFLOWS_APP};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
 use crate::github::manifest::APP_PERMISSIONS;
+use crate::github::policy::any_glob;
 use crate::shared::http::Health;
 use crate::shared::json::text;
 
@@ -41,6 +42,7 @@ impl GitHubSetups {
                 "repositories" => needs.push(self.repositories().await?),
                 "permissions" => needs.extend(self.permissions(&scope.targets).await?),
                 "tool_server" => needs.push(self.tool_server().await),
+                "researcher" => needs.extend(self.researcher(&scope.targets).await?),
                 "workflows_app" => needs.extend(self.workflows_app(&scope.targets).await?),
                 // Both are about the files of each repository; see below.
                 "dependabot" | "merge_workflow" => {}
@@ -110,6 +112,41 @@ impl GitHubSetups {
             lacking.push(need("permissions", title, NeedStatus::Done, detail));
         }
         Ok(lacking)
+    }
+
+    /// Tells for which repositories tickets are looked up. Nothing to do: the
+    /// step enforces it (see `internal_sources` of `check_mergeable`).
+    async fn researcher(&self, targets: &[String]) -> Result<Vec<Need>> {
+        let title = "Tickets and internal documents";
+        let row = |detail: &str| need("researcher", title, NeedStatus::Done, detail);
+        let policy = self.github.policy().await?;
+        let mut rows = Vec::new();
+        for target in targets {
+            // Whatever cannot be read counts as public, for the step, too.
+            let private = async {
+                let main = self.github.client_for("", target).await?;
+                let view = main.get(&format!("/repos/{target}"), "reading the repository").await?;
+                Ok::<_, Error>(view["private"] == true)
+            };
+            if private.await.unwrap_or(false) {
+                continue;
+            }
+            let detail = if any_glob(&policy.research_in_public_repos, target) {
+                "Everybody can read this repository, and research_in_public_repos allows an agent with the role \
+                 researcher all the same: what it finds can be published in a comment."
+            } else {
+                "Everybody may read this repository, so no agent with the role researcher is asked here: what it finds \
+                 could be published in a comment. research_in_public_repos in the GitHub policy allows it."
+            };
+            rows.push(Need { target: Some(target.clone()), ..row(detail) });
+        }
+        if rows.is_empty() {
+            rows.push(row(
+                "An agent with the role researcher, if you have one, is asked in private repositories, for pull \
+                 requests that people opened from a branch of the repository.",
+            ));
+        }
+        Ok(rows)
     }
 
     async fn installation_page(&self, target: &str) -> Result<Option<String>> {

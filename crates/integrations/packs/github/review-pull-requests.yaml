@@ -29,6 +29,8 @@
 #   - An agent with the role `reviewer`, `validator` or `tester`. Yours come
 #     first, else the shipped `github-reviewer` does it.
 #   - Optional: an agent with the role `researcher` that can read your tickets.
+#     It is asked only in private repositories and for pull requests of people;
+#     `research_in_public_repos` of the GitHub policy allows public ones.
 #   - A routing rule that starts it:
 #       events: [pull_request],
 #       actions: [opened, synchronize, reopened, ready_for_review, edited],
@@ -72,7 +74,12 @@ steps:
           metadata: read
     agent_pool:
       - {agent_id: github-reviewer, role: [reviewer, validator, tester], categories: [validation]}
-      - {role: researcher, optional: true, categories: [planning]}
+      # What it finds can end up in the review, so not where strangers read it
+      # or write what it is asked. Unknown counts as no.
+      - role: researcher
+        optional: true
+        categories: [planning]
+        when: "look['result']['internal_sources'] == True"
     plan:
       - id: review
         category: validation

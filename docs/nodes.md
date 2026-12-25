@@ -445,12 +445,19 @@ to use when nobody has the role:
 ```yaml
 agent_pool:
   - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
-  - {role: researcher, optional: true, categories: [planning]}
+  - role: researcher
+    optional: true
+    categories: [planning]
+    when: "look['result']['internal_sources'] == True"
 ```
 
 [Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
 two places. Without an agent for a role and without `agent_id` the step fails, unless
 the entry is `optional`.
+
+`when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
+unless it holds, also when it cannot be evaluated, and an agent that has the role then
+takes no other place of the pool either.
 
 **Asking another agent:**{#dynamic-helper} a job of the `plan` with `helper: <agent_id or role>` can
 answer once with `delegate: "<what to look up>"`. The helper gets the request as a job

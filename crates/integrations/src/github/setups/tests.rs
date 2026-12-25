@@ -361,3 +361,23 @@ fn the_shipped_dependabot_file_is_what_carrier_proposes() {
         assert!(files::dependabot(&tree(nothing)).is_none());
     }
 }
+
+#[tokio::test]
+async fn the_wizard_says_where_tickets_are_looked_up() {
+    let world = World::new().await;
+    world.repository(&[("a", "100644", "x")], true);
+    let need = world.need("review", "researcher", json!({})).await;
+    assert_eq!((need.status, need.required, need.target), (NeedStatus::Done, false, None));
+    world.repository(&[("a", "100644", "x")], false);
+    let need = world.need("review", "researcher", json!({})).await;
+    assert_eq!(need.target.as_deref(), Some("acme/api"));
+    assert!(need.detail.contains("no agent with the role researcher is asked"), "{}", need.detail);
+    world.hub.policy(json!({"research_in_public_repos": ["acme/api"]})).await;
+    let need = world.need("review", "researcher", json!({})).await;
+    assert!(need.detail.contains("can be published"), "{}", need.detail);
+    // Not known is not private.
+    world.hub.policy(json!({})).await;
+    world.hub.api.on(&format!("GET {REPO}"), 500, json!({}));
+    let need = world.need("review", "researcher", json!({})).await;
+    assert!(need.detail.contains("no agent with the role researcher is asked"), "{}", need.detail);
+}

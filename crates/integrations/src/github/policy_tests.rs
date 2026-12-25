@@ -188,3 +188,12 @@ fn a_fork_or_an_unknown_origin_does_not_pass_skip_forks() {
     let stored = json!(rule(json!({})).unwrap());
     assert!(["skip_forks", "skip_drafts", "on_conflict"].iter().all(|key| stored.get(key).is_none()));
 }
+
+#[test]
+fn only_named_repositories_are_an_exception_for_internal_sources() {
+    let parse = |repos: Value| GitHubPolicy::parse(json!({"research_in_public_repos": repos}));
+    assert_eq!(parse(json!([" acme/api ", ""])).unwrap().research_in_public_repos, ["acme/api"]);
+    assert!(json!(GitHubPolicy::default()).get("research_in_public_repos").is_none());
+    // "Everywhere" is no answer to give by accident.
+    assert!(parse(json!(["*"])).is_err());
+}

@@ -9,6 +9,7 @@ use carrier_agents::usage::{AgentUse, RuntimeSelection};
 use carrier_core::model::AgentAddon;
 use carrier_core::step::Step;
 use carrier_core::{Error, Object, Result, Value};
+use carrier_expr::{Condition, Missing};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -93,6 +94,8 @@ pub struct PoolAgent {
     pub role: Vec<String>,
     /// The place may stay empty when nobody has the role.
     pub optional: bool,
+    /// Of an optional place: it stays empty unless this holds for the state.
+    pub when: Option<String>,
     /// The agent the author named next to `role`.
     #[serde(skip)]
     pub fallback: Option<String>,
@@ -109,6 +112,15 @@ pub struct PoolAgent {
 }
 
 impl PoolAgent {
+    /// Whether nobody may take the place now. What cannot be told is no
+    /// permission.
+    pub(crate) fn is_closed(&self, state: &Object) -> bool {
+        let holds = |when: &String| {
+            Condition::parse(when).is_ok_and(|when| when.try_eval(state, Missing::Fallback).unwrap_or(false))
+        };
+        !self.when.as_ref().is_none_or(holds)
+    }
+
     /// Carrier's own agent as it is offered when the author did not list it.
     pub fn fallback(runtime: RuntimeSelection) -> Self {
         Self { agent_id: DEFAULT_AGENT_ID.into(), max_instances: Some(2), runtime, ..Self::default() }
@@ -461,6 +473,14 @@ impl DynamicConfig {
             }
             if agent.optional && (agent.role.is_empty() || agent.fallback.is_some()) {
                 found.push(format!("agent_pool[{at}]: optional is for a role without an agent_id"));
+            }
+            if let Some(when) = &agent.when {
+                if !agent.optional {
+                    found.push(format!("agent_pool[{at}]: when is for an optional role"));
+                }
+                if let Err(error) = Condition::parse(when) {
+                    found.push(format!("agent_pool[{at}].when: {error}"));
+                }
             }
             if let Err(error) = access(&agent.mcp_access) {
                 found.push(format!("agent_pool[{at}]: {error}"));
