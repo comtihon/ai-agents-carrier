@@ -25,6 +25,10 @@ impl Claims {
         self.store.set_once(self.namespace, key, json!({}), Some(window)).await
     }
 
+    pub async fn is_held(&self, key: &str) -> Result<bool> {
+        Ok(self.store.get(self.namespace, key).await?.is_some())
+    }
+
     /// Give `key` back.
     pub async fn release(&self, key: &str) -> Result<()> {
         self.store.delete(self.namespace, key).await.map(drop)

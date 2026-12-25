@@ -47,6 +47,7 @@
       dedupe: pr_head
       wait_for_all_checks: true
       on_conflict: true
+      restart_on_conflict: true
       skip_forks: true
       skip_drafts: true
 
@@ -70,4 +71,7 @@
       dedupe: pr_head
       wait_for_all_checks: true
       on_conflict: true
+      # Another update was merged first: work on it and approve it again.
+      restart_on_conflict: true
+      restart_ignores_labels: [carrier-approved]
       skip_forks: true

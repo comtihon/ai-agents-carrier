@@ -39,9 +39,12 @@
 #       events: [check_run], pull_request: true, authors: ["dependabot[bot]"],
 #       exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved],
 #       action: workflow, workflow_id: <id of this workflow>, dedupe: pr_head,
-#       wait_for_all_checks: true, on_conflict: true, skip_forks: true
-#     For everybody's pull requests: no authors, and conclusions: [failure,
-#     timed_out], so that green ones are left alone.
+#       wait_for_all_checks: true, on_conflict: true, skip_forks: true,
+#       restart_on_conflict: true, restart_ignores_labels: [carrier-approved]
+#     The last line is for an approved pull request that gets a conflict because
+#     another one was merged first: it is worked on and approved again.
+#     For everybody's pull requests: no authors, no carrier-approved, and
+#     conclusions: [failure, timed_out], so that green ones are left alone.
 #   - Optional: `limits: {token_budget: 30000000}` in the dynamic steps ends
 #     the work on a pull request when all its runs used that many tokens.
 #     Cached input counts, and an agent reads its context again at every turn.
@@ -58,6 +61,11 @@ use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
   - {id: check_open, type: github, operation: check_pr_open}
+  # An approval of an earlier run is void from here on, and must be gone for
+  # GitHub to report the new one: a label that is already there causes no event.
+  # First, so that a run that ends in between leaves nothing that looks approved.
+  # Most pull requests do not have it, which is fine.
+  - {id: unapprove, type: github, operation: remove_labels, labels: [carrier-approved]}
   - {id: claim, type: github, operation: add_labels, labels: [carrier-fixing]}
 
   # Before any agent: no tokens for a branch that is out of date.

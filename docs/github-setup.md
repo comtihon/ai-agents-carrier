@@ -533,11 +533,15 @@ rules:
     wait_for_all_checks: true
     on_conflict: true
     dedupe: pr_head
+    restart_on_conflict: true
+    restart_ignores_labels: [carrier-approved]
     action: workflow
     workflow_id: fix-pull-requests
 ```
 
-It starts once per head commit, when all its checks are done.
+It starts once per head commit, when all its checks are done. When another merge
+gives an approved pull request a conflict, `restart_on_conflict` starts it again
+([details](github.md#restart-on-conflict)).
 
 ### 5. The repository
 

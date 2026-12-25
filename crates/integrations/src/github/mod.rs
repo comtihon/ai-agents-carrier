@@ -4,14 +4,15 @@
 //! [`Router`] turns webhook deliveries into runs and merges as the
 //! [`policy`] says; the `github` and `github_trigger` step types let workflows
 //! act on issues and pull requests and [`sync`] keeps branches up to date.
-//! Housekeeping jobs start what a lost webhook or a failed run left behind, and
-//! take back claims nobody works on.
+//! Housekeeping jobs start what a lost webhook, a failed run or a later conflict
+//! left behind, and take back claims nobody works on.
 
 pub mod api;
 mod app;
 mod apps;
 mod apps_admin;
 mod config;
+mod conflict;
 pub mod events;
 #[cfg(test)]
 mod example_tests;

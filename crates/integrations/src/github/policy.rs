@@ -121,6 +121,15 @@ pub struct Rule {
     /// `github.wait_checks` looks for it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub on_conflict: bool,
+    /// Start again when the pull request got a conflict after its run
+    /// completed, which `on_conflict` does not see: that is for a head without
+    /// a run. `github.reconcile` looks for it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub restart_on_conflict: bool,
+    /// Labels of `exclude_labels` that do not keep such a pull request away:
+    /// what the workflow approved can no longer be merged.
+    #[serde(default, deserialize_with = "clean", skip_serializing_if = "Vec::is_empty")]
+    pub restart_ignores_labels: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -165,6 +174,15 @@ impl Rule {
         }
         if self.on_conflict && !self.wait_for_all_checks {
             return invalid("on_conflict requires wait_for_all_checks");
+        }
+        if self.restart_on_conflict && self.dedupe != Dedupe::PrHead {
+            return invalid("restart_on_conflict requires dedupe: pr_head (it counts the runs per commit)");
+        }
+        if !self.restart_on_conflict && !self.restart_ignores_labels.is_empty() {
+            return invalid("restart_ignores_labels applies only with restart_on_conflict: true");
+        }
+        if let Some(label) = self.restart_ignores_labels.iter().find(|l| !contains(&self.exclude_labels, l)) {
+            return invalid(&format!("restart_ignores_labels: '{label}' is not in exclude_labels"));
         }
         Ok(())
     }
@@ -213,6 +231,16 @@ impl Rule {
             && (self.authors.is_empty() || (has_author && contains(&self.authors, event.author())))
             && (self.labels.is_empty() || labelled(&self.labels))
             && !labelled(&self.exclude_labels)
+    }
+
+    /// [`Self::could_match`] for another run after an earlier one.
+    pub fn could_restart(&self, event: &GitHubEvent) -> bool {
+        if !(event.pr_conflicts && self.restart_on_conflict) {
+            return self.could_match(event);
+        }
+        let mut event = event.clone();
+        event.labels.retain(|label| !contains(&self.restart_ignores_labels, label));
+        self.could_match(&event)
     }
 
     pub fn allows_conclusion(&self, conclusion: &str) -> bool {

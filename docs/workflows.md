@@ -293,7 +293,7 @@ everything around it, the merge included.
 
 | Step | What it decides |
 |---|---|
-| `check_open`, `claim` | A closed pull request ends the run before it is labelled. |
+| `check_open`, `unapprove`, `claim` | A closed pull request ends the run before it is labelled. An approval of an earlier run is removed first: it says nothing about what this run is going to push, and GitHub reports a label only when it was not there before. |
 | `sync_first` | `sync_branch` before any agent. Files in conflict go to `repair`; a branch carrier must not write to goes to a person. |
 | `before` | `check_mergeable` waits for the checks and fixes the head QA will see. Checks that fail on the base branch, too, are reported as a problem of the repository, and no agent starts. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
@@ -420,7 +420,9 @@ without `on_finish`; remove its claim label by hand.
 
 Together with the [trigger reconciler](github.md#reconcile-self-healing-of-failed-runs)
 this makes a failed run retry by itself: `on_finish` gives the pull request
-back, the reconciler starts the workflow again.
+back, the reconciler starts the workflow again. With `restart_on_conflict` in the
+routing rule it also does so when a pull request gets a conflict after its run
+[completed](github.md#restart-on-conflict).
 
 #### Dynamic steps: `output_mapping`, routes and run visibility
 

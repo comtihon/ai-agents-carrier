@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{Caller, Run, RunStatus, WorkflowDefinition};
-use carrier_core::ports::{AccessPolicy, StartRun};
+use carrier_core::ports::{AccessPolicy, MaintenanceJob, StartRun};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Object, Result, Value};
 use carrier_dynamic::DynamicConfig;
@@ -102,6 +102,12 @@ impl World {
     }
 
     async fn run(&self) -> Run {
+        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
+                             "pr_author": self.author});
+        self.run_for(payload).await
+    }
+
+    async fn run_for(&self, payload: Value) -> Run {
         let agents = Agents { hub: self.hub.clone(), script: self.script.clone(), step: String::new() };
         let mut registry = StepRegistry::new();
         let types: [Arc<dyn StepType>; 3] = [
@@ -130,8 +136,6 @@ impl World {
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         let runs = RunService::new(deps, RunConfig::new("test"));
-        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
-                             "pr_author": self.author});
         let request = StartRun {
             workflow_id: workflow.id.clone(),
             state: object(json!({ "trigger_payload": payload })),
@@ -154,7 +158,7 @@ impl World {
     }
 
     async fn released(&self) -> bool {
-        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/")).await.is_empty()
+        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing")).await.is_empty()
     }
 
     /// Labels added after the claim.
@@ -455,5 +459,9 @@ async fn a_cancelled_run_releases_the_claim_and_says_nothing_about_a_closed_pull
 
 #[path = "example_review_tests.rs"]
 mod reviews;
+
+#[path = "example_conflict_tests.rs"]
+mod conflicts;
+
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;
