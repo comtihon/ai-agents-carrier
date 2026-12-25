@@ -111,6 +111,37 @@ async fn only_carriers_outdated_approvals_are_taken_back() {
     assert_eq!(hub.writes().await.len(), 1);
 }
 
+fn given(login: &str) -> Value {
+    let review = |id: u64, login: &str, state: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": state, "commit_id": commit});
+    json!([
+        review(5, login, "APPROVED", "old"),
+        review(6, login, "APPROVED", "abc123"),
+        review(7, login, "COMMENTED", "old"),
+        review(8, "ada", "APPROVED", "old"),
+    ])
+}
+
+/// `GITHUB_APP_SLUG` is optional, and a typing error in it must not make
+/// carrier overlook its own approvals.
+#[tokio::test]
+async fn carriers_reviews_are_found_by_the_name_github_knows() {
+    for configured in ["", "carier-tset"] {
+        let hub = hub().await;
+        let app = crate::github::GitHubSettingsRequest { app_slug: Some(configured.into()), ..hub.app() };
+        hub.github.save(&app, None).await.unwrap();
+        hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given("carrier-test[bot]"));
+        let outcome = result(&hub, json!({"operation": "dismiss_reviews"})).await;
+        assert_eq!(outcome["dismissed"], json!([5]), "{configured}");
+    }
+    // GitHub does not answer, and nobody configured a name.
+    let hub = hub().await;
+    let app = crate::github::GitHubSettingsRequest { app_slug: Some(String::new()), ..hub.app() };
+    hub.github.save(&app, None).await.unwrap();
+    hub.api.on("GET /app", 500, json!({}));
+    let step = node(&hub, json!({"operation": "dismiss_reviews"})).unwrap();
+    assert!(matches!(run(&step, state()).await, Err(carrier_graph::NodeError::Transient(_))));
+}
+
 #[tokio::test]
 async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
     let hub = hub().await;

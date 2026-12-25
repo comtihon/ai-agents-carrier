@@ -175,6 +175,18 @@ impl GitHub {
         self.main.probe().await.status
     }
 
+    /// What GitHub calls the App, which is how its reviews are signed. The
+    /// configured name may be missing or wrong, so it counts only while GitHub
+    /// does not say.
+    pub(super) async fn app_slug(&self) -> Result<String> {
+        let configured = self.require().await?.app_slug.clone();
+        let slug = self.status().await.app_slug.unwrap_or(configured);
+        if slug.is_empty() {
+            return Err(Error::Unavailable("GitHub does not say what carrier's App is called; try again".into()));
+        }
+        Ok(slug)
+    }
+
     /// [`Self::status`] asked anew.
     pub async fn test_connection(&self) -> GitHubStatus {
         self.main.probe_again().await.status

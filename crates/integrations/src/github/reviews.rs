@@ -142,9 +142,6 @@ pub(super) async fn submit(
 
 /// Take back approvals of `slug`, carrier's App, for any commit but the head.
 pub(super) async fn dismiss_outdated(pull: &Pull<'_>, slug: &str) -> Result<Value> {
-    if slug.is_empty() {
-        return Err(Error::Conflict("the GitHub App's slug is not known, so carrier cannot find its reviews".into()));
-    }
     let Ok(head) = pull.head().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
     let own = format!("{slug}[bot]");
     let mut dismissed = Vec::new();

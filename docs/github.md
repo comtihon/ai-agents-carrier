@@ -632,7 +632,8 @@ review is given once, also when the step is repeated.
 
 **`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier.
 GitHub keeps counting them after a push unless the branch's rules dismiss stale
-approvals. Reviews of others are not touched.
+approvals. Reviews of others are not touched. Carrier recognises its own by the name
+GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does not answer.
 
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive

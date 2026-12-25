@@ -282,10 +282,10 @@ impl GitHubNode {
                 }
             }
             Operation::DismissReviews => {
-                let config = self.github.require().await?;
+                let slug = self.github.app_slug().await?;
                 let client = self.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
                 let pull = reviews::Pull { client: &client.map_err(Error::Conflict)?, repo: &repo, number };
-                reviews::dismiss_outdated(&pull, &config.app_slug).await?
+                reviews::dismiss_outdated(&pull, &slug).await?
             }
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
