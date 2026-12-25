@@ -454,8 +454,11 @@ you changed stays as it is, and a workflow you switched off stays off.
 in repositories with *Keep dependencies up to date*, which validates them itself. When
 you switch off or delete its rule `carrier: dependency updates`, they are reviewed
 again ([`yields_to`](github.md#yields-to)). carrier approves only the
-commit that was reviewed, when its checks are green and it can be merged; a push
-takes the approval back. Also turn on *Dismiss stale pull request approvals* in the
+commit that was reviewed, for the base branch it was reviewed for, when its checks are
+green and it can be merged. A push or another base branch takes the approval back and
+starts a new review, also while one is running. If only the checks or a conflict were in
+the way, the approval follows by itself, at most ten minutes after they are not, without
+another review. Also turn on *Dismiss stale pull request approvals* in the
 branch's ruleset, so that this does not depend on carrier. carrier's approval
 counts towards required reviews: if a person has to look, require two, or a code
 owner.

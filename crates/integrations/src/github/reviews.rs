@@ -1,7 +1,9 @@
-//! Reviews of pull requests, given for exactly the commit that was reviewed.
+//! Reviews of pull requests, given for exactly the commit and the base branch
+//! that were reviewed.
 //!
 //! GitHub keeps counting an approval after a push unless the repository
-//! dismisses stale ones, so carrier takes back its own.
+//! dismisses stale ones, and always when the pull request gets another base
+//! branch, so carrier takes back its own.
 
 use carrier_core::{json, Error, Result, Value};
 use carrier_steps::{EffectKey, Effects};
@@ -47,7 +49,16 @@ pub(super) struct Review<'a> {
     pub verdict: Verdict,
     /// The commit that was reviewed.
     pub head: &'a str,
+    /// The branch it was reviewed for: into another one the same commits are
+    /// another change.
+    pub base: &'a str,
     pub text: &'a str,
+}
+
+/// A pull request's head commit and base branch.
+struct At {
+    head: String,
+    base: String,
 }
 
 pub(super) enum Submitted {
@@ -73,26 +84,35 @@ impl Pull<'_> {
     }
 
     /// Of the pull request as it is now.
-    async fn head(&self) -> Result<Result<String, String>> {
+    async fn now(&self) -> Result<Result<At, String>> {
         let pr = self.client.pull(self.repo, self.number).await?;
         Ok(match state_of(&pr, self.repo, self.number) {
             PullState::Over(reason) => Err(reason),
-            PullState::Open(_) => Ok(text(&pr["head"]["sha"])),
+            PullState::Open(_) => Ok(At { head: text(&pr["head"]["sha"]), base: text(&pr["base"]["ref"]) }),
         })
     }
 }
 
-fn outdated(review: &Review<'_>, head: &str) -> Value {
-    let reason = if review.head.is_empty() {
-        "expected_head_sha is empty, so no commit counts as reviewed".to_owned()
-    } else {
-        format!("the head is {head} now, not {}", review.head)
-    };
-    json!({"status": "outdated", "approved": false, "head_sha": head, "reason": reason})
+impl Review<'_> {
+    /// Why it is not about the pull request as it is now.
+    fn mismatch(&self, now: &At) -> Option<String> {
+        if self.head.is_empty() || self.base.is_empty() {
+            let field = if self.head.is_empty() { "expected_head_sha" } else { "expected_base_branch" };
+            return Some(format!("{field} is empty, so nothing counts as reviewed"));
+        }
+        if !now.head.eq_ignore_ascii_case(self.head) {
+            return Some(format!("the head is {} now, not {}", now.head, self.head));
+        }
+        (now.base != self.base).then(|| format!("the base branch is {} now, not {}", now.base, self.base))
+    }
 }
 
-/// Post `review` if the head still is what was reviewed. An approval that a
-/// push overtook is taken back.
+fn outdated(now: &At, reason: &str) -> Submitted {
+    Submitted::Done(json!({"status": "outdated", "approved": false, "head_sha": now.head, "reason": reason}))
+}
+
+/// Post `review` if the pull request still is what was reviewed. An approval
+/// that a push or a new base branch overtook is taken back.
 pub(super) async fn submit(
     pull: &Pull<'_>,
     review: &Review<'_>,
@@ -101,13 +121,14 @@ pub(super) async fn submit(
     if review.text.is_empty() {
         return Err(Error::Invalid("submit_review needs a non-empty text: there is no review to post".into()));
     }
-    let head = match pull.head().await? {
-        Ok(head) => head,
+    let before = match pull.now().await? {
+        Ok(now) => now,
         Err(over) => return Ok(Submitted::Over(over)),
     };
-    let same = |head: &str| !review.head.is_empty() && head.eq_ignore_ascii_case(review.head);
-    if !same(&head) && effects.recall(key).await?.is_none() {
-        return Ok(Submitted::Done(outdated(review, &head)));
+    if let Some(why) = review.mismatch(&before) {
+        if effects.recall(key).await?.is_none() {
+            return Ok(outdated(&before, &why));
+        }
     }
     let post = async {
         let (verdict, answer) = match pull.post(review, review.verdict).await {
@@ -124,15 +145,15 @@ pub(super) async fn submit(
     let approved = posted["approved"] == true;
     if approved {
         // Somebody may have pushed between the look and the approval.
-        let now = match pull.head().await? {
-            Ok(head) => head,
+        let now = match pull.now().await? {
+            Ok(now) => now,
             Err(over) => return Ok(Submitted::Over(over)),
         };
-        if !same(&now) {
+        if let Some(why) = review.mismatch(&now) {
             let id = posted["id"].as_u64();
             let id = id.ok_or_else(|| Error::Upstream("GitHub's answer names no review".into()))?;
-            pull.dismiss(id, "The branch changed while carrier approved it.").await?;
-            return Ok(Submitted::Done(outdated(review, &now)));
+            pull.dismiss(id, "The pull request changed while carrier approved it.").await?;
+            return Ok(outdated(&now, &why));
         }
     }
     Ok(Submitted::Done(json!({
@@ -140,9 +161,24 @@ pub(super) async fn submit(
     })))
 }
 
-/// Take back approvals of `slug`, carrier's App, for any commit but the head.
-pub(super) async fn dismiss_outdated(pull: &Pull<'_>, slug: &str) -> Result<Value> {
-    let Ok(head) = pull.head().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
+/// Which approvals no longer say anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Void<'a> {
+    /// A new review decides.
+    All,
+    /// Those of other commits; and all of them unless the base branch is this
+    /// one, if it is known.
+    Outdated(Option<&'a str>),
+}
+
+/// Take back approvals of `slug`, carrier's App.
+pub(super) async fn dismiss(pull: &Pull<'_>, slug: &str, void: Void<'_>) -> Result<Value> {
+    let Ok(At { head, base }) = pull.now().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
+    let (all, why) = match void {
+        Void::All => (true, "carrier is reviewing it again."),
+        Void::Outdated(Some(reviewed)) if reviewed != base => (true, "The base branch changed after this approval."),
+        Void::Outdated(_) => (false, "New commits were pushed after this approval."),
+    };
     let own = format!("{slug}[bot]");
     let mut dismissed = Vec::new();
     for page in 1..=MAX_PAGES {
@@ -150,9 +186,9 @@ pub(super) async fn dismiss_outdated(pull: &Pull<'_>, slug: &str) -> Result<Valu
         let listed = pull.client.get(&path, "listing the reviews").await?;
         for review in items(&listed) {
             let ours = text(&review["user"]["login"]).eq_ignore_ascii_case(&own) && review["state"] == "APPROVED";
-            let id = review["id"].as_u64().filter(|_| ours && text(&review["commit_id"]) != head);
+            let id = review["id"].as_u64().filter(|_| ours && (all || text(&review["commit_id"]) != head));
             if let Some(id) = id {
-                pull.dismiss(id, "New commits were pushed after this approval.").await?;
+                pull.dismiss(id, why).await?;
                 dismissed.push(id);
             }
         }

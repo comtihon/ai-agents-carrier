@@ -22,10 +22,12 @@
     - name: "carrier: review pull requests"
       origin: setup:github:review
       events: [pull_request]
-      actions: [opened, synchronize, reopened, ready_for_review]
+      # `edited`: it may have got another base branch.
+      actions: [opened, synchronize, reopened, ready_for_review, edited]
       action: workflow
       workflow_id: github-review-pull-requests
       dedupe: pr_head
+      catch_up: true
       # That workflow validates them already.
       yields_to: ["setup:github:autobump"]
       skip_forks: true

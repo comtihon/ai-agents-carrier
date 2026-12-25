@@ -7,6 +7,7 @@ use carrier_core::{Error, Result};
 
 use super::{GitHubConfig, Operation};
 use crate::github::apps::check_name;
+use crate::github::reviews::Verdict;
 use crate::github::sync::{Kind, Policy};
 use crate::shared::json::string_list;
 
@@ -53,8 +54,16 @@ impl Options {
         let app = name("app", &config.app, operation.takes_app())?;
         let fallback_app = name("fallback_app", &config.fallback_app, operation == Operation::SyncBranch)?;
         let reviews = operation == Operation::SubmitReview;
-        if reviews && (config.verdict.is_none() || config.expected_head_sha.is_none()) {
-            return invalid("submit_review needs verdict and expected_head_sha: the commit that was reviewed".into());
+        let subject = [&config.expected_head_sha, &config.expected_base_branch];
+        if reviews && (config.verdict.is_none() || subject.iter().any(|field| field.is_none())) {
+            let needs = "submit_review needs verdict, expected_head_sha and expected_base_branch: what was reviewed";
+            return invalid(needs.into());
+        }
+        if config.approve_when_ready.is_some() && config.verdict != Some(Verdict::Comment) {
+            return invalid("approve_when_ready is for submit_review with verdict comment".into());
+        }
+        if config.all && operation != Operation::DismissReviews {
+            return invalid(format!("{} takes no all", operation.as_str()));
         }
         if !reviews && config.verdict.is_some() {
             return invalid(format!("{} takes no verdict", operation.as_str()));

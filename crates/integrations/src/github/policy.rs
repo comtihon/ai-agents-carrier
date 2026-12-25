@@ -135,6 +135,11 @@ pub struct Rule {
     /// what the workflow approved can no longer be merged.
     #[serde(default, deserialize_with = "clean", skip_serializing_if = "Vec::is_empty")]
     pub restart_ignores_labels: Vec<String>,
+    /// An event that arrives while a run works on the pull request gets its run
+    /// when that one is over (see [`super::followups`]). Not for a workflow
+    /// that pushes: it would answer its own commits.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub catch_up: bool,
     /// Rules, by name or origin, this one makes room for: it leaves alone the
     /// pull requests they are about, as long as they are there and switched on
     /// (see [`super::precedence`]).
@@ -183,6 +188,9 @@ impl Rule {
                  per commit)",
             );
         }
+        if self.catch_up && (self.dedupe != Dedupe::PrHead || self.wait_for_all_checks) {
+            return invalid("catch_up is for dedupe: pr_head without wait_for_all_checks, which the sweep looks after");
+        }
         if self.on_conflict && !self.wait_for_all_checks {
             return invalid("on_conflict requires wait_for_all_checks");
         }
@@ -206,6 +214,11 @@ impl Rule {
     /// Whether events of `repository` concern the rule.
     pub(super) fn is_for(&self, repository: &str) -> bool {
         self.repos.is_empty() || any_glob(&self.repos, repository)
+    }
+
+    /// Whether the rule is about this action of `pull_request` events.
+    pub(super) fn hears(&self, action: &str) -> bool {
+        self.events.contains(&EventKind::PullRequest) && (self.actions.is_empty() || contains(&self.actions, action))
     }
 
     /// Whether the rule waits for every check before it starts its workflow.

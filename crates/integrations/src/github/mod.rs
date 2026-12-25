@@ -18,6 +18,7 @@ pub mod events;
 mod example_tests;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod followups;
 mod gate;
 pub mod installations;
 pub mod manifest;

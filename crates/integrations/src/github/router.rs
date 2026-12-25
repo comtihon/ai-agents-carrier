@@ -112,6 +112,26 @@ pub(super) fn is_conflict_key(key: &str) -> bool {
     key.contains(CONFLICT)
 }
 
+/// Names what `event` gives a `dedupe: pr_head` rule to do; `None`: it is not
+/// about the head of a pull request. A new base branch is new work on the same
+/// head.
+pub(super) fn work_key(event: &GitHubEvent) -> Option<String> {
+    let head = head_key(&event.repo, event.pr_number.filter(|_| !event.sha.is_empty())?, &event.sha);
+    Some(match &event.retargeted {
+        Some(base) => format!("{head}:onto-{base}"),
+        None => head,
+    })
+}
+
+/// How far the work an event is about is, for a `dedupe: pr_head` rule.
+pub(super) enum Standing {
+    Open,
+    /// It had its run.
+    Decided,
+    /// This run works on the pull request.
+    Busy(String),
+}
+
 /// The pull request (`{repo}:{pr}`) and the head a run's key names, whatever
 /// the run was started for.
 pub(super) fn split_key(key: &str) -> Option<(&str, &str)> {
@@ -245,8 +265,15 @@ impl Router {
                 return Ok(Outcome::Merge { rule: name, merged });
             }
             let refused = |why: &str| Outcome::Workflow { rule: name.clone(), run: Err(why.to_owned()) };
-            if self.has_run(rule, event).await? {
-                return Ok(refused("duplicate"));
+            match self.standing(rule, event).await? {
+                Standing::Open => {}
+                Standing::Decided => return Ok(refused("duplicate")),
+                Standing::Busy(run_id) => {
+                    if rule.catch_up {
+                        self.github.followups().miss(&run_id, rule, event).await?;
+                    }
+                    return Ok(refused("duplicate"));
+                }
             }
             if !rule.wait_for_all_checks {
                 return self.start(rule, event).await;
@@ -278,15 +305,19 @@ impl Router {
     /// had one, or an unfinished one works on the pull request. Asked before any
     /// API call.
     pub(super) async fn has_run(&self, rule: &Rule, event: &GitHubEvent) -> Result<bool> {
-        let (Dedupe::PrHead, Some(number), false) = (rule.dedupe, event.pr_number, event.sha.is_empty()) else {
-            return Ok(false);
+        Ok(!matches!(self.standing(rule, event).await?, Standing::Open))
+    }
+
+    pub(super) async fn standing(&self, rule: &Rule, event: &GitHubEvent) -> Result<Standing> {
+        let (Dedupe::PrHead, Some(number), Some(key)) = (rule.dedupe, event.pr_number, work_key(event)) else {
+            return Ok(Standing::Open);
         };
-        let key = head_key(&event.repo, number, &event.sha);
         if self.free_key(&rule.workflow_id, &key).await?.is_none() {
-            return Ok(true);
+            return Ok(Standing::Decided);
         }
         let prefix = head_key(&event.repo, number, "");
-        Ok(self.runs.find_active_by_dedup_prefix(&rule.workflow_id, &prefix).await?.is_some())
+        let active = self.runs.find_active_by_dedup_prefix(&rule.workflow_id, &prefix).await?;
+        Ok(active.map_or(Standing::Open, |run| Standing::Busy(run.id)))
     }
 
     /// The dedup key for a new run for the head `key` names; `None` when the
@@ -312,8 +343,7 @@ impl Router {
         let target = numbers.into_iter().flatten().next().map(|n| n.to_string());
         let target = target.or_else(|| Some(event.branch.clone()).filter(|b| !b.is_empty()));
         let target = target.or_else(|| event.alert_number.map(|n| n.to_string())).unwrap_or_else(|| "-".into());
-        let head = event.pr_number.filter(|_| rule.dedupe == Dedupe::PrHead && !event.sha.is_empty());
-        let head = match head.map(|number| head_key(&event.repo, number, &event.sha)) {
+        let head = match work_key(event).filter(|_| rule.dedupe == Dedupe::PrHead) {
             Some(key) => match self.free_key(&rule.workflow_id, &key).await? {
                 Some(key) => Some(key),
                 None => return outcome(Err("duplicate".into())),

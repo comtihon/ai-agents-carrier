@@ -12,6 +12,7 @@ use super::api::Installation;
 use super::app::AppSettings;
 pub use super::app::GitHubStatus;
 use super::apps::Apps;
+use super::followups::Followups;
 use super::installations::GitHubInstallation;
 use super::policy::GitHubPolicy;
 use super::tokens::{AppTokens, Permissions, Scope};
@@ -185,6 +186,10 @@ impl GitHub {
             return Err(Error::Unavailable("GitHub does not say what carrier's App is called; try again".into()));
         }
         Ok(slug)
+    }
+
+    pub(super) fn followups(&self) -> Followups {
+        Followups::new(Arc::clone(&self.deps.claims))
     }
 
     /// [`Self::status`] asked anew.

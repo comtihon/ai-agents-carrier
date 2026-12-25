@@ -333,10 +333,17 @@ Cancelled runs do not block because they ended before the work was done and
 nothing else repeats them. To keep carrier from a pull request, give it a label
 the rule has in `exclude_labels` instead of cancelling its runs.
 
+A new base branch is new work, too, although the head stays the same: a rule whose
+`actions` have `edited` starts a run for it, with `:onto-<branch>@<time>` behind the key.
+Other edits, such as a new title, start nothing for a head that is dealt with.
+
 A new commit is a new key and starts a new run, but only once no run of
 the workflow for that PR is still unfinished: a workflow that pushes to its own
 PR does not start a second run on the head it created; the next event or sweep
-after the run ends picks the new head up. To re-run on the same SHA, use the
+after the run ends picks the new head up. For a workflow that does not push, set
+`catch_up: true`: what arrives while a run is at work gets its own run when that is over
+(`github.reconcile`), unless the run itself gave a review for the new commit and base
+branch. To re-run on the same SHA, use the
 UI's retry/restart button, which reuses the existing run record.
 
 ### Waiting for all CI checks: `wait_for_all_checks`
@@ -425,7 +432,8 @@ The system workflow `github-reconcile` (job `github.reconcile`) starts a failed
 run of a `dedupe: pr_head` rule again while the pull request is open, still has
 that head and the rule still matches it, at most `max_attempts` (2) times per
 head and not before `min_age_minutes` (10). It stops when a later attempt for
-the head runs or got through.
+the head runs or got through. It also starts the runs `catch_up` rules still owe, and
+gives approvals that [waited for the checks](#github-steps-review).
 
 ### Conflicts after a completed run: `restart_on_conflict` {#restart-on-conflict}
 
@@ -623,16 +631,25 @@ a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
 
-**`operation: submit_review`** gives a review: `verdict` is `approve`, `comment` or
+**`operation: submit_review`**{#github-steps-review} gives a review: `verdict` is `approve`, `comment` or
 `request_changes`, `text` its body. The verdict is fixed in the workflow and is not a
-template, so routes decide and not a text an agent wrote. `expected_head_sha` is
-required: when the head is another commit by now, nothing is given. An approval is
-tied to that commit, and is taken back when a push arrives in the same moment. A
-review is given once, also when the step is repeated.
+template, so routes decide and not a text an agent wrote. `expected_head_sha` and
+`expected_base_branch` are required and say what was reviewed (`check_mergeable` returns
+both). When the pull request has another head or another base branch by now, nothing is
+given and `status` is `outdated` instead of `posted`. An approval is taken back when that
+happens in the same moment. A review is given once, also when the step is repeated.
+
+A `comment` can hold an approval back for the checks: with
+`approve_when_ready: "<text>"` the job `github.reconcile` approves with that text as soon
+as the checks of this commit are green and the pull request can be merged, without another
+run. It forgets about it when the head or the base branch changed, the pull request was
+closed, the run's rule was switched off, another review was given, or after 7 days.
 
 **`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier.
 GitHub keeps counting them after a push unless the branch's rules dismiss stale
-approvals. Reviews of others are not touched. Carrier recognises its own by the name
+approvals, and always after the base branch was changed. By default it takes back those for
+other commits than the head; with `expected_base_branch` all of them if the pull request
+has another base branch now; with `all: true` all of them, before a new review. Reviews of others are not touched. Carrier recognises its own by the name
 GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does not answer.
 
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
@@ -755,13 +772,15 @@ as it is now:
   type: github
   operation: check_mergeable
   expected_head_sha: "{sync.result.head_sha}"   # optional
+  expected_base_branch: staging                 # optional
   wait_for_checks: true                         # default false
   wait_seconds: 3600                            # default 300, at most 7200
   poll_seconds: 15                              # default 15
 ```
 
 ```json
-{"mergeable": true, "state": "unstable", "head_sha": "…", "reason": null, "workflows_outdated": false,
+{"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
+ "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
 ```
@@ -769,7 +788,8 @@ as it is now:
 - `mergeable` is about conflicts and the head, not about checks. It is `false`
   with a `reason` while GitHub does not know (`state: unknown`, after
   `wait_seconds`), when there is a conflict, and when the head is not exactly
-  `expected_head_sha`. An expected head that renders to nothing never matches.
+  `expected_head_sha`, or the base branch not `expected_base_branch`. An expected value
+  that renders to nothing never matches.
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base

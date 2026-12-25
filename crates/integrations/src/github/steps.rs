@@ -2,6 +2,7 @@
 
 mod change;
 mod options;
+mod review;
 mod trigger;
 
 use std::collections::BTreeSet;
@@ -110,6 +111,9 @@ struct GitHubConfig {
     /// `None` = any head will do; a template that finds nothing is not that.
     #[serde(default, deserialize_with = "text_field")]
     expected_head_sha: Option<String>,
+    /// The same for the base branch.
+    #[serde(default, deserialize_with = "text_field")]
+    expected_base_branch: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     wait_for_checks: bool,
     #[serde(default, deserialize_with = "flag")]
@@ -130,6 +134,13 @@ struct GitHubConfig {
     /// Of `submit_review`.
     #[serde(default)]
     verdict: Option<reviews::Verdict>,
+    /// Of a comment that holds an approval back: the text to approve with when
+    /// the checks are green.
+    #[serde(default, deserialize_with = "text_field")]
+    approve_when_ready: Option<String>,
+    /// Of `dismiss_reviews`: also those for the current head.
+    #[serde(default, deserialize_with = "flag")]
+    all: bool,
 }
 
 /// `github`: one operation on one issue or pull request.
@@ -269,24 +280,8 @@ impl GitHubNode {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.change(state, &client, &repo, waiting).await;
             }
-            Operation::SubmitReview => {
-                let expected = render(self.config.expected_head_sha.as_ref(), state);
-                let text = cut(&render(self.config.text.as_ref(), state), MAX_COMMENT);
-                let verdict = self.config.verdict.unwrap_or(reviews::Verdict::Comment);
-                let review = reviews::Review { verdict, head: &expected, text: &text };
-                let client = self.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
-                let pull = reviews::Pull { client: &client.map_err(Error::Conflict)?, repo: &repo, number };
-                match reviews::submit(&pull, &review, (&self.effects, &EffectKey::of(ctx, "review"))).await? {
-                    reviews::Submitted::Over(reason) => return Ok(Done::Cancel(reason)),
-                    reviews::Submitted::Done(result) => result,
-                }
-            }
-            Operation::DismissReviews => {
-                let slug = self.github.app_slug().await?;
-                let client = self.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
-                let pull = reviews::Pull { client: &client.map_err(Error::Conflict)?, repo: &repo, number };
-                reviews::dismiss_outdated(&pull, &slug).await?
-            }
+            Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
+            Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
                 Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),
@@ -392,9 +387,11 @@ impl GitHubNode {
     ) -> Result<Done> {
         let every = self.every(state)?;
         let expected = self.config.expected_head_sha.as_ref().map(|template| render(Some(template), state));
+        let base = self.config.expected_base_branch.as_ref().map(|template| render(Some(template), state));
         let config = self.github.config().await?;
         let question = readiness::Question {
             expected_head: expected.as_deref(),
+            expected_base: base.as_deref(),
             wait_for_checks: self.config.wait_for_checks,
             own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
         };

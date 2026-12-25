@@ -17,6 +17,8 @@ pub(super) struct Question<'a> {
     /// The only head that counts; the text may be empty when a template found
     /// nothing, and then no head does.
     pub expected_head: Option<&'a str>,
+    /// The same for the base branch.
+    pub expected_base: Option<&'a str>,
     /// Wait for the checks, too.
     pub wait_for_checks: bool,
     /// Carrier's App, whose own checks are never waited for.
@@ -31,6 +33,16 @@ pub(super) struct Answer {
 }
 
 impl Answer {
+    /// Nothing is in the way of the merge.
+    pub fn is_ready(&self) -> bool {
+        self.value["mergeable"] == true && self.value["checks"]["state"] == "green"
+    }
+
+    /// Whether it is about this commit and base branch.
+    pub fn is_about(&self, head: &str, base: &str) -> bool {
+        self.base == base && text(&self.value["head_sha"]).eq_ignore_ascii_case(head)
+    }
+
     pub async fn complete(mut self, client: &Installation, repo: &Repo) -> Value {
         let head = text(&self.value["head_sha"]);
         let outdated = sync::workflows_outdated(client, repo, &self.base, &head).await.unwrap_or_else(|error| {
@@ -153,7 +165,8 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
     let checks = describe(client, repo, &base, question.own_slug, found).await?;
     let answer = |mergeable: bool, state: &str, reason: Option<String>| {
         let value = json!({
-            "mergeable": mergeable, "state": state, "head_sha": head, "reason": reason, "checks": checks,
+            "mergeable": mergeable, "state": state, "head_sha": head, "base_branch": base, "reason": reason,
+            "checks": checks,
         });
         Answer { value, base: base.clone() }
     };
@@ -163,6 +176,10 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
         } else {
             format!("the head is {head} now, not {expected}")
         };
+        return Ok(Look::Done(answer(false, &state, Some(reason))));
+    }
+    if let Some(expected) = question.expected_base.filter(|expected| *expected != base) {
+        let reason = format!("the base branch is '{base}' now, not '{expected}'");
         return Ok(Look::Done(answer(false, &state, Some(reason))));
     }
     match pr["mergeable"].as_bool() {

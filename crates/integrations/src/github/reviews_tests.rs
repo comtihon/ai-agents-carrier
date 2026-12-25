@@ -19,11 +19,13 @@ fn node(hub: &Hub, step: Value) -> Result<std::sync::Arc<dyn carrier_graph::Node
 }
 
 fn state() -> Value {
-    json!({"trigger_payload": {"repo": "acme/api", "pr_number": 7, "installation_id": "42"}, "seen": "abc123"})
+    json!({"trigger_payload": {"repo": "acme/api", "pr_number": 7, "installation_id": "42"}, "seen": "abc123",
+           "onto": "staging"})
 }
 
 fn approval() -> Value {
-    json!({"operation": "submit_review", "verdict": "approve", "expected_head_sha": "{seen}", "text": "Fine."})
+    json!({"operation": "submit_review", "verdict": "approve", "expected_head_sha": "{seen}",
+           "expected_base_branch": "{onto}", "text": "Fine."})
 }
 
 /// Pull request 7 with another head.
@@ -31,6 +33,11 @@ fn moved() -> Value {
     let mut pr = pull();
     pr["head"]["sha"] = json!("newer");
     pr
+}
+
+/// Pull request 7 into another branch.
+fn retargeted() -> Value {
+    with(pull(), json!({"base": {"ref": "main", "repo": {"full_name": "acme/api"}}}))
 }
 
 async fn result(hub: &Hub, step: Value) -> Value {
@@ -57,18 +64,28 @@ async fn a_commit_nobody_reviewed_is_not_approved() {
     let refused = result(&hub, approval()).await;
     assert_eq!((&refused["status"], &refused["approved"]), (&json!("outdated"), &json!(false)), "{refused}");
     // Nor when the workflow does not know what was reviewed.
-    let unknown = result(&hub, with(approval(), json!({"expected_head_sha": "{nothing.here}"}))).await;
-    assert_eq!(unknown["status"], "outdated");
+    for field in ["expected_head_sha", "expected_base_branch"] {
+        hub.pulls(&[pull()]);
+        let unknown = result(&hub, with(approval(), json!({field: "{nothing.here}"}))).await;
+        assert!(unknown["reason"].as_str().unwrap().contains(field), "{unknown}");
+    }
+    // Nor for another branch than it was reviewed for.
+    hub.pulls(&[retargeted()]);
+    let elsewhere = result(&hub, approval()).await;
+    assert_eq!(elsewhere["status"], "outdated");
+    assert!(elsewhere["reason"].as_str().unwrap().contains("main now, not staging"), "{elsewhere}");
     assert!(hub.writes().await.is_empty());
 }
 
 #[tokio::test]
-async fn an_approval_that_a_push_overtook_is_taken_back() {
-    let hub = hub().await;
-    hub.api.when(&format!("POST {REPO}/pulls/7/reviews"), &format!("GET {REPO}/pulls/7"), 200, moved());
-    let outcome = result(&hub, approval()).await;
-    assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("outdated"), &json!(false)), "{outcome}");
-    assert_eq!(hub.api.calls(&format!("PUT {REPO}/pulls/7/reviews/5/dismissals")).await.len(), 1);
+async fn an_approval_that_a_change_overtook_is_taken_back() {
+    for change in [moved(), retargeted()] {
+        let hub = hub().await;
+        hub.api.when(&format!("POST {REPO}/pulls/7/reviews"), &format!("GET {REPO}/pulls/7"), 200, change);
+        let outcome = result(&hub, approval()).await;
+        assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("outdated"), &json!(false)), "{outcome}");
+        assert_eq!(hub.api.calls(&format!("PUT {REPO}/pulls/7/reviews/5/dismissals")).await.len(), 1);
+    }
 }
 
 /// A process that died after the approval still notices the push.
@@ -95,22 +112,6 @@ async fn carriers_own_pull_request_gets_a_comment_instead() {
     assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("posted"), &json!(false)));
 }
 
-#[tokio::test]
-async fn only_carriers_outdated_approvals_are_taken_back() {
-    let hub = hub().await;
-    let review = |id: u64, login: &str, state: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": state, "commit_id": commit});
-    let reviews = json!([
-        review(5, "carrier-test[bot]", "APPROVED", "old"),
-        review(6, "carrier-test[bot]", "APPROVED", "abc123"),
-        review(7, "carrier-test[bot]", "COMMENTED", "old"),
-        review(8, "ada", "APPROVED", "old"),
-    ]);
-    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, reviews);
-    let outcome = result(&hub, json!({"operation": "dismiss_reviews"})).await;
-    assert_eq!(outcome["dismissed"], json!([5]));
-    assert_eq!(hub.writes().await.len(), 1);
-}
-
 fn given(login: &str) -> Value {
     let review = |id: u64, login: &str, state: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": state, "commit_id": commit});
     json!([
@@ -119,6 +120,24 @@ fn given(login: &str) -> Value {
         review(7, login, "COMMENTED", "old"),
         review(8, "ada", "APPROVED", "old"),
     ])
+}
+
+#[tokio::test]
+async fn only_carriers_outdated_approvals_are_taken_back() {
+    let hub = hub().await;
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given("carrier-test[bot]"));
+    hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/6/dismissals"), 200, json!({}));
+    for (step, dismissed) in [
+        (json!({}), json!([5])),
+        (json!({"expected_base_branch": "{onto}"}), json!([5])),
+        // What was approved for another branch says nothing about this one.
+        (json!({"expected_base_branch": "scratch"}), json!([5, 6])),
+        (json!({"all": true}), json!([5, 6])),
+    ] {
+        let outcome = result(&hub, with(step.clone(), json!({"operation": "dismiss_reviews"}))).await;
+        assert_eq!(outcome["dismissed"], dismissed, "{step}");
+    }
+    assert_eq!(hub.writes().await.len(), 6);
 }
 
 /// `GITHUB_APP_SLUG` is optional, and a typing error in it must not make
@@ -151,6 +170,9 @@ async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
         with(approval(), json!({"verdict": "{verdict}"})),
         with(approval(), json!({"verdict": null})),
         with(approval(), json!({"expected_head_sha": null})),
+        with(approval(), json!({"expected_base_branch": null})),
+        with(approval(), json!({"approve_when_ready": "Fine."})),
+        with(approval(), json!({"all": true})),
         with(approval(), json!({"app": "workflows"})),
         json!({"operation": "comment", "text": "x", "verdict": "approve"}),
     ] {
