@@ -18,6 +18,18 @@ pub struct StartRun {
     pub parent_run_id: Option<String>,
     pub trigger_message_id: Option<String>,
     pub pr_head_dedup_key: Option<String>,
+    /// Who does the work of the workflow's agent steps, for this run only.
+    pub agent: Option<AgentChoice>,
+}
+
+/// An agent and a model chosen for one run. The caller has checked that they
+/// may be used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentChoice {
+    /// `None` = the agent each step names.
+    pub agent_id: Option<String>,
+    /// `None` = the model each step or its agent names.
+    pub model: Option<String>,
 }
 
 /// Starts runs. [`crate::Error::Conflict`] for a disabled workflow or a duplicate.

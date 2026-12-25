@@ -21,8 +21,8 @@ pub use access::AccessPolicy;
 pub use agent::{AgentOutput, AgentRuntime, AgentTask, Launched};
 pub use coding::{CodingPace, CodingService, CodingTask};
 pub use execution::{
-    DataSourceCall, DataSources, MaintenanceJob, McpTools, Messaging, OperationInfo, RunStarter, ScriptOutput,
-    ScriptRequest, ScriptRunner, ScriptWorkspace, SecretSource, StartRun,
+    AgentChoice, DataSourceCall, DataSources, MaintenanceJob, McpTools, Messaging, OperationInfo, RunStarter,
+    ScriptOutput, ScriptRequest, ScriptRunner, ScriptWorkspace, SecretSource, StartRun,
 };
 pub use identity::{ServiceIdentity, WorkspaceArchives};
 pub use lifecycle::{RunListener, RunResumer};

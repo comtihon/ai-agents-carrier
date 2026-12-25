@@ -265,6 +265,7 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
 | `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
+| `images` | no | — | ACP agents only: one placeholder, such as `"{input.images}"`, that names the pictures shown to the agent with its task. A [connected app](connected-apps.md) sends pictures with a run; the state only holds references to them. The step fails if the agent cannot look at pictures. |
 | `model`, `reasoning_effort`, `acp_config_options` | no | agent's | ACP agents only: session options for this step (see below). Templated; a value that renders empty is dropped. |
 | `success_criteria` | no | — | A mapping checked without an LLM (`required`, `equals`, `matches`, optional `llm` text for the meta-LLM), or plain text for the meta-LLM only. See *Step outcome*. |
 | `fail_criteria` | no | — | Text for the meta-LLM quality gate. |
