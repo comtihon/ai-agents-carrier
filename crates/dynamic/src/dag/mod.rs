@@ -35,6 +35,8 @@ pub(crate) use result::{lifted_outputs, reset_for_retry, result_of};
 
 /// What does not change while the step runs.
 pub(crate) struct Scope {
+    /// Nobody independent is left for a place: a person has to do it.
+    pub vacancy: Option<String>,
     pub run_id: String,
     /// Whom the tokens are counted for.
     pub account: Account,

@@ -47,7 +47,8 @@ too. When several fit, carrier takes the first by this order:
 
 A workflow with an owner does not use agents of other people, nor public agents
 without an owner: everybody who may write could change what those do. To use such
-an agent anyway, name it in the workflow, or let the workflow's owner make their own.
+an agent anyway, name it in the workflow without a role, or let the workflow's owner make
+their own.
 
 ## The built-in default agent
 

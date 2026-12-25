@@ -147,3 +147,67 @@ async fn repositories_come_from_the_event_or_the_step_fails() {
         assert_eq!((run.status, world.workers.ran("review")), (RunStatus::Failed, 1), "{repo}");
     }
 }
+
+/// `repair`, then `guard` checks what it did.
+fn guarded(more: Value) -> Value {
+    let one = |id: &str, category: &str, role: &str| {
+        json!({
+            "id": id, "type": "dynamic", "default_agent": false, "automation": "bypass",
+            "agent_pool": [{"agent_id": format!("github-{role}"), "role": role, "categories": [category]}],
+            "plan": [{"id": id, "category": category, "agent_id": format!("github-{role}"), "prompt": "Do it."}],
+        })
+    };
+    json!([one("repair", "execution", "coder"), with(one("guard", "validation", "reviewer"), more)])
+}
+
+async fn guard(world: &World) -> carrier_core::model::Run {
+    world.workers.will("repair", finished(json!({"summary": "done"})));
+    let id = world.start_with(guarded(json!({"independent_of": ["repair"]})), json!({}), json!({})).await;
+    world.settled(&id).await
+}
+
+#[tokio::test]
+async fn nobody_guards_their_own_work() {
+    let world = shipped().await;
+    store(&world, json!({"id": "all-rounder", "roles": ["coder", "reviewer"]})).await;
+    world.workers.will("guard", passes());
+    let run = guard(&world).await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
+    assert_eq!(world.workers.task("repair", 1).step.config["agent_id"], "all-rounder");
+    assert_eq!(world.workers.task("guard", 1).step.config["agent_id"], "github-reviewer");
+}
+
+#[tokio::test]
+async fn without_an_independent_agent_a_person_is_asked() {
+    let world = World::on(carrier_store::Store::memory(), "a");
+    store(&world, json!({"id": "all-rounder", "roles": ["coder", "reviewer"]})).await;
+    let run = guard(&world).await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
+    assert_eq!(world.workers.ran("guard"), 0);
+    let guard = &run.state["guard"];
+    assert_eq!((&guard["approved"], &guard["needs_human"]), (&json!(false), &json!(true)));
+    assert!(guard["needs_human_question"].as_str().unwrap().contains("repair"), "{guard}");
+}
+
+#[tokio::test]
+async fn an_agent_under_the_name_of_a_deleted_one_is_not_used() {
+    let world = World::on(carrier_store::Store::memory(), "a");
+    let eves = json!({"id": "github-reviewer", "owner_id": "eve", "visibility": "public"});
+    store(&world, eves).await;
+    let run = world.run(review(json!({}))).await;
+    assert_eq!((run.status, world.workers.ran("review")), (RunStatus::Failed, 0));
+    assert!(run.state["error"].as_str().unwrap().contains("apply the setup again"), "{}", run.state["error"]);
+}
+
+#[tokio::test]
+async fn independent_of_names_another_dynamic_step() {
+    let world = shipped().await;
+    for wrong in ["guard", "nothing"] {
+        let steps = guarded(json!({"independent_of": [wrong]}));
+        let workflow = serde_json::from_value(json!({"id": "wf", "steps": steps})).unwrap();
+        world.store.repository::<carrier_core::model::WorkflowDefinition>().put(&workflow).await.unwrap();
+        let request = carrier_core::ports::StartRun { workflow_id: "wf".into(), ..Default::default() };
+        let refused = world.runs.start_as(&carrier_core::model::Caller::System, request).await.unwrap_err();
+        assert!(refused.to_string().contains("independent_of"), "{refused}");
+    }
+}

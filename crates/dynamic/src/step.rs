@@ -92,6 +92,14 @@ impl Dynamic {
     /// The node of `step`, or everything that is wrong with it.
     fn node(&self, step: &Step, workflow: &WorkflowDefinition) -> Result<DynamicNode> {
         let config = DynamicConfig::of(step)?;
+        let is_other = |id: &&String| {
+            let other = workflow.steps.iter().find(|other| other.id == **id);
+            **id != step.id && other.is_some_and(|other| other.kind == "dynamic")
+        };
+        if let Some(id) = config.independent_of.iter().find(|id| !is_other(id)) {
+            let problem = format!("step '{}': independent_of: '{id}' is no other dynamic step", step.id);
+            return Err(carrier_core::Error::Invalid(problem));
+        }
         let around: Surroundings = read(step.config.clone())
             .map_err(|problem| carrier_core::Error::Invalid(format!("step '{}': {problem}", step.id)))?;
         let mapping = around.output_mapping.as_object().cloned().unwrap_or_default();

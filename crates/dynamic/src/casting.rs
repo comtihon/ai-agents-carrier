@@ -8,13 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::model::AgentDefinition;
-use carrier_core::selection::{choose, has_role, Wanted};
+use carrier_core::selection::{fill, Place, Vacant};
 use carrier_core::Object;
 
 use crate::checks::list;
 use crate::config::DynamicConfig;
 
-/// Place → agent. An empty agent: nobody takes it, and it may stay empty.
+/// Place → agent. An empty agent: nobody takes it.
 pub(crate) type Cast = BTreeMap<String, String>;
 
 impl DynamicConfig {
@@ -22,46 +22,51 @@ impl DynamicConfig {
         self.agent_pool.iter().any(|entry| !entry.role.is_empty())
     }
 
-    /// Find an agent for every place that asks for a role.
+    /// Whether `cast` has everybody the step cannot do without.
+    pub(crate) fn is_complete(&self, cast: &Cast) -> bool {
+        let there = |id: &String| cast.get(id).is_some_and(|agent| !agent.is_empty());
+        self.agent_pool.iter().all(|entry| entry.role.is_empty() || entry.optional || there(&entry.agent_id))
+    }
+
+    /// Find an agent for every place that asks for a role, none of `excluded`.
+    /// Also returns why one the step cannot do without stays empty.
     pub(crate) fn cast(
         &self,
         agents: &[AgentDefinition],
         owner_id: Option<&str>,
+        excluded: &BTreeSet<String>,
         state: &Object,
-    ) -> Result<Cast, String> {
-        let named = self.agent_pool.iter().filter(|entry| entry.role.is_empty());
-        let mut taken: BTreeSet<String> = named.map(|entry| entry.agent_id.clone()).collect();
-        let mut cast = Cast::new();
-        // What such an agent knows is not wanted here, so it takes no other
-        // place either.
-        for entry in self.agent_pool.iter().filter(|entry| entry.is_closed(state)) {
-            taken.extend(agents.iter().filter(|agent| has_role(agent, &entry.role)).map(|agent| agent.id.clone()));
-            cast.insert(entry.agent_id.clone(), String::new());
-        }
-        for entry in self.agent_pool.iter().filter(|entry| !entry.role.is_empty()) {
-            if cast.contains_key(&entry.agent_id) {
-                continue;
+    ) -> (Cast, Option<String>) {
+        let named = self.agent_pool.iter().filter(|entry| entry.role.is_empty()).map(|entry| &entry.agent_id);
+        let taken = named.chain(excluded).cloned().collect();
+        let open: Vec<_> = self.agent_pool.iter().filter(|entry| !entry.role.is_empty()).collect();
+        let places: Vec<Place<'_>> = open
+            .iter()
+            .map(|entry| Place {
+                roles: &entry.role,
+                fallback: entry.fallback.as_deref(),
+                closed: entry.is_closed(state),
+            })
+            .collect();
+        let (mut cast, mut problem) = (Cast::new(), None);
+        for (entry, filled) in open.iter().zip(fill(agents, &places, owner_id, taken)) {
+            let missing = match &filled {
+                Err(Vacant::Fallback(id)) => format!(
+                    "agent '{id}' is gone, or others than the workflow's owner may change it: apply the setup again, \
+                     or give another agent one of the roles {}",
+                    list(&entry.role)
+                ),
+                _ => format!(
+                    "no agent has one of the roles {}: give the role to an agent, or name one in agent_pool",
+                    list(&entry.role)
+                ),
+            };
+            if filled.is_err() && !entry.optional {
+                problem.get_or_insert(missing);
             }
-            let fallback = entry.fallback.as_ref().filter(|id| !taken.contains(*id));
-            let wanted = Wanted { roles: &entry.role, owner_id };
-            let agent = choose(agents, wanted, &taken).map(|agent| &agent.id).or(fallback);
-            match agent {
-                Some(id) => {
-                    taken.insert(id.clone());
-                    cast.insert(entry.agent_id.clone(), id.clone());
-                }
-                None if entry.optional => {
-                    cast.insert(entry.agent_id.clone(), String::new());
-                }
-                None => {
-                    return Err(format!(
-                        "no agent has one of the roles {}: give the role to an agent, or name one in agent_pool",
-                        list(&entry.role)
-                    ));
-                }
-            }
+            cast.insert(entry.agent_id.clone(), filled.map(|agent| agent.id.clone()).unwrap_or_default());
         }
-        Ok(cast)
+        (cast, problem)
     }
 
     /// Put the agents of `cast` into the pool and the plan. Places nobody
@@ -103,8 +108,8 @@ mod tests {
             {"agent_id": "named"}, {"agent_id": "c", "role": "coder"}, {"agent_id": "r", "role": ["reviewer", "tester"]},
         ]));
         let both = json!(["coder", "reviewer"]);
-        let cast = |all| config.cast(&agents(all), None, &Object::new()).unwrap();
-        let found = cast(json!([{"id": "named", "roles": both}, {"id": "x", "roles": both}]));
+        let cast = |all| config.cast(&agents(all), None, &BTreeSet::new(), &Object::new()).0;
+        let found = cast(json!([{"id": "named", "roles": both}, {"id": "x", "roles": both}, {"id": "r"}]));
         assert_eq!(found, Cast::from([("c".into(), "x".into()), ("r".into(), "r".into())]));
         let found = cast(json!([{"id": "x", "roles": both}, {"id": "y", "roles": ["tester"]}]));
         assert_eq!(found["r"], "y");
@@ -126,7 +131,7 @@ mod tests {
             (json!({"look": {}}), "strict", ""),
             (json!({}), "strict", ""),
         ] {
-            let cast = config.cast(&agents(both.clone()), None, state.as_object().unwrap()).unwrap();
+            let cast = config.cast(&agents(both.clone()), None, &BTreeSet::new(), state.as_object().unwrap()).0;
             assert_eq!((cast["r"].as_str(), cast["researcher"].as_str()), (reviewer, researcher), "{state}");
         }
     }
@@ -142,10 +147,11 @@ mod tests {
 
     #[test]
     fn an_empty_place_is_an_error_unless_it_may_be_empty() {
-        let missing = config(json!([{"role": "coder"}])).cast(&[], None, &Object::new()).unwrap_err();
+        let missing = config(json!([{"role": "coder"}])).cast(&[], None, &BTreeSet::new(), &Object::new()).1.unwrap();
         assert!(missing.contains("no agent has one of the roles ['coder']"), "{missing}");
         let mut config = config(json!([{"agent_id": "a"}, {"role": "researcher", "optional": true}]));
-        let cast = config.cast(&[], None, &Object::new()).unwrap();
+        let (cast, problem) = config.cast(&[], None, &BTreeSet::new(), &Object::new());
+        assert!(problem.is_none() && config.is_complete(&cast));
         assert_eq!(cast, Cast::from([("researcher".into(), String::new())]));
         config.assign(&cast);
         assert_eq!(config.agent_pool.len(), 1);

@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Deserializer};
+
 use crate::model::{AgentDefinition, Visibility};
 
 /// Who looks for an agent, and for what.
@@ -65,9 +67,79 @@ pub fn choose<'a>(
     agents.iter().filter_map(rank).min_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, agent)| agent)
 }
 
-/// Whether the agent has one of the roles, as [`choose`] sees it.
-pub fn has_role(agent: &AgentDefinition, roles: &[String]) -> bool {
-    fit(agent, roles).is_some()
+/// Whether `agent` may work where a role was asked for: people the owner does
+/// not trust cannot change it. What carrier or an integration ships counts,
+/// too; nobody can give an agent of their own that mark.
+pub fn may_fill(agent: &AgentDefinition, owner_id: Option<&str>) -> bool {
+    agent.builtin || agent.is_shipped() || is_trusted(agent, owner_id)
+}
+
+/// A place among agents that work together.
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'a> {
+    /// The roles that fit, the best one first.
+    pub roles: &'a [String],
+    /// Who takes it when nobody else fits.
+    pub fallback: Option<&'a str>,
+    /// Nobody may take it now.
+    pub closed: bool,
+}
+
+/// Why nobody took a place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vacant {
+    Nobody,
+    /// The fallback is gone, or somebody made another agent of that name.
+    Fallback(String),
+}
+
+/// Who takes each of `places`, in their order and nobody twice, and none of
+/// `taken`.
+///
+/// What an agent for a closed place knows is not wanted there, so it takes no
+/// other place either.
+pub fn fill<'a>(
+    agents: &'a [AgentDefinition],
+    places: &[Place<'_>],
+    owner_id: Option<&str>,
+    mut taken: BTreeSet<String>,
+) -> Vec<Result<&'a AgentDefinition, Vacant>> {
+    for place in places.iter().filter(|place| place.closed) {
+        let shut_out = agents.iter().filter(|agent| fit(agent, place.roles).is_some());
+        taken.extend(shut_out.map(|agent| agent.id.clone()));
+    }
+    let mut take = |place: &Place<'_>| {
+        if place.closed {
+            return Err(Vacant::Nobody);
+        }
+        let agent = match choose(agents, Wanted { roles: place.roles, owner_id }, &taken) {
+            Some(agent) => agent,
+            None => {
+                let id = place.fallback.filter(|id| !taken.contains(*id)).ok_or(Vacant::Nobody)?;
+                let fallback = agents.iter().find(|agent| agent.id == id && may_fill(agent, owner_id));
+                fallback.ok_or_else(|| Vacant::Fallback(id.to_owned()))?
+            }
+        };
+        taken.insert(agent.id.clone());
+        Ok(agent)
+    };
+    places.iter().map(&mut take).collect()
+}
+
+/// One role or a list of them, as workflows write them.
+pub fn role_names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        One(String),
+        Many(Vec<String>),
+    }
+    let names = match Option::<Names>::deserialize(d)? {
+        None => Vec::new(),
+        Some(Names::One(name)) => vec![name],
+        Some(Names::Many(names)) => names,
+    };
+    Ok(names.into_iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty()).collect())
 }
 
 /// Agents people made for one of the roles that [`choose`] leaves out because
@@ -134,6 +206,28 @@ mod tests {
             assert_eq!(pick(&[theirs.clone(), ours.clone()], &["reviewer"], Some("ada"), &[]).unwrap(), chosen);
         }
         assert_eq!(pick(&[reviewer(json!("eve"), "public")], &["reviewer"], None, &[]), None);
+    }
+
+    /// Whoever may write can create an agent under a name that became free.
+    #[test]
+    fn only_the_shipped_agent_or_a_trusted_one_is_a_fallback() {
+        let roles = vec!["reviewer".to_owned()];
+        let place = Place { roles: &roles, fallback: Some("github-reviewer"), closed: false };
+        let gone = Err(Vacant::Fallback("github-reviewer".into()));
+        let found = Ok("github-reviewer".to_owned());
+        for (agent, expected) in [
+            (json!({"managed_by": "integration:github", "owner_id": "eve"}), &found),
+            (json!({"owner_id": "ada"}), &found),
+            (json!({"owner_id": "eve", "visibility": "public"}), &gone),
+            (json!({"visibility": "public"}), &gone),
+            (json!({"id": "other"}), &gone),
+        ] {
+            let mut fields = json!({"id": "github-reviewer"});
+            fields.as_object_mut().unwrap().extend(agent.as_object().unwrap().clone());
+            let agents: Vec<AgentDefinition> = vec![serde_json::from_value(fields).unwrap()];
+            let filled = fill(&agents, &[place], Some("ada"), BTreeSet::new()).remove(0);
+            assert_eq!(filled.map(|agent| agent.id.clone()), *expected, "{agent}");
+        }
     }
 
     #[test]

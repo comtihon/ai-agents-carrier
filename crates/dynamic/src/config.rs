@@ -7,6 +7,7 @@ use carrier_agents::default_agent::DEFAULT_AGENT_ID;
 use carrier_agents::setup::access::{parse_access, AccessMap};
 use carrier_agents::usage::{AgentUse, RuntimeSelection};
 use carrier_core::model::AgentAddon;
+use carrier_core::selection::role_names;
 use carrier_core::step::Step;
 use carrier_core::{Error, Object, Result, Value};
 use carrier_expr::{Condition, Missing};
@@ -90,7 +91,7 @@ pub struct PoolAgent {
     /// Take an agent that has one of these roles, the best first. `agent_id`
     /// then names the place for the plan and is the agent to use when nobody
     /// has the role; without it the place is called like the first role.
-    #[serde(deserialize_with = "names")]
+    #[serde(deserialize_with = "role_names")]
     pub role: Vec<String>,
     /// The place may stay empty when nobody has the role.
     pub optional: bool,
@@ -290,6 +291,9 @@ pub struct JobSpec {
 #[serde(default)]
 pub struct DynamicConfig {
     pub agent_pool: Vec<PoolAgent>,
+    /// Dynamic steps whose workers must not work here: nobody checks what they
+    /// made themselves.
+    pub independent_of: Vec<String>,
     /// Offer carrier's built-in agent for jobs no other agent fits.
     pub default_agent: bool,
     #[serde(rename = "jobs")]
@@ -316,6 +320,7 @@ impl Default for DynamicConfig {
     fn default() -> Self {
         Self {
             agent_pool: Vec::new(),
+            independent_of: Vec::new(),
             default_agent: true,
             slots: JobSlots::default(),
             plan: None,
@@ -356,22 +361,6 @@ fn budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
         let problem = "is not a whole number of at least 1; leave it out, or set null, for no limit";
         serde::de::Error::custom(format!("{value} {problem}"))
     })
-}
-
-/// One name or a list of them.
-fn names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Names {
-        One(String),
-        Many(Vec<String>),
-    }
-    let names = match Option::<Names>::deserialize(d)? {
-        None => Vec::new(),
-        Some(Names::One(name)) => vec![name],
-        Some(Names::Many(names)) => names,
-    };
-    Ok(names.into_iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty()).collect())
 }
 
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {

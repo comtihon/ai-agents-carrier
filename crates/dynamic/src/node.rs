@@ -4,32 +4,26 @@
 //! done. So the node keeps nothing that matters: whichever process executes it
 //! next goes on from the record and finds the attempts by their job runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_agents::concurrency::acp_agent;
-use carrier_agents::default_agent::DEFAULT_AGENT_ID;
-use carrier_agents::limits::{llm_quota_key, quota_key};
+use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
-use carrier_agents::usage::RuntimeSelection;
 use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting};
-use carrier_core::model::{AgentDefinition, Run, RunPause, RuntimeKind};
+use carrier_core::model::{Run, RunPause};
 use carrier_core::ports::{ChatAddon, Suspension};
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_expr::{python_str, render};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::casting::Cast;
 use crate::config::DynamicConfig;
 use crate::crew::{Crew, Kept, Room};
 use crate::dag::{lifted_outputs, reset_for_retry, result_of, Dag, Launch, QuotaNews, Scope};
 use crate::job::JobTask;
-use crate::ledger::Account;
-use crate::meta::{roster, LlmMetaAgent};
+use crate::meta::LlmMetaAgent;
 use crate::outcome::{JobEvent, News};
 use crate::pass::{Next, Pass, Resolution};
 use crate::quota::{Entry, StepQuota};
@@ -129,71 +123,6 @@ impl DynamicNode {
         let leftover = reset_for_retry(&mut record);
         Ok((record, leftover))
     }
-
-    /// What this execution works with; the inner error fails the step. `cast`
-    /// is who works in this plan; it is filled when the plan is new.
-    async fn scope(&self, ctx: &NodeContext, run: &Run, cast: &mut Cast) -> Result<Result<Scope, String>> {
-        let failed = |problem: String| Ok(Err(format!("dynamic step '{}': {problem}", self.step_id)));
-        let mut config = self.config.clone();
-        if let Err(problem) = config.render_repositories(&ctx.state) {
-            return failed(problem);
-        }
-        if cast.is_empty() && config.asks_for_roles() {
-            match config.cast(&self.deps.agents.list().await?, self.owner_id.as_deref(), &ctx.state) {
-                Ok(found) => *cast = found,
-                Err(problem) => return failed(problem),
-            }
-        }
-        config.assign(cast);
-        if config.wants_default() && self.deps.agents.get(DEFAULT_AGENT_ID).await?.is_some() {
-            config.offer_default(self.owners_runtime().await?);
-        }
-        let (mut agents, mut keys) = (Vec::new(), BTreeMap::new());
-        for entry in &mut config.agent_pool {
-            let id = &entry.agent_id;
-            let Some(agent) = self.deps.agents.get(id).await? else {
-                return failed(format!("agent '{id}' in the pool does not exist"));
-            };
-            let unplaced = agent.default_runtime == RuntimeKind::Local && entry.runtime == RuntimeSelection::Default;
-            if agent.managed_by.is_some() && unplaced {
-                // Nobody has said yet where the shipped agent runs.
-                entry.runtime = self.owners_runtime().await?;
-            }
-            let agent = entry.usage().apply(agent)?;
-            keys.insert(id.clone(), self.account(agent.clone()).await?);
-            agents.push(agent);
-        }
-        let request = match &self.request_template {
-            Some(template) => render(template, &ctx.state),
-            None => ctx.state.get("request").filter(|r| !r.is_null()).map(python_str).unwrap_or_default(),
-        };
-        Ok(Ok(Scope {
-            run_id: ctx.run_id.clone(),
-            account: Account::of(run, &self.step_id),
-            roster: roster(&config, &agents),
-            config,
-            request,
-            keys,
-            fail_on_quota: self.workflow.fail_on_quota,
-        }))
-    }
-
-    /// Where an agent without a runtime of its own runs.
-    async fn owners_runtime(&self) -> Result<RuntimeSelection> {
-        match &self.deps.owners {
-            Some(owners) => owners.of(self.owner_id.as_deref()).await,
-            None => Ok(RuntimeSelection::Default),
-        }
-    }
-
-    /// Whose quota the agent spends.
-    async fn account(&self, mut agent: AgentDefinition) -> Result<String> {
-        if let (RuntimeKind::Runner, Some(id)) = (agent.default_runtime, &agent.runner_id) {
-            let runner = self.deps.runners.get(id).await?;
-            agent.acp_agent = acp_agent(&agent, runner.as_ref());
-        }
-        Ok(quota_key(&agent))
-    }
 }
 
 /// Stops looking after the attempts when the execution is dropped: the run
@@ -280,6 +209,9 @@ impl<'a> Execution<'a> {
                 let step = &self.ctx.node;
                 return Err(Error::Internal(format!("step '{step}' waits for a decision, not for this answer")));
             }
+        }
+        if let Some(question) = self.dag.scope.vacancy.as_ref().filter(|_| !self.dag.record.status.is_over()) {
+            self.dag.needs_human(question);
         }
         self.take_up().await?;
         loop {

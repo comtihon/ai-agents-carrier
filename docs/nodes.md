@@ -399,7 +399,8 @@ it when the work does not have a fixed shape.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). `role` and `optional`: see [roles](#dynamic-roles). |
+| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). `role`, `optional` and `when`: see [roles](#dynamic-roles). |
+| `independent_of` | no | `[]` | Dynamic steps whose workers must not work in this one. See [roles](#dynamic-roles). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper)). When set, the meta-agent does not plan; it only reacts to events. |
@@ -453,7 +454,13 @@ agent_pool:
 
 [Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
 two places. Without an agent for a role and without `agent_id` the step fails, unless
-the entry is `optional`.
+the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
+changed by others than the workflow's owner, unless an integration shipped it: somebody
+could have made another agent of that name.
+
+`independent_of: [<step id>, …]` on the step keeps out every agent that did more than
+validate in those dynamic steps of the run, so that nobody checks their own work. When
+nobody else is left for a place, the step ends with `needs_human` and `approved: false`.
 
 `when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
 unless it holds, also when it cannot be evaluated, and an agent that has the role then

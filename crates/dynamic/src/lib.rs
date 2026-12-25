@@ -33,6 +33,7 @@ mod pass;
 mod proposal;
 mod quota;
 pub mod record;
+mod scope;
 mod step;
 mod text;
 
