@@ -245,7 +245,8 @@ the event's branch; globs), `conclusions`, `authors` (pull request author),
 handed to a person is not picked up again on its next push),
 `skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
 does not say: anybody can open one), `skip_drafts`,
-[`yields_to`](#yields-to),
+[`yields_to`](#yields-to), [`catch_up`](#permanent-dedup-dedupe-pr_head)
+(a push during a run gets a run of its own afterwards),
 `pull_request` (`true`: pull request subjects only, `false`: none),
 `on_pull_requests` (issue events about a pull request; default `false`).
 `authors` is the pull request's author, for `issues` the issue's author and
