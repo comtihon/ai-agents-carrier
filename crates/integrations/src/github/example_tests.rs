@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{Caller, Run, RunStatus, WorkflowDefinition};
-use carrier_core::ports::{AccessPolicy, StartRun};
+use carrier_core::ports::{AccessPolicy, MaintenanceJob, StartRun};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Object, Result, Value};
 use carrier_dynamic::DynamicConfig;
@@ -99,6 +99,11 @@ impl World {
     }
 
     async fn run(&self) -> Run {
+        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging"});
+        self.run_for(payload).await
+    }
+
+    async fn run_for(&self, payload: Value) -> Run {
         let agents = Agents { hub: self.hub.clone(), script: self.script.clone(), step: String::new() };
         let mut registry = StepRegistry::new();
         let types: [Arc<dyn StepType>; 3] = [
@@ -127,7 +132,6 @@ impl World {
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         let runs = RunService::new(deps, RunConfig::new("test"));
-        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging"});
         let request = StartRun {
             workflow_id: workflow.id.clone(),
             state: object(json!({ "trigger_payload": payload })),
@@ -150,7 +154,7 @@ impl World {
     }
 
     async fn released(&self) -> bool {
-        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/")).await.is_empty()
+        !self.hub.api.calls(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing")).await.is_empty()
     }
 
     /// Labels added after the claim.
@@ -434,6 +438,47 @@ async fn a_cancelled_run_releases_the_claim_and_says_nothing_about_a_closed_pull
     world.visit("validate", |_| Err(NodeError::CancelRun("stopped".into())));
     assert_eq!(world.run().await.status, RunStatus::Cancelled);
     assert!(world.labels().await.is_empty());
+}
+
+/// The rule of docs/github-setup.md, "Dependabot, from zero".
+fn documented_policy() -> Value {
+    let page = include_str!("../../../../docs/github-setup.md").replace("\r\n", "\n");
+    let rules = page.split("```yaml\n").find(|block| block.starts_with("rules:")).unwrap();
+    serde_norway::from_str(rules.split("```").next().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_conflict_after_the_approval_leads_to_a_new_approval() {
+    let world = World::new(green()).await;
+    let hub = &world.hub;
+    hub.policy(documented_policy()).await;
+    // As the first run left it, after another pull request was merged.
+    let mut done = Run::new("done", "dependabot-fix", "");
+    done.status = RunStatus::Completed;
+    done.pr_head_dedup_key = Some("acme/api:7:abc123".into());
+    let payload = json!({"event": "check_run", "action": "completed", "repo": "acme/api", "pr_number": 7,
+                         "sha": "abc123", "installation_id": "42", "base_branch": "staging"});
+    done.state = object(json!({"trigger_payload": payload, "trigger_info": {"rule": "dependabot"}}));
+    hub.starter.runs.0.lock().unwrap().push(done);
+    hub.compared("tip", "abc123", 1);
+    hub.pulls(&[with(pull(), json!({"mergeable": false, "labels": [{"name": "carrier-approved"}]}))]);
+    let label = format!("DELETE {REPO}/issues/7/labels/carrier%2Dapproved");
+    hub.api.on(&label, 200, json!([]));
+
+    let params = object(json!({"min_age_minutes": 0}));
+    assert_eq!(hub.reconciler().run(params).await.unwrap()["conflicts_started"], 1);
+    let started = hub.starter.requests().remove(0);
+    world.visit("repair", |hub| {
+        pushed(hub, "merged");
+        answer(true, json!({"coder": coder(Some("merged")), "qa": qa("pass")}))
+    });
+    let run = world.run_for(started.state["trigger_payload"].clone()).await;
+    assert_eq!((run.status, world.labels().await), (RunStatus::Completed, vec!["carrier-approved".to_owned()]));
+    // The old approval is gone before anything else changes: GitHub reports the
+    // new one, and it never stands on a head QA did not see.
+    let (add, release) =
+        (format!("POST {REPO}/issues/7/labels"), format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing"));
+    assert_eq!(hub.writes().await, [label, add.clone(), release.clone(), add, release]);
 }
 
 #[path = "example_workflow_tests.rs"]
