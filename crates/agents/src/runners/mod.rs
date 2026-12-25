@@ -13,7 +13,7 @@ mod updates;
 mod workspaces;
 
 pub use control::RunnerSockets;
-pub use enrollment::{Approval, Enrollments, NewEnrollment, Poll};
+pub use enrollment::{Approval, Enrollments, NewEnrollment, Poll, RateLimit};
 pub use hub::{CallError, RunnerDial, RunnerHub};
 pub use machines::{Machines, RunnerChange};
 pub use releases::{ReleasePolicy, ReleaseWatch};
@@ -31,12 +31,12 @@ use crate::text::clip;
 const MAX_AGENTS: usize = 32;
 
 /// SHA-256 as lower-case hex, the form secrets are stored in.
-pub(crate) fn hash(secret: &str) -> String {
+pub fn hash(secret: &str) -> String {
     jws::sha256(secret).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Compares hashes of secrets; their timing says nothing about the secret.
-fn matches(hashed: &str, secret: &str) -> bool {
+pub fn matches(hashed: &str, secret: &str) -> bool {
     !hashed.is_empty() && hashed == hash(secret)
 }
 

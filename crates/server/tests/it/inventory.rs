@@ -30,6 +30,26 @@ const NEW: &[(&str, Permission)] = &[
     ("DELETE /api/v1/integrations/github/apps/{}", Permission::Delete),
     ("POST /api/v1/integrations/github/apps/{}/manifest", Permission::Write),
     ("POST /api/v1/integrations/github/apps/{}/test", Permission::Write),
+    ("GET /api/v1/apps", Permission::Read),
+    ("PATCH /api/v1/apps/{}", Permission::Write),
+    ("DELETE /api/v1/apps/{}", Permission::Delete),
+    ("POST /api/v1/apps/keys", Permission::Write),
+    ("POST /api/v1/apps/connections/lookup", Permission::Write),
+    ("POST /api/v1/apps/connections/{}/approve", Permission::Write),
+    ("POST /api/v1/apps/connections/{}/deny", Permission::Write),
+];
+
+/// The same, for routes that authenticate their requests themselves.
+const NEW_OPEN: &[&str] = &[
+    "POST /api/v1/apps/connections",
+    "POST /api/v1/apps/connections/redeem",
+    "GET /api/v1/apps/connections/{}/poll",
+    "GET /api/v1/apps/self",
+    "DELETE /api/v1/apps/self",
+    "POST /api/v1/apps/self/rotate",
+    "POST /api/v1/apps/self/runs",
+    "GET /api/v1/apps/self/runs/{}",
+    "DELETE /api/v1/apps/self/runs/{}",
 ];
 
 /// The program with every plugin.
@@ -70,6 +90,10 @@ async fn every_route_is_served_or_listed_as_missing() {
     let mut python = python();
     for (route, permission) in NEW {
         assert!(python.insert((*route).to_owned(), RouteAuth::User(*permission)).is_none(), "{route} is not new");
+    }
+
+    for route in NEW_OPEN {
+        assert!(python.insert((*route).to_owned(), RouteAuth::Open).is_none(), "{route} is not new");
     }
 
     let missing: BTreeSet<&str> =

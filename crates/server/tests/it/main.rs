@@ -10,6 +10,7 @@ mod agents_machines;
 mod agents_proxy;
 mod agents_uploads;
 mod agents_world;
+mod apps;
 mod binary;
 mod chat;
 mod dynamic;

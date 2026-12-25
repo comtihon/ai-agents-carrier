@@ -229,6 +229,29 @@ async fn a_task_from_launch_to_output() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pictures_go_with_the_first_prompt_to_an_agent_that_can_look() {
+    let mut trial = trial().await;
+    let values = Arc::clone(&trial.bench.desk.values);
+    let image = images::store(&*values, "image/png", "aGk=".into()).await.unwrap();
+    trial.job.options.images = vec![image.clone()];
+    let blind = fake([vec![ended()]]);
+    let error = trial.run(&blind).await.err().unwrap().to_string();
+    assert!(error.contains("cannot look at pictures") && blind.prompts().is_empty(), "{error}");
+
+    let mut seeing = fake([vec![says("a cat"), ended()]]);
+    let others = Arc::clone(&seeing.script);
+    seeing.script = Arc::new(move |method, params| match method {
+        "initialize" => vec![json!({ "result": { "agentCapabilities": { "promptCapabilities": { "image": true } } } })],
+        _ => others(method, params),
+    });
+    assert_eq!(trial.output(&seeing).await["result"], "a cat");
+    let heard = seeing.heard.lock().unwrap().clone();
+    let prompt = heard.iter().find(|m| m["method"] == "session/prompt").unwrap();
+    let picture = json!({ "type": "image", "mimeType": "image/png", "data": "aGk=" });
+    assert_eq!(prompt["params"]["prompt"], json!([{ "type": "text", "text": "do it" }, picture]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_running_turn_is_taken_up_after_a_restart() {
     let mut fake = fake([]);
     fake.replay = Some(vec![says("all "), says("of it"), json!({ "id": 3, "result": { "stopReason": "end_turn" } })]);

@@ -217,6 +217,7 @@ impl Bench {
             inbox: Inbox::default(),
             limits: LimitPolicy::default(),
             judge: Judge { llm: Arc::new(ScriptedLlm::new([])), provider: None, model: None },
+            values: Arc::new(store.key_values()),
         };
         let hub = Arc::new(RunnerHub::new("here", runners.clone(), leases));
         Self { store, desk, agents, runners, hub, grants }

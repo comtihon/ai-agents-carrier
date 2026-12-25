@@ -28,20 +28,20 @@ use crate::text::clip;
 const WINDOW: Duration = Duration::from_secs(600);
 const WRONG_NUMBER: &str = "no machine is waiting with that number (it may have expired)";
 
-/// At most `limit` events per key within [`WINDOW`], in this process.
-struct RateLimit {
+/// At most `limit` events per key within ten minutes, in this process.
+pub struct RateLimit {
     limit: usize,
     events: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 impl RateLimit {
-    fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self { limit, events: Mutex::default() }
     }
 
     /// Count an event, unless the limit is reached. Counting first and taking
     /// it back is what stops many attempts made at the same time.
-    fn take(&self, key: &str) -> bool {
+    pub fn take(&self, key: &str) -> bool {
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         events.retain(|_, times| {
             times.retain(|t| t.elapsed() < WINDOW);

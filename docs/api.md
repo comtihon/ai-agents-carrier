@@ -125,6 +125,24 @@ POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
 
+# Connected apps (see connected-apps.md)
+POST   /api/v1/apps/connections               an app asks: {kind, name, url, version} → {connection_id, poll_token, code, approve_url, expires_at, interval_s} (no auth)
+GET    /api/v1/apps/connections/{id}/poll     the app, Bearer poll_token → {status}, once with {app_id, token}
+POST   /api/v1/apps/connections/redeem        {key, kind, name, url, version} → {app_id, token} (no auth; a key works once)
+POST   /api/v1/apps/connections/lookup        {id, code} → who asks
+POST   /api/v1/apps/connections/{id}/approve  {code, agents} → the app (WRITE)
+POST   /api/v1/apps/connections/{id}/deny     {code}
+POST   /api/v1/apps/keys                      {kind, name?, agents} → {app, key} (once, WRITE)
+GET    /api/v1/apps                           your apps; a super admin sees all
+PATCH  /api/v1/apps/{id}                      {workflows?, agents?}: what it may start and use
+DELETE /api/v1/apps/{id}                      disconnect; its agents and workflows are deleted
+GET    /api/v1/apps/self                      the app, Bearer token: its workflows, agents and their models
+DELETE /api/v1/apps/self                      disconnect
+POST   /api/v1/apps/self/rotate               → {token}; the old one works until the new one is used
+POST   /api/v1/apps/self/runs                 {workflow_id, agent_id?, model?, title, input, images} → {run_id}
+GET    /api/v1/apps/self/runs/{id}[?wait=25]  {status, finished, output, error}; waits up to 25 s for the end
+DELETE /api/v1/apps/self/runs/{id}            stop it
+
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve
 POST   /api/v1/callbacks/{run-id}/reject
