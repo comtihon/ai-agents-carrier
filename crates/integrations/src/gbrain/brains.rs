@@ -235,15 +235,32 @@ impl Brains {
         Ok(brain)
     }
 
-    /// Every brain with settings that can be used and its [`Brain::server`]:
-    /// the global one, then those of teams by id.
-    pub(super) async fn usable(&self) -> Result<Vec<(Arc<Brain>, String)>> {
+    /// The global brain, then those of teams by id, configured or not, each
+    /// with its [`Brain::server`].
+    async fn all(&self) -> Result<Vec<(Arc<Brain>, Option<String>)>> {
         let mut teams = self.teams.list().await?;
         teams.sort_by(|a, b| a.id.cmp(&b.id));
         let teams = teams.into_iter().map(|t| self.of_team(TeamOf { id: t.id, name: Some(t.name) }));
         let brains: Vec<_> = std::iter::once(Arc::clone(&self.global)).chain(teams).collect();
         let servers = futures::future::join_all(brains.iter().map(|brain| brain.server())).await;
-        Ok(brains.into_iter().zip(servers).filter_map(|(brain, server)| Some((brain, server?))).collect())
+        Ok(brains.into_iter().zip(servers).collect())
+    }
+
+    /// Every brain with settings that can be used, and its server.
+    pub(super) async fn usable(&self) -> Result<Vec<(Arc<Brain>, String)>> {
+        Ok(self.all().await?.into_iter().filter_map(|(brain, server)| Some((brain, server?))).collect())
+    }
+
+    /// Every configured brain and its server; `None` while its settings cannot
+    /// be used. An error when it is unknown whether a brain is configured.
+    pub(super) async fn configured(&self) -> Result<Vec<(Arc<Brain>, Option<String>)>> {
+        let mut found = Vec::new();
+        for (brain, server) in self.all().await? {
+            if server.is_some() || brain.is_set().await? {
+                found.push((brain, server));
+            }
+        }
+        Ok(found)
     }
 
     /// The namespace agents of `team`'s workflows write under; `None` without

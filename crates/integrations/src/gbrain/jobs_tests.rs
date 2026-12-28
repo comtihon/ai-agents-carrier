@@ -1,11 +1,12 @@
 //! Server-wide jobs with several brains, workflows, replicas and restarts.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use carrier_core::model::{Run, RunStatus, WorkflowDefinition};
-use carrier_core::ports::{MaintenanceJob, Repository};
+use carrier_core::ports::{KeyValueStore, LeaseStore, MaintenanceJob, Repository};
 use carrier_core::step::StepType;
 use carrier_core::{json, Error, Object, Value};
 use carrier_graph::{Node, NodeContext, NodeOutcome};
@@ -14,40 +15,50 @@ use carrier_workflow::packs::Pack;
 
 use super::jobs::{first_server_phase, server_job};
 use super::settings::server_of;
-use super::tests::{config, setup, Fake};
+use super::tests::{brains_on, config, request, Fake};
 use super::*;
+use crate::shared::settings::IntegrationDoc;
 use crate::testing::{context, done, MemoryKv, MemoryRepo, Runs, Starter};
 
 const DAILY: &str = "0 4 * * *";
 
 /// What survives a restart, and two brains: Personal (`t-p`) and Supply
 /// (`t-sc`).
-struct Site {
+pub(super) struct Site {
     brains: BTreeMap<String, BrainDeployment>,
-    values: Arc<MemoryKv>,
-    leases: Arc<MemoryLeaseStore>,
+    /// Overrides of the UI.
+    settings: Arc<MemoryRepo<IntegrationDoc>>,
+    pub(super) values: Arc<dyn KeyValueStore>,
+    pub(super) leases: Arc<dyn LeaseStore>,
     runs: Arc<Runs>,
-    workflows: Arc<MemoryRepo<WorkflowDefinition>>,
+    pub(super) workflows: Arc<MemoryRepo<WorkflowDefinition>>,
 }
 
 impl Site {
-    fn new(personal: BrainDeployment, supply: BrainDeployment) -> Self {
+    pub(super) fn new(personal: BrainDeployment, supply: BrainDeployment) -> Self {
         Self {
             brains: [("t-p".to_owned(), personal), ("t-sc".to_owned(), supply)].into(),
-            values: Arc::default(),
-            leases: Arc::default(),
+            settings: Arc::default(),
+            values: Arc::new(MemoryKv::default()),
+            leases: Arc::new(MemoryLeaseStore::default()),
             runs: Arc::default(),
             workflows: Arc::default(),
         }
     }
 
-    fn on(fake: &Fake) -> Self {
+    pub(super) fn on(fake: &Fake) -> Self {
         Self::new(fake.deployment("key-p"), fake.deployment("key-sc"))
     }
 
     /// Of one replica, or after a restart.
-    fn jobs(&self) -> Arc<ServerJobs> {
-        let brains = setup(BrainsConfig { teams: self.brains.clone(), ..config(None) }).brains;
+    pub(super) fn jobs(&self) -> Arc<ServerJobs> {
+        self.jobs_reaching(&["127.0.0.1"])
+    }
+
+    /// Overrides with an address outside `internal` cannot be used.
+    fn jobs_reaching(&self, internal: &[&str]) -> Arc<ServerJobs> {
+        let config = BrainsConfig { teams: self.brains.clone(), ..config(None) };
+        let brains = brains_on(config, &self.settings, internal);
         Arc::new(ServerJobs::new(ServerJobsDeps {
             brains,
             values: self.values.clone(),
@@ -57,21 +68,21 @@ impl Site {
         }))
     }
 
-    async fn enable(&self, job: &str, brains: &[&str]) {
+    pub(super) async fn enable(&self, job: &str, brains: &[&str]) {
         let brains = brains.iter().map(|b| (*b).to_owned()).collect();
         self.jobs().enable(job, &ServerJobRequest { brains }, Some("eve")).await.unwrap();
     }
 
-    fn start(&self, run: &str) {
+    pub(super) fn start(&self, run: &str) {
         self.runs.0.lock().unwrap().push(Run::new(run, "wf", "x"));
     }
 
-    fn end(&self, run: &str) {
+    pub(super) fn end(&self, run: &str) {
         let mut runs = self.runs.0.lock().unwrap();
         runs.iter_mut().find(|r| r.id == run).unwrap().status = RunStatus::Failed;
     }
 
-    fn node(&self, team: &str, step: Value) -> Arc<dyn Node> {
+    pub(super) fn node(&self, team: &str, step: Value) -> Arc<dyn Node> {
         let jobs = self.jobs();
         let kind: Arc<dyn StepType> = match step["type"].as_str() {
             Some("gbrain_call") => Arc::new(BrainCallStep::new(jobs)),
@@ -83,31 +94,31 @@ impl Site {
     }
 
     /// Runs `phase` for a workflow of `team` in run `run`.
-    async fn phase(&self, team: &str, run: &str, phase: &str, state: Value) -> Object {
+    pub(super) async fn phase(&self, team: &str, run: &str, phase: &str, state: Value) -> Object {
         let node = self.node(team, json!({"id": "s", "type": "gbrain_maintenance", "phase": phase}));
         output(&node, run, state).await
     }
 }
 
-fn of_team(team: &str, id: &str, steps: Value) -> WorkflowDefinition {
+pub(super) fn of_team(team: &str, id: &str, steps: Value) -> WorkflowDefinition {
     serde_json::from_value(json!({"id": id, "name": id, "team_id": team, "enabled": true, "steps": steps})).unwrap()
 }
 
-async fn output(node: &Arc<dyn Node>, run: &str, state: Value) -> Object {
+pub(super) async fn output(node: &Arc<dyn Node>, run: &str, state: Value) -> Object {
     let mut update = done(node.run(NodeContext { run_id: run.into(), ..context(state) }).await);
     crate::testing::object(update.shift_remove("s").unwrap())
 }
 
 /// The state of a run its schedule started on that day.
-fn due(day: u32) -> Value {
+pub(super) fn due(day: u32) -> Value {
     json!({"trigger_info": {"type": "cron", "step_id": "t", "scheduled_at": format!("2026-07-{day:02}T04:00:00+00:00")}})
 }
 
-fn event(id: &str) -> Value {
+pub(super) fn event(id: &str) -> Value {
     json!({"trigger_info": {"source": "gbrain", "type": "source_changed", "event_id": id}})
 }
 
-fn reason(output: &Object) -> &str {
+pub(super) fn reason(output: &Object) -> &str {
     assert_eq!((&output["ok"], &output["skipped"]), (&json!(true), &json!(true)), "{output:?}");
     output["reason"].as_str().unwrap()
 }
@@ -395,4 +406,109 @@ async fn a_server_wide_trigger_reads_the_outbox_as_an_enabled_brain() {
     site.enable("embed", &["t-sc"]).await;
     assert_eq!(poll().await["started"], 1);
     assert_eq!(starter.requests()[0].state["trigger_info"]["brain"], "t-sc");
+}
+
+thread_local! {
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes to the log of its thread, which is that of one test.
+struct Log;
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|log| log.write(line))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keep what is logged from now on. For the whole process: with a subscriber
+/// for one thread, others that log the same first switch the message off.
+fn listen() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing_subscriber::fmt().with_ansi(false).with_writer(|| Log).init();
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
+fn logged(about: &str) -> Vec<String> {
+    let log = LOG.with_borrow(|log| String::from_utf8(log.clone()).unwrap());
+    log.lines().filter(|line| line.contains(about)).map(str::to_owned).collect()
+}
+
+/// Supply is configured in the UI, on the server of Personal.
+async fn with_override(fake: &Fake) -> Site {
+    let mut site = Site::on(fake);
+    let supply = site.brains.remove("t-sc").unwrap();
+    let update = json!({"url": supply.url, "api_key": {"value": "sk-unit-test-sc"}});
+    site.jobs().brains().team("t-sc").await.save(&request(update), None).await.unwrap();
+    site
+}
+
+async fn enabled_for(jobs: &ServerJobs, key: &str) -> Value {
+    let view = json!(jobs.describe().await.unwrap());
+    let job = view["jobs"].as_array().unwrap().iter().find(|job| job["key"] == key).unwrap();
+    job["brains"].clone()
+}
+
+#[tokio::test]
+async fn nothing_is_decided_while_a_brain_cannot_be_used() {
+    let fake = Fake::start().await;
+    let site = with_override(&fake).await;
+    listen();
+    // Personal looks alone on its server.
+    site.jobs_reaching(&[]).settle().await.unwrap();
+    assert_eq!(site.values.keys("gbrain_jobs").await.unwrap(), Vec::<String>::new());
+    let waits = logged("is decided once they can");
+    assert!(waits.len() == 1 && waits[0].contains("t-sc") && !waits[0].contains("sk-unit-test"), "{waits:?}");
+    site.jobs().settle().await.unwrap();
+    assert_eq!(enabled_for(&site.jobs(), "sync").await, json!([]));
+}
+
+#[tokio::test]
+async fn a_list_of_brains_also_counts_for_those_that_cannot_be_used() {
+    let fake = Fake::start().await;
+    let site = with_override(&fake).await;
+    site.enable("sync", &["t-p", "t-sc"]).await;
+    site.enable("embed", &["t-sc"]).await;
+    let removed = json!({"enabled": true});
+    for key in ["t-gone:sync", "t-gone:embed"] {
+        site.values.set("gbrain_jobs", key, removed.clone(), None).await.unwrap();
+    }
+    let enable = |brains: &[&str]| {
+        let request = ServerJobRequest { brains: brains.iter().map(|b| (*b).to_owned()).collect() };
+        let jobs = site.jobs_reaching(&[]);
+        async move { jobs.enable("sync", &request, None).await }
+    };
+    // Known although it cannot be used, and shown as what it is enabled for.
+    enable(&["t-sc"]).await.unwrap();
+    assert_eq!(enabled_for(&site.jobs_reaching(&[]), "sync").await, json!(["t-sc"]));
+    assert!(matches!(enable(&["t-gone"]).await, Err(Error::BadRequest(_))));
+    enable(&["t-p"]).await.unwrap();
+    assert_eq!(enabled_for(&site.jobs(), "sync").await, json!(["t-p"]));
+    let stored = |key: &'static str| site.values.get("gbrain_jobs", key);
+    assert_eq!(stored("t-gone:sync").await.unwrap().unwrap()["enabled"], false);
+    // Other jobs are left alone.
+    assert_eq!(stored("t-gone:embed").await.unwrap().unwrap(), removed);
+    assert_eq!(enabled_for(&site.jobs(), "embed").await, json!(["t-sc"]));
+}
+
+#[tokio::test]
+async fn a_brain_without_jobs_is_named_in_the_log_once() {
+    let fake = Fake::start().await;
+    let site = Site::on(&fake);
+    let sync = json!([{"id": "s", "type": "gbrain_maintenance", "phase": "sync"}]);
+    site.workflows.put(&of_team("t-p", "wf", sync)).await.unwrap();
+    listen();
+    for _ in 0..2 {
+        site.jobs().settle().await.unwrap();
+    }
+    // Personal keeps the job it has a workflow for.
+    let lines = logged("shares its server");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("t-sc") && lines[0].contains("/integrations/gbrain/server-jobs/{job}"), "{lines:?}");
+    assert!(!lines[0].contains("key-"), "{lines:?}");
 }

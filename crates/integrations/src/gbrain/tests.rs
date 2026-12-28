@@ -220,7 +220,7 @@ fn call(client: &BrainClient, tool: &'static str) -> impl std::future::Future<Ou
     async move { client.call(tool, &Object::new(), BrainCall::default()).await }
 }
 
-fn request(value: Value) -> BrainSettingsRequest {
+pub(super) fn request(value: Value) -> BrainSettingsRequest {
     serde_json::from_value(value).unwrap()
 }
 

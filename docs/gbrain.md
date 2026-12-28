@@ -231,11 +231,15 @@ Limited to the brain's own source, and so not in this list: `extract`,
 - `GET /api/v1/integrations/gbrain/server-jobs` →
   `{jobs: [{key, name, description, phases, brains}], servers: [{server, brains: [{id, name}]}]}`.
   `brains` of a job are the ids (`global` or a team id) it is enabled for;
-  `servers` shows which brains carrier takes to be on one server.
+  `servers` shows which brains carrier takes to be on one server. A brain whose
+  settings cannot be used at the moment is on no server there, but still listed
+  in the jobs it is enabled for.
 - `PUT /api/v1/integrations/gbrain/server-jobs/{job}` with
   `{"brains": ["<id>", …]}`, all brains the job is enabled for, on every
-  server; the answer is that of the GET. `[]`: it runs nowhere. 400 names
-  unknown brains, 404 is an unknown job.
+  server; the answer is that of the GET. `[]`: it runs nowhere. The job is
+  switched off for every brain not in the list, also for one that cannot be
+  used at the moment or was removed and may come back. 400 names unknown
+  brains, 404 is an unknown job.
 
 The setting only allows: whether something runs still depends on a workflow
 that is switched on. It applies to **every** `gbrain_maintenance` step and to
@@ -248,7 +252,13 @@ second one joins a server, it gets none, and of brains that appear on a server
 together none does: which one runs a job decides whose credential pays and, for
 `synthesize`, which brain the pages go to. carrier decides this once, when it
 first sees the brain; a brain that already has a workflow switched on keeps
-the jobs of its phases (this is what an upgrade goes by).
+the jobs of its phases (this is what an upgrade goes by). A brain that gets no
+job because it shares its server is named in a warning in the log. While the
+settings of any configured brain cannot be used (the key service does not
+answer, or its address is no longer allowed), carrier decides nothing, since
+that brain may be on the same server: it logs which brain it waits for, new
+brains run no server-wide job yet, and it looks again at the next opportunity.
+A PUT works meanwhile.
 
 **`brain: server`** in a step or a `gbrain_events` trigger is a brain on the
 server of the workflow's own brain that the job is enabled for: the own one if
