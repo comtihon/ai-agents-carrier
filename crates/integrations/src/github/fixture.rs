@@ -254,6 +254,9 @@ impl Hub {
             .on(&format!("PATCH {REPO}/git/refs/heads/staging"), 200, json!({}))
             .on(&format!("POST {REPO}/pulls"), 201, fork_update())
             .on(&format!("PATCH {REPO}/pulls/7"), 200, json!({}));
+        self.merged_files(&file("3\n"));
+        self.files("merged", &file("3\n"));
+        self.api.on(&format!("GET {REPO}/git/ref/heads/{SYNC_PATH}"), 200, json!({"object": {"sha": "abc123"}}));
         self.compared("abc123", "tip", 3);
         // Before anybody merged anything, the branch has all of upstream.
         self.compared("abc123", "abc123", 0);
@@ -276,7 +279,12 @@ impl Hub {
 
     /// `head` lacks `behind` commits of `base`.
     pub fn compared(&self, base: &str, head: &str, behind: u64) {
-        let answer = json!({"behind_by": behind, "merge_base_commit": {"sha": "last"}});
+        self.compared_since("last", base, head, behind);
+    }
+
+    /// The same when `last` is what they have in common.
+    pub fn compared_since(&self, last: &str, base: &str, head: &str, behind: u64) {
+        let answer = json!({"behind_by": behind, "merge_base_commit": {"sha": last}});
         self.api.on(&format!("GET {REPO}/compare/{base}...{head}"), 200, answer);
     }
 

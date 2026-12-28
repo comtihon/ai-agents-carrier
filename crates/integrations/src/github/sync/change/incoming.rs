@@ -4,14 +4,15 @@
 //! pushed, with the repository's secrets. So they are held against the same
 //! rules as a change an agent proposes, before anything is pushed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::{json, Value};
 use carrier_net::jws::sha256;
 
-use super::{diff_of, has_new_pins, is_workflow, pins, violations, File, Files, Kind, MAX_DIFF};
+use super::{diff_of, has_new_pins, is_workflow, pins, rules_broken, too_large, File, Files, Kind};
 use crate::github::api::{Installation, Repo};
 use crate::github::sync::git::{Entry, Tree};
+use crate::github::sync::settled::Settled;
 use crate::shared::http::ApiResult;
 use crate::shared::signature::hex;
 
@@ -19,92 +20,119 @@ const ACTIONS: &str = ".github/actions";
 /// A local action can be anywhere; its directory has one of these.
 const ACTION_FILES: [&str; 2] = ["action.yml", "action.yaml"];
 
-/// Files that would run, and what the rules say about them.
-#[derive(Debug, Clone)]
+/// Tells which files Actions run, or find what they run through.
+pub(in crate::github::sync) struct RunFiles {
+    /// Directories with a local action, but not the root: that would be all
+    /// files.
+    actions: BTreeSet<String>,
+}
+
+impl RunFiles {
+    /// An action of one commit may use what another one put next to it.
+    pub fn of(trees: [&Tree; 3]) -> Self {
+        let directory = |path: &String| {
+            let (directory, name) = path.rsplit_once('/')?;
+            ACTION_FILES.contains(&name.to_ascii_lowercase().as_str()).then(|| directory.to_ascii_lowercase() + "/")
+        };
+        Self { actions: trees.into_iter().flat_map(Tree::keys).filter_map(directory).collect() }
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        let lower = path.to_ascii_lowercase();
+        is_workflow(path)
+            // The last two are links or submodules in place of the directories.
+            || lower.starts_with(&format!("{ACTIONS}/"))
+            || [ACTIONS, ".github"].contains(&lower.as_str())
+            || ACTION_FILES.contains(&lower.as_str())
+            || self.actions.iter().any(|directory| lower.starts_with(directory))
+    }
+}
+
+/// Changes the rules allow, which somebody still has to look at.
+///
+/// Each file stands for itself: the rules allow only other versions of what a
+/// workflow uses already, so how it calls a local action or another workflow is
+/// the same before and after, whichever version of those the fork has.
 pub(in crate::github) struct Incoming {
+    repo: String,
+    /// What changes in each file, by ids.
+    ids: BTreeMap<String, Value>,
+    files: Files,
+}
+
+/// What a reviewer gets.
+pub(in crate::github) struct Review {
     pub files: Vec<String>,
     /// Identifies the files and what changes in them, not the commit.
     pub digest: String,
-    /// Complete, or empty.
+    /// Complete.
     pub diff: String,
-    /// Why the rules do not let it pass.
-    pub refused: Option<String>,
-}
-
-/// Directories with a local action, but not the root: that would be all files.
-fn action_directories(tree: &Tree) -> BTreeSet<String> {
-    let directory = |path: &String| {
-        let (directory, name) = path.rsplit_once('/')?;
-        ACTION_FILES.contains(&name.to_ascii_lowercase().as_str()).then(|| directory.to_ascii_lowercase() + "/")
-    };
-    tree.keys().filter_map(directory).collect()
-}
-
-/// Whether Actions run the file, or find what they run through it.
-fn is_run(path: &str, actions: &BTreeSet<String>) -> bool {
-    let lower = path.to_ascii_lowercase();
-    is_workflow(path)
-        // The last two are links or submodules in place of the directories.
-        || lower.starts_with(&format!("{ACTIONS}/"))
-        || [ACTIONS, ".github"].contains(&lower.as_str())
-        || ACTION_FILES.contains(&lower.as_str())
-        || actions.iter().any(|directory| lower.starts_with(directory))
 }
 
 impl Incoming {
-    /// What `theirs` changed since `last`, `ours` does not have like that and
-    /// `is_kept` does not name. `None`: nothing. A file that is removed runs no
-    /// more, so nobody has to look at it.
-    pub async fn read(
+    /// What `theirs` of `merge` changed since the last common commit and `ours`
+    /// does not have like that, without files that are decided; and what of it
+    /// the rules refuse, with the reason. A file that is removed runs no more,
+    /// so nobody has to look at it.
+    pub(in crate::github::sync) async fn read(
         client: &Installation,
         repo: &Repo,
-        [last, ours, theirs]: [&Tree; 3],
-        is_kept: impl Fn(&str) -> bool,
-    ) -> ApiResult<Option<Self>> {
-        let actions = action_directories(theirs);
-        let changed: Vec<(&String, Option<&Entry>, &Entry)> = theirs
-            .iter()
-            .filter(|(path, entry)| is_run(path, &actions) && !is_kept(path) && ours.get(*path) != Some(*entry))
-            .map(|(path, entry)| (path, last.get(path), entry))
-            .filter(|(_, before, entry)| *before != Some(*entry))
-            .collect();
-        if changed.is_empty() {
-            return Ok(None);
-        }
+        merge: &Settled,
+    ) -> ApiResult<(Self, BTreeMap<String, String>)> {
+        let mut incoming = Self { repo: repo.as_str().to_lowercase(), ids: BTreeMap::new(), files: Files::new() };
+        let mut refused = BTreeMap::new();
         let id = |entry: &Entry| json!([entry.mode, entry.kind, entry.sha]);
-        let ids: Vec<Value> = changed.iter().map(|(path, old, new)| json!([path, old.map(id), id(new)])).collect();
-        let (mut files, mut refusals) = (Files::new(), Vec::new());
-        for (path, before, after) in &changed {
-            match versions(client, repo, *before, after).await? {
-                Ok(file) => drop(files.insert((*path).clone(), file)),
-                Err(why) => refusals.push(format!("{path}: {why}")),
+        for path in merge.run_files().filter(|path| !merge.decided.contains_key(*path)) {
+            let [last, ours, Some(theirs)] = merge.sides.versions(path) else { continue };
+            if last == Some(theirs) || ours == Some(theirs) {
+                continue;
+            }
+            match versions(client, repo, last, theirs).await? {
+                Ok(file) => {
+                    incoming.ids.insert(path.clone(), json!([path, last.map(id), id(theirs)]));
+                    incoming.files.insert(path.clone(), file);
+                }
+                Err(why) => drop(refused.insert(path.clone(), why.to_owned())),
             }
         }
         let mut known = BTreeSet::new();
-        if has_new_pins(&files) {
-            for tree in [last, ours] {
+        if has_new_pins(&incoming.files) {
+            for tree in [&merge.sides.last, &merge.sides.ours] {
                 known.extend(pins(client, repo, tree).await?);
             }
         }
-        let diff = diff_of(&files);
-        refusals.extend(violations(&files, &Kind::DEFAULT.into(), &known, &diff));
-        Ok(Some(Self {
-            files: changed.iter().map(|(path, ..)| (*path).clone()).collect(),
-            digest: hex(&sha256(json!([repo.as_str().to_lowercase(), ids]).to_string())),
-            // Never a part of it, which would look like all of it.
-            diff: if diff.len() > MAX_DIFF { String::new() } else { diff },
-            refused: (!refusals.is_empty()).then(|| refusals.join("\n")),
-        }))
+        for (path, file) in &incoming.files {
+            let broken = rules_broken(path, file, &Kind::DEFAULT.into(), &known);
+            if !broken.is_empty() {
+                refused.insert(path.clone(), broken.join("; "));
+            }
+        }
+        refused.keys().for_each(|path| incoming.remove(path));
+        Ok((incoming, refused))
     }
 
-    /// GitHub does not list all files, so what would run is not known.
-    pub fn unknown(repo: &Repo, commit: &str) -> Self {
-        Self {
-            files: Vec::new(),
-            digest: hex(&sha256(json!([repo.as_str().to_lowercase(), commit]).to_string())),
-            diff: String::new(),
-            refused: Some("the repository has more files than GitHub lists in one answer".into()),
+    pub fn paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
+    pub fn remove(&mut self, path: &str) {
+        self.files.remove(path);
+        self.ids.remove(path);
+    }
+
+    /// `None` when nothing is left to look at. The inner error says why nobody
+    /// can review it.
+    pub fn review(&self) -> Option<Result<Review, String>> {
+        if self.files.is_empty() {
+            return None;
         }
+        let diff = diff_of(&self.files);
+        if let Some(why) = too_large(&diff) {
+            return Some(Err(why));
+        }
+        let ids: Vec<&Value> = self.ids.values().collect();
+        let digest = hex(&sha256(json!([self.repo, ids]).to_string()));
+        Some(Ok(Review { files: self.paths(), digest, diff }))
     }
 }
 

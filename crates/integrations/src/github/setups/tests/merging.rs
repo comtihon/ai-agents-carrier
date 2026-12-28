@@ -87,13 +87,3 @@ async fn a_protected_branch_gets_the_file_that_reports_approvals_as_well() {
     let applied = world.apply_forks(options).await.unwrap();
     assert_eq!(applied.proposals.len(), 1, "{:?}", applied.proposals);
 }
-
-/// carrier asks in an issue about workflow files of upstream.
-#[tokio::test]
-async fn a_fork_without_issues_is_an_open_need() {
-    let world = World::on(with_workflows_app().await, true);
-    world.fork(&[CI], json!({"has_issues": false}));
-    let need = world.need("forks", "forks", json!({})).await;
-    assert_eq!((need.status, need.required), (NeedStatus::User, false));
-    assert!(need.detail.contains("Switch issues on"), "{}", need.detail);
-}

@@ -5,12 +5,12 @@
 //! put on a branch of carrier's own in the fork, with a pull request into the
 //! branch that is kept up to date ([`pulls`]), and the workflow that fixes pull
 //! requests merges, repairs and validates it like any other. Changes of files
-//! that Actions run have to pass before anything is pushed ([`gate`]), or a
-//! person lets them through ([`issue`]). Without anything new no agent starts.
+//! that Actions run have to pass before anything is pushed ([`gate`]); those
+//! that do not are left out ([`left_out`]). Without anything new no agent starts.
 
 mod batch;
 mod gate;
-mod issue;
+mod left_out;
 mod pulls;
 mod runs;
 mod update;
@@ -144,8 +144,7 @@ impl Selection {
         };
         let target = target.unwrap_or_else(|| text(&view["default_branch"]));
         let allows_merge_commits = view["allow_merge_commit"] != false;
-        let has_issues = view["has_issues"] != false;
-        Ok(Ok(Fork { repo: repo.clone(), parent, target, source, allows_merge_commits, has_issues }))
+        Ok(Ok(Fork { repo: repo.clone(), parent, target, source, allows_merge_commits }))
     }
 }
 
@@ -172,8 +171,6 @@ pub(super) struct Fork {
     pub target: String,
     source: Source,
     pub allows_merge_commits: bool,
-    /// Where carrier asks about files that Actions run.
-    pub has_issues: bool,
 }
 
 /// How far a fork is behind.

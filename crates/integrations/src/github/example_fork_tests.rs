@@ -9,6 +9,8 @@ use carrier_core::model::StepStatus;
 const UPDATE: &str = include_str!("../../packs/github/update-forks.yaml");
 const CHECK: &str = include_str!("../../packs/github/check-fork-update.yaml");
 const TARGET: &str = "PATCH /repos/acme/api/git/refs/heads/staging";
+/// The branch of the update moves.
+const MERGED: &str = "PATCH /repos/acme/api/git/refs/heads/carrier/upstream%2Dsync%2Dabc123";
 const OPEN: &str = "POST /repos/acme/api/pulls";
 
 impl World {
@@ -66,12 +68,14 @@ fn merged(hub: &Hub, sha: &str, tip: &str) {
     hub.checks(sha, green());
 }
 
-/// GitHub merges the fork's branch into the update when it is asked to.
+/// The fork's branch goes into the update.
 fn merges_cleanly(hub: &Hub) {
     let mut pr = fork_update();
     pr["head"]["sha"] = json!("both");
-    let call = format!("PUT {REPO}/pulls/7/update-branch");
-    hub.api.when(&call, &format!("GET {REPO}/pulls/7"), 200, pr);
+    hub.files("abc123", &[("a", FILE, "1\n")]);
+    hub.merged_files(&[("a", FILE, "3\n")]);
+    hub.api.on(&format!("POST {REPO}/git/commits"), 201, json!({"sha": "both"}));
+    hub.api.when(MERGED, &format!("GET {REPO}/pulls/7"), 200, pr);
     hub.compared("tip", "both", 0);
     hub.checks("both", green());
     hub.commit("both", "Merge");
@@ -146,11 +150,14 @@ async fn a_target_that_moves_meanwhile_is_merged_again_first() {
         // GitHub refuses the move, because somebody pushed to the fork.
         hub.api.on(TARGET, 422, json!({"message": "Update is not a fast forward"})).then(TARGET, 200, json!({}));
         hub.api.when(TARGET, &format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": "newer"}}));
-        hub.compared("newer", "both", 1);
+        hub.compared_since("tip", "newer", "both", 1);
         let mut pr = fork_update();
         pr["head"]["sha"] = json!("all");
-        let update = format!("PUT {REPO}/pulls/7/update-branch");
-        hub.api.when(&update, &format!("GET {REPO}/pulls/7"), 200, pr);
+        hub.files("both", &[("a", FILE, "3\n")]);
+        hub.files("newer", &[("a", FILE, "4\n")]);
+        hub.merged_files(&[("a", FILE, "4\n")]);
+        hub.api.on(&format!("POST {REPO}/git/commits"), 201, json!({"sha": "all"}));
+        hub.api.when(MERGED, &format!("GET {REPO}/pulls/7"), 200, pr);
         hub.compared("newer", "all", 0);
         hub.checks("all", green());
         hub.commit("all", "Merge");
@@ -175,17 +182,19 @@ async fn main_gets_an_approved_pull_request_and_no_push() {
         .on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "tip"}}))
         .on(OPEN, 201, open.clone());
     merges_cleanly(&world.hub);
-    let update = format!("PUT {REPO}/pulls/7/update-branch");
     let mut pr = open;
     world.hub.update(pr.clone());
     world.hub.api.on(&format!("GET {REPO}/pulls"), 200, json!([]));
     pr["head"]["sha"] = json!("both");
-    world.hub.api.when(&update, &format!("GET {REPO}/pulls/7"), 200, pr);
+    world.hub.api.when(MERGED, &format!("GET {REPO}/pulls/7"), 200, pr);
     world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
     world.night().await.unwrap();
     assert_eq!(world.labels().await, ["carrier-approved"]);
     let writes = world.hub.writes().await;
-    assert!(!writes.iter().any(|call| call.starts_with("PATCH") || call.contains("/merge")), "{writes:?}");
+    assert!(
+        !writes.iter().any(|call| call == TARGET || call.contains("/heads/main") || call.contains("/merge")),
+        "{writes:?}"
+    );
 }
 
 /// Many checks need secrets a fork does not have.

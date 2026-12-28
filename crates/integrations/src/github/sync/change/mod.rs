@@ -32,7 +32,8 @@ use crate::shared::signature::hex;
 use edits::Change;
 use rules::{RuleSet, Versions};
 
-pub(in crate::github) use incoming::Incoming;
+pub(super) use incoming::RunFiles;
+pub(in crate::github) use incoming::{Incoming, Review};
 pub(in crate::github) use rules::Kind;
 
 /// Where GitHub keeps workflow files.
@@ -407,20 +408,23 @@ type Files = BTreeMap<String, File>;
 
 /// Every rule that `files` break. `known` are the [`pins`] in use.
 fn violations(files: &Files, allow: &BTreeSet<Kind>, known: &BTreeSet<String>, diff: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    for (path, file) in files {
-        match RuleSet::of(path) {
-            Ok(rules) => {
-                let versions = Versions { path, before: &file.before, after: &file.after };
-                violations.extend(rules.check(&versions, allow, known).iter().map(ToString::to_string));
-            }
-            Err(why) => violations.push(format!("{path}: {why}")),
+    files.iter().flat_map(|(path, file)| rules_broken(path, file, allow, known)).chain(too_large(diff)).collect()
+}
+
+/// The same for one of them.
+fn rules_broken(path: &str, file: &File, allow: &BTreeSet<Kind>, known: &BTreeSet<String>) -> Vec<String> {
+    match RuleSet::of(path) {
+        Ok(rules) => {
+            let versions = Versions { path, before: &file.before, after: &file.after };
+            rules.check(&versions, allow, known).iter().map(ToString::to_string).collect()
         }
+        Err(why) => vec![format!("{path}: {why}")],
     }
-    if diff.len() > MAX_DIFF {
-        violations.push(format!("the change is too large to be reviewed (more than {MAX_DIFF} bytes)"));
-    }
-    violations
+}
+
+fn too_large(diff: &str) -> Option<String> {
+    let why = || format!("the change is too large to be reviewed (more than {MAX_DIFF} bytes)");
+    (diff.len() > MAX_DIFF).then(why)
 }
 
 fn diff_of(files: &Files) -> String {

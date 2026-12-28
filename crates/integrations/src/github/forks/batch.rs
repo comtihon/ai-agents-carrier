@@ -41,12 +41,13 @@ struct Fields {
     /// Works on the pull request of a fork.
     workflow_id: String,
     /// Looks at what upstream changed in files that Actions run, before it is
-    /// pushed. Without it every such change is for a person.
+    /// pushed. Without it every such change is left out.
     #[serde(default)]
     check_workflow_id: String,
     #[serde(default)]
     fallback_app: Option<String>,
-    /// What the agents have to know about the update; `{upstream.repo}`,
+    /// What the agents have to know about the update, before what carrier says
+    /// about files that are left out; `{upstream.repo}`,
     /// `{upstream.name}`, `{upstream.sha}`, `{upstream.last_common}`,
     /// `{fork.repo}` and `{fork.target}` are filled in.
     #[serde(default)]

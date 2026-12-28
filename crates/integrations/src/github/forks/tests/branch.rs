@@ -25,6 +25,7 @@ async fn conflicting(code: [&'static str; 3], fork: Option<&'static str>) -> Hub
     hub.compared("tip", "abc123", 1);
     hub.update(with(fork_update(), json!({"mergeable": false})));
     hub.api.on(&format!("PATCH {REPO}/git/refs/heads/{SYNC_PATH}"), 200, json!({}));
+    hub.merged_files(&[("a", "100644", "2")].into_iter().chain(ci(fork)).collect::<Vec<_>>());
     hub
 }
 

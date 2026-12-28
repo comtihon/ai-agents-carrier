@@ -26,17 +26,28 @@ pub(super) struct Conflict {
     pub reason: String,
 }
 
-/// What a file in conflict becomes.
+impl Conflict {
+    /// GitHub does not list all files, so nobody can compare them.
+    pub fn unlisted() -> Self {
+        let reason = "the repository has more files than GitHub lists in one answer".to_owned();
+        Self { path: String::new(), reason }
+    }
+}
+
+/// What a file becomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Resolution {
+    /// Only for a file in conflict.
     Content(String),
+    /// The same.
     Delete,
-    /// As it is on that side, also when it is not there.
+    /// As it is on that side, also when it is not there or only the other side
+    /// changed it.
     Ours,
     Theirs,
 }
 
-/// Content for files that are in conflict, by path.
+/// Decisions by path.
 pub(super) type Resolutions = BTreeMap<String, Resolution>;
 
 /// A merge without open questions.
@@ -77,6 +88,16 @@ pub(super) enum Merge {
     Conflicts(Vec<Conflict>),
 }
 
+impl Merge {
+    /// The error is what is in conflict.
+    pub fn into_result(self) -> Result<Merged, Vec<Conflict>> {
+        match self {
+            Self::Clean(merged) => Ok(merged),
+            Self::Conflicts(found) => Err(found),
+        }
+    }
+}
+
 enum File {
     Same(Option<Entry>),
     Text { mode: String, content: String },
@@ -97,8 +118,7 @@ pub(super) async fn merge(
         client.tree(repo, &commits.theirs)
     )?;
     let (Some((_, base)), Some((_, ours)), Some((base_tree, theirs))) = (base, ours, theirs) else {
-        let reason = "the repository has more files than GitHub lists in one answer".to_owned();
-        return Ok(Merge::Conflicts(vec![Conflict { path: String::new(), reason }]));
+        return Ok(Merge::Conflicts(vec![Conflict::unlisted()]));
     };
     let paths: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
     let mut merged = Merged { base_tree, changes: Vec::new(), combined: Vec::new() };
@@ -131,7 +151,9 @@ pub(super) async fn merge(
     }
     let both = |path| Conflict { path, reason: "it is a file on one side and a directory on the other".into() };
     conflicts.extend(files_that_are_directories(&present).into_iter().map(both));
-    let unknown = resolutions.keys().filter(|path| !both_changed(path, &base, &ours, &theirs));
+    let is_content = |resolution: &Resolution| matches!(resolution, Resolution::Content(_) | Resolution::Delete);
+    let given = resolutions.iter().filter(|(_, resolution)| is_content(resolution)).map(|(path, _)| path);
+    let unknown = given.filter(|path| !both_changed(path, &base, &ours, &theirs));
     conflicts.extend(unknown.map(|path| Conflict { path: path.clone(), reason: "it is not in conflict".into() }));
     Ok(if conflicts.is_empty() { Merge::Clean(merged) } else { Merge::Conflicts(conflicts) })
 }
@@ -166,16 +188,16 @@ async fn decide(
     [base, ours, theirs]: [Option<&Entry>; 3],
     resolution: Option<&Resolution>,
 ) -> ApiResult<Result<File, String>> {
+    match resolution {
+        Some(Resolution::Ours) => return Ok(Ok(File::Same(ours.cloned()))),
+        Some(Resolution::Theirs) => return Ok(Ok(File::Same(theirs.cloned()))),
+        _ => {}
+    }
     if ours == theirs || theirs == base {
         return Ok(Ok(File::Same(ours.cloned())));
     }
     if ours == base {
         return Ok(Ok(File::Same(theirs.cloned())));
-    }
-    match resolution {
-        Some(Resolution::Ours) => return Ok(Ok(File::Same(ours.cloned()))),
-        Some(Resolution::Theirs) => return Ok(Ok(File::Same(theirs.cloned()))),
-        _ => {}
     }
     let plain = [ours, theirs].into_iter().flatten().all(Entry::is_file);
     if !plain {

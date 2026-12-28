@@ -7,15 +7,15 @@ use carrier_core::{json, Error, Value};
 use reqwest::Method;
 
 use super::runs::{work_on, Earlier, MAX_RUNS, REMEMBER};
-use super::update::{Lagging, Look, State, Step, Task, Updater, Working};
+use super::update::{Lagging, Look, State, Task, Updater, Working};
 use super::BRANCH;
 use crate::github::api::{encoded, Installation, NewPull, Repo};
 use crate::github::apps::Needs;
 use crate::github::events::label_names;
 use crate::github::readiness::failing;
 use crate::github::router::head_key;
-use crate::github::sync::{disputed, Commits, News};
-use crate::shared::http::{ApiError, ApiResult};
+use crate::github::sync::Commits;
+use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
 const APPROVED: &str = "carrier-approved";
@@ -49,31 +49,8 @@ fn decided_key(work: &str) -> String {
     format!("fork-decided:{work}")
 }
 
-/// Title and text of the pull request.
-async fn describe(lagging: &Lagging) -> ApiResult<(String, String)> {
-    let Lagging { client, fork, tip, commits, .. } = lagging;
-    let mut body = format!(
-        "carrier brings {} up to date with `{}` of {}. It merges, resolves conflicts and validates on this branch; \
-         `{}` changes only when all of that is done.\n\nTo leave this update out, close the pull request.",
-        fork.target, tip.name, tip.repo, fork.target,
-    );
-    let kept: Vec<String> = disputed(client, &fork.repo, commits)
-        .await?
-        .iter()
-        .map(|path| format!("- `{}`", path.replace('`', "")))
-        .collect();
-    if !kept.is_empty() {
-        body += &format!(
-            "\n\nUpstream changed these workflow files, which this fork changed or deleted. They stay as they are \
-             here:\n\n{}",
-            kept.join("\n")
-        );
-    }
-    Ok((format!("Merge {} of {}", tip.name, tip.repo), body))
-}
-
 impl Updater<'_> {
-    pub async fn through_pull_request(&self, lagging: &Lagging) -> ApiResult<Step> {
+    pub async fn through_pull_request(&self, lagging: &Lagging) -> ApiResult<Look> {
         let Lagging { client, fork, tip, .. } = lagging;
         let repo = &fork.repo;
         let is_ours = |pr: &&Value| {
@@ -100,23 +77,23 @@ impl Updater<'_> {
         self.renew(lagging, &pr, &commits).await
     }
 
-    fn working(&self, lagging: &Lagging, pr: &Value, run_id: String) -> ApiResult<Step> {
+    fn working(&self, lagging: &Lagging, pr: &Value, run_id: String) -> ApiResult<Look> {
         let Lagging { fork, tip, .. } = lagging;
         let task = Task::Update { number: number_of(pr)?, target: fork.target.clone(), upstream: tip.sha.clone() };
         let repo = fork.repo.as_str().to_owned();
-        Ok(Step::Look(Look::Working(Working { run_id, repo, task, issue: None })))
+        Ok(Look::Working(Working { run_id, repo, task }))
     }
 
     /// The pull request has everything upstream has: work on it, unless that
     /// was done. `slot` is the claim of a run that was taken already.
-    async fn go_on(&self, lagging: &Lagging, pr: &Value, slot: Option<String>) -> ApiResult<Step> {
-        if !lagging.has_changes {
-            return self.approve(lagging, pr).await.map(Step::Look);
+    async fn go_on(&self, lagging: &Lagging, pr: &Value, slot: Option<String>) -> ApiResult<Look> {
+        if !lagging.has_changes && head_of(pr) == lagging.tip.sha {
+            return self.approve(lagging, pr).await;
         }
         let Lagging { client, fork, commits, .. } = lagging;
         let (repo, number, head) = (&fork.repo, number_of(pr)?, head_of(pr));
         let claims = &self.router.github.claims;
-        let done = |state, why: Option<&str>| Ok(Step::Look(lagging.done_on(pr, state, why.map(str::to_owned))));
+        let done = |state, why: Option<&str>| Ok(lagging.done_on(pr, state, why.map(str::to_owned)));
         let work = work_on(lagging, pr);
         if claims.is_held(&decided_key(&work)).await? {
             return if !claims.is_held(&approved_key(repo, number, &head)).await? {
@@ -146,7 +123,7 @@ impl Updater<'_> {
         let start = async {
             // It is about another commit, or another state of the target.
             self.take_approval_back(client, repo, pr).await?;
-            Ok::<_, ApiError>(self.start_update(lagging, pr, key).await?)
+            self.start_update(lagging, pr, key).await
         };
         let run_id = self.using_slot(&slot, start.await).await?;
         tracing::info!(repo = repo.as_str(), number, onto = commits.ours, run_id, "GitHub: working on a fork");
@@ -159,26 +136,26 @@ impl Updater<'_> {
 
     /// Bring the open pull request what is new upstream; `commits` are about
     /// its branch.
-    async fn renew(&self, lagging: &Lagging, pr: &Value, commits: &Commits) -> ApiResult<Step> {
+    async fn renew(&self, lagging: &Lagging, pr: &Value, commits: &Commits) -> ApiResult<Look> {
         let Lagging { client, fork, tip, .. } = lagging;
         let (repo, number, branch) = (&fork.repo, number_of(pr)?, text(&pr["head"]["ref"]));
-        let news = News::read(client, repo, commits).await?;
-        if let Some(step) = self.halted(lagging, &news, Some(pr)).await? {
-            return Ok(step);
-        }
+        let news = match self.news(lagging, commits).await? {
+            Ok(news) => news,
+            Err(look) => return Ok(look),
+        };
         let mut slot = None;
-        if lagging.has_changes {
+        if lagging.has_changes || !news.is_whole() {
             slot = self.take_slot(&pull_key(repo, number)).await?;
             if slot.is_none() {
-                return Ok(Step::Look(lagging.done_on(pr, State::NeedsPerson, Some(out_of_runs()))));
+                return Ok(lagging.done_on(pr, State::NeedsPerson, Some(out_of_runs())));
             }
         }
         let write = async {
             self.take_approval_back(client, repo, pr).await?;
             let message = format!("Merge {} of {} into {branch}", tip.name, tip.repo);
             let brought = news.bring((client, &self.writers()), repo, &branch, &message).await?;
-            if brought.is_ok() {
-                let (title, body) = describe(lagging).await?;
+            if let Ok(head) = &brought {
+                let (title, body) = self.describe(lagging, head).await?;
                 let change = json!({"title": title, "body": body});
                 self.opener(client, repo).await?.edit_pull(repo, number, change).await?;
             }
@@ -201,21 +178,21 @@ impl Updater<'_> {
 
     /// Open a pull request with everything upstream has, instead of `old` if
     /// upstream's changes conflict with what was merged there.
-    async fn open(&self, lagging: &Lagging, old: Option<&Value>) -> ApiResult<Step> {
+    async fn open(&self, lagging: &Lagging, old: Option<&Value>) -> ApiResult<Look> {
         let Lagging { client, fork, tip, commits, .. } = lagging;
         let repo = &fork.repo;
         let branch = format!("{BRANCH}{}", tip.sha.chars().take(12).collect::<String>());
         if let Some(closed) = client.unmerged_pull(repo, &branch).await? {
             let why = "somebody closed the pull request; the next change of upstream opens a new one";
-            return Ok(Step::Look(lagging.done_on(&closed, State::Declined, Some(why.to_owned()))));
+            return Ok(lagging.done_on(&closed, State::Declined, Some(why.to_owned())));
         }
-        let news = News::read(client, repo, commits).await?;
-        if let Some(step) = self.halted(lagging, &news, old).await? {
-            return Ok(step);
-        }
+        let news = match self.news(lagging, commits).await? {
+            Ok(news) => news,
+            Err(look) => return Ok(look),
+        };
         self.remove_merged(lagging, &branch).await?;
-        news.create((client, &self.writers()), repo, &branch).await?;
-        let (title, mut body) = describe(lagging).await?;
+        let head = news.create((client, &self.writers()), repo, &branch).await?;
+        let (title, mut body) = self.describe(lagging, &head).await?;
         if let Some(old) = old {
             body += &format!(
                 "\n\nThis replaces #{}: upstream has changes that conflict with what was merged there.",
@@ -259,17 +236,13 @@ impl Updater<'_> {
         Ok(())
     }
 
-    /// Nothing of the fork can be lost or broken, so nobody has to look at it:
-    /// approve exactly upstream's commit.
+    /// Nothing of the fork can be lost or broken by upstream's own commit, so
+    /// nobody has to look at it.
     async fn approve(&self, lagging: &Lagging, pr: &Value) -> ApiResult<Look> {
-        let Lagging { client, fork, tip, .. } = lagging;
+        let Lagging { client, fork, .. } = lagging;
         let (repo, number, head) = (&fork.repo, number_of(pr)?, head_of(pr));
         let claims = &self.router.github.claims;
         let person = |why: &str| Ok(lagging.done_on(pr, State::NeedsPerson, Some(why.to_owned())));
-        if head != tip.sha {
-            self.take_approval_back(client, repo, pr).await?;
-            return person("the branch has commits that upstream does not have; merge or close the pull request");
-        }
         let approved = approved_key(repo, number, &head);
         if !claims.is_held(&approved).await? {
             // The merge counts only a label that is newer than the commit.

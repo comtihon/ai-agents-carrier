@@ -10,6 +10,7 @@ use chrono::Utc;
 use super::update::{Lagging, Updater};
 use crate::github::events::{EventKind, GitHubEvent};
 use crate::github::router::{attempt_key, head_key};
+use crate::shared::http::ApiResult;
 use crate::shared::json::text;
 
 /// How often a run for the same work is tried when it breaks off.
@@ -120,13 +121,14 @@ impl Updater<'_> {
     }
 
     /// Start the workflow that merges, repairs and validates.
-    pub async fn start_update(&self, lagging: &Lagging, pr: &Value, key: String) -> Result<String> {
+    pub async fn start_update(&self, lagging: &Lagging, pr: &Value, key: String) -> ApiResult<String> {
         let mut event = GitHubEvent::new(EventKind::PullRequest, lagging.fork.repo.as_str());
         event.set_pull_request(pr);
         event.action = "synchronize".into();
-        let brief = carrier_expr::render(self.brief, &facts(lagging));
+        let mut brief = carrier_expr::render(self.brief, &facts(lagging));
+        brief += &self.note_for_agents(lagging, &text(&pr["head"]["sha"])).await?;
         let more = Object::from_iter([("brief".to_owned(), brief.into())]);
-        self.start(self.workflow_id, &event, lagging, more, key).await
+        Ok(self.start(self.workflow_id, &event, lagging, more, key).await?)
     }
 }
 

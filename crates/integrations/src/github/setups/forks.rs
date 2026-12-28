@@ -46,16 +46,6 @@ fn row(status: NeedStatus, detail: impl Into<String>) -> Need {
     need("forks", TITLE, status, detail)
 }
 
-/// New forks have issues switched off.
-fn without_issues(row: Need) -> Need {
-    let detail = format!(
-        "{} Switch issues on in the settings of the repository: carrier asks there when upstream changes files that \
-         GitHub Actions run.",
-        row.detail
-    );
-    Need { status: NeedStatus::User, detail, ..row }
-}
-
 impl GitHubSetups {
     /// Look at the forks `options` choose.
     pub(super) async fn forks(&self, options: &Object) -> Result<Forks> {
@@ -106,10 +96,9 @@ impl GitHubSetups {
             }
             let what =
                 format!("{} gets what is new in {}; it lacks {} commits now.", fork.target, fork.origin(), lag.behind);
-            let with_issues = |row: Need| if fork.has_issues { row } else { without_issues(row) };
             if fork.is_writable(&client).await? {
                 let detail = format!("{what} carrier moves the branch when the merge is validated.");
-                return Ok(of(None, true, with_issues(row(NeedStatus::Done, detail))));
+                return Ok(of(None, true, row(NeedStatus::Done, detail)));
             }
             let detail = format!(
                 "{what} carrier never writes to this branch: it opens a pull request, which a person merges, or the \
@@ -117,13 +106,13 @@ impl GitHubSetups {
             );
             let merged_into = Some(fork.target.clone());
             Ok::<_, Error>(if fork.allows_merge_commits {
-                of(merged_into, true, with_issues(row(NeedStatus::Done, detail)))
+                of(merged_into, true, row(NeedStatus::Done, detail))
             } else {
                 let detail = format!(
                     "{detail} Allow merge commits in the settings of the repository first: after a squash or rebase \
                      every update would conflict again."
                 );
-                of(merged_into, true, with_issues(row(NeedStatus::User, detail)))
+                of(merged_into, true, row(NeedStatus::User, detail))
             })
         };
         looked.await.unwrap_or_else(|error| of(None, false, row(NeedStatus::User, error.to_string())))

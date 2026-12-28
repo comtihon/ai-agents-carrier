@@ -8,14 +8,13 @@ use carrier_core::Error;
 const UNAPPROVE: &str = "DELETE /repos/acme/api/issues/7/labels/carrier%2Dapproved";
 const LABELS: &str = "POST /repos/acme/api/issues/7/labels";
 const COMMENTS: &str = "POST /repos/acme/api/issues/7/comments";
-const MERGES: &str = "POST /repos/acme/api/merges";
 const PULL: &str = "PATCH /repos/acme/api/pulls/7";
 
 impl Hub {
     /// A run approved the pull request, which contains the fork's branch.
     async fn approved() -> Self {
         let hub = Self::forked().await;
-        hub.api.on(UNAPPROVE, 200, json!([])).on(MERGES, 201, json!({})).on(COMMENTS, 201, json!({}));
+        hub.api.on(UNAPPROVE, 200, json!([])).on(COMMENTS, 201, json!({}));
         let scratch = waiting(look(&hub, json!({}), None).await);
         hub.ended(RunStatus::Completed);
         hub.compared("tip", "abc123", 0);
@@ -29,6 +28,7 @@ impl Hub {
         let mut pr = labelled(labels);
         pr["head"]["sha"] = json!(sha);
         self.update(pr);
+        self.files(sha, &[("a", "100644", "5")]);
         self.checks(sha, json!([]));
         self.compared("abc123", sha, 0);
         self.compared("tip", sha, 0);
@@ -80,7 +80,7 @@ async fn an_approval_is_gone_before_anything_joins_it() {
     waiting(look(&hub, json!({}), None).await);
     let writes = hub.writes().await;
     let at = |call: &str| writes.iter().position(|write| write == call);
-    assert!(at(UNAPPROVE).is_some() && at(UNAPPROVE) < at(MERGES), "{writes:?}");
+    assert!(at(UNAPPROVE).is_some() && at(UNAPPROVE) < at(SYNCED), "{writes:?}");
 
     // Nothing is written that no run would validate.
     let hub = Hub::approved().await;
@@ -115,11 +115,13 @@ async fn a_start_that_fails_uses_nothing_up() {
 async fn a_conflict_with_the_open_pull_request_starts_a_new_one() {
     let hub = Hub::approved().await;
     hub.upstream("def456", "4");
+    // The fork went into the branch, and has something else at the same place.
+    hub.compared("def456", "abc123", 1);
     let second = |labels: Value| {
         let head = json!({"ref": "carrier/upstream-sync-def456", "sha": "def456", "repo": {"full_name": "acme/api"}});
         with(fork_update(), json!({"number": 8, "head": head, "labels": labels}))
     };
-    hub.api.on(MERGES, 409, json!({"message": "Merge conflict"})).on(OPEN, 201, second(json!([])));
+    hub.api.on(OPEN, 201, second(json!([])));
     waiting(look(&hub, json!({}), None).await);
     let opened = hub.api.bodies(OPEN).await;
     assert_eq!(opened[1]["head"], "carrier/upstream-sync-def456");
@@ -149,9 +151,10 @@ async fn only_upstreams_own_commit_is_approved_without_a_look() {
     // Somebody pushed something that contains upstream's commit.
     hub.api.on(UNAPPROVE, 200, json!([]));
     hub.pushed("pushed", &["carrier-approved"]);
-    assert_eq!(pass(&hub, only()).await, json!([["acme/api", "needs_person"]]));
-    assert_eq!((hub.api.calls(LABELS).await.len(), hub.api.calls(UNAPPROVE).await.len()), (1, 1));
     assert!(hub.started().is_empty());
+    waiting(look(&hub, only(), None).await);
+    assert_eq!((hub.api.calls(LABELS).await.len(), hub.api.calls(UNAPPROVE).await.len()), (1, 1));
+    assert_eq!(hub.started().len(), 1);
 }
 
 #[tokio::test]

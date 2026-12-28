@@ -11,10 +11,17 @@ use crate::testing::{build, context, done, fatal};
 
 mod branch;
 mod gate;
+mod left_out;
 mod pulls;
+mod repository;
+
+use repository::Forked;
 
 const TARGET: &str = "PATCH /repos/acme/api/git/refs/heads/staging";
 const OPEN: &str = "POST /repos/acme/api/pulls";
+const COMMITS: &str = "POST /repos/acme/api/git/commits";
+/// The branch of the update moves.
+const SYNCED: &str = "PATCH /repos/acme/api/git/refs/heads/carrier/upstream%2Dsync%2Dabc123";
 const REFS: &str = "POST /repos/acme/api/git/refs";
 
 fn try_node(hub: &Hub, changes: Value) -> carrier_core::Result<Arc<dyn Node>> {
@@ -63,17 +70,13 @@ impl Hub {
         self.starter.runs.0.lock().unwrap().iter_mut().for_each(|run| run.status = status);
     }
 
-    /// Upstream's `main` is at `sha` with this in the file `a`.
+    /// Upstream's `main` is at `sha`, one commit after `abc123`, with this in the
+    /// file `a`. Nobody has anything of it yet.
     fn upstream(&self, sha: &str, content: &str) {
         self.files(sha, &[("a", "100644", content)]);
-        self.main(sha);
-    }
-
-    /// Upstream's `main` is at `sha`, of which nobody has anything yet.
-    fn main(&self, sha: &str) {
         self.api.on("GET /repos/upstream/api/git/ref/heads/main", 200, json!({"object": {"sha": sha}}));
         self.compared(sha, "tip", 4);
-        self.compared(sha, "abc123", 1);
+        self.compared_since("abc123", sha, "abc123", 1);
         self.compared(sha, sha, 0);
     }
 
@@ -130,15 +133,11 @@ async fn what_was_decided_costs_nothing_until_something_changes() {
     assert_eq!((hub.started().len(), hub.writes().await.len()), (1, writes));
 
     // Upstream goes on: the same pull request gets it, and a new run.
-    hub.api.on(&format!("POST {REPO}/merges"), 201, json!({"sha": "m"})).on(
-        &format!("DELETE {REPO}/issues/7/labels/carrier%2Dneeds%2Dhuman"),
-        200,
-        json!([]),
-    );
+    hub.api.on(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dneeds%2Dhuman"), 200, json!([]));
     hub.upstream("def456", "4");
     waiting(look(&hub, json!({}), None).await);
-    let merge = &hub.api.bodies(&format!("POST {REPO}/merges")).await[0];
-    assert_eq!((&merge["base"], &merge["head"]), (&json!("carrier/upstream-sync-abc123"), &json!("def456")));
+    assert_eq!(hub.api.bodies(COMMITS).await[0]["parents"], json!(["abc123", "def456"]));
+    assert_eq!(hub.api.bodies(SYNCED).await, [json!({"sha": "merged", "force": false})]);
     assert_eq!((hub.started().len(), hub.api.bodies(OPEN).await.len()), (2, 1));
 }
 
@@ -224,16 +223,17 @@ async fn forks_are_found_or_listed() {
 
     // Listed: nothing can be lost, so no agent has to look.
     let only = json!({"mode": "only", "repositories": ["acme/api"]});
-    hub.api.on(&format!("POST {REPO}/merges"), 201, json!({}));
+    hub.files("tip", &[("a", "100644", "1\n")]);
+    hub.without_changes();
     assert_eq!(pass(&hub, only.clone()).await, json!([["acme/api", "updated"]]));
-    assert_eq!(hub.api.bodies(&format!("POST {REPO}/merges")).await[0]["base"], "staging");
+    assert_eq!(hub.api.bodies(COMMITS).await[0]["parents"], json!(["tip", "abc123"]));
     hub.api.on(
         &format!("GET {REPO}/compare/abc123...tip"),
         200,
         json!({"behind_by": 3, "merge_base_commit": {"sha": "tip"}}),
     );
     pass(&hub, only.clone()).await;
-    assert_eq!(hub.api.bodies(TARGET).await, [json!({"sha": "abc123", "force": false})]);
+    assert_eq!(hub.api.bodies(TARGET).await[1], json!({"sha": "abc123", "force": false}));
 
     // Carrier does not write to a protected branch.
     hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": true})).on(
@@ -243,7 +243,7 @@ async fn forks_are_found_or_listed() {
     );
     assert_eq!(pass(&hub, only).await, json!([["acme/api", "ready"]]));
     let labels = hub.api.bodies(&format!("POST {REPO}/issues/7/labels")).await;
-    assert_eq!((labels, hub.api.bodies(TARGET).await.len()), (vec![json!({"labels": ["carrier-approved"]})], 1));
+    assert_eq!((labels, hub.api.bodies(TARGET).await.len()), (vec![json!({"labels": ["carrier-approved"]})], 2));
     assert!(hub.started().is_empty());
 }
 
