@@ -532,26 +532,21 @@ since the last common commit:
 1. **Nothing changed there**: the update goes on. This costs no tokens.
 2. **Fixed rules**, the same as for [changes agents may not
    push](github.md#changes-agents-may-not-push): only new versions of actions, tools and
-   images that are used already. A new file, another command or another permission is
-   for a person.
+   images that are used already. A new file, another command or another permission does not
+   pass, and neither does a new version of an action that is pinned to a commit.
 3. What the rules allow, a **reviewer** looks at that can only read (workflow
    `github-check-fork-update`). It gets the change as data. A pass counts for exactly
    this change.
-4. Everything else is for **you**. Nothing is pushed. One issue in the fork, with the label
-   `carrier-fork-update`, has the commit, the files, the reason and the command that shows
-   the change. It is updated when upstream goes on; there is not a new one every night.
+4. What does not pass is **left out**, and the update goes on without it. The file stays
+   as the fork has it. The pull request lists each such file with the reason and a link to
+   upstream's version. Nobody is asked, and nothing has to be done.
 
-To let the commit through, somebody who may write to the repository comments on the issue
-`carrier allow <commit>`, with all 40 characters; the issue has the line to copy. It
-counts for this commit only: what upstream pushes later is looked at again. To leave the
-change out, close the issue. carrier pushes the commit it looked at, also when upstream's
-branch has moved meanwhile. An update that was let through earlier goes on while a newer
-one waits.
-
-An active upstream changes its workflows often, so expect to be asked. **Workflow files the
-fork deleted or changed stay as they are in the fork**, are not looked at again, and are
-listed in the pull request when upstream changed them too. Deleting the workflows of
-upstream that you do not use is the simplest way to be asked less.
+**A file that was left out stays out** in later updates, as does one the fork changed or
+deleted itself. When upstream deletes such a file while others are left out, it stays as
+well, because they may need it. To take a file over, commit upstream's version to the
+branch that is kept up to date: its next change is then checked like any other. The agents
+are told what was left out and that it is on purpose. If a check fails because code of
+upstream needs a newer workflow, they propose the edit, and the usual rules decide.
 
 | Option | Default | |
 |---|---|---|
@@ -569,10 +564,8 @@ upstream that you do not use is the simplest way to be asked less.
 - GitHub switches Actions off in a new fork, and scheduled workflows even where Actions
   are on: enable both under *Actions*. Without them there are no checks, only the
   reviewer runs tests, and nothing merges by itself.
-- New forks have issues off. Switch them on (*Settings → General → Features*): carrier asks
-  there about files Actions run. Else such an update fails and says so.
 - Upstream often changes files in `.github/workflows`. Without the
-  [App `workflows`](#1-the-apps) such an update fails, and says so.
+  [App `workflows`](#1-the-apps) an update that brings one of them fails, and says so.
 - **What the check does not cover:** your workflows build and test upstream's ordinary code
   (scripts, tests, dependencies) on carrier's branch, before anybody reviewed it. Whatever
   secrets those jobs have, that code can read, as after *Sync fork* on GitHub. So follow only

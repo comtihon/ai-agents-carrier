@@ -24,10 +24,10 @@
 #   First of all it looks at files that GitHub Actions run, because those run
 #   with the fork's secrets as soon as they are pushed. What upstream changed in
 #   workflows and local actions has to pass fixed rules and a reviewer that can
-#   only read (`check-fork-update`). If it does not, nothing is pushed, and one
-#   issue in the fork says what to look at and how to let exactly that commit
-#   through. A workflow file the fork changed or deleted stays as it is there;
-#   the pull request lists those upstream changed as well.
+#   only read (`check-fork-update`). A file that does not pass is left out: it
+#   stays as the fork has it, also in later updates, and the rest goes on.
+#   So does a file the fork changed or deleted itself. The pull request lists
+#   what upstream changed there and why it is left out. Nobody is asked.
 #
 # What can be changed: `schedule` and `timezone`, and in the step `forks`
 #   mode          auto: forks with changes of their own on which the App is

@@ -10,15 +10,15 @@
 #   against fixed rules before it pushes anything: new versions of the actions,
 #   tools and images that are used already, and nothing else. What the rules
 #   allow comes here: a reviewer (`workflow-guard`, if you have an agent for it)
-#   that can only read has to agree. Everything else is for a person, whom
-#   `update-forks` asks in an issue of the fork.
+#   that can only read has to agree. Everything else is left out of the update:
+#   the fork keeps its version, and the pull request lists the file.
 #
 #   It starts only when upstream changed such a file, and once for each change.
 #   It writes nothing. `update-forks` goes on when the step `passed` was
 #   reached; do not rename it or the step `guard`.
 #
-# `limits.token_budget` ends the work after that many tokens; then a person
-# decides.
+# `limits.token_budget` ends the work after that many tokens; then the files
+# are left out.
 id: check-fork-update
 default_key: check-fork-update
 pack_version: "1"

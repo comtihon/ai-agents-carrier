@@ -747,12 +747,12 @@ rendered with `fork` (`repo`, `target`) and `upstream` (`repo`, `name`, `sha`,
 `last_common`), and `upstream` itself, by which the workflow recognises such a run. The
 step waits for the runs, at most `wait_seconds` (default and most 72000) and looks every
 `poll_seconds` (60). `result.forks` has for each fork `repo`, `state` (`up_to_date`,
-`updated`, `ready`, `needs_person`, `declined`, `skipped`, `failed`), `reason`, `pull_request`,
-`issue` and `run_id`. Before it writes anything it looks at files Actions run
+`updated`, `ready`, `needs_person`, `declined`, `skipped`, `failed`), `reason`, `pull_request`
+and `run_id`. Before it writes anything it looks at files Actions run
 ([how](github-setup.md#forks-workflow-files)): `check_workflow_id` gets them as `change`
-(`files`, `diff`) in the event and passes them by reaching its step `passed`; without one,
-every such change is for a person. Then `state` is `needs_person` and `issue` the URL of the
-issue that asks. When GitHub's rate limit is used up, no further fork is started until it
+(`files`, `diff`) in the event and passes them by reaching its step `passed`. What does not
+pass is left out of the update and listed in the pull request; without `check_workflow_id`
+that is every such change. When GitHub's rate limit is used up, no further fork is started until it
 resets. One fork that fails does not stop the others; the step fails when all are
 done. Routing rules leave these pull requests alone.
 
