@@ -10,16 +10,18 @@ use carrier_core::{json, Error, Value};
 use chrono::Utc;
 use serde::Serialize;
 
-use super::health::{Case, Patient};
-use super::notes::{fix_key, key, Fix, Name, Wait};
+use super::health::{Case, Patient, Standing};
+use super::notes::{fix_key, key, End, Fix, How, Name, Wait, KEEP};
 use super::BRANCH;
 use crate::github::api::{Installation, NewPull, Repo};
 use crate::github::apps::Needs;
+use crate::github::sync::{Commits, Writers};
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::{cut, text};
 
-/// Long enough to open a pull request.
-const LOCK: Duration = Duration::from_secs(120);
+/// Long enough to open a pull request. Whoever holds it may change the note
+/// about the repair.
+pub(super) const LOCK: Duration = Duration::from_secs(120);
 /// Repairs opened for one base branch in a week, whatever becomes of them.
 const PER_WEEK: u32 = 3;
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -29,11 +31,13 @@ const MAX_DIAGNOSIS: usize = 4000;
 pub(in crate::github) struct Blocked<'a> {
     pub patient: Patient<'a>,
     pub installation: &'a str,
-    pub run_id: &'a str,
     /// The rule that started the run; empty when somebody did by hand.
     pub rule: String,
     /// What an agent found out; empty when the checks alone tell.
     pub diagnosis: String,
+    /// Creates the branch when the main App may not, because of workflow files
+    /// the base branch has already.
+    pub fallback_app: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -41,6 +45,8 @@ pub(in crate::github) struct Blocked<'a> {
 enum Status {
     /// For the pull request `url`.
     Waiting,
+    /// The pull request needs what is new on its base branch first.
+    Outdated,
     /// Carrier opens none; `reason` says why.
     Person,
 }
@@ -51,6 +57,17 @@ pub(in crate::github) enum Answer {
     Done(Value),
     /// Another run opens the repair right now.
     Busy,
+}
+
+enum Found {
+    Repair(Box<Fix>),
+    /// It was merged a moment ago.
+    Merged(u64),
+}
+
+/// Held by whoever works on the repair of `base`.
+pub(super) fn lock_key(repo: &Repo, base: &str) -> String {
+    key("base-lock", repo, base)
 }
 
 /// Why no repair is opened.
@@ -98,18 +115,26 @@ impl Blocked<'_> {
         if checks.is_empty() {
             return Ok(person("no check of the pull request is red"));
         }
-        if case.is_base_green() {
-            return Ok(person(&format!("{} passes the same checks", case.base)));
+        match self.patient.standing(&case).await? {
+            Standing::Outdated => {
+                return Ok(outdated(&format!(
+                    "the pull request lacks commits of {}, which may be all it needs",
+                    case.base
+                )));
+            }
+            Standing::Passes => return Ok(person(&format!("{} passes the same checks", case.base))),
+            Standing::Broken | Standing::Unsure => {}
         }
         let claims = &self.patient.github.claims;
-        let lock = key("base-lock", self.patient.repo, &case.base);
+        let lock = lock_key(self.patient.repo, &case.base);
         if !claims.claim(&lock, LOCK).await? {
             return Ok(Answer::Busy);
         }
         let found = self.find_or_open(&case, &checks).await;
         claims.release(&lock).await?;
         let (fix, why) = match found {
-            Ok(fix) => (Some(fix), String::new()),
+            Ok(Found::Repair(fix)) => (Some(fix), String::new()),
+            Ok(Found::Merged(number)) => return Ok(outdated(&format!("#{number} just repaired {}", case.base))),
             Err(Failure::Refused(why)) => (None, why),
             Err(Failure::Error(error)) => return Err(error),
         };
@@ -119,10 +144,13 @@ impl Blocked<'_> {
             base: case.base,
             installation: self.installation.to_owned(),
             head: case.head,
-            run_id: self.run_id.to_owned(),
+            run_id: self.patient.run_id.to_owned(),
             rule: self.rule.clone(),
             checks,
             since: Utc::now(),
+            tip: case.tip.sha,
+            moved: None,
+            kept: Utc::now(),
             asked: fix.is_none(),
         };
         self.patient.notes().save_wait(&wait).await?;
@@ -134,9 +162,9 @@ impl Blocked<'_> {
         })
     }
 
-    async fn find_or_open(&self, case: &Case, checks: &[Name]) -> Result<Fix, Failure> {
+    async fn find_or_open(&self, case: &Case, checks: &[Name]) -> Result<Found, Failure> {
         let (repo, notes) = (self.patient.repo, self.patient.notes());
-        let known: Option<Fix> = notes.read(&fix_key(repo.as_str(), &case.base)).await?;
+        let mut known: Option<Fix> = notes.read(&fix_key(repo.as_str(), &case.base)).await?;
         let open = self.patient.client.open_pulls(repo).await?;
         let bot = format!("{}[bot]", self.patient.own_slug);
         let ours = |pr: &&Value| {
@@ -151,7 +179,7 @@ impl Blocked<'_> {
             number: pr["number"].as_u64().unwrap_or_default(),
             url: text(&pr["html_url"]),
             installation: self.installation.to_owned(),
-            run_id: self.run_id.to_owned(),
+            run_id: self.patient.run_id.to_owned(),
             rule: self.rule.clone(),
             checks: checks.to_vec(),
             diagnosis: quoted(&self.diagnosis),
@@ -159,25 +187,61 @@ impl Blocked<'_> {
             opened: Utc::now(),
             attempts: 0,
             last_run: None,
-            merged: None,
+            end: None,
+            helped_before: None,
         };
-        let found = open.iter().find(ours);
-        if let (Some(pr), Some(known)) = (found, &known) {
-            if pr["number"].as_u64() == Some(known.number) {
-                return Ok(known.clone());
+        if let Some(known) = known.as_mut().filter(|known| known.end.is_none()) {
+            let is_it = |pr: &&Value| pr["number"].as_u64() == Some(known.number);
+            // One that is not listed ended, and `github.reconcile` did not get to it yet.
+            known.end = match open.iter().find(is_it) {
+                Some(_) => None,
+                None => End::of(&self.patient.client.pull(repo, known.number).await?),
+            };
+            match known.end {
+                None => self.join(known, checks),
+                Some(End { how: How::Merged, .. }) if case.repair.is_some() => {
+                    notes.save_fix(known).await?;
+                    return Ok(Found::Merged(known.number));
+                }
+                Some(_) => {}
+            }
+            notes.save_fix(known).await?;
+            if known.end.is_none() {
+                return Ok(Found::Repair(Box::new(known.clone())));
             }
         }
+        let found = open.iter().find(ours);
         let fix = match found {
             // Carrier stopped between opening it and writing that down.
-            Some(pr) => fix(pr, String::new()),
+            Some(pr) => {
+                if text(&pr["head"]["ref"]).starts_with(&branch_at(&case.tip.sha)) {
+                    self.opened_at(&case.tip.sha).await?;
+                }
+                fix(pr, String::new())
+            }
             None => {
                 self.check_branch(case, &open).await?;
                 let (pr, start) = self.open(case, checks).await?;
                 fix(&pr, start)
             }
         };
+        let fix = Fix { helped_before: known.and_then(|known| known.helped()), ..fix };
         notes.save_fix(&fix).await?;
-        Ok(fix)
+        Ok(Found::Repair(Box::new(fix)))
+    }
+
+    /// The open repair is for this pull request, too.
+    fn join(&self, fix: &mut Fix, checks: &[Name]) {
+        let more: Vec<Name> = checks.iter().filter(|name| !fix.checks.contains(name)).cloned().collect();
+        fix.checks.extend(more);
+        if fix.diagnosis.is_empty() {
+            fix.diagnosis = quoted(&self.diagnosis);
+        }
+    }
+
+    /// Never open another repair of this commit.
+    async fn opened_at(&self, tip: &str) -> Result<(), Error> {
+        self.patient.github.claims.note(&once_key(self.patient.repo, tip), "opened", KEEP).await
     }
 
     /// Refuse the branch of somebody's unfinished work: its own pull request is
@@ -201,8 +265,9 @@ impl Blocked<'_> {
     /// Open the pull request; it, and its first commit.
     async fn open(&self, case: &Case, checks: &[Name]) -> Result<(Value, String), Failure> {
         let (repo, claims) = (self.patient.repo, &self.patient.github.claims);
-        let once = key("base-fix", repo, &case.tip);
-        if !claims.claim(&once, super::notes::KEEP).await? {
+        let once = once_key(repo, &case.tip.sha);
+        // Not for longer before there is one: carrier may stop in between.
+        if !claims.claim(&once, LOCK).await? {
             let why = format!("carrier already opened a pull request that repairs {} at this commit", case.base);
             return Err(Failure::Refused(why));
         }
@@ -218,10 +283,13 @@ impl Blocked<'_> {
             Some(_) => self.create(case, checks).await,
             None => Err(Failure::Refused(format!("carrier repaired {} {PER_WEEK} times within a week", case.base))),
         };
-        if opened.is_err() {
+        match &opened {
+            Ok(_) => self.opened_at(&case.tip.sha).await?,
             // Nothing was opened, so it does not count.
-            for name in slot.iter().chain([&once]) {
-                claims.release(name).await?;
+            Err(_) => {
+                for name in slot.iter().chain([&once]) {
+                    claims.release(name).await?;
+                }
             }
         }
         opened
@@ -234,13 +302,21 @@ impl Blocked<'_> {
 
     async fn create(&self, case: &Case, checks: &[Name]) -> Result<(Value, String), Failure> {
         let repo: &Repo = self.patient.repo;
-        let files = self.writer(&Needs::FILES).await?;
+        let files = self.writer(&Needs::COMMIT).await?;
         let pulls = self.writer(&Needs::REVIEW).await?;
-        let tree = files.tree_id(repo, &case.tip).await?;
+        let tree = files.tree_id(repo, &case.tip.sha).await?;
         let message = format!("Start the repair of {}\n\nWithout changes: they follow.", case.base);
-        let commit = files.create_commit(repo, &message, &tree, &[&case.tip]).await?;
-        let branch = format!("{BRANCH}{}-{}", case.tip.get(..8).unwrap_or(&case.tip), Utc::now().timestamp());
-        files.create_branch(repo, &branch, &commit).await?;
+        let branch = format!("{}-{}", branch_at(&case.tip.sha), Utc::now().timestamp());
+        let commit = {
+            let (message, tree, tip, branch) = (&message, &tree, &case.tip.sha, &branch);
+            let write = |writer: Installation| async move {
+                let commit = writer.create_commit(repo, message, tree, &[tip]).await?;
+                writer.create_branch(repo, branch, &commit).await?;
+                Ok(commit)
+            };
+            let writers = Writers { github: self.patient.github, app: None, fallback: self.fallback_app };
+            writers.write(&files, repo, &self.compared(case).await?, write).await?
+        };
         let pull = NewPull {
             title: format!("Fix the failing checks of {}", case.base),
             head: branch,
@@ -251,6 +327,18 @@ impl Blocked<'_> {
         let pr = pulls.create_pull(repo, &pull).await?;
         tracing::info!(repo = repo.as_str(), base = case.base, number = %pr["number"], "GitHub: opened a base repair");
         Ok((pr, commit))
+    }
+
+    /// What decides whether the branch needs the permission Workflows: files
+    /// that differ from those of the default branch.
+    async fn compared(&self, case: &Case) -> ApiResult<Commits> {
+        let default = text(&case.pr["base"]["repo"]["default_branch"]);
+        let default = if self.fallback_app.is_none() || default.is_empty() || default == case.base {
+            case.tip.sha.clone()
+        } else {
+            self.patient.client.branch_sha(self.patient.repo, &default).await?
+        };
+        Ok(Commits { base: default.clone(), ours: default, theirs: case.tip.sha.clone() })
     }
 
     fn body(&self, case: &Case, checks: &[Name]) -> String {
@@ -267,13 +355,31 @@ impl Blocked<'_> {
              the merge workflow of this repository has `BASE_FIXES` set. The pull requests that wait for it, such as \
              #{number}, continue by themselves afterwards. Close this one if you fix `{base}` in another way.",
             base = case.base,
-            tip = case.tip,
+            tip = case.tip.sha,
             names = names.join("\n"),
             number = self.patient.number,
         )
     }
 }
 
+/// Held for a commit of a base branch that got its repair.
+fn once_key(repo: &Repo, tip: &str) -> String {
+    key("base-fix", repo, tip)
+}
+
+/// What the branch of a repair of this commit begins with.
+fn branch_at(tip: &str) -> String {
+    format!("{BRANCH}{}", tip.get(..8).unwrap_or(tip))
+}
+
+fn without_repair(status: Status, reason: &str) -> Answer {
+    Answer::Done(json!({"status": status, "number": null, "url": null, "reason": reason}))
+}
+
+fn outdated(reason: &str) -> Answer {
+    without_repair(Status::Outdated, reason)
+}
+
 fn person(reason: &str) -> Answer {
-    Answer::Done(json!({"status": Status::Person, "number": null, "url": null, "reason": reason}))
+    without_repair(Status::Person, reason)
 }

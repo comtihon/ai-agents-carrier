@@ -60,7 +60,7 @@ impl Options {
             Ok(Some(name.to_owned()))
         };
         let app = name("app", &config.app, operation.takes_app())?;
-        let brings = matches!(operation, Operation::SyncBranch | Operation::ForwardBase);
+        let brings = matches!(operation, Operation::SyncBranch | Operation::ForwardBase | Operation::FixBase);
         let fallback_app = name("fallback_app", &config.fallback_app, brings)?;
         if operation == Operation::ForwardBase && config.expected_head_sha.is_none() {
             return invalid("forward_base needs expected_head_sha: the commit that was validated".into());

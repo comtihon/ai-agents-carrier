@@ -607,7 +607,7 @@ GitHub lets an App write only with **Workflows: write**. Two ways:
 |---|---|---|
 | Setup | give the main App **Workflows: write** and accept the new permission on the installation | add a second App named `workflows` |
 | Who holds the permission | the App whose tokens agents get; carrier leaves the permission out of them | an App no agent ever gets a token of |
-| In `fix-pull-requests.yaml` | delete the four lines with `app: workflows` / `fallback_app: workflows`, and write `github_fallback_app: main` | nothing to change |
+| In `fix-pull-requests.yaml` | delete the five settings `app: workflows` / `fallback_app: workflows`, and write `github_fallback_app: main` | nothing to change |
 
 For B: in **Administration → GitHub → Additional Apps** add `workflows` with
 *Create on GitHub* and the permissions **Contents: write** and **Workflows:

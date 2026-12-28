@@ -5,9 +5,13 @@ use carrier_graph::{NodeError, NodeOutcome};
 use chrono::{Duration, Utc};
 
 use super::*;
+
 use crate::github::fixture::{check, installation, pull, running, with, Hub, REPO};
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, object};
+
+mod known;
+mod waiting;
 
 const RULE: &str = "carrier: dependency updates";
 const RERUN: &str = "POST /repos/acme/api/actions/runs/50/rerun";
@@ -21,13 +25,18 @@ fn job(id: u64, name: &str, conclusion: &str, minutes_ago: i64) -> Value {
     with(check(name, conclusion), json!({"id": id, "completed_at": at}))
 }
 
+/// What run 50 runs: nothing but checks.
+const CI: &str = "name: CI\non: [push, pull_request]\njobs:\n  lint:\n    steps:\n      - run: make lint\n";
+const CI_PATH: &str = ".github/workflows/ci.yml";
+
 const DAYS: i64 = 3 * 24 * 60;
 
 /// Pull request `number` for `staging`.
 fn blocked(number: u64, sha: &str, labels: &[&str]) -> Value {
     let labels: Vec<Value> = labels.iter().map(|name| json!({"name": name})).collect();
     let head = json!({"ref": format!("dependabot/{number}"), "sha": sha, "repo": {"full_name": "acme/api"}});
-    with(pull(), json!({"number": number, "head": head, "labels": labels}))
+    let base = json!({"ref": "staging", "repo": {"full_name": "acme/api", "default_branch": "main"}});
+    with(pull(), json!({"number": number, "head": head, "base": base, "labels": labels}))
 }
 
 fn repair(changes: Value) -> Value {
@@ -41,21 +50,32 @@ fn repair(changes: Value) -> Value {
 /// Pull requests 7 and 8 fail `lint`, which `staging` passed days ago. The job
 /// there belongs to run 50, that of pull request 7 to run 70.
 async fn stale() -> Hub {
-    let hub = Hub::start().await;
-    hub.diverged(&[], &[], &[]);
+    stale_on(Hub::start().await).await
+}
+
+async fn stale_on(hub: Hub) -> Hub {
+    let ci = [(CI_PATH, "100644", CI)];
+    hub.diverged(&[], &[], &ci);
+    hub.files("main", &ci);
+    for head in ["abc123", "def456"] {
+        hub.compared("tip", head, 0);
+    }
     hub.pulls(&[blocked(7, "abc123", &[]), blocked(8, "def456", &[])]);
     hub.checks("abc123", json!([job(7, "lint", "failure", 1), job(8, "test", "success", 1)]));
     hub.checks("def456", json!([job(9, "lint", "failure", 1)]));
     hub.checks("tip", json!([job(5, "lint", "success", DAYS)]));
     let jobs = json!({"jobs": [{"name": "lint", "conclusion": "success"}, {"name": "never", "conclusion": "skipped"}]});
     hub.api
+        .on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "main"}}))
         .on(&format!("GET {REPO}/actions/jobs/5"), 200, json!({"run_id": 50}))
+        .on(&format!("GET {REPO}/actions/runs/50"), 200, json!({"path": CI_PATH, "name": "CI"}))
         .on(&format!("GET {REPO}/actions/jobs/7"), 200, json!({"run_id": 70}))
         .on(&format!("GET {REPO}/actions/runs/50/jobs"), 200, jobs)
         .on(RERUN, 201, json!({}))
         .on(RETRY, 201, json!({}))
         .on(&format!("POST {REPO}/git/refs"), 201, json!({}))
         .on(OPEN, 201, repair(json!({})))
+        .on(&format!("GET {REPO}/pulls/9"), 200, repair(json!({})))
         .on(CLOSE, 200, json!({}));
     for number in [7, 8, 9] {
         hub.api
@@ -156,21 +176,6 @@ async fn without_the_permission_the_old_result_has_to_do() {
 }
 
 #[tokio::test]
-async fn a_workflow_that_may_deploy_is_not_run_again() {
-    let hub = stale().await;
-    let jobs =
-        json!({"jobs": [{"name": "lint", "conclusion": "success"}, {"name": "deploy", "conclusion": "success"}]});
-    hub.api.on(&format!("GET {REPO}/actions/runs/50/jobs"), 200, jobs);
-    let answer = result(look(&hub, 7).await);
-    assert_eq!(answer["status"], "unknown");
-    assert!(answer["reason"].as_str().unwrap().contains("runs deploy on staging"), "{answer}");
-    // It is there in the pull request, but does nothing.
-    hub.checks("abc123", json!([job(7, "lint", "failure", 1), job(8, "deploy", "skipped", 1)]));
-    assert_eq!(status(&hub, 7).await, "unknown");
-    assert!(hub.writes().await.is_empty());
-}
-
-#[tokio::test]
 async fn a_check_that_failed_by_chance_is_run_again_once() {
     let hub = stale().await;
     hub.checks("tip", json!([job(5, "lint", "failure", DAYS)]));
@@ -199,7 +204,11 @@ async fn the_wait_for_the_base_branch_ends() {
 
 /// `staging` is broken, as everybody knows by now.
 async fn broken() -> Hub {
-    let hub = stale().await;
+    broken_on(Hub::start().await).await
+}
+
+async fn broken_on(hub: Hub) -> Hub {
+    let hub = stale_on(hub).await;
     hub.checks("tip", json!([job(6, "lint", "failure", 1)]));
     hub.policy(json!({"rules": [rule()]})).await;
     for number in [7, 8] {
@@ -220,6 +229,13 @@ fn rule() -> Value {
 
 async fn fix(hub: &Hub, number: u64, diagnosis: &str) -> Value {
     result(step(hub, number, json!({"operation": "fix_base", "diagnosis": diagnosis})).await)
+}
+
+/// `staging` is at `sha` now, which `heads` lack.
+fn moves(hub: &Hub, sha: &str, checks: Value, heads: &[&str]) {
+    hub.api.on(&format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": sha}}));
+    hub.checks(sha, checks);
+    heads.iter().for_each(|head| hub.compared(sha, head, 1));
 }
 
 /// What GitHub lists after the repair was opened.
@@ -277,6 +293,7 @@ async fn a_repair_is_not_opened_where_it_makes_no_sense() {
     };
     let hub = broken().await;
     hub.checks("tip", json!([job(6, "lint", "success", 1)]));
+    // The pull request has everything `staging` has; else that is tried first.
     assert!(why(&hub).await.contains("staging passes the same checks"));
 
     let hub = broken().await;
@@ -338,6 +355,7 @@ async fn repairs_are_bounded() {
     tips.next();
     assert_eq!(fix(&hub, 7, "").await["status"], "waiting");
     // It was closed, and the branch is still where it was.
+    hub.api.on(&format!("GET {REPO}/pulls/9"), 200, repair(json!({"state": "closed"})));
     let again = fix(&hub, 7, "").await;
     assert!(again["reason"].as_str().unwrap().contains("at this commit"), "{again}");
     let mut last = Value::Null;
