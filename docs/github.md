@@ -93,7 +93,9 @@ organization's: *Organization settings → Developer settings*):
 
 The permissions and events are the ones the one-click manifest asks for
 (`app.infrastructure.github.manifest`, `APP_PERMISSIONS` / `APP_EVENTS`; a
-test keeps this table in step). Then *Generate a private key*. Either import it into Cloud KMS as an
+test keeps this table in step). The manifest also asks for one that is optional:
+Actions, read and write, to
+[run the checks of a base branch again](#broken-base). Then *Generate a private key*. Either import it into Cloud KMS as an
 asymmetric signing key (`RSA_SIGN_PKCS1_2048_SHA256`) and give carrier the key
 version, so the key never reaches carrier, or paste the PEM into carrier's UI,
 where it is stored encrypted. Both the App ID and the slug (the last part
@@ -485,6 +487,51 @@ event. `unapprove` in
 [`fix-pull-requests.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/fix-pull-requests.yaml)
 does that.
 
+### A broken base branch {#broken-base}
+
+A new version of a linter can fail every pull request of a repository, whatever
+it changes, while the last checks of the base branch are still green: they ran
+before. No change to such a pull request helps. The shipped
+[`fix-pull-requests`](workflows.md#on_finish-dependabot) deals with it in three
+steps:
+
+1. **`check_base`** compares the red checks with the same checks of the base
+   branch. A result there counts for 6 hours; an older one is asked for again, by
+   running the last GitHub Actions run of that commit once more. That happens
+   once for all pull requests of the repository, and before any agent starts.
+2. If the base branch is broken, **`fix_base`** opens one pull request that
+   repairs it, from a branch `carrier/fix-base-…`. The others get the label
+   `carrier-waiting` and a comment with the link; nobody has to do anything there.
+   `github.reconcile` starts the same workflow for the repair, with the same
+   reviewer and the same rules for workflow files. The coder is told not to
+   disable or loosen anything: if only that would help, a person is asked in that
+   pull request.
+3. `github.reconcile` starts the workflow again for every pull request that
+   waits, once the repair is merged or the checks pass on the base branch again,
+   also when a person fixed it. An open repair that is not needed any more is
+   closed. `carrier-needs-human` is removed only where carrier added it because it
+   could not repair the base branch.
+
+Limits: one repair at a time per base branch, one per commit of it, three a week.
+A repair gets three runs, then a person is asked, and it never leads to another
+repair. A pull request is started again at most three times per head commit. No
+routing rule matches a repair, `auto_merge` rules included: a person merges it, or
+the [merge workflow](github-setup.md#dependabot-from-zero) with `BASE_FIXES`.
+
+Carrier does not run the base branch's checks again, and lets the coder find out
+instead, when
+
+- the App lacks **Actions: write**;
+- the check is not a job of GitHub Actions, or never ran on that commit. A merge
+  with a workflow's `GITHUB_TOKEN` starts no checks there;
+- the workflow also ran a job there that the pull request does not run, such as a
+  deployment: running it again would deploy again. Put such jobs into a workflow
+  of their own.
+
+A check that was red on the base branch and turns green when it runs again fails
+by chance. Then the failed jobs of the pull request run again, once per head
+commit, and no agent starts for it.
+
 ### Stale claims
 
 A workflow that claims a pull request with a label (`carrier-fixing`), which
@@ -845,6 +892,27 @@ as it is now:
 
 [`fix-pull-requests`](workflows.md#on_finish-dependabot) uses all of these.
 
+**`operation: check_base`** says whether the red checks of a pull request fail on
+its base branch, too ([why](#broken-base)). It waits for them (`wait_seconds`,
+default 3600; `poll_seconds`, default 30) and answers
+`{"status", "base_branch", "base_sha", "reason"}`:
+
+| `status` | Meaning |
+|---|---|
+| `broken` | Every red check fails on the base branch, too. |
+| `healthy` | One of them passes there, so the pull request has to be repaired. |
+| `rerun` | They failed by chance and run again, or are not red any more: wait for them with `check_mergeable`. |
+| `unknown` | It could not be found out; `reason` says why. |
+
+**`operation: fix_base`** opens the pull request that repairs the base branch, or
+finds the open one, and remembers that this one waits for it. `diagnosis`
+(optional) is what an agent found out; it is passed on as data. The answer is
+`{"status": "waiting", "number", "url"}`, or `{"status": "person", "reason"}` when
+carrier opens none. The run it starts gets `github_event.base_fix` and
+`github_event.brief`. Label and comment are up to the workflow; the label has to be
+`carrier-waiting`, or `carrier-needs-human` for `person`, because those are the ones
+`github.reconcile` removes. The App needs **Contents** and **Pull requests: write**.
+
 #### Changes agents may not push
 
 An agent that needs a change in a file it must not push reports the edits as
@@ -961,7 +1029,7 @@ workflow:
 
 | Level | Tools | Token permissions | Clone |
 |---|---|---|---|
-| `full` (or `true`) | the server's `allowed_tools` | everything the App has, except **Workflows** | yes |
+| `full` (or `true`) | the server's `allowed_tools` | everything the App has, except **Workflows**; Actions: read | yes |
 | `read_write` | the server's `allowed_tools` | contents, pull_requests, issues: write; checks, statuses, actions, metadata: read | yes |
 | `read_only` | `get_*`, `list_*`, `search_*`, `*_read` | contents, pull_requests, issues, checks, statuses, actions, metadata: read | yes |
 | `issues` | issue tools only (`get_issue*`, `list_issue*`, `search_issues`, `add_issue_comment`, `create_issue`, `update_issue`, `get_me`) | issues: write, metadata: read | no |
@@ -978,6 +1046,8 @@ runs code with the repository's secrets. Carrier leaves it out of an agent's
 token unless its `permissions` say `workflows: write`. Carriers before this rule
 passed it on, so an agent that has to push such files itself needs that entry now.
 [Changes agents may not push](#changes-agents-may-not-push) is the other way.
+In the same way an agent may only read **Actions** unless its `permissions` say
+`actions: write`: whoever writes there can start deployments.
 
 A QA agent that may read code, pull requests and CI results but change
 nothing:

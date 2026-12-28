@@ -134,7 +134,8 @@ Fill in the form (`<BASE_URL>` is your carrier's, e.g.
 | SSL verification | enabled |
 | Where can this GitHub App be installed? | **Only on this account** |
 
-**Repository permissions** (the ones carrier's one-click manifest asks for;
+**Repository permissions** (the ones carrier's one-click manifest asks for,
+besides the optional Actions below;
 everything else stays *No access*):
 
 | Permission | Access | Used for |
@@ -147,12 +148,11 @@ everything else stays *No access*):
 | Metadata | Read-only | mandatory for every App |
 | Dependabot alerts | Read-only | `dependabot_alert` events |
 
-Optional extras, not requested by carrier itself but useful to agents that get
-App tokens (`auth: github_app` MCP server, `{"github_app": true}` tokens):
+Optional extras:
 
-| Permission | Access | Lets agents |
+| Permission | Access | Used for |
 |---|---|---|
-| Actions | Read-only | read GitHub Actions runs and job logs (fix a red build from its log) |
+| Actions | Read and write | carrier [runs the checks of a base branch again](github.md#broken-base) before an agent works on a pull request that may not be the problem. Agents read runs and job logs (fix a red build from its log) and get no more than that. Read-only is enough for the logs |
 | Workflows | Read and write | nothing by itself: carrier leaves it out of agents' tokens unless their [access level](github.md#agent-access-levels) names it. Carrier's own steps use it; [Dependabot, from zero](#dependabot-from-zero) says when it belongs here and when in an App of its own |
 
 **Subscribe to events**: **Check run**, **Check suite**, **Pull request**,
@@ -279,7 +279,8 @@ which fills in the form for you. Save this as `manifest.html`, replace
     "setup_on_update": true,
     "public": false,
     "default_permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
-      "checks": "read", "statuses": "read", "metadata": "read", "vulnerability_alerts": "read"},
+      "checks": "read", "statuses": "read", "metadata": "read", "vulnerability_alerts": "read",
+      "actions": "write"},
     "default_events": ["check_run", "check_suite", "pull_request", "push",
       "dependabot_alert", "issues", "issue_comment"]}'>
   <button type="submit">Create the carrier GitHub App</button>
@@ -419,7 +420,7 @@ assistant does the same with the [management MCP](mcp-integrations.md) tools
 | Setup | What it does | What it needs besides the App |
 |---|---|---|
 | **Review pull requests** | A reviewer reads every pull request. carrier approves it, or comments what has to change | — |
-| **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it | the App `workflows`, if carrier shall repair workflow files, too |
+| **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it. When the base branch is broken, one pull request [repairs that](github.md#broken-base) for all | **Actions: write**, if carrier shall find that out without an agent; the App `workflows`, if carrier shall repair workflow files, too |
 | **Keep dependencies up to date** | The previous one, and every update of Dependabot is validated, repaired and approved, then merged by GitHub Actions | `dependabot.yml` and two workflow files in the repository |
 
 1. **Select** setups and repositories. Nothing is selected for you.
@@ -581,6 +582,10 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
   and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
   Carrier itself never merges into `main` or `master`. This merges what carrier's
   App labelled `carrier-approved`, when CI of exactly that head succeeded.
+  With `BASE_FIXES: carrier/fix-base-` it also merges the pull requests in which
+  carrier [repairs `BASE`](github.md#broken-base), as strictly. It is empty by
+  default: a person merges those. The setup writes it with the option
+  `merge_base_fixes: true`.
 - `.github/workflows/carrier-approved.yml`: copy
   [`carrier-approved.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/carrier-approved.yml)
   as it is. It starts the merge as soon as carrier adds the label. Without it
@@ -605,6 +610,10 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
    `ci: update …` is by `<slug of the App "workflows">[bot]`. If a comment comes
    instead, it has the reason and the edits.
 
+Pull requests with `carrier-waiting` wait for a repair of the base branch and go on
+by themselves. A `fix-pull-requests` you imported earlier does not do that: import it
+again. It needs nothing new in the repository.
+
 Pull requests with `carrier-needs-human` wait for you: the comment says for what.
 Remove the label after you solved it; the next finished check starts carrier
 again if the head is new.
@@ -621,7 +630,7 @@ again if the head is new.
 | After installing: `#github-setup-error` | The installation was started on GitHub instead of from carrier, the install link was older than an hour or used twice, or the installation belongs to another App. Start again from **Install on GitHub**; the reason is in carrier's log |
 | Deliveries succeed with `ignored: installation not connected to carrier` | The App is installed on GitHub but carrier never connected that installation. Click **Install on GitHub** in carrier and pick the same account |
 | Issue rules never fire; `github` steps on issues get 403 | The App was created without the **Issues** permission and events. Add them and have the installation owner accept: [Update an existing App](github.md#update-an-existing-app-new-permissions-or-events) |
-| Agents cannot read CI logs | Add the optional **Actions** read permission (B1) and accept the new permissions on the installation |
+| Agents cannot read CI logs, or a coder works on a pull request although the base branch is broken | Add the optional **Actions** permission (B1) and accept the new permissions on the installation |
 | Agents cannot push a change under `.github/workflows/` | On purpose. Let them [propose it](github.md#changes-agents-may-not-push), or give that agent `workflows: write` in its access level, if the App has it |
 | An agent reports *the base branch changed files in .github/workflows … A person has to merge the base branch* | Its step names no App for such merges: add [`github_fallback_app`](github.md#merges-with-workflow-files). If it names one, the message says why that App cannot be used |
 | A step says *the GitHub App 'x' cannot be used* | The rest of the message says why: no App of that name, a missing setting, not installed on the repository, or a missing permission. After a change on GitHub, *Test* it |
