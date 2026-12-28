@@ -1,14 +1,16 @@
 //! What carrier ships for GitHub, and how it is set up.
 //!
 //! The agents, workflows and rules are data in `packs/github`. Here is what
-//! only GitHub knows: whether the prerequisites are met ([`needs`]), where the
-//! rules go ([`rules`]) and the files repositories need ([`files`]), which
-//! carrier only ever proposes as a pull request ([`proposal`]).
+//! only GitHub knows: whether the prerequisites are met ([`needs`], and
+//! [`repository`] for its files), where the rules go ([`rules`]) and what is in
+//! the files repositories need ([`files`]), which carrier only ever proposes as
+//! a pull request ([`proposal`]).
 
 mod files;
 mod forks;
 mod needs;
 mod proposal;
+mod repository;
 mod rules;
 
 use std::sync::Arc;
