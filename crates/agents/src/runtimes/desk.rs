@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use carrier_core::ports::{AgentTask, PublishSpec, Repository, RunStore, WorkspaceArchives};
+use carrier_core::ports::{AgentTask, KeyValueStore, PublishSpec, Repository, RunStore, WorkspaceArchives};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::mask::masker;
 use carrier_steps::TopicPublisher;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::Volume;
 use crate::acp::prompt::Checkpoint;
 use crate::concurrency::{Entry, Slot, Slots};
+use crate::images::ImageRef;
 use crate::inbox::Inbox;
 use crate::limits::LimitPolicy;
 use crate::model::{edit, AgentTaskRecord, Runner};
@@ -48,6 +49,8 @@ pub struct LaunchOptions {
     pub on_start: Option<OnStart>,
     pub volume: Option<Volume>,
     pub health_timeout: Option<u64>,
+    /// Shown to the agent with the task.
+    pub images: Vec<ImageRef>,
 }
 
 impl LaunchOptions {
@@ -71,6 +74,8 @@ pub struct Desk {
     pub inbox: Inbox,
     pub limits: LimitPolicy,
     pub judge: Judge,
+    /// Pictures for agents, and the models agents said they offer.
+    pub values: Arc<dyn KeyValueStore>,
 }
 
 /// One task on its way through a runtime.
