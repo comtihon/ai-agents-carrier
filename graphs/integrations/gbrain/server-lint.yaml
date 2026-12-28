@@ -1,0 +1,31 @@
+# gbrain default workflow (integration pack). Seeded disabled, one per gbrain
+# server.
+default_key: server-lint
+pack_version: "1"
+per_server: true
+split_from: lint-integrity
+name: "gbrain: server lint"
+description: >-
+  Nightly structural checks of the server's checkout: lint the pages and
+  rebuild backlinks. No LLM spend.
+use_meta_llm: false
+steps:
+  - id: nightly
+    type: cron
+    schedule: "0 3 * * *"
+    timezone: UTC
+    misfire: catch_up_once
+    max_pending: 1
+    next: lint
+  - id: lint
+    type: gbrain_maintenance
+    brain: server
+    phase: lint
+    max_batches: 50
+    next: backlinks
+  - id: backlinks
+    type: gbrain_maintenance
+    brain: server
+    phase: backlinks
+    max_batches: 50
+    next: END

@@ -1,9 +1,10 @@
-# gbrain default workflow (integration pack). Seeded disabled.
+# gbrain default workflow (integration pack). Seeded disabled, one per gbrain server.
 # Agentic: gbrain plans the items, one agent step works each item with brain
 # write access limited to that item's slug_prefixes, gbrain validates and
 # writes the submitted result (its own derived-write trust caps apply).
 default_key: dream-drift
-pack_version: "1"
+pack_version: "2"
+per_server: true
 name: "gbrain: dream — drift"
 description: >-
   Checks pages whose facts drifted from their sources and proposes corrections. Runs gbrain's agentic "drift" phase with carrier's agents.
@@ -20,6 +21,7 @@ steps:
     next: plan
   - id: plan
     type: gbrain_call
+    brain: server
     operation: plan_maintenance
     arguments:
       phase: drift
@@ -44,6 +46,8 @@ steps:
   - id: work
     type: langgraph-agent
     agent_id: gbrain-maintainer
+    # The brain the items were planned for.
+    brain: "{plan.brain}"
     user_template: |
       gbrain maintenance phase "drift", item {item.item_id}.
       Spend at most {item.max_usd} USD on it.
@@ -63,6 +67,7 @@ steps:
     next: submit
   - id: submit
     type: gbrain_call
+    brain: "{plan.brain}"
     operation: submit_maintenance_result
     arguments:
       phase: drift

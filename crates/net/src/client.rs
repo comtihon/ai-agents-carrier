@@ -7,7 +7,8 @@ use std::time::Duration;
 use carrier_core::{Error, Result};
 use futures_util::future::BoxFuture;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::redirect;
+use reqwest::header::{HeaderValue, CONTENT_LENGTH};
+use reqwest::{redirect, Method};
 use url::Url;
 
 use crate::egress::EgressPolicy;
@@ -128,7 +129,8 @@ impl HttpClient {
     /// it cannot be reached. An HTTP error status is not an `Err`.
     pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         // Always sent by this client, whichever one the builder came from.
-        let request = request.build().map_err(|e| Error::Invalid(format!("invalid request: {}", describe(&e))))?;
+        let mut request = request.build().map_err(|e| Error::Invalid(format!("invalid request: {}", describe(&e))))?;
+        state_empty_length(&mut request);
         if let Some(guard) = &self.guard {
             guard.policy.check_url_text(request.url())?;
         }
@@ -158,6 +160,16 @@ impl HttpClient {
             Err(Error::Forbidden(why)) => Some(format!("base_url refused by the egress policy: {why}")),
             _ => None,
         }
+    }
+}
+
+/// An empty body gets no `Content-Length` by itself; some servers, Google's
+/// among them, refuse a write without one (411).
+fn state_empty_length(request: &mut reqwest::Request) {
+    let writes = matches!(*request.method(), Method::POST | Method::PUT | Method::PATCH);
+    let empty = request.body().is_none_or(|body| body.as_bytes().is_some_and(<[u8]>::is_empty));
+    if writes && empty {
+        request.headers_mut().entry(CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
     }
 }
 
@@ -265,7 +277,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use reqwest::Method;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -420,6 +431,25 @@ mod tests {
         let head = direct.lock().unwrap()[0].clone();
         assert!(head.starts_with("GET /token ") && !head.to_lowercase().contains("proxy-auth"), "{head}");
         assert_eq!(proxied.lock().unwrap().len(), 2);
+    }
+
+    /// Google's front ends answer 411 to a write without a length.
+    #[tokio::test]
+    async fn a_write_without_content_says_so() {
+        let (port, seen) = server(OK).await;
+        let c = HttpClient::trusted(HttpOptions::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let lengths = |head: String| head.to_lowercase().matches("content-length: 0\r\n").count();
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            for request in [c.request(method.clone(), &url), c.request(method.clone(), &url).body("")] {
+                c.send(request).await.unwrap();
+                assert_eq!(lengths(seen.lock().unwrap().pop().unwrap()), 1, "{method}");
+            }
+        }
+        c.send(c.request(Method::POST, &url).body("hi")).await.unwrap();
+        assert!(seen.lock().unwrap().pop().unwrap().to_lowercase().contains("content-length: 2\r\n"));
+        get(&c, &url).await.unwrap();
+        assert_eq!(lengths(seen.lock().unwrap().pop().unwrap()), 0);
     }
 
     #[tokio::test]

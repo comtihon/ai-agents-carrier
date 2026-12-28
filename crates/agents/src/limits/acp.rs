@@ -2,7 +2,7 @@
 //!
 //! claude-agent-acp sends `usage_update._meta["_claude/rateLimit"]` during a
 //! turn and fails the prompt with the CLI's text and `data.errorKind`;
-//! codex-acp fails it with `data.codex_error_info`.
+//! codex-acp fails it with `data.codex_error_info`. How much is left: [`super::meters`].
 
 use std::sync::LazyLock;
 

@@ -73,7 +73,9 @@ impl AgentSetup {
         }
         let mut brain = None;
         if self.brain != BrainAccess::None {
-            brain = grants.brain(scope, self.brain, &self.brain_prefixes).await.unwrap_or_else(|e| {
+            let team_id = self.brain_team.clone().or_else(|| scope.team_id.clone());
+            let scope = GrantScope { team_id, ..scope.clone() };
+            brain = grants.brain(&scope, self.brain, &self.brain_prefixes).await.unwrap_or_else(|e| {
                 failed("shared memory", &e);
                 None
             });

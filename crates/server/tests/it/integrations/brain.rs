@@ -85,6 +85,38 @@ async fn a_wake_is_signed_fresh_and_used_once() {
 }
 
 #[tokio::test]
+async fn a_server_wide_job_is_enabled_for_chosen_brains() {
+    let teams = json!({
+        "Personal": { "url": "http://127.0.0.1:9/mcp", "api_key": "sk-unit-test-p" },
+        "Supply": { "url": "http://localhost:9/mcp/", "api_key": "sk-unit-test-s" },
+    });
+    let api = api(&[("GBRAIN_TEAMS", &teams.to_string())]).await;
+    let mut ids = Vec::new();
+    for name in ["Personal", "Supply"] {
+        let team = api.post("/api/v1/teams", json!({ "name": name })).await.expect(201);
+        ids.push(team["id"].as_str().unwrap().to_owned());
+    }
+    let path = "/api/v1/integrations/gbrain/server-jobs";
+    let before = api.get(path).await.expect(200);
+    assert_eq!(before["servers"].as_array().unwrap().len(), 1, "{before}");
+    assert_eq!(before["servers"][0]["brains"].as_array().unwrap().len(), 2, "{before}");
+    assert!(before["jobs"].as_array().unwrap().iter().all(|job| job["brains"] == json!([])), "{before}");
+    assert!(!before.to_string().contains("sk-unit-test"), "{before}");
+
+    let chosen = json!({ "brains": [ids[1]] });
+    let after = api.call("PUT", &format!("{path}/embed"), Some(&chosen)).await.expect(200);
+    let embed = after["jobs"].as_array().unwrap().iter().find(|job| job["key"] == "embed").unwrap();
+    assert_eq!((&embed["brains"], &embed["phases"]), (&chosen["brains"], &json!(["embed"])));
+    assert_eq!(api.get(path).await.expect(200), after);
+
+    let unknown = api.call("PUT", &format!("{path}/embed"), Some(&json!({ "brains": ["nope"] }))).await.expect(400);
+    let detail = unknown["detail"].as_str().unwrap();
+    assert!(detail.starts_with("unknown brains: nope (configured: "), "{detail}");
+    let missing = api.call("PUT", &format!("{path}/extract"), Some(&json!({ "brains": [] }))).await.expect(404);
+    assert_eq!(missing, json!({ "detail": "gbrain has no server-wide job 'extract'" }));
+}
+
+#[tokio::test]
 async fn settings_of_brains_show_no_secret_and_teams_must_exist() {
     let api = api(&[("GBRAIN_URL", "http://127.0.0.1:9/mcp"), ("GBRAIN_API_KEY", "sk-unit-test-key")]).await;
     let shown = api.get("/api/v1/integrations/gbrain").await.expect(200).to_string();

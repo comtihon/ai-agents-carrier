@@ -1,4 +1,4 @@
-# gbrain default workflow (integration pack). Seeded disabled.
+# gbrain default workflow (integration pack). Seeded disabled, one per brain.
 # Agentic: gbrain plans the items, one agent step works each item with brain
 # write access limited to that item's slug_prefixes, gbrain validates and
 # writes the submitted result (its own derived-write trust caps apply).

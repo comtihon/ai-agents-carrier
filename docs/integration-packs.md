@@ -13,7 +13,12 @@ workflow: an ordinary workflow definition (`name`, `description`, `steps`,
 `brain_access`, …, no `id`) plus
 
 - `default_key`: stable name of the default workflow (`sync-on-change`);
-- `pack_version`: bumped when the file changes.
+- `pack_version`: bumped when the file changes;
+- `per_server: true`: there is one for all scopes that share a server (gbrain:
+  brains with the same URL), not one per scope;
+- `split_from`: the default workflow that did this work before. When *recreate*
+  replaces an older version of that one while it is on, this one is switched
+  on, so that nothing stops running.
 
 `agents/*.yaml` holds agent definitions the pack's workflows use; each is
 created once if absent and never overwritten.
@@ -41,12 +46,34 @@ in their own workflows; only the pack's workflows carry `integration: sentry`.
 The server sets all four; a client cannot set or clear them. Editing a
 default workflow keeps them.
 
+## Who sees it
+
+Workflows and agents an integration ships are for its administrators only: whoever may
+configure the integration (super admins) sees and changes them, and for everyone else they do
+not exist, whoever is recorded as their owner. This holds for every integration.
+
+The owner is the admin who applied the [setup](#setups). What carrier creates by itself at
+start has no owner; saving it makes the admin who does its owner. They are stored as
+`private` (workflows of a team's own integration as `team`), which matters for what they may
+[use](access-control.md#ownership-and-visibility): with an owner in a team they can run on a
+[runtime pool](agent-pools.md) shared with that team.
+
+A private agent works only in its owner's workflows. So that a pack also works for a team,
+and for a second admin who applies another setup later, carrier grants a shipped agent to
+exactly the workflows of the pack that name it.
+
+**Upgrading.** Earlier versions made the agents visible to everybody and stored all of it as
+`public`. The first start with this version changes that, also for what is installed already;
+owner, runtime, model, prompt and switch stay as they are. When other workflows use a shipped
+agent, it stays `public` so that they go on working and can be saved. Only admins see it all
+the same, and the log names those workflows (`other workflows use a shipped agent`).
+
 ## Lifecycle
 
 - **Seed.** The first time an integration is active for a *scope* — the global
   configuration, or a team with its own (e.g. a team gbrain brain) — every pack
   workflow is created **disabled**, with id `<integration>-<default_key>`
-  (global, public) or `<integration>-<default_key>--<team id>` (shared with
+  (global, [private](#who-sees-it)) or `<integration>-<default_key>--<team id>` (shared with
   that team). Sentry is configured for the whole carrier, so it has only the
   global scope. A marker in Mongo makes this happen once per scope and
   [place the workflows are stored in](#workflow-backends), on whichever replica
@@ -54,16 +81,24 @@ default workflow keeps them.
   deployment-configured scopes. Deleting a default workflow does not bring it
   back on restart. If creating one fails, carrier tries again at the next start.
   GitHub's are created by themselves [in one case only](#switched-off).
+  A `per_server` workflow is created in one scope of each server only: where
+  the workflow it was split from is on, else in the first one. Copies that
+  earlier versions created in every scope are neither changed nor deleted.
 - **List.** `GET /api/v1/integrations/{integration}/default-workflows[?team_id=]`
   → `[{default_key, workflow_id, state, enabled, name, description,
   pack_version, installed_version, awaits_setup, scope}]`, `state` being `default`
   (unchanged), `modified` (edited, or from an older pack version) or
   `missing` (deleted). Turning a workflow on or off is not a modification.
+  A `per_server` workflow also has `per_server: true`; its `scope` says where
+  it is, which may be another team than was asked for, and `duplicates` lists
+  the ids of left-over copies in other scopes (the one that is on counts as
+  the workflow). They can be deleted.
 - **Recreate.** `POST /api/v1/integrations/{integration}/default-workflows/recreate`
   with `{team_id?}` resets every default workflow of the scope to the pack and
   creates missing ones → `{recreated: [ids], created: [ids]}`. Each keeps its
   on/off state. A workflow that has the id but is not managed by the pack is
-  left alone.
+  left alone. A `per_server` workflow is reset only from the scope it is in;
+  `switched_on: [ids]` names those switched on because of `split_from`.
 - **Duplicate.** `POST /api/v1/workflows/{id}/duplicate` with `{name?}` copies
   any workflow the caller can see: new id (`<id>-copy-<hex>`), `enabled:
   false`, same steps and scope, owned by the caller. It keeps `integration` but
@@ -118,8 +153,8 @@ so with `needs_targets`, which counts the setups it includes as well.
   somebody resets it. carrier recognises an earlier version by its copy in
   `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
   one for each text that was shipped under that number.
-- **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
-  everybody who may write could change what a reviewer does.
+- **Owner.** What a setup creates is private and belongs to the admin who applied it
+  ([who sees it](#who-sees-it)).
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
   to accept, and only when `propose_changes` is set.
 

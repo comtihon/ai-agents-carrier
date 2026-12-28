@@ -106,6 +106,8 @@ GET    /api/v1/integrations/github/policy     routing rules and auto-merge guard
 PUT    /api/v1/integrations/github/policy     store them; with the `revision` they were made from, 409 when somebody changed them since (super admin)
 GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
 GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
+GET    /api/v1/integrations/gbrain/server-jobs         the server-wide maintenance jobs, the brains each is enabled for, and which brains share a server (super admin)
+PUT    /api/v1/integrations/gbrain/server-jobs/{job}   body {brains: [id, ...]}: enable the job for exactly these brains (super admin)
 GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
 PUT    /api/v1/integrations/gbrain/teams/{id} store a team's UI override (super admin)
 DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS entry, else the global brain, applies (super admin)

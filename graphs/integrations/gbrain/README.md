@@ -9,22 +9,42 @@ Edit them freely; **Recreate default workflows** resets them to these files
 `docs/integration-packs.md` for the mechanism and `docs/gbrain.md` for the
 executor setup.
 
+Workflows **per brain** run what gbrain limits to the brain's own source.
+Workflows **per server** (`per_server: true`) exist once for all brains on one
+gbrain server; their steps say `brain: server` and run only for brains the
+server-wide job is enabled for (`docs/gbrain.md`, *Server-wide jobs*).
+
 | default_key | trigger | what it runs | kind |
 |---|---|---|---|
 | `sync-on-change` | `gbrain_events` `source_changed`, `github_webhook` | sync → extract → extract_facts → embed of that source | static |
+| `extract-facts` | cron every 2 h (:45) + `facts_pending` event | extract_facts → consolidate | static |
+| `lint-integrity` | cron 03:30 UTC | orphans | static |
+| `daily-maintenance` | cron 04:30 UTC | the other inline phases of one source, in gbrain's order (extract … calibration_profile); a failing phase is recorded and the pass goes on | static |
+| `dream-patterns` | cron 02:30 UTC | plan → per item: agent → submit | agentic loop |
+| `dream-enrich-thin` | cron 05:30 UTC | plan → per item: agent → submit | agentic loop |
+| **per server** | | | |
 | `ingest-on-receive` | `gbrain_events` `ingest_received` + cron hourly | ingest (POST /ingest captures) → embed | static |
 | `embed-backfill` | cron every 30 min + `embed_backlog` event | embed | static |
-| `extract-facts` | cron every 2 h + `facts_pending` event | facts_drain (gbrain's facts-absorb jobs) → extract_facts → consolidate | static |
-| `lint-integrity` | cron 03:00 UTC | lint → backlinks → orphans | static |
-| `daily-maintenance` | cron 04:00 UTC | every other inline phase of gbrain's cycle, in gbrain's order (sync … embed, learning_derive, purge, bookkeeping_gc); a failing phase is recorded and the pass goes on | static |
+| `facts-drain` | cron every 2 h (:15) + `facts_pending` event | facts_drain (gbrain's facts-absorb jobs) | static |
+| `server-lint` | cron 03:00 UTC | lint → backlinks | static |
+| `server-maintenance` | cron 04:00 UTC | the other inline phases of the whole server, in gbrain's order (sync … embed, learning_derive, purge, bookkeeping_gc); a failing phase is recorded and the pass goes on | static |
 | `dream-synthesize` | cron 01:30 UTC | plan → per item: agent → submit | agentic loop |
-| `dream-patterns` | cron 02:30 UTC | plan → per item: agent → submit | agentic loop |
 | `dream-drift` | cron Mon 05:00 UTC | plan → per item: agent → submit | agentic loop |
-| `dream-enrich-thin` | cron 05:30 UTC | plan → per item: agent → submit | agentic loop |
+
+`sync-on-change` is per brain although sync and embed are server-wide: its
+event is about the brain's own source, and extraction needs the synced pages.
+Both steps are skipped while their jobs are not enabled for the brain.
+
+`facts-drain`, `server-lint` and `server-maintenance` took over the
+server-wide phases of `extract-facts`, `lint-integrity` and
+`daily-maintenance`, at the schedules those had: an older version of them that
+is still on and the new ones never do the work twice. *Recreate* moves to the
+new layout and switches the new ones on where the old ones were.
 
 `agents/gbrain-maintainer.yaml` is the agent the dream workflows use. It is
 created once if absent and never overwritten: set its runtime and model to
-what this carrier runs agents on.
+what this carrier runs agents on. Like the workflows, only
+the integration's administrators see it.
 
 ## Why static, and why the dream phases are a loop rather than `dynamic`
 
@@ -69,7 +89,7 @@ Cron steps run on carrier's distributed schedules (one replica per fire).
 Every cron workflow has `max_pending: 1`: a fire is skipped while the
 previous run is still going, so a slow pass never stacks up. `misfire`:
 
-- `catch_up_once` for the daily pass and lint/integrity: a missed night
+- `catch_up_once` for the nightly passes and lint/integrity: a missed night
   (carrier was down) runs once when carrier is back.
 - `skip` for the dream phases, embedding backfill and facts: a late dream
   run would land in working hours and spend budget twice in one day; the

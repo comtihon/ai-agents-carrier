@@ -158,6 +158,16 @@
     }
    ],
    "runner": {
+    "agent_auth": {
+     "claude": {
+      "checked_at": null,
+      "signed_in": "unknown"
+     },
+     "codex": {
+      "checked_at": null,
+      "signed_in": "unknown"
+     }
+    },
     "agent_concurrency": {},
     "agent_definitions": [
      {
@@ -173,6 +183,20 @@
     "approved_by": null,
     "approved_by_name": null,
     "arch": "x64",
+    "availability": {
+     "claude": {
+      "slots": null,
+      "slots_used": null,
+      "state": "offline",
+      "waiting": null
+     },
+     "codex": {
+      "slots": null,
+      "slots_used": null,
+      "state": "offline",
+      "waiting": null
+     }
+    },
     "can_edit": true,
     "commit": "",
     "connected_at": null,
@@ -201,6 +225,10 @@
      "version": "0.5.19"
     },
     "proxy_auto_update": true,
+    "quota": {
+     "claude": [],
+     "codex": []
+    },
     "source": null,
     "team_id": null,
     "team_name": null,
@@ -222,6 +250,16 @@
   "status": 200,
   "body": [
    {
+    "agent_auth": {
+     "claude": {
+      "checked_at": null,
+      "signed_in": "unknown"
+     },
+     "codex": {
+      "checked_at": null,
+      "signed_in": "unknown"
+     }
+    },
     "agent_concurrency": {},
     "agent_definitions": [
      {
@@ -237,6 +275,20 @@
     "approved_by": null,
     "approved_by_name": null,
     "arch": "x64",
+    "availability": {
+     "claude": {
+      "slots": null,
+      "slots_used": null,
+      "state": "offline",
+      "waiting": null
+     },
+     "codex": {
+      "slots": null,
+      "slots_used": null,
+      "state": "offline",
+      "waiting": null
+     }
+    },
     "can_edit": true,
     "commit": "",
     "connected_at": null,
@@ -265,6 +317,10 @@
      "version": "0.5.19"
     },
     "proxy_auto_update": true,
+    "quota": {
+     "claude": [],
+     "codex": []
+    },
     "source": null,
     "team_id": null,
     "team_name": null,
@@ -279,6 +335,16 @@
  "runner": {
   "status": 200,
   "body": {
+   "agent_auth": {
+    "claude": {
+     "checked_at": null,
+     "signed_in": "unknown"
+    },
+    "codex": {
+     "checked_at": null,
+     "signed_in": "unknown"
+    }
+   },
    "agent_concurrency": {},
    "agent_definitions": [
     {
@@ -294,6 +360,20 @@
    "approved_by": null,
    "approved_by_name": null,
    "arch": "x64",
+   "availability": {
+    "claude": {
+     "slots": null,
+     "slots_used": null,
+     "state": "offline",
+     "waiting": null
+    },
+    "codex": {
+     "slots": null,
+     "slots_used": null,
+     "state": "offline",
+     "waiting": null
+    }
+   },
    "can_edit": true,
    "commit": "",
    "connected_at": null,
@@ -322,6 +402,10 @@
     "version": "0.5.19"
    },
    "proxy_auto_update": true,
+   "quota": {
+    "claude": [],
+    "codex": []
+   },
    "source": null,
    "team_id": null,
    "team_name": null,
@@ -396,6 +480,16 @@
    "default": null,
    "runners": [
     {
+     "agent_auth": {
+      "claude": {
+       "checked_at": null,
+       "signed_in": "unknown"
+      },
+      "codex": {
+       "checked_at": null,
+       "signed_in": "unknown"
+      }
+     },
      "auto_update": true,
      "commit": "",
      "id": "<runner>",

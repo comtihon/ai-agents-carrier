@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::{json, Value};
+use chrono::Utc;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::connection::{AcpError, Connection, Event, Events, Reply};
@@ -12,6 +14,7 @@ use super::permission::PermissionPolicy;
 use super::transport::{Dial, DialError, Resumption};
 use super::turn::Turn;
 use crate::inbox::Inbox;
+use crate::limits::meters::{Meters, QuotaMeter};
 use crate::progress::Notes;
 
 /// How long an agent may take to end a turn it was asked to end.
@@ -25,6 +28,9 @@ pub(super) struct View {
     pub permissions: PermissionPolicy,
     /// `session/load` replays the conversation: its updates are history.
     pub loading: bool,
+    /// What the agent says about its account's quota.
+    pub meters: Meters,
+    pub quota: watch::Sender<Option<Vec<QuotaMeter>>>,
     /// The agent asked a person this.
     pub question: Option<String>,
 }
@@ -40,10 +46,26 @@ fn question(params: &Value) -> String {
 }
 
 impl View {
+    fn tell_quota(&self) {
+        self.quota.send_replace(Some(self.meters.list()));
+    }
+
     async fn see(&mut self, event: Event, connection: &Connection) {
         match event {
             Event::Notification { method, params } => match method.as_str() {
-                "session/update" if !self.loading => self.turn.update(&params["update"], &self.notes).await,
+                "session/update" if !self.loading => {
+                    let update = &params["update"];
+                    let limit = &update["_meta"]["_claude/rateLimit"];
+                    if limit.is_object() {
+                        self.meters.claude_event(limit, Utc::now());
+                        self.tell_quota();
+                    }
+                    self.turn.update(update, &self.notes).await;
+                }
+                "quota/status_update" => {
+                    self.meters.snapshot(&params, Utc::now());
+                    self.tell_quota();
+                }
                 "_proxy/agent_exited" => self.notes.add(format!("agent exited (code {})", params["code"])).await,
                 "_proxy/workspace" => {
                     if let Some(error) = self.files.follow(&params) {

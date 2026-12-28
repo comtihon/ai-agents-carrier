@@ -9,7 +9,6 @@ description: >-
   everything, changes nothing, and answers with a verdict.
 roles: [reviewer, validator]
 default_runtime: local
-visibility: public
 addons:
   - type: mcp
     servers:

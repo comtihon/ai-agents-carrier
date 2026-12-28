@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use carrier_core::{json, Error, Object, Result, Value};
+use carrier_core::{json, Error, Object, Value};
 use serde::{Deserialize, Serialize};
 
 use super::client::{BrainCall, BrainClient, BrainError};
@@ -64,6 +64,12 @@ pub(super) struct Outcome {
 #[derive(Debug)]
 pub(super) enum Pass {
     Ended(Outcome),
+    /// `idle`: gbrain refused before it did any batch. Not when it is unknown
+    /// what became of one, such as after a timeout.
+    Failed {
+        error: Error,
+        idle: bool,
+    },
     /// gbrain's cycle lock is held: go on after this time.
     Busy(Duration, Progress),
 }
@@ -74,6 +80,13 @@ pub(super) struct Progress {
     outcome: Outcome,
     /// Refusals of the current batch in a row.
     busy: u32,
+}
+
+impl Progress {
+    /// Whether no batch was done yet.
+    pub fn is_idle(&self) -> bool {
+        self.outcome.batches == 0
+    }
 }
 
 impl Outcome {
@@ -117,8 +130,8 @@ impl Phase {
 
     /// Ask for batch after batch, going on from `progress`. A step that was cut
     /// off repeats batches with the same keys, so gbrain does no work twice.
-    pub async fn run(&self, client: &BrainClient, options: BrainCall<'_>, progress: Option<Progress>) -> Result<Pass> {
-        let Progress { mut outcome, mut busy } = progress.unwrap_or_default();
+    pub async fn run(&self, client: &BrainClient, options: BrainCall<'_>, progress: Progress) -> Pass {
+        let Progress { mut outcome, mut busy } = progress;
         outcome.phase.clone_from(&self.phase);
         loop {
             if self.max_usd.is_some_and(|max| outcome.spent_usd >= max) {
@@ -129,15 +142,18 @@ impl Phase {
                 Err(error) if error.code.as_deref() == Some("maintenance_busy") && busy < MAX_BUSY_RETRIES => {
                     busy += 1;
                     outcome.busy_waits += 1;
-                    return Ok(Pass::Busy(busy_wait(&error), Progress { outcome, busy }));
+                    return Pass::Busy(busy_wait(&error), Progress { outcome, busy });
                 }
-                result => result?,
+                Err(BrainError { error, .. }) => {
+                    let idle = outcome.batches == 0 && !error.is_transient();
+                    return Pass::Failed { error, idle };
+                }
+                Ok(result) => result,
             };
             busy = 0;
             if !result.is_object() {
-                return Err(Error::Upstream(
-                    "gbrain answered run_maintenance with something else than an object".into(),
-                ));
+                let error = "gbrain answered run_maintenance with something else than an object";
+                return Pass::Failed { error: Error::Upstream(error.into()), idle: false };
             }
             outcome.add(&result);
             if outcome.done || !self.until_done {
@@ -152,7 +168,7 @@ impl Phase {
                 break;
             }
         }
-        Ok(Pass::Ended(outcome))
+        Pass::Ended(outcome)
     }
 }
 

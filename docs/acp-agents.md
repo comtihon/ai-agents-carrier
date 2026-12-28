@@ -156,6 +156,69 @@ parent was taken over or stopped), carrier sends `_proxy/close
 and stops the agent. Revoking the run's credentials alone would leave the
 agent working on without them.
 
+### Agent logins
+
+A machine that is online can still have an agent nobody signed in to. The proxy
+checks that without using tokens and reports it per agent, on connecting, every
+10 minutes, and as soon as the agent itself says otherwise. Carrier shows it as
+`agent_auth` of the runner, and as `signed_in` and `auth_checked_at` of a pool
+member:
+
+```json
+"agent_auth": {
+  "claude": {"signed_in": "no", "checked_at": "2026-12-28T15:00:00Z"},
+  "gemini": {"signed_in": "unknown", "checked_at": null}
+}
+```
+
+- `unknown` means the machine cannot tell, or runs an acp-web-proxy that does not
+  report logins yet. Such an agent is used like one that is signed in.
+- An agent that is signed out is passed over when carrier chooses the machine:
+  for the default agent and other agents without a runtime of their own, and in a
+  [runtime pool](agent-pools.md#how-a-step-picks-a-member). It is chosen only
+  when there is nothing else.
+- A step whose agent names the machine itself (`default_runtime: "runner"`)
+  always runs there, whatever its login. The agent decides, so a login made a
+  moment ago works at once.
+- A step that finds its agent signed out fails with where and how to sign in:
+  ``Claude is not signed in on machine 'airteam-box'. Run `claude auth login` there
+  as the user that runs acp-web-proxy.``
+
+The state of a machine that is offline is the last one it reported. Only the
+state and its time are sent and stored, nothing about the account.
+
+### Availability and quota
+
+`availability` says per agent whether it can start work now, or the first thing in
+the way. A pool member has the same field for its own agent.
+
+| `state` | Meaning |
+|---|---|
+| `available` | online, signed in, in quota, and a slot is free |
+| `unchecked` | nothing is known to be in the way, but the login is `unknown` |
+| `busy` | all slots of its [concurrency limit](agents.md#concurrency-limits) are taken |
+| `out_of_quota` | it hit its usage limit; `limits` says until when |
+| `signed_out` | nobody is signed in |
+| `offline` | the machine is not connected |
+
+`slots`, `slots_used` and `waiting` count the runs under the concurrency limit; they
+are `null` without one.
+
+`quota` is what the agent last said about its account, for example
+`{"label": "5-hour limit", "used_percent": 62, "resets_at": "…", "seen_at": "…"}`.
+Carrier does not ask for it: adapters report it while a step runs, so `seen_at` is
+the time of the last step. A window that was reset since is left out, and signing
+out clears it. Balances, amounts of money and account names are not stored. What
+there is depends on the adapter:
+
+| Adapter | Reports |
+|---|---|
+| `claude-agent-acp` with ACP's `quota/status_update` (0.120.1) | every window with its usage |
+| older `claude-agent-acp` (`_claude/rateLimit`) | the window that limits the account now, with its reset time; its usage near the limit, or for every window with a recent Claude Code |
+| `@agentclientprotocol/codex-acp` (2.18.0) | every window with its usage |
+| `@zed-industries/codex-acp` (deprecated) | nothing |
+| any, with an API key | nothing |
+
 ### Run directories on the machine
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
@@ -181,25 +244,35 @@ A directory set with `agent_input.acp_cwd` is never removed by carrier.
 
 **Failed and terminated runs:** carrier does **not** remove the workspace
 so a retry or restart-from-step can resume in the same directory. The proxy's
-own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
-directories whose session ended more than a week ago).
+own periodic sweep is the backstop: it deletes directories whose session ended
+more than `workspace_autoclean_days` ago.
+
+**Runs that wait:** the proxy cannot see that a run waits, and its sweep goes by
+the last use. Carrier therefore sends each machine the directories that
+unfinished runs have on it (`_proxy/keep_workspaces {dirs}`): when the machine
+connects, and every hour. The sweep leaves those alone, however long the run
+waits. An older proxy does not know the method (carrier logs that once per
+connection); there, a run that waits longer than `workspace_autoclean_days` loses
+its directory.
 
 **Restart from a completed run:** when `restart-from-step` is called on a
 completed run, the workspace has already been removed on completion. The step
 starts from a fresh workspace on the machine. If the s3 add-on is configured,
 the archived copy is restored before the step starts.
 
-The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
-`workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),
-never a directory a connection still uses, and an older proxy answers "unknown
+The machine decides, with `workspace_autoclean_days` in its `config.yaml`: `-1`
+keeps everything and refuses carrier's request (carrier logs `workspace kept`
+with the reason), any other number allows it. Newer versions of an installed
+acp-web-proxy use `7` when nothing is set, older ones `-1`. A directory a
+connection still uses is never deleted, and an older proxy answers "unknown
 method". A machine that is offline when the run ends, or a carrier restart in
 between, leaves the directory to the proxy's own sweep.
 
 > **Warning — `workspace_autoclean_days: 0`:** Setting this to `0` tells
 > acp-web-proxy to delete a run directory the moment its ACP connection
 > closes. Because carrier multi-step and paused (waiting_approval, waiting_agent)
-> runs close and re-open their connection between steps, `0` removes the
-> directory mid-run. Use a value of `1` or more for machines that run carrier
+> runs close and re-open their connection between steps, `0` can remove the
+> directory mid-run, before carrier's next list names it. Use a value of `1` or more for machines that run carrier
 > workflows.
 
 Retrying a failed run whose directory was already removed (for example by the
@@ -291,7 +364,7 @@ sources) is usable wherever `BASE_URL` is — keep it secret accordingly.
 | `POST /enrollments`, `GET /enrollments/{id}/poll` | the machine | enroll, then fetch the credential |
 | `POST /enrollments/lookup {code}` | signed-in user | find the waiting machine |
 | `POST /enrollments/{id}/approve`, `/deny` | WRITE (+ enroll roles) | decide |
-| `GET /`, `GET /{id}` | who can see it | runners with status, agents, version, limits |
+| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits |
 | `PATCH /{id}` | who may edit it; the owner for visibility and auto-update | `name`, `visibility`, `team_id`, `agent_concurrency`, `proxy_auto_update` |
 | `DELETE /{id}` | the owner | revoke |
 | `POST /{id}/agents` | who can see it | create an agent definition for one of its agents |
@@ -313,7 +386,7 @@ explicitly.
 
 | | REST (`/api/v1/acp/runners`) | Management MCP |
 |---|---|---|
-| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner) | `list_runner_versions` |
+| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner; with the [logins](#agent-logins)) | `list_runner_versions` |
 | Set the default (admin) | `PUT /proxy-version {"ref": "v0.5.0"}` | `set_runner_proxy_version(ref="v0.5.0")` |
 | Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
 | Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |

@@ -13,9 +13,11 @@ use carrier_store::memory::MemoryStore;
 use futures::{SinkExt, StreamExt};
 
 mod enrollment;
+mod logins;
 mod machines;
 mod sockets;
 mod updates;
+mod workspaces;
 
 use super::*;
 use crate::acp::{pipe, BoxSocket, Frame};
@@ -81,7 +83,11 @@ fn world_of(store: MemoryStore, requests: Arc<dyn Repository<RunnerEnrollment>>,
     let updates = Arc::new(updates);
     let agents = Arc::new(store.repository::<AgentDefinition>());
     World {
-        sockets: RunnerSockets::new(hub.clone(), updates.clone()),
+        sockets: RunnerSockets::new(
+            hub.clone(),
+            updates.clone(),
+            RunnerWorkspaces::new(hub.clone(), Arc::new(store.runs())),
+        ),
         machines: Machines::new(hub.clone(), updates.clone(), agents, Arc::new(Owners), vec![]),
         enrollments: Enrollments::new(
             requests,
@@ -107,7 +113,19 @@ fn shown(runner: &Runner) -> AuthenticatedRunner {
     AuthenticatedRunner(runner.clone())
 }
 
+/// What carrier says next, apart from the list of workspaces to keep, which
+/// comes at any time and has its own tests.
 async fn next(socket: &mut BoxSocket) -> Value {
+    loop {
+        let message = next_of_all(socket).await;
+        if message["method"] != "_proxy/keep_workspaces" {
+            return message;
+        }
+        say(socket, json!({ "id": message["id"], "result": { "kept": 0 } })).await;
+    }
+}
+
+async fn next_of_all(socket: &mut BoxSocket) -> Value {
     loop {
         match socket.next().await {
             Some(Frame::Text(text)) => return serde_json::from_str(&text).unwrap(),

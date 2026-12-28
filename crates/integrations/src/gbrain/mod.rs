@@ -7,15 +7,18 @@ mod brains;
 mod bridge;
 mod client;
 mod events;
+mod jobs;
 mod maintenance;
 mod settings;
 mod steps;
+mod turns;
 
 pub use brain::{Brain, BrainSettingsRequest, BrainView};
 pub use brains::{BrainDeps, BrainInfo, BrainRef, Brains, BrainsConfig};
 pub use bridge::BrainSession;
 pub use client::{BrainCall, BrainClient, BrainError};
 pub use events::{BrainEvents, PollEventsJob, WakeAccepted, WakeHeaders};
+pub use jobs::{ServerJob, ServerJobRequest, ServerJobs, ServerJobsDeps, ServerJobsView};
 pub use settings::{AuthRequest, AuthType, BrainAuth, BrainDeployment, OAuthClient, TokenAuthMethod};
 pub use steps::{BrainCallStep, BrainMaintenanceStep, BrainNextItemStep, GBRAIN_TRIGGER, STEP_TYPES};
 
@@ -23,4 +26,8 @@ pub use steps::{BrainCallStep, BrainMaintenanceStep, BrainNextItemStep, GBRAIN_T
 const NAMESPACE: &str = "gbrain";
 
 #[cfg(test)]
+mod jobs_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turns_tests;
