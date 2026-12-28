@@ -156,6 +156,37 @@ parent was taken over or stopped), carrier sends `_proxy/close
 and stops the agent. Revoking the run's credentials alone would leave the
 agent working on without them.
 
+### Agent logins
+
+A machine that is online can still have an agent nobody signed in to. The proxy
+checks that without using tokens and reports it per agent, on connecting, every
+10 minutes, and as soon as the agent itself says otherwise. Carrier shows it as
+`agent_auth` of the runner, and as `signed_in` and `auth_checked_at` of a pool
+member:
+
+```json
+"agent_auth": {
+  "claude": {"signed_in": "no", "checked_at": "2026-12-28T15:00:00Z"},
+  "gemini": {"signed_in": "unknown", "checked_at": null}
+}
+```
+
+- `unknown` means the machine cannot tell, or runs an acp-web-proxy that does not
+  report logins yet. Such an agent is used like one that is signed in.
+- An agent that is signed out is passed over when carrier chooses the machine:
+  for the default agent and other agents without a runtime of their own, and in a
+  [runtime pool](agent-pools.md#how-a-step-picks-a-member). It is chosen only
+  when there is nothing else.
+- A step whose agent names the machine itself (`default_runtime: "runner"`)
+  always runs there, whatever its login. The agent decides, so a login made a
+  moment ago works at once.
+- A step that finds its agent signed out fails with where and how to sign in:
+  ``Claude is not signed in on machine 'airteam-box'. Run `claude auth login` there
+  as the user that runs acp-web-proxy.``
+
+The state of a machine that is offline is the last one it reported. Only the
+state and its time are sent and stored, nothing about the account.
+
 ### Run directories on the machine
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
@@ -291,7 +322,7 @@ sources) is usable wherever `BASE_URL` is — keep it secret accordingly.
 | `POST /enrollments`, `GET /enrollments/{id}/poll` | the machine | enroll, then fetch the credential |
 | `POST /enrollments/lookup {code}` | signed-in user | find the waiting machine |
 | `POST /enrollments/{id}/approve`, `/deny` | WRITE (+ enroll roles) | decide |
-| `GET /`, `GET /{id}` | who can see it | runners with status, agents, version, limits |
+| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits |
 | `PATCH /{id}` | who may edit it; the owner for visibility and auto-update | `name`, `visibility`, `team_id`, `agent_concurrency`, `proxy_auto_update` |
 | `DELETE /{id}` | the owner | revoke |
 | `POST /{id}/agents` | who can see it | create an agent definition for one of its agents |
@@ -313,7 +344,7 @@ explicitly.
 
 | | REST (`/api/v1/acp/runners`) | Management MCP |
 |---|---|---|
-| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner) | `list_runner_versions` |
+| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner; with the [logins](#agent-logins)) | `list_runner_versions` |
 | Set the default (admin) | `PUT /proxy-version {"ref": "v0.5.0"}` | `set_runner_proxy_version(ref="v0.5.0")` |
 | Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
 | Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |

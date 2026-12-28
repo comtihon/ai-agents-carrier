@@ -11,7 +11,9 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::hub::{told_to_close, Orders, Session, CLOSE_SUPERSEDED};
 use super::updates::is_commit;
-use super::{agent_names, authenticate, default_agent, reported, AuthenticatedRunner, ProxyUpdates, RunnerHub};
+use super::{
+    agent_auth, agent_names, authenticate, default_agent, reported, AuthenticatedRunner, ProxyUpdates, RunnerHub,
+};
 use crate::acp::{BoxSocket, Frame};
 use crate::model::{edit, Runner, UpdateSettings};
 use crate::text::clip;
@@ -205,6 +207,17 @@ impl RunnerSockets {
                     tracing::warn!(runner_id, %error, "could not store a runner's update status");
                 }
             }
+            Some("_proxy/agent_auth") => {
+                let change = |runner: &mut Runner| {
+                    let said = agent_auth(&params["agents"], &runner.agents);
+                    let new = said != runner.agent_auth;
+                    runner.agent_auth = said;
+                    new
+                };
+                if let Err(error) = edit(self.runners(), runner_id, change).await {
+                    tracing::warn!(runner_id, %error, "could not store the logins of a runner's agents");
+                }
+            }
             Some(method) => reply(("error", json!({ "code": -32601, "message": format!("unknown method {method}") }))),
         }
     }
@@ -214,6 +227,8 @@ impl RunnerSockets {
         let change = |runner: &mut Runner| {
             runner.agents = agent_names(&params["agents"]);
             runner.default_agent = default_agent(&params["default_agent"], &runner.agents);
+            // A build that does not report logins says nothing.
+            runner.agent_auth = agent_auth(&params["agent_auth"], &runner.agents);
             let labels = params["labels"].as_object().into_iter().flatten().take(20);
             let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
             runner.labels = labels.map(|(k, v)| (clip(k, 64).to_owned(), clip(&text(v), 256).to_owned())).collect();

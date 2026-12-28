@@ -11,7 +11,7 @@ use carrier_core::{json, Error, Result};
 use chrono::Utc;
 
 use crate::model::{edit_or_insert, Runner};
-use crate::pools::RuntimePools;
+use crate::pools::{Reach, RuntimePools};
 use crate::runners::RunnerHub;
 use crate::usage::RuntimeSelection;
 
@@ -73,23 +73,32 @@ pub struct OwnerRuntimes {
 impl OwnerRuntimes {
     /// Where the default agent runs for a workflow of `owner_id`: their first
     /// connected machine, else their first pool with a connected member, else
-    /// carrier itself.
+    /// carrier itself. Agents known to be signed out are passed over; when
+    /// there are no others, the first of them is taken, and its step says that
+    /// somebody has to sign in.
     pub async fn of(&self, owner_id: Option<&str>) -> Result<RuntimeSelection> {
         let Some(owner_id) = owner_id.filter(|id| !id.is_empty()) else { return Ok(RuntimeSelection::Default) };
         let mut runners = self.runners.list().await?;
         runners.retain(|r| r.ownership.owner_id.as_deref() == Some(owner_id) && self.hub.is_here(&r.id));
         runners.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut signed_out = None;
         for runner in runners {
-            if let Some(agent) = runner.default_agent.or_else(|| runner.agents.first().cloned()) {
-                return Ok(RuntimeSelection::Runner { runner_id: runner.id, acp_agent: Some(agent) });
+            let Some(agent) = runner.default_agent.clone().or_else(|| runner.agents.first().cloned()) else { continue };
+            let is_out = runner.is_signed_out(&agent);
+            let here = RuntimeSelection::Runner { runner_id: runner.id, acp_agent: Some(agent) };
+            if !is_out {
+                return Ok(here);
             }
+            signed_out.get_or_insert(here);
         }
         for pool in self.pools.owned_by(owner_id).await? {
-            if self.pools.is_reachable(&pool).await? {
-                return Ok(RuntimeSelection::Pool { pool_id: pool.id });
+            match self.pools.reach(&pool).await? {
+                Reach::Ready => return Ok(RuntimeSelection::Pool { pool_id: pool.id }),
+                Reach::SignedOut => _ = signed_out.get_or_insert(RuntimeSelection::Pool { pool_id: pool.id }),
+                Reach::Nobody => {}
             }
         }
-        Ok(RuntimeSelection::Default)
+        Ok(signed_out.unwrap_or(RuntimeSelection::Default))
     }
 }
 

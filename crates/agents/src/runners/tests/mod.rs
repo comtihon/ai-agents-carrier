@@ -13,6 +13,7 @@ use carrier_store::memory::MemoryStore;
 use futures::{SinkExt, StreamExt};
 
 mod enrollment;
+mod logins;
 mod machines;
 mod sockets;
 mod updates;
