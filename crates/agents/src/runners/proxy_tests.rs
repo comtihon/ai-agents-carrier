@@ -114,7 +114,15 @@ fn carrier(bench: &Bench, name: &str) -> Carrier {
     let wait = Duration::from_secs(20);
     let runtime =
         RunnerRuntime::new(bench.desk.clone(), hub.clone(), bench.runners.clone(), "http://127.0.0.1:1", wait);
-    Carrier { sockets: RunnerSockets::new(hub.clone(), Arc::new(updates)), hub, runtime }
+    Carrier {
+        sockets: RunnerSockets::new(
+            hub.clone(),
+            Arc::new(updates),
+            RunnerWorkspaces::new(hub.clone(), bench.desk.runs.clone()),
+        ),
+        hub,
+        runtime,
+    }
 }
 
 /// Run a task whose step has its own id, waiting as often as it says.
@@ -187,6 +195,9 @@ async fn real_proxy() {
     let workspace = std::path::PathBuf::from(&run.runner_workspaces[0].dir);
     assert_eq!(workspace, dir.join("work").join("r"));
     assert!(workspace.is_dir());
+    let keep = json!({ "dirs": [run.runner_workspaces[0].dir] });
+    let kept = first.hub.call("box", "_proxy/keep_workspaces", keep).await.unwrap();
+    assert_eq!(kept, json!({ "kept": 1 }));
 
     // The network fails in the middle of a turn.
     let (done, ()) = tokio::join!(work(&first, &bench, "t2", "chunks=5 slow"), async {

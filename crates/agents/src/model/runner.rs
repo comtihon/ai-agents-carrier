@@ -4,6 +4,7 @@ use carrier_core::model::{Document, ItemSource, Owned, Ownership, ResourceKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::limits::meters::QuotaMeter;
 use crate::limits::{LimitKind, UsageLimit};
 
 /// An agent on a machine that ran out of quota.
@@ -26,6 +27,25 @@ impl AgentLimit {
         };
         Self { until: limit.resets_at, kind: kind.into(), message: limit.message.clone(), updated_at: Some(now) }
     }
+}
+
+/// Whether the account an agent works with is signed in on the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignedIn {
+    Yes,
+    No,
+    /// Not reported, or the machine cannot tell.
+    #[default]
+    Unknown,
+}
+
+/// What a machine last said about the login of one of its agents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentAuth {
+    pub signed_in: SignedIn,
+    pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// A release of acp-web-proxy, pinned to the commit its tag names.
@@ -152,6 +172,12 @@ pub struct Runner {
     /// Usage limits by agent.
     #[serde(default)]
     pub limits: BTreeMap<String, AgentLimit>,
+    /// Logins by agent; empty for a proxy that does not report them.
+    #[serde(default)]
+    pub agent_auth: BTreeMap<String, AgentAuth>,
+    /// What agents last said about the quota of their accounts.
+    #[serde(default)]
+    pub quota: BTreeMap<String, Vec<QuotaMeter>>,
     /// Most runs of an agent at once; more queue.
     #[serde(default)]
     pub agent_concurrency: BTreeMap<String, u32>,
@@ -165,6 +191,30 @@ impl Runner {
     /// The usage limit `agent` is in now.
     pub fn active_limit(&self, agent: &str, now: DateTime<Utc>) -> Option<&AgentLimit> {
         self.limits.get(agent).filter(|l| l.until.is_none_or(|until| until > now))
+    }
+
+    /// What is known about the login of every agent the machine offers.
+    pub fn logins(&self) -> BTreeMap<&str, AgentAuth> {
+        let known = |name: &String| self.agent_auth.get(name).cloned().unwrap_or_default();
+        self.agents.iter().map(|name| (name.as_str(), known(name))).collect()
+    }
+
+    /// Take over what the machine says about its logins. The next account is
+    /// another one: nothing is known about its quota.
+    pub fn set_logins(&mut self, logins: BTreeMap<String, AgentAuth>) {
+        self.agent_auth = logins;
+        let auth = &self.agent_auth;
+        self.quota.retain(|agent, _| auth.get(agent).is_none_or(|auth| auth.signed_in != SignedIn::No));
+    }
+
+    /// Whether `agent` is known to be signed out.
+    pub fn is_signed_out(&self, agent: &str) -> bool {
+        self.agent_auth.get(agent).is_some_and(|auth| auth.signed_in == SignedIn::No)
+    }
+
+    /// The quota windows of `agent` that are not over yet.
+    pub fn current_quota(&self, agent: &str, now: DateTime<Utc>) -> Vec<&QuotaMeter> {
+        self.quota.get(agent).into_iter().flatten().filter(|meter| meter.is_current(now)).collect()
     }
 
     /// Name to show.

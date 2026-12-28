@@ -102,7 +102,7 @@ pack_version: 2
 description: Dreams
 steps:
   - {id: t, type: cron, schedule: '0 3 * * *'}
-  - {id: dream, type: brain}
+  - {id: dream, type: brain, agent_id: dreamer}
 ";
 
 struct Setup {
@@ -144,6 +144,10 @@ fn setup_with(scopes: &[&str], workflows: impl FnOnce(Workflows) -> Workflows) -
 impl Setup {
     async fn stored(&self, id: &str) -> Option<WorkflowDefinition> {
         self.world.store.repository::<WorkflowDefinition>().get(id).await.unwrap()
+    }
+
+    async fn dreamer(&self) -> AgentDefinition {
+        self.world.store.repository::<AgentDefinition>().get("dreamer").await.unwrap().unwrap()
     }
 
     async fn put(&self, workflow: &WorkflowDefinition) {
@@ -352,6 +356,31 @@ async fn a_team_scope_gets_a_team_workflow() {
     assert_eq!(setup.service.seed().await, ["brain-nightly--t1"]);
     let stored = setup.stored("brain-nightly--t1").await.unwrap();
     assert_eq!((stored.ownership.visibility, stored.ownership.team_id.as_deref()), (Visibility::Team, Some("t1")));
+    // Its agent stays private: the workflow is let in, its team is not.
+    let dreamer = setup.dreamer().await.ownership;
+    let grantees: Vec<_> = dreamer.grants.iter().map(|g| (g.grantee_type, g.grantee_id.as_str())).collect();
+    assert_eq!(
+        (dreamer.visibility, dreamer.team_id, grantees),
+        (Visibility::Private, None, vec![(GranteeType::Workflow, "brain-nightly--t1")])
+    );
+}
+
+#[tokio::test]
+async fn what_is_for_the_whole_carrier_is_private() {
+    let setup = setup(&["global"]);
+    setup.service.seed().await;
+    let private = |ownership: &carrier_core::model::Ownership| {
+        assert_eq!((ownership.visibility, ownership.owner_id.as_deref()), (Visibility::Private, None));
+    };
+    private(&setup.stored("brain-nightly").await.unwrap().ownership);
+    private(&setup.dreamer().await.ownership);
+    setup.service.recreate(&admin(), "brain", None).await.unwrap();
+    private(&setup.stored("brain-nightly").await.unwrap().ownership);
+    assert_eq!(setup.dreamer().await.ownership.grants.len(), 1);
+
+    let copy = setup.service.duplicate(&admin(), "brain-nightly", None).await.unwrap();
+    assert_eq!(copy.ownership.visibility, Visibility::Private);
+    assert_eq!(setup.dreamer().await.ownership.grants[1].grantee_id, copy.id);
 }
 
 #[tokio::test]

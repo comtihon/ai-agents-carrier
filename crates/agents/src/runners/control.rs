@@ -11,7 +11,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::hub::{told_to_close, Orders, Session, CLOSE_SUPERSEDED};
 use super::updates::is_commit;
-use super::{agent_names, authenticate, default_agent, reported, AuthenticatedRunner, ProxyUpdates, RunnerHub};
+use super::{
+    agent_auth, agent_names, authenticate, default_agent, reported, AuthenticatedRunner, ProxyUpdates, RunnerHub,
+    RunnerWorkspaces,
+};
 use crate::acp::{BoxSocket, Frame};
 use crate::model::{edit, Runner, UpdateSettings};
 use crate::text::clip;
@@ -49,11 +52,12 @@ async fn close(socket: &mut BoxSocket) {
 pub struct RunnerSockets {
     hub: Arc<RunnerHub>,
     updates: Arc<ProxyUpdates>,
+    workspaces: RunnerWorkspaces,
 }
 
 impl RunnerSockets {
-    pub fn new(hub: Arc<RunnerHub>, updates: Arc<ProxyUpdates>) -> Self {
-        Self { hub, updates }
+    pub fn new(hub: Arc<RunnerHub>, updates: Arc<ProxyUpdates>, workspaces: RunnerWorkspaces) -> Self {
+        Self { hub, updates, workspaces }
     }
 
     fn runners(&self) -> &dyn Repository<Runner> {
@@ -76,6 +80,7 @@ impl RunnerSockets {
     /// Serve a control socket until it ends.
     pub async fn serve_control(&self, runner: &AuthenticatedRunner, mut socket: BoxSocket) {
         let (session, Orders { mut messages, mut closing }) = Session::new(&runner.id);
+        let _gone = session.gone.clone().drop_guard();
         if !self.hub.attach(&session) {
             send(&mut socket, Frame::Close { code: CLOSE_SUPERSEDED, reason: String::new() }).await;
             close(&mut socket).await;
@@ -183,9 +188,13 @@ impl RunnerSockets {
                     reply(("result", json!({ "runner_id": runner.id, "name": runner.name })));
                     // The machine answers requests only once it is registered,
                     // and the answer comes through this very loop.
-                    if session.may_ask_to_update() {
+                    if session.is_first_registration() {
                         let (updates, id) = (Arc::clone(&self.updates), runner.id);
                         tokio::spawn(async move { updates.ask_connected(&id).await });
+                        let (workspaces, session) = (self.workspaces.clone(), Arc::clone(session));
+                        tokio::spawn(async move {
+                            session.gone.run_until_cancelled(workspaces.keep_waiting(&session)).await;
+                        });
                     }
                 }
                 Ok(None) => reply((
@@ -205,6 +214,17 @@ impl RunnerSockets {
                     tracing::warn!(runner_id, %error, "could not store a runner's update status");
                 }
             }
+            Some("_proxy/agent_auth") => {
+                let change = |runner: &mut Runner| {
+                    let said = agent_auth(&params["agents"], &runner.agents);
+                    let new = said != runner.agent_auth;
+                    runner.set_logins(said);
+                    new
+                };
+                if let Err(error) = edit(self.runners(), runner_id, change).await {
+                    tracing::warn!(runner_id, %error, "could not store the logins of a runner's agents");
+                }
+            }
             Some(method) => reply(("error", json!({ "code": -32601, "message": format!("unknown method {method}") }))),
         }
     }
@@ -214,6 +234,8 @@ impl RunnerSockets {
         let change = |runner: &mut Runner| {
             runner.agents = agent_names(&params["agents"]);
             runner.default_agent = default_agent(&params["default_agent"], &runner.agents);
+            // A build that does not report logins says nothing.
+            runner.set_logins(agent_auth(&params["agent_auth"], &runner.agents));
             let labels = params["labels"].as_object().into_iter().flatten().take(20);
             let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
             runner.labels = labels.map(|(k, v)| (clip(k, 64).to_owned(), clip(&text(v), 256).to_owned())).collect();

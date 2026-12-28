@@ -3,8 +3,8 @@
 //! A definition is `public` (everyone uses it), `team` (one team's) or
 //! `private` (its owner's). For anyone else it does not exist. A grant opens
 //! it to a user or workflow its visibility leaves out. An integration's
-//! workflows act with carrier's own credentials and are seen only by those who
-//! may configure the integration, whatever their visibility says.
+//! workflows and agents act with carrier's own credentials and are seen only by
+//! those who may configure the integration, whatever their visibility says.
 
 use carrier_core::model::Owned;
 use carrier_core::model::{

@@ -8,6 +8,7 @@
 
 mod catalogue;
 mod pack;
+mod privacy;
 mod scopes;
 mod servers;
 pub mod setups;
@@ -174,13 +175,14 @@ fn default_workflow(
     }
 }
 
-/// The workflow as its pack has it. An existing one keeps its switch, its
-/// grants and its age.
+/// The workflow as its pack has it: shared with the team of its scope, else
+/// private. An existing one keeps its switch, its owner, its grants and its
+/// age.
 fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&WorkflowDefinition>) -> WorkflowDefinition {
     let definition = workflow.definition.clone();
     let team = (scope != GLOBAL).then(|| scope.to_owned());
     let mut ownership = stored.map(|s| s.ownership.clone()).unwrap_or_default();
-    ownership.visibility = if team.is_some() { Visibility::Team } else { Visibility::Public };
+    ownership.visibility = if team.is_some() { Visibility::Team } else { Visibility::Private };
     ownership.team_id = team;
     WorkflowDefinition {
         id: workflow_id(&pack.integration, &workflow.default_key, scope),
@@ -305,13 +307,18 @@ impl IntegrationWorkflows {
                 })
             };
             let written = change_stored(&*self.deps.workflows, &id, reset).await?;
-            if takes_over && written != Written::Nothing {
+            if written == Written::Nothing {
+                continue;
+            }
+            if takes_over {
                 result.switched_on.push(id.clone());
+            }
+            if let Some(stored) = self.deps.workflows.get(&id).await? {
+                self.open_agents(pack, &stored).await?;
             }
             match written {
                 Written::Created => result.created.push(id),
-                Written::Replaced => result.recreated.push(id),
-                Written::Nothing => {}
+                _ => result.recreated.push(id),
             }
         }
         Ok(result)
@@ -335,6 +342,7 @@ impl IntegrationWorkflows {
     /// switched off, and only where the deployment configured the integration.
     /// Best effort: problems are logged. Returns the new ids.
     pub async fn seed(&self) -> Vec<String> {
+        self.narrow_installed().await;
         let mut created = Vec::new();
         let marks = match self.marks().await {
             Ok(marks) => marks,
@@ -409,7 +417,10 @@ impl IntegrationWorkflows {
                 self.ensure_agents(pack).await?;
             }
             match self.deps.workflows.insert(&fresh).await {
-                Ok(()) => created.push(fresh.id),
+                Ok(()) => {
+                    self.open_agents(pack, &fresh).await?;
+                    created.push(fresh.id);
+                }
                 // There already; a user's workflow may have the id.
                 Err(Error::Conflict(_)) => {}
                 Err(error) => {
@@ -446,7 +457,7 @@ impl IntegrationWorkflows {
     async fn ensure_agents(&self, pack: &Pack) -> Result<()> {
         let now = Some(Utc::now());
         for agent in &pack.agents {
-            let agent = AgentDefinition { created_at: now, updated_at: now, ..agent.clone() };
+            let agent = AgentDefinition { created_at: now, updated_at: now, ..privacy::as_shipped(pack, agent) };
             match self.deps.agents.insert(&agent).await {
                 // Never overwritten: an administrator chose its runtime.
                 Ok(()) | Err(Error::Conflict(_)) => {}
@@ -484,6 +495,10 @@ impl IntegrationWorkflows {
         copy.ownership.owner_id = caller.subject().map(|s| s.id.clone());
         copy.ownership.owner_name = caller.subject().and_then(|s| s.name.clone());
         self.deps.workflows.insert(&copy).await?;
+        let from = self.integrations.iter().find(|i| copy.integration.as_deref() == Some(i.scopes.name()));
+        if let Some(pack) = from.and_then(|integration| integration.pack.as_ref()) {
+            self.open_agents(pack, &copy).await?;
+        }
         Ok(copy)
     }
 }

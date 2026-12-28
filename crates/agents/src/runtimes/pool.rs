@@ -119,13 +119,18 @@ impl PoolRuntime {
         let member = &from.member;
         let (name, machine) = (&member.agent.name, member.runner.title());
         let mut progress = self.desk.record(job).await?.pool;
-        let line = if matches!(error, Error::Exhausted(_)) {
-            // Another member's account may have quota.
+        let account = match &error {
+            Error::Exhausted(_) => Some("is out of quota".to_owned()),
+            Error::Unauthorized(_) => Some(format!("is not signed in on machine '{machine}'")),
+            _ => None,
+        };
+        let line = if let Some(problem) = account {
+            // Another member's account may do.
             progress.spent.push(member.agent.id.clone());
-            if self.pools.with_quota(&from.pool, &progress.spent).await?.is_none() {
+            if self.pools.available(&from.pool, &progress.spent).await?.is_none() {
                 return Err(error);
             }
-            format!("'{name}' is out of quota; moving to another member of the pool")
+            format!("'{name}' {problem}; moving to another member of the pool")
         } else if self.runner.is_connected(&member.runner.id) {
             return Err(error);
         } else {

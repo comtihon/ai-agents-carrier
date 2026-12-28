@@ -14,8 +14,8 @@ use super::{
 };
 use crate::definition::{change_stored, Written};
 use crate::packs::{
-    awaits_setup, build, default_workflow, state_of, workflow_id, DefaultState, Integration, IntegrationWorkflows,
-    Pack, PackWorkflow, GLOBAL,
+    awaits_setup, build, default_workflow, privacy, state_of, workflow_id, DefaultState, Integration,
+    IntegrationWorkflows, Pack, PackWorkflow, GLOBAL,
 };
 
 /// Key-value namespace of "do not suggest the setups of this integration".
@@ -42,11 +42,9 @@ fn unique<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
     items.map(String::as_str).filter(|item| seen.insert(*item)).collect()
 }
 
-/// A shipped agent as `caller` installs it. It gets an owner, because everyone
-/// may change a public one that belongs to nobody.
+/// A shipped agent as `caller` installs it.
 fn shipped(pack: &Pack, agent: &AgentDefinition, caller: &Caller) -> AgentDefinition {
-    let mut agent = agent.clone();
-    agent.managed_by = Some(pack.managed_by());
+    let mut agent = privacy::as_shipped(pack, agent);
     agent.ownership.owner_id = owner(caller).map(str::to_owned);
     agent.ownership.owner_name = caller.subject().and_then(|subject| subject.name.clone());
     (agent.created_at, agent.updated_at) = (Some(Utc::now()), Some(Utc::now()));
@@ -233,7 +231,10 @@ impl IntegrationWorkflows {
         fresh.ownership.owner_name = caller.subject().and_then(|subject| subject.name.clone());
         choose(&mut fresh);
         let outcome = match self.deps.workflows.insert(&fresh).await {
-            Ok(()) => Installed::Created,
+            Ok(()) => {
+                self.open_agents(pack, &fresh).await?;
+                Installed::Created
+            }
             Err(Error::Conflict(_)) => {
                 let update = |stored: Option<&WorkflowDefinition>| {
                     let stored = stored?;
@@ -247,7 +248,11 @@ impl IntegrationWorkflows {
                     (choose(&mut new) || is_newer).then_some(new)
                 };
                 let written = change_stored(&*self.deps.workflows, &fresh.id, update).await?;
-                match self.deps.workflows.get(&fresh.id).await? {
+                let stored = self.deps.workflows.get(&fresh.id).await?;
+                if let Some(stored) = &stored {
+                    self.open_agents(pack, stored).await?;
+                }
+                match stored {
                     Some(stored) if !stored.enabled => Installed::SwitchedOff,
                     _ if written == Written::Replaced => Installed::Updated,
                     _ => Installed::Kept,

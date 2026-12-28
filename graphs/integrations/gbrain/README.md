@@ -43,7 +43,8 @@ new layout and switches the new ones on where the old ones were.
 
 `agents/gbrain-maintainer.yaml` is the agent the dream workflows use. It is
 created once if absent and never overwritten: set its runtime and model to
-what this carrier runs agents on.
+what this carrier runs agents on. Like the workflows, only
+the integration's administrators see it.
 
 ## Why static, and why the dream phases are a loop rather than `dynamic`
 

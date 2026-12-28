@@ -242,7 +242,7 @@ impl Fleet {
                 support.known_machines.clone(),
                 config.enrollment_ttl,
             ),
-            sockets: RunnerSockets::new(hub(), updates()),
+            sockets: RunnerSockets::new(hub(), updates(), RunnerWorkspaces::new(hub(), base.store.runs())),
             watch: Arc::new(ReleaseWatch::new(updates(), policy)),
             stored: Arc::clone(&self.runners),
         })

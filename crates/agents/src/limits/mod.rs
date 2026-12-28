@@ -4,6 +4,7 @@
 //! structured signals of the ACP adapters first and falls back to the text.
 
 pub mod acp;
+pub mod meters;
 mod reset;
 
 use std::sync::LazyLock;
