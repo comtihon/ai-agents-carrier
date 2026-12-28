@@ -485,7 +485,8 @@ owner.
 
 For a fork you maintain because it has something upstream does not want. Every
 night the workflow `github-update-forks` looks at each fork, once. If upstream has nothing
-new, that is all, and no agent starts. If upstream changed files that GitHub Actions run,
+new, that is all, and no agent starts. While `github-fix-pull-requests` is switched off,
+nothing that needs it is written to a fork, and the run fails and says so. If upstream changed files that GitHub Actions run,
 those are [looked at first](#forks-workflow-files). Then:
 
 1. Upstream's new commits go to a branch of carrier's own in the fork

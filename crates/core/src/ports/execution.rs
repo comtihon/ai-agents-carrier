@@ -37,6 +37,13 @@ pub struct AgentChoice {
 pub trait RunStarter: Send + Sync {
     /// Returns the run id once the run is stored; execution goes on by itself.
     async fn start(&self, request: StartRun) -> Result<String>;
+
+    /// Refuse what [`Self::start`] would refuse whatever is asked: a workflow
+    /// that is missing or disabled. Ask before writing anything a run is for.
+    async fn check(&self, workflow_id: &str) -> Result<()> {
+        let _ = workflow_id;
+        Ok(())
+    }
 }
 
 pub struct ScriptRequest {

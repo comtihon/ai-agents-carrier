@@ -153,6 +153,21 @@ async fn a_start_that_fails_uses_nothing_up() {
     assert_eq!(hub.started().len(), 2);
 }
 
+/// Nobody would finish the pull request.
+#[tokio::test]
+async fn nothing_is_written_while_the_workflow_that_goes_on_is_switched_off() {
+    let hub = Hub::forked().await;
+    *hub.starter.refuse.lock().unwrap() = Some(Error::Conflict("the workflow is switched off".into()));
+    for _ in 0..2 {
+        let error = fatal(look(&hub, json!({}), None).await);
+        assert!(error.contains("'fix' cannot be started"), "{error}");
+    }
+    assert!(hub.writes().await.is_empty());
+    *hub.starter.refuse.lock().unwrap() = None;
+    waiting(look(&hub, json!({}), None).await);
+    assert_eq!(hub.started().len(), 1);
+}
+
 #[tokio::test]
 async fn a_conflict_with_the_open_pull_request_starts_a_new_one() {
     let hub = Hub::approved().await;
