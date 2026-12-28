@@ -1,5 +1,6 @@
 //! The `github_trigger` and `github` step types.
 
+mod base;
 mod change;
 mod options;
 mod review;
@@ -55,6 +56,8 @@ enum Operation {
     CheckMergeable,
     CheckChange,
     CommitChange,
+    CheckBase,
+    FixBase,
     SubmitReview,
     DismissReviews,
 }
@@ -72,6 +75,8 @@ impl Operation {
             Self::CheckMergeable => "check_mergeable",
             Self::CheckChange => "check_change",
             Self::CommitChange => "commit_change",
+            Self::CheckBase => "check_base",
+            Self::FixBase => "fix_base",
             Self::SubmitReview => "submit_review",
             Self::DismissReviews => "dismiss_reviews",
         }
@@ -82,7 +87,8 @@ impl Operation {
         match self {
             Self::SyncBranch => (600.0, 10.0),
             Self::CheckMergeable => (300.0, 15.0),
-            Self::CheckChange | Self::CommitChange => (300.0, 10.0),
+            Self::CheckChange | Self::CommitChange | Self::FixBase => (300.0, 10.0),
+            Self::CheckBase => (3600.0, 30.0),
             _ => (1800.0, 30.0),
         }
     }
@@ -131,6 +137,9 @@ struct GitHubConfig {
     paths: Value,
     #[serde(default)]
     allow: Option<BTreeSet<sync::Kind>>,
+    /// Of `fix_base`: what an agent found out about the problem.
+    #[serde(default, deserialize_with = "text_field")]
+    diagnosis: Option<String>,
     /// Of `submit_review`.
     #[serde(default)]
     verdict: Option<reviews::Verdict>,
@@ -279,6 +288,10 @@ impl GitHubNode {
             Operation::CheckChange | Operation::CommitChange => {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.change(state, &client, &repo, waiting).await;
+            }
+            Operation::CheckBase | Operation::FixBase => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.base(ctx, &client, &repo, waiting).await;
             }
             Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
             Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,

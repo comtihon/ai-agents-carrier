@@ -1,6 +1,7 @@
 //! `github.reconcile`: another attempt for pull requests whose run failed, or
-//! that got a conflict after it completed (see [`super::conflict`]), and what
-//! runs left to be done (see [`super::followups`]).
+//! that got a conflict after it completed (see [`super::conflict`]), what runs
+//! left to be done (see [`super::followups`]), and repairs of base branches (see
+//! [`super::base`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use carrier_core::ports::{MaintenanceJob, RunFilter, StartRun};
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 
+use super::base;
 use super::conflict::{self, Limits};
 use super::events::{EventKind, GitHubEvent};
 use super::followups;
@@ -38,6 +40,9 @@ pub(super) const RECENT_RUNS: u32 = 100;
 /// A push that arrived while a run worked on the pull request gets a run of
 /// its own when that is over, and an approval that was held back for the checks
 /// is given when they are green.
+///
+/// A pull request that repairs a broken base branch gets its run, and those that
+/// waited for it another one when the branch works again.
 pub struct ReconcileJob {
     router: Arc<Router>,
 }
@@ -156,8 +161,8 @@ impl MaintenanceJob for ReconcileJob {
     }
 
     fn description(&self) -> &'static str {
-        "Starts runs for pull requests again after a failure, a conflict or a push during the run, and gives approvals \
-         that waited for the checks"
+        "Starts runs for pull requests again after a failure, a conflict, a push during the run or a repair of the base \
+         branch, and gives approvals that waited for the checks"
     }
 
     async fn run(&self, params: Object) -> Result<Value> {
@@ -193,6 +198,7 @@ impl MaintenanceJob for ReconcileJob {
         }
         let conflicts = conflict::restart(&self.router, &policy, &limits, self.name()).await?;
         let left = followups::run(&self.router, &policy).await?;
+        let bases = base::run(&self.router, &policy).await?;
         Ok(json!({
             "started": started,
             "examined": examined,
@@ -200,7 +206,9 @@ impl MaintenanceJob for ReconcileJob {
             "approved": left.approved,
             "conflicts_started": conflicts.started,
             "conflicts_checked": conflicts.checked,
-            "errors": errors + conflicts.errors + left.errors,
+            "base_repairs_started": bases.repairs,
+            "base_waits_released": bases.released,
+            "errors": errors + conflicts.errors + left.errors + bases.errors,
         }))
     }
 }

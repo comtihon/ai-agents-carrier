@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use carrier_core::{json, Value};
+use chrono::{DateTime, Utc};
 
 use super::api::{Installation, Repo};
 use super::events::GREEN_CONCLUSIONS;
@@ -66,26 +67,35 @@ pub(super) enum Look {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Green,
     Pending,
     Red,
 }
 
-struct Check {
-    name: String,
+pub(super) struct Check {
+    /// Of the check run; 0 for a commit status.
+    pub id: u64,
+    pub name: String,
     /// `github-actions`, or empty for a commit status.
-    app: String,
-    verdict: Verdict,
-    conclusion: String,
+    pub app: String,
+    pub verdict: Verdict,
+    pub conclusion: String,
+    pub completed_at: Option<DateTime<Utc>>,
     url: String,
 }
 
 /// Check runs and commit statuses of a commit, without those of `own_slug`.
 /// `None` when GitHub lists only a part.
-async fn checks(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -> ApiResult<Option<Vec<Check>>> {
+pub(super) async fn checks(
+    client: &Installation,
+    repo: &Repo,
+    sha: &str,
+    own_slug: &str,
+) -> ApiResult<Option<Vec<Check>>> {
     let runs = client.check_runs(repo, sha).await?;
     let Some(statuses) = all_statuses(client, repo, sha).await? else { return Ok(None) };
+    let time = |value: &Value| value.as_str().and_then(|at| at.parse().ok());
     let of_run = |run: &Value| {
         let conclusion = text(&run["conclusion"]);
         let verdict = match conclusion.as_str() {
@@ -94,7 +104,15 @@ async fn checks(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -
             _ => Verdict::Red,
         };
         let url = first_text([&run["html_url"], &run["details_url"]]);
-        Check { name: text(&run["name"]), app: text(&run["app"]["slug"]), verdict, conclusion, url }
+        Check {
+            id: run["id"].as_u64().unwrap_or_default(),
+            name: text(&run["name"]),
+            app: text(&run["app"]["slug"]),
+            verdict,
+            conclusion,
+            completed_at: time(&run["completed_at"]),
+            url,
+        }
     };
     let of_status = |status: &Value| {
         let state = text(&status["state"]).to_lowercase();
@@ -104,7 +122,8 @@ async fn checks(client: &Installation, repo: &Repo, sha: &str, own_slug: &str) -
             _ => Verdict::Red,
         };
         let (name, url) = (text(&status["context"]), text(&status["target_url"]));
-        Check { name, app: String::new(), verdict, conclusion: state, url }
+        let completed_at = time(&status["updated_at"]);
+        Check { id: 0, name, app: String::new(), verdict, conclusion: state, completed_at, url }
     };
     let own = |check: &Check| !check.app.is_empty() && check.app.eq_ignore_ascii_case(own_slug);
     let all = runs.iter().map(of_run).filter(|check| !own(check)).chain(statuses.iter().map(of_status));

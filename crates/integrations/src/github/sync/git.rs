@@ -61,7 +61,7 @@ impl Installation {
     }
 
     /// Whether rules protect the branch.
-    pub(super) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+    pub(in crate::github) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
         let path = format!("/repos/{}/branches/{}", repo.as_str(), branch_path(branch));
         Ok(self.get(&path, "reading the branch").await?["protected"] != false)
     }
@@ -104,7 +104,7 @@ impl Installation {
     }
 
     /// The text of a file; `None` when it is not UTF-8.
-    pub(super) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
+    pub(in crate::github) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
         let path = format!("/repos/{}/git/blobs/{}", repo.as_str(), encoded(blob));
         let answer = self.get(&path, "reading a file").await?;
         let packed: String = text(&answer["content"]).split_ascii_whitespace().collect();

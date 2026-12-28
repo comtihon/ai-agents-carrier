@@ -188,6 +188,10 @@ impl GitHub {
         Ok(slug)
     }
 
+    pub(super) fn base_notes(&self) -> super::base::Notes {
+        super::base::Notes::new(Arc::clone(&self.deps.claims))
+    }
+
     pub(super) fn followups(&self) -> Followups {
         Followups::new(Arc::clone(&self.deps.claims))
     }

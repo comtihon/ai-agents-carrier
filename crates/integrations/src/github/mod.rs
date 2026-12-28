@@ -11,6 +11,7 @@ pub mod api;
 mod app;
 mod apps;
 mod apps_admin;
+mod base;
 mod config;
 mod conflict;
 pub mod events;

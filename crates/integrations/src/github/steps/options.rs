@@ -17,7 +17,13 @@ impl Operation {
         // Reviews are always the main App's: it must know its own again.
         !matches!(
             self,
-            Self::GetIssue | Self::CheckPrOpen | Self::CheckMergeable | Self::SubmitReview | Self::DismissReviews
+            Self::GetIssue
+                | Self::CheckPrOpen
+                | Self::CheckMergeable
+                | Self::CheckBase
+                | Self::FixBase
+                | Self::SubmitReview
+                | Self::DismissReviews
         )
     }
 
@@ -64,6 +70,9 @@ impl Options {
         }
         if config.all && operation != Operation::DismissReviews {
             return invalid(format!("{} takes no all", operation.as_str()));
+        }
+        if operation != Operation::FixBase && config.diagnosis.is_some() {
+            return invalid(format!("{} takes no diagnosis", operation.as_str()));
         }
         if !reviews && config.verdict.is_some() {
             return invalid(format!("{} takes no verdict", operation.as_str()));
