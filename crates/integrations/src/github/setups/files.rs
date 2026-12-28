@@ -19,7 +19,7 @@ pub(super) enum Merging<'a> {
 }
 
 impl Merging<'_> {
-    fn path(self) -> &'static str {
+    pub(super) fn path(self) -> &'static str {
         match self {
             Self::Updates => MERGE,
             Self::Fork(_) => FORK_MERGE,
@@ -30,9 +30,9 @@ impl Merging<'_> {
 pub(super) const DEPENDABOT: &str = ".github/dependabot.yml";
 const DEPENDABOT_NAMES: [&str; 2] = [DEPENDABOT, ".github/dependabot.yaml"];
 pub(super) const WORKFLOWS: &str = ".github/workflows/";
-const MERGE: &str = ".github/workflows/dependabot-merge.yml";
-const FORK_MERGE: &str = ".github/workflows/carrier-fork-merge.yml";
-const APPROVED: &str = ".github/workflows/carrier-approved.yml";
+pub(super) const MERGE: &str = ".github/workflows/dependabot-merge.yml";
+pub(super) const FORK_MERGE: &str = ".github/workflows/carrier-fork-merge.yml";
+pub(super) const APPROVED: &str = ".github/workflows/carrier-approved.yml";
 const MERGE_TEXT: &str = include_str!("../../../packs/github/repository/dependabot-merge.yml");
 const APPROVED_TEXT: &str = include_str!("../../../packs/github/repository/carrier-approved.yml");
 
@@ -49,8 +49,15 @@ const FORK_HEADER: &str = "\
 # - the latest run of CI_WORKFLOW for exactly this head succeeded.
 #
 # The job has a token that can write and never checks out or runs anything of
-# the pull request. Keep it that way. GitHub switches Actions off in new forks:
-# switch them on under \"Actions\", or merge by hand.
+# the pull request. Keep it that way.
+#
+# GitHub switches Actions off in new forks, and scheduled workflows even where
+# Actions are on: enable both under \"Actions\", or merge by hand.
+#
+# A merge made with GITHUB_TOKEN starts no workflow, also none that runs on a
+# push to this branch, such as a build or a deployment. AFTER_MERGE names one
+# that is started after each merge. It needs the trigger `workflow_dispatch`,
+# and this job `actions: write`.
 ";
 
 /// File that shows a package manager → Dependabot's name for it. Of several in
@@ -75,7 +82,7 @@ const MANIFESTS: [(&str, &str); 14] = [
 const DEPTH: usize = 3;
 const MAX_DIRECTORIES: usize = 20;
 
-/// The default branch of a repository, as far as setups care.
+/// A branch of a repository, as far as setups care.
 pub(super) struct Snapshot {
     pub branch: String,
     pub commit: String,
@@ -85,36 +92,74 @@ pub(super) struct Snapshot {
     pub private: bool,
 }
 
-/// The workflow whose success the merge waits for, or what to ask.
-pub(super) fn ci_workflow(files: &Tree, options: &Object) -> Result<String, String> {
+/// Workflows of the repository's own.
+fn own_workflows(files: &Tree) -> Vec<&str> {
     let ours = [MERGE, FORK_MERGE, APPROVED];
-    let names: Vec<&str> = files
+    files
         .keys()
         .filter(|path| !ours.contains(&path.as_str()))
         .filter_map(|path| path.strip_prefix(WORKFLOWS))
         .filter(|name| !name.contains('/') && (name.ends_with(".yml") || name.ends_with(".yaml")))
-        .collect();
-    let listed = if names.is_empty() { "there are none".to_owned() } else { names.join(", ") };
-    if let Some(asked) =
-        options.get("ci_workflow").and_then(|name| name.as_str()).map(str::trim).filter(|n| !n.is_empty())
-    {
-        let found = names.iter().find(|name| **name == asked);
-        return found.map(|name| (*name).to_owned()).ok_or_else(|| {
-            format!("there is no workflow '{asked}' (option ci_workflow). Workflows of the repository: {listed}.")
-        });
+        .collect()
+}
+
+fn listed(names: &[&str]) -> String {
+    if names.is_empty() {
+        "there are none".to_owned()
+    } else {
+        names.join(", ")
     }
+}
+
+/// The workflow that the option `key` names; `None`: nobody answered it.
+fn named(files: &Tree, options: &Object, key: &str) -> Result<Option<String>, String> {
+    let asked = options.get(key).and_then(|name| name.as_str()).map(str::trim).filter(|name| !name.is_empty());
+    let Some(asked) = asked else { return Ok(None) };
+    let names = own_workflows(files);
+    if names.contains(&asked) {
+        return Ok(Some(asked.to_owned()));
+    }
+    Err(format!("there is no workflow '{asked}' (option {key}). Workflows of the repository: {}.", listed(&names)))
+}
+
+/// The workflow whose success the merge waits for, or what to ask.
+pub(super) fn ci_workflow(files: &Tree, options: &Object) -> Result<String, String> {
+    if let Some(asked) = named(files, options, "ci_workflow")? {
+        return Ok(asked);
+    }
+    let names = own_workflows(files);
     match names[..] {
         [only] => Ok(only.to_owned()),
         _ if names.contains(&"ci.yml") => Ok("ci.yml".to_owned()),
         _ => Err(format!(
             "Say which workflow has to succeed before an update is merged (option ci_workflow). Workflows of the \
-             repository: {listed}."
+             repository: {}.",
+            listed(&names)
         )),
     }
 }
 
+/// The workflow to start after a merge, if somebody named one.
+pub(super) fn after_merge_workflow(files: &Tree, options: &Object) -> Result<Option<String>, String> {
+    named(files, options, "after_merge_workflow")
+}
+
+/// What a merge waits for, and what waits for it.
+pub(super) struct Waits {
+    pub ci: String,
+    /// Started after each merge.
+    pub after: Option<String>,
+}
+
+/// The file that tells the merge workflow about an approval. GitHub takes it
+/// from the branch a pull request goes into.
+pub(super) fn approved_file(files: &Tree) -> Option<ProposedFile> {
+    let is_missing = !files.contains_key(APPROVED);
+    is_missing.then(|| ProposedFile { path: APPROVED.to_owned(), content: APPROVED_TEXT.to_owned() })
+}
+
 /// The merge workflow and the one that starts it, without those that are there.
-pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, ci: &str) -> Vec<ProposedFile> {
+pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, waits: &Waits) -> Vec<ProposedFile> {
     let (text, base) = match merging {
         Merging::Updates => (MERGE_TEXT.to_owned(), at.branch.as_str()),
         Merging::Fork(target) => (fork_merge(bot), target),
@@ -122,15 +167,20 @@ pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, ci: &s
     // JSON strings are YAML strings: no name can break out of its value.
     let mut text = text
         .replace("CARRIER_BOT: acme-carrier[bot]", &format!("CARRIER_BOT: {}", json!(bot)))
-        .replace("CI_WORKFLOW: ci.yml", &format!("CI_WORKFLOW: {}", json!(ci)))
+        .replace("CI_WORKFLOW: ci.yml", &format!("CI_WORKFLOW: {}", json!(waits.ci)))
         .replace("BASE: main", &format!("BASE: {}", json!(base)));
+    if let Some(after) = &waits.after {
+        text = text
+            .replace("AFTER_MERGE: \"\"", &format!("AFTER_MERGE: {}", json!(after)))
+            .replace("actions: read # write, if AFTER_MERGE is set", "actions: write");
+    }
     if at.private {
         // Its minutes are paid for.
         text = text.replace(r#"- cron: "*/10 * * * *" # private repository: "17 * * * *""#, r#"- cron: "17 * * * *""#);
     }
-    let files = [(merging.path(), text), (APPROVED, APPROVED_TEXT.to_owned())];
-    let missing = files.into_iter().filter(|(path, _)| !at.files.contains_key(*path));
-    missing.map(|(path, content)| ProposedFile { path: path.to_owned(), content }).collect()
+    let is_missing = !at.files.contains_key(merging.path());
+    let merge = is_missing.then(|| ProposedFile { path: merging.path().to_owned(), content: text });
+    merge.into_iter().chain(approved_file(&at.files)).collect()
 }
 
 /// The merge workflow for the pull requests `bot` opens in a fork: the same

@@ -144,7 +144,8 @@ impl Selection {
         };
         let target = target.unwrap_or_else(|| text(&view["default_branch"]));
         let allows_merge_commits = view["allow_merge_commit"] != false;
-        Ok(Ok(Fork { repo: repo.clone(), parent, target, source, allows_merge_commits }))
+        let has_issues = view["has_issues"] != false;
+        Ok(Ok(Fork { repo: repo.clone(), parent, target, source, allows_merge_commits, has_issues }))
     }
 }
 
@@ -171,6 +172,8 @@ pub(super) struct Fork {
     pub target: String,
     source: Source,
     pub allows_merge_commits: bool,
+    /// Where carrier asks about files that Actions run.
+    pub has_issues: bool,
 }
 
 /// How far a fork is behind.

@@ -110,7 +110,7 @@ impl Installation {
     }
 
     /// The text of a file; `None` when it is not UTF-8.
-    pub(super) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
+    pub(in crate::github) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
         let path = format!("/repos/{}/git/blobs/{}", repo.as_str(), encoded(blob));
         let answer = self.get(&path, "reading a file").await?;
         let packed: String = text(&answer["content"]).split_ascii_whitespace().collect();

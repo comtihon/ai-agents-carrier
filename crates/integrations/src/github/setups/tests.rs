@@ -8,10 +8,11 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationWorkflows
 use carrier_workflow::StepRegistry;
 
 use super::*;
-use crate::github::fixture::{pull, with, Files, Hub, REPO};
+use crate::github::fixture::{check, pull, with, Files, Hub, REPO};
 use crate::mcp::McpDeps;
 use crate::testing::{clients, Secrets};
 
+mod merging;
 mod versions;
 
 struct Everybody;
@@ -290,7 +291,10 @@ async fn an_open_proposal_is_not_opened_twice() {
     world.repository(&[CI, MANIFEST], false);
     let ours = |repo: &str| {
         let head = json!({"ref": "carrier/setup-github-1", "sha": "s", "repo": {"full_name": repo}});
-        with(pull(), json!({"number": 9, "head": head, "html_url": "https://github.com/acme/api/pull/9"}))
+        with(
+            pull(),
+            json!({"number": 9, "head": head, "base": {"ref": "main"}, "html_url": "https://github.com/acme/api/pull/9"}),
+        )
     };
     // Somebody's fork does not count.
     world.hub.pulls(&[ours("evil/api")]);

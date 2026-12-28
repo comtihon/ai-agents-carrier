@@ -433,7 +433,8 @@ assistant does the same with the [management MCP](mcp-integrations.md) tools
 3. **Set up.** This creates the agents, workflows and
    [routing rules](github.md#routing-rules) that are missing. If you allow it,
    carrier also opens **one pull request** in each repository with the files it
-   lacks. carrier never pushes them to your default branch. Files in
+   lacks (a second one, if a fork's updates go into a protected branch other than the
+   default one). carrier never pushes them to those branches. Files in
    `.github/workflows` need the [App `workflows`](#1-the-apps); without it you get
    their contents to add by hand.
 
@@ -559,6 +560,7 @@ upstream that you do not use is the simplest way to be asked less.
 | `forks` | none | The list. A listed fork without changes of its own is updated as well, without an agent |
 | `fork_settings` | none | By repository `target` (branch of the fork), `upstream` (branch of upstream) and `follow` (`branch`, or `release` for the latest published release). Without them both default branches count |
 | `ci_workflow` | asked for when it is not clear | The workflow that has to succeed before `carrier-fork-merge.yml` merges |
+| `after_merge_workflow` | none | The workflow `carrier-fork-merge.yml` starts after a merge. [Needed when a push to the branch builds or deploys](#after-a-merge) |
 
 **Before you start**
 
@@ -677,6 +679,11 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
   and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
   Carrier itself never merges into `main` or `master`. This merges what carrier's
   App labelled `carrier-approved`, when CI of exactly that head succeeded.
+  **A merge by this workflow starts no other workflow**{#after-a-merge}, also none that runs
+  on a push to the branch: GitHub does that for everything done with `GITHUB_TOKEN`. If one
+  builds or deploys, give it the trigger `workflow_dispatch`, set `AFTER_MERGE` to its file
+  name and `actions: read` to `actions: write`. It is then started once after the merges
+  of a run. The wizard writes both when you name it (`after_merge_workflow`).
 - `.github/workflows/carrier-approved.yml`: copy
   [`carrier-approved.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/carrier-approved.yml)
   as it is. It starts the merge as soon as carrier adds the label. Without it

@@ -73,6 +73,14 @@
         File in .github/workflows that must be green before an approved update
         is merged, such as test.yml. Asked for when it is not clear.
       type: text
+    - &after_merge_workflow
+      key: after_merge_workflow
+      name: Workflow to start after a merge
+      description: >-
+        GitHub starts no workflow for a merge that the repository's own workflow
+        makes. Name the file in .github/workflows that builds or deploys on a
+        push, such as deploy.yml; it needs the trigger workflow_dispatch.
+      type: text
   rules:
     # Green ones, too: nobody else looks at them.
     - name: "carrier: dependency updates"
@@ -138,3 +146,4 @@
           choices: [{value: branch, name: The branch}, {value: release, name: The latest release}]
       sets: {workflow: update-forks, step: forks, field: settings}
     - *ci_workflow
+    - *after_merge_workflow

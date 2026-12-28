@@ -26,9 +26,12 @@
 #   the pull request. Keep it that way. Names and labels only reach the script
 #   as environment variables.
 #
-# What you must configure: CARRIER_BOT, CI_WORKFLOW and BASE below. Merges made with GITHUB_TOKEN
-# start no other workflows. If a deployment has to start on a push to the base
-# branch, let it run on a schedule or give this job the token of an App.
+# What you must configure: CARRIER_BOT, CI_WORKFLOW and BASE below.
+#
+# A merge made with GITHUB_TOKEN starts no workflow, also none that runs on a
+# push to the base branch, such as a build or a deployment. If you have one,
+# give it the trigger `workflow_dispatch`, name its file in AFTER_MERGE and make
+# `actions: read` below `actions: write`: it is started after each merge.
 name: Dependabot merge
 
 on:
@@ -60,7 +63,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: read
-      actions: read
+      actions: read # write, if AFTER_MERGE is set
     steps:
       - name: Merge approved pull requests
         env:
@@ -74,6 +77,8 @@ jobs:
           # File of the workflow that has to succeed.
           CI_WORKFLOW: ci.yml
           BASE: main
+          # File of a workflow to start after a merge, on BASE.
+          AFTER_MERGE: ""
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -112,6 +117,7 @@ jobs:
           }
 
           numbers=${NUMBER:-$(gh pr list --author "app/${AUTHOR%\[bot\]}" --base "$BASE" --state open --limit 100 --json number --jq '.[].number')}
+          merged=""
           for number in $numbers; do
             pr=$(gh api "repos/$GH_REPO/pulls/$number")
             author=$(jq -r .user.login <<<"$pr")
@@ -127,7 +133,15 @@ jobs:
             if [ -n "$why" ]; then say "#$number: left open, $why"; continue; fi
             if gh pr merge "$number" --merge --match-head-commit "$head"; then
               say "#$number: merged at $head"
+              merged=yes
             else
               say "#$number: GitHub refused the merge, left open"
             fi
           done
+          if [ -n "$merged" ] && [ -n "$AFTER_MERGE" ]; then
+            if gh workflow run "$AFTER_MERGE" --ref "$BASE"; then
+              say "Started $AFTER_MERGE on $BASE"
+            else
+              say "GitHub did not start $AFTER_MERGE on $BASE: start it by hand"; exit 1
+            fi
+          fi

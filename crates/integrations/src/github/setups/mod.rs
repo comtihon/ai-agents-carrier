@@ -90,11 +90,10 @@ impl SetupSupport for GitHubSetups {
         let mut proposals = Vec::new();
         let forks = self.forks_of(keys, scope).await?;
         for place in places(keys, scope, &forks) {
-            let proposal = self.propose_in(&place, &scope.options).await;
-            proposals.push(proposal.unwrap_or_else(|error| Proposal {
-                target: place.target.to_owned(),
-                url: None,
-                detail: format!("carrier could not open a pull request: {error}"),
+            let proposed = self.propose_in(&place, &scope.options).await;
+            proposals.extend(proposed.unwrap_or_else(|error| {
+                let detail = format!("carrier could not open a pull request: {error}");
+                vec![Proposal { target: place.target.to_owned(), url: None, detail }]
             }));
         }
         Ok(proposals)
