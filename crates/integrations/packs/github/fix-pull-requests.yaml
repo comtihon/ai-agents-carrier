@@ -177,6 +177,7 @@ steps:
         title: Validate the change
         prompt: >-
           Check that the pull request in the request is safe for this repository and look at its checks.
+          Read the log of a failed check with the tool get_check_logs before you guess or compile.
           For a dependency update read the changelog for breaking changes and find where the dependency
           is used; for any other change check that it does what the pull request says and breaks nothing
           else. Change nothing. Verdict pass, or fail with what has to change.
@@ -245,7 +246,8 @@ steps:
         title: Fix the pull request
         prompt: >-
           Make the pull request in the request work on its own branch. If files are in conflict, finish
-          the merge with the tool merge_base_branch first. Then fix what fails because of the change or
+          the merge with the tool merge_base_branch first. Read the log of a failed check with the tool
+          get_check_logs before you guess or compile. Then fix what fails because of the change or
           what QA found, and leave alone what also fails on the base branch, unless the request says that
           this pull request repairs it. Commit large or generated
           files, such as lock files, with the tool upload_files. Never push to another
@@ -264,7 +266,8 @@ steps:
         title: Validate the fix
         prompt: >-
           Check the head commit the coder reported: is the change complete and is nothing worked around,
-          skipped or disabled? Wait for the checks of that commit. Change nothing. Verdict pass, or
+          skipped or disabled? Wait for the checks of that commit. Read the log of a failed check with the
+          tool get_check_logs before you guess or compile. Change nothing. Verdict pass, or
           fail with what has to change.
     limits: *limits
     request_template: *request

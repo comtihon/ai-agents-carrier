@@ -7,11 +7,12 @@ use carrier_core::{json, Error, Value};
 use carrier_net::HttpClient;
 use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::Method;
+use reqwest::{Method, RequestBuilder};
+use url::Url;
 
 use super::approval::harmless;
 use super::tokens::{AppTokens, Scope};
-use crate::shared::http::{context, exchange, ApiError, ApiResult, Reply};
+use crate::shared::http::{context, exchange, read_reply, ApiError, ApiResult, Reply};
 use crate::shared::json::{cut, items, text};
 
 const API_VERSION: &str = "2022-11-28";
@@ -77,15 +78,7 @@ impl Rest {
         what: &str,
         body: Option<&Value>,
     ) -> ApiResult<Value> {
-        let mut request = self
-            .http
-            .request(method, &format!("{}{path}", self.api_url))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "carrier")
-            .header("X-GitHub-Api-Version", API_VERSION);
-        if !token.is_empty() {
-            request = request.bearer_auth(token);
-        }
+        let mut request = self.request(method, path, token);
         let mut timeout = self.timeout;
         if let Some(body) = body {
             let body = body.to_string();
@@ -97,13 +90,50 @@ impl Rest {
         if reply.is_success() {
             return Ok(reply.json());
         }
-        let message = cut(&text(&reply.json()["message"]), 200);
-        let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
-        let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
-        Err(match limit(&reply, &message) {
-            Some(wait) => ApiError::limited(wait, why),
-            None => ApiError::refused(reply.status, why),
-        })
+        Err(refusal(&reply, what))
+    }
+
+    /// Where GitHub redirects a request to. Nothing is sent there.
+    pub async fn redirect(&self, path: &str, token: &str, what: &str) -> ApiResult<Url> {
+        let request = self.request(Method::GET, path, token).timeout(self.timeout);
+        let failed = |e| context(&format!("GitHub {what} failed"), e);
+        let response = self.http.send(request).await.map_err(failed)?;
+        if response.status().is_redirection() {
+            let location = response.headers().get("location").and_then(|location| location.to_str().ok());
+            let target = location.and_then(|location| response.url().join(location).ok());
+            return target
+                .ok_or_else(|| Error::Upstream(format!("GitHub {what} failed: a redirect to nowhere")).into());
+        }
+        let reply = read_reply(response).await.map_err(failed)?;
+        if reply.is_success() {
+            return Err(Error::Upstream(format!("GitHub {what} failed: no redirect in the answer")).into());
+        }
+        Err(refusal(&reply, what))
+    }
+
+    fn request(&self, method: Method, path: &str, token: &str) -> RequestBuilder {
+        let request = self
+            .http
+            .request(method, &format!("{}{path}", self.api_url))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "carrier")
+            .header("X-GitHub-Api-Version", API_VERSION);
+        if token.is_empty() {
+            request
+        } else {
+            request.bearer_auth(token)
+        }
+    }
+}
+
+/// What GitHub's error answer means.
+fn refusal(reply: &Reply, what: &str) -> ApiError {
+    let message = cut(&text(&reply.json()["message"]), 200);
+    let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
+    let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
+    match limit(reply, &message) {
+        Some(wait) => ApiError::limited(wait, why),
+        None => ApiError::refused(reply.status, why),
     }
 }
 
