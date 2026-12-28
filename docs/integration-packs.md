@@ -112,7 +112,8 @@ so with `needs_targets`, which counts the setups it includes as well.
   whether it is on. One that somebody edited stays. If it is older than the setup needs
   (`at_least`), that is a required need `workflow`, and nothing is installed until
   somebody resets it. carrier recognises an earlier version by its copy in
-  `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there.
+  `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
+  one for each text that was shipped under that number.
 - **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
   everybody who may write could change what a reviewer does.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person

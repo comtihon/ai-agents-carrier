@@ -9,22 +9,25 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
     let world = World::new().await;
     world.fork(&[CI], json!({}));
     let workflows: Arc<dyn Repository<WorkflowDefinition>> = world.store.repository();
-    let install_first = async |changes: Value| {
+    let install_first = async |text: &str, changes: Value| {
         world.apply(&["autofix"], false).await.unwrap();
         let mut stored = json!(workflows.get("github-fix-pull-requests").await.unwrap().unwrap());
-        let first: Value = serde_norway::from_str(EARLIER[0]).unwrap();
+        let first: Value = serde_norway::from_str(text).unwrap();
         for key in ["steps", "on_finish", "description", "pack_version"] {
             stored[key] = first[key].clone();
         }
         workflows.put(&serde_json::from_value(with(stored, changes)).unwrap()).await.unwrap();
     };
-    install_first(json!({"description": "ours"})).await;
+    install_first(EARLIER[0], json!({"description": "ours"})).await;
     let refused = world.apply_forks(json!({})).await;
     assert!(matches!(&refused, Err(Error::Conflict(why)) if why.contains("needs version 2")), "{refused:?}");
     assert!(workflows.get("github-update-forks").await.unwrap().is_none());
 
-    install_first(json!({})).await;
-    world.apply_forks(json!({})).await.unwrap();
-    let steps = workflows.get("github-fix-pull-requests").await.unwrap().unwrap().steps;
-    assert!(steps.iter().any(|step| step.id == "forward"));
+    // Two texts were shipped as version 1.
+    for text in EARLIER {
+        install_first(text, json!({})).await;
+        world.apply_forks(json!({})).await.unwrap();
+        let steps = workflows.get("github-fix-pull-requests").await.unwrap().unwrap().steps;
+        assert!(steps.iter().any(|step| step.id == "forward"));
+    }
 }

@@ -42,8 +42,9 @@ pub(super) fn refreshed(
     let is_version = |earlier: &&PackWorkflow| {
         earlier.default_key == workflow.default_key && stored.pack_version.as_ref() == Some(&earlier.pack_version)
     };
-    let earlier = pack.earlier.iter().find(is_version)?;
-    PackDefinition::of(&with_options(earlier)).is_in(stored).then(|| with_options(workflow))
+    // Different texts were shipped under one number.
+    let is_unchanged = |earlier: &PackWorkflow| PackDefinition::of(&with_options(earlier)).is_in(stored);
+    pack.earlier.iter().filter(is_version).any(is_unchanged).then(|| with_options(workflow))
 }
 
 /// What stands in the way of `parts` when `workflow` is installed as `stored`.
