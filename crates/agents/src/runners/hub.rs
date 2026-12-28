@@ -58,7 +58,9 @@ pub(super) struct Session {
     closing: watch::Sender<Option<u16>>,
     waiting: Answers,
     next: AtomicU64,
-    asked_to_update: AtomicBool,
+    registered: AtomicBool,
+    /// The socket is no longer served.
+    pub(super) gone: CancellationToken,
 }
 
 /// What the socket of a [`Session`] has to do.
@@ -101,7 +103,8 @@ impl Session {
             closing,
             waiting: Answers::default(),
             next: AtomicU64::new(1),
-            asked_to_update: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+            gone: CancellationToken::new(),
         };
         (Arc::new(session), Orders { messages, closing: closed })
     }
@@ -124,10 +127,10 @@ impl Session {
         });
     }
 
-    /// True once: a machine is offered its release when it connects, not each
+    /// True once: what a machine is told when it connects is not repeated each
     /// time it says something about itself.
-    pub(super) fn may_ask_to_update(&self) -> bool {
-        !self.asked_to_update.swap(true, Ordering::Relaxed)
+    pub(super) fn is_first_registration(&self) -> bool {
+        !self.registered.swap(true, Ordering::Relaxed)
     }
 
     pub(super) async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
@@ -139,6 +142,10 @@ impl Session {
         tokio::time::timeout(timeout, rx)
             .await
             .map_or(Err(CallError::TimedOut), |answer| answer.unwrap_or(Err(CallError::Offline)))
+    }
+
+    pub(super) async fn request(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.call(method, params, REQUEST_TIMEOUT).await
     }
 
     pub(super) fn answered(&self, message: &Value) {
@@ -341,7 +348,7 @@ impl RunnerHub {
     /// Ask a connected machine for something.
     pub async fn call(&self, runner_id: &str, method: &str, params: Value) -> Result<Value, CallError> {
         match self.session(runner_id) {
-            Some(session) => session.call(method, params, REQUEST_TIMEOUT).await,
+            Some(session) => session.request(method, params).await,
             None => Err(CallError::Offline),
         }
     }

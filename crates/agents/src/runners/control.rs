@@ -13,6 +13,7 @@ use super::hub::{told_to_close, Orders, Session, CLOSE_SUPERSEDED};
 use super::updates::is_commit;
 use super::{
     agent_auth, agent_names, authenticate, default_agent, reported, AuthenticatedRunner, ProxyUpdates, RunnerHub,
+    RunnerWorkspaces,
 };
 use crate::acp::{BoxSocket, Frame};
 use crate::model::{edit, Runner, UpdateSettings};
@@ -51,11 +52,12 @@ async fn close(socket: &mut BoxSocket) {
 pub struct RunnerSockets {
     hub: Arc<RunnerHub>,
     updates: Arc<ProxyUpdates>,
+    workspaces: RunnerWorkspaces,
 }
 
 impl RunnerSockets {
-    pub fn new(hub: Arc<RunnerHub>, updates: Arc<ProxyUpdates>) -> Self {
-        Self { hub, updates }
+    pub fn new(hub: Arc<RunnerHub>, updates: Arc<ProxyUpdates>, workspaces: RunnerWorkspaces) -> Self {
+        Self { hub, updates, workspaces }
     }
 
     fn runners(&self) -> &dyn Repository<Runner> {
@@ -78,6 +80,7 @@ impl RunnerSockets {
     /// Serve a control socket until it ends.
     pub async fn serve_control(&self, runner: &AuthenticatedRunner, mut socket: BoxSocket) {
         let (session, Orders { mut messages, mut closing }) = Session::new(&runner.id);
+        let _gone = session.gone.clone().drop_guard();
         if !self.hub.attach(&session) {
             send(&mut socket, Frame::Close { code: CLOSE_SUPERSEDED, reason: String::new() }).await;
             close(&mut socket).await;
@@ -185,9 +188,13 @@ impl RunnerSockets {
                     reply(("result", json!({ "runner_id": runner.id, "name": runner.name })));
                     // The machine answers requests only once it is registered,
                     // and the answer comes through this very loop.
-                    if session.may_ask_to_update() {
+                    if session.is_first_registration() {
                         let (updates, id) = (Arc::clone(&self.updates), runner.id);
                         tokio::spawn(async move { updates.ask_connected(&id).await });
+                        let (workspaces, session) = (self.workspaces.clone(), Arc::clone(session));
+                        tokio::spawn(async move {
+                            session.gone.run_until_cancelled(workspaces.keep_waiting(&session)).await;
+                        });
                     }
                 }
                 Ok(None) => reply((
