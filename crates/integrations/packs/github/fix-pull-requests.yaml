@@ -44,7 +44,7 @@
 #     docs/github.md). Without it everything works, except that a person has to
 #     change these files, and also has to finish a conflict when the base branch
 #     changed them. If your one App has Workflows: write itself, delete the
-#     four lines `app: workflows` and `fallback_app: workflows`, and write
+#     five settings `app: workflows` and `fallback_app: workflows`, and write
 #     `github_fallback_app: main`.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
@@ -140,6 +140,9 @@ steps:
       # update goes on, now that the checks of both sides are known.
       - {when: "base['result']['status'] == 'broken' and github_event.get('upstream')", next: before}
       - {when: "base['result']['status'] == 'broken'", next: fix_base}
+      # The base branch moved on during this run, which may be all it takes.
+      - {when: "base['result']['status'] == 'outdated' and sync['result']['status'] == 'conflict'", next: tell_branch}
+      - {when: "base['result']['status'] == 'outdated'", next: sync_first}
       # They had failed by chance and run again.
       - {when: "base['result']['status'] == 'rerun'", next: before}
       - {next: repair}
@@ -395,12 +398,20 @@ steps:
     type: github
     operation: fix_base
     diagnosis: "{work.blocked_by_repository}"
+    fallback_app: workflows
     max_loops: 4
     output_key: repair_of_base
   - id: base_told
     type: switch
     routes:
       - {when: "repair_of_base['result']['status'] == 'waiting'", next: tell_waiting}
+      # The base branch moved on, or was just repaired. A conflict in files may
+      # be one the coder has solved since.
+      - when: >-
+          repair_of_base['result']['status'] == 'outdated' and sync['result']['status'] == 'conflict' and
+          not sync['result']['conflicts']
+        next: tell_branch
+      - {when: "repair_of_base['result']['status'] == 'outdated'", next: sync_first}
       - {when: "work.get('blocked_by_repository')", next: tell_repository}
       - {next: tell_base}
   - id: tell_waiting

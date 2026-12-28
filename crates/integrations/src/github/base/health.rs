@@ -4,11 +4,13 @@
 use std::time::Duration;
 
 use carrier_core::Value;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::Serialize;
 
 use super::actions::APP;
-use super::notes::{key, Asked, Name, Notes, KEEP};
+use super::effects;
+use super::notes::{fix_key, key, Asked, End, Fix, Name, Notes, KEEP};
+use super::tip::{is_within, OnBase, Tip, FRESH};
 use super::BRANCH;
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
@@ -19,9 +21,6 @@ use crate::github::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
 
-/// How long the result of a check stands for its branch: tools it installs
-/// change without a commit. Nothing runs again more often than this.
-const FRESH: Duration = Duration::from_secs(6 * 3600);
 /// GitHub shows the old results for a moment after it was asked to run a
 /// check again. After this time it did not do it.
 const LAG: Duration = Duration::from_secs(5 * 60);
@@ -33,6 +32,9 @@ pub(in crate::github) enum Status {
     Broken,
     /// One of them does not, so the pull request has to be repaired.
     Healthy,
+    /// The base branch moved on and is not known to be broken: the pull request
+    /// needs what is new there first. At most once for each run.
+    Outdated,
     /// The checks of the pull request are not red any more or run again: they
     /// had failed by chance.
     Rerun,
@@ -63,6 +65,7 @@ pub(in crate::github) struct Patient<'a> {
     pub number: u64,
     /// Carrier's App, whose own checks do not count.
     pub own_slug: &'a str,
+    pub run_id: &'a str,
 }
 
 /// A pull request's checks and those of its base branch.
@@ -70,20 +73,23 @@ pub(super) struct Case {
     pub pr: Value,
     pub head: String,
     pub base: String,
-    pub tip: String,
+    pub tip: Tip,
     pub checks: Vec<Check>,
-    on_base: Vec<Check>,
+    /// The repair of the base branch, if one is open.
+    pub repair: Option<Fix>,
 }
 
-/// What the base branch says about a red check.
-enum OnBase<'a> {
-    Red,
-    Green,
-    Running,
-    /// This is too old to say anything.
-    Old(&'a Check),
-    /// It never ran there.
-    Missing,
+/// How a pull request with red checks stands to its base branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Every red check fails there, or is being repaired.
+    Broken,
+    /// The pull request lacks commits of the base branch, which may be what its
+    /// checks need.
+    Outdated,
+    /// It has everything, and the base branch passes all of them.
+    Passes,
+    Unsure,
 }
 
 /// What became of the wish to run a check again.
@@ -91,10 +97,6 @@ enum Request {
     Asked,
     /// Carrier must not or cannot.
     Refused(String),
-}
-
-fn is_within(at: DateTime<Utc>, time: Duration) -> bool {
-    (Utc::now() - at).to_std().unwrap_or_default() < time
 }
 
 /// A refusal is an answer; anything that may pass is an error.
@@ -110,20 +112,21 @@ impl Case {
         self.checks.iter().filter(|check| check.verdict == Verdict::Red)
     }
 
-    fn on_base(&self, check: &Check) -> OnBase<'_> {
-        let name = Name::from(check);
-        let Some(there) = self.on_base.iter().find(|other| name.is_of(other)) else { return OnBase::Missing };
-        match there.verdict {
-            Verdict::Pending => OnBase::Running,
-            _ if !there.completed_at.is_some_and(|at| is_within(at, FRESH)) => OnBase::Old(there),
-            Verdict::Red => OnBase::Red,
-            Verdict::Green => OnBase::Green,
-        }
-    }
-
-    /// Whether the base branch passes every red check, as of now.
-    pub fn is_base_green(&self) -> bool {
-        self.red().all(|check| matches!(self.on_base(check), OnBase::Green))
+    /// What the base branch says about each red check.
+    fn answers(&self) -> Vec<(&Check, OnBase<'_>)> {
+        let answer = |check| {
+            let name = Name::from(check);
+            // What the branch said before the repair was opened is what misled
+            // everybody. A merge with a workflow's token starts no checks.
+            let is_repaired = |fix: &Fix| {
+                fix.checks.contains(&name) && !self.tip.passes_since(std::slice::from_ref(&name), fix.opened)
+            };
+            if self.repair.as_ref().is_some_and(is_repaired) {
+                return (check, OnBase::Red);
+            }
+            (check, self.tip.says(&name))
+        };
+        self.red().map(answer).collect()
     }
 
     pub fn is_base_fix(&self) -> bool {
@@ -137,7 +140,7 @@ impl Case {
     }
 
     fn health(&self, status: Status, reason: impl Into<Option<String>>) -> Health {
-        Health { status, base_branch: self.base.clone(), base_sha: self.tip.clone(), reason: reason.into() }
+        Health { status, base_branch: self.base.clone(), base_sha: self.tip.sha.clone(), reason: reason.into() }
     }
 }
 
@@ -155,9 +158,47 @@ impl Patient<'_> {
         }
         let (head, base) = (text(&pr["head"]["sha"]), text(&pr["base"]["ref"]));
         let of_head = checks(client, repo, &head, own_slug).await?.unwrap_or_default();
-        let tip = client.branch_sha(repo, &base).await?;
-        let on_base = checks(client, repo, &tip, own_slug).await?.unwrap_or_default();
-        Ok(Ok(Case { pr, head, base, tip, checks: of_head, on_base }))
+        let tip = Tip::of(client, repo, &base, own_slug).await?;
+        let mut case = Case { pr, head, base, tip, checks: of_head, repair: None };
+        // Neither of these ever waits for a repair.
+        if !case.is_base_fix() && !case.is_fork_update(repo) {
+            case.repair = self.open_repair(&case.base).await?;
+        }
+        Ok(Ok(case))
+    }
+
+    /// The repair of `base` that is open now, whatever `github.reconcile`
+    /// noticed so far.
+    async fn open_repair(&self, base: &str) -> ApiResult<Option<Fix>> {
+        let known: Option<Fix> = self.notes().read(&fix_key(self.repo.as_str(), base)).await?;
+        let Some(fix) = known.filter(|fix| fix.end.is_none()) else { return Ok(None) };
+        let pr = self.client.pull(self.repo, fix.number).await?;
+        Ok(End::of(&pr).is_none().then_some(fix))
+    }
+
+    /// What is known about the base branch, compared with what the pull request
+    /// contains.
+    pub(super) async fn standing(&self, case: &Case) -> ApiResult<Standing> {
+        let answers = case.answers();
+        let all = |is: fn(&OnBase<'_>) -> bool| answers.iter().all(|(_, there)| is(there));
+        if all(|there| matches!(there, OnBase::Red)) {
+            return Ok(Standing::Broken);
+        }
+        if self.client.compare(self.repo, &case.tip.sha, &case.head).await?.behind > 0 {
+            return Ok(Standing::Outdated);
+        }
+        Ok(if all(|there| matches!(there, OnBase::Green)) { Standing::Passes } else { Standing::Unsure })
+    }
+
+    /// Whether this run may be sent back to bring the branch up to date. Once:
+    /// a base branch that moves all the time must not keep it from the work.
+    async fn may_sync(&self, case: &Case) -> ApiResult<bool> {
+        let (notes, key) = (self.notes(), key("synced", self.repo, &format!("{}:{}", self.number, self.run_id)));
+        if notes.write_once(&key, &case.head, KEEP).await? {
+            return Ok(true);
+        }
+        // The answer got lost, and nothing was done about it.
+        Ok(notes.read::<String>(&key).await?.as_ref() == Some(&case.head))
     }
 
     pub async fn look(&self) -> ApiResult<Look> {
@@ -170,9 +211,16 @@ impl Patient<'_> {
             let reason = format!("the checks of {} did not finish in time", case.base);
             Ok(Look::Wait(case.health(Status::Unknown, reason)))
         };
-        let answers: Vec<(&Check, OnBase<'_>)> = case.red().map(|check| (check, case.on_base(check))).collect();
+        let answers = case.answers();
         if answers.is_empty() {
             return done(Status::Rerun, None);
+        }
+        match self.standing(&case).await? {
+            Standing::Broken => return done(Status::Broken, None),
+            Standing::Outdated if self.may_sync(&case).await? => {
+                return done(Status::Outdated, Some(format!("the pull request lacks commits of {}", case.base)));
+            }
+            _ => {}
         }
         let green: Vec<&Check> =
             answers.iter().filter(|(_, there)| matches!(there, OnBase::Green)).map(|(check, _)| *check).collect();
@@ -185,7 +233,10 @@ impl Patient<'_> {
         // Nothing runs again when the answer would not depend on it.
         let hopeless = |check: &Check, there: &OnBase<'_>| match there {
             OnBase::Missing => Some(format!("{} never ran on {}", check.name, case.base)),
-            OnBase::Old(old) if old.verdict == Verdict::Green && old.app != APP => {
+            OnBase::Mixed => {
+                Some(format!("several checks of {} are called {} and do not agree", case.base, check.name))
+            }
+            OnBase::Old { check: old, is_red: false } if old.app != APP => {
                 Some(format!("{} ran on {} long ago, and only GitHub Actions can run it again", old.name, case.base))
             }
             _ => None,
@@ -198,10 +249,10 @@ impl Patient<'_> {
         for (_, there) in &answers {
             match there {
                 OnBase::Running => is_running = true,
-                OnBase::Old(old) => match self.ask_again(&case, old).await? {
+                OnBase::Old { check: old, is_red } => match self.ask_again(&case, old).await? {
                     Request::Asked => is_running = true,
                     // Red is the best that is known then.
-                    Request::Refused(_) if old.verdict == Verdict::Red => {}
+                    Request::Refused(_) if *is_red => {}
                     Request::Refused(why) => unknown = Some(why),
                 },
                 _ => {}
@@ -233,7 +284,7 @@ impl Patient<'_> {
             Err(error) => return refused(error),
         };
         let notes = self.notes();
-        let asked = key("rerun", self.repo, &format!("{}:{run}", case.tip));
+        let asked = key("rerun", self.repo, &format!("{}:{run}", case.tip.sha));
         if let Some(Asked { at }) = notes.read(&asked).await? {
             return Ok(if is_within(at, LAG) {
                 Request::Asked
@@ -241,15 +292,16 @@ impl Patient<'_> {
                 Request::Refused(format!("GitHub did not run {} on {} again", check.name, case.base))
             });
         }
-        if let Some(why) = self.has_effects(&writer, case, run).await? {
-            return Ok(Request::Refused(why));
+        match self.has_effects(&writer, case, run).await {
+            Ok(None) => {}
+            Ok(Some(why)) => return Ok(Request::Refused(why)),
+            Err(error) => return refused(error),
         }
         if !notes.write_once(&asked, &Asked { at: Utc::now() }, FRESH).await? {
             return Ok(Request::Asked);
         }
-        let red: Vec<Name> = case.on_base.iter().filter(|c| c.verdict == Verdict::Red).map(Name::from).collect();
         // The first one saw the results before any of them was run again.
-        notes.write_once(&key("red", self.repo, &case.tip), &red, FRESH * 2).await?;
+        notes.write_once(&key("red", self.repo, &case.tip.sha), &case.tip.red(), FRESH * 2).await?;
         match writer.rerun(self.repo, run, false).await {
             Ok(()) => {
                 let repo = self.repo.as_str();
@@ -263,31 +315,38 @@ impl Patient<'_> {
         }
     }
 
-    /// Why the run on the base branch must not be repeated: a job that pull
-    /// requests do not have may release or deploy something.
-    async fn has_effects(&self, client: &Installation, case: &Case, run: u64) -> ApiResult<Option<String>> {
-        let Some(jobs) = client.jobs(self.repo, run).await? else {
+    /// Why the run on the base branch must not be repeated: it may release or
+    /// deploy something.
+    async fn has_effects(&self, writer: &Installation, case: &Case, run: u64) -> ApiResult<Option<String>> {
+        let Some(jobs) = writer.jobs(self.repo, run).await? else {
             return Ok(Some("the workflow has more jobs than GitHub lists".into()));
         };
         let runs_in_pull = |name: &str| {
             case.checks.iter().any(|check| check.app == APP && check.name == name && check.conclusion != "skipped")
         };
         let only_there = jobs.iter().find(|job| job["conclusion"] != "skipped" && !runs_in_pull(&text(&job["name"])));
-        Ok(only_there.map(|job| {
-            format!(
-                "the workflow also runs {} on {}, which it does not for pull requests: it may deploy or release \
-                 something, so carrier does not run it again",
-                text(&job["name"]),
-                case.base
-            )
-        }))
+        let why = match only_there {
+            Some(job) => {
+                let name = text(&job["name"]);
+                Some(format!("the workflow also runs {name} on {}, which it does not for pull requests", case.base))
+            }
+            None => {
+                let (path, name) = writer.workflow_of_run(self.repo, run).await?;
+                let default = match text(&case.pr["base"]["repo"]["default_branch"]) {
+                    branch if branch.is_empty() || branch == case.base => case.tip.sha.clone(),
+                    branch => self.client.branch_sha(self.repo, &branch).await?,
+                };
+                effects::of_workflow(self.client, self.repo, (&path, &name), &case.tip.sha, &default).await?
+            }
+        };
+        Ok(why.map(|why| format!("{why}: it may deploy or release something, so carrier does not run it again")))
     }
 
     /// The base branch passes `checks`. If it did only when they ran again,
     /// they fail by chance: run those of the pull request again, once.
     async fn retry(&self, case: &Case, checks: &[&Check]) -> ApiResult<Request> {
         let notes = self.notes();
-        let were_red: Vec<Name> = notes.read(&key("red", self.repo, &case.tip)).await?.unwrap_or_default();
+        let were_red: Vec<Name> = notes.read(&key("red", self.repo, &case.tip.sha)).await?.unwrap_or_default();
         let by_chance = |check: &&&Check| check.app == APP && were_red.iter().any(|name| name.is_of(check));
         if checks.iter().filter(by_chance).count() < checks.len() {
             return Ok(Request::Refused(format!("{} passes them", case.base)));

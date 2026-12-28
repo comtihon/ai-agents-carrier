@@ -5,7 +5,7 @@ use reqwest::Method;
 
 use crate::github::api::{Installation, Repo};
 use crate::shared::http::ApiResult;
-use crate::shared::json::items;
+use crate::shared::json::{items, text};
 
 /// The App whose check runs are jobs of GitHub Actions.
 pub(super) const APP: &str = "github-actions";
@@ -17,6 +17,14 @@ impl Installation {
         let path = format!("/repos/{}/actions/jobs/{job}", repo.as_str());
         let run = self.get(&path, "reading the job").await?["run_id"].as_u64();
         run.ok_or_else(|| Error::Upstream("GitHub's answer names no workflow run".into()).into())
+    }
+
+    /// The file and the name of the workflow a run belongs to.
+    pub(super) async fn workflow_of_run(&self, repo: &Repo, run: u64) -> ApiResult<(String, String)> {
+        let path = format!("/repos/{}/actions/runs/{run}", repo.as_str());
+        let run = self.get(&path, "reading the workflow run").await?;
+        let file = text(&run["path"]);
+        Ok((file.split('@').next().unwrap_or_default().to_owned(), text(&run["name"])))
     }
 
     /// The jobs of a run's last attempt; `None` when there are more than

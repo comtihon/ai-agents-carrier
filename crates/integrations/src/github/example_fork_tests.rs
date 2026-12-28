@@ -224,6 +224,12 @@ async fn a_fork_that_broke_without_a_commit_gets_its_update_and_no_repair() {
     world.hub.checks("both", json!([lint(8, "failure", 0)]));
     let rerun = format!("POST {REPO}/actions/runs/50/rerun");
     let red = json!({"check_runs": [lint(6, "failure", 0)]});
+    // What the run did; the merge above is about other files.
+    let path = ".github/workflows/ci.yml";
+    world
+        .hub
+        .files("ci", &[(path, FILE, "name: CI\non: [push, pull_request]\njobs: {lint: {steps: [{run: lint}]}}\n")]);
+    let fifty = format!("GET {REPO}/actions/runs/50");
     world
         .hub
         .api
@@ -233,6 +239,9 @@ async fn a_fork_that_broke_without_a_commit_gets_its_update_and_no_repair() {
             200,
             json!({"jobs": [{"name": "lint", "conclusion": "success"}]}),
         )
+        .on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "ci"}}))
+        .on(&fifty, 200, json!({"path": path, "name": "CI"}))
+        .when(&fifty, &format!("GET {REPO}/git/commits/tip"), 200, json!({"tree": {"sha": "citree"}}))
         .on(&rerun, 201, json!({}))
         .when(&rerun, &format!("GET {REPO}/commits/tip/check-runs"), 200, red);
     world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));

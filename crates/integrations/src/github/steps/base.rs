@@ -42,7 +42,8 @@ impl GitHubNode {
     ) -> Result<Done> {
         let config = self.github.config().await?;
         let own_slug = config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default();
-        let patient = Patient { github: &self.github, client, repo, number: waiting.number, own_slug };
+        let patient =
+            Patient { github: &self.github, client, repo, number: waiting.number, own_slug, run_id: &ctx.run_id };
         match self.config.operation {
             Operation::FixBase => self.fix_base(ctx, patient, waiting).await,
             _ => self.check_base(&ctx.state, patient, waiting).await,
@@ -71,9 +72,9 @@ impl GitHubNode {
         let blocked = Blocked {
             patient,
             installation: &waiting.subject.installation,
-            run_id: &ctx.run_id,
             rule: ctx.state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default(),
             diagnosis: render(self.config.diagnosis.as_ref(), &ctx.state),
+            fallback_app: self.options.fallback_app.as_deref(),
         };
         let failed = match blocked.fix().await {
             Ok(Answer::Over(reason)) => return Ok(Done::Cancel(reason)),

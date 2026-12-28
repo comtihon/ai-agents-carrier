@@ -7,14 +7,21 @@
 //! for it are remembered in [`notes`]. [`release`], a part of
 //! `github.reconcile`, starts the workflow for the repair, and again for each
 //! blocked pull request once the base branch works.
+//!
+//! All of them ask the same two things first: what is known at the [`tip`] of
+//! the base branch, and whether the pull request contains it
+//! ([`health::Case::standing`]). One that does not is brought up to date before
+//! an agent or a person looks at it.
 
 mod actions;
+mod effects;
 mod fix;
 mod health;
 mod notes;
 mod release;
 #[cfg(test)]
 mod tests;
+mod tip;
 
 pub(super) use fix::{Answer, Blocked};
 pub(super) use health::{Look, Patient};
