@@ -13,6 +13,8 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationScopes, I
 
 use crate::support::{registry, user, TestAccess, World};
 
+mod versions;
+
 const WATCH: &str = "
 default_key: watch
 pack_version: 1
@@ -171,11 +173,14 @@ struct Fixture {
 }
 
 fn fixture(configured: bool, open: bool) -> Fixture {
+    fixture_of(Pack::embedded("hub", &[WATCH, REPAIR, NIGHTLY], &AGENTS).unwrap(), SETUPS, configured, open)
+}
+
+fn fixture_of(pack: Pack, setups: &str, configured: bool, open: bool) -> Fixture {
     let world = World::new();
     let support =
         Arc::new(HubSupport { open, rules: Mutex::default(), proposed: Mutex::default(), options: Mutex::default() });
-    let pack = Pack::embedded("hub", &[WATCH, REPAIR, NIGHTLY], &AGENTS).unwrap();
-    let offer = Offer { setups: Setups::parse(SETUPS, &pack).unwrap(), support: support.clone() };
+    let offer = Offer { setups: Setups::parse(setups, &pack).unwrap(), support: support.clone() };
     let deps = IntegrationDeps {
         registry: Arc::new(registry(&world.script)),
         workflows: Arc::new(world.store.repository::<WorkflowDefinition>()),

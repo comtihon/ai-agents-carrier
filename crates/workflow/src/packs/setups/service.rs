@@ -7,6 +7,7 @@ use carrier_core::{json, Error, Object, Result, Value};
 use chrono::Utc;
 
 use super::casting::{castings, Staffed};
+use super::versions;
 use super::{
     known_target, Applied, Installed, InstalledItem, Need, NeedStatus, Offer, OptionView, Place, Scope, Selection,
     Setup, SetupView, SetupsView,
@@ -69,10 +70,13 @@ impl IntegrationWorkflows {
         for setup in offer.setups.iter() {
             let parts = offer.setups.with_included(std::slice::from_ref(&setup.key))?;
             let mut workflows = Vec::new();
-            let mut staffed = Vec::new();
+            let (mut staffed, mut outdated) = (Vec::new(), Vec::new());
             for workflow in workflows_of(pack, &parts) {
                 let stored = self.deps.workflows.get(&workflow_id(name, &workflow.default_key, GLOBAL)).await?;
                 let row = default_workflow(pack, workflow, GLOBAL, stored.as_ref());
+                if let Some(stored) = stored.as_ref().filter(|_| row.state != DefaultState::Missing) {
+                    outdated.extend(versions::need(pack, offer, &parts, workflow, stored));
+                }
                 let (steps, owner_id) = match stored.filter(|_| row.state != DefaultState::Missing) {
                     Some(stored) => (stored.steps, stored.ownership.owner_id),
                     None => (workflow.definition.steps.clone(), owner(caller).map(str::to_owned)),
@@ -80,15 +84,17 @@ impl IntegrationWorkflows {
                 staffed.push(Staffed { key: workflow.default_key.clone(), steps, owner_id });
                 workflows.push(row);
             }
-            let needs = offer.support.needs(&unique(parts.iter().flat_map(|s| &s.needs)), &scope).await?;
+            let mut needs = offer.support.needs(&unique(parts.iter().flat_map(|s| &s.needs)), &scope).await?;
             let there = workflows.iter().all(|w| w.state != DefaultState::Missing);
+            let installed = there && outdated.is_empty() && offer.support.has_rules(&rules_of(&parts)).await?;
+            needs.extend(outdated);
             setups.push(SetupView {
                 key: setup.key.clone(),
                 name: setup.name.clone(),
                 description: setup.description.clone(),
                 includes: setup.includes.clone(),
                 needs_targets: needs_targets(&parts),
-                installed: there && offer.support.has_rules(&rules_of(&parts)).await?,
+                installed,
                 workflows,
                 agents: castings(&staffed, &agents),
                 options: options_of(&parts, &options),
@@ -141,15 +147,16 @@ impl IntegrationWorkflows {
         let chosen = placed(offer, &chosen);
         let needs = unique(parts.iter().flat_map(|s| &s.needs));
         let blocking = |need: &Need| need.required && need.status != NeedStatus::Done;
-        let missing: Vec<String> =
-            offer.support.needs(&needs, &scope).await?.into_iter().filter(blocking).map(text).collect();
+        let workflows = workflows_of(pack, &parts);
+        let mut standing = offer.support.needs(&needs, &scope).await?;
+        standing.extend(self.outdated(pack, offer, &parts, &workflows).await?);
+        let missing: Vec<String> = standing.into_iter().filter(blocking).map(text).collect();
         if !missing.is_empty() {
             return Err(Error::Conflict(format!("not possible yet. {}", missing.join(" "))));
         }
         if !rules.is_empty() {
             offer.support.check_rules(&rules, &scope.targets).await?;
         }
-        let workflows = workflows_of(pack, &parts);
         let agents: Vec<&AgentDefinition> = pack.agents.iter().filter(|agent| is_used(agent, &parts)).collect();
         self.check_free(pack, &agents, &workflows).await?;
 
@@ -163,7 +170,7 @@ impl IntegrationWorkflows {
             applied.agents.push(InstalledItem { id: agent.id.clone(), outcome });
         }
         for workflow in workflows {
-            applied.workflows.push(self.install(pack, workflow, &chosen, caller).await?);
+            applied.workflows.push(self.install((pack, offer), workflow, &chosen, caller).await?);
         }
         // Last: they start the workflows.
         if !rules.is_empty() {
@@ -179,10 +186,30 @@ impl IntegrationWorkflows {
         Ok(applied)
     }
 
-    /// Of a workflow that is there only the fields of `chosen` are touched.
-    async fn install(
+    /// The needs of `parts` that are about installed workflows.
+    async fn outdated(
         &self,
         pack: &Pack,
+        offer: &Offer,
+        parts: &[&Setup],
+        workflows: &[&PackWorkflow],
+    ) -> Result<Vec<Need>> {
+        let mut needs = Vec::new();
+        for workflow in workflows {
+            let id = workflow_id(&pack.integration, &workflow.default_key, GLOBAL);
+            let stored = self.deps.workflows.get(&id).await?;
+            if state_of(pack, workflow, stored.as_ref()) != DefaultState::Missing {
+                needs.extend(stored.and_then(|stored| versions::need(pack, offer, parts, workflow, &stored)));
+            }
+        }
+        Ok(needs)
+    }
+
+    /// Of a workflow that is there only the fields of `chosen` are touched,
+    /// unless it is an earlier version as it was shipped.
+    async fn install(
+        &self,
+        (pack, offer): (&Pack, &Offer),
         workflow: &PackWorkflow,
         chosen: &[(&Place, &Value)],
         caller: &Caller,
@@ -199,9 +226,12 @@ impl IntegrationWorkflows {
             Ok(()) => Installed::Created,
             Err(Error::Conflict(_)) => {
                 let update = |stored: Option<&WorkflowDefinition>| {
-                    let mut new = stored?.clone();
+                    let stored = stored?;
+                    let current = versions::refreshed(pack, offer, workflow, stored);
+                    let is_newer = current.is_some();
+                    let mut new = current.unwrap_or_else(|| stored.clone());
                     new.updated_at = Utc::now();
-                    choose(&mut new).then_some(new)
+                    (choose(&mut new) || is_newer).then_some(new)
                 };
                 let written = change_stored(&*self.deps.workflows, &fresh.id, update).await?;
                 match self.deps.workflows.get(&fresh.id).await? {

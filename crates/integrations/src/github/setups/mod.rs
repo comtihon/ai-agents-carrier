@@ -28,6 +28,8 @@ const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/update-forks.yaml"),
     include_str!("../../../packs/github/check-fork-update.yaml"),
 ];
+/// What was shipped before under the same names.
+const EARLIER: [&str; 1] = [include_str!("../../../packs/github/earlier/fix-pull-requests-1.yaml")];
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),
     include_str!("../../../packs/github/agents/github-reviewer.yaml"),
@@ -39,7 +41,7 @@ const WORKFLOWS_APP: &str = "workflows";
 
 /// The agents and workflows carrier ships for GitHub.
 pub fn pack() -> Result<Pack> {
-    Pack::embedded("github", &WORKFLOWS, &AGENTS)
+    Pack::embedded("github", &WORKFLOWS, &AGENTS)?.with_earlier(&EARLIER)
 }
 
 /// The setups of [`pack`], carried out by `support`.

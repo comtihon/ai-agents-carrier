@@ -12,6 +12,8 @@ use crate::github::fixture::{pull, with, Files, Hub, REPO};
 use crate::mcp::McpDeps;
 use crate::testing::{clients, Secrets};
 
+mod versions;
+
 struct Everybody;
 
 impl AccessPolicy for Everybody {

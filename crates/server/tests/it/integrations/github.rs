@@ -266,8 +266,8 @@ async fn a_selected_setup_is_ready_to_work() {
     // A setup that runs by the clock takes no repositories, and keeps its options in the workflow.
     let nightly = json!({ "setups": ["forks"], "options": { "schedule": "0 4 * * *" } });
     let applied = api.post(SETUPS, nightly).await.expect(200);
-    let outcomes = [&applied["workflows"][0]["outcome"], &applied["workflows"][1]["outcome"]];
-    assert_eq!(outcomes, ["created", "kept"], "{applied}");
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["created", "kept", "created"], "{applied}");
     let workflow = api.get("/api/v1/workflows/github-update-forks").await.expect(200);
     assert_eq!(workflow["steps"][0]["schedule"], "0 4 * * *");
     let shown = api.get(SETUPS).await.expect(200);

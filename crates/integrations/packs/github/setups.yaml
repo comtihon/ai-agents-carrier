@@ -3,6 +3,7 @@
 #
 # `agents`: the shipped agents its workflows name for the places nobody else
 # takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
+# `at_least`: versions of workflows without which the setup does not work.
 # `rules`: routing rules as in docs/github.md, without the repositories; the
 # selected ones are added when a rule is installed. `origin` tells which stored
 # rule it became, also after people renamed and edited it: never change one.
@@ -98,6 +99,8 @@
     the result, and only then the branch of the fork changes. When upstream has
     nothing new, no agent starts. No repositories have to be selected for it.
   workflows: [update-forks, fix-pull-requests, check-fork-update]
+  # Version 1 does not know updates of forks.
+  at_least: {fix-pull-requests: 2}
   agents: [github-coder, github-reviewer]
   needs: [app, repositories, permissions, tool_server, forks, fork_merge_workflow, workflows_app]
   options:

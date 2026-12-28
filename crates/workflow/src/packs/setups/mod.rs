@@ -10,6 +10,7 @@ mod casting;
 mod manifest;
 mod options;
 mod service;
+mod versions;
 
 use std::sync::Arc;
 
@@ -193,7 +194,8 @@ pub enum Installed {
     Created,
     /// There already, and left as it is.
     Kept,
-    /// There already, and has the options that were chosen now.
+    /// There already, and has the options that were chosen now, or was an
+    /// earlier version that nobody had changed.
     Updated,
     /// There already and switched off: whoever did it switches it on again.
     SwitchedOff,

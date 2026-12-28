@@ -80,7 +80,8 @@ need, the rules that start them, and the prerequisites. The files are part of th
 binary, and nothing is installed before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
-(other setups it brings along), `workflows`, `agents` (the shipped ones its workflows
+(other setups it brings along), `workflows`, `at_least` (versions of them it cannot do
+without), `agents` (the shipped ones its workflows
 name for [roles](agents.md#roles) nobody else has), `needs`,
 `rules`, each with an `origin` that never changes, and `options`. carrier's core knows nothing about what is in there. What
 only the integration can do is behind one interface, `SetupSupport`
@@ -105,8 +106,13 @@ so with `needs_targets`, which counts the setups it includes as well.
   edited or not. When an id belongs to something people made, the setup is refused
   before anything is written. Applying it again adds only what is missing, and changes
   the options you give another value (`outcome: updated`).
-- **Upgrades.** A new version of a shipped workflow does not replace the installed one;
-  *recreate* does, for installed ones.
+- **Upgrades.** A new version of a shipped workflow does not replace the installed one by
+  itself; *recreate* does, for installed ones. Applying a setup replaces one that is still as
+  an earlier version was shipped (`outcome: updated`) and keeps its options, its owner and
+  whether it is on. One that somebody edited stays. If it is older than the setup needs
+  (`at_least`), that is a required need `workflow`, and nothing is installed until
+  somebody resets it. carrier recognises an earlier version by its copy in
+  `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there.
 - **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
   everybody who may write could change what a reviewer does.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
