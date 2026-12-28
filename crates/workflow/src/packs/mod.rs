@@ -9,6 +9,7 @@
 mod catalogue;
 mod pack;
 mod scopes;
+mod servers;
 pub mod setups;
 mod system;
 
@@ -84,7 +85,14 @@ pub struct DefaultWorkflow {
     pub installed_version: Option<String>,
     /// Created switched off, and nobody set it up or changed it yet.
     pub awaits_setup: bool,
+    /// Where it is; one per server may be in another scope than was asked for.
     pub scope: String,
+    /// There is one for all scopes on the same server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub per_server: bool,
+    /// Left-over copies of such a workflow in other scopes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub duplicates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -92,6 +100,9 @@ pub struct Recreated {
     /// Existed and were reset.
     pub recreated: Vec<String>,
     pub created: Vec<String>,
+    /// Switched on because they took over work of one that was on and reset.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub switched_on: Vec<String>,
 }
 
 /// Creates, lists and restores the workflows of integrations.
@@ -109,11 +120,13 @@ fn workflow_id(integration: &str, key: &str, scope: &str) -> String {
     }
 }
 
+/// Whether `stored` is the default workflow `key` of the pack.
+fn ours(pack: &Pack, key: &str, stored: &WorkflowDefinition) -> bool {
+    stored.managed_by.as_ref() == Some(&pack.managed_by()) && stored.default_key.as_deref() == Some(key)
+}
+
 fn state_of(pack: &Pack, workflow: &PackWorkflow, stored: Option<&WorkflowDefinition>) -> DefaultState {
-    let ours = |s: &&WorkflowDefinition| {
-        s.managed_by.as_ref() == Some(&pack.managed_by()) && s.default_key.as_ref() == Some(&workflow.default_key)
-    };
-    match stored.filter(ours) {
+    match stored.filter(|stored| ours(pack, &workflow.default_key, stored)) {
         None => DefaultState::Missing,
         Some(stored) => {
             let same_version = stored.pack_version.as_ref() == Some(&workflow.pack_version);
@@ -156,6 +169,8 @@ fn default_workflow(
         awaits_setup: stored.is_some_and(|s| awaits_setup(pack, workflow, s)),
         workflow_id: stored.map(|s| s.id.clone()),
         scope: scope.to_owned(),
+        per_server: workflow.per_server,
+        duplicates: Vec::new(),
     }
 }
 
@@ -234,8 +249,15 @@ impl IntegrationWorkflows {
         self.integration(name)?;
         self.require_manager(caller, name)?;
         let (pack, scope) = self.locate(name, team_id).await?;
+        let beside = servers::beside(&*self.integration(name)?.scopes, &scope).await?;
         let mut rows = Vec::with_capacity(pack.workflows.len());
         for workflow in &pack.workflows {
+            if workflow.per_server {
+                let home = self.home(pack, workflow, &beside, &scope).await?;
+                let row = default_workflow(pack, workflow, &home.scope, home.stored.as_ref());
+                rows.push(DefaultWorkflow { duplicates: home.duplicates, ..row });
+                continue;
+            }
             let stored = self.deps.workflows.get(&workflow_id(name, &workflow.default_key, &scope)).await?;
             rows.push(default_workflow(pack, workflow, &scope, stored.as_ref()));
         }
@@ -243,7 +265,8 @@ impl IntegrationWorkflows {
     }
 
     /// Reset every default workflow of a scope and create missing ones. Of a
-    /// pack that is installed on request, only what is there is reset.
+    /// pack that is installed on request, only what is there is reset. One per
+    /// server is reset only where it is.
     pub async fn recreate(&self, caller: &Caller, name: &str, team_id: Option<&str>) -> Result<Recreated> {
         self.integration(name)?;
         self.require_manager(caller, name)?;
@@ -252,8 +275,23 @@ impl IntegrationWorkflows {
         if !pack.on_request {
             self.ensure_agents(pack).await?;
         }
+        let beside = servers::beside(&*self.integration(name)?.scopes, &scope).await?;
         let mut result = Recreated::default();
-        for workflow in &pack.workflows {
+        // Those split from another one first: whether that is on is gone, once
+        // it is reset.
+        let (first, then): (Vec<_>, Vec<_>) = pack.workflows.iter().partition(|w| w.split_from.is_some());
+        for workflow in first.into_iter().chain(then) {
+            let mut takes_over = self.is_split_from_running(pack, workflow, &scope).await?;
+            if workflow.per_server {
+                let home = self.home(pack, workflow, &beside, &scope).await?;
+                if home.scope != scope {
+                    if takes_over {
+                        self.switch_on(home.stored, &mut result).await?;
+                    }
+                    continue;
+                }
+                takes_over &= !home.stored.is_some_and(|stored| stored.enabled);
+            }
             if !pack.on_request {
                 self.mark_seeded(&marks, pack, workflow, &scope).await?;
             }
@@ -261,15 +299,34 @@ impl IntegrationWorkflows {
             // Grants and the switch are taken from the version that is replaced.
             let reset = |stored: Option<&WorkflowDefinition>| {
                 let wanted = stored.is_some() || !pack.on_request;
-                (wanted && may_write(pack, stored)).then(|| build(pack, workflow, &scope, stored))
+                (wanted && may_write(pack, stored)).then(|| {
+                    let new = build(pack, workflow, &scope, stored);
+                    WorkflowDefinition { enabled: new.enabled || takes_over, ..new }
+                })
             };
-            match change_stored(&*self.deps.workflows, &id, reset).await? {
+            let written = change_stored(&*self.deps.workflows, &id, reset).await?;
+            if takes_over && written != Written::Nothing {
+                result.switched_on.push(id.clone());
+            }
+            match written {
                 Written::Created => result.created.push(id),
                 Written::Replaced => result.recreated.push(id),
                 Written::Nothing => {}
             }
         }
         Ok(result)
+    }
+
+    async fn switch_on(&self, workflow: Option<WorkflowDefinition>, result: &mut Recreated) -> Result<()> {
+        let Some(WorkflowDefinition { id, .. }) = workflow else { return Ok(()) };
+        let on = |stored: Option<&WorkflowDefinition>| {
+            let stored = stored.filter(|stored| !stored.enabled)?;
+            Some(WorkflowDefinition { enabled: true, updated_at: Utc::now(), ..stored.clone() })
+        };
+        if change_stored(&*self.deps.workflows, &id, on).await? == Written::Replaced {
+            result.switched_on.push(id);
+        }
+        Ok(())
     }
 
     /// Create default workflows that were never created where their
@@ -298,8 +355,11 @@ impl IntegrationWorkflows {
                 tracing::warn!(integration = scopes.name(), %error, "where the integration is configured is unknown");
                 Vec::new()
             });
+            if let Err(error) = scopes.prepare().await {
+                tracing::warn!(integration = scopes.name(), %error, "preparing its default workflows failed");
+            }
             for scope in places {
-                match self.seed_scope(&marks, pack, &scope).await {
+                match self.seed_scope(&**scopes, &marks, pack, &scope).await {
                     Ok(ids) => created.extend(ids),
                     Err(error) => {
                         tracing::error!(integration = scopes.name(), scope, %error, "creating default workflows failed");
@@ -323,14 +383,22 @@ impl IntegrationWorkflows {
         Ok(Marks { adopted: known.is_some_and(|known| known["adopted"] == true), place: Some(place) })
     }
 
-    async fn seed_scope(&self, marks: &Marks, pack: &Pack, scope: &str) -> Result<Vec<String>> {
+    async fn seed_scope(
+        &self,
+        scopes: &dyn IntegrationScopes,
+        marks: &Marks,
+        pack: &Pack,
+        scope: &str,
+    ) -> Result<Vec<String>> {
         let mut created = Vec::new();
         for workflow in &pack.workflows {
+            if !self.belongs_in(scopes, marks, pack, workflow, scope).await? {
+                continue;
+            }
             if !self.mark_seeded(marks, pack, workflow, scope).await? {
                 continue;
             }
-            let earlier = seed_key(pack, workflow, scope);
-            if marks.adopted && self.deps.values.get(SEEDED, &earlier).await?.is_some() {
+            if self.is_marked_without_place(marks, pack, workflow, scope).await? {
                 continue;
             }
             let mut fresh = build(pack, workflow, scope, None);
@@ -357,6 +425,22 @@ impl IntegrationWorkflows {
     async fn mark_seeded(&self, marks: &Marks, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
         let marker = json!({ "pack_version": workflow.pack_version, "at": Utc::now() });
         self.deps.values.set_once(SEEDED, &marks.key(pack, workflow, scope), marker, None).await
+    }
+
+    /// Whether it was created in `scope` once.
+    async fn is_marked(&self, marks: &Marks, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
+        let marked = self.deps.values.get(SEEDED, &marks.key(pack, workflow, scope)).await?.is_some();
+        Ok(marked || self.is_marked_without_place(marks, pack, workflow, scope).await?)
+    }
+
+    async fn is_marked_without_place(
+        &self,
+        marks: &Marks,
+        pack: &Pack,
+        workflow: &PackWorkflow,
+        scope: &str,
+    ) -> Result<bool> {
+        Ok(marks.adopted && self.deps.values.get(SEEDED, &seed_key(pack, workflow, scope)).await?.is_some())
     }
 
     async fn ensure_agents(&self, pack: &Pack) -> Result<()> {

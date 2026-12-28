@@ -76,6 +76,14 @@ pub struct PackWorkflow {
     /// Whether it is on when first created. Only housekeeping should be.
     #[serde(default)]
     pub enabled: bool,
+    /// There is one for all scopes on one server, not one per scope (see
+    /// [`super::IntegrationScopes::server_of`]).
+    #[serde(default)]
+    pub per_server: bool,
+    /// The default workflow whose earlier versions did this work too: when it is
+    /// reset while it is on, this one is switched on, so that nothing stops.
+    #[serde(default)]
+    pub split_from: Option<String>,
     #[serde(default)]
     pub ui: Object,
     #[serde(flatten)]
