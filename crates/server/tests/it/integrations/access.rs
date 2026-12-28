@@ -147,7 +147,7 @@ async fn the_workflows_of_a_pack_keep_its_agent_when_it_becomes_private() {
     let before = with_brain();
     let store = before.store.clone();
     let seeded = Api::from(before, carrier_server::plugins::all()).await;
-    assert_eq!(seeded.app.services.integrations.seed().await.iter().filter(|id| id.starts_with("gbrain-")).count(), 10);
+    assert_eq!(seeded.app.services.integrations.seed().await.iter().filter(|id| id.starts_with("gbrain-")).count(), 13);
     let (workflows, agents) = (store.repository::<WorkflowDefinition>(), store.repository::<AgentDefinition>());
     let installed: Vec<_> =
         workflows.list().await.unwrap().into_iter().filter(|w| w.id.starts_with("gbrain-")).collect();
