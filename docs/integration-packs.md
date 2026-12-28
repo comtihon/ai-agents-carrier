@@ -24,7 +24,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
-| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; by a [setup](#setups), or [switched off](#switched-off) | `github-reviewer`, `github-coder` |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.
@@ -53,9 +53,10 @@ default workflow keeps them.
   gets there first: when the settings are saved in the UI, and at startup for
   deployment-configured scopes. Deleting a default workflow does not bring it
   back on restart. If creating one fails, carrier tries again at the next start.
+  GitHub's are created by themselves [in one case only](#switched-off).
 - **List.** `GET /api/v1/integrations/{integration}/default-workflows[?team_id=]`
   → `[{default_key, workflow_id, state, enabled, name, description,
-  pack_version, installed_version, scope}]`, `state` being `default`
+  pack_version, installed_version, awaits_setup, scope}]`, `state` being `default`
   (unchanged), `modified` (edited, or from an older pack version) or
   `missing` (deleted). Turning a workflow on or off is not a modification.
 - **Recreate.** `POST /api/v1/integrations/{integration}/default-workflows/recreate`
@@ -78,7 +79,7 @@ configured for the scope.
 
 A setup is a selection an admin makes: some workflows of the pack, the agents they
 need, the rules that start them, and the prerequisites. The files are part of the
-binary, and nothing is installed before somebody selects it.
+binary, and nothing works before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
 (other setups it brings along), `workflows`, `at_least` (versions of them, or of included ones, it cannot do
@@ -121,6 +122,36 @@ so with `needs_targets`, which counts the setups it includes as well.
   everybody who may write could change what a reviewer does.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
   to accept, and only when `propose_changes` is set.
+
+### Without the wizard: created, but switched off {#switched-off}
+
+Who configures the GitHub App in the UI is asked by the wizard. Who configures it
+through the environment (`GITHUB_APP_*`) is not. So carrier then creates the
+workflows of GitHub's pack at start, **switched off**, once per place like all default
+workflows: one you delete does not come back by itself. It creates no routing rules and no agents,
+and changes nothing in repositories.
+
+| The main App comes from | At start |
+|---|---|
+| the environment | missing workflows are created, switched off |
+| the UI | nothing; the wizard asks |
+| both: the UI overrides the environment | nothing, as for the UI. If you remove the App in the UI, that of the environment counts again, and the workflows are created at the next start at the latest |
+
+- **Setting them up.** They count as *not set up*: the API marks them with
+  `awaits_setup: true`, and the wizard is still suggested. A setup switches such a
+  workflow on, sets your options, makes you its owner, and adds the agents and rules
+  (`outcome: updated`).
+- **What you touched is yours.** The first time somebody saves the workflow, the mark is
+  gone for good, also if it is switched on and off again. A setup then leaves it as it is, and
+  one that is off stays off (`outcome: switched_off`).
+- **Switching one on by hand** works, too. It then runs only where a rule or a schedule
+  starts it. It has no owner, and a later setup does not change that. The shipped agents
+  come only with a setup; until then it finds only agents with the right
+  [role](agents.md#roles) that have no owner either, and fails without one. So prefer
+  the setup.
+- **Who sees them.** Only those who may modify the integration, as for all its workflows.
+- **No agents**, because one without an owner could be changed by everybody who may write.
+  The workflows are valid without them.
 
 The routes are in the [API reference](api.md); [GitHub's setups](github-setup.md#set-up-default-workflows)
 show how they are used.

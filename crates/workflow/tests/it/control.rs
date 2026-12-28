@@ -296,6 +296,7 @@ async fn a_disabled_workflow_starts_nothing_but_paused_runs_can_be_closed() {
     let disabled = conflict("Workflow 'wf (Flow)' is disabled and cannot be started. Enable it before starting a run.");
     let start = StartRun { workflow_id: "wf".into(), ..StartRun::default() };
     assert_eq!(world.runs.start(start).await, Err(disabled.clone()));
+    assert_eq!(world.runs.check("wf").await, Err(disabled.clone()));
     world.runs.approve(&SYSTEM, &id, decision()).await.unwrap();
     assert_eq!(world.settled(&id).await.status, RunStatus::Failed);
     assert_eq!(world.runs.retry(&SYSTEM, &id).await, Err(disabled.clone()));

@@ -124,8 +124,9 @@ pub struct Pack {
     /// Earlier versions of `workflows`: an installed one that is still like that
     /// was changed by nobody.
     pub earlier: Vec<PackWorkflow>,
-    /// Installed only by a setup somebody selected (see [`super::setups`]),
-    /// never by itself.
+    /// Installed by a setup somebody selected (see [`super::setups`]). By
+    /// itself carrier creates at most its workflows, switched off (see
+    /// [`super::IntegrationScopes::is_deployed`]).
     pub on_request: bool,
 }
 

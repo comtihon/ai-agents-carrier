@@ -6,7 +6,7 @@ use carrier_core::{json, Error, Object, Result, Value};
 use carrier_workflow::definition::normalize_edges;
 
 /// Fields a file cannot set: ownership, sharing and the server's own marks.
-pub(super) const SERVER_FIELDS: [&str; 17] = [
+pub(super) const SERVER_FIELDS: [&str; 18] = [
     "visibility",
     "owner_id",
     "owner_name",
@@ -20,6 +20,7 @@ pub(super) const SERVER_FIELDS: [&str; 17] = [
     "managed_by",
     "default_key",
     "pack_version",
+    "awaits_setup",
     "readonly",
     "created_at",
     "updated_at",

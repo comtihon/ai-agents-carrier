@@ -228,6 +228,10 @@ impl RunStarter for RunService {
         let workflow = self.workflow(&request.workflow_id).await?;
         self.start_run(workflow, request).await.map(|run| run.id)
     }
+
+    async fn check(&self, workflow_id: &str) -> Result<()> {
+        ensure_enabled(&self.workflow(workflow_id).await?)
+    }
 }
 
 /// Let `choice` do the work of every step that names an agent. The run keeps

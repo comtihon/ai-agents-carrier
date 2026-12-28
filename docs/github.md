@@ -1293,6 +1293,31 @@ passed it on, so an agent that has to push such files itself needs that entry no
 In the same way an agent may only read **Actions** unless its `permissions` say
 `actions: write`: whoever writes there can start deployments.
 
+### Logs of failed checks {#check-logs}
+
+Carrier adds the tool **`get_check_logs`** to every GitHub MCP server with
+`auth: github_app`, so that an agent can read why a check failed instead of guessing.
+`full`, `read_write` and `read_only` include it; an `allowed_tools` or `tools` list needs
+`get_*` or its name. The agent decides whether it calls it. It only reads, and only in the
+step's `github_repositories`, if there are any.
+
+| Argument | Meaning |
+|---|---|
+| `owner`, `repo` | the repository |
+| `pullNumber` or `commit` | whose checks: the head of a pull request, or a commit |
+| `check` | only the check of this name, also when it succeeded |
+| `lines` | most lines of each log, 150 by default and at most 500 |
+| `from_line` | with `check`: read the log from this line on |
+
+Without `check` the answer has the failed checks, at most five with details and the rest by
+name: the failed steps, and the lines of the log up to the error. It says which lines
+these are and how many there are. Checks of other apps have no log on GitHub; the agent gets what
+they report and their link. Colours and timestamps are removed, and secrets carrier knows are masked.
+
+The tool needs `checks: read`, and for logs `actions: read`, in the agent's access and in
+the App; `statuses: read` adds commit statuses. When something is missing, or the log
+expired, the answer says so and the run goes on.
+
 ### What no agent may do {#agents-never}
 
 A token knows repositories and permissions, but no branches and no labels. So the broker

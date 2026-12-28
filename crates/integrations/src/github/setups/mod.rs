@@ -22,6 +22,7 @@ use carrier_workflow::packs::{IntegrationScopes, Pack, GLOBAL};
 
 use super::settings::GitHub;
 use crate::mcp::McpServers;
+use crate::shared::settings::Source;
 use needs::places;
 pub(super) use proposal::BRANCH as PROPOSAL_BRANCH;
 
@@ -133,6 +134,11 @@ impl IntegrationScopes for GitHubScopes {
 
     async fn all_scopes(&self) -> Result<Vec<String>> {
         Ok(self.active_scope(None).await?.into_iter().collect())
+    }
+
+    /// Not when the UI overrides the deployment: there somebody is asked.
+    async fn is_deployed(&self) -> Result<bool> {
+        Ok(self.0.config().await?.is_some_and(|config| config.source == Source::Env))
     }
 }
 

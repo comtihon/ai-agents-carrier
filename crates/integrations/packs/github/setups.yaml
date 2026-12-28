@@ -1,5 +1,6 @@
 # What the GitHub integration offers to set up, in the order it is shown.
-# Nothing here is installed before somebody selects it.
+# Nothing here works before somebody selects it: when the App comes from the environment,
+# its workflows are there from the start, but switched off.
 #
 # `agents`: the shipped agents its workflows name for the places nobody else
 # takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.

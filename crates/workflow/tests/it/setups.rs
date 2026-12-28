@@ -13,6 +13,7 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationScopes, I
 
 use crate::support::{registry, user, TestAccess, World};
 
+mod deployed;
 mod versions;
 
 const WATCH: &str = "
@@ -142,7 +143,13 @@ impl SetupSupport for HubSupport {
     }
 }
 
-struct HubScopes(bool);
+/// Where the hub is configured, if it is.
+#[derive(Clone, Copy, PartialEq)]
+enum HubScopes {
+    Nowhere,
+    Ui,
+    Deployment,
+}
 
 #[async_trait]
 impl IntegrationScopes for HubScopes {
@@ -155,7 +162,7 @@ impl IntegrationScopes for HubScopes {
     }
 
     async fn active_scope(&self, _: Option<&str>) -> Result<Option<String>> {
-        Ok(self.0.then(|| "global".to_owned()))
+        Ok((*self != Self::Nowhere).then(|| "global".to_owned()))
     }
 
     async fn configured_scope(&self, _: Option<&str>) -> Result<Option<String>> {
@@ -164,6 +171,10 @@ impl IntegrationScopes for HubScopes {
 
     async fn all_scopes(&self) -> Result<Vec<String>> {
         Ok(self.active_scope(None).await?.into_iter().collect())
+    }
+
+    async fn is_deployed(&self) -> Result<bool> {
+        Ok(*self == Self::Deployment)
     }
 }
 
@@ -174,11 +185,15 @@ struct Fixture {
 }
 
 fn fixture(configured: bool, open: bool) -> Fixture {
-    fixture_of(Pack::embedded("hub", &[WATCH, REPAIR, NIGHTLY], &AGENTS).unwrap(), SETUPS, configured, open)
+    let scopes = if configured { HubScopes::Ui } else { HubScopes::Nowhere };
+    fixture_of(World::new(), first(), SETUPS, scopes, open)
 }
 
-fn fixture_of(pack: Pack, setups: &str, configured: bool, open: bool) -> Fixture {
-    let world = World::new();
+fn first() -> Pack {
+    Pack::embedded("hub", &[WATCH, REPAIR, NIGHTLY], &AGENTS).unwrap()
+}
+
+fn fixture_of(world: World, pack: Pack, setups: &str, scopes: HubScopes, open: bool) -> Fixture {
     let support =
         Arc::new(HubSupport { open, rules: Mutex::default(), proposed: Mutex::default(), options: Mutex::default() });
     let offer = Offer { setups: Setups::parse(setups, &pack).unwrap(), support: support.clone() };
@@ -189,7 +204,7 @@ fn fixture_of(pack: Pack, setups: &str, configured: bool, open: bool) -> Fixture
         values: Arc::new(world.store.key_values()),
         access: Arc::new(TestAccess),
     };
-    let hub = Integration { scopes: Arc::new(HubScopes(configured)), pack: Some(pack), offer: Some(offer) };
+    let hub = Integration { scopes: Arc::new(scopes), pack: Some(pack), offer: Some(offer) };
     Fixture { service: IntegrationWorkflows::new(deps, vec![hub]), support, world }
 }
 
