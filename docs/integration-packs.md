@@ -24,7 +24,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
-| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.

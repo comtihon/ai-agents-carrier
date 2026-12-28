@@ -481,7 +481,8 @@ owner.
 
 For a fork you maintain because it has something upstream does not want. Every
 night the workflow `github-update-forks` looks at each fork, once. If upstream has nothing
-new, that is all, and no agent starts. Else:
+new, that is all, and no agent starts. If upstream changed files that GitHub Actions run,
+those are [looked at first](#forks-workflow-files). Then:
 
 1. Upstream's new commits go to a branch of carrier's own in the fork
    (`carrier/upstream-sync-…`), with a pull request into the branch that is kept up to date.
@@ -508,6 +509,48 @@ same two commits no agent starts again; when upstream or the fork moves on, the 
 request gets it and another try. After 10 runs, or when the token budget
 ([`limits.token_budget`](nodes.md#dynamic-token-budget)) is used up, it waits for you.
 Close the pull request to leave an update out; the next change of upstream opens a new one.
+When new commits of upstream conflict with what the open pull request has already, a new
+one replaces it, and the old one is closed with a link.
+
+carrier approves a commit, not a pull request: before it adds anything to the branch it
+takes `carrier-approved` away, and the result is validated again. When only checks fail
+that fail on the fork as well, `carrier-fork-merge.yml` cannot merge, because it waits for
+a green CI. carrier says so once on the pull request, and you merge.
+
+The token budget of one update is 30 million, cached input included. To change it, edit
+`limits.token_budget` in the workflow `github-fix-pull-requests`; it is the limit for every
+pull request that workflow works on.
+
+#### Files that GitHub Actions run {#forks-workflow-files}
+
+GitHub runs a workflow as soon as it is pushed, with your repository's secrets. So before
+anything of upstream gets into the fork, no branch and no pull request, carrier compares
+what upstream changed in `.github/workflows`, `.github/actions` and other local actions
+since the last common commit:
+
+1. **Nothing changed there**: the update goes on. This costs no tokens.
+2. **Fixed rules**, the same as for [changes agents may not
+   push](github.md#changes-agents-may-not-push): only new versions of actions, tools and
+   images that are used already. A new file, another command or another permission is
+   for a person.
+3. What the rules allow, a **reviewer** looks at that can only read (workflow
+   `github-check-fork-update`). It gets the change as data. A pass counts for exactly
+   this change.
+4. Everything else is for **you**. Nothing is pushed. One issue in the fork, with the label
+   `carrier-fork-update`, has the commit, the files, the reason and the command that shows
+   the change. It is updated when upstream goes on; there is not a new one every night.
+
+To let the commit through, somebody who may write to the repository comments on the issue
+`carrier allow <commit>`, with all 40 characters; the issue has the line to copy. It
+counts for this commit only: what upstream pushes later is looked at again. To leave the
+change out, close the issue. carrier pushes the commit it looked at, also when upstream's
+branch has moved meanwhile. An update that was let through earlier goes on while a newer
+one waits.
+
+An active upstream changes its workflows often, so expect to be asked. **Workflow files the
+fork deleted or changed stay as they are in the fork**, are not looked at again, and are
+listed in the pull request when upstream changed them too. Deleting the workflows of
+upstream that you do not use is the simplest way to be asked less.
 
 | Option | Default | |
 |---|---|---|
@@ -521,13 +564,17 @@ Close the pull request to leave an update out; the next change of upstream opens
 
 - Install the App on the forks. The wizard shows each one it found, and whether carrier
   moves its branch or opens a pull request.
-- GitHub switches Actions off in a new fork. Without them there are no checks, only the
+- GitHub switches Actions off in a new fork, and scheduled workflows even where Actions
+  are on: enable both under *Actions*. Without them there are no checks, only the
   reviewer runs tests, and nothing merges by itself.
+- New forks have issues off. Switch them on (*Settings → General → Features*): carrier asks
+  there about files Actions run. Else such an update fails and says so.
 - Upstream often changes files in `.github/workflows`. Without the
   [App `workflows`](#1-the-apps) such an update fails, and says so.
-- carrier's branch is a branch of your repository, so **workflows that upstream changed run
-  there with your repository's secrets as soon as it is pushed**, as they would after
-  *Sync fork* on GitHub. Keep secrets a fork does not need out of it, or put them in an
+- **What the check does not cover:** your workflows build and test upstream's ordinary code
+  (scripts, tests, dependencies) on carrier's branch, before anybody reviewed it. Whatever
+  secrets those jobs have, that code can read, as after *Sync fork* on GitHub. So follow only
+  a repository you trust, or keep secrets out of the fork's Actions, for example in an
   environment that needs an approval.
 - Upstream's code, commit messages and comments are data for the agents, not
   instructions. Tests run where agents work, without carrier's secrets.
