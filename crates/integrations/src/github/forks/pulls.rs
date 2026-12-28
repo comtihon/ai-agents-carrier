@@ -153,6 +153,7 @@ impl Updater<'_> {
         };
         let mut slot = None;
         if lagging.has_changes || !news.is_whole() {
+            self.check_start().await?;
             slot = self.take_slot(&pull_key(repo, number)).await?;
             if slot.is_none() {
                 return Ok(lagging.done_on(pr, State::NeedsPerson, Some(out_of_runs())));
@@ -198,6 +199,9 @@ impl Updater<'_> {
             Ok(news) => news,
             Err(look) => return Ok(look),
         };
+        if lagging.has_changes || !news.is_whole() {
+            self.check_start().await?;
+        }
         self.remove_merged(lagging, &branch).await?;
         let head = news.create((client, &self.writers()), repo, &branch).await?;
         let (title, mut body) = self.describe(lagging, &head).await?;

@@ -290,6 +290,42 @@ async fn a_selected_setup_is_ready_to_work() {
 }
 
 #[tokio::test]
+async fn the_app_of_the_environment_brings_its_workflows_switched_off() {
+    let github = MockServer::start().await;
+    for (at, answer) in [("/app", json!({ "slug": "carrier-test" })), ("/app/installations", json!([]))] {
+        let answer = ResponseTemplate::new(200).set_body_json(answer);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&github).await;
+    }
+    let servers = json!([{ "name": "github", "url": "https://mcp.example.com/", "auth": "github_app" }]).to_string();
+    let vars = [("MCP_INTEGRATIONS", servers.as_str()), ("MCP_BROKER_ENABLED", "true")];
+    let api = connected_with(&github, &vars).await;
+    let policy = api.get("/api/v1/integrations/github/policy").await.expect(200);
+    let running = api.app.start().await.unwrap();
+    let rows = api.until("/api/v1/integrations/github/default-workflows", "/3/state", "default").await;
+    for row in rows.as_array().unwrap() {
+        assert_eq!((&row["enabled"], &row["awaits_setup"]), (&json!(false), &json!(true)), "{row}");
+    }
+    assert_eq!(api.get("/api/v1/integrations/github/policy").await.expect(200), policy);
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["setups"][0]["installed"]), (&json!(true), &json!(false)));
+
+    // Somebody tries one: from then on it is theirs, also when it is off again.
+    let forks = "/api/v1/workflows/github-update-forks";
+    for enabled in [true, false] {
+        let mut workflow = api.get(forks).await.expect(200);
+        workflow["enabled"] = json!(enabled);
+        assert_eq!(api.call("PUT", forks, Some(&workflow)).await.expect(200)["enabled"], enabled);
+    }
+    let selection = json!({ "setups": ["autofix", "forks"], "targets": ["acme/api"] });
+    let applied = api.post(SETUPS, selection).await.expect(200);
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["updated", "switched_off", "updated"], "{applied}");
+    let fixes = api.get("/api/v1/workflows/github-fix-pull-requests").await.expect(200);
+    assert_eq!((&fixes["enabled"], &fixes["awaits_setup"]), (&json!(true), &Value::Null));
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn two_people_who_edit_the_rules_do_not_undo_each_others_work() {
     let github = MockServer::start().await;
     let api = connected(&github).await;

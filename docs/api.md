@@ -112,7 +112,7 @@ DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS
 PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
 DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
 POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
-GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
+GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, awaits_setup, name, ...}] (super admin)
 POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
 GET    /api/v1/integrations/{integration}/setups        what the integration can set up: {configured, suggested, skipped, targets, setups: [{key, installed, needs_targets, agents, options, needs, ...}]}; `needs_targets`: targets have to be selected for it (super admin)
 POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}: the same with the prerequisites of these targets; changes nothing (super admin)

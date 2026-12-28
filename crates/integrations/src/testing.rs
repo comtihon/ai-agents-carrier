@@ -211,6 +211,10 @@ impl RunStarter for Starter {
         started.push(request);
         Ok(id)
     }
+
+    async fn check(&self, _: &str) -> Result<()> {
+        self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
 }
 
 /// `value` as an object.

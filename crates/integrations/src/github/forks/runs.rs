@@ -85,6 +85,17 @@ impl Updater<'_> {
         outcome
     }
 
+    /// Refuse before anything is written that only a run can finish.
+    pub async fn check_start(&self) -> Result<()> {
+        let id = self.workflow_id;
+        self.router.starter.check(id).await.map_err(|error| match error {
+            Error::Conflict(why) | Error::NotFound(why) => {
+                Error::Conflict(format!("the workflow '{id}' cannot be started: {why}"))
+            }
+            other => other,
+        })
+    }
+
     /// Start a run of `workflow_id` about `event` with some more facts.
     pub async fn start(
         &self,
