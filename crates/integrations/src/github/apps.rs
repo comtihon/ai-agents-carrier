@@ -31,21 +31,36 @@ pub(super) struct Needs {
     pub every: &'static [&'static str],
     /// Asked for if granted. When `every` is empty, one of them must be.
     pub some: &'static [&'static str],
+    /// Only read, and not optional either.
+    pub reads: &'static [&'static str],
 }
 
 impl Needs {
     /// Comments and labels, on issues or pull requests.
-    pub const TALK: Self = Self { every: &[], some: &["issues", "pull_requests"] };
+    pub const TALK: Self = Self { every: &[], some: &["issues", "pull_requests"], reads: &[] };
     /// Reviews of pull requests.
-    pub const REVIEW: Self = Self { every: &["pull_requests"], some: &[] };
+    pub const REVIEW: Self = Self { every: &["pull_requests"], some: &[], reads: &[] };
+    /// New pull requests. Of a private repository GitHub knows the branches only
+    /// if the token may read them, and else calls them invalid.
+    pub const OPEN: Self = Self { every: &["pull_requests"], some: &[], reads: &["contents"] };
     /// Running jobs of GitHub Actions again.
-    pub const ACTIONS: Self = Self { every: &[ACTIONS], some: &[] };
+    pub const ACTIONS: Self = Self { every: &[ACTIONS], some: &[], reads: &[] };
     /// Commits without workflow files.
-    pub const FILES: Self = Self { every: &["contents"], some: &[] };
+    pub const FILES: Self = Self { every: &["contents"], some: &[], reads: &[] };
     /// Commits that may bring workflow files along.
-    pub const COMMIT: Self = Self { every: &["contents"], some: &[WORKFLOWS] };
+    pub const COMMIT: Self = Self { every: &["contents"], some: &[WORKFLOWS], reads: &[] };
     /// Commits that change workflow files.
-    pub const WORKFLOWS: Self = Self { every: &["contents", WORKFLOWS], some: &[] };
+    pub const WORKFLOWS: Self = Self { every: &["contents", WORKFLOWS], some: &[], reads: &[] };
+
+    /// What it cannot do without.
+    fn least(&self) -> Permissions {
+        let level = |names: &[&str], level: &str| -> Permissions {
+            names.iter().map(|name| ((*name).to_owned(), level.to_owned())).collect()
+        };
+        let mut least = level(self.reads, "read");
+        least.extend(level(self.every, "write"));
+        least
+    }
 
     /// Exactly what to ask for; the error names what is missing.
     fn of(&self, granted: &Permissions) -> Result<Permissions, String> {
@@ -54,8 +69,11 @@ impl Needs {
         if !missing.is_empty() {
             return Err(missing.join(": write and ") + ": write");
         }
-        let asked: Permissions =
-            self.every.iter().chain(self.some.iter().filter(has)).map(|n| ((*n).into(), "write".into())).collect();
+        if let Some(unread) = self.reads.iter().find(|name| !granted.contains_key(**name)) {
+            return Err(format!("{unread}: read"));
+        }
+        let mut asked = self.least();
+        asked.extend(self.some.iter().filter(has).map(|name| ((*name).into(), "write".into())));
         if asked.is_empty() {
             return Err(self.some.join(": write or ") + ": write");
         }
@@ -183,7 +201,7 @@ impl GitHub {
             let asked = match main.tokens.permissions(main.scope.installation).await {
                 Some(granted) => needs.of(&granted),
                 // GitHub refuses the write if it is not granted.
-                None => Ok(needs.every.iter().map(|name| ((*name).to_owned(), "write".to_owned())).collect()),
+                None => Ok(needs.least()),
             };
             let scope = |p| Scope::one(main.scope.installation, repo.as_str(), &p);
             return Ok(asked

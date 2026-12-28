@@ -66,7 +66,7 @@ impl GitHubSetups {
             Err(why) => return Ok(said(None, &why)),
         };
         // Before anything is created.
-        let opener = match self.github.writer(None, main, repo, &Needs::REVIEW).await? {
+        let opener = match self.github.writer(None, main, repo, &Needs::OPEN).await? {
             Ok(opener) => opener,
             Err(why) => return Ok(said(None, &why)),
         };
