@@ -9,16 +9,21 @@ use super::runs::{work_on, Earlier, MAX_RUNS, REMEMBER};
 use super::update::{Lagging, Look, State, Task, Updater, Working};
 use super::BRANCH;
 use crate::github::api::{encoded, Installation, NewPull, Repo};
+use crate::github::approval::{record, recorded, Validated, LABEL as APPROVED};
 use crate::github::apps::Needs;
 use crate::github::events::label_names;
+use crate::github::pull_guard::is_by;
 use crate::github::readiness::failing;
 use crate::github::router::head_key;
 use crate::github::sync::Commits;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
-const APPROVED: &str = "carrier-approved";
 const NEEDS_PERSON: &str = "carrier-needs-human";
+
+/// The workflow that merges may want more than the label.
+const NO_RECORD: &str = "an earlier version of the workflow approved it without naming the commit; if nothing merges \
+                         it, merge it by hand";
 
 fn number_of(pr: &Value) -> ApiResult<u64> {
     let number = pr["number"].as_u64();
@@ -52,10 +57,12 @@ impl Updater<'_> {
     pub async fn through_pull_request(&self, lagging: &Lagging) -> ApiResult<Look> {
         let Lagging { client, fork, tip, .. } = lagging;
         let repo = &fork.repo;
+        let bot = self.router.github.own_bot().await?;
         let is_ours = |pr: &&Value| {
             text(&pr["head"]["ref"]).starts_with(BRANCH)
                 && text(&pr["head"]["repo"]["full_name"]).eq_ignore_ascii_case(repo.as_str())
                 && text(&pr["base"]["ref"]) == fork.target
+                && is_by(pr, &bot)
         };
         let open = client.open_pulls(repo).await?;
         let mut ours: Vec<u64> = open.iter().filter(is_ours).filter_map(|pr| pr["number"].as_u64()).collect();
@@ -99,7 +106,9 @@ impl Updater<'_> {
                 done(State::NeedsPerson, Some("nothing changed since the last run; see the pull request"))
             } else if has(pr, APPROVED) {
                 self.tell_who_merges(client, repo, pr).await?;
-                done(State::Ready, None)
+                let bot = self.router.github.own_bot().await?;
+                let is_recorded = recorded(client, repo, number, &bot).await?.is_some();
+                done(State::Ready, (!is_recorded).then_some(NO_RECORD))
             } else {
                 done(State::NeedsPerson, Some("somebody took the approval back; merge or close the pull request"))
             };
@@ -181,7 +190,7 @@ impl Updater<'_> {
         let Lagging { client, fork, tip, commits, .. } = lagging;
         let repo = &fork.repo;
         let branch = format!("{BRANCH}{}", tip.sha.chars().take(12).collect::<String>());
-        if let Some(closed) = client.unmerged_pull(repo, &branch).await? {
+        if let Some(closed) = client.unmerged_pull(repo, &branch, &self.router.github.own_bot().await?).await? {
             let why = "somebody closed the pull request; the next change of upstream opens a new one";
             return Ok(lagging.done_on(&closed, State::Declined, Some(why.to_owned())));
         }
@@ -243,14 +252,22 @@ impl Updater<'_> {
         let claims = &self.router.github.claims;
         let person = |why: &str| Ok(lagging.done_on(pr, State::NeedsPerson, Some(why.to_owned())));
         let approved = approved_key(repo, number, &head);
+        let base = text(&pr["base"]["ref"]);
+        let (validated, bot) = (Validated { head: &head, base: &base }, self.router.github.own_bot().await?);
         if !claims.is_held(&approved).await? {
-            // The merge counts only a label that is newer than the commit.
+            // Only a label that is added starts the merge workflow.
             self.take_approval_back(client, repo, pr).await?;
             claims.claim(&approved, REMEMBER).await?;
-            let added = client.add_labels(repo, number, &[APPROVED.to_owned()]).await;
-            self.using_slot(&approved, added).await?;
+            let write = async {
+                record(client, repo, number, validated, &bot).await?;
+                client.add_labels(repo, number, &[APPROVED.to_owned()]).await
+            };
+            self.using_slot(&approved, write.await).await?;
         } else if !has(pr, APPROVED) {
             return person("somebody took the approval back; merge or close the pull request");
+        } else {
+            // An earlier version of carrier approved without one.
+            record(client, repo, number, validated, &bot).await?;
         }
         self.tell_who_merges(client, repo, pr).await?;
         Ok(lagging.done_on(pr, State::Ready, None))
@@ -275,6 +292,11 @@ impl Updater<'_> {
         }
         if is_approved && client.compare(repo, target, &head).await?.behind > 0 {
             return Ok((State::Skipped, Some("the fork changed during the run; the next pass goes on")));
+        }
+        let (base, bot) = (text(&pr["base"]["ref"]), self.router.github.own_bot().await?);
+        let last = if is_approved { recorded(client, repo, number, &bot).await? } else { None };
+        if last.is_some_and(|record| !record.is_about(Validated { head: &head, base: &base })) {
+            return Ok((State::Skipped, Some("somebody pushed during the run; the next pass goes on")));
         }
         let work = format!("{}:onto-{target}:at-{head}", head_key(repo.as_str(), number, upstream));
         claims.claim(&decided_key(&work), REMEMBER).await?;
@@ -326,13 +348,13 @@ fn out_of_runs() -> String {
 }
 
 impl Installation {
-    /// A closed pull request from `branch` that was not merged.
-    async fn unmerged_pull(&self, repo: &Repo, branch: &str) -> ApiResult<Option<Value>> {
+    /// A closed pull request by `login` from `branch` that was not merged.
+    async fn unmerged_pull(&self, repo: &Repo, branch: &str, login: &str) -> ApiResult<Option<Value>> {
         let owner = repo.as_str().split('/').next().unwrap_or_default();
         let path =
             format!("/repos/{}/pulls?state=closed&head={}", repo.as_str(), encoded(&format!("{owner}:{branch}")));
         let closed = self.get(&path, "listing closed pull requests").await?;
-        let is_unmerged = |pr: &&Value| pr["head"]["ref"] == branch && pr["merged_at"].is_null();
+        let is_unmerged = |pr: &&Value| pr["head"]["ref"] == branch && pr["merged_at"].is_null() && is_by(pr, login);
         Ok(items(&closed).iter().find(is_unmerged).cloned())
     }
 }

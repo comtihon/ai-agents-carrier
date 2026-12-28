@@ -32,9 +32,14 @@ impl World {
 
     /// One night: the shipped step, and what it starts.
     async fn night(&self) -> Option<Run> {
+        self.night_of("staging").await
+    }
+
+    async fn night_of(&self, target: &str) -> Option<Run> {
         let workflow: Value = serde_norway::from_str(UPDATE).unwrap();
         let mut step = workflow["steps"][1].clone();
         step["fallback_app"] = json!(SECOND);
+        step["settings"] = json!({"acme/api": {"target": target}});
         let kind =
             GitHubStep::new(self.hub.github.clone(), self.hub.effects.clone()).starting_runs(self.hub.router.clone());
         let before = self.hub.started().len();
@@ -172,15 +177,12 @@ async fn a_target_that_moves_meanwhile_is_merged_again_first() {
 #[tokio::test]
 async fn main_gets_an_approved_pull_request_and_no_push() {
     let world = World::forked(true).await;
-    let view = json!({"fork": true, "default_branch": "main",
-        "parent": {"full_name": "upstream/api", "default_branch": "main"}});
     let open = with(fork_update(), json!({"base": {"ref": "main", "repo": {"full_name": "acme/api"}}}));
-    world
-        .hub
-        .api
-        .on(&format!("GET {REPO}"), 200, view)
-        .on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "tip"}}))
-        .on(OPEN, 201, open.clone());
+    world.hub.api.on(&format!("GET {REPO}/git/ref/heads/main"), 200, json!({"object": {"sha": "tip"}})).on(
+        OPEN,
+        201,
+        open.clone(),
+    );
     merges_cleanly(&world.hub);
     let mut pr = open;
     world.hub.update(pr.clone());
@@ -188,7 +190,7 @@ async fn main_gets_an_approved_pull_request_and_no_push() {
     pr["head"]["sha"] = json!("both");
     world.hub.api.when(MERGED, &format!("GET {REPO}/pulls/7"), 200, pr);
     world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
-    world.night().await.unwrap();
+    world.night_of("main").await.unwrap();
     assert_eq!(world.labels().await, ["carrier-approved"]);
     let writes = world.hub.writes().await;
     assert!(

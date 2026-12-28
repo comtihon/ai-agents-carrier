@@ -233,3 +233,59 @@ fn texts_name_options_as_the_form_does() {
         assert!(options.iter().any(|o| o["key"] == asked.key && o["name"] == asked.name), "{}", asked.key);
     }
 }
+
+/// What the first version shipped, with settings somebody made.
+fn old_file() -> String {
+    r#"
+jobs:
+  merge:
+    steps:
+      - env:
+          CARRIER_BOT: "carrier-test[bot]"
+          CI_WORKFLOW: "test.yml"
+          BASE: "develop"
+          BASE_FIXES: "carrier/fix-base-"
+          AFTER_MERGE: "deploy.yml"
+        run: |
+          waits_for() { committed_at=1; }
+"#
+    .to_owned()
+}
+
+/// It goes on as before until somebody merges the new one.
+#[tokio::test]
+async fn a_merge_workflow_that_asks_for_no_commit_is_replaced_with_its_settings() {
+    let world = World::on(with_workflows_app().await, true);
+    let test = (".github/workflows/test.yml", "100644", "on: pull_request");
+    let approved = (files::APPROVED, "100644", "x");
+    let old = old_file();
+    world.repository(&[CI, test, DEPLOY, approved, (files::MERGE, "100644", &old)], false);
+    let need = world.need("autobump", "merge_workflow", json!({})).await;
+    assert_eq!((need.status, need.files.len()), (NeedStatus::Carrier, 1), "{}", need.detail);
+    assert!(need.detail.contains("of an earlier version") && need.detail.contains("compare"), "{}", need.detail);
+    let env = env_of(&need);
+    for (name, value) in [
+        ("CARRIER_BOT", "carrier-test[bot]"),
+        ("CI_WORKFLOW", "test.yml"),
+        ("BASE", "develop"),
+        ("BASE_FIXES", ""),
+        ("AFTER_MERGE", "deploy.yml"),
+    ] {
+        assert_eq!(env[name], value, "{name}");
+    }
+    // Repairs are an option with a default, so carrier says that this changes.
+    assert!(need.detail.contains("no longer merges repairs"), "{}", need.detail);
+    // What somebody chooses now wins.
+    let chosen = world.need("autobump", "merge_workflow", fixes("yes")).await;
+    let env = env_of(&chosen);
+    assert_eq!((&env["CI_WORKFLOW"], &env["BASE_FIXES"]), (&json!("ci.yml"), &json!("carrier/fix-base-")));
+    assert!(!chosen.detail.contains("no longer"), "{}", chosen.detail);
+
+    // The new one is fine, and so is one somebody wrote themselves.
+    let new = need.files[0].content.clone();
+    for text in [new.as_str(), "on: schedule"] {
+        world.repository(&[CI, test, DEPLOY, approved, (files::MERGE, "100644", text)], false);
+        let need = world.need("autobump", "merge_workflow", json!({})).await;
+        assert_eq!(need.status, NeedStatus::Done, "{}", need.detail);
+    }
+}

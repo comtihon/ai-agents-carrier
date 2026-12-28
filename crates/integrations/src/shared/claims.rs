@@ -36,6 +36,19 @@ impl Claims {
         self.store.set(self.namespace, key, json!({ "note": note }), Some(window)).await
     }
 
+    /// Keep `note` under `key` for good.
+    pub async fn remember(&self, key: &str, note: &str) -> Result<()> {
+        self.store.set(self.namespace, key, json!({ "note": note }), None).await
+    }
+
+    /// The note `key` has for good; `note` when it has none yet.
+    pub async fn remember_first(&self, key: &str, note: &str) -> Result<String> {
+        if self.store.set_once(self.namespace, key, json!({ "note": note }), None).await? {
+            return Ok(note.to_owned());
+        }
+        Ok(self.noted(key).await?.unwrap_or_default())
+    }
+
     pub async fn noted(&self, key: &str) -> Result<Option<String>> {
         Ok(self.store.get(self.namespace, key).await?.map(|value| text(&value["note"])))
     }

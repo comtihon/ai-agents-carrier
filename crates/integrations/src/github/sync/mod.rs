@@ -32,7 +32,6 @@ use serde::{Deserialize, Serialize};
 use super::api::{Installation, Repo};
 use super::apps::Needs;
 use super::forks::BRANCH;
-use super::policy::is_protected;
 use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
@@ -121,14 +120,15 @@ impl Branches {
         if !text(&pr["head"]["repo"]["full_name"]).eq_ignore_ascii_case(repo.as_str()) {
             return Ok(Err("the branch is in another repository, where carrier does not write".into()));
         }
-        if is_protected(&branches.head) || client.is_branch_protected(repo, &branches.head).await? {
+        if client.is_branch_protected(repo, &branches.head).await? {
             return Ok(Err(format!("'{}' is a protected branch", branches.head)));
         }
         Ok(Ok(branches))
     }
 
     /// Whether upstream's changes of a fork are on the head branch: then no
-    /// merge gets there before carrier saw what Actions would run of it.
+    /// merge gets there before carrier saw what Actions would run of it. The
+    /// name is enough here: whoever opened it, it gets more care, not less.
     fn is_fork_update(&self) -> bool {
         self.head.starts_with(BRANCH)
     }

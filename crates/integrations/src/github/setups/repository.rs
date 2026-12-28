@@ -4,7 +4,7 @@
 use carrier_core::{Error, Object, Result};
 use carrier_workflow::packs::setups::{Need, NeedStatus, ProposedFile};
 
-use super::files::{self, Merging, Snapshot, Waits, WORKFLOWS};
+use super::files::{self, Merging, OldMerge, Snapshot, Waits, WORKFLOWS};
 use super::needs::{need, Place, Plan, FORK_MERGE};
 use super::GitHubSetups;
 use crate::github::api::{Installation, Repo};
@@ -133,6 +133,11 @@ impl GitHubSetups {
     ) -> Result<Need> {
         let user = |detail: String| Ok(need(key, title_of(key), NeedStatus::User, detail));
         let base = if let Merging::Fork(target) = merging { target } else { &at.branch };
+        let old = match at.files.get(merging.path()) {
+            Some(entry) => main.file_text(repo, &entry.sha).await?.as_deref().and_then(OldMerge::of),
+            None => None,
+        };
+        let options = &old.as_ref().map_or_else(|| options.clone(), |old| old.complete(options));
         let after = match files::after_merge_workflow(&at.files, options) {
             Ok(after) => after,
             Err(question) => return user(question),
@@ -145,7 +150,7 @@ impl GitHubSetups {
             }
         }
         let red = self.red_on(main, repo, at, base).await?;
-        if files::has_merge_files(&at.files, merging) {
+        if old.is_none() && files::has_merge_files(&at.files, merging) {
             let (there, path) = ("The workflow that merges approved updates is there.", merging.path());
             let mut lacks = Vec::new();
             if let Some(name) = &after {
@@ -203,7 +208,19 @@ impl GitHubSetups {
         if let Some(red) = red {
             what += &format!(" {red}");
         }
-        let files = files::merge_files(at, merging, &format!("{slug}[bot]"), &Waits { ci, after });
+        if let Some(old) = &old {
+            // The option has a default, so nobody can tell whether "no" was chosen.
+            if old.merges_base_fixes() && matches!(merging, Merging::Updates { base_fixes: false }) {
+                what += " It no longer merges repairs of the base branch: choose that option to keep it.";
+            }
+            what = format!(
+                "{} is of an earlier version: it does not check which commit and which branch carrier approved. The \
+                 new one replaces it and keeps its settings; if you changed anything else in it, compare them first. \
+                 {what}",
+                merging.path()
+            );
+        }
+        let files = files::merge_files(at, merging, &format!("{slug}[bot]"), &Waits { ci, after }, old.as_ref());
         self.proposable(main, repo, key, files, &what).await
     }
 

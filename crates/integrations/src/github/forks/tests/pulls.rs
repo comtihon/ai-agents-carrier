@@ -10,11 +10,18 @@ const LABELS: &str = "POST /repos/acme/api/issues/7/labels";
 const COMMENTS: &str = "POST /repos/acme/api/issues/7/comments";
 const PULL: &str = "PATCH /repos/acme/api/pulls/7";
 
+/// What a run writes down when it approves.
+fn record(head: &str, base: &str) -> Value {
+    json!({"user": {"login": "carrier-test[bot]"}, "created_at": "t", "updated_at": "t",
+        "body": format!("<!-- carrier:approved head={head} base={base} -->\n…")})
+}
+
 impl Hub {
     /// A run approved the pull request, which contains the fork's branch.
     async fn approved() -> Self {
         let hub = Self::forked().await;
         hub.api.on(UNAPPROVE, 200, json!([])).on(COMMENTS, 201, json!({}));
+        hub.api.on(&COMMENTS.replace("POST", "GET"), 200, json!([record("abc123", "staging")]));
         let scratch = waiting(look(&hub, json!({}), None).await);
         hub.ended(RunStatus::Completed);
         hub.compared("tip", "abc123", 0);
@@ -61,6 +68,41 @@ async fn an_approval_is_about_one_commit_and_one_state_of_the_fork() {
     hub.update(labelled(&["carrier-approved"]));
     waiting(look(&hub, json!({}), None).await);
     assert_eq!(hub.started().len(), 1);
+}
+
+/// The label stays when somebody pushes; the record is about one commit.
+#[tokio::test]
+async fn a_push_right_after_the_approval_is_not_taken_for_what_was_approved() {
+    let listed = COMMENTS.replace("POST", "GET");
+    let hub = Hub::forked().await;
+    hub.api.on(&listed, 200, json!([record("abc123", "staging")])).on(UNAPPROVE, 200, json!([]));
+    let scratch = waiting(look(&hub, json!({}), None).await);
+    hub.ended(RunStatus::Completed);
+    hub.pushed("pushed", &["carrier-approved"]);
+    assert_eq!(states(look(&hub, json!({}), Some(scratch)).await), json!([["acme/api", "skipped"]]));
+    // Nothing holds the new commit for decided: the next pass takes the label away and validates it.
+    waiting(look(&hub, json!({}), None).await);
+    assert_eq!((hub.started().len(), hub.api.calls(UNAPPROVE).await.len()), (2, 1));
+
+    // The same commit, but validated for another branch.
+    let hub = Hub::forked().await;
+    hub.api.on(&listed, 200, json!([record("abc123", "main")]));
+    let scratch = waiting(look(&hub, json!({}), None).await);
+    hub.ended(RunStatus::Completed);
+    hub.compared("tip", "abc123", 0);
+    hub.update(labelled(&["carrier-approved"]));
+    assert_eq!(states(look(&hub, json!({}), Some(scratch)).await), json!([["acme/api", "skipped"]]));
+}
+
+/// Approved before carrier wrote records: nobody knows what was validated.
+#[tokio::test]
+async fn an_approval_without_a_record_stays_one_and_says_so() {
+    let hub = Hub::approved().await;
+    hub.api.on(&COMMENTS.replace("POST", "GET"), 200, json!([]));
+    let fork = done(look(&hub, json!({}), None).await)["forks"]["result"]["forks"][0].clone();
+    assert_eq!(fork["state"], "ready");
+    assert!(fork["reason"].as_str().unwrap().contains("without naming the commit"), "{fork}");
+    assert!(hub.api.calls(COMMENTS).await.is_empty());
 }
 
 #[tokio::test]
@@ -143,8 +185,11 @@ async fn only_upstreams_own_commit_is_approved_without_a_look() {
     let hub = Hub::forked().await;
     hub.without_changes();
     hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": true})).on(LABELS, 200, json!([]));
+    hub.api.on(COMMENTS, 201, json!({}));
     assert_eq!(pass(&hub, only()).await, json!([["acme/api", "ready"]]));
     assert_eq!(hub.api.calls(LABELS).await.len(), 1);
+    let said = hub.api.bodies(COMMENTS).await[0]["body"].as_str().unwrap().to_owned();
+    assert!(said.starts_with("<!-- carrier:approved head=abc123 base=staging -->\n"), "{said}");
     // A person took the label away.
     hub.update(fork_update());
     assert_eq!(pass(&hub, only()).await, json!([["acme/api", "needs_person"]]));
@@ -184,9 +229,11 @@ async fn a_rate_limit_stops_the_pass_and_fails_no_fork() {
     let Ok(NodeOutcome::Again { scratch, after, .. }) = look(&hub, both.clone(), None).await else { panic!() };
     assert!(after.as_secs() > 50, "{after:?}");
     assert!(hub.api.calls("GET /repos/acme/web").await.is_empty());
-    let view = json!({"fork": true, "default_branch": "staging",
-        "parent": {"full_name": "upstream/api", "default_branch": "main"}});
-    hub.api.on(&format!("GET {REPO}"), 200, view).on("GET /repos/acme/web", 200, json!({"fork": false}));
+    hub.api.on(&format!("GET {REPO}"), 200, forked_from(2, "upstream/api")).on(
+        "GET /repos/acme/web",
+        200,
+        json!({"fork": false}),
+    );
     hub.compared("abc123", "tip", 0);
     let error = fatal(look(&hub, both, Some(scratch)).await);
     assert!(error.contains("1 not updated: acme/web"), "{error}");

@@ -90,6 +90,9 @@ impl GitHubSetups {
                 Ok(fork) => fork,
                 Err(why) => return Ok(useless(&format!("carrier cannot keep it up to date: {why}."))),
             };
+            if let Some(why) = self.github.changed_upstream(&fork, false).await? {
+                return Ok(of(None, false, row(NeedStatus::User, format!("{why}."))));
+            }
             let lag = match fork.lag(&client).await? {
                 Ok(lag) => lag,
                 Err(why) => return Ok(useless(&format!("{why}."))),

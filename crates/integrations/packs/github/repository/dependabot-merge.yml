@@ -7,15 +7,21 @@
 # What it does
 #   carrier's workflow `fix-pull-requests` ends with the label `carrier-approved`. This
 #   merges such a pull request of Dependabot when
-#   - carrier's own App added the label, last, and after the head commit was
-#     made: anybody with triage access can add a label, and a commit pushed
-#     later was not validated;
+#   - carrier's own App added the label, last: anybody with triage access can
+#     add one;
+#   - a comment of carrier's App, which nobody edited, says that exactly this
+#     head was validated for exactly this base branch. What was pushed later, or
+#     goes into another branch now, was not;
 #   - no label says that carrier is still at work or that a person is needed;
-#   - the latest CI run of exactly this head succeeded.
+#   - the latest CI run of exactly this head, for this branch of this
+#     repository, succeeded.
 #   It merges only that head (--match-head-commit).
 #   With BASE_FIXES it does the same for the pull requests in which carrier
 #   repairs the base branch: opened by carrier's App from such a branch of this
 #   repository.
+#   carrier writes that comment since version 2.0. A pull request that an earlier
+#   one approved stays open, and the summary of the run says so: merge it by hand,
+#   or take the label away and comment `@dependabot recreate`.
 #
 # When
 #   When carrier adds the label: carrier-approved.yml, which you copy too, runs
@@ -91,11 +97,11 @@ jobs:
           set -euo pipefail
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
 
-          # Why pull request $1 with head $2 and labels $3 must wait; nothing if it need not.
+          # Why pull request $1 with head $2, labels $3 and branch $4 must wait; nothing if it need not.
           # `set -e` does not reach into $(...), so each call says itself that it failed:
           # no answer must never look like an approval.
           waits_for() {
-            local number=$1 head=$2 labels=$3 approval approved_at committed_at ci
+            local number=$1 head=$2 labels=$3 branch=$4 approval record ci
             local silent="GitHub did not answer"
             case "$labels" in
               *,carrier-fixing,*) echo "carrier is still working on it"; return ;;
@@ -104,21 +110,30 @@ jobs:
               *) echo "carrier did not approve it"; return ;;
             esac
             approval=$(gh api "repos/$GH_REPO/issues/$number/events" --paginate \
-              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | "\(.created_at) \(.actor.login)"' | tail -n1) \
+              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | .actor.login' | tail -n1) \
               || { echo "$silent"; return; }
-            if [ "${approval#* }" != "$CARRIER_BOT" ]; then
+            if [ "$approval" != "$CARRIER_BOT" ]; then
               echo "the label was not added by $CARRIER_BOT"; return
             fi
-            approved_at=${approval%% *}
-            committed_at=$(gh api "repos/$GH_REPO/commits/$head" --jq .commit.committer.date) \
+            # The first line of carrier's last record. Who may write to the repository can
+            # edit a comment of the App, so an edited one counts for nothing.
+            record=$(gh api "repos/$GH_REPO/issues/$number/comments?per_page=100" --paginate \
+              | jq -r --arg bot "$CARRIER_BOT" '.[] | select(.user.login == $bot and (.body | startswith("<!-- carrier:approved ")))
+                  | if .created_at == .updated_at then .body | split("\n")[0] | rtrimstr("\r") else "edited" end' | tail -n1) \
               || { echo "$silent"; return; }
-            # Both are UTC in ISO 8601, so they compare as text.
-            if [[ ! $approved_at > $committed_at ]]; then
-              echo "the approval is older than the head commit"; return
-            fi
+            case "$record" in
+              "<!-- carrier:approved head=$head base=$BASE -->") ;;
+              "") echo "an earlier version of carrier approved it, without saying which commit: merge it by hand." \
+                    "For an update of Dependabot you can also remove the label and comment '@dependabot recreate'"; return ;;
+              edited) echo "somebody edited the comment that says what carrier approved"; return ;;
+              *) echo "carrier approved another commit or another base branch, not $head for $BASE"; return ;;
+            esac
+            # Somebody else's fork can have the same commit, and CI of its own.
             ci=$(gh api "repos/$GH_REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$head&event=pull_request&per_page=100" \
-              --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")]
-                    | sort_by(.created_at) | last | .conclusion // "not done"') \
+              | jq -r --arg repo "$GH_REPO" --arg branch "$branch" '
+                  [.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped"
+                    and .head_repository.full_name == $repo and .head_branch == $branch)]
+                  | sort_by(.created_at) | last | .conclusion // "not done"') \
               || { echo "$silent"; return; }
             if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
           }
@@ -151,8 +166,12 @@ jobs:
             fi
             head=$(jq -r .head.sha <<<"$pr")
             labels=$(jq -r '"," + ([.labels[].name] | join(",")) + ","' <<<"$pr")
-            why=$(waits_for "$number" "$head" "$labels")
-            if [ -n "$why" ]; then say "#$number: left open, $why"; continue; fi
+            why=$(waits_for "$number" "$head" "$labels" "$branch")
+            if [ -n "$why" ]; then
+              say "#$number: left open, $why"
+              case "$why" in "an earlier version"*) echo "::warning::#$number: $why" ;; esac
+              continue
+            fi
             if gh pr merge "$number" --merge --match-head-commit "$head"; then
               say "#$number: merged at $head"
               merged=yes

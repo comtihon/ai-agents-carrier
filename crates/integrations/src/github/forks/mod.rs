@@ -11,6 +11,7 @@
 mod batch;
 mod gate;
 mod left_out;
+mod origin;
 mod pulls;
 mod runs;
 mod update;
@@ -22,24 +23,25 @@ use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::events::GitHubEvent;
-use super::policy::is_protected;
 use super::settings::GitHub;
 use super::sync::Commits;
 use crate::shared::http::ApiResult;
 use crate::shared::json::text;
 
 pub(super) use batch::ForksNode;
+use origin::Origin;
 
 /// Branches with what upstream has begin with this.
 pub(super) const BRANCH: &str = "carrier/upstream-sync-";
 
 /// Whether the event is about a pull request of this module. No rule is about
-/// those: they have their run already.
-pub(super) fn is_fork_update(event: &GitHubEvent) -> bool {
-    may_be_fork_update(event) && event.pr_from_fork == Some(false)
+/// those: they have their run already. `bot` is carrier's own login: anybody
+/// who may push can call a branch so.
+pub(super) fn is_fork_update(event: &GitHubEvent, bot: &str) -> bool {
+    may_be_fork_update(event) && event.pr_from_fork == Some(false) && event.pr_author.eq_ignore_ascii_case(bot)
 }
 
-/// The same before the pull request was read: anybody can call a branch so.
+/// The same before the pull request was read.
 pub(super) fn may_be_fork_update(event: &GitHubEvent) -> bool {
     event.pr_number.is_some() && event.head_branch.starts_with(BRANCH)
 }
@@ -75,6 +77,9 @@ struct Settings {
     /// The branch it gets the changes of; the default branch of upstream.
     upstream: Option<String>,
     follow: Follow,
+    /// GitHub's number of the repository it comes from, to confirm a new one.
+    #[serde(deserialize_with = "origin::number")]
+    upstream_id: Option<u64>,
 }
 
 /// The forks a step or a setup is about.
@@ -137,14 +142,18 @@ impl Selection {
         let Ok(parent) = Repo::parse(&text(&view["parent"]["full_name"])) else {
             return Ok(Err("GitHub does not say what it was forked from".into()));
         };
-        let Settings { target, upstream, follow } = self.settings_of(repo.as_str());
+        let Settings { target, upstream, follow, upstream_id } = self.settings_of(repo.as_str());
+        let (Some(id), Some(parent_id)) = (view["id"].as_u64(), view["parent"]["id"].as_u64()) else {
+            return Ok(Err("GitHub does not say which repository it was forked from".into()));
+        };
+        let origin = Origin { fork: id, id: parent_id, confirmed: upstream_id };
         let source = match follow {
             Follow::Release => Source::LatestRelease,
             Follow::Branch => Source::Branch(upstream.unwrap_or_else(|| text(&view["parent"]["default_branch"]))),
         };
         let target = target.unwrap_or_else(|| text(&view["default_branch"]));
         let allows_merge_commits = view["allow_merge_commit"] != false;
-        Ok(Ok(Fork { repo: repo.clone(), parent, target, source, allows_merge_commits }))
+        Ok(Ok(Fork { repo: repo.clone(), parent, origin, target, source, allows_merge_commits }))
     }
 }
 
@@ -167,6 +176,7 @@ enum Source {
 pub(super) struct Fork {
     repo: Repo,
     parent: Repo,
+    origin: Origin,
     /// The branch that is kept up to date.
     pub target: String,
     source: Source,
@@ -246,7 +256,7 @@ impl Fork {
     /// Whether carrier may move the target itself. Else a pull request is
     /// merged there, by a person or by the repository's own workflow.
     pub async fn is_writable(&self, client: &Installation) -> ApiResult<bool> {
-        Ok(!is_protected(&self.target) && !client.is_branch_protected(&self.repo, &self.target).await?)
+        Ok(!client.is_branch_protected(&self.repo, &self.target).await?)
     }
 }
 

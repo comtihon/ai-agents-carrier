@@ -1,5 +1,6 @@
 //! The `github_trigger` and `github` step types.
 
+mod approve;
 mod base;
 mod change;
 mod forward;
@@ -66,6 +67,7 @@ enum Operation {
     /// See [`ForksNode`]: about no single pull request.
     SyncForks,
     ForwardBase,
+    Approve,
 }
 
 impl Operation {
@@ -87,6 +89,7 @@ impl Operation {
             Self::DismissReviews => "dismiss_reviews",
             Self::SyncForks => "sync_forks",
             Self::ForwardBase => "forward_base",
+            Self::Approve => "approve",
         }
     }
 
@@ -317,6 +320,7 @@ impl GitHubNode {
             Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
             Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,
             Operation::ForwardBase => return self.forward(state, &client, &repo, number).await,
+            Operation::Approve => return self.approve(state, &client, &repo, number).await,
             Operation::SyncForks => return Err(Error::internal("sync_forks is about no pull request")),
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {

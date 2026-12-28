@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use carrier_core::{json, Object};
+use carrier_core::{json, Object, Value};
 use carrier_workflow::packs::setups::ProposedFile;
 
 use crate::github::base;
 use crate::github::forks::BRANCH;
 use crate::github::sync::Tree;
+use crate::shared::json::{items, text};
 
 /// What is merged once carrier approved it.
 #[derive(Debug, Clone, Copy)]
@@ -50,9 +51,12 @@ const FORK_HEADER: &str = "\
 # it is merged and validated, it adds the label `carrier-approved`. This merges
 # such a pull request when
 # - carrier's own App opened it from a branch of its own in this repository;
-# - carrier's App added the label, last, and after the head commit was made;
+# - carrier's App added the label, last;
+# - a comment of carrier's App, which nobody edited, says that exactly this head
+#   was validated for exactly this branch;
 # - no label says that carrier is still at work or that a person is needed;
-# - the latest run of CI_WORKFLOW for exactly this head succeeded.
+# - the latest run of CI_WORKFLOW for exactly this head, in this repository,
+#   succeeded.
 #
 # The job has a token that can write and never checks out or runs anything of
 # the pull request. Keep it that way.
@@ -183,6 +187,51 @@ pub(super) struct Waits {
     pub after: Option<String>,
 }
 
+/// A merge workflow of an earlier version, which takes the label for an
+/// approval of whatever is there now.
+pub(super) struct OldMerge(Value);
+
+impl OldMerge {
+    /// `None`: the file asks for the record, or somebody wrote it themselves.
+    pub fn of(text: &str) -> Option<Self> {
+        if !text.contains("CARRIER_BOT:") || !text.contains("waits_for()") || text.contains("carrier:approved ") {
+            return None;
+        }
+        let file: Value = serde_norway::from_str(text).unwrap_or_default();
+        let jobs = file["jobs"].as_object().into_iter().flat_map(|jobs| jobs.values());
+        let mut steps = jobs.flat_map(|job| items(&job["steps"]));
+        let env = steps.find_map(|step| step["env"].get("CARRIER_BOT").map(|_| step["env"].clone()));
+        Some(Self(env.unwrap_or_default()))
+    }
+
+    fn setting(&self, name: &str) -> Option<String> {
+        Some(text(&self.0[name]).trim().to_owned()).filter(|value| !value.is_empty())
+    }
+
+    /// Where it merges to.
+    pub fn base(&self) -> Option<String> {
+        self.setting("BASE")
+    }
+
+    /// Whether it merges repairs of the base branch.
+    pub fn merges_base_fixes(&self) -> bool {
+        self.setting("BASE_FIXES").is_some()
+    }
+
+    /// `options`, and what the file says where they say nothing.
+    pub fn complete(&self, options: &Object) -> Object {
+        let kept = [(CI.key, self.setting("CI_WORKFLOW")), (AFTER_MERGE.key, self.setting("AFTER_MERGE"))];
+        let mut options = options.clone();
+        for (key, value) in kept {
+            let is_open = options.get(key).is_none_or(|given| text(given).trim().is_empty());
+            if let Some(value) = value.filter(|_| is_open) {
+                options.insert(key.to_owned(), value.into());
+            }
+        }
+        options
+    }
+}
+
 /// The file that tells the merge workflow about an approval. GitHub takes it
 /// from the branch a pull request goes into.
 pub(super) fn approved_file(files: &Tree) -> Option<ProposedFile> {
@@ -190,10 +239,18 @@ pub(super) fn approved_file(files: &Tree) -> Option<ProposedFile> {
     is_missing.then(|| ProposedFile { path: APPROVED.to_owned(), content: APPROVED_TEXT.to_owned() })
 }
 
-/// The merge workflow and the one that starts it, without those that are there.
-pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, waits: &Waits) -> Vec<ProposedFile> {
+/// The merge workflow and the one that starts it, without those that are there
+/// unless `old` is to be replaced.
+pub(super) fn merge_files(
+    at: &Snapshot,
+    merging: Merging<'_>,
+    bot: &str,
+    waits: &Waits,
+    old: Option<&OldMerge>,
+) -> Vec<ProposedFile> {
+    let kept = old.and_then(OldMerge::base);
     let (text, base) = match merging {
-        Merging::Updates { .. } => (MERGE_TEXT.to_owned(), at.branch.as_str()),
+        Merging::Updates { .. } => (MERGE_TEXT.to_owned(), kept.as_deref().unwrap_or(&at.branch)),
         Merging::Fork(target) => (fork_merge(bot), target),
     };
     // JSON strings are YAML strings: no name can break out of its value.
@@ -213,8 +270,8 @@ pub(super) fn merge_files(at: &Snapshot, merging: Merging<'_>, bot: &str, waits:
         // Its minutes are paid for.
         text = text.replace(r#"- cron: "*/10 * * * *" # private repository: "17 * * * *""#, r#"- cron: "17 * * * *""#);
     }
-    let is_missing = !at.files.contains_key(merging.path());
-    let merge = is_missing.then(|| ProposedFile { path: merging.path().to_owned(), content: text });
+    let is_wanted = old.is_some() || !at.files.contains_key(merging.path());
+    let merge = is_wanted.then(|| ProposedFile { path: merging.path().to_owned(), content: text });
     merge.into_iter().chain(approved_file(&at.files)).collect()
 }
 

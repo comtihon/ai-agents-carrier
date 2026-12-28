@@ -62,6 +62,7 @@ async fn world_of(workflow: &'static str) -> World {
         hub.api
             .on(&format!("GET {REPO}/branches/{branch}"), 200, json!({"protected": false}))
             .on(&format!("POST {REPO}/issues/{number}/labels"), 200, json!([]))
+            .on(&format!("GET {REPO}/issues/{number}/comments"), 200, json!([]))
             .on(&format!("POST {REPO}/issues/{number}/comments"), 201, json!({"id": 1}));
     }
     world

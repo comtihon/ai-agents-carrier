@@ -46,10 +46,16 @@ pub fn pull() -> Value {
     json!({
         "number": 7, "title": "Bump httpx from 0.28.0 to 0.28.1", "state": "open", "draft": false, "merged": false,
         "mergeable": true, "html_url": "https://github.com/acme/api/pull/7", "user": {"login": "dependabot[bot]"},
-        "base": {"ref": "staging", "repo": {"full_name": "acme/api"}},
+        "base": {"ref": "staging", "repo": {"full_name": "acme/api", "default_branch": "main"}},
         "head": {"ref": BRANCH, "sha": "abc123", "repo": {"full_name": "acme/api"}},
         "labels": [{"name": "dependencies"}],
     })
+}
+
+/// acme/api as GitHub shows it: a fork of `parent`, whose number is `id`.
+pub fn forked_from(id: u64, parent: &str) -> Value {
+    json!({"id": 1, "fork": true, "archived": false, "default_branch": "main",
+        "parent": {"id": id, "full_name": parent, "default_branch": "main"}})
 }
 
 /// The pull request that brings the fork of [`Hub::fork`] up to date.
@@ -151,6 +157,8 @@ impl Hub {
         hub.github.save(&hub.app(), Some("admin@example.com")).await.unwrap();
         hub.connect(42, "acme", &["acme/api"]).await;
         hub.pulls(&[pull()]);
+        hub.api.on(&format!("GET {REPO}"), 200, json!({"default_branch": "main"}));
+        hub.api.on(&format!("GET {REPO}/issues/7/comments"), 200, json!([]));
         hub.checks("abc123", json!([check("cloud-build", "success")]));
         hub.api.on(&format!("PUT {REPO}/pulls/7/merge"), 200, json!({"merged": true}));
         hub
@@ -237,14 +245,12 @@ impl Hub {
     pub fn fork(&self) {
         let file = |content| [("a", "100644", content)];
         self.diverged(&file("1\n"), &file("2\n"), &file("3\n"));
-        let view = json!({"fork": true, "archived": false, "default_branch": "staging",
-            "parent": {"full_name": "upstream/api", "default_branch": "main"}});
         let listed = json!({"repositories": [
             {"full_name": "acme/api", "fork": true}, {"full_name": "acme/web", "fork": false},
             {"full_name": "acme/old", "fork": true, "archived": true}]});
         self.api
             .on("GET /installation/repositories", 200, listed)
-            .on(&format!("GET {REPO}"), 200, view)
+            .on(&format!("GET {REPO}"), 200, forked_from(2, "upstream/api"))
             .on("GET /repos/upstream/api/git/ref/heads/main", 200, json!({"object": {"sha": "abc123"}}))
             .on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": false}))
             .on(&format!("GET {REPO}/branches/{SYNC_PATH}"), 200, json!({"protected": false}))

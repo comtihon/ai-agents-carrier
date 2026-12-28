@@ -20,7 +20,7 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
     };
     install_first(EARLIER[0], json!({"description": "ours"})).await;
     let refused = world.apply_forks(json!({})).await;
-    assert!(matches!(&refused, Err(Error::Conflict(why)) if why.contains("needs version 2")), "{refused:?}");
+    assert!(matches!(&refused, Err(Error::Conflict(why)) if why.contains("needs version 4")), "{refused:?}");
     assert!(workflows.get("github-update-forks").await.unwrap().is_none());
 
     // Two texts were shipped as version 1, and version 2 does not know what to
@@ -29,6 +29,6 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
         install_first(text, json!({})).await;
         world.apply_forks(json!({})).await.unwrap();
         let steps = workflows.get("github-fix-pull-requests").await.unwrap().unwrap().steps;
-        assert!(["forward", "fix_base"].iter().all(|id| steps.iter().any(|step| step.id == *id)));
+        assert!(["forward", "fix_base", "approved"].iter().all(|id| steps.iter().any(|step| step.id == *id)));
     }
 }

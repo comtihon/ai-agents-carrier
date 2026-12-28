@@ -107,6 +107,10 @@ pub struct Rule {
     pub action: RuleAction,
     #[serde(default)]
     pub workflow_id: String,
+    /// Whose pull requests with a branch of carrier's own are carrier's; set
+    /// when the policy is read.
+    #[serde(skip)]
+    pub own_bot: String,
     #[serde(default)]
     pub dedup_window_seconds: Option<i64>,
     #[serde(default)]
@@ -246,8 +250,8 @@ impl Rule {
         let has_author = is_pr || event.event.is_issue();
         let labelled = |wanted: &[String]| wanted.iter().any(|label| contains(&event.labels, label));
         self.enabled
-            && !is_base_fix(event)
-            && !is_fork_update(event)
+            && !is_base_fix(event, &self.own_bot)
+            && !is_fork_update(event, &self.own_bot)
             && (!event.issue_is_pr || self.on_pull_requests)
             && (!self.skip_forks || !is_pr || event.pr_from_fork == Some(false))
             && !(self.skip_drafts && event.pr_draft)

@@ -9,6 +9,7 @@
 
 pub mod api;
 mod app;
+mod approval;
 mod apps;
 mod apps_admin;
 mod base;

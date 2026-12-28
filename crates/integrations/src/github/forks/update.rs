@@ -119,6 +119,9 @@ impl Updater<'_> {
             // Nobody else would notice a wrong name in the list.
             Err(why) => return done(if chosen.listed { State::Failed } else { State::Skipped }, Some(why)),
         };
+        if let Some(why) = self.router.github.changed_upstream(&fork, true).await? {
+            return done(State::NeedsPerson, Some(why));
+        }
         let Lag { tip, commits, behind, has_changes } = match fork.lag(&client).await? {
             Ok(lag) => lag,
             Err(why) => return done(State::Failed, Some(why)),

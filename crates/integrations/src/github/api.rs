@@ -9,6 +9,7 @@ use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::Method;
 
+use super::approval::harmless;
 use super::tokens::{AppTokens, Scope};
 use crate::shared::http::{context, exchange, ApiError, ApiResult, Reply};
 use crate::shared::json::{cut, items, text};
@@ -252,10 +253,11 @@ impl Installation {
         self.get(&format!("/repos/{}/issues/{number}", repo.0), "reading the issue").await
     }
 
-    /// Comment on an issue or pull request.
+    /// Comment on an issue or pull request. Whatever `body` says, it is no
+    /// approval.
     pub async fn comment(&self, repo: &Repo, number: u64, body: &str) -> ApiResult<Value> {
         let path = format!("/repos/{}/issues/{number}/comments", repo.0);
-        self.call(Method::POST, &path, "commenting", Some(json!({"body": body}))).await
+        self.call(Method::POST, &path, "commenting", Some(json!({"body": harmless(body)}))).await
     }
 
     /// Add labels; the issue's labels afterwards.

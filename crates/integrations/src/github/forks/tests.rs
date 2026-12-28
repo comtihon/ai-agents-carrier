@@ -6,13 +6,14 @@ use carrier_core::{json, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use crate::github::events::{EventKind, GitHubEvent};
-use crate::github::fixture::{check, fork_update, pull, with, Hub, REPO, SECOND};
+use crate::github::fixture::{check, fork_update, forked_from, pull, with, Hub, REPO, SECOND};
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, fatal};
 
 mod branch;
 mod gate;
 mod left_out;
+mod origin;
 mod pulls;
 mod repository;
 
@@ -27,6 +28,7 @@ const REFS: &str = "POST /repos/acme/api/git/refs";
 
 fn try_node(hub: &Hub, changes: Value) -> carrier_core::Result<Arc<dyn Node>> {
     let step = json!({"id": "forks", "type": "github", "operation": "sync_forks", "workflow_id": "fix",
+        "settings": {"acme/api": {"target": "staging"}, "acme/web": {"target": "staging"}},
         "brief": "{fork.repo} gets {upstream.repo} {upstream.name}"});
     let kind = GitHubStep::new(hub.github.clone(), hub.effects.clone()).starting_runs(hub.router.clone());
     build(&kind, with(step, changes), json!([]))
@@ -243,6 +245,7 @@ async fn forks_are_found_or_listed() {
         200,
         json!([]),
     );
+    hub.api.on(&format!("POST {REPO}/issues/7/comments"), 201, json!({}));
     assert_eq!(pass(&hub, only).await, json!([["acme/api", "ready"]]));
     let labels = hub.api.bodies(&format!("POST {REPO}/issues/7/labels")).await;
     assert_eq!((labels, hub.api.bodies(TARGET).await.len()), (vec![json!({"labels": ["carrier-approved"]})], 2));
@@ -269,7 +272,7 @@ async fn only_a_few_forks_are_worked_on_at_a_time() {
     hub.connect(42, "acme", &["acme/api", "acme/web"]).await;
     let web = "/repos/acme/web";
     let staging = "GET /repos/acme/web/git/ref/heads/staging";
-    let view = json!({"fork": true, "default_branch": "staging", "parent": {"full_name": "upstream/api", "default_branch": "main"}});
+    let view = with(forked_from(2, "upstream/api"), json!({"id": 5}));
     hub.api.on(&format!("GET {web}"), 200, view).on(staging, 200, json!({"object": {"sha": "abc123"}})).on(
         &format!("GET {web}/compare/abc123...abc123"),
         200,
@@ -293,12 +296,12 @@ async fn branches_and_releases_can_be_chosen() {
         200,
         json!({"sha": "abc123"}),
     );
-    let release = json!({"settings": {"Acme/Api": {"follow": "release"}}});
+    let release = json!({"settings": {"Acme/Api": {"target": "staging", "follow": "release"}}});
     waiting(look(&hub, release.clone(), None).await);
     assert_eq!(hub.api.bodies(OPEN).await[0]["title"], "Merge v2.0 of upstream/api");
     hub.api.on("GET /repos/upstream/api/releases/latest", 404, json!({}));
     assert!(fatal(look(&hub, release, None).await).contains("not find the latest release of upstream/api"));
-    let missing = json!({"settings": {"acme/api": {"upstream": "develop"}}});
+    let missing = json!({"settings": {"acme/api": {"target": "staging", "upstream": "develop"}}});
     assert!(fatal(look(&hub, missing, None).await).contains("upstream/api (develop)"));
 }
 
@@ -312,6 +315,7 @@ async fn a_step_that_makes_no_sense_is_refused() {
         (json!({"mode": "some"}), "unknown variant"),
         (json!({"repositories": ["api"]}), "not an owner/name"),
         (json!({"settings": {"acme/api": {"branch": "x"}}}), "unknown field"),
+        (json!({"settings": {"acme/api": {"upstream_id": "upstream/api"}}}), "not the number of a repository"),
     ] {
         let error = try_node(&hub, bad).err().unwrap().to_string();
         assert!(error.contains(why), "{why}: {error}");
@@ -336,9 +340,19 @@ async fn no_rule_is_about_these_pull_requests() {
     hub.update(foreign.clone());
     hub.deliver("pull_request", "2", &event(foreign)).await;
     assert_eq!(hub.started(), ["review"]);
+    // Nor is a branch of this repository that somebody else called so.
+    for (number, branch, author) in
+        [(8, "carrier/upstream-sync-x", "ada"), (9, "carrier/fix-base-x", "dependabot[bot]")]
+    {
+        let mut foreign = with(fork_update(), json!({"user": {"login": author}, "number": number}));
+        foreign["head"]["ref"] = json!(branch);
+        hub.pulls(&[foreign.clone()]);
+        hub.deliver("pull_request", author, &event(foreign)).await;
+    }
+    assert_eq!(hub.started(), ["review"; 3]);
     let mut unread = GitHubEvent::new(EventKind::CheckRun, "acme/api");
     (unread.pr_number, unread.head_branch) = (Some(7), "carrier/upstream-sync-x".into());
-    assert!(!super::is_fork_update(&unread) && super::may_be_fork_update(&unread));
+    assert!(!super::is_fork_update(&unread, "carrier-test[bot]") && super::may_be_fork_update(&unread));
 }
 
 /// The event of a check does not say whose the branch is. Rules for failed
@@ -408,11 +422,18 @@ async fn carrier_writes_to_no_protected_target_and_moves_nothing_else() {
         hub.update(with(fork_update(), json!({"base": base})));
         assert_eq!(forwarded(&hub, json!({})).await, "protected");
     }
+    // The default branch, whatever it is called.
+    hub.update(fork_update());
+    hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": false}));
+    hub.api.on(&format!("GET {REPO}"), 200, json!({"default_branch": "staging"}));
+    assert_eq!(forwarded(&hub, json!({})).await, "protected");
+    hub.api.on(&format!("GET {REPO}"), 200, json!({"default_branch": "main"}));
     // Anybody's pull request, closed ones, and branches of others.
     hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": false}));
     let mut foreign = fork_update();
     foreign["head"]["repo"]["full_name"] = json!("evil/api");
-    for pr in [pull(), foreign, with(fork_update(), json!({"state": "closed"}))] {
+    let by_others = with(fork_update(), json!({"user": {"login": "other[bot]"}}));
+    for pr in [pull(), foreign, by_others, with(fork_update(), json!({"state": "closed"}))] {
         hub.update(pr);
         assert_eq!(forwarded(&hub, json!({})).await, "refused");
     }

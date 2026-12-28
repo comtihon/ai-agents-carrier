@@ -70,7 +70,7 @@
 # number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "3"
+pack_version: "4"
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -387,7 +387,21 @@ steps:
       # Somebody pushed to the fork meanwhile: that has to be in the merge.
       - {when: "forward['result']['status'] == 'outdated'", next: sync_first}
       - {next: tell_forward}
-  - {id: approve, type: github, operation: add_labels, labels: [carrier-approved], next: END}
+  # The approval names the commit that passed and the branch it was tested for.
+  # What was pushed since, or a new base branch, is not approved.
+  - id: approve
+    type: github
+    operation: approve
+    expected_head_sha: "{ready.result.head_sha}"
+    expected_base_branch: "{github_event.base_branch}"
+    max_loops: 4
+    output_key: approval
+  - id: approved
+    type: switch
+    routes:
+      - {when: "approval['result']['status'] == 'approved'", next: END}
+      - {when: "approval['result']['status'] == 'outdated'", next: sync_first}
+      - {next: tell_approval}
 
   # One repair for all pull requests that wait for it. `github.reconcile` starts
   # this workflow for the repair, and again for each of them afterwards.
@@ -423,6 +437,11 @@ steps:
     text: >-
       This update is validated, but carrier could not move {github_event.base_branch} to it:
       {forward.result.reason}
+    next: needs_human
+  - id: tell_approval
+    type: github
+    operation: comment
+    text: "carrier validated this pull request for another branch: {approval.result.reason}"
     next: needs_human
   - id: tell_base
     type: github

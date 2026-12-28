@@ -69,6 +69,8 @@
     carrier opens one pull request that repairs it, and the updates wait for
     that.
   includes: [autofix]
+  # Earlier ones approve without the commit the merge workflow asks for.
+  at_least: {fix-pull-requests: 4}
   needs: [dependabot, merge_workflow]
   options:
     - &ci_workflow
@@ -121,8 +123,8 @@
     the result, and only then the branch of the fork changes. When upstream has
     nothing new, no agent starts. No repositories have to be selected for it.
   workflows: [update-forks, fix-pull-requests, check-fork-update]
-  # Version 1 does not know updates of forks.
-  at_least: {fix-pull-requests: 2}
+  # Earlier ones approve without the commit the merge workflow asks for.
+  at_least: {fix-pull-requests: 4}
   agents: [github-coder, github-reviewer]
   needs: [app, repositories, permissions, tool_server, forks, fork_merge_workflow, workflows_app, reruns]
   options:
@@ -158,6 +160,7 @@
         - key: follow
           name: Follow
           choices: [{value: branch, name: The branch}, {value: release, name: The latest release}]
+        - {key: upstream_id, name: Number of upstream (only to confirm a new one)}
       sets: {workflow: update-forks, step: forks, field: settings}
     - *ci_workflow
     - *after_merge_workflow

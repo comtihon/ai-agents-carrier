@@ -8,6 +8,7 @@ use carrier_core::{json, Error, Value};
 use reqwest::Method;
 
 use crate::github::api::{encoded, Installation, Repo};
+use crate::github::policy::is_protected;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
@@ -60,8 +61,22 @@ impl Installation {
         Ok(Comparison { behind, merge_base: text(&answer["merge_base_commit"]["sha"]) })
     }
 
-    /// Whether rules protect the branch.
+    /// The branch pull requests go into unless somebody says otherwise.
+    pub(in crate::github) async fn default_branch(&self, repo: &Repo) -> ApiResult<String> {
+        let view = self.get(&format!("/repos/{}", repo.as_str()), "reading the repository").await?;
+        let name = text(&view["default_branch"]);
+        if name.is_empty() {
+            return Err(Error::Upstream("GitHub names no default branch".into()).into());
+        }
+        Ok(name)
+    }
+
+    /// Whether nobody but people and their own workflows write to the branch:
+    /// it is the default branch, `main`, `master`, or rules protect it.
     pub(in crate::github) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+        if is_protected(branch) || self.default_branch(repo).await?.eq_ignore_ascii_case(branch) {
+            return Ok(true);
+        }
         let path = format!("/repos/{}/branches/{}", repo.as_str(), branch_path(branch));
         Ok(self.get(&path, "reading the branch").await?["protected"] != false)
     }

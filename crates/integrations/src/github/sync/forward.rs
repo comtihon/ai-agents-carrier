@@ -5,7 +5,7 @@ use serde::Serialize;
 use super::{is_forbidden, no_permission, Commits, Writers};
 use crate::github::api::{Installation, Repo};
 use crate::github::forks::BRANCH;
-use crate::github::policy::is_protected;
+use crate::github::pull_guard::is_by;
 use crate::shared::http::ApiResult;
 use crate::shared::json::text;
 
@@ -47,7 +47,8 @@ pub(in crate::github) async fn forward(
         return answer(Ending::Outdated, format!("the head is {head}, not {validated}"));
     }
     let same_repo = text(&pr["head"]["repo"]["full_name"]).eq_ignore_ascii_case(repo.as_str());
-    if !same_repo || !text(&pr["head"]["ref"]).starts_with(BRANCH) {
+    let is_ours = same_repo && text(&pr["head"]["ref"]).starts_with(BRANCH);
+    if !is_ours || !is_by(&pr, &writers.github.own_bot().await?) {
         return answer(Ending::Refused, "this is no update of a fork that carrier opened".to_owned());
     }
     if pr["merged"] == true {
@@ -56,7 +57,7 @@ pub(in crate::github) async fn forward(
     if text(&pr["state"]) != "open" {
         return answer(Ending::Refused, "the pull request was closed".to_owned());
     }
-    if is_protected(&base) || client.is_branch_protected(repo, &base).await? {
+    if client.is_branch_protected(repo, &base).await? {
         return answer(Ending::Protected, format!("carrier does not write to '{base}'"));
     }
     let ours = client.branch_sha(repo, &base).await?;

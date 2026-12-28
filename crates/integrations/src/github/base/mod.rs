@@ -31,12 +31,12 @@ const WAITING: &str = "carrier-waiting";
 const NEEDS_HUMAN: &str = "carrier-needs-human";
 
 /// Whether the event is about a pull request that repairs a base branch. No
-/// routing rule is: `github.reconcile` starts its runs. The author has to be an
-/// App, or people could keep their pull requests away from the rules.
-pub(super) fn is_base_fix(event: &GitHubEvent) -> bool {
+/// routing rule is: `github.reconcile` starts its runs. `bot` is carrier's own
+/// login: others could keep their pull requests away from the rules.
+pub(super) fn is_base_fix(event: &GitHubEvent, bot: &str) -> bool {
     event.head_branch.starts_with(BRANCH)
         && event.pr_from_fork == Some(false)
-        && event.pr_author.to_lowercase().ends_with("[bot]")
+        && event.pr_author.eq_ignore_ascii_case(bot)
 }
 
 /// The same for an event that lacks what only the pull request says.

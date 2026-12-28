@@ -12,7 +12,7 @@ use crate::github::apps::Needs;
 use crate::shared::json::text;
 
 /// Branches of proposals begin with this.
-const BRANCH: &str = "carrier/setup-github";
+pub(in crate::github) const BRANCH: &str = "carrier/setup-github";
 const TITLE: &str = "ci: add the files carrier needs here";
 
 fn body(files: &[ProposedFile]) -> String {

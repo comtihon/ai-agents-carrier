@@ -9,6 +9,11 @@ use super::settings::GitHub;
 use crate::shared::http::ApiResult;
 use crate::shared::json::text;
 
+/// Whether `login` opened the pull request.
+pub(super) fn is_by(pr: &Value, login: &str) -> bool {
+    text(&pr["user"]["login"]).eq_ignore_ascii_case(login)
+}
+
 /// The state of a pull request that is still open, or the reason to stop.
 pub(super) enum PullState {
     Open(String),

@@ -212,7 +212,18 @@ impl World {
         added.iter().skip(1).map(|body| body["labels"][0].as_str().unwrap().to_owned()).collect()
     }
 
+    /// For people; what the merge workflow reads is in [`Self::records`].
     async fn comments(&self) -> Vec<String> {
+        self.said().await.into_iter().filter(|text| !text.starts_with("<!-- carrier:approved")).collect()
+    }
+
+    /// The first lines of carrier's approvals.
+    async fn records(&self) -> Vec<String> {
+        let all = self.said().await.into_iter().filter(|text| text.starts_with("<!-- carrier:approved"));
+        all.map(|text| text.lines().next().unwrap().to_owned()).collect()
+    }
+
+    async fn said(&self) -> Vec<String> {
         let comments = self.hub.api.bodies(&format!("POST {REPO}/issues/7/comments")).await;
         comments.iter().map(|body| body["body"].as_str().unwrap().to_owned()).collect()
     }
@@ -263,6 +274,7 @@ async fn a_green_update_needs_only_qa() {
     let run = world.run().await;
     assert_eq!((run.status, world.labels().await), (RunStatus::Completed, vec!["carrier-approved".to_owned()]));
     assert!(world.comments().await.is_empty());
+    assert_eq!(world.records().await, ["<!-- carrier:approved head=abc123 base=staging -->"]);
 }
 
 #[tokio::test]
@@ -519,3 +531,6 @@ mod workflow_files;
 
 #[path = "example_base_tests.rs"]
 mod broken_base;
+
+#[path = "example_approval_tests.rs"]
+mod approvals;

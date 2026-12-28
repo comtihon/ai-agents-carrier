@@ -8,10 +8,12 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationWorkflows
 use carrier_workflow::StepRegistry;
 
 use super::*;
-use crate::github::fixture::{check, pull, with, Files, Hub, REPO};
+use crate::github::fixture::{check, forked_from, pull, with, Files, Hub, REPO};
 use crate::mcp::McpDeps;
 use crate::testing::{clients, Secrets};
 
+#[cfg(unix)]
+mod merge_script;
 mod merging;
 mod versions;
 
@@ -409,8 +411,7 @@ impl World {
     fn fork(&self, files: Files<'_>, view: Value) {
         self.hub.fork();
         self.hub.diverged(&[("a", "100644", "1")], &[("a", "100644", "2")], files);
-        let parent = json!({"full_name": "upstream/api", "default_branch": "main"});
-        let fork = json!({"fork": true, "default_branch": "main", "private": false, "parent": parent});
+        let fork = with(forked_from(2, "upstream/api"), json!({"private": false}));
         self.hub.api.on(&format!("GET {REPO}"), 200, with(fork, view)).on(
             &format!("GET {REPO}/git/ref/heads/main"),
             200,
