@@ -1,22 +1,28 @@
-//! Removes a finished run's directories on connected machines.
+//! Removes a finished run's directories on connected machines, and names the
+//! ones that unfinished runs still need.
 //!
-//! Best effort: a machine that is offline, runs an older proxy or did not
-//! allow it keeps the directory until its own clean-up.
+//! Removal is best effort: a machine that is offline, runs an older proxy or
+//! did not allow it keeps the directory until its own clean-up. That clean-up
+//! goes by the last use, and a run can wait for a person for weeks without
+//! one, so each machine hears regularly which directories must stay.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::Run;
-use carrier_core::ports::RunStore;
+use carrier_core::model::{Run, RunStatus};
+use carrier_core::ports::{RunFilter, RunStore};
 use carrier_core::{json, Value};
 
-use super::hub::CallError;
+use super::hub::{CallError, Session};
 use super::RunnerHub;
 
 /// Where runs of older versions recorded their directories.
 const STATE_PREFIX: &str = carrier_core::live::RUNNER_WORKSPACE;
 const IN_USE_TRIES: u32 = 5;
 const IN_USE_DELAY: Duration = Duration::from_secs(1);
+/// acp-web-proxy's default clean-up stops a day after the last list.
+const KEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// See the module documentation.
 #[derive(Clone)]
@@ -81,6 +87,40 @@ impl RunnerWorkspaces {
             }
         }
         gone.len()
+    }
+
+    /// Tell the machine now and every hour which directories must stay, until
+    /// the session ends.
+    pub(super) async fn keep_waiting(&self, session: &Session) {
+        let runner_id = &session.runner_id;
+        loop {
+            match self.needed(runner_id).await {
+                Ok(dirs) => match session.request("_proxy/keep_workspaces", json!({ "dirs": dirs })).await {
+                    Ok(answer) => tracing::debug!(runner_id, kept = %answer["kept"], "named the workspaces to keep"),
+                    Err(CallError::Refused(why)) if why.contains("unknown method") => {
+                        tracing::info!(runner_id, "the acp-web-proxy is too old to be told which workspaces to keep");
+                        return;
+                    }
+                    Err(error) => tracing::warn!(runner_id, %error, "could not name the workspaces to keep"),
+                },
+                // A list with gaps would give up what is missing in it.
+                Err(error) => tracing::warn!(runner_id, %error, "could not read which workspaces to keep"),
+            }
+            tokio::time::sleep(KEEP_EVERY).await;
+        }
+    }
+
+    /// Every directory on the machine that an unfinished run has.
+    async fn needed(&self, runner_id: &str) -> carrier_core::Result<BTreeSet<String>> {
+        let unfinished =
+            RunFilter { statuses: RunStatus::INCOMPLETE.to_vec(), include_jobs: true, ..RunFilter::default() };
+        let mut dirs = BTreeSet::new();
+        for summary in self.runs.list(&unfinished).await?.0 {
+            // The list leaves out the state, where older versions recorded them.
+            let Some(run) = self.runs.get(&summary.id).await? else { continue };
+            dirs.extend(recorded(&run).into_iter().filter(|r| r.runner_id == runner_id).map(|r| r.dir));
+        }
+        Ok(dirs)
     }
 
     /// The run's last agent may still be shutting down in the directory.
