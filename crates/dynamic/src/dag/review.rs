@@ -39,11 +39,13 @@ impl Dag<'_> {
     }
 
     /// Whether the job says that only the repository can be fixed, and pushed
-    /// nothing. With a new commit there is something to validate after all.
+    /// nothing. With a new commit there is something to validate after all. One
+    /// the request names is not new: jobs repeat what they were told.
     pub(super) fn finds_the_repository_broken(&mut self, job_id: &str, outcome: &JobOutcome) -> bool {
         let Some(why) = outcome.outside_change() else { return false };
         let before = self.record.job_head_sha.get(job_id);
-        if outcome.text("head_sha").is_none_or(|sha| before == Some(&sha)) {
+        let is_old = |sha: String| before == Some(&sha) || (sha.len() >= 7 && self.scope.request.contains(&sha));
+        if outcome.text("head_sha").is_none_or(is_old) {
             self.blocked_by_repository(job_id, &why);
             return true;
         }
