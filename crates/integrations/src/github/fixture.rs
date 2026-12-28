@@ -216,6 +216,14 @@ impl Hub {
         }
     }
 
+    /// The files GitHub finds in the tree carrier made for a merge.
+    pub fn merged_files(&self, files: Files<'_>) {
+        let entry = |(path, mode, content): &(&str, &str, &str)| json!({"path": path, "mode": mode, "type": "blob", "sha": blob_id(content)});
+        let entries: Vec<Value> = files.iter().map(entry).collect();
+        let answer = json!({"truncated": false, "tree": entries});
+        self.api.on(&format!("GET {REPO}/git/trees/merged%2Dtree"), 200, answer);
+    }
+
     /// `head` lacks `behind` commits of `base`.
     pub fn compared(&self, base: &str, head: &str, behind: u64) {
         let answer = json!({"behind_by": behind, "merge_base_commit": {"sha": "last"}});
