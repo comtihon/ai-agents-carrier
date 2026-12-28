@@ -49,10 +49,12 @@ volumes:
 
 `carrier.env` holds the rest, at least `LLM_PROVIDER` and the key of that provider.
 
-- **Set `WORKFLOW_BACKEND=mongodb` before the first start.** The default keeps workflows
-  as files in a directory the image cannot write to. The log then says `creating default
-  workflows failed`, and carrier does not try again by itself: set the variable and use
-  [*recreate*](integration-packs.md#workflow-backends).
+- **`WORKFLOW_BACKEND: mongodb`** keeps workflows in MongoDB. We recommend it.
+- To keep them [as files](integration-packs.md#workflow-backends) instead, remove that line
+  and mount a volume at `/app/graphs`: `volumes: ["graphs:/app/graphs"]`, and `graphs:` under
+  the top-level `volumes`. You can also mount a directory of the host; user 10001 must be able
+  to write to it (`sudo chown 10001:10001 graphs`). Without a mount, the files are lost when
+  the container is replaced.
 - Without [sign-in and permissions](access-control.md) everybody who reaches the port may do
   everything. Set them up before you publish it.
 

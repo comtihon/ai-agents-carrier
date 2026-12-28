@@ -49,6 +49,12 @@ pub trait Repository<T: Document>: Send + Sync {
         let _ = (item, version);
         unsupported("replacing one version of a definition")
     }
+
+    /// A lasting id of the place the definitions are kept in, for what is
+    /// remembered about that place elsewhere. `None`: the database itself.
+    async fn place(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

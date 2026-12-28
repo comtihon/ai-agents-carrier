@@ -48,10 +48,11 @@ default workflow keeps them.
   workflow is created **disabled**, with id `<integration>-<default_key>`
   (global, public) or `<integration>-<default_key>--<team id>` (shared with
   that team). Sentry is configured for the whole carrier, so it has only the
-  global scope. A marker in Mongo (`integration_pack_markers`) makes this happen
-  once per scope, on whichever replica gets there first: when the settings are
-  saved in the UI, and at startup for deployment-configured scopes. Deleting a
-  default workflow does not bring it back on restart.
+  global scope. A marker in Mongo makes this happen once per scope and
+  [place the workflows are stored in](#workflow-backends), on whichever replica
+  gets there first: when the settings are saved in the UI, and at startup for
+  deployment-configured scopes. Deleting a default workflow does not bring it
+  back on restart. If creating one fails, carrier tries again at the next start.
 - **List.** `GET /api/v1/integrations/{integration}/default-workflows[?team_id=]`
   → `[{default_key, workflow_id, state, enabled, name, description,
   pack_version, installed_version, scope}]`, `state` being `default`
@@ -126,9 +127,23 @@ show how they are used.
 
 ## Workflow backends
 
-Both backends work. With `WORKFLOW_BACKEND=mongodb` the workflows are
-documents like any other. With `localfiles` they are written as YAML files to
-`GRAPH_DEFINITIONS_PATH`; if that directory is read-only (a ConfigMap mount)
-seeding fails with an error in the log, the marker stays (no retry on every
-restart), and the admin can mount a writable directory and use *recreate*.
-The seed markers always need MongoDB.
+Default workflows appear where `WORKFLOW_BACKEND` stores workflows:
+
+- `mongodb`: as documents in MongoDB. Recommended.
+- `localfiles`: as YAML files in `GRAPH_DEFINITIONS_PATH` (in the image
+  `/app/graphs`). Carrier (user 10001 in the image) must be able to write there,
+  and the directory must outlive the container.
+
+The seed markers are always in MongoDB, but each place has its own. A new or
+emptied directory gets the default workflows, and so does MongoDB when you
+switch to it. For this, carrier keeps an id in the hidden file `.carrier-id` of
+the directory. Leave it there: without it, the directory counts as new.
+
+If carrier cannot write to the directory (a ConfigMap mount), the log says so at
+each start and no default workflows are created. The workflows in the directory
+still work. Make it writable or set `WORKFLOW_BACKEND=mongodb`, then restart.
+
+A directory from a carrier without `.carrier-id` keeps its state: default
+workflows that were deleted stay deleted. If such a carrier created its default
+workflows as files and you now switch to `mongodb`, they are not created again:
+use *recreate*.

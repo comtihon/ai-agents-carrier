@@ -31,6 +31,23 @@ use crate::registry::StepRegistry;
 /// Key-value namespace of "this default workflow was created here once".
 const SEEDED: &str = "integration_packs";
 
+/// Where the marks of [`SEEDED`] belong to.
+#[derive(Default)]
+struct Marks {
+    /// [`Repository::place`]; the keys of the database itself do not name it.
+    place: Option<String>,
+    /// The place was in use when marks did not name it: the marks without a
+    /// place count for it too.
+    adopted: bool,
+}
+
+impl Marks {
+    fn key(&self, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> String {
+        let key = seed_key(pack, workflow, scope);
+        self.place.as_ref().map_or_else(|| key.clone(), |place| format!("{place}:{key}"))
+    }
+}
+
 pub struct Integration {
     pub scopes: Arc<dyn IntegrationScopes>,
     pub pack: Option<Pack>,
@@ -216,13 +233,14 @@ impl IntegrationWorkflows {
         self.integration(name)?;
         self.require_manager(caller, name)?;
         let (pack, scope) = self.locate(name, team_id).await?;
+        let marks = if pack.on_request { Marks::default() } else { self.marks().await? };
         if !pack.on_request {
             self.ensure_agents(pack).await?;
         }
         let mut result = Recreated::default();
         for workflow in &pack.workflows {
             if !pack.on_request {
-                self.mark_seeded(pack, workflow, &scope).await?;
+                self.mark_seeded(&marks, pack, workflow, &scope).await?;
             }
             let id = workflow_id(name, &workflow.default_key, &scope);
             // Grants and the switch are taken from the version that is replaced.
@@ -244,6 +262,13 @@ impl IntegrationWorkflows {
     /// was configured. Best effort: problems are logged. Returns the new ids.
     pub async fn seed(&self) -> Vec<String> {
         let mut created = Vec::new();
+        let marks = match self.marks().await {
+            Ok(marks) => marks,
+            Err(error) => {
+                tracing::error!(%error, "creating default workflows failed");
+                return created;
+            }
+        };
         for Integration { scopes, pack, .. } in &self.integrations {
             let Some(pack) = pack.as_ref().filter(|pack| !pack.on_request) else { continue };
             let places = scopes.all_scopes().await.unwrap_or_else(|error| {
@@ -251,7 +276,7 @@ impl IntegrationWorkflows {
                 Vec::new()
             });
             for scope in places {
-                match self.seed_scope(pack, &scope).await {
+                match self.seed_scope(&marks, pack, &scope).await {
                     Ok(ids) => created.extend(ids),
                     Err(error) => {
                         tracing::error!(integration = scopes.name(), scope, %error, "creating default workflows failed");
@@ -262,10 +287,27 @@ impl IntegrationWorkflows {
         created
     }
 
-    async fn seed_scope(&self, pack: &Pack, scope: &str) -> Result<Vec<String>> {
+    /// Call before anything is created: whether the place is adopted is
+    /// decided, once for all replicas, by what is in it then.
+    async fn marks(&self) -> Result<Marks> {
+        let Some(place) = self.deps.workflows.place().await? else { return Ok(Marks::default()) };
+        let mut known = self.deps.values.get(SEEDED, &place).await?;
+        if known.is_none() {
+            let adopted = self.deps.workflows.list().await?.iter().any(|w| w.managed_by.is_some());
+            self.deps.values.set_once(SEEDED, &place, json!({ "adopted": adopted, "at": Utc::now() }), None).await?;
+            known = self.deps.values.get(SEEDED, &place).await?;
+        }
+        Ok(Marks { adopted: known.is_some_and(|known| known["adopted"] == true), place: Some(place) })
+    }
+
+    async fn seed_scope(&self, marks: &Marks, pack: &Pack, scope: &str) -> Result<Vec<String>> {
         let mut created = Vec::new();
         for workflow in &pack.workflows {
-            if !self.mark_seeded(pack, workflow, scope).await? {
+            if !self.mark_seeded(marks, pack, workflow, scope).await? {
+                continue;
+            }
+            let earlier = seed_key(pack, workflow, scope);
+            if marks.adopted && self.deps.values.get(SEEDED, &earlier).await?.is_some() {
                 continue;
             }
             if created.is_empty() {
@@ -277,7 +319,7 @@ impl IntegrationWorkflows {
                 // There already; a user's workflow may have the id.
                 Err(Error::Conflict(_)) => {}
                 Err(error) => {
-                    self.deps.values.delete(SEEDED, &seed_key(pack, workflow, scope)).await?;
+                    self.deps.values.delete(SEEDED, &marks.key(pack, workflow, scope)).await?;
                     return Err(error);
                 }
             }
@@ -286,9 +328,9 @@ impl IntegrationWorkflows {
     }
 
     /// Whether this is the first time.
-    async fn mark_seeded(&self, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
+    async fn mark_seeded(&self, marks: &Marks, pack: &Pack, workflow: &PackWorkflow, scope: &str) -> Result<bool> {
         let marker = json!({ "pack_version": workflow.pack_version, "at": Utc::now() });
-        self.deps.values.set_once(SEEDED, &seed_key(pack, workflow, scope), marker, None).await
+        self.deps.values.set_once(SEEDED, &marks.key(pack, workflow, scope), marker, None).await
     }
 
     async fn ensure_agents(&self, pack: &Pack) -> Result<()> {

@@ -18,10 +18,11 @@ is wrong with the configuration and the stored workflows without changing
 anything, and `carrier healthcheck`. `--build-arg SCRIPT_PACKAGES="…"` installs
 Python packages for `sandbox: false` scripts.
 
-Set `WORKFLOW_BACKEND: mongodb` in the chart's `config` before the first start, unless you
-only run workflows from `graphs`: the default writes files to a directory the pod
-[cannot write to](integration-packs.md#workflow-backends), and the default workflows are not
-created.
+Set `WORKFLOW_BACKEND: mongodb` in the chart's `config`, unless you only run workflows from
+`graphs`. The default, `localfiles`, needs a writable, persistent mount at `/app/graphs`. The
+chart has no value for one: `graphs` mounts a read-only ConfigMap there, and without it the
+directory is read-only as well. Carrier then
+[cannot create the default workflows](integration-packs.md#workflow-backends).
 
 ## ServiceAccount and cloud identity
 
