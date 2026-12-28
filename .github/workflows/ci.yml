@@ -290,7 +290,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=slim
       - name: Docker
         run: bash scripts/ci/runtimes_docker.sh carrier:ci
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: helm/kind-action@v1
         with:
           version: v0.33.0
