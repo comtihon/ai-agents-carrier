@@ -268,6 +268,12 @@ impl Owned for AgentDefinition {
         self.builtin
     }
 
+    /// What an integration ships is up to its administrators, like its
+    /// workflows, whoever is noted as the owner.
+    fn integration(&self) -> Option<&str> {
+        self.managed_by.as_deref()?.strip_prefix("integration:")
+    }
+
     fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
         self.managed_by = stored.and_then(|s| s.managed_by.clone());
         if !written_back {

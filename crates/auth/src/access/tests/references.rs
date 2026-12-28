@@ -117,3 +117,57 @@ async fn the_system_saves_unchecked() {
     s.agents.create(&ann(), agent("a"), &UNSAID).await.unwrap();
     s.workflows.create(&Caller::System, workflow("w", uses_agent("a")), &UNSAID).await.unwrap();
 }
+
+/// What an integration ships is stored as private, and only administrators see
+/// it, whoever owns it.
+#[tokio::test]
+async fn an_integrations_agent_is_for_its_administrators() {
+    let s = setup().await;
+    let shipped = |id: &str| AgentDefinition { managed_by: Some("integration:hub".into()), ..agent(id) };
+    for (id, owner, visibility) in [("anns", "ann", Private), ("open", "ann", Public), ("sues", "sue", Private)] {
+        let mut item = shipped(id);
+        (item.ownership.owner_id, item.ownership.visibility) = (Some(owner.into()), visibility);
+        s.store.repository().put(&item).await.unwrap();
+        for caller in [ann(), bob(), api_key()] {
+            assert_refused(s.agents.get(&caller, id).await, "404 ");
+            assert_refused(s.agents.delete(&caller, id).await, "404 ");
+        }
+        s.agents.get(&super_admin("sue"), id).await.unwrap();
+        let uses = workflow("w", uses_agent(id));
+        assert_refused(s.workflows.create(&ann(), uses, &scope(Private)).await, "422 ");
+    }
+    // An administrator's own workflow uses their private one; it stays the integration's.
+    let sue = super_admin("sue");
+    let uses = workflow("w", uses_agent("sues"));
+    assert_refused(s.workflows.create(&sue, uses.clone(), &scope(Public)).await, "422 ");
+    s.workflows.create(&sue, uses, &scope(Private)).await.unwrap();
+    let edited = AgentDefinition { name: "Mine".into(), ..agent("sues") };
+    let edited = s.agents.update(&sue, edited, &UNSAID).await.unwrap();
+    assert_eq!((edited.name.as_str(), edited.managed_by.as_deref()), ("Mine", Some("integration:hub")));
+    assert_refused(s.agents.get(&ann(), "sues").await, "404 ");
+}
+
+/// Such as a runtime pool: with an owner in the team, what is private uses
+/// what the team shares.
+#[tokio::test]
+async fn an_integrations_agent_uses_what_its_owners_team_has() {
+    let s = setup().await;
+    s.sources.create(&ann(), source("reds"), &scope(Team)).await.unwrap();
+    let sue = super_admin("sue");
+    for (owner, visibility, expected) in [
+        ("ann", Private, None),
+        ("ann", Public, Some("422 A public agent cannot use team data source 'reds'")),
+        ("eve", Private, Some("422 This agent cannot use data source 'reds'")),
+    ] {
+        let mut item = AgentDefinition { managed_by: Some("integration:hub".into()), ..agent("shipped") };
+        (item.ownership.owner_id, item.ownership.visibility) = (Some(owner.into()), visibility);
+        s.store.repository().put(&item).await.unwrap();
+        let addon = json!([{"type": "datasource", "source_id": "reds"}]);
+        item.addons = serde_json::from_value(addon).unwrap();
+        let saved = s.agents.update(&sue, item, &UNSAID).await;
+        match expected {
+            None => drop(saved.unwrap()),
+            Some(expected) => assert_refused(saved, expected),
+        }
+    }
+}
