@@ -946,8 +946,8 @@ Because of it, a sandboxed `python` step needs only WRITE on every runtime,
 `local` included. Only `sandbox: false` needs ADMIN (when
 `AUTH_ENFORCE_PERMISSIONS` is on). Use `sandbox: false` only for trusted
 infrastructure code: it can read the backend's environment and credentials. It
-has Python's standard library, `google-cloud-storage`, `google-auth` and `requests`,
-or what the image was built with instead (`--build-arg SCRIPT_PACKAGES="…"`).
+has Python's standard library, and what the image was built with
+(`--build-arg SCRIPT_PACKAGES="…"`).
 
 Sandbox defaults come from `SCRIPT_SANDBOX_IMAGE`, `SCRIPT_SANDBOX_TIMEOUT` and
 `SCRIPT_SANDBOX_MEMORY_MB`.

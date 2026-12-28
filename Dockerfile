@@ -77,10 +77,9 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*
 
 # Libraries for `sandbox: false` scripts, as pip requirements separated by
-# spaces. Empty: they have the standard library. The default is the Google
-# client that scripts written for the Python backend import. Sandboxed scripts
-# never see installed packages.
-ARG SCRIPT_PACKAGES="google-cloud-storage==2.19.0 google-auth==2.63.7 requests==2.34.2"
+# spaces. Empty: they have the standard library. Sandboxed scripts never see
+# installed packages.
+ARG SCRIPT_PACKAGES=""
 RUN if [ -n "${SCRIPT_PACKAGES}" ]; then echo "${SCRIPT_PACKAGES}" | xargs pip install --no-cache-dir; fi
 
 # Relative paths in the configuration start here: workflow files are read from

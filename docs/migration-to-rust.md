@@ -185,11 +185,10 @@ scripts of the script library.
 ### Scripts
 
 - `python` steps with `sandbox: false` run in a child process with the
-  backend's environment, no longer inside the backend. Of the packages the Python
-  backend brought along, only `google-cloud-storage`, `google-auth` and `requests`
-  are there (since 2.0.1). Others (`httpx`, `pymongo`, …) are gone, and `app.…`
-  cannot be imported. Build the image with `--build-arg SCRIPT_PACKAGES="…"` for
-  the ones you need; it replaces the default list.
+  backend's environment, no longer inside the backend. Only the standard library
+  is there: the packages the Python backend brought along (`httpx`, `pymongo`,
+  the Google clients) are gone, and `app.…` cannot be imported. Build the image
+  with `--build-arg SCRIPT_PACKAGES="httpx==0.28.1"` for the ones you need.
 - Sandboxed scripts are unchanged. The sandbox still needs Linux on x86_64.
 
 ### `on_finish`

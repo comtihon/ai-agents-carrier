@@ -15,9 +15,8 @@ Both run as user 10001 with a read-only root filesystem, are built for
 linux/amd64 only (the script sandbox filters that platform's system calls) and
 start `carrier serve`. The other commands are `carrier check`, which reports what
 is wrong with the configuration and the stored workflows without changing
-anything, and `carrier healthcheck`. The images bring
-`google-cloud-storage`, `google-auth` and `requests` for `sandbox: false` scripts;
-`--build-arg SCRIPT_PACKAGES="…"` installs other Python packages instead.
+anything, and `carrier healthcheck`. `--build-arg SCRIPT_PACKAGES="…"` installs
+Python packages for `sandbox: false` scripts.
 
 Set `WORKFLOW_BACKEND: mongodb` in the chart's `config`, unless you only run workflows from
 `graphs`. The default, `localfiles`, needs a writable, persistent mount at `/app/graphs`. The
