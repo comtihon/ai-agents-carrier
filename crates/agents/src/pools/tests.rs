@@ -5,6 +5,7 @@ use carrier_store::memory::MemoryStore;
 
 use super::*;
 use crate::default_agent::{ensure_default_agent, OwnerRuntimes, DEFAULT_AGENT_ID};
+use crate::model::{AgentAuth, SignedIn};
 use crate::testing::{user, Owners};
 use crate::usage::RuntimeSelection;
 
@@ -54,6 +55,13 @@ impl World {
     async fn limit(&self, name: &str, limited: bool) {
         let limit = limited.then(|| AgentLimit { updated_at: Some(Utc::now()), ..AgentLimit::default() });
         self.hub.set_limit(&format!("m-{name}"), "claude", limit).await.unwrap();
+    }
+
+    /// What the machine of `name` says about its login.
+    async fn login(&self, name: &str, signed_in: SignedIn) {
+        let mut runner = self.pools.runners.get(&format!("m-{name}")).await.unwrap().unwrap();
+        runner.agent_auth.insert("claude".into(), AgentAuth { signed_in, checked_at: None });
+        self.pools.runners.put(&runner).await.unwrap();
     }
 
     fn offline(&self, name: &str) {
@@ -140,6 +148,23 @@ async fn members_out_of_quota_are_a_last_resort() {
     assert_eq!(stored.previous, ["b"]);
 }
 
+#[tokio::test]
+async fn members_that_are_signed_out_come_last() {
+    let world = World::new(&["a", "b", "c"]).await;
+    world.login("a", SignedIn::No).await;
+    world.login("b", SignedIn::Unknown).await;
+    assert_eq!(world.assign("1", None).await, "b", "a's turn, but it is signed out");
+    world.limit("c", true).await;
+    world.login("b", SignedIn::No).await;
+    assert!(!world.pools.has_capacity("pool:p").await.unwrap());
+    assert_eq!(world.assign("2", None).await, "c", "waiting for quota gets further than a missing login");
+    world.offline("c");
+    assert_eq!(world.assign("3", None).await, "a", "nobody else: its step says what is wrong");
+    // Once another member can work, the run does not stay.
+    world.login("b", SignedIn::Yes).await;
+    assert_eq!(world.assign("3", None).await, "b");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_run_moves_on_when_its_member_is_gone() {
     let world = World::new(&["a", "b"]).await;
@@ -178,6 +203,7 @@ async fn presentation() {
     let world = World::new(&["a", "b", "c"]).await;
     world.offline("b");
     world.limit("a", true).await;
+    world.login("a", SignedIn::Yes).await;
     world.pools.agents.delete("c").await.unwrap();
     for (run, status) in [("run-1", RunStatus::Running), ("run-2", RunStatus::Completed)] {
         world.store.runs().create(&Run { status, ..Run::new(run, "w", "") }).await.unwrap();
@@ -190,6 +216,11 @@ async fn presentation() {
         (member(0, "online"), member(0, "limited_until"), member(0, "owner_name")),
         (json!(true), json!("unknown"), json!("O"))
     );
+    let logins = (member(0, "signed_in"), member(1, "signed_in"), member(2, "signed_in"));
+    assert_eq!(logins, (json!("yes"), json!("unknown"), json!("unknown")));
+    let states = [0, 1, 2].map(|i| member(i, "availability")["state"].clone());
+    assert_eq!(states, [json!("out_of_quota"), json!("offline"), Value::Null]);
+    assert_eq!(member(0, "quota"), json!([]));
     assert_eq!(member(0, "runs").as_array().unwrap().len(), 1);
     assert_eq!((member(1, "online"), member(1, "usable")), (json!(false), json!(true)));
     assert_eq!((member(2, "usable"), member(2, "name")), (json!(false), Value::Null));
@@ -204,6 +235,11 @@ async fn presentation() {
         assert_eq!(shown[key], expected, "{key}");
     }
     assert_eq!(shown.get("cursor"), None);
+    world.limit("a", false).await;
+    for (signed_in, available) in [(SignedIn::No, 0), (SignedIn::Yes, 1)] {
+        world.login("a", signed_in).await;
+        assert_eq!(world.pools.present(&pool).await.unwrap()["available_count"], available);
+    }
 }
 
 #[tokio::test]
@@ -234,6 +270,21 @@ async fn the_default_agent_runs_where_its_owner_can() {
     }
     world.offline("a");
     assert_eq!(owners.of(Some("lead")).await.unwrap(), RuntimeSelection::Default);
+}
+
+#[tokio::test]
+async fn the_default_agent_passes_over_machines_that_are_signed_out() {
+    let world = World::new(&["a", "b"]).await;
+    let owners =
+        OwnerRuntimes { runners: world.pools.runners.clone(), hub: world.hub.clone(), pools: world.pools.clone() };
+    let on = |id: &str| RuntimeSelection::Runner { runner_id: id.into(), acp_agent: Some("claude".into()) };
+    let pool = RuntimeSelection::Pool { pool_id: "p".into() };
+    world.login("a", SignedIn::No).await;
+    assert_eq!(owners.of(Some("o")).await.unwrap(), on("m-b"));
+    assert_eq!(owners.of(Some("lead")).await.unwrap(), pool);
+    world.login("b", SignedIn::No).await;
+    assert_eq!(owners.of(Some("o")).await.unwrap(), on("m-a"), "nothing else: its step says what is wrong");
+    assert_eq!(owners.of(Some("lead")).await.unwrap(), pool);
 }
 
 #[tokio::test]

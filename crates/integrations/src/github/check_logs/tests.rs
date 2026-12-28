@@ -224,6 +224,22 @@ async fn what_other_apps_report_is_shown_instead_of_a_log() {
     );
 }
 
+/// Google Cloud Build puts the log of a build there.
+#[tokio::test]
+async fn a_long_report_keeps_its_end() {
+    let log = format!("{}ERROR: gcc is missing", "compiling\n".repeat(MAX_TEXT / 5));
+    let output = json!({"title": "Summary", "summary": "build-images FAILURE", "text": log});
+    let build = json!({"id": 8, "app": {"slug": "google-cloud-build", "name": "Google Cloud Build"}, "output": output});
+    let bench = Bench::new(json!([with(check("api-ci", "failure"), build)])).await;
+    let answer = bench.call(json!({"pullNumber": 7})).await.unwrap();
+    let build = &answer["checks"][0];
+    assert_eq!(build["summary"], "build-images FAILURE");
+    let text = build["text"].as_str().unwrap();
+    assert!(text.ends_with("ERROR: gcc is missing"), "{text}");
+    assert!(text.contains("characters before this]"), "{text}");
+    assert!(text.chars().count() <= MAX_TEXT + 50, "{}", text.chars().count());
+}
+
 #[tokio::test]
 async fn a_log_that_cannot_be_read_is_no_error() {
     let bench = Bench::new(json!([job(5, "build", "failure")])).await;

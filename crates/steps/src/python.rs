@@ -5,7 +5,9 @@ use carrier_core::model::DataRef;
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{Error, Object, Result};
 use carrier_graph::{Node, NodeContext, NodeOutcome};
+use serde::Deserialize;
 
+use crate::fields;
 use crate::outcome::{Outcome, Output};
 use crate::scripts::{missing_script, PythonCall, PythonRunner, PythonSpec};
 
@@ -18,6 +20,14 @@ impl Python {
     pub fn new(runner: PythonRunner) -> Self {
         Self { runner }
     }
+}
+
+/// What only the step has; a python part of a `combined_datasource` has its own
+/// rules for errors.
+#[derive(Debug, Deserialize)]
+struct Config {
+    #[serde(default, deserialize_with = "fields::flag")]
+    fail_on_error: bool,
 }
 
 #[async_trait]
@@ -33,7 +43,8 @@ impl StepType for Python {
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
         let spec: PythonSpec = step.parse()?;
         spec.validate().map_err(|e| Error::Invalid(format!("step '{}': {e}", step.id)))?;
-        Ok(Arc::new(PythonNode { output: Output::of(step), spec, runner: self.runner.clone() }))
+        let Config { fail_on_error } = step.parse()?;
+        Ok(Arc::new(PythonNode { output: Output::of(step), spec, fail_on_error, runner: self.runner.clone() }))
     }
 
     fn admin_only(&self, step: &Step) -> Option<String> {
@@ -54,6 +65,7 @@ impl StepType for Python {
 struct PythonNode {
     output: Output,
     spec: PythonSpec,
+    fail_on_error: bool,
     runner: PythonRunner,
 }
 
@@ -62,6 +74,7 @@ impl Node for PythonNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match self.execute(&ctx).await {
             Ok(update) => Ok(NodeOutcome::Done(update)),
+            Err(error) if self.fail_on_error => self.output.failed(&ctx, error),
             Err(error) => self.output.recorded(&ctx, error),
         }
     }

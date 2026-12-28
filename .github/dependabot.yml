@@ -9,8 +9,9 @@
 version: 2
 
 updates:
-  # The app: pyproject.toml + uv.lock.
-  - package-ecosystem: uv
+  # The backend: Cargo.toml of the workspace + Cargo.lock. The old Python app
+  # (pyproject.toml, uv.lock) is no longer shipped and gets no version updates.
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
@@ -22,7 +23,7 @@ updates:
       prefix: chore
       include: scope
     groups:
-      uv-minor-patch:
+      cargo-minor-patch:
         applies-to: version-updates
         update-types: [minor, patch]
 
@@ -43,7 +44,7 @@ updates:
         applies-to: version-updates
         update-types: [minor, patch]
 
-  # Base images (python:3.12-slim) of the app and the example client.
+  # Base images of the backend and the example client.
   - package-ecosystem: docker
     directories:
       - /
@@ -58,9 +59,8 @@ updates:
       prefix: chore
       include: scope
     ignore:
-      # A Python minor (3.12 -> 3.13) is a runtime upgrade, not a patch: CI
-      # tests on PYTHON_VERSION 3.12, so the image must move together with it.
-      # Only patch-level image updates are proposed.
+      # A Python minor (3.12 -> 3.13) is a runtime upgrade for `python`
+      # steps and the example client, not a patch: only patch-level image updates are proposed.
       - dependency-name: python
         update-types: ["version-update:semver-minor"]
     groups:
