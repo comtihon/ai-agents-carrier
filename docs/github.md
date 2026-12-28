@@ -1312,7 +1312,8 @@ step's `github_repositories`, if there are any.
 Without `check` the answer has the failed checks, at most five with details and the rest by
 name: the failed steps, and the lines of the log up to the error. It says which lines
 these are and how many there are. Checks of other apps have no log on GitHub; the agent gets what
-they report and their link. Colours and timestamps are removed, and secrets carrier knows are masked.
+they report and their link. If that is long, its end is kept: Google Cloud Build can put the log of
+a build there. Colours and timestamps are removed, and secrets carrier knows are masked.
 
 The tool needs `checks: read`, and for logs `actions: read`, in the agent's access and in
 the App; `statuses: read` adds commit statuses. When something is missing, or the log
