@@ -14,6 +14,9 @@ pub(crate) struct AgentAccess<'a> {
     pub github: &'a GitHub,
     pub repositories: &'a [String],
     pub permissions: &'a Permissions,
+    /// The App the workflow's author named for merges that bring workflow
+    /// files along. The agent neither chooses it nor gets a token of it.
+    pub fallback_app: Option<&'a str>,
 }
 
 impl AgentAccess<'_> {

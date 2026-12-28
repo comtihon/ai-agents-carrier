@@ -262,6 +262,7 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
 | `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
 | `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `github_fallback_app` | no | — | GitHub App that commits the agent's [merges with workflow files](github.md#merges-with-workflow-files) in these repos. No template. |
 | `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
 | `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
@@ -410,6 +411,7 @@ it when the work does not have a fixed shape.
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
+| `github_fallback_app` | no | — | GitHub App that commits the jobs' [merges with workflow files](github.md#merges-with-workflow-files), as on an agent step. |
 | `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |

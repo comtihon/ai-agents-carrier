@@ -129,7 +129,9 @@ current carrier needs; compare them with the App's page after an upgrade.
 
 The main App receives events, and agents act as it. Some writes need more than
 agents should have, above all **Workflows: write**. For these, add a further App
-with a name, and let single `github` steps write as it (`app`, `fallback_app`):
+with a name, and let single `github` steps write as it (`app`, `fallback_app`),
+or carrier finish an agent's merges as it
+([`github_fallback_app`](#merges-with-workflow-files)):
 
 - **It only writes, in one repository, with one short-lived token** that has just
   the permissions the operation needs. Carrier reads everything with the main
@@ -714,15 +716,14 @@ It writes to branches of the pull request's own repository only, never to
 moves meanwhile it starts again. The App needs **Contents: write**, and
 **Workflows: write** when the base branch changed files in `.github/workflows`.
 With `fallback_app: <name>` an [additional App](#additional-apps) does the merge
-when the main one is refused for that; it only brings what the base branch has
-already. Any other refusal is reported as `conflict` with that reason. A
+when the main one is refused for that; it only brings what the base branch or the
+pull request has already. Any other refusal is reported as `conflict` with that reason. A
 workflow file that both sides changed is always a conflict: carrier does not
 make up a version nobody wrote. A closed pull request
 ends the run like `check_pr_open`; a branch that is not updated in time fails
 the step.
 
-**`merge_base_branch`** is how an agent finishes a `conflict`. When the merge
-would change workflow files and the agent may not write them, it says so at once. GitHub's own
+**`merge_base_branch`** is how an agent finishes a `conflict`. GitHub's own
 tools make commits with one parent, after which the pull request still
 conflicts. Carrier adds this tool to a brokered GitHub MCP server
 (`auth: github_app`) for agents that
@@ -738,6 +739,36 @@ these `head_sha` and `base_sha` and `files` (`path` with the complete `content`,
 or `delete: true`) for every conflict, it commits the merge. Files that are not
 in conflict are refused. The limits of `sync_branch` hold, and the token is the
 agent's own, so GitHub enforces its permissions as well.
+
+<a id="merges-with-workflow-files"></a>
+**When the base branch has newer workflow files**, the merge brings them along,
+which the agent's token may not. With `github_fallback_app: <name>` next to
+`github_repositories`, on a `dynamic` or an agent step, carrier commits such a
+merge as that [additional App](#additional-apps):
+
+```yaml
+- id: repair
+  type: dynamic
+  github_repositories: ["{github_event.repo}"]
+  github_fallback_app: workflows     # `main`: the main App, if it has Workflows: write
+```
+
+- Only the workflow's author names the App; a template is refused. The agent
+  gets no token of it and can only call the tool, with contents for files in
+  conflict. A file in `.github/workflows` among them is refused.
+- Before the commit carrier reads the merged files back from GitHub. Every
+  workflow file must be exactly the version of the side that changed it, or
+  nothing is committed. `base_sha` must have the workflow files the base branch
+  has now.
+- The App needs **Contents: write** and **Workflows: write** and must be
+  installed on the repository; its token is for that repository only.
+- The answer and the `broker_audit` line name the App (`"app": "workflows"`).
+- Without the field, or when the App cannot be used, the tool says at once that
+  a person has to merge. The first call tells, before the agent does any work.
+
+Workflow files that **both sides** changed are not merged this way: the agent
+[proposes](#changes-agents-may-not-push) what they become. When other files are
+in conflict in the same merge, a person has to do it.
 
 **`upload_files`** is how an agent commits files that are too large to pass
 through the model, such as a regenerated `package-lock.json`. Carrier adds it

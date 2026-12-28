@@ -86,7 +86,12 @@ impl Installation {
     pub(in crate::github) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {
         let path = format!("/repos/{}/git/commits/{}", repo.as_str(), encoded(commit));
         let id = text(&self.get(&path, "reading the commit").await?["tree"]["sha"]);
-        let path = format!("/repos/{}/git/trees/{}?recursive=1", repo.as_str(), encoded(&id));
+        Ok(self.files_of(repo, &id).await?.map(|files| (id, files)))
+    }
+
+    /// Every file of a tree; `None` when GitHub lists only a part.
+    pub(super) async fn files_of(&self, repo: &Repo, tree: &str) -> ApiResult<Option<Tree>> {
+        let path = format!("/repos/{}/git/trees/{}?recursive=1", repo.as_str(), encoded(tree));
         let answer = self.get(&path, "listing the files").await?;
         if answer["truncated"] != false {
             return Ok(None);
@@ -95,7 +100,7 @@ impl Installation {
             let [mode, kind, sha] = ["mode", "type", "sha"].map(|key| text(&entry[key]));
             (text(&entry["path"]), Entry { mode, kind, sha })
         });
-        Ok(Some((id, entries.collect())))
+        Ok(Some(entries.collect()))
     }
 
     /// The text of a file; `None` when it is not UTF-8.

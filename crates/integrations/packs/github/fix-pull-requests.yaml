@@ -27,8 +27,10 @@
 #   - Another App for workflow files with Contents and Workflows: write, added
 #     to carrier with the name `workflows` ("Additional Apps" in
 #     docs/github.md). Without it everything works, except that a person has to
-#     change these files. If your one App has Workflows: write itself, delete
-#     the three lines `app: workflows` and `fallback_app: workflows`.
+#     change these files, and also has to finish a conflict when the base branch
+#     changed them. If your one App has Workflows: write itself, delete the
+#     three lines `app: workflows` and `fallback_app: workflows`, and write
+#     `github_fallback_app: main`.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
 #   - An agent for each role. Yours come first: any agent with the role `coder`,
@@ -157,6 +159,9 @@ steps:
     automation: bypass
     default_agent: false
     github_repositories: ["{github_event.repo}"]
+    # Commits the merge a coder finished when the base branch has newer workflow
+    # files. The coder gets no token of it and cannot change these files.
+    github_fallback_app: workflows
     agent_pool:
       - {agent_id: github-coder, role: [coder, developer], categories: [execution]}
       - {agent_id: github-reviewer, role: *reviewer, categories: [validation], mcp_access: *read_only}
@@ -172,8 +177,9 @@ steps:
           files, such as lock files, with the tool upload_files. Never push to another
           branch. Report head_sha: the full id of the last commit of the branch. If no commit to this
           pull request can help, change nothing and say why in outside_change.
-          You cannot push files in .github/workflows. If one has to change for this update, or is in
-          conflict, push the rest and report the exact edits in proposed_change; never leave the update
+          You cannot push files in .github/workflows. What only the base branch changed there is no
+          reason to stop: merge_base_branch brings it along, so leave these files out. If one has to
+          change for this update, or is in conflict, push the rest and report the exact edits in proposed_change; never leave the update
           half done without saying so. Only versions of actions, tools and images can change there. The
           edits are about the file as it is on the branch; for a file in conflict, as it is on the base
           branch, and they must then contain what this pull request changes in it.
