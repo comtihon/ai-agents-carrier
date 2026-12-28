@@ -24,7 +24,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
-| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; by a [setup](#setups), or [switched off](#switched-off) | `github-reviewer`, `github-coder` |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.
@@ -48,13 +48,15 @@ default workflow keeps them.
   workflow is created **disabled**, with id `<integration>-<default_key>`
   (global, public) or `<integration>-<default_key>--<team id>` (shared with
   that team). Sentry is configured for the whole carrier, so it has only the
-  global scope. A marker in Mongo (`integration_pack_markers`) makes this happen
-  once per scope, on whichever replica gets there first: when the settings are
-  saved in the UI, and at startup for deployment-configured scopes. Deleting a
-  default workflow does not bring it back on restart.
+  global scope. A marker in Mongo makes this happen once per scope and
+  [place the workflows are stored in](#workflow-backends), on whichever replica
+  gets there first: when the settings are saved in the UI, and at startup for
+  deployment-configured scopes. Deleting a default workflow does not bring it
+  back on restart. If creating one fails, carrier tries again at the next start.
+  GitHub's are created by themselves [in one case only](#switched-off).
 - **List.** `GET /api/v1/integrations/{integration}/default-workflows[?team_id=]`
   → `[{default_key, workflow_id, state, enabled, name, description,
-  pack_version, installed_version, scope}]`, `state` being `default`
+  pack_version, installed_version, awaits_setup, scope}]`, `state` being `default`
   (unchanged), `modified` (edited, or from an older pack version) or
   `missing` (deleted). Turning a workflow on or off is not a modification.
 - **Recreate.** `POST /api/v1/integrations/{integration}/default-workflows/recreate`
@@ -77,34 +79,102 @@ configured for the scope.
 
 A setup is a selection an admin makes: some workflows of the pack, the agents they
 need, the rules that start them, and the prerequisites. The files are part of the
-binary, and nothing is installed before somebody selects it.
+binary, and nothing works before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
-(other setups it brings along), `workflows`, `agents` (the shipped ones its workflows
-name for [roles](agents.md#roles) nobody else has), `needs` and `rules`, each with an `origin` that never changes. carrier's core knows nothing about what is in there. What
+(other setups it brings along), `workflows`, `at_least` (versions of them, or of included ones, it cannot do
+without), `agents` (the shipped ones its workflows
+name for [roles](agents.md#roles) nobody else has), `needs`,
+`rules`, each with an `origin` that never changes, and `options`. carrier's core knows nothing about what is in there. What
 only the integration can do is behind one interface, `SetupSupport`
 (`crates/workflow/src/packs/setups/`): list targets, check prerequisites, install rules,
 propose changes. Another integration gets the API, the MCP tools and the wizard by
 shipping a `setups.yaml` and implementing it.
 
+An **option** has a `key`, `name`, `description` and `type`: `text`, `schedule`, `time_zone`,
+`choice` (with `choices`), `targets` (a list) or `target_settings` (by target, an object with
+`fields`). With `sets: {workflow, step, field}` it is that field of the shipped workflow: the
+default is what the pack has, the value what the installed workflow has, and applying the
+setup writes it there. Without `sets` it is only an answer for the prerequisites. The
+default of a `choice` is then its first one, and carrier remembers the answer a setup was
+applied with last, for the whole integration; an empty text takes it back. The API
+returns `options: [{key, name, description, type, choices, fields, default, value}]`; `value`
+is `null` when there is nothing to show, or when somebody removed the step. Send only the options that
+shall change. A workflow with a changed option counts as `modified`, and *recreate* resets it
+to the defaults.
+
+A setup without `rules`, such as one with a scheduled workflow, needs no targets. The API says
+so with `needs_targets`, which counts the setups it includes as well.
+
 - **Nothing of yours changes.** Agents, workflows and rules that are there are kept,
   edited or not. When an id belongs to something people made, the setup is refused
-  before anything is written. Applying it again adds only what is missing.
-- **Upgrades.** A new version of a shipped workflow does not replace the installed one;
-  *recreate* does, for installed ones.
+  before anything is written. Applying it again adds only what is missing, and changes
+  the options you give another value (`outcome: updated`).
+- **Upgrades.** A new version of a shipped workflow does not replace the installed one by
+  itself; *recreate* does, for installed ones. Applying a setup replaces one that is still as
+  an earlier version was shipped (`outcome: updated`) and keeps its options, its owner and
+  whether it is on. One that somebody edited stays. If it is older than the setup needs
+  (`at_least`), that is a required need `workflow`, and nothing is installed until
+  somebody resets it. carrier recognises an earlier version by its copy in
+  `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
+  one for each text that was shipped under that number.
 - **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
   everybody who may write could change what a reviewer does.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
   to accept, and only when `propose_changes` is set.
+
+### Without the wizard: created, but switched off {#switched-off}
+
+Who configures the GitHub App in the UI is asked by the wizard. Who configures it
+through the environment (`GITHUB_APP_*`) is not. So carrier then creates the
+workflows of GitHub's pack at start, **switched off**, once per place like all default
+workflows: one you delete does not come back by itself. It creates no routing rules and no agents,
+and changes nothing in repositories.
+
+| The main App comes from | At start |
+|---|---|
+| the environment | missing workflows are created, switched off |
+| the UI | nothing; the wizard asks |
+| both: the UI overrides the environment | nothing, as for the UI. If you remove the App in the UI, that of the environment counts again, and the workflows are created at the next start at the latest |
+
+- **Setting them up.** They count as *not set up*: the API marks them with
+  `awaits_setup: true`, and the wizard is still suggested. A setup switches such a
+  workflow on, sets your options, makes you its owner, and adds the agents and rules
+  (`outcome: updated`).
+- **What you touched is yours.** The first time somebody saves the workflow, the mark is
+  gone for good, also if it is switched on and off again. A setup then leaves it as it is, and
+  one that is off stays off (`outcome: switched_off`).
+- **Switching one on by hand** works, too. It then runs only where a rule or a schedule
+  starts it. It has no owner, and a later setup does not change that. The shipped agents
+  come only with a setup; until then it finds only agents with the right
+  [role](agents.md#roles) that have no owner either, and fails without one. So prefer
+  the setup.
+- **Who sees them.** Only those who may modify the integration, as for all its workflows.
+- **No agents**, because one without an owner could be changed by everybody who may write.
+  The workflows are valid without them.
 
 The routes are in the [API reference](api.md); [GitHub's setups](github-setup.md#set-up-default-workflows)
 show how they are used.
 
 ## Workflow backends
 
-Both backends work. With `WORKFLOW_BACKEND=mongodb` the workflows are
-documents like any other. With `localfiles` they are written as YAML files to
-`GRAPH_DEFINITIONS_PATH`; if that directory is read-only (a ConfigMap mount)
-seeding fails with an error in the log, the marker stays (no retry on every
-restart), and the admin can mount a writable directory and use *recreate*.
-The seed markers always need MongoDB.
+Default workflows appear where `WORKFLOW_BACKEND` stores workflows:
+
+- `mongodb`: as documents in MongoDB. Recommended.
+- `localfiles`: as YAML files in `GRAPH_DEFINITIONS_PATH` (in the image
+  `/app/graphs`). Carrier (user 10001 in the image) must be able to write there,
+  and the directory must outlive the container.
+
+The seed markers are always in MongoDB, but each place has its own. A new or
+emptied directory gets the default workflows, and so does MongoDB when you
+switch to it. For this, carrier keeps an id in the hidden file `.carrier-id` of
+the directory. Leave it there: without it, the directory counts as new.
+
+If carrier cannot write to the directory (a ConfigMap mount), the log says so at
+each start and no default workflows are created. The workflows in the directory
+still work. Make it writable or set `WORKFLOW_BACKEND=mongodb`, then restart.
+
+A directory from a carrier without `.carrier-id` keeps its state: default
+workflows that were deleted stay deleted. If such a carrier created its default
+workflows as files and you now switch to `mongodb`, they are not created again:
+use *recreate*.

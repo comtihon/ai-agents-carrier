@@ -46,7 +46,7 @@ fn yes() -> bool {
 
 impl PackDefinition {
     /// The same part of a stored workflow.
-    fn of(workflow: &WorkflowDefinition) -> Self {
+    pub(super) fn of(workflow: &WorkflowDefinition) -> Self {
         let mut steps = workflow.steps.clone();
         normalize_edges(&mut steps);
         Self {
@@ -121,8 +121,12 @@ pub struct Pack {
     pub integration: String,
     pub workflows: Vec<PackWorkflow>,
     pub agents: Vec<AgentDefinition>,
-    /// Installed only by a setup somebody selected (see [`super::setups`]),
-    /// never by itself.
+    /// Earlier versions of `workflows`: an installed one that is still like that
+    /// was changed by nobody.
+    pub earlier: Vec<PackWorkflow>,
+    /// Installed by a setup somebody selected (see [`super::setups`]). By
+    /// itself carrier creates at most its workflows, switched off (see
+    /// [`super::IntegrationScopes::is_deployed`]).
     pub on_request: bool,
 }
 
@@ -135,8 +139,25 @@ impl Pack {
             integration: integration.to_owned(),
             workflows: workflows.iter().map(|text| PackWorkflow::parse(text)).collect::<Result<_>>()?,
             agents: agents.iter().map(agent).collect::<Result<_>>()?,
+            earlier: Vec::new(),
             on_request: true,
         })
+    }
+
+    /// With `texts`, earlier versions of its workflows.
+    pub fn with_earlier(mut self, texts: &[&str]) -> Result<Self> {
+        for text in texts {
+            let earlier = PackWorkflow::parse(text)?;
+            let (key, version) = (&earlier.default_key, &earlier.pack_version);
+            let current = self.workflow(key).map(|workflow| &workflow.pack_version);
+            if current.is_none_or(|current| current == version) {
+                return Err(Error::Invalid(format!(
+                    "'{key}' {version} is no earlier version of a workflow of the pack"
+                )));
+            }
+            self.earlier.push(earlier);
+        }
+        Ok(self)
     }
 
     /// Read `dir/*.yaml` and `dir/agents/*.yaml`. A malformed file is logged
@@ -163,6 +184,7 @@ impl Pack {
             integration: integration.to_owned(),
             workflows,
             agents,
+            earlier: Vec::new(),
             on_request: false,
         })
     }

@@ -40,13 +40,18 @@ type Script = Arc<Mutex<HashMap<String, VecDeque<Visit>>>>;
 /// Deliveries that arrive while an agent works.
 type Mail = Arc<Mutex<Vec<(Arc<Router>, Value)>>>;
 
+/// Calls of `merge_base_branch` the next agent makes first, and the answers.
+type Merges = Arc<Mutex<(Vec<Value>, Vec<Result<Value>>)>>;
+
 /// `dynamic` with its real configuration and scripted agents.
 #[derive(Clone)]
 struct Agents {
     hub: Arc<Hub>,
     script: Script,
     mail: Mail,
+    merges: Merges,
     step: String,
+    config: Arc<DynamicConfig>,
 }
 
 impl StepType for Agents {
@@ -59,14 +64,19 @@ impl StepType for Agents {
     }
 
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
-        DynamicConfig::of(step)?;
-        Ok(Arc::new(Self { step: step.id.clone(), ..self.clone() }))
+        let config = Arc::new(DynamicConfig::of(step)?);
+        Ok(Arc::new(Self { step: step.id.clone(), config, ..self.clone() }))
     }
 }
 
 #[async_trait]
 impl Node for Agents {
     async fn run(&self, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+        let calls = std::mem::take(&mut self.merges.lock().unwrap().0);
+        for call in calls {
+            let answer = self.merge(call).await;
+            self.merges.lock().unwrap().1.push(answer);
+        }
         let visit = self.script.lock().unwrap().get_mut(&self.step).and_then(VecDeque::pop_front);
         let visit = visit.unwrap_or_else(|| panic!("nobody expected '{}' to start", self.step));
         let outcome = visit(&self.hub).map(NodeOutcome::Done);
@@ -90,6 +100,7 @@ struct World {
     hub: Arc<Hub>,
     script: Script,
     mail: Mail,
+    merges: Merges,
     /// Of the pull request.
     author: &'static str,
     workflow: &'static str,
@@ -112,8 +123,8 @@ impl World {
             .on(&format!("POST {issue}/labels"), 200, json!([]))
             .on(&format!("POST {issue}/comments"), 201, json!({"id": 1}))
             .on(&format!("DELETE {issue}/labels/carrier%2Dfixing"), 200, json!([]));
-        let (script, mail) = (Script::default(), Mail::default());
-        Self { hub: Arc::new(hub), script, mail, author: "dependabot[bot]", workflow: EXAMPLE }
+        let (script, mail, merges) = (Script::default(), Mail::default(), Merges::default());
+        Self { hub: Arc::new(hub), script, mail, merges, author: "dependabot[bot]", workflow: EXAMPLE }
     }
 
     fn visit(&self, step: &str, visit: impl FnOnce(&Hub) -> Result<Object, NodeError> + Send + 'static) {
@@ -128,8 +139,14 @@ impl World {
 
     /// The workflow, stored and ready to run.
     async fn service(&self) -> (Store, Arc<RunService>, String) {
-        let agents =
-            Agents { hub: self.hub.clone(), script: self.script.clone(), mail: self.mail.clone(), step: String::new() };
+        let agents = Agents {
+            hub: self.hub.clone(),
+            script: self.script.clone(),
+            mail: self.mail.clone(),
+            merges: self.merges.clone(),
+            step: String::new(),
+            config: Arc::default(),
+        };
         let mut registry = StepRegistry::new();
         let types: [Arc<dyn StepType>; 3] = [
             Arc::new(GitHubTrigger::new(self.hub.github.clone())),
@@ -150,10 +167,12 @@ impl World {
             runtimes: Vec::new(),
             listeners: Vec::new(),
         };
-        let example = self.workflow.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
-        let example = example.replace("wait_seconds: 3600", "wait_seconds: 2");
+        let example = self.workflow.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
+        for step in workflow.steps.iter_mut().filter(|step| step.config.get("wait_for_checks") == Some(&json!(true))) {
+            step.config.insert("poll_seconds".into(), json!(1));
+        }
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         (store, Arc::new(RunService::new(deps, RunConfig::new("test"))), workflow.id)
@@ -193,7 +212,18 @@ impl World {
         added.iter().skip(1).map(|body| body["labels"][0].as_str().unwrap().to_owned()).collect()
     }
 
+    /// For people; what the merge workflow reads is in [`Self::records`].
     async fn comments(&self) -> Vec<String> {
+        self.said().await.into_iter().filter(|text| !text.starts_with("<!-- carrier:approved")).collect()
+    }
+
+    /// The first lines of carrier's approvals.
+    async fn records(&self) -> Vec<String> {
+        let all = self.said().await.into_iter().filter(|text| text.starts_with("<!-- carrier:approved"));
+        all.map(|text| text.lines().next().unwrap().to_owned()).collect()
+    }
+
+    async fn said(&self) -> Vec<String> {
         let comments = self.hub.api.bodies(&format!("POST {REPO}/issues/7/comments")).await;
         comments.iter().map(|body| body["body"].as_str().unwrap().to_owned()).collect()
     }
@@ -244,6 +274,7 @@ async fn a_green_update_needs_only_qa() {
     let run = world.run().await;
     assert_eq!((run.status, world.labels().await), (RunStatus::Completed, vec!["carrier-approved".to_owned()]));
     assert!(world.comments().await.is_empty());
+    assert_eq!(world.records().await, ["<!-- carrier:approved head=abc123 base=staging -->"]);
 }
 
 #[tokio::test]
@@ -489,8 +520,17 @@ mod reviews;
 #[path = "example_push_tests.rs"]
 mod pushes;
 
+#[path = "example_fork_tests.rs"]
+mod forks;
+
 #[path = "example_conflict_tests.rs"]
 mod conflicts;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;
+
+#[path = "example_base_tests.rs"]
+mod broken_base;
+
+#[path = "example_approval_tests.rs"]
+mod approvals;

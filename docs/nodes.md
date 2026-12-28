@@ -262,9 +262,11 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
 | `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
 | `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `github_fallback_app` | no | — | GitHub App that commits the agent's [merges with workflow files](github.md#merges-with-workflow-files) in these repos. No template. |
 | `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
 | `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
+| `images` | no | — | ACP agents only: one placeholder, such as `"{input.images}"`, that names the pictures shown to the agent with its task. A [connected app](connected-apps.md) sends pictures with a run; the state only holds references to them. The step fails if the agent cannot look at pictures. |
 | `model`, `reasoning_effort`, `acp_config_options` | no | agent's | ACP agents only: session options for this step (see below). Templated; a value that renders empty is dropped. |
 | `success_criteria` | no | — | A mapping checked without an LLM (`required`, `equals`, `matches`, optional `llm` text for the meta-LLM), or plain text for the meta-LLM only. See *Step outcome*. |
 | `fail_criteria` | no | — | Text for the meta-LLM quality gate. |
@@ -410,6 +412,7 @@ it when the work does not have a fixed shape.
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
+| `github_fallback_app` | no | — | GitHub App that commits the jobs' [merges with workflow files](github.md#merges-with-workflow-files), as on an agent step. |
 | `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
@@ -708,8 +711,10 @@ credential never lives in a workflow, and errors are scrubbed of it.
 
 Acts as the connected GitHub App, without an agent: `get_issue` (default),
 `comment`, `add_labels`, `remove_labels`, `merge`, `check_pr_open`,
-`sync_branch` (bring a pull request's branch up to date) or `check_mergeable`
-(no conflicts, the expected head, and what its checks say). Fields and output
+`sync_branch` (bring a pull request's branch up to date), `check_mergeable`
+(no conflicts, the expected head, and what its checks say), `check_base` (do the
+red checks fail on the base branch, too?) or `fix_base` (one pull request that
+repairs it). Fields and output
 are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 ```yaml
@@ -722,8 +727,8 @@ are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 **Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
 the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
-is set. `merge`, `sync_branch` and `check_mergeable` may wait; the run survives
-a restart meanwhile. The three and `check_pr_open` end the run as cancelled when
+is set. `merge`, `sync_branch`, `check_mergeable`, `check_base` and `fix_base` may
+wait; the run survives a restart meanwhile. They and `check_pr_open` end the run as cancelled when
 the pull request is closed, except that `merge` fails.
 
 ### `sentry` — one operation on one Sentry issue {#sentry}

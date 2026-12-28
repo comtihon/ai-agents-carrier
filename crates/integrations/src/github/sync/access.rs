@@ -14,6 +14,9 @@ pub(crate) struct AgentAccess<'a> {
     pub github: &'a GitHub,
     pub repositories: &'a [String],
     pub permissions: &'a Permissions,
+    /// The App the workflow's author named for merges that bring workflow
+    /// files along. The agent neither chooses it nor gets a token of it.
+    pub fallback_app: Option<&'a str>,
 }
 
 impl AgentAccess<'_> {
@@ -30,12 +33,32 @@ impl AgentAccess<'_> {
         self.permissions.get(WORKFLOWS).is_some_and(|level| level == "write")
     }
 
+    /// Whether it may read what the permission `name` is for.
+    pub fn can_read(&self, name: &str) -> bool {
+        self.permissions.is_empty() || self.permissions.contains_key(name)
+    }
+
+    /// The repository, when this agent may read it. No repositories means all
+    /// of the installation, as for GitHub's own tools.
+    pub fn readable(&self, name: &str) -> Result<Repo> {
+        let repo = Repo::parse(name)?;
+        if !self.repositories.is_empty() {
+            self.check_listed(&repo)?;
+        }
+        Ok(repo)
+    }
+
+    fn check_listed(&self, repo: &Repo) -> Result<()> {
+        if self.repositories.iter().any(|listed| listed.eq_ignore_ascii_case(repo.as_str())) {
+            return Ok(());
+        }
+        Err(Error::Forbidden(format!("{} is not one of this step's github_repositories", repo.as_str())))
+    }
+
     /// The repository, when this agent may write to it.
     pub(super) fn repo(&self, name: &str) -> Result<Repo> {
         let repo = Repo::parse(name)?;
-        if !self.repositories.iter().any(|listed| listed.eq_ignore_ascii_case(repo.as_str())) {
-            return Err(Error::Forbidden(format!("{} is not one of this step's github_repositories", repo.as_str())));
-        }
+        self.check_listed(&repo)?;
         if !self.can_write() {
             return Err(Error::Forbidden("this agent may not write to the repository (contents: write)".into()));
         }

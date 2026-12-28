@@ -263,6 +263,22 @@ async fn a_selected_setup_is_ready_to_work() {
     // What was there decides first.
     assert_eq!((rules.as_array().unwrap().len(), &rules[0]["name"]), (3, &json!("new issues")));
 
+    // A setup that runs by the clock takes no repositories, and keeps its options in the workflow.
+    let nightly = json!({ "setups": ["forks"], "options": { "schedule": "0 4 * * *" } });
+    let applied = api.post(SETUPS, nightly).await.expect(200);
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["created", "kept", "created"], "{applied}");
+    let workflow = api.get("/api/v1/workflows/github-update-forks").await.expect(200);
+    assert_eq!(workflow["steps"][0]["schedule"], "0 4 * * *");
+    let shown = api.get(SETUPS).await.expect(200);
+    let needs_targets: Vec<&Value> = (0..4).map(|at| &shown["setups"][at]["needs_targets"]).collect();
+    assert_eq!(needs_targets, [true, true, true, false]);
+    let option = &shown["setups"][3]["options"][0];
+    assert_eq!((&option["type"], &option["value"]), (&json!("schedule"), &json!("0 4 * * *")));
+    assert_eq!(option["default"], "0 0 * * *");
+    let bad = json!({ "setups": ["forks"], "options": { "time_zone": "Mars" } });
+    api.post(SETUPS, bad).await.expect(422);
+
     // Whoever edits the agent cannot take its origin away.
     let edited =
         json!({ "name": "Strict", "default_runtime": "local", "roles": [" Reviewer", "reviewer"], "managed_by": null });
@@ -271,6 +287,42 @@ async fn a_selected_setup_is_ready_to_work() {
     assert_eq!((&agent["roles"], &agent["managed_by"]), (&json!(["reviewer"]), &json!("integration:github")));
     let mine = json!({ "id": "mine", "name": "Mine", "managed_by": "integration:github" });
     assert!(api.post("/api/v1/agents", mine).await.expect(201)["managed_by"].is_null());
+}
+
+#[tokio::test]
+async fn the_app_of_the_environment_brings_its_workflows_switched_off() {
+    let github = MockServer::start().await;
+    for (at, answer) in [("/app", json!({ "slug": "carrier-test" })), ("/app/installations", json!([]))] {
+        let answer = ResponseTemplate::new(200).set_body_json(answer);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&github).await;
+    }
+    let servers = json!([{ "name": "github", "url": "https://mcp.example.com/", "auth": "github_app" }]).to_string();
+    let vars = [("MCP_INTEGRATIONS", servers.as_str()), ("MCP_BROKER_ENABLED", "true")];
+    let api = connected_with(&github, &vars).await;
+    let policy = api.get("/api/v1/integrations/github/policy").await.expect(200);
+    let running = api.app.start().await.unwrap();
+    let rows = api.until("/api/v1/integrations/github/default-workflows", "/3/state", "default").await;
+    for row in rows.as_array().unwrap() {
+        assert_eq!((&row["enabled"], &row["awaits_setup"]), (&json!(false), &json!(true)), "{row}");
+    }
+    assert_eq!(api.get("/api/v1/integrations/github/policy").await.expect(200), policy);
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["setups"][0]["installed"]), (&json!(true), &json!(false)));
+
+    // Somebody tries one: from then on it is theirs, also when it is off again.
+    let forks = "/api/v1/workflows/github-update-forks";
+    for enabled in [true, false] {
+        let mut workflow = api.get(forks).await.expect(200);
+        workflow["enabled"] = json!(enabled);
+        assert_eq!(api.call("PUT", forks, Some(&workflow)).await.expect(200)["enabled"], enabled);
+    }
+    let selection = json!({ "setups": ["autofix", "forks"], "targets": ["acme/api"] });
+    let applied = api.post(SETUPS, selection).await.expect(200);
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["updated", "switched_off", "updated"], "{applied}");
+    let fixes = api.get("/api/v1/workflows/github-fix-pull-requests").await.expect(200);
+    assert_eq!((&fixes["enabled"], &fixes["awaits_setup"]), (&json!(true), &Value::Null));
+    running.stop().await;
 }
 
 #[tokio::test]

@@ -136,6 +136,14 @@ fn merge_guards() {
         let refusal = policy.pull_refusal(&with(pull(), changes)).unwrap();
         assert!(refusal.contains(reason), "{refusal}");
     }
+    // The default branch, whatever it is called, also when nobody says so.
+    for (default, reason) in
+        [("staging", "merging into 'staging' is never allowed"), ("", "which branch is the default")]
+    {
+        let base = json!({"ref": "staging", "repo": {"full_name": "acme/api", "default_branch": default}});
+        let refusal = policy.pull_refusal(&with(pull(), json!({"base": base}))).unwrap();
+        assert!(refusal.contains(reason), "{refusal}");
+    }
     // Even with a policy that never went through validation.
     let tampered = AutoMergePolicy { base_branches: vec!["main".into(), "master".into()], ..Default::default() };
     for base in ["main", "Master"] {

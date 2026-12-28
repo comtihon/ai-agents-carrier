@@ -24,6 +24,12 @@ pub const APP_PERMISSIONS: [(&str, &str); 7] = [
     ("vulnerability_alerts", "read"),
 ];
 
+/// What a new App asks for besides. An App without it works, too.
+pub const OPTIONAL_PERMISSIONS: [(&str, &str); 1] = [
+    // To run the checks of a base branch again.
+    ("actions", "write"),
+];
+
 /// Events the App subscribes to. GitHub always sends `installation` and
 /// `installation_repositories`; they cannot be listed.
 pub const APP_EVENTS: [&str; 7] =
@@ -105,8 +111,8 @@ pub(super) fn organization(login: Option<&str>) -> Result<String> {
 /// The manifest. It holds no secret: GitHub generates the key and the webhook
 /// secret and hands them over when the code is exchanged.
 pub(super) fn build(name: &str, public: bool, urls: &CarrierUrls) -> carrier_core::Value {
-    let permissions: carrier_core::Object =
-        APP_PERMISSIONS.iter().map(|(name, level)| ((*name).to_owned(), (*level).into())).collect();
+    let all = APP_PERMISSIONS.iter().chain(&OPTIONAL_PERMISSIONS);
+    let permissions: carrier_core::Object = all.map(|(name, level)| ((*name).to_owned(), (*level).into())).collect();
     carrier_core::json!({
         "name": name,
         "url": urls.base,

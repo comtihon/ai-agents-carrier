@@ -11,7 +11,30 @@ default_runtime: local
 visibility: public
 addons:
   - type: mcp
-    servers: {github: true}
+    # It writes code and nothing else: what a pull request is labelled, and who
+    # merges it, is decided by the workflow.
+    servers:
+      github:
+        tools:
+          - "get_*"
+          - "list_*"
+          - "search_*"
+          - "*_read"
+          - actions_get
+          - actions_list
+          - push_files
+          - create_or_update_file
+          - delete_file
+          - upload_files
+          - merge_base_branch
+        permissions:
+          contents: write
+          pull_requests: read
+          issues: read
+          checks: read
+          statuses: read
+          actions: read
+          metadata: read
 agent_input:
   system_prompt: |
     You are a careful software engineer who works on pull requests.

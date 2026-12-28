@@ -66,6 +66,7 @@ async fn github() -> MockServer {
     let pull = json!({ "number": 7, "state": "open", "head": head, "base": { "ref": "staging", "repo": repo } });
     let lock = json!({ "path": "package-lock.json", "mode": "100644", "type": "blob", "sha": "old" });
     for (verb, at, status, answer) in [
+        ("GET", "", 200, json!({ "default_branch": "main" })),
         ("GET", "pulls/7", 200, pull),
         ("GET", "branches/update", 200, json!({ "protected": false })),
         ("GET", "git/ref/heads/update", 200, json!({ "object": { "sha": "abc123" } })),
@@ -77,7 +78,8 @@ async fn github() -> MockServer {
         ("PATCH", "git/refs/heads/update", 200, json!({})),
     ] {
         let answer = ResponseTemplate::new(status).set_body_json(answer);
-        let request = Mock::given(method(verb)).and(path(format!("/repos/acme/api/{at}")));
+        let at = format!("/repos/acme/api/{at}");
+        let request = Mock::given(method(verb)).and(path(at.trim_end_matches('/')));
         request.respond_with(answer).mount(&github).await;
     }
     let token = json!({ "token": "ghs_unit", "expires_at": "2099-01-01T00:00:00Z" });

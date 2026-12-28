@@ -17,15 +17,18 @@ use super::prompt::{message_text, output_reminder, Checkpoint};
 use super::site::{Address, Site};
 use super::turn::{add_counts, used, used_by_meta, Said, Turn};
 use crate::concurrency::Slot;
+use crate::images;
 use crate::limits::acp::{classify_prompt_error, PromptLimit};
 use crate::limits::LimitKind;
 use crate::model::{AgentLimit, AgentSession, Runner, TaskStatus};
+use crate::models;
 use crate::outcome::{extract_report, has_expected_fields, Report};
 use crate::runtimes::{Assignment, Desk};
 use crate::setup::Issued;
 
 mod gate;
 mod open;
+mod pictures;
 
 pub(crate) use gate::look;
 use gate::{gate, give_back};
@@ -95,6 +98,8 @@ struct Session<'a> {
     spent: Option<Value>,
     /// A turn did not say what it used.
     unreported: bool,
+    /// The task's pictures, until the first prompt took them along.
+    pictures: Vec<Value>,
 }
 
 impl<'a> Session<'a> {
@@ -125,6 +130,7 @@ impl<'a> Session<'a> {
             transient: 0,
             spent: None,
             unreported: false,
+            pictures: Vec::new(),
         }
     }
 
@@ -273,6 +279,9 @@ impl<'a> Session<'a> {
         let id =
             session["sessionId"].as_str().ok_or_else(|| self.job.error("the agent opened a session without an id"))?;
         self.session_id = id.to_owned();
+        if let (Some(machine), Some(agent)) = (&self.machine, self.site.acp_agent()) {
+            models::remember(&*self.desk.values, &machine.id, agent, &session).await;
+        }
         self.set_mode().await?;
         self.set_options(true).await
     }
@@ -381,7 +390,9 @@ impl<'a> Session<'a> {
             cwd: self.cwd.clone(),
         };
         self.desk.update(self.job, |record| record.acp = Some(session.clone())).await?;
-        let params = json!({ "sessionId": self.session_id, "prompt": [{ "type": "text", "text": text }] });
+        let mut prompt = vec![json!({ "type": "text", "text": text })];
+        prompt.append(&mut self.pictures);
+        let params = json!({ "sessionId": self.session_id, "prompt": prompt });
         Ok(link.connection.start("session/prompt", params).1)
     }
 

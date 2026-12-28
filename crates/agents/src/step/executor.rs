@@ -238,6 +238,11 @@ impl AgentExecutor {
             AgentProtocol::HttpPoll => None,
         };
         let workspace_run = checkpoint.as_ref().and_then(|c| c.workspace_run_id.clone());
+        let images = call.config.image_refs(call.state)?;
+        if !images.is_empty() && agent.protocol != AgentProtocol::Acp {
+            let message = format!("[step '{}'] only ACP agents can be shown pictures", call.step_id);
+            return Err(Error::Invalid(message).into());
+        }
         let setup = self.setup(call, agent, workspace_run).await?;
         let mut task = Self::task(call, agent, record, setup);
         task.resume_from = checkpoint.map(|c| carrier_core::json!(c));
@@ -321,6 +326,7 @@ impl AgentExecutor {
             env_vars: config.env_vars.clone(),
             mcp_access: config.access()?.into_iter().chain(call.mcp_access.iter().cloned()).collect(),
             github_repositories: config.github_repositories.clone(),
+            github_fallback_app: config.github_fallback_app.clone(),
             data_sources: call.data_sources.clone(),
             brain_access: workflow.brain_access,
             brain_write_prefixes: config
@@ -353,6 +359,7 @@ impl AgentExecutor {
             use_meta_llm: workflow.use_meta_llm,
             recovered: call.origin.recovered,
             since: call.origin.since,
+            images: config.image_refs(call.state).unwrap_or_default(),
             on_start: on_start.map(|spec| OnStart { spec, state: call.state.clone() }),
             volume: config.volume(),
             health_timeout: config.health_timeout,

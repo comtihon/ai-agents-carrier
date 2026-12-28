@@ -103,11 +103,14 @@ RUN set -eu; \
 # read-only (helm chart: securityContext.readOnlyRootFilesystem); everything
 # the process writes goes to /tmp or $HOME, which the chart mounts as emptyDir:
 # uv's cache for stdio MCP servers, helm's config/cache, data source streams.
+# Workflow files go to /app/graphs. It is no VOLUME: Kubernetes would give each
+# pod an empty one, and edits would be lost without a word.
 ENV HOME=/home/carrier \
     UV_CACHE_DIR=/tmp/uv-cache \
     PYTHONDONTWRITEBYTECODE=1
 RUN groupadd --gid 10001 carrier \
-    && useradd --uid 10001 --gid 10001 --home-dir /home/carrier --create-home --shell /usr/sbin/nologin carrier
+    && useradd --uid 10001 --gid 10001 --home-dir /home/carrier --create-home --shell /usr/sbin/nologin carrier \
+    && install -d -o 10001 -g 10001 /app/graphs
 USER 10001:10001
 
 # Fails the build when a shared library is missing.

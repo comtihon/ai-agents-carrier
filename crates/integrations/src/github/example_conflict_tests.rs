@@ -15,7 +15,7 @@ fn documented_policy() -> Value {
 fn shipped_policy() -> Value {
     let setups: Value = serde_norway::from_str(include_str!("../../packs/github/setups.yaml")).unwrap();
     let chosen = setups.as_array().unwrap().iter().filter(|setup| setup["key"] != "review");
-    json!({"rules": chosen.flat_map(|setup| setup["rules"].as_array().unwrap().clone()).collect::<Vec<_>>()})
+    json!({"rules": chosen.flat_map(|setup| setup["rules"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>()})
 }
 
 impl World {
@@ -82,7 +82,9 @@ async fn a_conflict_after_the_approval_leads_to_a_new_approval() {
         let label = format!("POST {REPO}/issues/7/labels");
         let release = format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing");
         let writes = world.hub.writes().await.split_off(before);
-        assert_eq!(writes, [unapprove, label.clone(), release.clone(), label, release]);
+        let waits = format!("DELETE {REPO}/issues/7/labels/carrier%2Dwaiting");
+        let record = format!("POST {REPO}/issues/7/comments");
+        assert_eq!(writes, [unapprove, waits, label.clone(), release.clone(), record, label, release]);
         assert_eq!(world.labels().await.last().unwrap(), APPROVED);
     }
 }
