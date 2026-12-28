@@ -11,7 +11,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use super::*;
 use crate::github::fixture::{Hub, SECOND};
-use crate::github::{ResolveTool, UploadTool};
+use crate::github::{CheckLogsTool, ResolveTool, UploadTool};
 use crate::llm::{LlmApi, LlmClients, LlmCredential, LlmEndpoint};
 use crate::mcp::tests::{deps, server, FakeServer};
 use crate::mcp::{McpServers, McpService};
@@ -260,6 +260,44 @@ async fn carriers_own_tools_need_a_grant_the_repository_and_write_access() {
             let works = called.is_ok_and(|called| called.to_string().contains(answer));
             assert_eq!(works, expected, "{tool} {case}");
         }
+    }
+    assert!(hub.writes().await.is_empty());
+}
+
+/// Read-only agents have it as well, without a change of their globs.
+#[tokio::test]
+async fn logs_of_checks_need_a_glob_and_the_permission_to_read_checks() {
+    let hub = Hub::start().await;
+    let fake = FakeServer::start(&["get_file"]).await;
+    let grants = grants();
+    let reads = json!({"repositories": ["acme/api"], "permissions": {"contents": "read", "pull_requests": "read", "checks": "read"}});
+    for (granted, ceiling, auth, options, expected) in [
+        ("get_*", None, McpAuth::GithubApp, reads.clone(), true),
+        ("*", Some("get_*"), McpAuth::GithubApp, json!({"repositories": ["acme/api"]}), true),
+        ("*", None, McpAuth::GithubApp, json!({}), true),
+        ("get_issue*", None, McpAuth::GithubApp, reads.clone(), false),
+        ("*", Some("list_*"), McpAuth::GithubApp, reads.clone(), false),
+        ("*", None, McpAuth::GithubApp, json!({"permissions": {"contents": "read"}}), false),
+        ("*", None, McpAuth::None, reads, false),
+    ] {
+        let case = format!("{granted} {ceiling:?} {auth:?} {options}");
+        let allowed_tools = ceiling.map(|glob| vec![glob.to_owned()]);
+        let github = McpIntegration { auth, allowed_tools, ..server("github", fake.url()) };
+        let servers = McpServers::new(vec![github], deps(Some(&hub)));
+        let proxy = McpBroker::new(gate(&grants, false), servers, tickets(), Duration::from_secs(60));
+        let grant = AgentGrant {
+            mcp: [("github".to_owned(), vec![granted.to_owned()])].into(),
+            mcp_opts: [("github".to_owned(), object(options))].into(),
+            ..AgentGrant::default()
+        };
+        let bearer = format!("Bearer {}", grants.mint(grant, None).await.unwrap());
+        let session = proxy.admit("github", &sender(&bearer)).await.unwrap();
+        let listed = session.list_tools().await.unwrap();
+        assert_eq!(listed.iter().any(|tool| tool["name"] == CheckLogsTool::NAME), expected, "{case}");
+        let arguments = object(json!({"owner": "acme", "repo": "api", "pullNumber": 7}));
+        let called = session.call_tool(CheckLogsTool::NAME, arguments).await;
+        let works = called.is_ok_and(|called| called.to_string().contains("no check failed"));
+        assert_eq!(works, expected, "{case}");
     }
     assert!(hub.writes().await.is_empty());
 }

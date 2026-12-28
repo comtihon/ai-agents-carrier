@@ -23,6 +23,7 @@ mod release;
 mod tests;
 mod tip;
 
+pub(super) use actions::APP as ACTIONS_APP;
 pub(super) use fix::{Answer, Blocked};
 pub(super) use health::{Look, Patient};
 pub(super) use notes::Notes;

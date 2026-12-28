@@ -8,14 +8,18 @@ use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
 /// The App whose check runs are jobs of GitHub Actions.
-pub(super) const APP: &str = "github-actions";
+pub(in crate::github) const APP: &str = "github-actions";
 const JOBS: usize = 100;
 
 impl Installation {
-    /// The workflow run a job belongs to. A job has the id of its check run.
+    /// A job. It has the id of its check run.
+    pub(in crate::github) async fn job(&self, repo: &Repo, job: u64) -> ApiResult<Value> {
+        self.get(&format!("/repos/{}/actions/jobs/{job}", repo.as_str()), "reading the job").await
+    }
+
+    /// The workflow run a job belongs to.
     pub(super) async fn run_of_job(&self, repo: &Repo, job: u64) -> ApiResult<u64> {
-        let path = format!("/repos/{}/actions/jobs/{job}", repo.as_str());
-        let run = self.get(&path, "reading the job").await?["run_id"].as_u64();
+        let run = self.job(repo, job).await?["run_id"].as_u64();
         run.ok_or_else(|| Error::Upstream("GitHub's answer names no workflow run".into()).into())
     }
 
