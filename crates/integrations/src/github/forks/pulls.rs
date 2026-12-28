@@ -221,7 +221,7 @@ impl Updater<'_> {
     }
 
     async fn opener(&self, client: &Installation, repo: &Repo) -> ApiResult<Installation> {
-        let opener = self.router.github.writer(None, client, repo, &Needs::REVIEW).await?;
+        let opener = self.router.github.writer(None, client, repo, &Needs::OPEN).await?;
         Ok(opener.map_err(Error::Conflict)?)
     }
 

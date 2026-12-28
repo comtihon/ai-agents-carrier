@@ -303,7 +303,7 @@ impl Blocked<'_> {
     async fn create(&self, case: &Case, checks: &[Name]) -> Result<(Value, String), Failure> {
         let repo: &Repo = self.patient.repo;
         let files = self.writer(&Needs::COMMIT).await?;
-        let pulls = self.writer(&Needs::REVIEW).await?;
+        let pulls = self.writer(&Needs::OPEN).await?;
         let tree = files.tree_id(repo, &case.tip.sha).await?;
         let message = format!("Start the repair of {}\n\nWithout changes: they follow.", case.base);
         let branch = format!("{}-{}", branch_at(&case.tip.sha), Utc::now().timestamp());

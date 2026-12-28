@@ -272,6 +272,10 @@ async fn one_pull_request_repairs_the_base_branch_for_all() {
 
     let bodies = hub.api.bodies(OPEN).await;
     assert_eq!((bodies.len(), &bodies[0]["base"]), (1, &json!("staging")));
+    // Without reading contents GitHub does not find the branch of a private repository.
+    let minted = hub.api.bodies("POST /app/installations/42/access_tokens").await;
+    let opener = json!({"pull_requests": "write", "contents": "read"});
+    assert!(minted.iter().any(|body| body["permissions"] == opener), "{minted:?}");
     let head = bodies[0]["head"].as_str().unwrap();
     assert!(head.starts_with(BRANCH), "{head}");
     let body = bodies[0]["body"].as_str().unwrap();
