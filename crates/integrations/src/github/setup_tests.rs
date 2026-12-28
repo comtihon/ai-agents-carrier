@@ -123,6 +123,7 @@ async fn the_manifest_asks_for_what_carrier_needs() {
     assert_eq!(manifest["hook_attributes"], json!({"url": format!("{BASE}/events"), "active": true}));
     assert_eq!((&manifest["public"], &manifest["setup_on_update"]), (&json!(false), &json!(true)));
     assert_eq!(manifest["default_permissions"]["issues"], "write");
+    assert_eq!(manifest["default_permissions"]["actions"], "write");
     assert_eq!(manifest["default_events"], json!(APP_EVENTS));
     assert!(!manifest.to_string().contains("secret"));
     assert!(started.post_url.starts_with(&format!("{}/settings/apps/new?state=", hub.api.url())));

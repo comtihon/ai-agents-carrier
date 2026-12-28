@@ -15,7 +15,7 @@ use super::api::{Installation, Repo};
 use super::app::AppSettings;
 use super::config::GitHubDeployment;
 use super::settings::GitHub;
-use super::tokens::{permissions_in, AppTokens, Installed, Permissions, Scope, WORKFLOWS};
+use super::tokens::{permissions_in, AppTokens, Installed, Permissions, Scope, ACTIONS, WORKFLOWS};
 use crate::shared::http::ApiResult;
 
 const INSTALLED_TTL: Duration = Duration::from_secs(600);
@@ -38,6 +38,8 @@ impl Needs {
     pub const TALK: Self = Self { every: &[], some: &["issues", "pull_requests"] };
     /// Reviews of pull requests.
     pub const REVIEW: Self = Self { every: &["pull_requests"], some: &[] };
+    /// Running jobs of GitHub Actions again.
+    pub const ACTIONS: Self = Self { every: &[ACTIONS], some: &[] };
     /// Commits without workflow files.
     pub const FILES: Self = Self { every: &["contents"], some: &[] };
     /// Commits that may bring workflow files along.

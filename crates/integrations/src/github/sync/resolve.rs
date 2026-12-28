@@ -12,7 +12,9 @@ use serde::Deserialize;
 
 use super::change::is_workflow;
 use super::tree::{self, Commits, Merge, Merged, Resolution, Resolutions};
-use super::{explain, is_forbidden, no_permission, write, AgentAccess, Branches, Sides, PROPOSE};
+use super::{
+    commit_checked, explain, is_forbidden, no_permission, write, AgentAccess, Branches, Settled, Sides, Tree, PROPOSE,
+};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::{Needs, MAIN};
 use crate::shared::http::ApiError;
@@ -137,6 +139,12 @@ impl ResolveTool<'_> {
         let commits = Commits { base: compared.merge_base, ours: branches.head_sha.clone(), theirs: base_sha };
         // GitHub would refuse the merge at the end, after all the work.
         let stronger = self.stronger(&client, &repo, &commits, &tip).await?;
+        let mut decided = Resolutions::new();
+        if branches.is_fork_update() {
+            // As `sync_branch` does; else these conflicts would need a person.
+            decided = Settled::into_update(&client, &repo, &commits).await?.map(|m| m.decided).unwrap_or_default();
+            resolutions.extend(decided.clone());
+        }
         let merged = match tree::merge(&client, &repo, &commits, &resolutions).await? {
             Merge::Clean(merged) => merged,
             Merge::Conflicts(found) if stronger.is_some() && found.iter().any(|c| is_workflow(&c.path)) => {
@@ -157,7 +165,7 @@ impl ResolveTool<'_> {
             }));
         }
         if let Some(stronger) = stronger {
-            let commit = stronger.write(&client, &repo, &branches, &commits, &merged).await?;
+            let commit = stronger.write(&client, &repo, &branches, &commits, &merged, &decided).await?;
             return Ok(json!({"status": "merged", "head_sha": commit, "app": stronger.app}));
         }
         match write(&client, &repo, &branches, &commits, &merged, &branches.message()).await {
@@ -248,6 +256,7 @@ impl Stronger<'_> {
         branches: &Branches,
         commits: &Commits,
         merged: &Merged,
+        decided: &Resolutions,
     ) -> Result<String> {
         let refused = |error: ApiError| match error.status {
             Some(409 | 422) => {
@@ -256,28 +265,13 @@ impl Stronger<'_> {
             _ if is_forbidden(&error) => Error::Forbidden(no_permission(&error)),
             _ => error.into(),
         };
-        let tree = merged.create(&self.writer, repo).await.map_err(refused)?;
-        let files = client.files_of(repo, &tree).await?;
-        let checked = files.map_or_else(|| Err("GitHub does not list all its files".into()), |f| self.sides.check(&f));
-        if let Err(why) = checked {
-            tracing::warn!(
-                repo = repo.as_str(),
-                branch = branches.head,
-                app = self.app,
-                tree,
-                why,
-                "merge not committed"
-            );
-            return Err(Error::Forbidden(format!("nothing was committed, a person has to look at the merge: {why}")));
-        }
-        let parents = [commits.ours.as_str(), &commits.theirs];
-        let commit = self.writer.create_commit(repo, &branches.message(), &tree, &parents).await.map_err(refused)?;
-        // GitHub would also accept the commit for a branch that was set back.
-        let now = client.branch_sha(repo, &branches.head).await?;
-        if now != commits.ours {
-            return Err(Error::Conflict(format!("the branch is at {now} now: call the tool without files again")));
-        }
-        self.writer.move_branch(repo, &branches.head, &commit).await.map_err(refused)?;
+        let check = |files: &Tree| self.sides.check(files, is_workflow, decided);
+        let message = branches.message();
+        let merge = (merged, message.as_str());
+        let written = commit_checked((client, &self.writer), repo, &branches.head, commits, merge, check).await;
+        let commit = written.map_err(refused)?.map_err(|why| {
+            Error::Forbidden(format!("nothing was committed, a person has to look at the merge: {why}"))
+        })?;
         tracing::info!(
             repo = repo.as_str(),
             branch = branches.head,

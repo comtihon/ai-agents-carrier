@@ -8,6 +8,7 @@ use carrier_core::{json, Error, Value};
 use reqwest::Method;
 
 use crate::github::api::{encoded, Installation, Repo};
+use crate::github::policy::is_protected;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
@@ -36,7 +37,7 @@ impl Entry {
 pub(in crate::github) type Tree = BTreeMap<String, Entry>;
 
 /// How a branch relates to the commit it should contain.
-pub(super) struct Comparison {
+pub(in crate::github) struct Comparison {
     /// Commits it lacks.
     pub behind: u64,
     pub merge_base: String,
@@ -49,7 +50,7 @@ fn branch_path(branch: &str) -> String {
 
 impl Installation {
     /// What `head` lacks of `base`, both commits.
-    pub(super) async fn compare(&self, repo: &Repo, base: &str, head: &str) -> ApiResult<Comparison> {
+    pub(in crate::github) async fn compare(&self, repo: &Repo, base: &str, head: &str) -> ApiResult<Comparison> {
         // One commit per page: only the counts matter.
         let range = format!("{}...{}", encoded(base), encoded(head));
         let path = format!("/repos/{}/compare/{range}?per_page=1", repo.as_str());
@@ -60,8 +61,22 @@ impl Installation {
         Ok(Comparison { behind, merge_base: text(&answer["merge_base_commit"]["sha"]) })
     }
 
-    /// Whether rules protect the branch.
-    pub(super) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+    /// The branch pull requests go into unless somebody says otherwise.
+    pub(in crate::github) async fn default_branch(&self, repo: &Repo) -> ApiResult<String> {
+        let view = self.get(&format!("/repos/{}", repo.as_str()), "reading the repository").await?;
+        let name = text(&view["default_branch"]);
+        if name.is_empty() {
+            return Err(Error::Upstream("GitHub names no default branch".into()).into());
+        }
+        Ok(name)
+    }
+
+    /// Whether nobody but people and their own workflows write to the branch:
+    /// it is the default branch, `main`, `master`, or rules protect it.
+    pub(in crate::github) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+        if is_protected(branch) || self.default_branch(repo).await?.eq_ignore_ascii_case(branch) {
+            return Ok(true);
+        }
         let path = format!("/repos/{}/branches/{}", repo.as_str(), branch_path(branch));
         Ok(self.get(&path, "reading the branch").await?["protected"] != false)
     }
@@ -75,17 +90,29 @@ impl Installation {
     }
 
     /// Merge the commit `from` into `branch`, unless they conflict.
-    pub(super) async fn merge_into(&self, repo: &Repo, branch: &str, from: &str, message: &str) -> ApiResult<()> {
+    pub(in crate::github) async fn merge_into(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        from: &str,
+        message: &str,
+    ) -> ApiResult<()> {
         let path = format!("/repos/{}/merges", repo.as_str());
         let body = json!({"base": branch, "head": from, "commit_message": message});
         self.call(Method::POST, &path, "merging the base branch", Some(body)).await.map(drop)
     }
 
+    /// Equal for commits with the same files.
+    pub(in crate::github) async fn tree_id(&self, repo: &Repo, commit: &str) -> ApiResult<String> {
+        let path = format!("/repos/{}/git/commits/{}", repo.as_str(), encoded(commit));
+        let id = self.get(&path, "reading the commit").await?["tree"]["sha"].as_str().map(str::to_owned);
+        id.ok_or_else(|| Error::Upstream("GitHub's answer names no files".into()).into())
+    }
+
     /// Every file of a commit and the id of its tree; `None` when GitHub
     /// lists only a part.
     pub(in crate::github) async fn tree(&self, repo: &Repo, commit: &str) -> ApiResult<Option<(String, Tree)>> {
-        let path = format!("/repos/{}/git/commits/{}", repo.as_str(), encoded(commit));
-        let id = text(&self.get(&path, "reading the commit").await?["tree"]["sha"]);
+        let id = self.tree_id(repo, commit).await?;
         Ok(self.files_of(repo, &id).await?.map(|files| (id, files)))
     }
 
@@ -104,7 +131,7 @@ impl Installation {
     }
 
     /// The text of a file; `None` when it is not UTF-8.
-    pub(super) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
+    pub(in crate::github) async fn file_text(&self, repo: &Repo, blob: &str) -> ApiResult<Option<String>> {
         let path = format!("/repos/{}/git/blobs/{}", repo.as_str(), encoded(blob));
         let answer = self.get(&path, "reading a file").await?;
         let packed: String = text(&answer["content"]).split_ascii_whitespace().collect();
@@ -147,7 +174,7 @@ impl Installation {
 
     /// Move a branch forward. GitHub refuses when `commit` does not contain
     /// what the branch has.
-    pub(super) async fn move_branch(&self, repo: &Repo, branch: &str, commit: &str) -> ApiResult<()> {
+    pub(in crate::github) async fn move_branch(&self, repo: &Repo, branch: &str, commit: &str) -> ApiResult<()> {
         let path = format!("/repos/{}/git/refs/heads/{}", repo.as_str(), branch_path(branch));
         let body = json!({"sha": commit, "force": false});
         self.call(Method::PATCH, &path, "moving the branch", Some(body)).await.map(drop)

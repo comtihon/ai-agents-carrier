@@ -295,7 +295,8 @@ everything around it, the merge included.
 |---|---|
 | `check_open`, `unapprove`, `claim` | A closed pull request ends the run before it is labelled. An approval of an earlier run is removed first: it says nothing about what this run is going to push, and GitHub reports a label only when it was not there before. |
 | `sync_first` | `sync_branch` before any agent. Files in conflict go to `repair`; a branch carrier must not write to goes to a person. |
-| `before` | `check_mergeable` waits for the checks and fixes the head QA will see. Checks that fail on the base branch, too, are reported as a problem of the repository, and no agent starts. |
+| `before` | `check_mergeable` waits for the checks and fixes the head QA will see. |
+| `check_base`, `fix_base` | The checks are red. If they fail on the base branch, too, no agent starts: this pull request [waits](github.md#broken-base) with the label `carrier-waiting` for one that repairs the base branch. If the base branch moved on meanwhile, it goes back to `sync_first` instead. What the coder reports in `outside_change` leads there as well. The [update of a fork](github-setup.md#forks) goes on instead, and a repair never leads to another. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
 | `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
 | `check_workflow`, `workflow_guard`, `commit_workflow` | The coder needs a change in `.github/workflows`, which no agent may push. Rules check the edits it proposed, then the agent `workflow-guard`, then carrier commits them and starts over with `sync_first`, so that CI and QA see the complete update. A no of either ends with a comment that has the edits, for a person. |
@@ -369,8 +370,8 @@ steps:
     operation: remove_labels
     labels: [carrier-fixing]
     when: approved
-  - id: approve
-    type: github
+  - id: approve                        # only a label: the shipped merge workflow asks for
+    type: github                       # `operation: approve`, which names the commit
     operation: add_labels
     labels: [carrier-approved]
     when: approved

@@ -21,4 +21,4 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: echo "Dependabot merge decides now"
+      - run: echo "The merge workflow decides now"

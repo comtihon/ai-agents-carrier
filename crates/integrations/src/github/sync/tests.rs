@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use carrier_core::{json, Object, Value};
+use carrier_core::{json, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use super::uv_lock::tests::lock;
-use crate::github::fixture::{blob_id, installation, pull, with, Files, Hub, BRANCH_PATH, REPO, SECOND};
-use crate::github::{AgentAccess, GitHubStep, ResolveTool};
-use crate::testing::{build, context, done, fatal, object};
+use crate::github::fixture::{blob_id, installation, pull, resolve_as, with, Files, Hub, BRANCH_PATH, REPO, SECOND};
+use crate::github::GitHubStep;
+use crate::testing::{build, context, done, fatal};
 
 const FILE: &str = "100644";
 const LINK: &str = "120000";
@@ -247,21 +247,6 @@ async fn resolve(hub: &Hub, permissions: Value, more: Value) -> carrier_core::Re
     resolve_as(hub, None, permissions, more).await
 }
 
-/// `fallback_app` is what the workflow's author wrote.
-async fn resolve_as(
-    hub: &Hub,
-    fallback_app: Option<&str>,
-    permissions: Value,
-    more: Value,
-) -> carrier_core::Result<Value> {
-    let repositories = ["acme/api".to_owned()];
-    let permissions = serde_json::from_value(permissions).unwrap();
-    let access =
-        AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions, fallback_app };
-    let arguments: Object = object(with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more));
-    ResolveTool(access).call(arguments).await
-}
-
 #[tokio::test]
 async fn an_agent_finishes_the_merge_with_the_files_it_resolved() {
     let hub = Hub::start().await;
@@ -369,6 +354,12 @@ async fn the_fallback_app_brings_workflow_files_of_the_base_branch() {
     );
     waiting(look(&node(&hub, fallback()), None).await);
     assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43", "ghs_inst43", "ghs_inst43"]);
+
+    // GitHub does not list all files, so carrier cannot know: it tries.
+    let hub = workflows_ahead(true).await;
+    hub.api.on(&format!("GET {REPO}/git/trees/tiptree"), 200, json!({"truncated": true, "tree": []}));
+    waiting(look(&node(&hub, fallback()), None).await);
+    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43"]);
 
     // Without one it is as before.
     let hub = workflows_ahead(true).await;

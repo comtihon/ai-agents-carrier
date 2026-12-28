@@ -18,6 +18,17 @@ pub const CRON: EventTrigger = EventTrigger {
     validate: |step| CronConfig::of(step).map(drop),
 };
 
+/// Refuses what a `cron` step does not take as its `schedule`.
+pub fn check_schedule(schedule: &str) -> Result<()> {
+    Timing::cron(schedule.trim().to_owned(), Tz::UTC).map(drop).map_err(Error::Invalid)
+}
+
+/// Refuses what is no IANA time zone; a stored `cron` step with one uses UTC.
+pub fn check_time_zone(name: &str) -> Result<()> {
+    let unknown = |_| Error::Invalid(format!("unknown time zone '{name}', use a name like Europe/Berlin"));
+    name.trim().parse::<Tz>().map(drop).map_err(unknown)
+}
+
 /// What happens to a fire that is later than the grace period.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

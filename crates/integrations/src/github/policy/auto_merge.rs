@@ -8,7 +8,7 @@ use crate::github::events::GREEN_CONCLUSIONS;
 use crate::github::update_type::UpdateType;
 use crate::shared::json::{items, text};
 
-/// Never merged into, whatever the policy says.
+/// Never merged into, whatever the policy says; nor is the default branch.
 const PROTECTED_BRANCHES: [&str; 2] = ["main", "master"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +62,8 @@ impl Default for AutoMergePolicy {
     }
 }
 
-/// Carrier writes to no branch with such a name.
+/// Carrier writes to no branch with such a name. Where the repository is known,
+/// ask `Installation::is_branch_protected`, which knows its default branch.
 pub(in crate::github) fn is_protected(branch: &str) -> bool {
     PROTECTED_BRANCHES.contains(&branch.to_lowercase().as_str())
 }
@@ -86,14 +87,17 @@ impl AutoMergePolicy {
     pub fn pull_refusal(&self, pr: &Value) -> Option<String> {
         let base = text(&pr["base"]["ref"]);
         let author = text(&pr["user"]["login"]);
+        let default = text(&pr["base"]["repo"]["default_branch"]);
         if pr["state"] != "open" || pr["merged"] == true {
             Some("the pull request is not open".into())
         } else if pr["draft"] == true {
             Some("the pull request is a draft".into())
-        } else if is_protected(&base) {
+        } else if is_protected(&base) || base.eq_ignore_ascii_case(&default) {
             Some(format!("merging into '{base}' is never allowed"))
         } else if !contains(&self.base_branches, &base) {
             Some(format!("base branch '{base}' is not in the auto-merge allowlist"))
+        } else if default.is_empty() {
+            Some("GitHub does not say which branch is the default one".into())
         } else if !contains(&self.authors, &author) {
             Some(format!("author '{author}' is not in the auto-merge allowlist"))
         } else if pr["mergeable"] == false {

@@ -23,6 +23,8 @@ pub struct ApiError {
     pub status: Option<u16>,
     /// What it is to the caller of carrier.
     pub error: Error,
+    /// How long the service wants to be left alone, when it said so.
+    pub wait: Option<Duration>,
 }
 
 impl ApiError {
@@ -30,7 +32,13 @@ impl ApiError {
     /// errors are worth another try.
     pub fn refused(status: u16, message: String) -> Self {
         let error = if status == 429 || status >= 500 { Error::Unavailable(message) } else { Error::Upstream(message) };
-        Self { status: Some(status), error }
+        Self { status: Some(status), error, wait: None }
+    }
+
+    /// The service counted too many requests. Whatever status it gave, this is
+    /// 429: some use 403, which says elsewhere that a permission is missing.
+    pub fn limited(wait: Duration, message: String) -> Self {
+        Self { status: Some(429), error: Error::Unavailable(message), wait: Some(wait) }
     }
 
     /// Whether the service answered with `status`.
@@ -41,7 +49,7 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
-        Self { status: None, error }
+        Self { status: None, error, wait: None }
     }
 }
 
@@ -61,6 +69,9 @@ pub struct Reply {
     pub status: u16,
     /// `Retry-After`, when the server gave seconds.
     pub retry_after: Option<Duration>,
+    /// When requests count anew, in seconds since 1970, if none is left until
+    /// then (`X-RateLimit-Remaining` and `X-RateLimit-Reset`).
+    pub exhausted_until: Option<i64>,
     /// The whole body.
     pub body: Vec<u8>,
 }
@@ -90,8 +101,10 @@ pub async fn exchange(http: &HttpClient, request: RequestBuilder, timeout: Durat
 /// Read the rest of `response`.
 pub async fn read_reply(response: Response) -> Result<Reply, Error> {
     let status = response.status().as_u16();
-    let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
-    let retry_after = retry_after.map(Duration::from_secs);
+    let number = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok());
+    let retry_after = number("retry-after").map(|seconds| Duration::from_secs(seconds.into()));
+    let is_exhausted = number("x-ratelimit-remaining") == Some(0);
+    let exhausted_until = number("x-ratelimit-reset").filter(|_| is_exhausted).map(i64::from);
     let mut body = Vec::new();
     let mut chunks = response.bytes_stream();
     while let Some(chunk) = chunks.next().await {
@@ -104,7 +117,7 @@ pub async fn read_reply(response: Response) -> Result<Reply, Error> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(Reply { status, retry_after, body })
+    Ok(Reply { status, retry_after, exhausted_until, body })
 }
 
 /// Prefix the text of `error`, keeping its kind.

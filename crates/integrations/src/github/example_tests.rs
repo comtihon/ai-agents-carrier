@@ -167,10 +167,12 @@ impl World {
             runtimes: Vec::new(),
             listeners: Vec::new(),
         };
-        let example = self.workflow.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
-        let example = example.replace("wait_seconds: 3600", "wait_seconds: 2");
+        let example = self.workflow.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
+        for step in workflow.steps.iter_mut().filter(|step| step.config.get("wait_for_checks") == Some(&json!(true))) {
+            step.config.insert("poll_seconds".into(), json!(1));
+        }
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         (store, Arc::new(RunService::new(deps, RunConfig::new("test"))), workflow.id)
@@ -210,7 +212,18 @@ impl World {
         added.iter().skip(1).map(|body| body["labels"][0].as_str().unwrap().to_owned()).collect()
     }
 
+    /// For people; what the merge workflow reads is in [`Self::records`].
     async fn comments(&self) -> Vec<String> {
+        self.said().await.into_iter().filter(|text| !text.starts_with("<!-- carrier:approved")).collect()
+    }
+
+    /// The first lines of carrier's approvals.
+    async fn records(&self) -> Vec<String> {
+        let all = self.said().await.into_iter().filter(|text| text.starts_with("<!-- carrier:approved"));
+        all.map(|text| text.lines().next().unwrap().to_owned()).collect()
+    }
+
+    async fn said(&self) -> Vec<String> {
         let comments = self.hub.api.bodies(&format!("POST {REPO}/issues/7/comments")).await;
         comments.iter().map(|body| body["body"].as_str().unwrap().to_owned()).collect()
     }
@@ -261,6 +274,7 @@ async fn a_green_update_needs_only_qa() {
     let run = world.run().await;
     assert_eq!((run.status, world.labels().await), (RunStatus::Completed, vec!["carrier-approved".to_owned()]));
     assert!(world.comments().await.is_empty());
+    assert_eq!(world.records().await, ["<!-- carrier:approved head=abc123 base=staging -->"]);
 }
 
 #[tokio::test]
@@ -506,8 +520,17 @@ mod reviews;
 #[path = "example_push_tests.rs"]
 mod pushes;
 
+#[path = "example_fork_tests.rs"]
+mod forks;
+
 #[path = "example_conflict_tests.rs"]
 mod conflicts;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;
+
+#[path = "example_base_tests.rs"]
+mod broken_base;
+
+#[path = "example_approval_tests.rs"]
+mod approvals;

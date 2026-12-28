@@ -124,7 +124,7 @@ async fn restart_one(
 }
 
 /// The earlier run's event with what may have changed since.
-fn refreshed(trigger: &Value, event: &GitHubEvent) -> Value {
+pub(super) fn refreshed(trigger: &Value, event: &GitHubEvent) -> Value {
     let mut trigger = trigger.as_object().cloned().unwrap_or_default();
     if trigger.get("sha").and_then(Value::as_str) != Some(&event.sha) {
         trigger.remove("all_check_runs");

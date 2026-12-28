@@ -163,6 +163,23 @@ async fn a_problem_of_the_repository_is_reported_and_not_worked_on() {
     }
 }
 
+/// A coder names the commit it was shown, although it pushed nothing.
+#[tokio::test]
+async fn the_commit_of_the_request_is_no_new_one() {
+    let why = "main is red, too";
+    for (sha, validated) in [("abc1234", 0), ("def5678", 1)] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(json!({"summary": "v", "head_sha": sha, "outside_change": why})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({"request_template": "Pull request 7. Head: abc1234"})).await;
+        completed(&run);
+        assert_eq!(world.workers.ran("test"), validated, "{sha}");
+        assert_eq!(result(&run)["blocked_by_repository"], if validated == 0 { json!(why) } else { json!(null) });
+    }
+}
+
 #[tokio::test]
 async fn a_proposed_change_ends_the_step_for_others_to_decide() {
     let edit = json!({"path": "ci/build.yml", "find": "22", "replace": "24", "all": false});

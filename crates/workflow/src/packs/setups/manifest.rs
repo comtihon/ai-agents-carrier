@@ -1,8 +1,11 @@
 //! What an integration offers to set up, as its pack describes it.
 
+use std::collections::BTreeMap;
+
 use carrier_core::{Error, Object, Result};
 use serde::Deserialize;
 
+use super::SetupOption;
 use crate::packs::Pack;
 
 /// A selectable piece: workflows, the agents that work in them, the rules that
@@ -20,6 +23,10 @@ pub struct Setup {
     /// `default_key` of workflows of the pack.
     #[serde(default)]
     pub workflows: Vec<String>,
+    /// The versions it needs at least of them, and of those that included
+    /// setups bring, where an earlier one would end its work wrongly.
+    #[serde(default)]
+    pub at_least: BTreeMap<String, u32>,
     /// Agents of the pack its workflows name for places nobody else takes.
     #[serde(default)]
     pub agents: Vec<String>,
@@ -29,6 +36,9 @@ pub struct Setup {
     /// What starts the workflows, in the integration's own terms.
     #[serde(default)]
     pub rules: Vec<Object>,
+    /// What can be chosen. Setups that share a key mean the same option.
+    #[serde(default)]
+    pub options: Vec<SetupOption>,
 }
 
 /// The setups of one integration, in the order they are shown.
@@ -52,9 +62,27 @@ impl Setups {
             if let Some(key) = setup.workflows.iter().find(|key| pack.workflow(key).is_none()) {
                 return unknown("workflow", key);
             }
+            let brings = |key: &String| {
+                let included = setups[..at].iter().filter(|s| setup.includes.contains(&s.key));
+                included.chain([setup]).any(|s| s.workflows.contains(key))
+            };
+            for (key, least) in &setup.at_least {
+                let version = pack.workflow(key).filter(|_| brings(key));
+                let version = version.and_then(|workflow| workflow.pack_version.parse::<u32>().ok());
+                if version.is_none_or(|version| version < *least) {
+                    return unknown("workflow with that version", key);
+                }
+            }
             let shipped = |id: &&String| pack.agents.iter().any(|agent| agent.id == **id);
             if let Some(id) = setup.agents.iter().find(|id| !shipped(id)) {
                 return unknown("agent", id);
+            }
+            for option in &setup.options {
+                option.check(pack).map_err(|e| invalid(format!("'{}': {e}", setup.key)))?;
+                let mut others = setups[..at].iter().flat_map(|s| &s.options);
+                if others.any(|other| other.key == option.key && other != option) {
+                    return Err(invalid(format!("'{}' has another option '{}'", setup.key, option.key)));
+                }
             }
         }
         Ok(Self(setups))
@@ -62,6 +90,17 @@ impl Setups {
 
     pub fn iter(&self) -> impl Iterator<Item = &Setup> {
         self.0.iter()
+    }
+
+    /// Every option, each once.
+    pub fn options(&self) -> Vec<&SetupOption> {
+        let mut options: Vec<&SetupOption> = Vec::new();
+        for option in self.0.iter().flat_map(|setup| &setup.options) {
+            if !options.iter().any(|known| known.key == option.key) {
+                options.push(option);
+            }
+        }
+        options
     }
 
     /// `keys` and what comes with them, each once and in order.

@@ -49,6 +49,13 @@ pub(super) fn clip(requested: &Permissions, granted: &Permissions) -> Permission
     requested.iter().filter_map(clip_one).collect()
 }
 
+/// Take away what an agent only gets by name; whether there was anything.
+fn keep_from_agents(permissions: &mut Permissions) -> bool {
+    let actions = permissions.get_mut(ACTIONS).filter(|level| *level == "write");
+    let lowered = actions.map(|level| *level = "read".into()).is_some();
+    permissions.remove(WORKFLOWS).is_some() || lowered
+}
+
 /// What signs the App JWT.
 pub(super) enum AppKey {
     /// The key never leaves Cloud KMS.
@@ -76,6 +83,9 @@ impl AppKey {
 /// The permission to change workflow files, which run with the repository's
 /// secrets as soon as they are pushed.
 pub(super) const WORKFLOWS: &str = "workflows";
+/// The permission for GitHub Actions. Who may write there starts deployments and
+/// deletes logs.
+pub(super) const ACTIONS: &str = "actions";
 
 /// What an installation token is for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,7 +95,8 @@ pub(super) struct Scope {
     pub repositories: Vec<String>,
     /// Empty = everything the installation was granted.
     pub permissions: Permissions,
-    /// An agent's token has [`WORKFLOWS`] only if `permissions` names it.
+    /// An agent's token has [`WORKFLOWS`] and may write [`ACTIONS`] only if
+    /// `permissions` names it.
     for_agent: bool,
 }
 
@@ -225,7 +236,7 @@ impl AppTokens {
 
     async fn mint(&self, scope: Scope) -> Result<(String, Duration)> {
         let mut minted = self.mint_once(&scope).await?;
-        if scope.for_agent && scope.permissions.is_empty() && minted.permissions.remove(WORKFLOWS).is_some() {
+        if scope.for_agent && scope.permissions.is_empty() && keep_from_agents(&mut minted.permissions) {
             if minted.permissions.is_empty() {
                 return Err(Error::Forbidden("the GitHub App has no permission an agent may use".into()));
             }
