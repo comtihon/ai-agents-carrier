@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use carrier_core::json;
 use carrier_net::gcp::ServiceAccountSigner;
 use carrier_net::HttpOptions;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
@@ -96,6 +96,22 @@ async fn a_small_object_is_one_request() {
         (requests[1].body.as_slice(), &requests[1].headers["authorization"]),
         (&b"abcd"[..], &"Bearer t0ken".parse().unwrap())
     );
+}
+
+/// Google answers 411 to an upload without a length, and an empty body gets none by itself.
+#[tokio::test]
+async fn an_empty_object_is_sent_with_its_length() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/upload/storage/v1/b/bkt/o"))
+        .and(query_param("uploadType", "media"))
+        .and(header("content-length", "0"))
+        .respond_with(status(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let written = store(&server).write("runs/r/none.jsonl", content(&[])).await.unwrap();
+    assert_eq!(written, ("gs://bkt/data/runs/r/none.jsonl".to_owned(), 0));
 }
 
 #[tokio::test]

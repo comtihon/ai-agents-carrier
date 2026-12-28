@@ -280,6 +280,8 @@ impl GcsBlobStore {
         let query = [("uploadType", "media"), ("name", &self.name(key))];
         let request = || {
             let request = self.http.request(Method::POST, &self.upload_url()).query(&query);
+            // An empty body gets no length by itself, which Google refuses with 411.
+            let request = request.header(CONTENT_LENGTH, content.len());
             request.header(CONTENT_TYPE, "application/octet-stream").body(content.clone())
         };
         self.send(&format!("write '{key}'"), request).await.map(drop)
