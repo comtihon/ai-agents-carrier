@@ -86,7 +86,8 @@ agents and workflows ([Access control](access-control.md#ownership-and-visibilit
 
 A pool as returned lists its `members` (name, owner, machine, platform,
 `acp_agent`, `online`, `usable`, `signed_in` (`yes`, `no`, `unknown`),
-`auth_checked_at`, `limited_until`, the runs holding it) and
+`auth_checked_at`, [`availability` and `quota`](acp-agents.md#availability-and-quota),
+`last_seen`, `limited_until`, the runs holding it) and
 sums: `member_count`, `online_count`, `available_count` (online, in quota and
 not signed out), `platforms` (`{"linux": 2, "win32": 1}`), `agents`
 (`{"claude": 3, "codex": 1}`) and `agents_online`.

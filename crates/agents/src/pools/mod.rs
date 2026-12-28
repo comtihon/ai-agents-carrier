@@ -21,7 +21,7 @@ use chrono::{TimeDelta, Utc};
 
 pub use assign::{Assignment, Choice, Patience, Waiting};
 
-use crate::concurrency::acp_agent;
+use crate::concurrency::{acp_agent, runner_limits};
 use crate::model::{edit, AgentLimit, PoolAssignment, PoolMember, Runner, RuntimePool};
 use crate::ports::Visibility;
 use crate::quota::Capacity;
@@ -271,6 +271,7 @@ impl RuntimePools {
         let (mut platforms, mut agents, mut agents_online) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let (mut online_count, mut available_count) = (0, 0);
         let mut members = Vec::new();
+        let definitions = self.agents.list().await?;
         for entry in &pool.members {
             let member = self.member(&entry.agent_id).await?;
             let online = match &member {
@@ -291,6 +292,12 @@ impl RuntimePools {
             }
             let auth = member.as_ref().and_then(|m| m.runner.agent_auth.get(m.acp_agent.as_ref()?)).cloned();
             let auth = auth.unwrap_or_default();
+            let (mut availability, mut quota) = (None, Vec::new());
+            if let Some((member, name)) = member.as_ref().and_then(|m| Some((m, m.acp_agent.as_deref()?))) {
+                let slots = runner_limits(&member.runner, &definitions).remove(name);
+                availability = Some(self.hub.availability(&member.runner, name, online, slots).await?);
+                quota = member.runner.current_quota(name, Utc::now());
+            }
             let (agent, runner) = (member.as_ref().map(|m| &m.agent), member.as_ref().map(|m| &m.runner));
             members.push(json!({
                 "agent_id": entry.agent_id,
@@ -304,6 +311,9 @@ impl RuntimePools {
                 "usable": member.is_some(),
                 "signed_in": auth.signed_in,
                 "auth_checked_at": auth.checked_at,
+                "availability": availability,
+                "quota": quota,
+                "last_seen": runner.and_then(|r| r.last_seen),
                 "limited_until": limit.map(|l| l.until.map_or(json!("unknown"), |until| json!(until))),
                 "added_by_name": entry.added_by_name,
                 "added_at": entry.added_at,

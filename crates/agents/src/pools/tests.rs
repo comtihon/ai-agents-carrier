@@ -218,6 +218,9 @@ async fn presentation() {
     );
     let logins = (member(0, "signed_in"), member(1, "signed_in"), member(2, "signed_in"));
     assert_eq!(logins, (json!("yes"), json!("unknown"), json!("unknown")));
+    let states = [0, 1, 2].map(|i| member(i, "availability")["state"].clone());
+    assert_eq!(states, [json!("out_of_quota"), json!("offline"), Value::Null]);
+    assert_eq!(member(0, "quota"), json!([]));
     assert_eq!(member(0, "runs").as_array().unwrap().len(), 1);
     assert_eq!((member(1, "online"), member(1, "usable")), (json!(false), json!(true)));
     assert_eq!((member(2, "usable"), member(2, "name")), (json!(false), Value::Null));

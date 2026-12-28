@@ -66,6 +66,10 @@ pub(crate) trait Site: Send + Sync {
     async fn set_limit(&self, limit: Option<crate::model::AgentLimit>) {
         let _ = limit;
     }
+    /// What the agent said about the quota of that account.
+    async fn set_quota(&self, meters: Vec<crate::limits::meters::QuotaMeter>) {
+        let _ = meters;
+    }
     /// Remove what [`Self::start`] started.
     async fn stop(&self, job: &Assignment) {
         let _ = job;
