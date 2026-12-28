@@ -82,7 +82,8 @@ async fn a_conflict_after_the_approval_leads_to_a_new_approval() {
         let label = format!("POST {REPO}/issues/7/labels");
         let release = format!("DELETE {REPO}/issues/7/labels/carrier%2Dfixing");
         let writes = world.hub.writes().await.split_off(before);
-        assert_eq!(writes, [unapprove, label.clone(), release.clone(), label, release]);
+        let waits = format!("DELETE {REPO}/issues/7/labels/carrier%2Dwaiting");
+        assert_eq!(writes, [unapprove, waits, label.clone(), release.clone(), label, release]);
         assert_eq!(world.labels().await.last().unwrap(), APPROVED);
     }
 }

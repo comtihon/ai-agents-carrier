@@ -511,3 +511,6 @@ mod conflicts;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;
+
+#[path = "example_base_tests.rs"]
+mod broken_base;
