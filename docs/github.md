@@ -617,6 +617,38 @@ the App `workflows`. So the main App needs no **Workflows** permission. What the
 [rules](#changes-agents-may-not-push) do not allow is left to a person, as are repairs that need
 such a file when the workflow lacks these steps.
 
+#### The approval in a workflow of your own {#approval-own-workflow}
+
+A merge workflow from carrier 2.0 or later merges only what the operation
+[`approve`](#github-steps-approve) approved. In a workflow made from an earlier version of
+`fix-pull-requests`, replace the step `approve`, which adds the label with `add_labels`, by
+these three:
+
+```yaml
+- id: approve
+  type: github
+  operation: approve
+  expected_head_sha: "{ready.result.head_sha}"
+  expected_base_branch: "{github_event.base_branch}"
+  max_loops: 4
+  output_key: approval
+- id: approved
+  type: switch
+  routes:
+    - {when: "approval['result']['status'] == 'approved'", next: END}
+    - {when: "approval['result']['status'] == 'outdated'", next: sync_first}
+    - {next: tell_approval}
+- id: tell_approval
+  type: github
+  operation: comment
+  text: "carrier validated this pull request for another branch: {approval.result.reason}"
+  next: needs_human
+```
+
+`ready` is the result of the last `check_mergeable`, whose head the reviewer passed. Change the
+workflow first and the file in the repository afterwards: the old file accepts both kinds of
+approval, the new one only this.
+
 ### Stale claims
 
 A workflow that claims a pull request with a label (`carrier-fixing`), which
@@ -645,8 +677,8 @@ run stays as it is, but for [conflicts](#restart-on-conflict).
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported
 unmergeable; the base branch is in `auto_merge.base_branches` (never `main` or
-`master`, which the policy refuses to store and the action refuses to merge
-into); the author is in `auto_merge.authors`; the update type is patch or
+`master`, which the policy refuses to store, and never the repository's default
+branch, whatever its name: the action refuses to merge into these); the author is in `auto_merge.authors`; the update type is patch or
 minor; and the head commit's checks are green (at least one check run or
 commit status; every check run completed with success, neutral or skipped; no
 failing or pending commit status). It merges with the head SHA pinned, so a
@@ -763,11 +795,28 @@ It reads the pull request and its head commit's checks fresh, and waits while
 they are pending (none reported yet, or still running; a push restarts the
 wait on the new head). Red stops at once. Green merges with that head SHA
 pinned. The guards of the `auto_merge` action hold, except the update type:
-the base branch must be in `auto_merge.base_branches` (never `main` /
-`master`), the author in `auto_merge.authors`, and the pull request open, not
+the base branch must be in `auto_merge.base_branches` (never `main`,
+`master` or the default branch), the author in `auto_merge.authors`, and the pull request open, not
 a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
+
+**`operation: approve`**{#github-steps-approve} approves a pull request for the
+[merge workflow](github-setup.md#dependabot-from-zero) of its repository.
+`expected_head_sha` and `expected_base_branch` are required and say what was validated.
+If the pull request still has that head and that base branch, carrier's main App writes a
+comment that names both and then adds the label `carrier-approved`. `result.status` is
+
+| `status` | Meaning |
+|---|---|
+| `approved` | Done. Once more changes nothing. |
+| `outdated` | Somebody pushed: the new head has to be validated. |
+| `retargeted` | It has another base branch now. |
+
+with `head_sha`, `base_branch` and a `reason`. The label alone, as `add_labels` sets it,
+says nothing about a commit, so the merge workflow does not take it for an approval.
+The comment is worth something because nobody else writes as the App: carrier changes
+that line in every other text it posts, and refuses it to agents.
 
 **`operation: submit_review`**{#github-steps-review} gives a review: `verdict` is `approve`, `comment` or
 `request_changes`, `text` its body. The verdict is fixed in the workflow and is not a
@@ -844,7 +893,7 @@ Everything else is a conflict: the same lines changed, a file changed here and
 deleted there, binary files, symlinks and submodules, other lock files.
 
 It writes to branches of the pull request's own repository only, never to
-`main`, `master` or a protected branch, and never with force: when the head
+`main`, `master`, the default branch or a protected branch, and never with force: when the head
 moves meanwhile it starts again. The App needs **Contents: write**, and
 **Workflows: write** when the base branch changed files in `.github/workflows`.
 With `fallback_app: <name>` an [additional App](#additional-apps) does the merge
@@ -865,7 +914,7 @@ upstream; it is about no single pull request. The setup
   operation: sync_forks
   mode: auto                       # or only / except, with repositories: [owner/name]
   settings:
-    acme/api: {target: staging, upstream: main}   # or follow: release
+    acme/api: {target: staging, upstream: main}   # or follow: release; upstream_id
   workflow_id: github-fix-pull-requests           # works on each pull request
   check_workflow_id: github-check-fork-update     # looks at files Actions run, before a push
   fallback_app: workflows
@@ -891,9 +940,11 @@ done. Routing rules leave these pull requests alone.
 **`operation: forward_base`** ends such a run: it moves the base branch forward to the head
 of the pull request, which must be `expected_head_sha`, the validated commit, and
 contain everything the base branch has. `result.status` is `moved`, `protected` (`main`,
-`master` or a protected branch: nothing was written), `outdated` (one of the branches
+`master`, the default branch or a protected branch: nothing was written), `outdated` (one of the branches
 moved) or `refused`, with a `reason`. It works only for pull requests `sync_forks` opened, and
-takes `fallback_app` as `sync_branch` does.
+takes `fallback_app` as `sync_branch` does. Such a pull request is one that carrier's App
+opened from a branch `carrier/upstream-sync-…` of the repository; the name of the branch
+alone counts for nothing.
 
 **`merge_base_branch`** is how an agent finishes a `conflict`. GitHub's own
 tools make commits with one parent, after which the pull request still
@@ -957,8 +1008,8 @@ request's branch and prints its `head_sha`, or what to do differently.
   repository, the pull request, the head, the message and the files are fixed
   by the tool call. It keeps working when carrier restarts, and stops when the
   run ends. After a failed upload the agent calls the tool again.
-- The limits of `sync_branch` hold: no forks, no protected branches, no force.
-  When the head moved, nothing is committed.
+- The limits of `sync_branch` hold: no forks, no default or protected branches, no
+  force. When the head moved, nothing is committed.
 - At most 100 files and 20 MiB together. Files keep their mode, new ones are
   not executable, and symlinks and submodules are refused, as is everything in
   `.github/workflows`.
@@ -1174,6 +1225,49 @@ passed it on, so an agent that has to push such files itself needs that entry no
 [Changes agents may not push](#changes-agents-may-not-push) is the other way.
 In the same way an agent may only read **Actions** unless its `permissions` say
 `actions: write`: whoever writes there can start deployments.
+
+### What no agent may do {#agents-never}
+
+A token knows repositories and permissions, but no branches and no labels. So the broker
+looks at every call of an agent to a `github_app` server before it passes it on, and
+refuses these whatever the agent's level says:
+
+- writing files to `main`, `master`, the default branch or a protected branch, or without
+  naming the branch, and merging into the branch of a pull request that is one of these;
+- merging a pull request, or switching its auto-merge on;
+- adding or removing `carrier-approved`, `carrier-fixing`, `carrier-needs-human` and
+  `carrier-waiting`, also by replacing all labels or by renaming one. Other labels are fine;
+- creating branches `carrier/fix-base-…`, `carrier/upstream-sync-…` and
+  `carrier/setup-github…`, or opening pull requests from them;
+- writing what looks like an [approval](#github-steps-approve);
+- a tool carrier does not know, unless the server marks it as read-only
+  (`readOnlyHint`). GitHub's own server is known; another one may need that mark.
+
+Opening pull requests, comments, reviews, other labels and pushes to other branches work as
+before. **There is no switch for this.** To merge, use the `merge` step; to push to the
+default branch, let the agent open a pull request.
+
+An agent never sees the token behind these calls, with two exceptions:
+
+- the read-only git credentials (`git_read`), which cannot write anything;
+- a tool of `AGENT_TOOLS` with `github_app: true`. It puts an installation token into the
+  agent's environment, and nothing above is checked. Give it `permissions` with the least
+  it needs, do not use such an agent as the coder of the workflows here, and protect the
+  default branch with a ruleset. With **Issues: write** or **Pull requests: write** such an
+  agent can write as carrier's App, approvals included.
+
+A **ruleset** for the default branch is worth having in any case: then GitHub refuses, too.
+
+A coder needs no more than this, which is what the shipped workflows give it:
+
+```yaml
+mcp_access:
+  github:
+    tools: ["get_*", "list_*", "search_*", "*_read", actions_get, actions_list,
+            push_files, create_or_update_file, delete_file, upload_files, merge_base_branch]
+    permissions: {contents: write, pull_requests: read, issues: read, checks: read,
+                  statuses: read, actions: read, metadata: read}
+```
 
 A QA agent that may read code, pull requests and CI results but change
 nothing:

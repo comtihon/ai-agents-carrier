@@ -398,7 +398,7 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
       merge_method: squash
     ```
 
-    Auto-merge never merges into `main` or `master`: `base_branches` (and
+    Auto-merge never merges into `main`, `master` or the default branch: `base_branches` (and
     the rules' `branches`, a pull request's base branch) name an integration
     branch such as `staging`, where Dependabot opens its pull requests
     (`target-branch` in `dependabot.yml`).
@@ -502,7 +502,7 @@ those are [looked at first](#forks-workflow-files). Then:
 
 | Branch that is kept up to date | Who changes it |
 |---|---|
-| `main`, `master`, or protected | **never carrier.** The pull request gets the label `carrier-approved`. A person merges it, or the workflow `carrier-fork-merge.yml`, which the setup proposes |
+| `main`, `master`, the default branch, or protected | **never carrier.** The pull request gets the label `carrier-approved`. A person merges it, or the workflow `carrier-fork-merge.yml`, which the setup proposes |
 | any other | carrier moves it forward to the validated commit, never with force. If somebody pushed meanwhile, that is merged and validated first |
 
 Both sides stay parents of the merge. Nothing is rebased or squashed, so the next
@@ -517,6 +517,13 @@ request gets it and another try. After 10 runs, or when the token budget
 Close the pull request to leave an update out; the next change of upstream opens a new one.
 When new commits of upstream conflict with what the open pull request has already, a new
 one replaces it, and the old one is closed with a link.
+
+carrier only gets commits from the repository it first saw as the upstream. GitHub names
+another one when the upstream is deleted, and its commits are strangers'. Then nothing is
+taken, and the fork is reported as `needs_person`. If the new one is right, set its number,
+which the message names, as `upstream_id` under `fork_settings`. A new name of the same
+repository changes nothing. An upstream that already changed before carrier 2.0 looked at
+the fork for the first time is not noticed: check it once.
 
 carrier approves a commit, not a pull request: before it adds anything to the branch it
 takes `carrier-approved` away, and the result is validated again. When only checks fail
@@ -558,7 +565,7 @@ upstream needs a newer workflow, they propose the edit, and the usual rules deci
 | `schedule`, `time_zone` | `0 0 * * *`, `UTC` | When it starts |
 | `forks_mode` | `auto` | `auto`: every fork the App is installed on that has changes of its own; `only`: the listed ones; `except`: as `auto`, without the listed ones |
 | `forks` | none | The list. A listed fork without changes of its own is updated as well, without an agent |
-| `fork_settings` | none | By repository `target` (branch of the fork), `upstream` (branch of upstream) and `follow` (`branch`, or `release` for the latest published release). Without them both default branches count |
+| `fork_settings` | none | By repository `target` (branch of the fork), `upstream` (branch of upstream) `follow` (`branch`, or `release` for the latest published release) and `upstream_id` (only to confirm that a fork has another upstream now). Without them both default branches count |
 | `ci_workflow` | asked for when it is not clear | The workflow that has to succeed before `carrier-fork-merge.yml` merges |
 | `after_merge_workflow` | none | The workflow `carrier-fork-merge.yml` starts after a merge. [Needed when a push to the branch builds or deploys](#after-a-merge) |
 
@@ -687,13 +694,16 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
 - `.github/workflows/dependabot-merge.yml`: copy
   [`dependabot-merge.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/repository/dependabot-merge.yml)
   and set `CARRIER_BOT` (`<slug of the main App>[bot]`), `CI_WORKFLOW` and `BASE`.
-  Carrier itself never merges into `main` or `master`. This merges what carrier's
-  App labelled `carrier-approved`, when CI of exactly that head succeeded.
+  Carrier itself never merges into `main`, `master` or the default branch. This merges
+  what carrier's App approved: it added the label `carrier-approved` last, and
+  [its comment](github.md#github-steps-approve), which nobody edited, names exactly this head
+  and this base branch. CI of that head, for this branch of this repository, has to be green.
   With `BASE_FIXES: "carrier/fix-base-"` it also merges the pull requests in which
   carrier [repairs `BASE`](github.md#broken-base), as strictly. It is empty by
   default: a person merges those. The wizard writes it with the option
-  `merge_base_fixes: "yes"`; the default is `"no"`. A file that is there is never
-  written again: the wizard says which line to change. Without `BASE_FIXES` no pull request from such a
+  `merge_base_fixes: "yes"`; the default is `"no"`. A file that is there is not
+  written again: the wizard says which line to change. The exception is one
+  [from before 2.0](#merge-workflow-2). Without `BASE_FIXES` no pull request from such a
   branch is merged, whatever `AUTHOR` and `HEADS` say.
   **A merge by this workflow starts no other workflow**{#after-a-merge}, also none that runs
   on a push to the branch: GitHub does that for everything done with `GITHUB_TOKEN`. If one
@@ -709,6 +719,24 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
 - CI must run on `pull_request` and needs no secrets for Dependabot's pull
   requests, which get none.
 - A **ruleset** for `main` that requires a pull request and the CI checks.
+
+#### A merge workflow from before 2.0 {#merge-workflow-2}
+
+The earlier `dependabot-merge.yml` and `carrier-fork-merge.yml` compare the time of the label
+with the time of the commit, which whoever commits can choose, and do not look at the base
+branch. They **go on working** with carrier 2.0, as unsafe as before. To replace them:
+
+1. Update the workflow `fix-pull-requests`: applying the setup does it, if nobody changed it.
+   In a [workflow of your own](github.md#approval-own-workflow) change the step `approve`.
+2. Open the setup. It says that the file is of an earlier version and proposes the new one as
+   a pull request, with the settings of the old one (`CI_WORKFLOW`, `BASE`, `AFTER_MERGE`).
+   `BASE_FIXES` follows the option `merge_base_fixes`: choose `yes` again if you had it.
+   Anything else you changed in it you have to bring over. By hand: copy the file again.
+3. Pull requests carrier approved before step 1 have no comment that names the commit. The new
+   file leaves them open, with a warning in *Actions* that says so. Merge them by hand, or
+   remove `carrier-approved` and comment `@dependabot recreate`: carrier validates them again.
+
+A merge workflow you wrote yourself is not recognised and not touched.
 
 ### 6. Check that it works
 

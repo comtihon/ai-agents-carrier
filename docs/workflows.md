@@ -370,8 +370,8 @@ steps:
     operation: remove_labels
     labels: [carrier-fixing]
     when: approved
-  - id: approve
-    type: github
+  - id: approve                        # only a label: the shipped merge workflow asks for
+    type: github                       # `operation: approve`, which names the commit
     operation: add_labels
     labels: [carrier-approved]
     when: approved
