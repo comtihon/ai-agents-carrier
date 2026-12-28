@@ -28,6 +28,25 @@ impl AgentLimit {
     }
 }
 
+/// Whether the account an agent works with is signed in on the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignedIn {
+    Yes,
+    No,
+    /// Not reported, or the machine cannot tell.
+    #[default]
+    Unknown,
+}
+
+/// What a machine last said about the login of one of its agents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentAuth {
+    pub signed_in: SignedIn,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
 /// A release of acp-web-proxy, pinned to the commit its tag names.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProxyRef {
@@ -152,6 +171,9 @@ pub struct Runner {
     /// Usage limits by agent.
     #[serde(default)]
     pub limits: BTreeMap<String, AgentLimit>,
+    /// Logins by agent; empty for a proxy that does not report them.
+    #[serde(default)]
+    pub agent_auth: BTreeMap<String, AgentAuth>,
     /// Most runs of an agent at once; more queue.
     #[serde(default)]
     pub agent_concurrency: BTreeMap<String, u32>,
@@ -165,6 +187,17 @@ impl Runner {
     /// The usage limit `agent` is in now.
     pub fn active_limit(&self, agent: &str, now: DateTime<Utc>) -> Option<&AgentLimit> {
         self.limits.get(agent).filter(|l| l.until.is_none_or(|until| until > now))
+    }
+
+    /// What is known about the login of every agent the machine offers.
+    pub fn logins(&self) -> BTreeMap<&str, AgentAuth> {
+        let known = |name: &String| self.agent_auth.get(name).cloned().unwrap_or_default();
+        self.agents.iter().map(|name| (name.as_str(), known(name))).collect()
+    }
+
+    /// Whether `agent` is known to be signed out.
+    pub fn is_signed_out(&self, agent: &str) -> bool {
+        self.agent_auth.get(agent).is_some_and(|auth| auth.signed_in == SignedIn::No)
     }
 
     /// Name to show.

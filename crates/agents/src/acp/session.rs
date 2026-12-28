@@ -27,6 +27,7 @@ use crate::runtimes::{Assignment, Desk};
 use crate::setup::Issued;
 
 mod gate;
+mod login;
 mod open;
 mod pictures;
 
@@ -139,7 +140,13 @@ impl<'a> Session<'a> {
     }
 
     fn failed(&self, error: AcpError) -> Error {
-        let message = format!("[step '{}'] agent '{}': {error}", self.job.task.step_id, self.job.task.agent.id);
+        let (step, id) = (&self.job.task.step_id, &self.job.task.agent.id);
+        if let (Some(machine), true) = (&self.machine, login::is_refused(&error)) {
+            let agent = self.site.acp_agent().unwrap_or(id);
+            let what = login::signed_out(agent, machine.title());
+            return Error::Unauthorized(format!("[step '{step}'] agent '{id}': {what}"));
+        }
+        let message = format!("[step '{step}'] agent '{id}': {error}");
         match error {
             AcpError::Method { .. } => Error::Upstream(message),
             AcpError::Lost(_) | AcpError::Timeout { .. } => Error::Unavailable(message),

@@ -977,7 +977,7 @@
   {
    "name": "get_runtime_pool",
    "permission": "read",
-   "description": "One runtime pool: members, online status, quota limits and the runs holding each member.",
+   "description": "One runtime pool: members, online status, whether their agent is signed in (signed_in yes|no|unknown), quota limits and the runs holding each member.",
    "inputSchema": {
     "properties": {
      "pool_id": {
@@ -3048,7 +3048,7 @@
   {
    "name": "list_runner_versions",
    "permission": "read",
-   "description": "acp-web-proxy versions of the connected machines (runners).\n\n        Returns JSON: the default release, the release watcher (auto_update:\n        enabled, last_check with its result: applied, current, soaking,\n        skipped, no_release or error), and per runner its auto_update flag,\n        its version and\n        commit, its target release (its own or the default), whether it is up\n        to date, what the machine allows (updates.mode carrier|off, source,\n        supervised) and the state of the last update (requested, accepted,\n        waiting, installing, restarting, done, failed, refused, unsupported).\n        ",
+   "description": "acp-web-proxy versions of the connected machines (runners).\n\n        Returns JSON: the default release, the release watcher (auto_update:\n        enabled, last_check with its result: applied, current, soaking,\n        skipped, no_release or error), and per runner its auto_update flag,\n        its version and\n        commit, its target release (its own or the default), whether it is up\n        to date, what the machine allows (updates.mode carrier|off, source,\n        supervised) and the state of the last update (requested, accepted,\n        waiting, installing, restarting, done, failed, refused, unsupported).\n        Also per runner online and agent_auth: for each agent whether it is\n        signed in on the machine (signed_in yes|no|unknown, checked_at).\n        ",
    "inputSchema": {
     "properties": {},
     "title": "list_runner_versionsArguments",
