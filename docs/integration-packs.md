@@ -93,9 +93,11 @@ An **option** has a `key`, `name`, `description` and `type`: `text`, `schedule`,
 `choice` (with `choices`), `targets` (a list) or `target_settings` (by target, an object with
 `fields`). With `sets: {workflow, step, field}` it is that field of the shipped workflow: the
 default is what the pack has, the value what the installed workflow has, and applying the
-setup writes it there. Without `sets` it is only an answer for the prerequisites. The API
+setup writes it there. Without `sets` it is only an answer for the prerequisites. The
+default of a `choice` is then its first one, and carrier remembers the answer a setup was
+applied with last, for the whole integration; an empty text takes it back. The API
 returns `options: [{key, name, description, type, choices, fields, default, value}]`; `value`
-is `null` when nothing is stored, or when somebody removed the step. Send only the options that
+is `null` when there is nothing to show, or when somebody removed the step. Send only the options that
 shall change. A workflow with a changed option counts as `modified`, and *recreate* resets it
 to the defaults.
 

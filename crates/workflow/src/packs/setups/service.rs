@@ -20,6 +20,12 @@ use crate::packs::{
 
 /// Key-value namespace of "do not suggest the setups of this integration".
 const SKIPPED: &str = "integration_setups_skipped";
+/// Key-value namespace of answers no workflow stores.
+const ANSWERS: &str = "integration_setups_answers";
+
+fn answer_key(integration: &str, option: &str) -> String {
+    format!("{integration}:{option}")
+}
 
 fn owner(caller: &Caller) -> Option<&str> {
     caller.subject().map(|subject| subject.id.as_str())
@@ -144,7 +150,8 @@ impl IntegrationWorkflows {
         let options = self.options(pack, offer).await?;
         let chosen = given_options(offer, &selection.scope.options, &options, &known)?;
         let scope = Scope { targets, options: in_effect(&options, &chosen) };
-        let chosen = placed(offer, &chosen);
+        let answered = chosen;
+        let chosen = placed(offer, &answered);
         let needs = unique(parts.iter().flat_map(|s| &s.needs));
         let blocking = |need: &Need| need.required && need.status != NeedStatus::Done;
         let workflows = workflows_of(pack, &parts);
@@ -172,6 +179,7 @@ impl IntegrationWorkflows {
         for workflow in workflows {
             applied.workflows.push(self.install((pack, offer), workflow, &chosen, caller).await?);
         }
+        self.remember(name, &parts, &answered).await?;
         // Last: they start the workflows.
         if !rules.is_empty() {
             applied.rules = offer.support.install_rules(&rules, &scope.targets, actor(caller)).await?;
@@ -284,10 +292,28 @@ impl IntegrationWorkflows {
                 if let Some(Some(workflow)) = stored.get(&place.workflow) {
                     value = place.read(&workflow.steps).unwrap_or_default();
                 }
+            } else if let Some(answer) =
+                self.deps.values.get(ANSWERS, &answer_key(&pack.integration, &option.key)).await?
+            {
+                // An earlier version may have had other choices.
+                value = option.checked(&answer, &[]).unwrap_or(value);
             }
             options.push(OptionView { option: option.clone(), default, value });
         }
         Ok(options)
+    }
+
+    /// Remember what `given` answers for `parts` and no workflow stores.
+    async fn remember(&self, integration: &str, parts: &[&Setup], given: &Object) -> Result<()> {
+        for option in parts.iter().flat_map(|setup| &setup.options).filter(|option| option.sets.is_none()) {
+            let key = answer_key(integration, &option.key);
+            match given.get(&option.key) {
+                None => {}
+                Some(answer) if *answer == "" => drop(self.deps.values.delete(ANSWERS, &key).await?),
+                Some(answer) => self.deps.values.set(ANSWERS, &key, answer.clone(), None).await?,
+            }
+        }
+        Ok(())
     }
 
     /// Every agent, and those of the pack as they would be installed.
@@ -332,7 +358,7 @@ fn given_options(offer: &Offer, asked: &Object, options: &[OptionView], targets:
         }
         if view.option.sets.is_some() && view.value.is_null() {
             let why = "its step was removed from the workflow; change the workflow itself, or reset it";
-            return Err(Error::Conflict(format!("option '{key}': {why}")));
+            return Err(Error::Conflict(format!("\"{}\": {why}", view.option.name)));
         }
         given.insert(key.clone(), view.option.checked(value, targets)?);
     }

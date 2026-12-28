@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{AgentDefinition, Caller, Permission, WorkflowDefinition};
-use carrier_core::ports::Repository;
+use carrier_core::ports::{KeyValueStore, Repository};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_workflow::packs::setups::{
     Applied, Need, NeedStatus, Offer, Proposal, Scope, Selection, SetupSupport, Setups, SetupsView,
@@ -85,6 +85,7 @@ const SETUPS: &str = "
       fields: [{key: branch, name: Branch}, {key: follow, name: Follow, choices: [{value: tip, name: Tip}]}]
       sets: {workflow: nightly, step: sweep, field: settings}
     - {key: build, name: Build, type: text}
+    - {key: merge, name: Merge, type: choice, choices: [{value: 'no', name: 'No'}, {value: 'yes', name: 'Yes'}]}
 ";
 
 /// An integration whose door is open or not.
@@ -357,6 +358,7 @@ fn a_manifest_that_names_what_is_not_there_is_refused() {
         "[{key: a, name: A, typo: 1}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: nope, step: a, field: b}}]}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: watch, step: a, field: b}}]}]",
+        "[{key: a, name: A, options: [{key: x, name: X, type: choice}]}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: text}]},
           {key: b, name: B, options: [{key: x, name: Y, type: text}]}]",
     ] {
@@ -393,7 +395,9 @@ async fn a_scheduled_workflow_needs_no_targets_and_is_installed_as_chosen() {
     // The prerequisites are asked with everything that is in effect.
     let asked = hub.support.options.lock().unwrap().clone();
     assert_eq!((&asked["mode"], &asked["build"]), (&json!("auto"), &json!("b.yml")));
-    assert_eq!(hub.option("build").await, json!([null, null]));
+    assert_eq!(hub.option("build").await, json!([null, "b.yml"]));
+    // A choice nothing stores is the first one until somebody says otherwise.
+    assert_eq!((hub.option("merge").await, &asked["merge"]), (json!(["no", "no"]), &json!("no")));
 }
 
 #[tokio::test]
@@ -422,8 +426,38 @@ async fn only_options_that_were_changed_are_written_into_an_installed_workflow()
     edited.steps.remove(0);
     workflows.put(&edited).await.unwrap();
     assert_eq!(hub.option("zone").await, json!(["UTC", null]));
-    assert!(matches!(hub.nightly(json!({"zone": "UTC"})).await, Err(Error::Conflict(why)) if why.contains("zone")));
+    assert!(matches!(hub.nightly(json!({"zone": "UTC"})).await, Err(Error::Conflict(why)) if why.contains("\"Zone\"")));
     assert_eq!(outcome(hub.nightly(json!({"zone": null})).await.unwrap()), "kept");
+}
+
+/// Else applying a setup again would do without what was chosen.
+#[tokio::test]
+async fn answers_no_workflow_stores_are_remembered() {
+    let hub = fixture(true, true);
+    let asked = || {
+        let options = hub.support.options.lock().unwrap();
+        (options.get("build").cloned(), options["merge"].clone())
+    };
+    // Looking is not choosing.
+    let scope: Scope = serde_json::from_value(json!({"options": {"merge": "yes", "build": "b.yml"}})).unwrap();
+    hub.service.setups(&admin(), "hub", &scope).await.unwrap();
+    assert_eq!(asked(), (Some(json!("b.yml")), json!("yes")));
+    assert_eq!((hub.option("merge").await, hub.option("build").await), (json!(["no", "no"]), json!([null, null])));
+
+    hub.nightly(json!({"merge": "yes", "build": "b.yml"})).await.unwrap();
+    assert_eq!((hub.option("merge").await, hub.option("build").await), (json!(["no", "yes"]), json!([null, "b.yml"])));
+    let again = hub.nightly(json!({})).await.unwrap();
+    assert_eq!((asked(), json!(again.workflows[0].outcome)), ((Some(json!("b.yml")), json!("yes")), json!("kept")));
+
+    // Only an answer changes it; an empty one takes it back.
+    hub.nightly(json!({"merge": "no", "build": ""})).await.unwrap();
+    hub.nightly(json!({})).await.unwrap();
+    assert_eq!(asked(), (None, json!("no")));
+    assert_eq!((hub.option("merge").await, hub.option("build").await), (json!(["no", "no"]), json!([null, null])));
+
+    // An answer a later version does not offer any more does not count.
+    hub.world.store.key_values().set("integration_setups_answers", "hub:merge", json!("maybe"), None).await.unwrap();
+    assert_eq!(hub.option("merge").await, json!(["no", "no"]));
 }
 
 #[tokio::test]
@@ -432,13 +466,15 @@ async fn an_option_that_makes_no_sense_installs_nothing() {
     for (bad, why) in [
         (json!({"typo": 1}), "unknown option 'typo'"),
         (json!({"schedule": "daily"}), "5 fields"),
+        (json!({"merge": "maybe"}), "\"Merge\": use no, yes"),
+        (json!({"merge": true}), "a text"),
         (json!({"schedule": 5}), "a text"),
         (json!({"zone": "Berlin"}), "Europe/Berlin"),
         (json!({"mode": "some"}), "use auto, only"),
         (json!({"places": ["evil/api"]}), "no access to 'evil/api'"),
         (json!({"places": "acme/api"}), "a list"),
         (json!({"settings": {"acme/api": {"typo": "x"}}}), "unknown setting 'typo'"),
-        (json!({"settings": {"acme/api": {"follow": "x"}}}), "one of tip"),
+        (json!({"settings": {"acme/api": {"follow": "x"}}}), "\"Follow\" is one of tip"),
         (json!({"settings": {"evil/api": {"branch": "x"}}}), "no access"),
     ] {
         let refused = hub.nightly(bad.clone()).await;

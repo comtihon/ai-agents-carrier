@@ -2,7 +2,8 @@
 //!
 //! An option that says what it `sets` is a field of a step of a shipped
 //! workflow. The workflow is the only place where it is stored, so the wizard
-//! and the editor of workflows cannot disagree.
+//! and the editor of workflows cannot disagree. Any other answer is remembered,
+//! or applying a setup again would do without it.
 
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::Step;
@@ -68,13 +69,15 @@ pub struct SetupOption {
     pub description: String,
     #[serde(rename = "type")]
     pub kind: OptionKind,
-    /// For [`OptionKind::Choice`].
+    /// For [`OptionKind::Choice`]. The first one is the default of an option
+    /// that sets nothing.
     #[serde(default)]
     pub choices: Vec<Choice>,
     /// For [`OptionKind::TargetSettings`].
     #[serde(default)]
     pub fields: Vec<SettingField>,
-    /// Without one the answer is only for the prerequisites and is not stored.
+    /// Without one the answer is only for the prerequisites. The one a setup was
+    /// applied with last is remembered.
     #[serde(default, skip_serializing)]
     pub sets: Option<Place>,
 }
@@ -106,7 +109,7 @@ fn listed(choices: &[Choice]) -> String {
 
 impl SetupOption {
     fn refuse(&self, why: impl std::fmt::Display) -> Error {
-        Error::Invalid(format!("option '{}': {why}", self.key))
+        Error::Invalid(format!("\"{}\": {why}", self.name))
     }
 
     /// `value` as it is stored, with targets in the spelling of `targets`.
@@ -162,27 +165,32 @@ impl SetupOption {
             let text = match value {
                 Value::Null => continue,
                 Value::String(text) => text.trim(),
-                _ => return Err(refuse(format!("'{key}' is a text"))),
+                _ => return Err(refuse(format!("\"{}\" is a text", field.name))),
             };
             if text.is_empty() {
                 continue;
             }
             if !field.choices.is_empty() && !is_choice(&field.choices, text) {
-                return Err(refuse(format!("'{key}' is one of {}", listed(&field.choices))));
+                return Err(refuse(format!("\"{}\" is one of {}", field.name, listed(&field.choices))));
             }
             found.insert(key.clone(), text.into());
         }
         Ok(found)
     }
 
-    /// What the pack has; `None` for an option that is not stored.
+    /// What the pack has; for an option that sets nothing its first choice.
     pub(super) fn default_in(&self, pack: &Pack) -> Option<Value> {
-        let place = self.sets.as_ref()?;
+        let Some(place) = &self.sets else {
+            return self.choices.first().map(|choice| choice.value.as_str().into());
+        };
         place.read(&pack.workflow(&place.workflow)?.definition.steps)
     }
 
     /// Refuses an option that sets nothing, or has a default it would refuse.
     pub(super) fn check(&self, pack: &Pack) -> Result<()> {
+        if self.kind == OptionKind::Choice && self.choices.is_empty() {
+            return Err(self.refuse("it has no choices"));
+        }
         if self.sets.is_none() {
             return Ok(());
         }
@@ -199,7 +207,7 @@ pub struct OptionView {
     pub option: SetupOption,
     /// What the setup installs unless something else is chosen.
     pub default: Value,
-    /// What the installed workflow has, else the default. `null`: nothing is
-    /// stored, or somebody removed the step.
+    /// What the installed workflow has or was answered last, else the default.
+    /// `null`: there is none of them, or somebody removed the step.
     pub value: Value,
 }
