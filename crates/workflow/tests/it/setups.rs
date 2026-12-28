@@ -356,6 +356,8 @@ fn a_manifest_that_names_what_is_not_there_is_refused() {
         "[{key: a, name: A, includes: [b]}, {key: b, name: B}]",
         "[{key: a, name: A}, {key: a, name: A}]",
         "[{key: a, name: A, typo: 1}]",
+        "[{key: a, name: A, workflows: [watch], at_least: {watch: 2}}]",
+        "[{key: a, name: A, workflows: [watch]}, {key: b, name: B, at_least: {watch: 1}}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: nope, step: a, field: b}}]}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: text, sets: {workflow: watch, step: a, field: b}}]}]",
         "[{key: a, name: A, options: [{key: x, name: X, type: choice}]}]",
@@ -364,6 +366,8 @@ fn a_manifest_that_names_what_is_not_there_is_refused() {
     ] {
         assert!(Setups::parse(bad, &pack).is_err(), "{bad}");
     }
+    let included = "[{key: a, name: A, workflows: [watch]}, {key: b, name: B, includes: [a], at_least: {watch: 1}}]";
+    Setups::parse(included, &pack).unwrap();
 }
 
 impl Fixture {

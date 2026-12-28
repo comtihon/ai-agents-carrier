@@ -80,7 +80,7 @@ need, the rules that start them, and the prerequisites. The files are part of th
 binary, and nothing is installed before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
-(other setups it brings along), `workflows`, `at_least` (versions of them it cannot do
+(other setups it brings along), `workflows`, `at_least` (versions of them, or of included ones, it cannot do
 without), `agents` (the shipped ones its workflows
 name for [roles](agents.md#roles) nobody else has), `needs`,
 `rules`, each with an `origin` that never changes, and `options`. carrier's core knows nothing about what is in there. What

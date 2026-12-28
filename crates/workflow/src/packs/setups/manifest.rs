@@ -23,8 +23,8 @@ pub struct Setup {
     /// `default_key` of workflows of the pack.
     #[serde(default)]
     pub workflows: Vec<String>,
-    /// The versions of them it needs at least, where an earlier one that is
-    /// installed would end its work wrongly.
+    /// The versions it needs at least of them, and of those that included
+    /// setups bring, where an earlier one would end its work wrongly.
     #[serde(default)]
     pub at_least: BTreeMap<String, u32>,
     /// Agents of the pack its workflows name for places nobody else takes.
@@ -62,8 +62,12 @@ impl Setups {
             if let Some(key) = setup.workflows.iter().find(|key| pack.workflow(key).is_none()) {
                 return unknown("workflow", key);
             }
+            let brings = |key: &String| {
+                let included = setups[..at].iter().filter(|s| setup.includes.contains(&s.key));
+                included.chain([setup]).any(|s| s.workflows.contains(key))
+            };
             for (key, least) in &setup.at_least {
-                let version = pack.workflow(key).filter(|_| setup.workflows.contains(key));
+                let version = pack.workflow(key).filter(|_| brings(key));
                 let version = version.and_then(|workflow| workflow.pack_version.parse::<u32>().ok());
                 if version.is_none_or(|version| version < *least) {
                     return unknown("workflow with that version", key);
