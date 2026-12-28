@@ -70,7 +70,7 @@
 # number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "4"
+pack_version: "2"
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -93,10 +93,10 @@ steps:
   - id: synced
     type: switch
     routes:
-      - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
       # A repair of the base branch without a change yet: it can only be red.
       - when: "github_event.get('base_fix') and sync['result']['head_sha'] == github_event['base_fix']['start']"
         next: repair
+      - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
       # Up to date, or carrier may not write to the branch, which matters only
       # if the pull request cannot be merged as it is.
       - {next: before}
@@ -395,8 +395,8 @@ steps:
     type: switch
     routes:
       - {when: "github_event.get('upstream')", next: forward}
-      - {when: "github_event['pr_author'] == 'dependabot[bot]'", next: approve}
       - {when: "github_event.get('base_fix')", next: approve}
+      - {when: "github_event['pr_author'] == 'dependabot[bot]'", next: approve}
       - {next: END}
   # The fork gets exactly the commit that was validated, as it is.
   - id: forward

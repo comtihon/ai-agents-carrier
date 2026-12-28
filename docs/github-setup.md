@@ -522,7 +522,7 @@ carrier only gets commits from the repository it first saw as the upstream. GitH
 another one when the upstream is deleted, and its commits are strangers'. Then nothing is
 taken, and the fork is reported as `needs_person`. If the new one is right, set its number,
 which the message names, as `upstream_id` under `fork_settings`. A new name of the same
-repository changes nothing. An upstream that already changed before carrier 2.0 looked at
+repository changes nothing. An upstream that already changed before carrier looked at
 the fork for the first time is not noticed: check it once.
 
 carrier approves a commit, not a pull request: before it adds anything to the branch it
@@ -656,8 +656,8 @@ Import
 ([how](examples.md#installing-an-example)). It works in the repository of the
 pull request that started it.
 
-A workflow you made from an earlier version does not repair a broken base branch yet:
-[what to add](github.md#broken-base-own-workflow).
+A workflow you made from version 1, the one before carrier 2.0, needs changes:
+[what to change](github.md#own-workflow-2).
 
 ### 4. The rule that starts it
 
@@ -722,16 +722,14 @@ gives an approved pull request a conflict, `restart_on_conflict` starts it again
 
 #### A merge workflow from before 2.0 {#merge-workflow-2}
 
-The earlier `dependabot-merge.yml` and `carrier-fork-merge.yml` compare the time of the label
-with the time of the commit, which whoever commits can choose, and do not look at the base
-branch. They **go on working** with carrier 2.0, as unsafe as before. To replace them:
+The earlier `dependabot-merge.yml` compares the time of the label with the time of the
+commit, which whoever commits can choose, and does not look at the base branch. It **goes on
+working** with carrier 2.0, as unsafe as before. To replace it:
 
 1. Update the workflow `fix-pull-requests`: applying the setup does it, if nobody changed it.
-   In a [workflow of your own](github.md#approval-own-workflow) change the step `approve`.
+   In a [workflow of your own](github.md#own-workflow-2) change the step `approve`.
 2. Open the setup. It says that the file is of an earlier version and proposes the new one as
-   a pull request, with the settings of the old one (`CI_WORKFLOW`, `BASE`, `AFTER_MERGE`).
-   `BASE_FIXES` follows the option `merge_base_fixes`: choose `yes` again if you had it.
-   Anything else you changed in it you have to bring over. By hand: copy the file again.
+   a pull request, with the settings of the old one (`CI_WORKFLOW`, `BASE`). Anything else you changed in it you have to bring over. By hand: copy the file again.
 3. Pull requests carrier approved before step 1 have no comment that names the commit. The new
    file leaves them open, with a warning in *Actions* that says so. Merge them by hand, or
    remove `carrier-approved` and comment `@dependabot recreate`: carrier validates them again.
@@ -753,8 +751,8 @@ A merge workflow you wrote yourself is not recognised and not touched.
    instead, it has the reason and the edits.
 
 Pull requests with `carrier-waiting` wait for a repair of the base branch and go on
-by themselves. A `fix-pull-requests` you imported earlier does not do that: import it
-again. It needs nothing new in the repository.
+by themselves. A `fix-pull-requests` you imported before carrier 2.0 does not do that: import
+it again.
 
 Pull requests with `carrier-needs-human` wait for you: the comment says for what.
 Remove the label after you solved it; the next finished check starts carrier

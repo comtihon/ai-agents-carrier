@@ -560,6 +560,26 @@ A check that was red on the base branch and turns green when it runs again fails
 by chance. Then the failed jobs of the pull request run again, once per head
 commit, and no agent starts for it.
 
+#### A workflow of your own, made from version 1 {#own-workflow-2}
+
+Version 1 of `fix-pull-requests` came with carriers before 2.0.0. If you changed it or made
+your own workflow from it, bring it to version 2 in this order:
+
+1. Update carrier. The workflow goes on as before.
+2. [The approval](#approval-own-workflow): the step `approve` becomes three steps.
+3. [The repair of the base branch](#broken-base-own-workflow): new steps after `triage`, other
+   routes, three texts.
+4. In the step `repair`, give the coder's entry in `agent_pool` the
+   [`mcp_access`](#agents-never) of a coder, and keep `github_fallback_app: workflows` if you
+   have a second App. In `validate` and `repair`, set
+   `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
+   request need a person.
+5. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
+
+Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
+together. The result works like version 2, except for [updates of forks](github-setup.md#forks):
+these need the shipped workflow.
+
 #### The repair in a workflow of your own {#broken-base-own-workflow}
 
 `check_base` and `fix_base` work in every workflow that a routing rule starts for a pull
@@ -569,9 +589,9 @@ pull request that waited. The routing rule stays as it is; it needs no entry for
 pull requests. A workflow with `fix_base` that never looks at `github_event.base_fix` cannot be
 saved: its agents would take the repair for any other pull request.
 
-This is for a workflow made from an earlier version of `fix-pull-requests`; other names of
-steps need the same routes. It is the same for all earlier versions, and what is said about
-`upstream` ([updates of forks](github-setup.md#forks)) does no harm in one that knows no forks.
+This is for a workflow made from version 1 of `fix-pull-requests`; other names of steps need
+the same routes. What is said about `upstream` ([updates of forks](github-setup.md#forks)) does
+no harm in one that knows no forks.
 **Add these steps** after `triage`:
 
 ```yaml
@@ -618,11 +638,10 @@ steps need the same routes. It is the same for all earlier versions, and what is
 - {id: waiting, type: github, operation: add_labels, labels: [carrier-waiting], next: END}
 ```
 
-**Add these routes** to steps that are there. In `triage`, `repair` and `decide` they take the
-place of the route about `only_base_failures` or `blocked_by_repository`. A workflow made from
-version 2 has two about `only_base_failures` in `triage` and in `decide`: the one with `upstream`
-stays, before the new ones, and the other one is replaced. In `synced` and `hand_over` they come
-first:
+**Change the routes** of steps that are there. In `triage` these take the place of the two
+routes about `only_base_failures` and about `red`, in `repair` of the one about
+`blocked_by_repository`. In `synced` and `hand_over` they come first. In `decide` only delete the
+route about `only_base_failures`:
 
 ```yaml
 synced:
@@ -636,8 +655,6 @@ repair:
   - when: "work.get('blocked_by_repository') and (github_event.get('base_fix') or github_event.get('upstream'))"
     next: tell_repository
   - {when: "work.get('blocked_by_repository')", next: fix_base}
-decide:
-  - {when: "ready['result']['checks']['only_base_failures']", next: sync_first}
 hand_over:
   - {when: "github_event.get('base_fix')", next: approve}
 ```
@@ -666,7 +683,7 @@ continues those pull requests.
 #### The approval in a workflow of your own {#approval-own-workflow}
 
 A merge workflow from carrier 2.0 or later merges only what the operation
-[`approve`](#github-steps-approve) approved. In a workflow made from an earlier version of
+[`approve`](#github-steps-approve) approved. In a workflow made from version 1 of
 `fix-pull-requests`, replace the step `approve`, which adds the label with `add_labels`, by
 these three:
 

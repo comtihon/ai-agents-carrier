@@ -244,8 +244,6 @@ jobs:
           CARRIER_BOT: "carrier-test[bot]"
           CI_WORKFLOW: "test.yml"
           BASE: "develop"
-          BASE_FIXES: "carrier/fix-base-"
-          AFTER_MERGE: "deploy.yml"
         run: |
           waits_for() { committed_at=1; }
 "#
@@ -269,17 +267,13 @@ async fn a_merge_workflow_that_asks_for_no_commit_is_replaced_with_its_settings(
         ("CI_WORKFLOW", "test.yml"),
         ("BASE", "develop"),
         ("BASE_FIXES", ""),
-        ("AFTER_MERGE", "deploy.yml"),
+        ("AFTER_MERGE", ""),
     ] {
         assert_eq!(env[name], value, "{name}");
     }
-    // Repairs are an option with a default, so carrier says that this changes.
-    assert!(need.detail.contains("no longer merges repairs"), "{}", need.detail);
     // What somebody chooses now wins.
-    let chosen = world.need("autobump", "merge_workflow", fixes("yes")).await;
-    let env = env_of(&chosen);
+    let env = env_of(&world.need("autobump", "merge_workflow", fixes("yes")).await);
     assert_eq!((&env["CI_WORKFLOW"], &env["BASE_FIXES"]), (&json!("ci.yml"), &json!("carrier/fix-base-")));
-    assert!(!chosen.detail.contains("no longer"), "{}", chosen.detail);
 
     // The new one is fine, and so is one somebody wrote themselves.
     let new = need.files[0].content.clone();

@@ -90,24 +90,41 @@ struct Flow {
 
 /// Like a real one that was made from the first version.
 const OWN: &str = "dependabot-fix";
-const EARLIER: [&str; 3] = [
+const EARLIER: [&str; 2] = [
     include_str!("../../packs/github/earlier/fix-pull-requests-1.yaml"),
     include_str!("../../packs/github/earlier/fix-pull-requests-1b.yaml"),
-    include_str!("../../packs/github/earlier/fix-pull-requests-2.yaml"),
 ];
 
-/// The shipped workflow, and those people made from each earlier one.
-fn all_workflows() -> impl Iterator<Item = &'static str> {
+/// The shipped workflow, and those people made from each text of version 1.
+pub(super) fn all_workflows() -> impl Iterator<Item = &'static str> {
     std::iter::once(EXAMPLE).chain(EARLIER.into_iter().map(own))
 }
 
-/// What docs/github.md says to add to a workflow of somebody's own: steps, and
-/// routes of steps that are there.
-fn recipe() -> (Vec<Value>, Value) {
+/// The first blocks of YAML in docs/github.md after `anchor`.
+fn documented<const N: usize>(anchor: &str) -> [Value; N] {
     let docs = include_str!("../../../../docs/github.md").replace('\r', "");
-    let recipe = docs.split_once("{#broken-base-own-workflow}").unwrap().1;
-    let blocks: Vec<&str> = recipe.split("```yaml\n").skip(1).map(|part| part.split_once("```").unwrap().0).collect();
-    (serde_norway::from_str(blocks[0]).unwrap(), serde_norway::from_str(blocks[1]).unwrap())
+    let section = docs.split_once(anchor).unwrap().1;
+    let mut blocks = section.split("```yaml\n").skip(1).map(|part| part.split_once("```").unwrap().0);
+    std::array::from_fn(|_| serde_norway::from_str(blocks.next().unwrap()).unwrap())
+}
+
+/// What docs/github.md says about the repair of the base branch: steps to add,
+/// and routes of steps that are there.
+fn recipe() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#broken-base-own-workflow}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
+/// The steps that take the place of `approve`.
+fn approval() -> Vec<Value> {
+    let [steps] = documented("{#approval-own-workflow}");
+    steps.as_array().unwrap().clone()
+}
+
+/// What a coder may do.
+fn coder_access() -> Value {
+    let [access] = documented("A coder needs no more than this");
+    access["mcp_access"].clone()
 }
 
 /// A workflow somebody made from the `earlier` version of the shipped one, with
@@ -115,17 +132,14 @@ fn recipe() -> (Vec<Value>, Value) {
 fn own(earlier: &str) -> &'static str {
     let (added, routes) = recipe();
     let earlier = earlier.replace('\r', "");
-    let brief = "      {github_event.brief}\n";
-    let mut texts = vec![
+    let texts = [
         ("labels: [carrier-approved]}", "labels: [carrier-approved, carrier-waiting]}"),
         (
             "also fails on the base branch.",
             "also fails on the base branch, unless the request says that this pull request repairs it.",
         ),
+        ("      Titles, changelogs", "      {github_event.brief}\n      Titles, changelogs"),
     ];
-    if !earlier.contains(brief) {
-        texts.push(("      Titles, changelogs", "      {github_event.brief}\n      Titles, changelogs"));
-    }
     let text = texts.iter().fold(earlier, |text, (from, to)| {
         assert!(text.contains(from), "{from}");
         text.replacen(from, to, 1)
@@ -133,50 +147,68 @@ fn own(earlier: &str) -> &'static str {
     let mut workflow: Value = serde_norway::from_str(&text).unwrap();
     workflow["id"] = json!(OWN);
     let steps = workflow["steps"].as_array_mut().unwrap();
-    for (id, new) in routes.as_object().unwrap() {
-        let step = steps.iter_mut().find(|step| step["id"] == id.as_str()).unwrap();
+    // How many routes of version 1 go, wherever the new ones come.
+    for (id, replaced) in [("synced", 0), ("triage", 2), ("repair", 1), ("decide", 1), ("hand_over", 0)] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
         let old = step["routes"].as_array_mut().unwrap();
-        let is_replaced = |route: &Value| {
+        let goes = |route: &Value| {
             let when = route["when"].as_str().unwrap_or_default();
-            !when.contains("upstream")
-                && (when.contains("only_base_failures") || when.contains("blocked_by_repository"))
+            let is_red = id == "triage" && when.contains("== 'red'");
+            is_red || when.contains("only_base_failures") || when.contains("blocked_by_repository")
         };
-        let at = old.iter().position(is_replaced);
-        assert_eq!(at.is_none(), ["synced", "hand_over"].contains(&id.as_str()), "{id}");
-        if let Some(at) = at {
-            old.remove(at);
-        }
-        old.splice(at.unwrap_or(0)..at.unwrap_or(0), new.as_array().unwrap().clone());
+        let at = old.iter().position(goes).unwrap_or(0);
+        let before = old.len();
+        old.retain(|route| !goes(route));
+        assert_eq!(before - old.len(), replaced, "{id}");
+        old.splice(at..at, routes[id].as_array().cloned().unwrap_or_default());
     }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
     steps.splice(triage + 1..triage + 1, added);
+    let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
+    steps.splice(approve..=approve, approval());
+    for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
+        step["limits"] = json!({"max_review_rounds": 2, "token_budget": 30_000_000});
+        if step["id"] == "repair" {
+            step["agent_pool"][0]["mcp_access"] = coder_access();
+        }
+    }
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
-/// The steps are those that are shipped, and with the second version nothing
-/// that is shipped is missing.
+/// Followed to the letter it gives the shipped workflow, but for what is about
+/// forks. (Texts for people and agents may differ.)
 #[test]
-fn the_recipe_agrees_with_the_shipped_workflow() {
+fn the_recipes_give_the_shipped_workflow() {
     let steps = |text: &str| -> HashMap<String, Value> {
         let workflow: Value = serde_norway::from_str(text).unwrap();
         let steps = workflow["steps"].as_array().unwrap().clone();
-        steps
-            .into_iter()
-            .map(|step| (step["id"].as_str().unwrap().to_owned(), with(step, json!({"text": null}))))
-            .collect()
+        steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = steps(EXAMPLE);
-    for step in recipe().0 {
-        assert_eq!(with(step.clone(), json!({"text": null})), shipped[step["id"].as_str().unwrap()]);
+    for step in recipe().0.into_iter().chain(approval()) {
+        assert_eq!(
+            with(step.clone(), json!({"text": null})),
+            with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))
+        );
     }
-    let made = steps(own(EARLIER[2]));
-    for (id, step) in &shipped {
-        // Steps the shipped one has for other reasons are not this recipe's.
-        let Some(made) = made.get(id) else { continue };
-        for route in step["routes"].as_array().into_iter().flatten() {
-            assert!(made["routes"].as_array().unwrap().contains(route), "{id}: {route}");
+    let made = steps(own(EARLIER[1]));
+    let mut lacks: Vec<&str> = shipped.keys().filter(|id| !made.contains_key(*id)).map(String::as_str).collect();
+    lacks.sort_unstable();
+    assert_eq!(lacks, ["forward", "forwarded", "tell_forward"]);
+    for (id, made) in &made {
+        let shipped = &shipped[id];
+        for field in ["operation", "github_fallback_app", "expected_head_sha", "output_key", "next", "labels", "limits"]
+        {
+            assert_eq!(made[field], shipped[field], "{id}: {field}");
         }
+        let routes = |step: &Value| -> Vec<Value> {
+            let all = step["routes"].as_array().cloned().unwrap_or_default();
+            all.into_iter().filter(|route| !route["when"].as_str().unwrap_or_default().contains("upstream")).collect()
+        };
+        assert_eq!(routes(made), routes(shipped), "{id}");
     }
+    let coder = |steps: &HashMap<String, Value>| steps["repair"]["agent_pool"][0].clone();
+    assert_eq!(coder(&made), coder(&shipped));
 }
 
 impl Flow {
@@ -364,27 +396,23 @@ async fn a_branch_that_cannot_get_the_repair_goes_to_a_person() {
     }
 }
 
-/// The update of a fork goes on, whatever version the workflow was made from
-/// that knows forks.
 #[tokio::test]
 async fn what_fails_on_a_fork_too_does_not_stop_its_update() {
-    for workflow in [EXAMPLE, own(EARLIER[2])] {
-        let world = world_of(workflow).await;
-        let red = |id| lint(id, "failure", 0);
-        world.hub.checks("tip", json!([running("lint")]));
-        let seven = pr(7, "carrier/upstream-sync-abc123", "abc123", "carrier-test[bot]");
-        world.hub.pulls(&[seven]);
-        // Not known at first: the base branch still runs it.
-        let tip = format!("GET {REPO}/commits/tip/check-runs");
-        world.hub.api.then(&tip, 200, json!({"check_runs": [red(6)]}));
-        world.hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": true}));
-        world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
-        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
-            "pr_author": "carrier-test[bot]", "upstream": "upstream/api"});
-        world.run_for(payload).await;
-        assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
-        assert!(world.hub.api.calls(OPEN).await.is_empty());
-    }
+    let world = world_of(EXAMPLE).await;
+    let red = |id| lint(id, "failure", 0);
+    world.hub.checks("tip", json!([running("lint")]));
+    let seven = pr(7, "carrier/upstream-sync-abc123", "abc123", "carrier-test[bot]");
+    world.hub.pulls(&[seven]);
+    // Not known at first: the base branch still runs it.
+    let tip = format!("GET {REPO}/commits/tip/check-runs");
+    world.hub.api.then(&tip, 200, json!({"check_runs": [red(6)]}));
+    world.hub.api.on(&format!("GET {REPO}/branches/staging"), 200, json!({"protected": true}));
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
+        "pr_author": "carrier-test[bot]", "upstream": "upstream/api"});
+    world.run_for(payload).await;
+    assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
+    assert!(world.hub.api.calls(OPEN).await.is_empty());
 }
 
 /// Carrier may not run checks again, so a coder finds out.

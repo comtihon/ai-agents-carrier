@@ -32,11 +32,9 @@ const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/check-fork-update.yaml"),
 ];
 /// What was shipped before under the same names.
-const EARLIER: [&str; 4] = [
+const EARLIER: [&str; 2] = [
     include_str!("../../../packs/github/earlier/fix-pull-requests-1.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-1b.yaml"),
-    include_str!("../../../packs/github/earlier/fix-pull-requests-2.yaml"),
-    include_str!("../../../packs/github/earlier/fix-pull-requests-3.yaml"),
 ];
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),

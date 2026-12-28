@@ -20,11 +20,10 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
     };
     install_first(EARLIER[0], json!({"description": "ours"})).await;
     let refused = world.apply_forks(json!({})).await;
-    assert!(matches!(&refused, Err(Error::Conflict(why)) if why.contains("needs version 4")), "{refused:?}");
+    assert!(matches!(&refused, Err(Error::Conflict(why)) if why.contains("needs version 2")), "{refused:?}");
     assert!(workflows.get("github-update-forks").await.unwrap().is_none());
 
-    // Two texts were shipped as version 1, and version 2 does not know what to
-    // do about a broken base branch.
+    // Two texts were shipped as version 1.
     for text in EARLIER {
         install_first(text, json!({})).await;
         world.apply_forks(json!({})).await.unwrap();

@@ -187,8 +187,8 @@ pub(super) struct Waits {
     pub after: Option<String>,
 }
 
-/// A merge workflow of an earlier version, which takes the label for an
-/// approval of whatever is there now.
+/// The merge workflow shipped before 2.0, which takes the label for an approval
+/// of whatever is there now.
 pub(super) struct OldMerge(Value);
 
 impl OldMerge {
@@ -213,20 +213,12 @@ impl OldMerge {
         self.setting("BASE")
     }
 
-    /// Whether it merges repairs of the base branch.
-    pub fn merges_base_fixes(&self) -> bool {
-        self.setting("BASE_FIXES").is_some()
-    }
-
-    /// `options`, and what the file says where they say nothing.
+    /// `options`, and the workflow it waits for where they name none.
     pub fn complete(&self, options: &Object) -> Object {
-        let kept = [(CI.key, self.setting("CI_WORKFLOW")), (AFTER_MERGE.key, self.setting("AFTER_MERGE"))];
         let mut options = options.clone();
-        for (key, value) in kept {
-            let is_open = options.get(key).is_none_or(|given| text(given).trim().is_empty());
-            if let Some(value) = value.filter(|_| is_open) {
-                options.insert(key.to_owned(), value.into());
-            }
+        let is_open = options.get(CI.key).is_none_or(|given| text(given).trim().is_empty());
+        if let Some(ci) = self.setting("CI_WORKFLOW").filter(|_| is_open) {
+            options.insert(CI.key.to_owned(), ci.into());
         }
         options
     }

@@ -133,7 +133,9 @@ impl GitHubSetups {
     ) -> Result<Need> {
         let user = |detail: String| Ok(need(key, title_of(key), NeedStatus::User, detail));
         let base = if let Merging::Fork(target) = merging { target } else { &at.branch };
-        let old = match at.files.get(merging.path()) {
+        // Forks never had an older one.
+        let there = at.files.get(merging.path()).filter(|_| matches!(merging, Merging::Updates { .. }));
+        let old = match there {
             Some(entry) => main.file_text(repo, &entry.sha).await?.as_deref().and_then(OldMerge::of),
             None => None,
         };
@@ -208,11 +210,7 @@ impl GitHubSetups {
         if let Some(red) = red {
             what += &format!(" {red}");
         }
-        if let Some(old) = &old {
-            // The option has a default, so nobody can tell whether "no" was chosen.
-            if old.merges_base_fixes() && matches!(merging, Merging::Updates { base_fixes: false }) {
-                what += " It no longer merges repairs of the base branch: choose that option to keep it.";
-            }
+        if old.is_some() {
             what = format!(
                 "{} is of an earlier version: it does not check which commit and which branch carrier approved. The \
                  new one replaces it and keeps its settings; if you changed anything else in it, compare them first. \
