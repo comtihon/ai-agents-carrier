@@ -41,12 +41,34 @@ in their own workflows; only the pack's workflows carry `integration: sentry`.
 The server sets all four; a client cannot set or clear them. Editing a
 default workflow keeps them.
 
+## Who sees it
+
+Workflows and agents an integration ships are for its administrators only: whoever may
+configure the integration (super admins) sees and changes them, and for everyone else they do
+not exist, whoever is recorded as their owner. This holds for every integration.
+
+The owner is the admin who applied the [setup](#setups). What carrier creates by itself at
+start has no owner; saving it makes the admin who does its owner. They are stored as
+`private` (workflows of a team's own integration as `team`), which matters for what they may
+[use](access-control.md#ownership-and-visibility): with an owner in a team they can run on a
+[runtime pool](agent-pools.md) shared with that team.
+
+A private agent works only in its owner's workflows. So that a pack also works for a team,
+and for a second admin who applies another setup later, carrier grants a shipped agent to
+exactly the workflows of the pack that name it.
+
+**Upgrading.** Earlier versions made the agents visible to everybody and stored all of it as
+`public`. The first start with this version changes that, also for what is installed already;
+owner, runtime, model, prompt and switch stay as they are. When other workflows use a shipped
+agent, it stays `public` so that they go on working and can be saved. Only admins see it all
+the same, and the log names those workflows (`other workflows use a shipped agent`).
+
 ## Lifecycle
 
 - **Seed.** The first time an integration is active for a *scope* — the global
   configuration, or a team with its own (e.g. a team gbrain brain) — every pack
   workflow is created **disabled**, with id `<integration>-<default_key>`
-  (global, public) or `<integration>-<default_key>--<team id>` (shared with
+  (global, [private](#who-sees-it)) or `<integration>-<default_key>--<team id>` (shared with
   that team). Sentry is configured for the whole carrier, so it has only the
   global scope. A marker in Mongo makes this happen once per scope and
   [place the workflows are stored in](#workflow-backends), on whichever replica
@@ -118,8 +140,8 @@ so with `needs_targets`, which counts the setups it includes as well.
   somebody resets it. carrier recognises an earlier version by its copy in
   `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
   one for each text that was shipped under that number.
-- **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
-  everybody who may write could change what a reviewer does.
+- **Owner.** What a setup creates is private and belongs to the admin who applied it
+  ([who sees it](#who-sees-it)).
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
   to accept, and only when `propose_changes` is set.
 

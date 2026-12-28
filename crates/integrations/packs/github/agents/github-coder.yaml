@@ -8,7 +8,6 @@ description: >-
   what a reviewer found, on the pull request's own branch.
 roles: [coder]
 default_runtime: local
-visibility: public
 addons:
   - type: mcp
     # It writes code and nothing else: what a pull request is labelled, and who
