@@ -224,7 +224,7 @@ fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
     let effects = Effects::new(base.store.key_values());
     vec![
         Arc::new(GitHubTrigger::new(Arc::clone(&parts.github))),
-        Arc::new(GitHubStep::new(Arc::clone(&parts.github), effects.clone())),
+        Arc::new(GitHubStep::new(Arc::clone(&parts.github), effects.clone()).starting_runs(Arc::clone(&parts.router))),
         Arc::new(SENTRY_TRIGGER),
         Arc::new(SentryStep::new(Arc::clone(&parts.sentry), effects)),
         Arc::new(GBRAIN_TRIGGER),

@@ -16,6 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::base::is_base_fix;
 use super::events::{EventKind, GitHubEvent};
+use super::forks::is_fork_update;
 use super::update_type::UpdateType;
 use crate::shared::json::string_list;
 
@@ -246,6 +247,7 @@ impl Rule {
         let labelled = |wanted: &[String]| wanted.iter().any(|label| contains(&event.labels, label));
         self.enabled
             && !is_base_fix(event)
+            && !is_fork_update(event)
             && (!event.issue_is_pr || self.on_pull_requests)
             && (!self.skip_forks || !is_pr || event.pr_from_fork == Some(false))
             && !(self.skip_drafts && event.pr_draft)

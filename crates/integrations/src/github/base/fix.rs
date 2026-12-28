@@ -90,6 +90,10 @@ impl Blocked<'_> {
             // Never one repair for another.
             return Ok(person("this pull request repairs the base branch itself"));
         }
+        if case.is_fork_update(self.patient.repo) {
+            // What a fork lacks often comes from upstream, or never will.
+            return Ok(person("this pull request brings a fork up to date"));
+        }
         let checks: Vec<Name> = case.red().map(Name::from).collect();
         if checks.is_empty() {
             return Ok(person("no check of the pull request is red"));
@@ -232,7 +236,7 @@ impl Blocked<'_> {
         let repo: &Repo = self.patient.repo;
         let files = self.writer(&Needs::FILES).await?;
         let pulls = self.writer(&Needs::REVIEW).await?;
-        let tree = files.files_id(repo, &case.tip).await?;
+        let tree = files.tree_id(repo, &case.tip).await?;
         let message = format!("Start the repair of {}\n\nWithout changes: they follow.", case.base);
         let commit = files.create_commit(repo, &message, &tree, &[&case.tip]).await?;
         let branch = format!("{BRANCH}{}-{}", case.tip.get(..8).unwrap_or(&case.tip), Utc::now().timestamp());

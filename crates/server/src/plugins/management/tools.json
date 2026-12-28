@@ -3981,7 +3981,7 @@
   {
    "name": "list_integration_setups",
    "permission": "write",
-   "description": "What an integration ships (agents, workflows, routing rules) and offers to\n        set up, e.g. for \"github\": reviewing pull requests, fixing failed builds,\n        automatic dependency updates. Changes nothing. Each setup says whether it is\n        installed, which agent takes each role (yours before the shipped ones) and\n        how its prerequisites stand: \"done\", \"carrier\" (carrier can do it after the\n        user agreed) or \"user\" (only a person can, see detail, link and files).\n        Super admins only.\n\n        Args:\n            integration: \"github\".\n            targets: Repositories (owner/name) with commas between, to check the\n                prerequisites in each; the answer lists the possible ones.\n            options_json: Answers a prerequisite asks for, e.g.\n                {\"ci_workflow\": \"build.yml\"}.\n        ",
+   "description": "What an integration ships (agents, workflows, routing rules) and offers to\n        set up, e.g. for \"github\": reviewing pull requests, fixing failed builds,\n        automatic dependency updates, keeping forks up to date with their upstream\n        every night. Changes nothing. Each setup says whether it is\n        installed, which agent takes each role (yours before the shipped ones) and\n        how its prerequisites stand: \"done\", \"carrier\" (carrier can do it after the\n        user agreed) or \"user\" (only a person can, see detail, link and files).\n        Super admins only.\n\n        Args:\n            integration: \"github\".\n            targets: Repositories (owner/name) with commas between, to check the\n                prerequisites in each; the answer lists the possible ones.\n            options_json: Choices and answers by option key, e.g.\n                {\"schedule\": \"0 3 * * *\", \"forks_mode\": \"only\",\n                \"forks\": [\"acme/api\"], \"ci_workflow\": \"build.yml\"}. The options\n                of each setup, with their types and current values, are in the\n                answer.\n        ",
    "inputSchema": {
     "properties": {
      "integration": {
@@ -4022,7 +4022,7 @@
   {
    "name": "apply_integration_setups",
    "permission": "write",
-   "description": "Install setups from list_integration_setups: their agents, workflows\n        (switched on) and routing rules, for the given targets. Ask the user which\n        ones they want first. Nothing somebody made or edited is changed, and\n        applying again only adds what is missing. Super admins only.\n\n        Args:\n            integration: \"github\".\n            setups: Keys with commas between, e.g. \"review, autobump\".\n            targets: Repositories (owner/name) with commas between.\n            options_json: As in list_integration_setups.\n            propose_changes: True only when the user explicitly agreed: carrier\n                then opens a pull request in each repository with the files that\n                are missing there. It never pushes to a default branch.\n        ",
+   "description": "Install setups from list_integration_setups: their agents, workflows\n        (switched on) and routing rules, for the given targets. Ask the user which\n        ones they want first. Nothing somebody made or edited is changed, and\n        applying again only adds what is missing and changes the options that\n        are given. Super admins only.\n\n        Args:\n            integration: \"github\".\n            setups: Keys with commas between, e.g. \"review, autobump\".\n            targets: Repositories (owner/name) with commas between. Not needed\n                for setups without routing rules, such as \"forks\".\n            options_json: As in list_integration_setups.\n            propose_changes: True only when the user explicitly agreed: carrier\n                then opens a pull request in each repository with the files that\n                are missing there. It never pushes to a default branch.\n        ",
    "inputSchema": {
     "properties": {
      "integration": {
@@ -4034,7 +4034,8 @@
       "type": "string"
      },
      "targets": {
-      "title": "Targets",
+      "default": "",
+     "title": "Targets",
       "type": "string"
      },
      "options_json": {
@@ -4050,8 +4051,7 @@
     },
     "required": [
      "integration",
-     "setups",
-     "targets"
+     "setups"
     ],
     "title": "apply_integration_setupsArguments",
     "type": "object"

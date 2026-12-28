@@ -12,6 +12,7 @@ use super::notes::{key, Asked, Name, Notes, KEEP};
 use super::BRANCH;
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
+use crate::github::forks;
 use crate::github::pull_guard::{state_of, PullState};
 use crate::github::readiness::{checks, Check, Verdict};
 use crate::github::settings::GitHub;
@@ -127,6 +128,12 @@ impl Case {
 
     pub fn is_base_fix(&self) -> bool {
         text(&self.pr["head"]["ref"]).starts_with(BRANCH)
+    }
+
+    pub fn is_fork_update(&self, repo: &Repo) -> bool {
+        let head = &self.pr["head"];
+        text(&head["ref"]).starts_with(forks::BRANCH)
+            && text(&head["repo"]["full_name"]).eq_ignore_ascii_case(repo.as_str())
     }
 
     fn health(&self, status: Status, reason: impl Into<Option<String>>) -> Health {

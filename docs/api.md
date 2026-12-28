@@ -114,9 +114,9 @@ DELETE /api/v1/integrations/gbrain            remove the override: the deploymen
 POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
 GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
 POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
-GET    /api/v1/integrations/{integration}/setups        what the integration can set up: {configured, suggested, skipped, targets, setups: [{key, installed, agents, needs, ...}]} (super admin)
+GET    /api/v1/integrations/{integration}/setups        what the integration can set up: {configured, suggested, skipped, targets, setups: [{key, installed, needs_targets, agents, options, needs, ...}]}; `needs_targets`: targets have to be selected for it (super admin)
 POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}: the same with the prerequisites of these targets; changes nothing (super admin)
-POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
+POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones and change the options that are given (targets may be empty for setups without `needs_targets`) → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
 POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
 # Definition repositories (super admin; see definition-repos.md)
@@ -128,6 +128,24 @@ DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are de
 POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
+
+# Connected apps (see connected-apps.md)
+POST   /api/v1/apps/connections               an app asks: {kind, name, url, version} → {connection_id, poll_token, code, approve_url, expires_at, interval_s} (no auth)
+GET    /api/v1/apps/connections/{id}/poll     the app, Bearer poll_token → {status}, once with {app_id, token}
+POST   /api/v1/apps/connections/redeem        {key, kind, name, url, version} → {app_id, token} (no auth; a key works once)
+POST   /api/v1/apps/connections/lookup        {id, code} → who asks
+POST   /api/v1/apps/connections/{id}/approve  {code, agents} → the app (WRITE)
+POST   /api/v1/apps/connections/{id}/deny     {code}
+POST   /api/v1/apps/keys                      {kind, name?, agents} → {app, key} (once, WRITE)
+GET    /api/v1/apps                           your apps; a super admin sees all
+PATCH  /api/v1/apps/{id}                      {workflows?, agents?}: what it may start and use
+DELETE /api/v1/apps/{id}                      disconnect; its agents and workflows are deleted
+GET    /api/v1/apps/self                      the app, Bearer token: its workflows, agents and their models
+DELETE /api/v1/apps/self                      disconnect
+POST   /api/v1/apps/self/rotate               → {token}; the old one works until the new one is used
+POST   /api/v1/apps/self/runs                 {workflow_id, agent_id?, model?, title, input, images} → {run_id}
+GET    /api/v1/apps/self/runs/{id}[?wait=25]  {status, finished, output, error}; waits up to 25 s for the end
+DELETE /api/v1/apps/self/runs/{id}            stop it
 
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve

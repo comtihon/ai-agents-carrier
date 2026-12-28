@@ -6,6 +6,8 @@ use std::time::Duration;
 use carrier_core::ports::KeyValueStore;
 use carrier_core::{json, Result};
 
+use super::json::text;
+
 /// Expiring claims of one integration. Whoever could not finish the work gives
 /// the claim back, so the next delivery can try again.
 #[derive(Clone)]
@@ -27,6 +29,15 @@ impl Claims {
 
     pub async fn is_held(&self, key: &str) -> Result<bool> {
         Ok(self.store.get(self.namespace, key).await?.is_some())
+    }
+
+    /// Keep `note` under `key` for `window`.
+    pub async fn note(&self, key: &str, note: &str, window: Duration) -> Result<()> {
+        self.store.set(self.namespace, key, json!({ "note": note }), Some(window)).await
+    }
+
+    pub async fn noted(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.store.get(self.namespace, key).await?.map(|value| text(&value["note"])))
     }
 
     /// Give `key` back.

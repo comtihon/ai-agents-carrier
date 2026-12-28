@@ -130,7 +130,7 @@ impl Pass<'_> {
             let why = format!("{} passes these checks again, so carrier needs no repair.", fix.base);
             self.talk(&client, &repo).await?.comment(&repo, fix.number, &why).await?;
             let closer = self.router.github.writer(None, &client, &repo, &Needs::REVIEW).await?;
-            closer.map_err(Error::Conflict)?.close_pull(&repo, fix.number).await?;
+            closer.map_err(Error::Conflict)?.edit_pull(&repo, fix.number, json!({"state": "closed"})).await?;
             self.notes.forget(key).await?;
             return Ok(false);
         }

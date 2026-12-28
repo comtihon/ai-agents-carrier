@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use carrier_core::{json, Error, Value};
 use carrier_net::HttpClient;
+use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::Method;
 
 use super::tokens::{AppTokens, Scope};
-use crate::shared::http::{context, exchange, ApiError, ApiResult};
+use crate::shared::http::{context, exchange, ApiError, ApiResult, Reply};
 use crate::shared::json::{cut, items, text};
 
 const API_VERSION: &str = "2022-11-28";
@@ -17,6 +18,9 @@ const API_VERSION: &str = "2022-11-28";
 const BYTES_PER_SECOND: usize = 128 << 10;
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
+/// The least GitHub asks for after a rate limit, and longer than any lasts.
+const SHORT_WAIT: Duration = Duration::from_secs(60);
+const LONG_WAIT: Duration = Duration::from_secs(3700);
 /// Tokens are replaced this long before they expire.
 pub(super) const REFRESH_BEFORE: Duration = Duration::from_secs(300);
 
@@ -94,8 +98,25 @@ impl Rest {
         }
         let message = cut(&text(&reply.json()["message"]), 200);
         let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
-        Err(ApiError::refused(reply.status, format!("GitHub {what} failed: HTTP {}{suffix}", reply.status)))
+        let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
+        Err(match limit(&reply, &message) {
+            Some(wait) => ApiError::limited(wait, why),
+            None => ApiError::refused(reply.status, why),
+        })
     }
+}
+
+/// How long to wait when the answer is about too many requests. GitHub sends
+/// 403 as well for that, with a header or only the text to tell it from a
+/// missing permission.
+fn limit(reply: &Reply, message: &str) -> Option<Duration> {
+    if !matches!(reply.status, 403 | 429) {
+        return None;
+    }
+    let until_reset = |at: i64| Duration::from_secs(u64::try_from(at - Utc::now().timestamp()).unwrap_or_default());
+    let named = reply.retry_after.or(reply.exhausted_until.map(until_reset));
+    let is_told = reply.status == 429 || message.to_lowercase().contains("rate limit");
+    named.or(is_told.then_some(SHORT_WAIT)).map(|wait| wait.clamp(SHORT_WAIT, LONG_WAIT))
 }
 
 /// What carrier asks as the App itself.
@@ -120,24 +141,6 @@ impl AppApi<'_> {
 
     pub async fn installation(&self, id: u64) -> ApiResult<Value> {
         self.0.app_get(&format!("/app/installations/{id}"), "reading the installation").await
-    }
-
-    /// Full names of the repositories an installation covers, sorted.
-    pub async fn repositories(&self, id: u64) -> ApiResult<Vec<String>> {
-        let token = self.0.token(&Scope::everything(id)).await?;
-        let what = "listing the installation's repositories";
-        let mut names = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let path = paged("/installation/repositories", page);
-            let answer = self.0.rest().call(Method::GET, &path, &token, what, None).await?;
-            let batch = items(&answer["repositories"]);
-            names.extend(batch.iter().map(|r| text(&r["full_name"])).filter(|n| !n.is_empty()));
-            if batch.len() < PAGE {
-                break;
-            }
-        }
-        names.sort_unstable();
-        Ok(names)
     }
 }
 
@@ -188,6 +191,21 @@ impl Installation {
 
     pub(super) async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
         self.call(Method::GET, path, what, None).await
+    }
+
+    /// The repositories the installation covers.
+    pub async fn repositories(&self) -> ApiResult<Vec<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = paged("/installation/repositories", page);
+            let answer = self.get(&path, "listing the installation's repositories").await?;
+            let batch = items(&answer["repositories"]);
+            all.extend_from_slice(batch);
+            if batch.len() < PAGE {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// A pull request.
@@ -277,6 +295,24 @@ impl Installation {
         Ok(text(&self.get(&path, "reading the branch").await?["object"]["sha"]))
     }
 
+    /// The branches that begin with `prefix`, with the commits they point to.
+    pub async fn branches_like(&self, repo: &Repo, prefix: &str) -> ApiResult<Vec<(String, String)>> {
+        let prefix: Vec<_> = prefix.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/matching-refs/heads/{}", repo.0, prefix.join("/"));
+        let found = self.get(&path, "listing branches").await?;
+        let branch = |entry: &Value| {
+            Some((entry["ref"].as_str()?.strip_prefix("refs/heads/")?.to_owned(), text(&entry["object"]["sha"])))
+        };
+        Ok(items(&found).iter().filter_map(branch).collect())
+    }
+
+    /// Delete a branch.
+    pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> ApiResult<()> {
+        let branch: Vec<_> = branch.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/refs/heads/{}", repo.0, branch.join("/"));
+        self.call(Method::DELETE, &path, "deleting the branch", None).await.map(drop)
+    }
+
     /// Create a branch at `sha`.
     pub async fn create_branch(&self, repo: &Repo, branch: &str, sha: &str) -> ApiResult<Value> {
         let body = json!({"ref": format!("refs/heads/{branch}"), "sha": sha});
@@ -289,6 +325,12 @@ impl Installation {
             "title": pull.title, "head": pull.head, "base": pull.base, "body": pull.body, "draft": pull.draft,
         });
         self.call(Method::POST, &format!("/repos/{}/pulls", repo.0), "creating the pull request", Some(body)).await
+    }
+
+    /// Change the fields of `change`, such as `state`.
+    pub(super) async fn edit_pull(&self, repo: &Repo, number: u64, change: Value) -> ApiResult<()> {
+        let path = format!("/repos/{}/pulls/{number}", repo.0);
+        self.call(Method::PATCH, &path, "editing the pull request", Some(change)).await.map(drop)
     }
 }
 
@@ -348,4 +390,37 @@ fn without_superseded(runs: Vec<Value>) -> Vec<Value> {
         *latest = id(run).max(*latest);
     }
     runs.into_iter().filter(|run| run["conclusion"] != "cancelled" || id(run) >= newest[&key(run)]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::clients;
+
+    /// GitHub sends 403 for a rate limit and for a missing permission.
+    #[tokio::test]
+    async fn a_rate_limit_is_no_missing_permission() {
+        let reset = (Utc::now().timestamp() + 600).to_string();
+        for (status, headers, message, waits) in [
+            (403, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", Some(500..=600)),
+            (403, vec![("retry-after", "120")], "", Some(120..=120)),
+            (403, vec![], "You have exceeded a secondary rate limit.", Some(60..=60)),
+            (429, vec![], "", Some(60..=60)),
+            (403, vec![("x-ratelimit-remaining", "7"), ("x-ratelimit-reset", reset.as_str())], "No.", None),
+            (404, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", None),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let answer = wiremock::ResponseTemplate::new(status).set_body_json(json!({"message": message}));
+            let answer = headers.iter().fold(answer, |answer, (name, value)| answer.insert_header(*name, *value));
+            wiremock::Mock::given(wiremock::matchers::any()).respond_with(answer).mount(&server).await;
+            let rest = Rest { http: clients().trusted, api_url: server.uri(), timeout: Duration::from_secs(5) };
+            let error = rest.call(Method::GET, "/x", "", "asking", None).await.unwrap_err();
+            let Some(expected) = waits else {
+                assert!(error.is(status) && error.wait.is_none() && !error.error.is_transient(), "{error:?}");
+                continue;
+            };
+            assert!(error.wait.is_some_and(|wait| expected.contains(&wait.as_secs())), "{error:?}");
+            assert!(error.error.is_transient() && !error.is(403), "{error:?}");
+        }
+    }
 }

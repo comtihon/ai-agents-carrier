@@ -5,6 +5,7 @@
 //! KMS (App creation, when there is no App secret to sign with yet), valid for
 //! an hour and only once.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::{json, Error, Object, Result, Value};
@@ -14,13 +15,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::api::{convert_manifest, user_sees_installation, AppApi};
+use super::api::{convert_manifest, user_sees_installation, AppApi, Installation};
 use super::apps::check_name;
-use super::installations::{apply_view, Details, InstallationView};
+use super::installations::{apply_view, repository_names, Details, InstallationView};
 use super::manifest::{self, CarrierUrls, ManifestRequest, ManifestStart};
 use super::settings::{
     github_url, state_key, GitHub, GitHubConfig, GitHubSettingsRequest, DEFAULT_API_URL, DEFAULT_WEB_URL,
 };
+use super::tokens::Scope;
 use crate::shared::http::ApiError;
 use crate::shared::json::text;
 use crate::shared::secrets::SecretInput;
@@ -199,8 +201,11 @@ impl GitHub {
         };
         let mut details = known.map_or_else(|| Details { created_by: actor, ..Details::default() }, |k| k.details);
         apply_view(&mut details, &api.installation(id).await.map_err(failed)?);
-        details.repositories =
-            if details.suspended { Vec::new() } else { api.repositories(id).await.map_err(failed)? };
+        details.repositories = Vec::new();
+        if !details.suspended {
+            let all = Installation { tokens: Arc::clone(&tokens), scope: Scope::everything(id) };
+            details.repositories = repository_names(&all.repositories().await.map_err(failed)?.into());
+        }
         tracing::info!(installation = id, account = details.account, "GitHub installation stored");
         self.store_installation(id, details).await.map(Into::into)
     }

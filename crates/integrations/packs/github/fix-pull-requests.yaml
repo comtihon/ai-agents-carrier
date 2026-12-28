@@ -2,8 +2,9 @@
 # checked by a reviewer -> green again
 #
 # Shipped with carrier's GitHub integration. The setups "Fix failed builds and
-# conflicts" and "Keep dependencies up to date" (docs/github-setup.md) install
-# it with its agents and routing rules; to use it by hand, upload this file.
+# conflicts", "Keep dependencies up to date" and "Keep forks up to date"
+# (docs/github-setup.md) install it with its agents and routing rules; to use it
+# by hand, upload this file.
 #
 # What it does
 #   Brings the branch of a pull request up to date with its base branch, waits
@@ -22,6 +23,12 @@
 #   the same reviewer. If the last checks of the base branch are old, they run
 #   again first.
 #
+#   `update-forks` starts it as well, for a pull request that brings a fork up to
+#   date. It is the same work with a brief of its own; in the end carrier moves
+#   the fork's branch forward, or approves the pull request if it may not write
+#   to that branch. Checks that fail on the fork, too, do not stop it, and such a
+#   pull request never leads to a repair of the fork.
+#
 #   No agent may change .github/workflows. When a change needs that, the coder
 #   proposes the edits. Fixed rules allow new versions of the same actions,
 #   tools and images and nothing else, then a reviewer (`workflow-guard`, if you
@@ -37,7 +44,7 @@
 #     docs/github.md). Without it everything works, except that a person has to
 #     change these files, and also has to finish a conflict when the base branch
 #     changed them. If your one App has Workflows: write itself, delete the
-#     three lines `app: workflows` and `fallback_app: workflows`, and write
+#     four lines `app: workflows` and `fallback_app: workflows`, and write
 #     `github_fallback_app: main`.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
@@ -55,9 +62,12 @@
 #     another one was merged first: it is worked on and approved again.
 #     For everybody's pull requests: no authors, no carrier-approved, and
 #     conclusions: [failure, timed_out], so that green ones are left alone.
-#   - Optional: `limits: {token_budget: 30000000}` in the dynamic steps ends
-#     the work on a pull request when all its runs used that many tokens.
-#     Cached input counts, and an agent reads its context again at every turn.
+#
+# `limits.token_budget` in the dynamic steps ends the work on a pull request when
+# all its runs together used that many tokens. Cached input counts, and an agent
+# reads its context again at every turn. A pull request that needs more is for a
+# person to decide about: it gets the label `carrier-needs-human`, or raise the
+# number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
 pack_version: "3"
@@ -107,6 +117,8 @@ steps:
       - {when: "not ready['result']['mergeable']", next: sync_first}
       # What fails on the base branch is what a repair of it is for.
       - {when: "ready['result']['checks']['state'] == 'red' and github_event.get('base_fix')", next: repair}
+      # What fails on the fork itself says nothing about its update.
+      - {when: "ready['result']['checks']['only_base_failures'] and github_event.get('upstream')", next: validate}
       - {when: "ready['result']['checks']['state'] == 'red'", next: check_base}
       - {when: "ready['result']['checks']['state'] in ['green', 'none']", next: validate}
       # Slow checks are no question for a person. `max_loops` ends the waiting,
@@ -124,6 +136,9 @@ steps:
   - id: diagnosed
     type: switch
     routes:
+      # A fork often lacks what its checks need, or upstream repairs it: its
+      # update goes on, now that the checks of both sides are known.
+      - {when: "base['result']['status'] == 'broken' and github_event.get('upstream')", next: before}
       - {when: "base['result']['status'] == 'broken'", next: fix_base}
       # They had failed by chance and run again.
       - {when: "base['result']['status'] == 'rerun'", next: before}
@@ -229,7 +244,10 @@ steps:
     output_key: work
     routes:
       - {when: "work.get('proposed_change')", next: check_workflow}
-      - {when: "work.get('blocked_by_repository') and github_event.get('base_fix')", next: tell_repository}
+      # Neither a repair of the base branch nor the update of a fork leads to
+      # another pull request.
+      - when: "work.get('blocked_by_repository') and (github_event.get('base_fix') or github_event.get('upstream'))"
+        next: tell_repository
       - {when: "work.get('blocked_by_repository')", next: fix_base}
       - {when: *passed, next: final}
       - {next: ask}
@@ -336,6 +354,7 @@ steps:
       - {when: "ready['result']['state'] == 'behind' and sync['result']['status'] == 'conflict'", next: tell_branch}
       - {when: "ready['result']['state'] == 'behind'", next: sync_first}
       - {when: "ready['result']['checks']['state'] in ['green', 'none']", next: release}
+      - {when: "ready['result']['checks']['only_base_failures'] and github_event.get('upstream')", next: release}
       # Still running, or red after QA passed: the coder's turn, not a person's.
       - {when: "ready['result']['checks']['state'] in ['pending', 'red']", next: sync_first}
       - {next: tell_unmergeable}
@@ -347,9 +366,27 @@ steps:
   - id: hand_over
     type: switch
     routes:
+      - {when: "github_event.get('upstream')", next: forward}
       - {when: "github_event['pr_author'] == 'dependabot[bot]'", next: approve}
       - {when: "github_event.get('base_fix')", next: approve}
       - {next: END}
+  # The fork gets exactly the commit that was validated, as it is.
+  - id: forward
+    type: github
+    operation: forward_base
+    expected_head_sha: "{ready.result.head_sha}"
+    fallback_app: workflows
+    max_loops: 4
+    output_key: forward
+  - id: forwarded
+    type: switch
+    routes:
+      - {when: "forward['result']['status'] == 'moved'", next: END}
+      # `main` or a protected branch: a person or the repository's workflow merges.
+      - {when: "forward['result']['status'] == 'protected'", next: approve}
+      # Somebody pushed to the fork meanwhile: that has to be in the merge.
+      - {when: "forward['result']['status'] == 'outdated'", next: sync_first}
+      - {next: tell_forward}
   - {id: approve, type: github, operation: add_labels, labels: [carrier-approved], next: END}
 
   # One repair for all pull requests that wait for it. `github.reconcile` starts
@@ -379,6 +416,13 @@ steps:
     type: github
     operation: comment
     text: "carrier cannot bring this branch up to date: {sync.result.reason}"
+    next: needs_human
+  - id: tell_forward
+    type: github
+    operation: comment
+    text: >-
+      This update is validated, but carrier could not move {github_event.base_branch} to it:
+      {forward.result.reason}
     next: needs_human
   - id: tell_base
     type: github

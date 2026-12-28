@@ -23,7 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carrier_core::model::{Caller, Permission, Run, RunStatus, WorkflowDefinition};
 use carrier_core::ports::{
-    AccessPolicy, AgentRuntime, KeyValueStore, Repository, RunListener, RunStarter, RunStore, StartRun,
+    AccessPolicy, AgentChoice, AgentRuntime, KeyValueStore, Repository, RunListener, RunStarter, RunStore, StartRun,
 };
 use carrier_core::{json, Error, Result, Value};
 use carrier_graph::{Checkpointer, Command, RunHandle};
@@ -150,7 +150,7 @@ impl RunService {
         self.deps().workflows.get(id).await?.ok_or_else(|| unknown_workflow(id))
     }
 
-    async fn start_run(&self, workflow: WorkflowDefinition, request: StartRun) -> Result<Run> {
+    async fn start_run(&self, mut workflow: WorkflowDefinition, request: StartRun) -> Result<Run> {
         if let Some(id) = &request.run_id {
             if let Some(started) = self.deps().runs.get(id).await? {
                 return Ok(started);
@@ -159,6 +159,9 @@ impl RunService {
         ensure_enabled(&workflow)?;
         if self.0.closing.is_cancelled() {
             return Err(Error::Unavailable("this carrier instance is shutting down; try again".into()));
+        }
+        if let Some(choice) = &request.agent {
+            choose_agent(&mut workflow, choice);
         }
         // A definition that does not compile fails here, before a run exists.
         self.deps().compiler.compile(&workflow)?;
@@ -224,6 +227,18 @@ impl RunStarter for RunService {
     async fn start(&self, request: StartRun) -> Result<String> {
         let workflow = self.workflow(&request.workflow_id).await?;
         self.start_run(workflow, request).await.map(|run| run.id)
+    }
+}
+
+/// Let `choice` do the work of every step that names an agent. The run keeps
+/// this definition, so resuming it does not go back to the stored one.
+fn choose_agent(workflow: &mut WorkflowDefinition, choice: &AgentChoice) {
+    for step in workflow.steps.iter_mut().filter(|step| step.config.contains_key("agent_id")) {
+        for (field, value) in [("agent_id", &choice.agent_id), ("model", &choice.model)] {
+            if let Some(value) = value {
+                step.config.insert(field.into(), value.clone().into());
+            }
+        }
     }
 }
 

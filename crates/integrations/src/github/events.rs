@@ -271,7 +271,7 @@ impl GitHubEvent {
     }
 }
 
-fn label_names(object: &Value) -> Vec<String> {
+pub(super) fn label_names(object: &Value) -> Vec<String> {
     items(&object["labels"]).iter().filter(|l| l.is_object()).map(|l| text(&l["name"])).collect()
 }
 

@@ -275,12 +275,15 @@ pub fn fatal(outcome: Result<NodeOutcome, NodeError>) -> String {
 type Answers = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
 /// Request → the answer it changes, once.
 type Changes = Arc<Mutex<HashMap<String, (String, u16, Value)>>>;
+/// Answers what it knows, before the script is asked.
+type Service = Box<dyn FnMut(&wiremock::Request) -> Option<(u16, Value)> + Send>;
 
 /// A scripted JSON API. Requests nobody scripted get 404.
 pub struct Api {
     pub server: wiremock::MockServer,
     answers: Answers,
     changes: Changes,
+    service: Arc<Mutex<Option<Service>>>,
 }
 
 impl Api {
@@ -290,7 +293,12 @@ impl Api {
         let script = Arc::clone(&answers);
         let changes = Changes::default();
         let changing = Arc::clone(&changes);
+        let service = Arc::<Mutex<Option<Service>>>::default();
+        let serving = Arc::clone(&service);
         let respond = move |request: &wiremock::Request| {
+            if let Some((status, body)) = serving.lock().unwrap().as_mut().and_then(|service| service(request)) {
+                return wiremock::ResponseTemplate::new(status).set_body_json(body);
+            }
             let method = &request.method;
             let path = request.url.path();
             let query = request.url.query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -318,11 +326,16 @@ impl Api {
             }
         };
         wiremock::Mock::given(wiremock::matchers::any()).respond_with(respond).mount(&server).await;
-        Self { server, answers, changes }
+        Self { server, answers, changes, service }
     }
 
     pub fn url(&self) -> String {
         self.server.uri()
+    }
+
+    /// Let `service` answer what it wants to.
+    pub fn serve(&self, service: impl FnMut(&wiremock::Request) -> Option<(u16, Value)> + Send + 'static) {
+        *self.service.lock().unwrap() = Some(Box::new(service));
     }
 
     /// Answer `METHOD /path` (query optional) with this from now on.

@@ -6,6 +6,7 @@
 //! finds nothing there works without, and says so where it matters.
 
 pub mod agents;
+pub mod apps;
 pub mod chat;
 pub mod dynamic;
 pub mod integrations;
@@ -88,6 +89,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Box::new(integrations::IntegrationsPlugin::new(Arc::clone(&links))),
         Box::new(agents::AgentsPlugin::new(Arc::clone(&links))),
         Box::new(dynamic::DynamicPlugin::new(Arc::clone(&links))),
+        Box::new(apps::AppsPlugin::new(Arc::clone(&links))),
         Box::new(management::ManagementPlugin::new(Arc::clone(&toolbox), Arc::clone(&links))),
         Box::new(chat::ChatPlugin::new(toolbox, links)),
     ]

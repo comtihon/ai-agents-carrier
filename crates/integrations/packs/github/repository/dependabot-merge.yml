@@ -30,9 +30,12 @@
 #   as environment variables.
 #
 # What you must configure: CARRIER_BOT, CI_WORKFLOW and BASE below. BASE_FIXES is
-# up to you: without it a person merges repairs of the base branch. Merges made with GITHUB_TOKEN
-# start no other workflows. If a deployment has to start on a push to the base
-# branch, let it run on a schedule or give this job the token of an App.
+# up to you: without it a person merges repairs of the base branch.
+#
+# A merge made with GITHUB_TOKEN starts no workflow, also none that runs on a
+# push to the base branch, such as a build or a deployment. If you have one,
+# give it the trigger `workflow_dispatch`, name its file in AFTER_MERGE and make
+# `actions: read` below `actions: write`: it is started after each merge.
 name: Dependabot merge
 
 on:
@@ -65,7 +68,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: read
-      actions: read
+      actions: read # write, if AFTER_MERGE is set
     steps:
       - name: Merge approved pull requests
         env:
@@ -73,11 +76,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
           # Login of carrier's GitHub App: its slug and [bot].
           CARRIER_BOT: acme-carrier[bot]
+          # Whose pull requests, and what their branches begin with.
+          AUTHOR: dependabot[bot]
+          HEADS: ""
           # File of the workflow that has to succeed.
           CI_WORKFLOW: ci.yml
           BASE: main
           # carrier/fix-base- merges carrier's repairs of BASE, too; empty: a person does.
           BASE_FIXES: ""
+          # File of a workflow to start after a merge, on BASE.
+          AFTER_MERGE: ""
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -115,24 +123,31 @@ jobs:
             if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
           }
 
-          open_by() { gh pr list --author "app/$1" --base "$BASE" --state open --limit 100 --json number --jq '.[].number'; }
-          numbers=${NUMBER:-$(open_by dependabot)}
-          if [ -z "$NUMBER" ] && [ -n "$BASE_FIXES" ]; then
-            fixes=$(open_by "${CARRIER_BOT%\[bot\]}")
+          open_by() { gh pr list --author "app/${1%\[bot\]}" --base "$BASE" --state open --limit 100 --json number --jq '.[].number'; }
+          # Whether a pull request by $1 from branch $2 is one this may merge. A repair of
+          # BASE needs BASE_FIXES, whatever AUTHOR and HEADS say; nothing else is one.
+          is_ours() {
+            case "$2" in
+              carrier/fix-base-*) [ -n "$BASE_FIXES" ] && [ "$1" = "$CARRIER_BOT" ] && [[ "$2" == "$BASE_FIXES"* ]] ;;
+              *) [ "$1" = "$AUTHOR" ] && [[ "$2" == "$HEADS"* ]] ;;
+            esac
+          }
+
+          numbers=${NUMBER:-$(open_by "$AUTHOR")}
+          if [ -z "$NUMBER" ] && [ -n "$BASE_FIXES" ] && [ "$CARRIER_BOT" != "$AUTHOR" ]; then
+            fixes=$(open_by "$CARRIER_BOT")
             # First, because the others may wait for them.
             numbers="$fixes $numbers"
           fi
+          merged=""
           for number in $numbers; do
             pr=$(gh api "repos/$GH_REPO/pulls/$number")
             author=$(jq -r .user.login <<<"$pr")
             base=$(jq -r .base.ref <<<"$pr")
             from=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
             branch=$(jq -r .head.ref <<<"$pr")
-            ours=""
-            if [ "$author" = "dependabot[bot]" ]; then ours=yes; fi
-            if [ -n "$BASE_FIXES" ] && [ "$author" = "$CARRIER_BOT" ] && [[ "$branch" == "$BASE_FIXES"* ]]; then ours=yes; fi
-            if [ -z "$ours" ] || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
-              say "#$number: not an update of $BASE by Dependabot, nor a repair by carrier"; continue
+            if ! is_ours "$author" "$branch" || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
+              say "#$number: not a pull request for $BASE that this merges"; continue
             fi
             head=$(jq -r .head.sha <<<"$pr")
             labels=$(jq -r '"," + ([.labels[].name] | join(",")) + ","' <<<"$pr")
@@ -140,7 +155,15 @@ jobs:
             if [ -n "$why" ]; then say "#$number: left open, $why"; continue; fi
             if gh pr merge "$number" --merge --match-head-commit "$head"; then
               say "#$number: merged at $head"
+              merged=yes
             else
               say "#$number: GitHub refused the merge, left open"
             fi
           done
+          if [ -n "$merged" ] && [ -n "$AFTER_MERGE" ]; then
+            if gh workflow run "$AFTER_MERGE" --ref "$BASE"; then
+              say "Started $AFTER_MERGE on $BASE"
+            else
+              say "GitHub did not start $AFTER_MERGE on $BASE: start it by hand"; exit 1
+            fi
+          fi

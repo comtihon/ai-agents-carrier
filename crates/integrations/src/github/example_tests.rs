@@ -506,6 +506,9 @@ mod reviews;
 #[path = "example_push_tests.rs"]
 mod pushes;
 
+#[path = "example_fork_tests.rs"]
+mod forks;
+
 #[path = "example_conflict_tests.rs"]
 mod conflicts;
 

@@ -24,7 +24,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
-| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; only by a [setup](#setups) | `github-reviewer`, `github-coder` |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.
@@ -80,18 +80,40 @@ need, the rules that start them, and the prerequisites. The files are part of th
 binary, and nothing is installed before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
-(other setups it brings along), `workflows`, `agents` (the shipped ones its workflows
-name for [roles](agents.md#roles) nobody else has), `needs` and `rules`, each with an `origin` that never changes. carrier's core knows nothing about what is in there. What
+(other setups it brings along), `workflows`, `at_least` (versions of them it cannot do
+without), `agents` (the shipped ones its workflows
+name for [roles](agents.md#roles) nobody else has), `needs`,
+`rules`, each with an `origin` that never changes, and `options`. carrier's core knows nothing about what is in there. What
 only the integration can do is behind one interface, `SetupSupport`
 (`crates/workflow/src/packs/setups/`): list targets, check prerequisites, install rules,
 propose changes. Another integration gets the API, the MCP tools and the wizard by
 shipping a `setups.yaml` and implementing it.
 
+An **option** has a `key`, `name`, `description` and `type`: `text`, `schedule`, `time_zone`,
+`choice` (with `choices`), `targets` (a list) or `target_settings` (by target, an object with
+`fields`). With `sets: {workflow, step, field}` it is that field of the shipped workflow: the
+default is what the pack has, the value what the installed workflow has, and applying the
+setup writes it there. Without `sets` it is only an answer for the prerequisites. The API
+returns `options: [{key, name, description, type, choices, fields, default, value}]`; `value`
+is `null` when nothing is stored, or when somebody removed the step. Send only the options that
+shall change. A workflow with a changed option counts as `modified`, and *recreate* resets it
+to the defaults.
+
+A setup without `rules`, such as one with a scheduled workflow, needs no targets. The API says
+so with `needs_targets`, which counts the setups it includes as well.
+
 - **Nothing of yours changes.** Agents, workflows and rules that are there are kept,
   edited or not. When an id belongs to something people made, the setup is refused
-  before anything is written. Applying it again adds only what is missing.
-- **Upgrades.** A new version of a shipped workflow does not replace the installed one;
-  *recreate* does, for installed ones.
+  before anything is written. Applying it again adds only what is missing, and changes
+  the options you give another value (`outcome: updated`).
+- **Upgrades.** A new version of a shipped workflow does not replace the installed one by
+  itself; *recreate* does, for installed ones. Applying a setup replaces one that is still as
+  an earlier version was shipped (`outcome: updated`) and keeps its options, its owner and
+  whether it is on. One that somebody edited stays. If it is older than the setup needs
+  (`at_least`), that is a required need `workflow`, and nothing is installed until
+  somebody resets it. carrier recognises an earlier version by its copy in
+  `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
+  one for each text that was shipped under that number.
 - **Owner.** What a setup creates belongs to the admin who applied it. Without an owner,
   everybody who may write could change what a reviewer does.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person

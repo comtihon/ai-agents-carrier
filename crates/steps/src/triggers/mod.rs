@@ -15,7 +15,7 @@ use carrier_core::{json, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 
-pub use cron::{CronConfig, Misfire, CRON};
+pub use cron::{check_schedule, check_time_zone, CronConfig, Misfire, CRON};
 pub use http::{HttpAuthMode, HttpTriggerConfig, HTTP};
 pub use pubsub::{PubsubConfig, PUBSUB};
 pub use timing::Timing;

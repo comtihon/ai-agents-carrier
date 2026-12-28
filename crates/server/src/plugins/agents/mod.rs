@@ -6,7 +6,7 @@ mod background;
 mod broker;
 mod ports;
 mod registry;
-mod routes;
+pub(super) mod routes;
 mod targets;
 
 use std::sync::Arc;
@@ -132,6 +132,7 @@ fn desk(
             retry_s: quota.retry.as_secs(),
         },
         judge: Judge { llm: llms(support), provider: llm.meta_provider.clone(), model: Some(llm.meta_model.clone()) },
+        values: base.store.key_values(),
     }
 }
 
