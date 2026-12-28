@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -261,7 +261,7 @@ async fn a_pack_is_seeded_once_and_recreate_resets_it() {
 /// reads: revokes the grants and switches it on.
 struct Contested {
     stored: Workflows,
-    races: AtomicU32,
+    races: AtomicI64,
 }
 
 #[async_trait]
@@ -289,7 +289,7 @@ impl Repository<WorkflowDefinition> for Contested {
     }
     async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<WorkflowDefinition>>> {
         let found = self.stored.get_versioned(id).await?;
-        let racing = self.races.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
+        let racing = self.races.fetch_sub(1, Ordering::SeqCst) > 0;
         if let Some(found) = found.as_ref().filter(|_| racing) {
             let mut saved = found.item.clone();
             saved.ownership.grants.clear();
@@ -316,7 +316,8 @@ async fn recreating_does_not_undo_a_change_made_meanwhile() {
         granted_at: None,
     };
     for (races, gives_up) in [(1, false), (3, false), (u32::MAX, true)] {
-        let setup = setup_with(&["global"], |stored| Arc::new(Contested { stored, races: AtomicU32::new(races) }));
+        let setup =
+            setup_with(&["global"], |stored| Arc::new(Contested { stored, races: AtomicI64::new(races.into()) }));
         setup.service.seed().await;
         let mut stored = setup.stored("brain-nightly").await.unwrap();
         stored.ownership.grants.push(grant.clone());
