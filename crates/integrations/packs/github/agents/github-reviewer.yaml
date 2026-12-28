@@ -14,7 +14,7 @@ addons:
   - type: mcp
     servers:
       github:
-        tools: ["get_*", "list_*", "search_*", "*_read"]
+        tools: ["get_*", "list_*", "search_*", "*_read", actions_get, actions_list]
         permissions:
           contents: read
           pull_requests: read

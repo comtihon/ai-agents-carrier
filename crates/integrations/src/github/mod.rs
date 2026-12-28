@@ -7,6 +7,7 @@
 //! Housekeeping jobs start what a lost webhook, a failed run or a later conflict
 //! left behind, and take back claims nobody works on.
 
+mod agent_writes;
 pub mod api;
 mod app;
 mod approval;
@@ -43,6 +44,7 @@ mod sync;
 mod tokens;
 pub mod update_type;
 
+pub(crate) use agent_writes::{forges_approval, is_known, refusal};
 pub use api::{Installation as InstallationClient, Repo};
 pub use apps_admin::{AppManifestRequest, AppRequest, AppView, AppsView};
 pub use config::ExtraApp;

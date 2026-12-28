@@ -23,6 +23,7 @@ use carrier_workflow::packs::{IntegrationScopes, Pack, GLOBAL};
 use super::settings::GitHub;
 use crate::mcp::McpServers;
 use needs::places;
+pub(super) use proposal::BRANCH as PROPOSAL_BRANCH;
 
 const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/review-pull-requests.yaml"),

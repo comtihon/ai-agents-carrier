@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::{AgentAccess, Permissions, ResolveTool, UploadTool};
+use crate::github::{is_known, refusal, AgentAccess, Permissions, ResolveTool, UploadTool};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -152,6 +152,21 @@ impl McpSession {
         Ok(Narrowing { repositories, permissions })
     }
 
+    /// Why no agent may make this call with carrier's App, whatever its grant.
+    async fn refusal(&self, tool: &str, arguments: &Object) -> Result<Option<String>> {
+        if self.upstream.server.auth != McpAuth::GithubApp || self.is_own(tool) {
+            return Ok(None);
+        }
+        let is_read_only = !is_known(tool) && {
+            let says_so = |found: &Value| found["name"] == tool && found["annotations"]["readOnlyHint"] == true;
+            self.list_tools().await?.iter().any(says_so)
+        };
+        match refusal(self.upstream.github()?, tool, arguments, is_read_only).await {
+            Err(error) if Self::is_for_the_agent(&error) => Ok(Some(error.to_string())),
+            answer => answer,
+        }
+    }
+
     /// Whether carrier itself answers calls of the tool.
     fn is_own(&self, tool: &str) -> bool {
         self.upstream.server.auth == McpAuth::GithubApp && OWN_TOOLS.contains(&tool)
@@ -238,6 +253,18 @@ impl McpService for McpSession {
         if !self.allowed(tool) {
             log("denied");
             return Ok(failed_call(&format!("tool '{tool}' is not granted to this agent")));
+        }
+        match self.refusal(tool, &arguments).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                log("denied");
+                return Ok(failed_call(&why));
+            }
+            Err(error) => {
+                log("error");
+                tracing::warn!(server = self.upstream.server.name, tool, %error, "a tool call could not be checked");
+                return Err(Error::Upstream("upstream MCP call failed".into()));
+            }
         }
         let called = async {
             if !self.is_own(tool) {
