@@ -14,7 +14,7 @@ fn ci(checkout: &str, setup: &str, node: &str) -> String {
 
 impl World {
     /// The pull request needs a newer node than its workflow has.
-    async fn needing_node_24() -> Self {
+    pub(super) async fn needing_node_24() -> Self {
         let world = Self::on(Hub::with_second_app().await, red());
         world.files(["1", "2", "1"], [&ci("v4", "v4", "22"); 3]);
         world.hub.head("abc123", json!(true));
@@ -35,7 +35,7 @@ impl World {
         self.hub.api.when(&moves, &format!("GET {REPO}/pulls/7"), 200, pr);
     }
 
-    fn proposes(&self, find: &'static str, replace: &'static str) {
+    pub(super) fn proposes(&self, find: &'static str, replace: &'static str) {
         self.visit("repair", move |_| {
             let mut result = answer(false, json!({"coder": coder(None)}))?;
             let edit = json!({"path": CI, "find": find, "replace": replace, "all": false});
@@ -44,7 +44,7 @@ impl World {
         });
     }
 
-    fn guard(&self, verdict: &'static str, meanwhile: impl FnOnce(&Hub) + Send + 'static) {
+    pub(super) fn guard(&self, verdict: &'static str, meanwhile: impl FnOnce(&Hub) + Send + 'static) {
         self.visit("workflow_guard", move |hub| {
             meanwhile(hub);
             let mut guard = qa(verdict);
@@ -53,7 +53,7 @@ impl World {
         });
     }
 
-    async fn commits(&self) -> Vec<Value> {
+    pub(super) async fn commits(&self) -> Vec<Value> {
         self.hub.api.bodies(&format!("POST {REPO}/git/commits")).await
     }
 }

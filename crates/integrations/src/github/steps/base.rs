@@ -1,6 +1,8 @@
 //! `check_base` and `fix_base`.
 
-use carrier_core::{json, Object, Result};
+use carrier_core::model::WorkflowDefinition;
+use carrier_core::step::Step;
+use carrier_core::{json, Error, Object, Result};
 use carrier_graph::NodeContext;
 
 use super::{Done, GitHubNode, Operation, Waiting};
@@ -8,6 +10,27 @@ use crate::github::api::{Installation, Repo};
 use crate::github::base::{Answer, Blocked, Look, Patient};
 use crate::shared::json::text;
 use crate::shared::steps::render;
+
+/// How conditions and templates read `base_fix` of the event.
+const READS: [&str; 3] = [".base_fix", "'base_fix'", "\\\"base_fix\\\""];
+
+/// Refuse a workflow that calls `fix_base` and does not know the run that comes
+/// of it: an agent would take the repair for any other pull request.
+pub(super) fn check_workflow(step: &Step, workflow: &WorkflowDefinition) -> Result<()> {
+    for other in &workflow.steps {
+        let text = serde_json::to_string(other).map_err(|e| Error::internal(e.to_string()))?;
+        if READS.iter().any(|read| text.contains(read)) {
+            return Ok(());
+        }
+    }
+    Err(Error::Invalid(format!(
+        "step '{}': fix_base starts this workflow again, for the pull request that repairs the base branch, and no step \
+         looks at github_event.base_fix. Add a route for that run, such as \"github_event.get('base_fix')\" to the \
+         coder, and {{github_event.brief}} to what the coder is asked (docs/github.md, \"The repair in a workflow of \
+         your own\")",
+        step.id
+    )))
+}
 
 impl GitHubNode {
     pub(super) async fn base(
@@ -61,7 +84,7 @@ impl GitHubNode {
         };
         waiting.later(every).ok_or_else(|| {
             let busy = "another run still opens the repair of the base branch";
-            failed.unwrap_or_else(|| carrier_core::Error::Conflict(busy.into()))
+            failed.unwrap_or_else(|| Error::Conflict(busy.into()))
         })
     }
 }

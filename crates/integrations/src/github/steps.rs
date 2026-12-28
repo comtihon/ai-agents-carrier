@@ -208,6 +208,9 @@ impl StepType for GitHubStep {
         if config.operation == Operation::SyncForks {
             return Ok(Arc::new(ForksNode::new(step, self.router.clone())?));
         }
+        if config.operation == Operation::FixBase {
+            base::check_workflow(step, ctx.workflow)?;
+        }
         let what = format!("github {}", config.operation.as_str());
         Ok(Arc::new(GitHubNode {
             github: Arc::clone(&self.github),

@@ -167,10 +167,12 @@ impl World {
             runtimes: Vec::new(),
             listeners: Vec::new(),
         };
-        let example = self.workflow.replace("wait_for_checks: true", "wait_for_checks: true\n    poll_seconds: 1");
-        let example = example.replace("wait_seconds: 3600", "wait_seconds: 2");
+        let example = self.workflow.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
+        for step in workflow.steps.iter_mut().filter(|step| step.config.get("wait_for_checks") == Some(&json!(true))) {
+            step.config.insert("poll_seconds".into(), json!(1));
+        }
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
         store.repository().put(&workflow).await.unwrap();
         (store, Arc::new(RunService::new(deps, RunConfig::new("test"))), workflow.id)

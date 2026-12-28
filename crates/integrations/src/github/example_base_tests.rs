@@ -33,8 +33,8 @@ fn repair(sha: &str) -> Value {
 
 /// Everything GitHub knows about pull requests 7 and 8, and 9, which carrier
 /// opens. `staging` passed `lint` days ago; it would fail now.
-async fn world() -> World {
-    let world = World::new(json!([lint(7, "failure", 0)])).await;
+async fn world_of(workflow: &'static str) -> World {
+    let world = World { workflow, ..World::new(json!([lint(7, "failure", 0)])).await };
     let hub = &world.hub;
     hub.pulls(&[update(7, "abc123"), update(8, "def456")]);
     hub.checks("def456", json!([lint(8, "failure", 0)]));
@@ -81,9 +81,59 @@ struct Flow {
     router: Arc<Router>,
 }
 
+const OWN: &str = "our-updates";
+
+/// A workflow somebody made from the first version of the shipped one, with what
+/// docs/github.md says to add.
+fn own() -> &'static str {
+    let docs = include_str!("../../../../docs/github.md").replace('\r', "");
+    let recipe = docs.split_once("{#broken-base-own-workflow}").unwrap().1;
+    let blocks: Vec<&str> = recipe.split("```yaml\n").skip(1).map(|part| part.split_once("```").unwrap().0).collect();
+    let added: Vec<Value> = serde_norway::from_str(blocks[0]).unwrap();
+    let routes: Value = serde_norway::from_str(blocks[1]).unwrap();
+
+    let first = include_str!("../../packs/github/earlier/fix-pull-requests-1b.yaml").replace('\r', "");
+    let texts = [
+        ("labels: [carrier-approved]}", "labels: [carrier-approved, carrier-waiting]}"),
+        ("      Titles, changelogs", "      {github_event.brief}\n      Titles, changelogs"),
+        (
+            "also fails on the base branch.",
+            "also fails on the base branch, unless the request says that this pull request repairs it.",
+        ),
+    ];
+    let first = texts.iter().fold(first, |text, (from, to)| {
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1)
+    });
+    let mut workflow: Value = serde_norway::from_str(&first).unwrap();
+    workflow["id"] = json!(OWN);
+    let steps = workflow["steps"].as_array_mut().unwrap();
+    for (id, new) in routes.as_object().unwrap() {
+        let step = steps.iter_mut().find(|step| step["id"] == id.as_str()).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let is_replaced = |route: &Value| {
+            let when = route["when"].as_str().unwrap_or_default();
+            when.contains("only_base_failures") || when.contains("blocked_by_repository")
+        };
+        let at = old.iter().position(is_replaced);
+        assert_eq!(at.is_none(), ["synced", "hand_over"].contains(&id.as_str()), "{id}");
+        if let Some(at) = at {
+            old.remove(at);
+        }
+        old.splice(at.unwrap_or(0)..at.unwrap_or(0), new.as_array().unwrap().clone());
+    }
+    let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
+    steps.splice(triage + 1..triage + 1, added);
+    Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
+}
+
 impl Flow {
     async fn new() -> Self {
-        let world = world().await;
+        Self::of(EXAMPLE).await
+    }
+
+    async fn of(workflow: &'static str) -> Self {
+        let world = world_of(workflow).await;
         let (store, runs, workflow_id) = world.service().await;
         let setups: Value = serde_norway::from_str(include_str!("../../packs/github/setups.yaml")).unwrap();
         let rules: Vec<Value> = [&setups[1], &setups[2]]
@@ -117,16 +167,36 @@ impl Flow {
         (done["base_repairs_started"].clone(), done["base_waits_released"].clone())
     }
 
+    async fn all(&self) -> Vec<Run> {
+        self.store.runs().list(&RunFilter { limit: 50, ..RunFilter::default() }).await.unwrap().0
+    }
+
     async fn ended(&self) -> Vec<RunStatus> {
-        let (runs, _) = self.store.runs().list(&RunFilter { limit: 50, ..RunFilter::default() }).await.unwrap();
-        runs.iter().map(|run| run.status).collect()
+        self.all().await.iter().map(|run| run.status).collect()
     }
 }
 
 /// What really happened: a new version of a linter fails every pull request.
 #[tokio::test]
 async fn one_repair_unblocks_two_updates_and_no_person_is_asked() {
-    let flow = Flow::new().await;
+    one_repair_unblocks_two_updates(&Flow::new().await).await;
+}
+
+/// The same for a workflow of somebody's own with a rule of its own, as in
+/// docs/github-setup.md: it repairs the base branch, and it goes on afterwards.
+#[tokio::test]
+async fn a_workflow_of_somebodys_own_gets_the_repair_and_the_released_updates() {
+    let flow = Flow::of(own()).await;
+    let rule = json!({"name": "dependabot", "events": ["check_run"], "pull_request": true, "repos": ["acme/api"],
+        "authors": ["dependabot[bot]"], "exclude_labels": ["carrier-fixing", "carrier-needs-human", "carrier-approved"],
+        "wait_for_all_checks": true, "on_conflict": true, "dedupe": "pr_head", "restart_on_conflict": true,
+        "restart_ignores_labels": ["carrier-approved"], "action": "workflow", "workflow_id": OWN});
+    flow.world.hub.policy(json!({ "rules": [rule] })).await;
+    one_repair_unblocks_two_updates(&flow).await;
+    assert!(flow.all().await.iter().all(|run| run.graph_id == OWN));
+}
+
+async fn one_repair_unblocks_two_updates(flow: &Flow) {
     let hub = &flow.world.hub;
     // No agent works on either of them: nothing is scripted.
     flow.checked(7, "abc123").await;
@@ -174,7 +244,12 @@ async fn one_repair_unblocks_two_updates_and_no_person_is_asked() {
 /// Carrier may not run checks again, so a coder finds out.
 #[tokio::test]
 async fn the_finding_of_a_coder_opens_the_repair_too() {
-    let world = world().await;
+    for workflow in [EXAMPLE, own()] {
+        a_finding_opens_the_repair(world_of(workflow).await).await;
+    }
+}
+
+async fn a_finding_opens_the_repair(world: World) {
     world.hub.api.on(RERUN, 403, json!({"message": "Resource not accessible by integration"}));
     world.hub.checks("tip", json!([lint(5, "success", 72)]));
     world.visit("repair", |hub| {
@@ -193,7 +268,12 @@ async fn the_finding_of_a_coder_opens_the_repair_too() {
 /// Only a weaker check would help: that is for a person, and no other repair.
 #[tokio::test]
 async fn a_repair_no_commit_can_make_goes_to_a_person() {
-    let world = world().await;
+    for workflow in [EXAMPLE, own()] {
+        nobody_repairs_a_repair(world_of(workflow).await).await;
+    }
+}
+
+async fn nobody_repairs_a_repair(world: World) {
     let mut seven = update(7, "abc123");
     seven["head"]["ref"] = json!("carrier/fix-base-tip");
     world.hub.pulls(&[seven]);
@@ -207,4 +287,29 @@ async fn a_repair_no_commit_can_make_goes_to_a_person() {
     world.run_for(payload).await;
     world.asked("only without the lint").await;
     assert!(world.hub.api.calls(OPEN).await.is_empty());
+}
+
+/// The main App may not change workflow files, and need not: the change is
+/// checked, reviewed and committed with the other App.
+#[tokio::test]
+async fn a_repair_of_a_workflow_file_is_committed_with_the_second_app() {
+    for workflow in [EXAMPLE, own()] {
+        let world = World { workflow, ..World::needing_node_24().await };
+        world.proposes("node-version: 22", "node-version: 24");
+        world.guard("pass", |_| ());
+        world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+        let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
+            "pr_author": "carrier-test[bot]", "base_fix": {"start": "abc123", "checks": ["test"]}, "brief": "Repair it."});
+        let run = world.run_for(payload).await;
+        assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
+        assert_eq!(world.commits().await.len(), 1);
+        assert!(run.state["github_event"]["brief"] == "Repair it.");
+        for request in world.hub.api.requests().await {
+            let path = request.url.path();
+            if request.method.as_str() != "GET" && path.starts_with(&format!("{REPO}/git/")) {
+                assert_eq!(request.headers["authorization"], "Bearer ghs_inst43", "{path}");
+            }
+        }
+        assert!(world.hub.api.calls(OPEN).await.is_empty());
+    }
 }

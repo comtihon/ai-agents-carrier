@@ -73,7 +73,9 @@ fn granted(hub: &Hub, permissions: Value) {
 
 async fn step(hub: &Hub, number: u64, changes: Value) -> Result<NodeOutcome, NodeError> {
     let config = with(json!({"id": "step", "type": "github"}), changes);
-    let step = build(&GitHubStep::new(hub.github.clone(), hub.effects.clone()), config, json!([])).unwrap();
+    let knows =
+        json!([{"id": "s", "type": "switch", "routes": [{"when": "github_event.get('base_fix')", "next": "END"}]}]);
+    let step = build(&GitHubStep::new(hub.github.clone(), hub.effects.clone()), config, knows).unwrap();
     let mut ctx = context(json!({
         "trigger_payload": {"repo": "acme/api", "pr_number": number, "installation_id": "42"},
         "trigger_info": {"rule": RULE},
@@ -287,6 +289,19 @@ async fn a_repair_is_not_opened_where_it_makes_no_sense() {
     hub.checks("merged", json!([job(7, "lint", "failure", 1)]));
     assert!(why(&hub).await.contains("repairs the base branch itself"));
 
+    // Neither does the update of a fork, unless only its branch looks so.
+    let from = |owner: &str| {
+        let head = json!({"ref": "carrier/upstream-sync-1", "sha": "abc123", "repo": {"full_name": owner}});
+        with(blocked(7, "abc123", &[]), json!({ "head": head }))
+    };
+    let hub = broken().await;
+    hub.pulls(&[from("acme/api")]);
+    assert!(why(&hub).await.contains("brings a fork up to date"));
+    assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+    let hub = broken().await;
+    hub.pulls(&[from("evil/api")]);
+    assert_eq!(fix(&hub, 7, "").await["status"], "waiting");
+
     // The base branch is somebody's unfinished work.
     let hub = broken().await;
     let head = json!({"ref": "staging", "sha": "tip", "repo": {"full_name": "acme/api"}});
@@ -297,6 +312,23 @@ async fn a_repair_is_not_opened_where_it_makes_no_sense() {
     let hub = broken().await;
     granted(&hub, json!({"issues": "write", "contents": "read"}));
     assert!(why(&hub).await.contains("contents: write"));
+}
+
+/// Else its agents would work on the repair as on any other pull request.
+#[tokio::test]
+async fn a_workflow_that_does_not_know_repairs_cannot_ask_for_one() {
+    let hub = Hub::start().await;
+    let kind = GitHubStep::new(hub.github.clone(), hub.effects.clone());
+    let built = |others: Value| build(&kind, json!({"id": "fix", "type": "github", "operation": "fix_base"}), others);
+    let route = |when: &str| json!([{"id": "s", "type": "switch", "routes": [{"when": when, "next": "END"}]}]);
+    for others in [json!([]), route("github_event['pr_author'] == 'x'"), json!([{"id": "base_fix", "type": "switch"}])]
+    {
+        let refused = built(others).err().unwrap().to_string();
+        assert!(refused.contains("'fix'") && refused.contains("github_event.base_fix"), "{refused}");
+    }
+    for when in ["github_event.get('base_fix')", "github_event[\"base_fix\"]", "github_event.base_fix"] {
+        assert!(built(route(when)).is_ok(), "{when}");
+    }
 }
 
 #[tokio::test]

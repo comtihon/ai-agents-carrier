@@ -514,7 +514,10 @@ steps:
 
 Limits: one repair at a time per base branch, one per commit of it, three a week.
 A repair gets three runs, then a person is asked, and it never leads to another
-repair. A pull request is started again at most three times per head commit. No
+repair. The [update of a fork](github-setup.md#forks) leads to none either: it goes on
+when its checks fail on the fork, too. Other pull requests in a fork get a repair as
+everywhere; the workflow `carrier-fork-merge.yml` never merges it.
+A pull request is started again at most three times per head commit. No
 routing rule matches a repair, `auto_merge` rules included: a person merges it, or
 the [merge workflow](github-setup.md#dependabot-from-zero) with `BASE_FIXES`.
 
@@ -531,6 +534,88 @@ instead, when
 A check that was red on the base branch and turns green when it runs again fails
 by chance. Then the failed jobs of the pull request run again, once per head
 commit, and no agent starts for it.
+
+#### The repair in a workflow of your own {#broken-base-own-workflow}
+
+`check_base` and `fix_base` work in every workflow that a routing rule starts for a pull
+request. `github.reconcile` starts **the workflow that called `fix_base`**, under any id:
+once for the repair, with `github_event.base_fix` and `github_event.brief`, and again for each
+pull request that waited. The routing rule stays as it is; it needs no entry for carrier's own
+pull requests. A workflow with `fix_base` that never looks at `github_event.base_fix` cannot be
+saved: its agents would take the repair for any other pull request.
+
+This is for a workflow made from an earlier version of `fix-pull-requests`; other names of
+steps need the same routes. **Add these steps** after `triage`:
+
+```yaml
+- id: check_base
+  type: github
+  operation: check_base
+  wait_seconds: 3600
+  max_loops: 4
+  output_key: base
+- id: diagnosed
+  type: switch
+  routes:
+    - {when: "base['result']['status'] == 'broken'", next: fix_base}
+    - {when: "base['result']['status'] == 'rerun'", next: before}
+    - {next: repair}
+- id: fix_base
+  type: github
+  operation: fix_base
+  diagnosis: "{work.blocked_by_repository}"
+  max_loops: 4
+  output_key: repair_of_base
+- id: base_told
+  type: switch
+  routes:
+    - {when: "repair_of_base['result']['status'] == 'waiting'", next: tell_waiting}
+    - {when: "work.get('blocked_by_repository')", next: tell_repository}
+    - {next: tell_base}
+- id: tell_waiting
+  type: github
+  operation: comment
+  text: >-
+    The checks fail because {github_event.base_branch} is broken, not because of this pull
+    request. carrier repairs that in {repair_of_base.result.url}. This pull request continues
+    by itself afterwards; nobody has to do anything here.
+- {id: waiting, type: github, operation: add_labels, labels: [carrier-waiting], next: END}
+```
+
+**Add these routes** to steps that are there. In `triage`, `repair` and `decide` they take the
+place of the route about `only_base_failures` or `blocked_by_repository`; in `synced` and
+`hand_over` they come first:
+
+```yaml
+synced:
+  # The repair begins with an empty commit: nothing to wait for.
+  - when: "github_event.get('base_fix') and sync['result']['head_sha'] == github_event['base_fix']['start']"
+    next: repair
+triage:
+  - {when: "ready['result']['checks']['state'] == 'red' and github_event.get('base_fix')", next: repair}
+  - {when: "ready['result']['checks']['state'] == 'red'", next: check_base}
+repair:
+  - {when: "work.get('blocked_by_repository') and github_event.get('base_fix')", next: tell_repository}
+  - {when: "work.get('blocked_by_repository')", next: fix_base}
+decide:
+  - {when: "ready['result']['checks']['only_base_failures']", next: sync_first}
+hand_over:
+  - {when: "github_event.get('base_fix')", next: approve}
+```
+
+**Change three texts:**
+
+- `unapprove` removes `carrier-waiting`, too: `labels: [carrier-approved, carrier-waiting]`.
+- The `request_template` of `validate` and `repair` gets the line `{github_event.brief}`. It is
+  empty for other pull requests.
+- The coder is told to leave alone what also fails on the base branch: add *unless the request
+  says that this pull request repairs it*.
+
+A repair that has to change a workflow file takes the usual way: the coder reports
+`proposed_change`, and `check_workflow`, `workflow_guard` and `commit_workflow` bring it in with
+the App `workflows`. So the main App needs no **Workflows** permission. What the
+[rules](#changes-agents-may-not-push) do not allow is left to a person, as are repairs that need
+such a file when the workflow lacks these steps.
 
 ### Stale claims
 
@@ -948,7 +1033,8 @@ default 3600; `poll_seconds`, default 30) and answers
 finds the open one, and remembers that this one waits for it. `diagnosis`
 (optional) is what an agent found out; it is passed on as data. The answer is
 `{"status": "waiting", "number", "url"}`, or `{"status": "person", "reason"}` when
-carrier opens none. The run it starts gets `github_event.base_fix` and
+carrier opens none: never for a pull request that repairs the base branch itself, or
+that brings a fork up to date. The run it starts gets `github_event.base_fix` and
 `github_event.brief`. Label and comment are up to the workflow; the label has to be
 `carrier-waiting`, or `carrier-needs-human` for `person`, because those are the ones
 `github.reconcile` removes. The App needs **Contents** and **Pull requests: write**.
