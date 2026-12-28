@@ -4,6 +4,7 @@
 //! every agent connection carrier asks for, it dials a data socket back, which
 //! then carries ACP exactly as a pod's socket does.
 
+mod availability;
 mod control;
 mod enrollment;
 mod hub;
