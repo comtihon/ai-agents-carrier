@@ -72,16 +72,17 @@ impl Reporter {
         // The parser's own message may quote the key.
         let dsn: Dsn = dsn.expose().trim().parse().map_err(|_| "is not a valid DSN")?;
         let release = settings.release.clone().map_or(Cow::Borrowed(env!("CARGO_PKG_VERSION")), Cow::Owned);
-        let client = Client::with_options(ClientOptions {
-            dsn: Some(dsn),
-            release: Some(release),
-            environment: Some(Cow::Owned(settings.environment.clone())),
-            transport: Some(transport),
-            default_integrations: false,
-            send_default_pii: false,
-            before_send: Some(Arc::new(scrub::event)),
-            ..ClientOptions::default()
-        });
+        let mut options = ClientOptions::new()
+            .release(release)
+            .environment(settings.environment.clone())
+            .default_integrations(false)
+            .send_default_pii(false)
+            .before_send(scrub::event);
+        // Both are set directly: the builder takes neither a parsed DSN nor a
+        // shared factory.
+        options.dsn = Some(dsn);
+        options.transport = Some(transport);
+        let client = Client::with_options(options);
         Ok(Some(Self { client, traces_sample_rate: settings.traces_sample_rate as f32 }))
     }
 
