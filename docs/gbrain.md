@@ -112,6 +112,7 @@ the API key (KMS ciphertext or a Secret Manager reference; never shown).
 | `GET/PUT/DELETE /api/v1/integrations/gbrain` | the global brain's override |
 | `GET/PUT/DELETE /api/v1/integrations/gbrain/teams/{team_id}` | a team's override |
 | `GET /api/v1/integrations/gbrain/brains` | brains the caller can reach, with status |
+| `GET /api/v1/integrations/gbrain/server-jobs`, `PUT …/server-jobs/{job}` | [server-wide jobs](#server-wide-jobs) and the brains they are enabled for |
 
 A URL may use `http` only for a host in `EGRESS_ALLOWED_INTERNAL_HOSTS`
 (typically the in-cluster service, `gbrain.gbrain.svc.cluster.local`) and
@@ -179,8 +180,9 @@ visible to integration admins only.
 | `gbrain_next_item` | `items: "{plan.result.items}"`, `max_usd?`, `output_key?` | Loop head of an agentic phase: the next planned item per visit, `None` when done or when the next item's `max_usd` would exceed the budget. |
 
 `brain` defaults to the workflow's team brain, else the global one; it may be
-`global` or the workflow's own team id, never another team's. Every step
-accepts `ignore_errors`.
+`global` or the workflow's own team id, never another team's — except through
+`server`, for [server-wide phases](#server-wide-jobs). Every step accepts
+`ignore_errors`.
 
 **Agentic phases** (synthesize, patterns, drift, enrich_thin) are
 `gbrain_call plan_maintenance` → `gbrain_next_item` → an agent step per item
@@ -188,13 +190,103 @@ accepts `ignore_errors`.
 step's `brain_write_prefixes: "{item.slug_prefixes}"` narrows that visit's
 brain grant to the item's prefixes (each still inside
 `GBRAIN_WRITE_PREFIXES_ALLOWED`; a prefix *inside* an allowlisted one counts),
-and gbrain validates and writes the submitted result itself.
+and gbrain validates and writes the submitted result itself. In a workflow of
+this integration the agent step may name its brain, `brain: "{plan.brain}"`:
+its `/mcp/brain` grant is then for the brain the items were planned for.
 
 **Default workflows.** When a brain is first connected (global or a team's),
 the [gbrain pack](integration-packs.md) is created for it, every workflow
-switched off: sync on change, embedding backfill, facts, lint/integrity, the
-daily pass and the four dream phases. See `graphs/integrations/gbrain/README.md`
-for what each does and why it is static or agentic.
+switched off: per brain what gbrain limits to the brain's own source, and once
+per gbrain server what concerns the whole server. See
+`graphs/integrations/gbrain/README.md` for what each does and why it is static
+or agentic.
+
+### Server-wide jobs
+
+Several brains may be sources of **one gbrain server**. Many maintenance phases
+do the same work whichever of them asks: there is one ingest queue, one
+checkout, one set of chunks without embedding. carrier runs such a phase once
+per server, and only for brains it is **enabled for**.
+
+| Job | Phases | What it does |
+|---|---|---|
+| `sync` | `sync` | updates the server's one checkout (`sync.repo_path`) and imports what changed |
+| `ingest` | `ingest` | writes received captures as pages |
+| `embed` | `embed` | embeds every chunk without embedding |
+| `facts` | `facts_drain` | absorbs the queue of facts work |
+| `lint` | `lint`, `backlinks` | checks and repairs the pages of the checkout |
+| `synthesize` | `synthesize` | agents write pages from the server's transcripts, **into the brain the job runs for** |
+| `drift` | `drift` | agents check takes of all sources; the report goes to the source `default` |
+| `maintenance` | `fence_repair`, `content_repair`, `unindexed_files`, `resolve_symbol_edges`, `recompute_emotional_weight`, `grade_takes`, `edge_contradictions`, `claim_conflicts`, `synthesize_people`, `standing_questions`, `ideas`, `chronicle`, `conversation_facts_backfill`, `skillopt`, `learning_derive`, `purge`, `bookkeeping_gc`, and any phase carrier does not know | the other phases that go over all sources |
+
+Limited to the brain's own source, and so not in this list: `extract`,
+`extract_facts`, `extract_atoms`, `synthesize_concepts`, `consolidate`,
+`propose_takes`, `calibration_profile`, `orphans`, `schema-suggest`,
+`patterns`, `enrich_thin`. The classification follows gbrain's code
+(`crates/integrations/src/gbrain/jobs.rs`); `needs_source` of
+`list_maintenance_phases` says something else.
+
+**Enabled for brains.** Super admins only:
+
+- `GET /api/v1/integrations/gbrain/server-jobs` →
+  `{jobs: [{key, name, description, phases, brains}], servers: [{server, brains: [{id, name}]}]}`.
+  `brains` of a job are the ids (`global` or a team id) it is enabled for;
+  `servers` shows which brains carrier takes to be on one server.
+- `PUT /api/v1/integrations/gbrain/server-jobs/{job}` with
+  `{"brains": ["<id>", …]}`, all brains the job is enabled for, on every
+  server; the answer is that of the GET. `[]`: it runs nowhere. 400 names
+  unknown brains, 404 is an unknown job.
+
+The setting only allows: whether something runs still depends on a workflow
+that is switched on. It applies to **every** `gbrain_maintenance` step and to
+`gbrain_call` of `run_maintenance`, `plan_maintenance` and
+`submit_maintenance_result`, also in copies and edited workflows. A step that
+may not run ends well, with `{ok: true, skipped: true, reason}`.
+
+*Default.* A brain that is alone on its server has every job enabled. When a
+second one joins a server, it gets none, and of brains that appear on a server
+together none does: which one runs a job decides whose credential pays and, for
+`synthesize`, which brain the pages go to. carrier decides this once, when it
+first sees the brain; a brain that already has a workflow switched on keeps
+the jobs of its phases (this is what an upgrade goes by).
+
+**`brain: server`** in a step or a `gbrain_events` trigger is a brain on the
+server of the workflow's own brain that the job is enabled for: the own one if
+it is, else the global one, else the first by id. With none, the step is
+skipped and the trigger does not poll. A trigger sees only events of sources
+its brain's credential covers; the schedules of the default workflows catch
+the others.
+
+**Once.** For each server and phase carrier makes sure that
+
+- *no two runs work at the same time.* A second one is skipped with the reason;
+  one that an event started first waits, up to half an hour, because the other
+  run may have passed what the event is about. The agentic phases are held from
+  the plan until the run ends. A run that died, was cancelled or was deleted
+  holds nothing back.
+- *no two runs serve the same time.* The same schedule expression at the same
+  scheduled time, or the same gbrain event, is served by one run, whichever
+  workflow, copy, brain or replica it comes from; carrier remembers it for 7
+  days. A failed run keeps its time: retry that run. Different schedules that
+  meet at one time both run, one after the other or one of them skipped.
+
+A run started by a person is bound to the first rule only. A `dry_run` does not
+use up a time.
+
+**What this cannot do.**
+
+- gbrain cannot limit a server-wide phase to some sources. While `embed` or
+  `maintenance` is enabled for *one* brain of a server, it also works on pages
+  of the others, on that brain's credential. To keep a brain out altogether,
+  give it a gbrain server of its own, or enable the job for no brain.
+- Two brains are on one server when host, port and path of their URLs are the
+  same (case, default ports, a trailing dot or slash do not matter; `localhost`
+  is `127.0.0.1` and `::1`). Another DNS name, an IP address, a proxy or a
+  gateway in front of the same gbrain is **not** recognised, and server-wide
+  jobs then run once per address: configure all brains of a server with the
+  same URL. The GET shows how carrier sees it.
+- Work that runs longer than a day without a call to gbrain loses its turn.
+- gbrain itself, or another carrier, may run the same phases.
 
 ### Setting up the executor credential
 

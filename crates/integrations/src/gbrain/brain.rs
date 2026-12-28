@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::brains::Shared;
 use super::client::BrainClient;
 use super::settings::{
-    check_namespace, check_timeout, check_tool_prefix, check_url, AuthRequest, AuthSettings, BrainAuth,
+    check_namespace, check_timeout, check_tool_prefix, check_url, server_of, AuthRequest, AuthSettings, BrainAuth,
     BrainDeployment, OAuthClient, API_KEY, CLIENT_SECRET, DEFAULT_NAMESPACE, DEFAULT_TIMEOUT, WAKE_SECRET,
 };
 use crate::shared::cache::Cached;
@@ -125,6 +125,17 @@ impl Brain {
     /// `global`, or the id of its team.
     pub fn id(&self) -> &str {
         self.team.as_ref().map_or(GLOBAL, |team| &team.id)
+    }
+
+    /// For people.
+    pub(super) fn name(&self) -> String {
+        self.team.as_ref().map_or_else(|| "Default".into(), |t| t.name.clone().unwrap_or_else(|| t.id.clone()))
+    }
+
+    /// The gbrain server it is on: brains with the same one share its
+    /// server-wide maintenance. `None` without usable settings.
+    pub async fn server(&self) -> Option<String> {
+        self.usable().await.map(|active| server_of(&active.client.url))
     }
 
     /// The settings in effect, `None` when the brain is not configured. A

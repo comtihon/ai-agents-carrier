@@ -66,6 +66,9 @@ pub struct SetupContext {
     pub brain_access: BrainAccess,
     pub brain_write_prefixes: Vec<String>,
     pub team_id: Option<String>,
+    /// The team whose brain the agent gets instead of `team_id`'s; empty = the
+    /// global one.
+    pub brain_team: Option<String>,
     /// The run whose id names the workspace archive: a step continued after a
     /// usage limit keeps the first attempt's.
     pub workspace_run_id: String,
@@ -124,6 +127,9 @@ pub struct AgentSetup {
     data_sources: BTreeMap<String, Vec<String>>,
     brain: BrainAccess,
     brain_prefixes: Vec<String>,
+    /// See [`SetupContext::brain_team`].
+    #[serde(default)]
+    brain_team: Option<String>,
 }
 
 /// Where the parts of a setup come from.

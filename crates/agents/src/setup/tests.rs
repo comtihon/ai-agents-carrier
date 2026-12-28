@@ -204,6 +204,26 @@ async fn brain_access_is_the_lower_of_both() {
 }
 
 #[tokio::test]
+async fn a_step_of_gbrain_may_choose_the_brain() {
+    for (chosen, of_grant, offered) in [(None, "t", 1), (Some("t2"), "t2", 1), (Some(""), "", 1), (Some("off"), "", 0)]
+    {
+        let grants = Granting::default();
+        let ctx = SetupContext {
+            brain_access: BrainAccess::Read,
+            team_id: Some("t".into()),
+            brain_team: chosen.map(str::to_owned),
+            ..SetupContext::default()
+        };
+        let mut audience = audience(Binding::Bearer);
+        audience.scope.team_id = Some("t".into());
+        let setup = build(&agent(json!({"brain_access": "read"})), &ctx, &grants).await;
+        assert_eq!(servers(&setup.issue(&grants, &audience).await).len(), offered);
+        let minted = grants.minted.lock().unwrap();
+        assert!(minted.iter().all(|(scope, _)| scope.team_id.as_deref() == Some(of_grant)), "{minted:?}");
+    }
+}
+
+#[tokio::test]
 async fn prompt_and_workspace() {
     let agent = agent(json!({
         "agent_input": {"system_prompt": "You code.", "compression_level": "lite", "llm_provider": "openai"},

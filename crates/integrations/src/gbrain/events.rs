@@ -14,8 +14,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::brain::{Brain, GLOBAL};
-use super::brains::{BrainRef, Brains};
+use super::brains::BrainRef;
 use super::client::{BrainCall, BrainClient};
+use super::jobs::{first_server_phase, Place, ServerJobs};
 use super::steps::TRIGGER_TYPE;
 use super::NAMESPACE;
 use crate::shared::claims::Claims;
@@ -95,7 +96,7 @@ struct Summary {
 
 /// Starts runs from gbrain's events.
 pub struct BrainEvents {
-    brains: Arc<Brains>,
+    jobs: Arc<ServerJobs>,
     workflows: Arc<dyn Repository<WorkflowDefinition>>,
     starter: Arc<dyn RunStarter>,
     store: Arc<dyn KeyValueStore>,
@@ -134,17 +135,21 @@ impl Due {
     fn key(&self) -> String {
         format!("{}:{}", self.workflow.id, self.step.id)
     }
+
+    fn brain(&self) -> BrainRef {
+        BrainRef::from(self.trigger.brain.as_deref().unwrap_or_default())
+    }
 }
 
 impl BrainEvents {
     /// `store` remembers how far each trigger has read.
     pub fn new(
-        brains: Arc<Brains>,
+        jobs: Arc<ServerJobs>,
         workflows: Arc<dyn Repository<WorkflowDefinition>>,
         starter: Arc<dyn RunStarter>,
         store: Arc<dyn KeyValueStore>,
     ) -> Self {
-        Self { brains, workflows, starter, claims: Claims::new(Arc::clone(&store), NAMESPACE), store }
+        Self { jobs, workflows, starter, claims: Claims::new(Arc::clone(&store), NAMESPACE), store }
     }
 
     async fn triggers(&self) -> Result<Vec<Due>> {
@@ -160,9 +165,17 @@ impl BrainEvents {
         Ok(found)
     }
 
-    async fn brain_of(&self, due: &Due) -> Result<Arc<Brain>> {
-        let named = BrainRef::from(due.trigger.brain.as_deref().unwrap_or_default());
-        self.brains.for_step(due.workflow.ownership.team_id.as_deref(), &named).await
+    /// `None`: the server-wide job of the workflow is enabled for no brain, so
+    /// a run would only be skipped.
+    async fn brain_of(&self, due: &Due) -> Result<Option<Arc<Brain>>> {
+        let (team, named) = (due.workflow.ownership.team_id.as_deref(), due.brain());
+        match first_server_phase(&due.workflow).filter(|_| named == BrainRef::Server) {
+            Some(phase) => Ok(match self.jobs.place(team, &named, phase).await? {
+                Place::At(brain) => Some(brain),
+                Place::Nowhere(_) => None,
+            }),
+            None => self.jobs.brains().for_step(team, &named).await.map(Some),
+        }
     }
 
     /// Look for events of every trigger whose interval has passed.
@@ -232,7 +245,7 @@ impl BrainEvents {
             return Ok(None);
         }
         position.polled_at_ms = time;
-        let brain = self.brain_of(due).await?;
+        let Some(brain) = self.brain_of(due).await? else { return Ok(None) };
         let client = brain.client().await?;
         let read = self.read_pages(due, &brain, &client, &key, &mut position).await;
         self.save(&key, &position).await?;
@@ -348,7 +361,8 @@ impl BrainEvents {
         }
         let id = Some(text(&payload["brain_id"]).trim().to_owned()).filter(|id| !id.is_empty());
         let id = id.unwrap_or_else(|| GLOBAL.into());
-        let brain = if id == GLOBAL { Arc::clone(self.brains.global()) } else { self.brains.team(&id).await };
+        let brains = self.jobs.brains();
+        let brain = if id == GLOBAL { Arc::clone(brains.global()) } else { brains.team(&id).await };
         let secret = brain.usable().await.map(|active| active.wake_secret.clone()).unwrap_or_default();
         let message = [timestamp.as_bytes(), b".", nonce.as_bytes(), b".", body].concat();
         // An unknown brain gets the answer of a bad signature.
@@ -360,7 +374,10 @@ impl BrainEvents {
         }
         let mut woken = Vec::new();
         for due in self.triggers().await? {
-            if self.brain_of(&due).await.is_ok_and(|brain| brain.id() == id) {
+            let Ok(Some(of_trigger)) = self.brain_of(&due).await else { continue };
+            // gbrain names one brain, whoever its server-wide jobs run for.
+            let same_server = due.brain() == BrainRef::Server && of_trigger.server().await == brain.server().await;
+            if of_trigger.id() == id || same_server {
                 woken.push(due);
             }
         }

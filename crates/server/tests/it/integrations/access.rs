@@ -84,6 +84,7 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         ("GET", "gbrain/teams/t"),
         ("PUT", "gbrain/teams/t"),
         ("DELETE", "gbrain/teams/t"),
+        ("GET", "gbrain/server-jobs"),
     ] {
         let refused = call(&writer, method, path).await.expect(403);
         assert_eq!(refused, json!({ "detail": "Integration settings need super admin" }), "{method} {path}");
