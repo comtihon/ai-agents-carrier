@@ -82,7 +82,7 @@ fn folder<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 fn refuse_aliases(yaml: &str) -> Result<()> {
     for event in Parser::new_from_str(yaml) {
         match event {
-            Ok((Event::Alias(_), _)) => return invalid("does not parse: YAML aliases are not allowed"),
+            Ok((Event::Alias { .. }, _)) => return invalid("does not parse: YAML aliases are not allowed"),
             Ok(_) => {}
             Err(error) => return invalid(format!("does not parse: {}", cut(&error.to_string(), 200))),
         }
