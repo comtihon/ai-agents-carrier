@@ -1,0 +1,20 @@
+default_key: gbrain-events
+pack_version: "1"
+name: "gbrain events"
+description: >-
+  Looks for new events of the brains that gbrain triggers listen to. Each
+  trigger is polled no more often than its poll_interval_s says.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 15s
+    request_template: "gbrain events"
+    next: run
+  - id: run
+    type: maintenance
+    job: gbrain.poll_events
+    output_key: result
+    next: END

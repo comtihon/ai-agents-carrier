@@ -1,0 +1,154 @@
+//! Removes a finished run's directories on connected machines.
+//!
+//! Best effort: a machine that is offline, runs an older proxy or did not
+//! allow it keeps the directory until its own clean-up.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use carrier_core::model::Run;
+use carrier_core::ports::RunStore;
+use carrier_core::{json, Value};
+
+use super::hub::CallError;
+use super::RunnerHub;
+
+/// Where runs of older versions recorded their directories.
+const STATE_PREFIX: &str = carrier_core::live::RUNNER_WORKSPACE;
+const IN_USE_TRIES: u32 = 5;
+const IN_USE_DELAY: Duration = Duration::from_secs(1);
+
+/// See the module documentation.
+#[derive(Clone)]
+pub struct RunnerWorkspaces {
+    hub: Arc<RunnerHub>,
+    runs: Arc<dyn RunStore>,
+}
+
+struct Recorded {
+    runner_id: String,
+    dir: String,
+    state_key: Option<String>,
+}
+
+/// Every directory of `run`, each once.
+fn recorded(run: &Run) -> Vec<Recorded> {
+    let current = run.runner_workspaces.iter().map(|w| (w.runner_id.clone(), w.dir.clone(), None));
+    let old = run.state.iter().filter(|(key, _)| key.starts_with(STATE_PREFIX)).filter_map(|(key, value)| {
+        let text = |field: &str| value[field].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        Some((text("runner_id")?, text("dir")?, Some(key.clone())))
+    });
+    let mut found: Vec<Recorded> = Vec::new();
+    for (runner_id, dir, state_key) in current.chain(old) {
+        if !found.iter().any(|r| r.runner_id == runner_id && r.dir == dir) {
+            found.push(Recorded { runner_id, dir, state_key });
+        }
+    }
+    found
+}
+
+/// The machine checks this too. A path that names its own parent is never the
+/// directory of a run.
+fn is_safe(dir: &str) -> bool {
+    let parts: Vec<&str> = dir.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    !parts.contains(&"..") && parts.last().is_some_and(|last| *last != ".")
+}
+
+impl RunnerWorkspaces {
+    pub fn new(hub: Arc<RunnerHub>, runs: Arc<dyn RunStore>) -> Self {
+        Self { hub, runs }
+    }
+
+    /// How many directories of `run` are gone. `forget`: take them off the run
+    /// document, which must still exist.
+    pub async fn remove(&self, run: &Run, forget: bool) -> usize {
+        let mut gone = Vec::new();
+        for place in recorded(run) {
+            let (run_id, runner_id, dir) = (&run.id, &place.runner_id, &place.dir);
+            if !is_safe(dir) {
+                tracing::warn!(run_id, runner_id, dir, "unsafe workspace directory not removed");
+                continue;
+            }
+            match self.ask_to_remove(runner_id, dir).await {
+                Ok(answer) if answer["removed"] == true || answer["reason"] == "absent" => gone.push(place),
+                Ok(answer) => tracing::info!(run_id, runner_id, dir, reason = %answer["reason"], "workspace kept"),
+                Err(error) => tracing::info!(run_id, runner_id, dir, %error, "workspace kept"),
+            }
+        }
+        if forget && !gone.is_empty() {
+            if let Err(error) = self.forget(&run.id, &gone).await {
+                tracing::warn!(run = run.id, %error, "removed workspaces stay recorded");
+            }
+        }
+        gone.len()
+    }
+
+    /// The run's last agent may still be shutting down in the directory.
+    async fn ask_to_remove(&self, runner_id: &str, dir: &str) -> Result<Value, CallError> {
+        let mut tries = 1;
+        loop {
+            let answer = self.hub.call(runner_id, "_proxy/remove_workspace", json!({ "dir": dir })).await?;
+            if answer["reason"] != "in use" || tries == IN_USE_TRIES {
+                return Ok(answer);
+            }
+            tries += 1;
+            tokio::time::sleep(IN_USE_DELAY).await;
+        }
+    }
+
+    async fn forget(&self, run_id: &str, gone: &[Recorded]) -> carrier_core::Result<()> {
+        let dirs: Vec<(String, String)> = gone.iter().map(|r| (r.runner_id.clone(), r.dir.clone())).collect();
+        self.runs.remove_workspaces(run_id, &dirs).await?;
+        let keys: Vec<String> = gone.iter().filter_map(|r| r.state_key.clone()).collect();
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            self.runs.unset_state(run_id, &keys).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_that_are_not_a_runs() {
+        for (dir, safe) in [
+            ("/work/run-1", true),
+            ("C:\\work\\run-1", true),
+            ("/work/../etc", false),
+            ("/work/..", false),
+            ("/work/.", false),
+            ("C:\\work\\..\\x", false),
+            ("/", false),
+            ("", false),
+        ] {
+            assert_eq!(is_safe(dir), safe, "{dir}");
+        }
+    }
+
+    #[test]
+    fn both_forms_are_read_once() {
+        let mut run: Run = Run::new("r", "w", "");
+        run.runner_workspaces.push(carrier_core::model::RunnerWorkspace {
+            step_id: "a".into(),
+            runner_id: "m".into(),
+            dir: "/w/r".into(),
+            recorded_at: chrono::Utc::now(),
+        });
+        run.state = json!({
+            "_runner_workspace_a": {"runner_id": "m", "dir": "/w/r"},
+            "_runner_workspace_b": {"runner_id": "n", "dir": "/x/r"},
+            "_runner_workspace_c": {"runner_id": "n"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let found: Vec<_> = recorded(&run).into_iter().map(|r| (r.runner_id, r.dir, r.state_key)).collect();
+        assert_eq!(
+            found,
+            [("m".into(), "/w/r".into(), None), ("n".into(), "/x/r".into(), Some("_runner_workspace_b".into())),]
+        );
+    }
+}

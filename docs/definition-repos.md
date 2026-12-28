@@ -24,9 +24,9 @@ marketplace of ready-made ones.
 | `poll_interval_s` | How often carrier fetches the repository (60 – 86400, default 300). A webhook makes it fetch at once. |
 | `auth` | `{"kind": "none"}`, `{"kind": "token", "username", "token": <secret>}` (HTTPS; `username` defaults to `x-access-token`, which GitHub accepts; GitLab wants `oauth2`) or `{"kind": "ssh", "private_key": <secret>, "known_hosts": "<line(s)>"}`. |
 
-A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted with
-Cloud KMS before it is stored, needs `INTEGRATION_SECRET_KMS_KEY` or
-`DATASOURCE_SECRET_KMS_KEY`), `{"secret_ref": "…"}` (a Secret Manager
+A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted
+before it is stored, needs `INTEGRATION_SECRET_KMS_KEY`,
+`DATASOURCE_SECRET_KMS_KEY` or `INTEGRATION_SECRET_LOCAL_KEY`), `{"secret_ref": "…"}` (a Secret Manager
 reference) or `{"from_config": "ENV_NAME"}` (a backend config value). A
 reference must be bound to the repository's host in `SECRET_HOST_BINDINGS`. A
 secret is never returned by the API, written to logs, put on a command line or
@@ -185,6 +185,8 @@ Management MCP tools (super admins): `list_definition_repos`,
   environment (no user or system git config, no prompts, no askpass), only the
   `https` and `ssh` protocols, no redirects, no hooks, no submodules, no
   symlinks, a timeout, and its own temporary directory.
+* git must be 2.37 or newer for `https` (2.31 for `ssh`): older versions ignore
+  the pinning to the checked address, so carrier refuses to sync with them.
 * HTTPS credentials go to git through the environment (`GIT_CONFIG_*`), never
   the command line or the URL; an SSH key is written to a `0600` file in a
   private temporary directory and removed afterwards. Host keys are pinned.

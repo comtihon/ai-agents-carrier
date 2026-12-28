@@ -44,7 +44,7 @@ metadata:
     app.kubernetes.io/instance: {{ $.Release.Name }}
 rules:
   # One-shot script pods and their payload ConfigMaps
-  # (app/infrastructure/orchestration/script_sandbox.py).
+  # (crates/steps/src/sandbox/k8s.rs).
   - apiGroups: [""]
     resources: ["pods", "configmaps"]
     verbs: ["get", "list", "watch", "create", "delete"]
@@ -128,7 +128,7 @@ spec:
         + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
   validations:
     # A projected ServiceAccount token is allowed only for carrier's own
-    # audience (agent identity, app/infrastructure/auth/agent_identity.py):
+    # audience (agent identity, crates/auth/src/identity):
     # the API server rejects such a token, so it grants nothing in-cluster.
     - expression: >-
         !has(object.spec.volumes) ||

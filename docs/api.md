@@ -14,7 +14,7 @@ GET    /api/v1/step-types                     step types the caller may use: {st
 POST   /api/v1/workflows/runs                 start a run
 GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
 GET    /api/v1/workflows/runs/{id}            get run status
-GET    /api/v1/workflows/runs/{id}/trace      get LangSmith / token trace
+GET    /api/v1/workflows/runs/{id}/trace      steps entered, LLM and tool calls, tokens, latency and errors (see "Trace" below)
 POST   /api/v1/workflows/runs/{id}/approve    approve a paused run
 POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
 
@@ -47,6 +47,12 @@ GET    /api/v1/events/{id}                    get event definition
 PUT    /api/v1/events/{id}                    update event definition
 DELETE /api/v1/events/{id}                    delete event definition
 ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
+ALL    /mcp/management                        MCP tools that manage carrier itself (see mcp-integrations.md)
+
+# Chat (see "Chat" below)
+POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
+POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
+ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
@@ -90,8 +96,14 @@ POST   /api/v1/integrations/github/manifest   "Create GitHub App": the App manif
 GET    /api/v1/integrations/github/installations             connected installations (super admin)
 POST   /api/v1/integrations/github/installations/{id}/refresh  re-read one from GitHub (super admin)
 DELETE /api/v1/integrations/github/installations/{id}        stop acting on one (super admin)
-GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards (super admin)
-PUT    /api/v1/integrations/github/policy     store them (super admin)
+GET    /api/v1/integrations/github/apps       additional GitHub Apps with source, status, permissions and installations (super admin; no secret values)
+PUT    /api/v1/integrations/github/apps/{name}  add one or change its UI override: app_id, kms_key_version, private_key (super admin)
+DELETE /api/v1/integrations/github/apps/{name}  remove what the UI stored; the deployment's App of that name applies again (super admin)
+POST   /api/v1/integrations/github/apps/{name}/test      ask GitHub about it anew (super admin)
+POST   /api/v1/integrations/github/apps/{name}/manifest  "Create on GitHub": manifest with only the permissions asked for, no webhook (super admin)
+GET    /api/v1/integrations/github/app-names  their names, for the workflow editor (write permission; nothing else about them)
+GET    /api/v1/integrations/github/policy     routing rules and auto-merge guards, and their `revision` (super admin)
+PUT    /api/v1/integrations/github/policy     store them; with the `revision` they were made from, 409 when somebody changed them since (super admin)
 GET    /api/v1/integrations/gbrain            effective gbrain settings, their source and status (super admin; never the API key)
 GET    /api/v1/integrations/gbrain/brains     the configured brains the caller can reach, each with its status (any user)
 GET    /api/v1/integrations/gbrain/teams/{id} one team's brain settings, like the global ones (super admin)
@@ -100,8 +112,12 @@ DELETE /api/v1/integrations/gbrain/teams/{id} remove it: the team's GBRAIN_TEAMS
 PUT    /api/v1/integrations/gbrain            store a UI override, effective immediately (super admin)
 DELETE /api/v1/integrations/gbrain            remove the override: the deployment's settings apply again (super admin)
 POST   /api/v1/integrations/gbrain/wake       gbrain's wake push (no user auth; X-Gbrain-Timestamp/Nonce/Signature HMAC): poll its outbox now
-GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, name, ...}] (super admin)
+GET    /api/v1/integrations/{integration}/default-workflows[?team_id=]  the pack's default workflows: [{default_key, workflow_id, state, enabled, awaits_setup, name, ...}] (super admin)
 POST   /api/v1/integrations/{integration}/default-workflows/recreate     body {team_id?}: reset them to the pack, keep on/off → {recreated, created} (super admin)
+GET    /api/v1/integrations/{integration}/setups        what the integration can set up: {configured, suggested, skipped, targets, setups: [{key, installed, needs_targets, agents, options, needs, ...}]}; `needs_targets`: targets have to be selected for it (super admin)
+POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}: the same with the prerequisites of these targets; changes nothing (super admin)
+POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones and change the options that are given (targets may be empty for setups without `needs_targets`) → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
+POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)
@@ -112,6 +128,24 @@ DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are de
 POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
+
+# Connected apps (see connected-apps.md)
+POST   /api/v1/apps/connections               an app asks: {kind, name, url, version} → {connection_id, poll_token, code, approve_url, expires_at, interval_s} (no auth)
+GET    /api/v1/apps/connections/{id}/poll     the app, Bearer poll_token → {status}, once with {app_id, token}
+POST   /api/v1/apps/connections/redeem        {key, kind, name, url, version} → {app_id, token} (no auth; a key works once)
+POST   /api/v1/apps/connections/lookup        {id, code} → who asks
+POST   /api/v1/apps/connections/{id}/approve  {code, agents} → the app (WRITE)
+POST   /api/v1/apps/connections/{id}/deny     {code}
+POST   /api/v1/apps/keys                      {kind, name?, agents} → {app, key} (once, WRITE)
+GET    /api/v1/apps                           your apps; a super admin sees all
+PATCH  /api/v1/apps/{id}                      {workflows?, agents?}: what it may start and use
+DELETE /api/v1/apps/{id}                      disconnect; its agents and workflows are deleted
+GET    /api/v1/apps/self                      the app, Bearer token: its workflows, agents and their models
+DELETE /api/v1/apps/self                      disconnect
+POST   /api/v1/apps/self/rotate               → {token}; the old one works until the new one is used
+POST   /api/v1/apps/self/runs                 {workflow_id, agent_id?, model?, title, input, images} → {run_id}
+GET    /api/v1/apps/self/runs/{id}[?wait=25]  {status, finished, output, error}; waits up to 25 s for the end
+DELETE /api/v1/apps/self/runs/{id}            stop it
 
 # Approval callbacks (no auth)
 POST   /api/v1/callbacks/{run-id}/approve
@@ -136,3 +170,41 @@ GET    /api/v1/{datasources|agents|workflows}/{id}/grants/candidates   {users: [
 POST   /api/v1/{datasources|agents|workflows}/{id}/grants   {grantee_type: user|workflow, grantee_id, access: read|read_write}
 DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
 ```
+
+There is no generated description of the API: `/docs`, `/redoc` and `/openapi.json` do not exist.
+
+## Refused bodies
+
+A body that does not have the expected form answers 422 with every error in it, at most 20:
+`{"detail": [{"type", "loc": ["body", "field", ...], "msg", ...}]}`.
+
+## Who decided
+
+Approving, rejecting, deciding a case and vetoing record who did it. For a signed-in user that is
+always the user of the token; `decided_by_name`, `decided_by_id` and `by` in the body are ignored.
+They count only for callers that are no user (a service with an API key, or a deployment without
+authentication), which act for the person they name.
+
+## Chat
+
+An assistant with the management MCP tools, the tools of the configured MCP servers and the data
+sources the caller sees. Every tool runs with the permissions of the caller. The answer is
+`text/event-stream`; each event is one `data: {json}` line:
+
+| Event | Fields |
+|---|---|
+| `token` | `content`: text of the assistant |
+| `workflow_started` | `run_id`, `workflow_id`, `workflow_name` |
+| `ask_context` | `questions`, `thread_id`: the assistant waits; answer with `/chat/resume` |
+| `done` | `thread_id`: send it with the next message |
+| `error` | `message` |
+
+A conversation is stored after every message, belongs to the user who began it and survives a
+restart. Closing the connection ends the turn.
+
+## Trace
+
+`trace_data` of a run has `llm_calls`, `tool_calls`, `state_transitions`, `token_usage`,
+`latency_ms` and `errors`. Every list keeps its first 200 entries and `dropped` counts the rest.
+Texts are cut to 300 characters and secrets in them are masked. Time in which a run waits for a
+person or a callback is not part of the latency.

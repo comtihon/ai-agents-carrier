@@ -89,7 +89,7 @@ addons:
 | `enabled` | `true` | `false` turns the server off (like `false`). |
 | `preset` | `custom` | `full`, `read_write`, `read_only`, `issues` or `custom`. Only remembered for the UI. |
 | `tools` | `null` | fnmatch globs; a tool must match one of them **and** the ceiling. `null` = no extra limit. |
-| `permissions` | `null` | GitHub App permissions (`contents`, `issues`, `pull_requests`, `checks`, `statuses`, `actions`, `metadata`, `workflows`, …) → `read` or `write`. The installation token carrier mints for this agent carries exactly these, so GitHub itself refuses anything else. `null` = everything the App has. `auth: github_app` servers only. |
+| `permissions` | `null` | GitHub App permissions (`contents`, `issues`, `pull_requests`, `checks`, `statuses`, `actions`, `metadata`, `workflows`, …) → `read` or `write`. The installation token carrier mints for this agent carries exactly these, so GitHub itself refuses anything else. `null` = everything the App has except `workflows`: writing workflow files means running code with the repository's secrets, so that has to be named here. `auth: github_app` servers only. |
 | `git_read` | `true` | Read-only git clone credentials (if the server has `git_read` and the step lists `github_repositories`). Also needs `contents` to be readable under `permissions`. |
 
 `true` and `{preset: full}` grant exactly what `true` always did. An empty
@@ -102,6 +102,10 @@ the tool lists travel in the agent's grant and are checked on both
 `tools/list` and `tools/call`, the permissions go into the minted token.
 A server that is not brokered cannot be narrowed; if a level narrows one
 anyway, the server is withheld (logged).
+
+For `auth: github_app` servers the broker also refuses what
+[no agent may do](github.md#agents-never), whatever the level: writing to the default or a
+protected branch, merging, and changing carrier's own labels.
 
 **Workflows narrow further.** A static agent step, a `dynamic` step and an
 `agent_pool` entry take `mcp_access: {<server>: <level> | null}` with the same
@@ -142,7 +146,8 @@ has a `command` (the binary the agent needs on PATH), an `env` (how each
 variable is filled: a literal `value`, `from_config` a backend key, or
 `github_app: true` for a GitHub App installation token), and optionally
 `cli_tools` (CLI invocations exposed as MCP-style tool calls), `bash_match`
-and a `workspace_hook`. `GET /api/v1/agents/tools` lists them with whether
+and a `workspace_hook`. A `github_app: true` token is the agent's own to use, without
+[carrier's checks](github.md#agents-never): give it only the `permissions` it needs. `GET /api/v1/agents/tools` lists them with whether
 their env resolves (`configured`).
 
 At run time:
@@ -206,11 +211,20 @@ send approval requests to a Slack channel. The `human_approval` step's
 `notify` block targets Slack via webhook or the bot token. Agent questions
 also go to that channel when it is configured.
 
-### LangSmith tracing
+**Always set `SLACK_SIGNING_SECRET`.** It is how carrier knows that a button click
+(`/api/v1/callbacks/slack/interactive`) or a thread reply
+(`/api/v1/callbacks/slack/events`) comes from Slack. These paths take no other
+credential. Without the secret:
 
-Set `LANGCHAIN_TRACING_V2=true` and `LANGCHAIN_API_KEY` to send all LLM calls
-to LangSmith. The LangSmith run URL is included in the run trace response
-(`GET /runs/{id}/trace`).
+- With `SLACK_BOT_TOKEN` set, requests are accepted unchecked: anyone who can
+  reach these paths can approve, reject and answer in the name of any Slack user.
+  Carrier logs an error at every start.
+- Without `SLACK_BOT_TOKEN`, only the Approve and Reject buttons of a run work,
+  as sent by a `notify` block to a Slack webhook. They do what `{approve_url}` and
+  `{reject_url}` do. Everything else is refused with 403.
+
+`{approve_url}` and `{reject_url}` need no login: whoever has the link, or knows
+the id of the run, can decide. Send them only to people who may.
 
 ### OpenHands code execution
 

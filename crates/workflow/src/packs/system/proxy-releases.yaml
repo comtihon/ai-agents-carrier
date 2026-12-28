@@ -1,0 +1,19 @@
+default_key: proxy-releases
+pack_version: "1"
+name: "Proxy releases"
+description: >-
+  Looks for a new release of acp-web-proxy to offer to runners.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 1h
+    request_template: "Proxy releases"
+    next: run
+  - id: run
+    type: maintenance
+    job: runners.proxy_release
+    output_key: result
+    next: END

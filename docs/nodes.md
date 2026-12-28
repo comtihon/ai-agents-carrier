@@ -52,7 +52,8 @@ Starts a run on a schedule.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `schedule` | yes | — | 5-field cron expression. A step without one is not registered. |
+| `schedule` | one of | — | 5-field cron expression, read as standard cron does: weekdays are 0 or 7 (Sunday) to 6 (Saturday) or names (`mon-fri`), and when both the day of the month and the day of the week are restricted, a day that matches either fires. |
+| `every` | one of | — | An interval instead: `15s`, `5m`, `2h`. A step with neither starts nothing. |
 | `timezone` | no | `UTC` | IANA zone the expression is read in. An unknown zone falls back to UTC with a warning. |
 | `request_template` | no | `Scheduled run of <workflow id>` | The run's `request`. Only `{now}` (ISO timestamp) and `{date}` (`YYYY-MM-DD`) are replaced. |
 | `misfire` | no | `skip` | A fire more than `misfire_grace_s` late: `skip` drops it, `catch_up_once` runs it once. |
@@ -62,7 +63,7 @@ Starts a run on a schedule.
 
 **Writes:** `{triggered_at, type: "cron"}` under `output_key`.
 
-The schedule is stored in MongoDB (`schedules`) and shared by every carrier
+The next time of each schedule is stored in MongoDB and shared by every carrier
 replica: each fire starts exactly one run, whichever replicas are up. Saving
 the workflow reschedules it, disabling it stops the fires, and switching it
 back on starts from the next fire time (no catch-up of the time it was off).
@@ -261,9 +262,11 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
 | `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
 | `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `github_fallback_app` | no | — | GitHub App that commits the agent's [merges with workflow files](github.md#merges-with-workflow-files) in these repos. No template. |
 | `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
 | `user_template` | no | — | The agent's whole task, templated from state. The run's `request` and the rest of state stay out of the prompt unless `input_mapping` names them. |
+| `images` | no | — | ACP agents only: one placeholder, such as `"{input.images}"`, that names the pictures shown to the agent with its task. A [connected app](connected-apps.md) sends pictures with a run; the state only holds references to them. The step fails if the agent cannot look at pictures. |
 | `model`, `reasoning_effort`, `acp_config_options` | no | agent's | ACP agents only: session options for this step (see below). Templated; a value that renders empty is dropped. |
 | `success_criteria` | no | — | A mapping checked without an LLM (`required`, `equals`, `matches`, optional `llm` text for the meta-LLM), or plain text for the meta-LLM only. See *Step outcome*. |
 | `fail_criteria` | no | — | Text for the meta-LLM quality gate. |
@@ -398,24 +401,106 @@ it when the work does not have a fixed shape.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). |
+| `agent_pool` | yes | — | Agents the meta-agent may use: `agent_id`, `max_instances` (1–32, default 1), `categories` (empty = any), per-workflow `runtime` / `addons` as on agent steps, and `mcp_access` (narrows that agent's MCP servers in its jobs, on top of the step's). `role`, `optional` and `when`: see [roles](#dynamic-roles). |
+| `independent_of` | no | `[]` | Dynamic steps whose workers must not work in this one. See [roles](#dynamic-roles). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
-| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`). When set, the meta-agent does not plan; it only reacts to events. |
+| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
-| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4). |
+| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
-| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). |
+| `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
+| `github_fallback_app` | no | — | GitHub App that commits the jobs' [merges with workflow files](github.md#merges-with-workflow-files), as on an agent step. |
 | `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
 | `request_template` | no | `{request}` | The request the meta-agent plans from. Templated. |
 | `output_key` | no | step id | Where the result goes. |
 
-**Writes:** `{status, summary, error, jobs}` under `output_key`, where `jobs`
-maps each job id to its category, agent, status and output. Decisions a person
-made are appended to `approval_history`.
+**Writes** under `output_key`; `output_mapping` (`{result key: state key}`)
+copies single fields. Decisions a person made are appended to
+`approval_history`.
+
+| Key | Meaning |
+|---|---|
+| `status`, `summary`, `error` | How the step ended: `completed`, `needs_human` or `failed`. |
+| `jobs` | Job id → its category, agent, status and output. |
+| `approved` | `true` when the step completed and, if any job reported a `head_sha`, `validated_head_sha` is the one pushed last. A plan that pushes commits and has no validation job is never approved. |
+| `validated_head_sha` | The commit the latest finished validation job passed: the last one the jobs it depends on had pushed when it started. `null` when it did not pass, or there was none. |
+| `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
+| `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
+| `needs_human`, `needs_human_question` | Only when a person must act. |
+| `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
+| `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
+
+**Commits and validation:** a `fail` verdict sends the work back to its coder.
+A coder that then reports no new `head_sha` is escalated (in `bypass`: the step
+ends with `needs_human`). When no commit can help, because the failing check
+fails on the base branch, too, or for something outside the change, the coder
+returns `outside_change: "<why>"` instead. That ends the step as `completed`
+with `approved: false` and the reason in `blocked_by_repository`, so that the
+workflow can report it once. Next to a new `head_sha` the field is ignored.
+
+**Roles:**{#dynamic-roles} an entry of `agent_pool` can ask for a role, or for one of several in
+order of preference. `agent_id` then names the place for the `plan` and is the agent
+to use when nobody has the role:
+
+```yaml
+agent_pool:
+  - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
+  - role: researcher
+    optional: true
+    categories: [planning]
+    when: "look['result']['internal_sources'] == True"
+```
+
+[Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
+two places. Without an agent for a role and without `agent_id` the step fails, unless
+the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
+changed by others than the workflow's owner, unless an integration shipped it: somebody
+could have made another agent of that name.
+
+`independent_of: [<step id>, …]` on the step keeps out every agent that did more than
+validate in those dynamic steps of the run, so that nobody checks their own work. When
+nobody else is left for a place, the step ends with `needs_human` and `approved: false`.
+
+`when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
+unless it holds, also when it cannot be evaluated, and an agent that has the role then
+takes no other place of the pool either.
+
+**Asking another agent:**{#dynamic-helper} a job of the `plan` with `helper: <agent_id or role>` can
+answer once with `delegate: "<what to look up>"`. The helper gets the request as a job
+of its own, and the job that asked runs again with the result, without a decision of
+the meta-agent. When the helper fails, or nobody has its role, the job is told so and
+goes on.
+
+**Files a job may not push:**{#proposed-change} a coder that needs a change in such a file pushes
+the rest and returns the exact edits:
+
+```json
+{"summary": "…", "head_sha": "…",
+ "proposed_change": {"reason": "why it is needed",
+   "edits": [{"path": "ci/build.yml", "find": "version: 22", "replace": "version: 24", "all": false}]}}
+```
+
+`find` is text that is in the file exactly once, or anywhere with `all: true`.
+The step then ends as `completed` with `approved: false` and the change in
+`proposed_change`. No validation runs: the work is not complete before somebody
+decided about the edits. It wins over `outside_change`. At most 50 edits, 8000
+bytes per text; a change that cannot be read is logged and ignored.
+
+What becomes of the change is up to the workflow. Route on it first:
+
+```yaml
+routes:
+  - {when: "work.get('proposed_change')", next: check_workflow}
+```
+
+A workflow that does not know the field sees `needs_human: true` with the reason
+and the paths in `needs_human_question`. The `github` step can check and commit
+such changes in workflow files of GitHub Actions:
+[Changes agents may not push](github.md#changes-agents-may-not-push).
 
 **Pausing:** a decision that needs a person pauses the run at the step
 (`waiting_approval`) with Approve / Reject; jobs already running keep running.
@@ -425,6 +510,9 @@ Rejecting a decision is an instruction to the meta-agent, not the end of the
 run.
 
 **Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+An answer of the meta-agent that cannot be used is sent back twice with what is
+wrong; after that it is asked again later (30 seconds, 2 and 8 minutes, also
+across restarts) while running jobs go on. Then the step fails.
 A job attempt that hits its runtime's usage limit fails the step when the
 workflow has `fail_on_quota: true` (the default). Otherwise it is not a
 failure: the job waits for the quota and runs again, without using a retry or
@@ -434,6 +522,30 @@ asking the meta-agent ([usage limits](workflows.md#usage-limits-and-credits-fail
 agent step, so runtimes, add-ons and the quality gate apply. The step is
 validated on save: an empty pool, a job slot no pool agent may fill, or an
 inconsistent `plan` is refused.
+
+#### Token budget {#dynamic-token-budget}
+
+`limits.token_budget` is a whole number of at least 1; without it, or with
+`null`, there is no limit. `0` is refused.
+
+* Counted are input (cached input included) and output tokens of every agent
+  job, attempt and resume, of the quality gate on their output, and of the
+  meta-agent. They add up over **all runs for the same pull request**
+  (`repo#pr_number` of the run's `trigger_payload`, whatever the workflow), or
+  over the run when no pull request started it. Deleting a run does not give
+  its tokens back.
+* The budget is checked before every start and whenever usage arrives: when an
+  attempt ends, and while it works if its agent reports live usage. An agent
+  that reports only at the end can go over the budget by one attempt.
+* When it is used up, no job starts, running ones are stopped, and the step
+  ends with `needs_human: true`, `budget_exceeded: true` and one question that
+  names the used and the allowed tokens, in every `automation` mode.
+* `tokens_used` is `{input, cached_input, output, total}`: `cached_input` is
+  part of `input`, `total` is `input + output`. `usage_unknown_jobs` lists the
+  jobs with an attempt that did not say what it used, or was cut off; the real
+  number is higher then. ACP adapters report usage with the end of a turn, if
+  at all; HTTP agents with `token_usage` in their final output, or live with
+  `__token__:` messages.
 
 ### `execute` — run a coding task in OpenHands {#execute}
 
@@ -463,7 +575,7 @@ OpenHands configured on the backend.
 so a restarted run resumes the same conversation.
 
 **Failure:** by default the error is stored under `output_key` and the step
-marks itself failed, so the run stops at the next step. Without OpenHands
+marks itself failed, so the run stops there. Without OpenHands
 configured, the step writes `"OpenHands not configured"` and the run goes on.
 
 ---
@@ -493,7 +605,7 @@ Calls a tool of a configured MCP integration directly, without an LLM.
 decoded; binary ones become a placeholder. The text is cut at 4,000 characters.
 
 **Failure:** an unknown tool or a tool error is stored (under `output_key`, else
-`error`) and the run stops at the next step.
+`error`) and the run stops there.
 
 **Gotchas:** every argument is sent as a string; a placeholder for a missing key
 sends an empty string (logged as a warning). For structured or long output, use
@@ -540,8 +652,7 @@ injected service token. Do not put tokens in a workflow definition; use a
 
 ### `slack` — post to or read from a chat provider {#slack}
 
-One step type for every chat provider: `provider` names an implementation
-registered in `app.infrastructure.messaging` (`slack` today).
+One step type for every chat provider; `provider` names it (`slack` today).
 
 ```yaml
 - id: read_commands
@@ -590,11 +701,35 @@ registered in `app.infrastructure.messaging` (`slack` today).
 `history` / `thread`: a list of `{id, channel, text, author, thread_id}`, with
 Slack's own `ts` / `user` / `thread_ts` names added.
 
-**Failure:** an error is stored and the run stops at the next step, unless
+**Failure:** an error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
 credential never lives in a workflow, and errors are scrubbed of it.
+
+### `github` — one operation on a GitHub issue or pull request {#github}
+
+Acts as the connected GitHub App, without an agent: `get_issue` (default),
+`comment`, `add_labels`, `remove_labels`, `merge`, `check_pr_open`,
+`sync_branch` (bring a pull request's branch up to date), `check_mergeable`
+(no conflicts, the expected head, and what its checks say), `check_base` (do the
+red checks fail on the base branch, too?) or `fix_base` (one pull request that
+repairs it). Fields and output
+are documented in [GitHub: the `github` step](github.md#the-github-step).
+
+```yaml
+- id: ready
+  type: github
+  operation: check_mergeable
+  expected_head_sha: "{sync.result.head_sha}"
+  wait_for_checks: true
+```
+
+**Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
+the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
+is set. `merge`, `sync_branch`, `check_mergeable`, `check_base` and `fix_base` may
+wait; the run survives a restart meanwhile. They and `check_pr_open` end the run as cancelled when
+the pull request is closed, except that `merge` fails.
 
 ### `sentry` — one operation on one Sentry issue {#sentry}
 
@@ -641,7 +776,7 @@ set. An unknown `operation` makes the workflow fail to load.
 
 **Writes:** `{message_id, topic}`.
 
-**Failure:** the error is stored and the run stops at the next step, unless
+**Failure:** the error is stored and the run stops there, unless
 `ignore_errors` is set.
 
 **Gotchas:** publishing is closed by default. The resolved topic must match a
@@ -753,7 +888,7 @@ Ordered `parts`, each a `data_source` part, a `python` part, or a nested
   and destructive operations (use a `data_source` step for those).
 
 **Failure:** a failing part fails the step, keeps the trace up to the failure,
-and the run stops at the next step.
+and the run stops there.
 
 ### `python` — run a script {#python}
 
@@ -782,7 +917,7 @@ both are present the library copy wins. See
 | `code` | one of | — | Inline script. |
 | `script_id` | one of | — | Library script id. |
 | `stream` | no | — | State key holding a `data_source` result; the script gets `records()`, `stream_records` and `stream_truncated`. |
-| `sandbox` | no | `true` | Run isolated. `false` runs inside the backend process and needs ADMIN. |
+| `sandbox` | no | `true` | Run isolated. `false` runs it as a child process with the backend's environment and credentials, and needs ADMIN. |
 | `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
 | `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
 | `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
@@ -810,7 +945,9 @@ kernel without `CONFIG_SECCOMP_FILTER`), the sandbox refuses to run the script.
 Because of it, a sandboxed `python` step needs only WRITE on every runtime,
 `local` included. Only `sandbox: false` needs ADMIN (when
 `AUTH_ENFORCE_PERMISSIONS` is on). Use `sandbox: false` only for trusted
-infrastructure code: it can read the backend's environment and credentials.
+infrastructure code: it can read the backend's environment and credentials. It
+has Python's standard library, and what the image was built with
+(`--build-arg SCRIPT_PACKAGES="…"`).
 
 Sandbox defaults come from `SCRIPT_SANDBOX_IMAGE`, `SCRIPT_SANDBOX_TIMEOUT` and
 `SCRIPT_SANDBOX_MEMORY_MB`.
@@ -869,7 +1006,7 @@ a last-seen timestamp. Needs `use_storage: true` on the workflow.
 `{key, saved: true}`. `delete`: `{key, deleted: true}`. `keys`: a list of keys.
 
 **Failure:** storage switched off, a missing key name, an unknown action or a
-value over the limit fails the step and stops the run at the next step.
+value over the limit fails the step and stops the run.
 
 **Gotchas:** a step can only reach its own workflow's entries; the owner is not
 configurable.
@@ -946,8 +1083,8 @@ routed to the end, so the steps after it run exactly once.
 - A step that records its error in state instead of failing (an `llm` or
   `python` step, for example) counts as a normal arrival and can win. Check its
   output downstream if that matters.
-- It changes what runs, not when: LangGraph steps are synchronous across
-  branches, so the steps after it still wait while another branch is busy.
+- The steps after it start at once, while other branches may still be busy.
+  Those are not stopped; the run ends when all of them have.
 
 ### `workflow` — start another workflow {#workflow}
 

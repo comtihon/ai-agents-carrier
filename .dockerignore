@@ -1,0 +1,9 @@
+# Only what the image is built from: everything else, a local .env above all,
+# stays out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!graphs
+graphs/*
+!graphs/integrations

@@ -1,0 +1,20 @@
+default_key: github-release-claims
+pack_version: "1"
+name: "GitHub stale claims"
+description: >-
+  Removes the claim label from pull requests that no unfinished run works on, so that they are picked up again.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 15m
+    request_template: "GitHub stale claims"
+    next: run
+  - id: run
+    type: maintenance
+    job: github.release_claims
+    params: {label: carrier-fixing, max_attempts: 2, min_age_minutes: 15}
+    output_key: result
+    next: END

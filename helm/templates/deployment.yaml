@@ -5,6 +5,10 @@ metadata:
   name: {{ include "ai-agents-carrier.fullname" . }}
 spec:
   replicas: {{ .Values.replicaCount }}
+{{- with .Values.strategy }}
+  strategy:
+{{ toYaml . | indent 4 }}
+{{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "ai-agents-carrier.name" . }}
@@ -31,6 +35,11 @@ spec:
       securityContext:
 {{ toYaml . | indent 8 }}
 {{- end }}
+      # On SIGTERM the backend finishes open requests, stops its runs and ends
+      # their leases, so that the next pod continues them at once. Killed
+      # before that, it leaves runs that wait for their leases to run out.
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      # No `command`: the image starts the backend, whichever version it is.
       containers:
         - name: backend
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -40,9 +49,9 @@ spec:
 {{ toYaml . | indent 12 }}
 {{- end }}
           ports:
-            - containerPort: 8000
+            - containerPort: {{ .Values.config.PORT | default 8000 }}
               name: http
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey }}
+{{- if include "ai-agents-carrier.hasConfig" . }}
           envFrom:
             - configMapRef:
                 name: {{ include "ai-agents-carrier.fullname" . }}-config
@@ -82,13 +91,10 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
-          # A startup probe, because this container's boot is genuinely slow:
-          # a uvx install for the jira MCP server, 63 tools, every workflow
-          # definition. The liveness probe below used to police that window
-          # and killed the container mid-boot whenever anything made startup a
-          # little slower. With a startupProbe the liveness probe does not run
-          # until the app has answered once, so liveness means "wedged" again
-          # rather than "slow to start".
+          # The port opens once MongoDB answered and its indexes exist, which
+          # can take minutes on the first start against a large database. The
+          # liveness probe does not run until the app has answered once, so it
+          # means "wedged" and not "slow to start".
           startupProbe:
             httpGet:
               path: /health

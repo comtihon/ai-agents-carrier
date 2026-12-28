@@ -1,0 +1,21 @@
+default_key: github-reconcile
+pack_version: "2"
+name: "GitHub pull request follow-ups"
+description: >-
+  Starts the workflow of a pull request again when its run failed, when the pull
+  request got a conflict afterwards, or when something was pushed during the run.
+  Gives approvals that only waited for the checks.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 10m
+    request_template: "GitHub pull request follow-ups"
+    next: run
+  - id: run
+    type: maintenance
+    job: github.reconcile
+    output_key: result
+    next: END

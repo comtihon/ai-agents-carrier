@@ -27,4 +27,5 @@ These pages are the reference for running and configuring it.
 | Give agents tools | [MCP integrations](mcp-integrations.md), [Sentry](sentry.md), [GitHub](github.md), [Shared memory (gbrain)](gbrain.md), [Add-ons](add-ons.md) |
 | Control who can do what | [Access control](access-control.md) |
 | Deploy to Kubernetes | [Deployment (Helm)](deployment.md) |
+| Upgrade from the Python version | [Moving to the Rust version](migration-to-rust.md) |
 | Call the REST API | [API reference](api.md) |
