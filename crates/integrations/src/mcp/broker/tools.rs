@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::{AgentAccess, Permissions, ResolveTool, UploadTool};
+use crate::github::{is_known, refusal, AgentAccess, CheckLogsTool, Permissions, ResolveTool, UploadTool};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -22,7 +22,7 @@ use crate::shared::json::{string_list, text};
 type ToolLists = Arc<Mutex<HashMap<String, (Vec<Value>, Instant)>>>;
 
 /// Tools of a GitHub App server that carrier itself answers.
-const OWN_TOOLS: [&str; 2] = [ResolveTool::NAME, UploadTool::NAME];
+const OWN_TOOLS: [&str; 3] = [ResolveTool::NAME, UploadTool::NAME, CheckLogsTool::NAME];
 
 /// `/mcp/proxy/<server>` without its HTTP part.
 pub struct McpBroker {
@@ -152,31 +152,58 @@ impl McpSession {
         Ok(Narrowing { repositories, permissions })
     }
 
+    /// Why no agent may make this call with carrier's App, whatever its grant.
+    async fn refusal(&self, tool: &str, arguments: &Object) -> Result<Option<String>> {
+        if self.upstream.server.auth != McpAuth::GithubApp || self.is_own(tool) {
+            return Ok(None);
+        }
+        let is_read_only = !is_known(tool) && {
+            let says_so = |found: &Value| found["name"] == tool && found["annotations"]["readOnlyHint"] == true;
+            self.list_tools().await?.iter().any(says_so)
+        };
+        match refusal(self.upstream.github()?, tool, arguments, is_read_only).await {
+            Err(error) if Self::is_for_the_agent(&error) => Ok(Some(error.to_string())),
+            answer => answer,
+        }
+    }
+
     /// Whether carrier itself answers calls of the tool.
     fn is_own(&self, tool: &str) -> bool {
         self.upstream.server.auth == McpAuth::GithubApp && OWN_TOOLS.contains(&tool)
     }
 
     /// The limits for one of [`OWN_TOOLS`], when this agent has it: its grant
-    /// must allow the tool, name the repositories and let it write to them.
+    /// must allow the tool and either let it read checks or, for the tools that
+    /// write, name the repositories and let it write to them.
     pub(super) fn own_limits(&self, tool: &str) -> Option<Narrowing> {
         if !self.is_own(tool) || !self.allowed(tool) {
             return None;
         }
         let limits = self.narrowing().ok()?;
-        let writes = own_access(&self.upstream, &limits).ok()?.can_write();
-        writes.then_some(limits)
+        let access = own_access(&self.upstream, &limits).ok()?;
+        let has_it = if tool == CheckLogsTool::NAME { access.can_read("checks") } else { access.can_write() };
+        has_it.then_some(limits)
     }
 
-    async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<Value> {
-        let access = own_access(&self.upstream, limits)?;
+    /// The App the step's author named for merges with workflow files.
+    fn fallback_app(&self) -> Option<&str> {
+        self.sender.grant.mcp_opts.get(&self.upstream.server.name)?.get("fallback_app")?.as_str()
+    }
+
+    /// The answer, and the App that wrote instead of the agent's token.
+    async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<(Value, Option<String>)> {
+        let access = AgentAccess { fallback_app: self.fallback_app(), ..own_access(&self.upstream, limits)? };
         let answer = match tool {
             UploadTool::NAME => self.announce(access, arguments).await,
+            CheckLogsTool::NAME => CheckLogsTool(access).call(arguments).await,
             _ => ResolveTool(access).call(arguments).await,
         };
         match answer {
-            Ok(answer) => Ok(json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false})),
-            Err(error) if Self::is_for_the_agent(&error) => Ok(failed_call(&error.to_string())),
+            Ok(answer) => {
+                let app = answer["app"].as_str().map(str::to_owned);
+                Ok((json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false}), app))
+            }
+            Err(error) if Self::is_for_the_agent(&error) => Ok((failed_call(&error.to_string()), None)),
             Err(error) => Err(error),
         }
     }
@@ -189,7 +216,7 @@ impl McpSession {
 
 pub(super) fn own_access<'a>(upstream: &'a Upstream, limits: &'a Narrowing) -> Result<AgentAccess<'a>> {
     let Narrowing { repositories, permissions } = limits;
-    Ok(AgentAccess { github: upstream.github()?, repositories, permissions })
+    Ok(AgentAccess { github: upstream.github()?, repositories, permissions, fallback_app: None })
 }
 
 #[async_trait]
@@ -218,7 +245,11 @@ impl McpService for McpSession {
             let name = text(&tool["name"]);
             !self.is_own(&name) && self.allowed(&name)
         });
-        let own = [(ResolveTool::NAME, ResolveTool::description()), (UploadTool::NAME, UploadTool::description())];
+        let own = [
+            (ResolveTool::NAME, ResolveTool::description()),
+            (UploadTool::NAME, UploadTool::description()),
+            (CheckLogsTool::NAME, CheckLogsTool::description()),
+        ];
         let own = own.into_iter().filter(|(name, _)| self.own_limits(name).is_some()).map(|(_, tool)| tool);
         Ok(upstream.chain(own).collect())
     }
@@ -230,17 +261,34 @@ impl McpService for McpSession {
             log("denied");
             return Ok(failed_call(&format!("tool '{tool}' is not granted to this agent")));
         }
+        match self.refusal(tool, &arguments).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                log("denied");
+                return Ok(failed_call(&why));
+            }
+            Err(error) => {
+                log("error");
+                tracing::warn!(server = self.upstream.server.name, tool, %error, "a tool call could not be checked");
+                return Err(Error::Upstream("upstream MCP call failed".into()));
+            }
+        }
         let called = async {
             if !self.is_own(tool) {
-                return self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await;
+                return Ok((self.upstream.call_tool(tool, &arguments, &self.narrowing()?).await?, None));
             }
             match self.own_limits(tool) {
                 Some(limits) => self.call_own(tool, &limits, arguments).await,
-                None => Ok(failed_call("this tool needs github_repositories and contents: write")),
+                None if tool == CheckLogsTool::NAME => Ok((failed_call("this tool needs checks: read"), None)),
+                None => Ok((failed_call("this tool needs github_repositories and contents: write"), None)),
             }
         };
         match called.await {
-            Ok(result) => {
+            Ok((result, Some(app))) => {
+                tracing::info!("broker_audit {}", audit.record_as(&app, &self.sender, tool, "ok"));
+                Ok(result)
+            }
+            Ok((result, None)) => {
                 log(if result["isError"] == true { "error" } else { "ok" });
                 Ok(result)
             }

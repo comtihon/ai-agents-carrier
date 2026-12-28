@@ -8,9 +8,15 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationWorkflows
 use carrier_workflow::StepRegistry;
 
 use super::*;
-use crate::github::fixture::{pull, with, Files, Hub, REPO};
+use crate::github::fixture::{check, forked_from, pull, with, Files, Hub, REPO};
 use crate::mcp::McpDeps;
 use crate::testing::{clients, Secrets};
+
+mod deployed;
+#[cfg(unix)]
+mod merge_script;
+mod merging;
+mod versions;
 
 struct Everybody;
 
@@ -142,7 +148,7 @@ async fn only_what_was_selected_is_installed() {
     assert_eq!((rules.len(), &rules[0]["repos"]), (1, &json!(["acme/api"])));
     let after = world.look(json!({})).await;
     let installed: Vec<bool> = after.setups.iter().map(|s| s.installed).collect();
-    assert_eq!((after.suggested, installed), (false, vec![true, false, false]));
+    assert_eq!((after.suggested, installed), (false, vec![true, false, false, false]));
     // Nothing in the repository was touched.
     assert!(world.hub.writes().await.is_empty());
 }
@@ -288,7 +294,10 @@ async fn an_open_proposal_is_not_opened_twice() {
     world.repository(&[CI, MANIFEST], false);
     let ours = |repo: &str| {
         let head = json!({"ref": "carrier/setup-github-1", "sha": "s", "repo": {"full_name": repo}});
-        with(pull(), json!({"number": 9, "head": head, "html_url": "https://github.com/acme/api/pull/9"}))
+        with(
+            pull(),
+            json!({"number": 9, "head": head, "base": {"ref": "main"}, "html_url": "https://github.com/acme/api/pull/9"}),
+        )
     };
     // Somebody's fork does not count.
     world.hub.pulls(&[ours("evil/api")]);
@@ -380,4 +389,109 @@ async fn the_wizard_says_where_tickets_are_looked_up() {
     world.hub.api.on(&format!("GET {REPO}"), 500, json!({}));
     let need = world.need("review", "researcher", json!({})).await;
     assert!(need.detail.contains("no agent with the role researcher is asked"), "{}", need.detail);
+}
+
+#[tokio::test]
+async fn carrier_asks_for_the_permission_to_run_checks_again_but_does_not_insist() {
+    let world = World::new().await;
+    let need = world.need("autofix", "reruns", json!({})).await;
+    assert_eq!((need.status, need.required), (NeedStatus::User, false));
+    assert!(need.detail.contains("actions: write") && need.detail.contains("Without it"), "{}", need.detail);
+    assert_eq!(need.target.as_deref(), Some("acme/api"));
+    world.apply(&["autofix"], false).await.unwrap();
+
+    let world = World::new().await;
+    let mut view = crate::github::fixture::installation();
+    view["permissions"] = json!({"actions": "write"});
+    world.hub.api.on("GET /app/installations/42", 200, view);
+    assert_eq!(world.need("autofix", "reruns", json!({})).await.status, NeedStatus::Done);
+}
+
+impl World {
+    /// acme/api is a fork; its default branch `main` has `files` besides code.
+    fn fork(&self, files: Files<'_>, view: Value) {
+        self.hub.fork();
+        self.hub.diverged(&[("a", "100644", "1")], &[("a", "100644", "2")], files);
+        let fork = with(forked_from(2, "upstream/api"), json!({"private": false}));
+        self.hub.api.on(&format!("GET {REPO}"), 200, with(fork, view)).on(
+            &format!("GET {REPO}/git/ref/heads/main"),
+            200,
+            json!({"object": {"sha": "tip"}}),
+        );
+        self.hub.api.on(PULLS, 201, json!({"number": 8, "html_url": "https://github.com/acme/api/pull/8"}));
+    }
+
+    async fn apply_forks(&self, options: Value) -> Result<Applied> {
+        let selection = json!({"setups": ["forks"], "options": options, "propose_changes": true});
+        let selection: Selection = serde_json::from_value(selection).unwrap();
+        self.service.apply_setups(&Caller::System, "github", &selection).await
+    }
+}
+
+#[tokio::test]
+async fn forks_are_found_and_the_wizard_says_who_merges() {
+    let world = World::on(with_workflows_app().await, true);
+    world.fork(&[CI], json!({}));
+    let need = world.need("forks", "forks", json!({})).await;
+    assert_eq!((need.status, need.target.as_deref()), (NeedStatus::Done, Some("acme/api")));
+    assert!(need.detail.contains("upstream/api (main); it lacks 3 commits"), "{}", need.detail);
+    assert!(need.detail.contains("never writes to this branch"), "{}", need.detail);
+    // A branch carrier may write to needs no workflow that merges.
+    let staging = json!({"fork_settings": {"acme/api": {"target": "staging"}}});
+    let view = world.look(staging).await;
+    let needs = &view.setups[3].needs;
+    assert!(needs.iter().any(|need| need.detail.contains("carrier moves the branch")), "{needs:?}");
+    assert!(!needs.iter().any(|need| need.key == "fork_merge_workflow"), "{needs:?}");
+    // A squash would lose what was merged.
+    world.fork(&[CI], json!({"allow_merge_commit": false}));
+    let need = world.need("forks", "forks", json!({})).await;
+    assert!(need.status == NeedStatus::User && need.detail.contains("Allow merge commits"), "{}", need.detail);
+    // Unselected setups do not look for forks.
+    assert!(!view.setups[1].needs.iter().any(|need| need.key == "forks"));
+}
+
+#[tokio::test]
+async fn the_setup_for_forks_needs_no_repositories_and_proposes_its_merge_workflow() {
+    let world = World::on(with_workflows_app().await, true);
+    world.fork(&[CI], json!({}));
+    let options = json!({"schedule": "30 2 * * *", "time_zone": "Europe/Berlin", "forks_mode": "only",
+        "forks": ["ACME/api"]});
+    let applied = world.apply_forks(options).await.unwrap();
+    let ids = ["github-check-fork-update", "github-fix-pull-requests", "github-update-forks"].map(str::to_owned);
+    assert_eq!((world.ids().await.1, applied.rules.len()), (ids.to_vec(), 0));
+    let workflows: Arc<dyn Repository<WorkflowDefinition>> = world.store.repository();
+    let steps = workflows.get("github-update-forks").await.unwrap().unwrap().steps;
+    assert_eq!(
+        (&steps[0].config["schedule"], &steps[0].config["timezone"]),
+        (&json!("30 2 * * *"), &json!("Europe/Berlin"))
+    );
+    assert_eq!((&steps[1].config["mode"], &steps[1].config["repositories"]), (&json!("only"), &json!(["acme/api"])));
+
+    assert_eq!(applied.proposals[0].url.as_deref(), Some("https://github.com/acme/api/pull/8"));
+    let tree = &world.hub.api.bodies(&format!("POST {REPO}/git/trees")).await[0]["tree"];
+    let paths: Vec<&str> = tree.as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, [".github/workflows/carrier-fork-merge.yml", ".github/workflows/carrier-approved.yml"]);
+    let text = tree[0]["content"].as_str().unwrap();
+    let file: Value = serde_norway::from_str(text).unwrap();
+    let env = &file["jobs"]["merge"]["steps"][0]["env"];
+    assert_eq!((&env["AUTHOR"], &env["CARRIER_BOT"]), (&json!("carrier-test[bot]"), &json!("carrier-test[bot]")));
+    assert_eq!((&env["HEADS"], &env["BASE"]), (&json!("carrier/upstream-sync-"), &json!("main")));
+    assert!(!text.contains("dependabot[bot]") && file["name"] == "Fork update merge", "{text}");
+}
+
+#[tokio::test]
+async fn a_listed_repository_that_is_no_fork_stops_the_setup() {
+    let world = World::new().await;
+    world.fork(&[CI], json!({"fork": false}));
+    for (options, why) in [
+        (json!({"forks_mode": "only", "forks": ["acme/api"]}), "it is not a fork"),
+        (json!({"forks_mode": "only"}), "List at least one fork"),
+    ] {
+        let refused = world.apply_forks(options).await;
+        assert!(matches!(&refused, Err(Error::Conflict(text)) if text.contains(why)), "{why}: {refused:?}");
+    }
+    // By themselves such repositories are no problem.
+    world.hub.api.on("GET /installation/repositories", 200, json!({"repositories": []}));
+    let applied = world.apply_forks(json!({})).await.unwrap();
+    assert!(applied.open_needs.iter().any(|need| need.detail.contains("on no fork yet")), "{:?}", applied.open_needs);
 }

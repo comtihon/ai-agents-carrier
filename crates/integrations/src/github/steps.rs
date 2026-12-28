@@ -1,6 +1,9 @@
 //! The `github_trigger` and `github` step types.
 
+mod approve;
+mod base;
 mod change;
+mod forward;
 mod options;
 mod review;
 mod trigger;
@@ -21,9 +24,11 @@ use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::apps::Needs;
+use super::forks::ForksNode;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
 use super::pull_guard::{pull_state, PullState};
+use super::router::Router;
 use super::settings::GitHub;
 use super::{readiness, reviews, sync};
 use crate::shared::json::{cut, string_list, text};
@@ -55,8 +60,14 @@ enum Operation {
     CheckMergeable,
     CheckChange,
     CommitChange,
+    CheckBase,
+    FixBase,
     SubmitReview,
     DismissReviews,
+    /// See [`ForksNode`]: about no single pull request.
+    SyncForks,
+    ForwardBase,
+    Approve,
 }
 
 impl Operation {
@@ -72,8 +83,13 @@ impl Operation {
             Self::CheckMergeable => "check_mergeable",
             Self::CheckChange => "check_change",
             Self::CommitChange => "commit_change",
+            Self::CheckBase => "check_base",
+            Self::FixBase => "fix_base",
             Self::SubmitReview => "submit_review",
             Self::DismissReviews => "dismiss_reviews",
+            Self::SyncForks => "sync_forks",
+            Self::ForwardBase => "forward_base",
+            Self::Approve => "approve",
         }
     }
 
@@ -82,7 +98,8 @@ impl Operation {
         match self {
             Self::SyncBranch => (600.0, 10.0),
             Self::CheckMergeable => (300.0, 15.0),
-            Self::CheckChange | Self::CommitChange => (300.0, 10.0),
+            Self::CheckChange | Self::CommitChange | Self::FixBase => (300.0, 10.0),
+            Self::CheckBase => (3600.0, 30.0),
             _ => (1800.0, 30.0),
         }
     }
@@ -131,6 +148,9 @@ struct GitHubConfig {
     paths: Value,
     #[serde(default)]
     allow: Option<BTreeSet<sync::Kind>>,
+    /// Of `fix_base`: what an agent found out about the problem.
+    #[serde(default, deserialize_with = "text_field")]
+    diagnosis: Option<String>,
     /// Of `submit_review`.
     #[serde(default)]
     verdict: Option<reviews::Verdict>,
@@ -143,16 +163,23 @@ struct GitHubConfig {
     all: bool,
 }
 
-/// `github`: one operation on one issue or pull request.
+/// `github`: one operation on one issue or pull request, or `sync_forks`.
 pub struct GitHubStep {
     github: Arc<GitHub>,
     effects: Effects,
+    router: Option<Arc<Router>>,
 }
 
 impl GitHubStep {
     /// The step type.
     pub fn new(github: Arc<GitHub>, effects: Effects) -> Self {
-        Self { github, effects }
+        Self { github, effects, router: None }
+    }
+
+    /// With `router`, which `sync_forks` starts its runs with.
+    #[must_use]
+    pub fn starting_runs(self, router: Arc<Router>) -> Self {
+        Self { router: Some(router), ..self }
     }
 }
 
@@ -181,6 +208,12 @@ impl StepType for GitHubStep {
 
     fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
         let config: GitHubConfig = step.parse()?;
+        if config.operation == Operation::SyncForks {
+            return Ok(Arc::new(ForksNode::new(step, self.router.clone())?));
+        }
+        if config.operation == Operation::FixBase {
+            base::check_workflow(step, ctx.workflow)?;
+        }
         let what = format!("github {}", config.operation.as_str());
         Ok(Arc::new(GitHubNode {
             github: Arc::clone(&self.github),
@@ -280,8 +313,15 @@ impl GitHubNode {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.change(state, &client, &repo, waiting).await;
             }
+            Operation::CheckBase | Operation::FixBase => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.base(ctx, &client, &repo, waiting).await;
+            }
             Operation::SubmitReview => return self.submit_review(ctx, &client, &repo, (subject, number)).await,
             Operation::DismissReviews => return self.dismiss_reviews(state, &client, &repo, number).await,
+            Operation::ForwardBase => return self.forward(state, &client, &repo, number).await,
+            Operation::Approve => return self.approve(state, &client, &repo, number).await,
+            Operation::SyncForks => return Err(Error::internal("sync_forks is about no pull request")),
             // Fails open: a GitHub blip must not stop work.
             Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
                 Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),

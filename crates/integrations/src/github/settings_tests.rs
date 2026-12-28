@@ -274,6 +274,22 @@ async fn an_agents_token_reaches_workflow_files_only_when_told_to() {
     assert!(message(refused).contains("no permission an agent may use"));
 }
 
+/// Whoever may write there can start a deployment.
+#[tokio::test]
+async fn an_agent_only_reads_github_actions_unless_told_otherwise() {
+    let hub = Hub::start().await;
+    let mint = "POST /app/installations/42/access_tokens";
+    let granted = json!({"actions": "write", "contents": "write"});
+    hub.api.on(mint, 201, json!({"token": "ghs_inst42", "permissions": granted}));
+    let repositories = ["acme/api".to_owned()];
+    hub.github.installation_token(&repositories, &Permissions::new()).await.unwrap();
+    let named = Permissions::from([("actions".to_owned(), "write".to_owned())]);
+    hub.github.installation_token(&repositories, &named).await.unwrap();
+    let asked: Vec<Value> = hub.api.bodies(mint).await.iter().map(|body| body["permissions"].clone()).collect();
+    let lowered = json!({"actions": "read", "contents": "write"});
+    assert_eq!(asked, [Value::Null, lowered, json!({"actions": "write"})]);
+}
+
 fn policy_with(names: &[&str]) -> Value {
     let rule = |name: &&str| json!({"name": name, "events": ["push"], "action": "workflow", "workflow_id": "w"});
     json!({"rules": names.iter().map(rule).collect::<Vec<_>>()})

@@ -51,7 +51,7 @@ impl MaintenanceJob for Job {
     }
 }
 
-fn jobs(names: &[&'static str]) -> MaintenanceJobs {
+pub fn jobs(names: &[&'static str]) -> MaintenanceJobs {
     let mut jobs = MaintenanceJobs::new();
     for name in names {
         jobs.register(Arc::new(Job(name, Mutex::default()))).unwrap();
@@ -151,7 +151,7 @@ impl Setup {
     }
 }
 
-fn admin() -> Caller {
+pub fn admin() -> Caller {
     user("eve", &[Permission::Write, Permission::Admin, Permission::SuperAdmin])
 }
 

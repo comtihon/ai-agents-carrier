@@ -8,10 +8,14 @@ use carrier_core::{Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 use tokio::fs;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::already_exists;
 use crate::codec::to_document;
 use crate::query::Condition;
+
+/// Holds the id of its directory; hidden, so that no workflow can have the name.
+const PLACE: &str = ".carrier-id";
 
 /// Workflow definitions as `<id>.yaml` files of one directory, for deployments
 /// that keep them in version control or a mounted ConfigMap.
@@ -27,9 +31,7 @@ pub struct WorkflowFiles {
 
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| match e.kind() {
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
-            Error::Forbidden(format!("workflow file {} is read-only: {e}", path.display()))
-        }
+        ErrorKind::PermissionDenied => Error::Forbidden(format!("workflow file {}: {e}", path.display())),
         _ => Error::Unavailable(format!("workflow file {}: {e}", path.display())),
     }
 }
@@ -37,6 +39,33 @@ fn failed(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
 impl WorkflowFiles {
     pub fn new(directory: impl Into<PathBuf>, readonly: bool) -> Self {
         Self { directory: directory.into(), readonly, writing: Mutex::new(()) }
+    }
+
+    /// [`failed`] for changes.
+    fn unwritten<'a>(&'a self, path: &'a Path) -> impl Fn(std::io::Error) -> Error + 'a {
+        move |e| match e.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                let directory = std::path::absolute(&self.directory).unwrap_or_else(|_| self.directory.clone());
+                Error::Forbidden(format!(
+                    "carrier cannot write to the workflow directory {}: {e}; make it writable for carrier's user, \
+                     or set WORKFLOW_BACKEND=mongodb",
+                    directory.display()
+                ))
+            }
+            _ => failed(path)(e),
+        }
+    }
+
+    async fn read_place(&self) -> Result<Option<String>> {
+        let path = self.directory.join(PLACE);
+        match fs::read_to_string(&path).await {
+            Ok(id) if id.trim().is_empty() => {
+                Err(Error::Unavailable(format!("{} is empty: delete it and restart carrier", path.display())))
+            }
+            Ok(id) => Ok(Some(id.trim().to_owned())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(failed(&path)(e)),
+        }
     }
 
     /// The id comes from clients; it must not name a file elsewhere.
@@ -81,10 +110,10 @@ impl WorkflowFiles {
             fields.retain(|_, value| !value.is_null());
         }
         let text = serde_norway::to_string(&fields).map_err(Error::internal)?;
-        fs::create_dir_all(&self.directory).await.map_err(failed(&self.directory))?;
+        fs::create_dir_all(&self.directory).await.map_err(self.unwritten(&self.directory))?;
         let partial = self.directory.join(format!(".{}.partial", item.id));
-        fs::write(&partial, text).await.map_err(failed(&partial))?;
-        fs::rename(&partial, &path).await.map_err(failed(&path))
+        fs::write(&partial, text).await.map_err(self.unwritten(&partial))?;
+        fs::rename(&partial, &path).await.map_err(self.unwritten(&path))
     }
 }
 
@@ -161,7 +190,7 @@ impl Repository<WorkflowDefinition> for WorkflowFiles {
         match fs::remove_file(&path).await {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(failed(&path)(e)),
+            Err(e) => Err(self.unwritten(&path)(e)),
         }
     }
 
@@ -178,6 +207,25 @@ impl Repository<WorkflowDefinition> for WorkflowFiles {
             return Ok(false);
         }
         self.save(item).await.map(|()| true)
+    }
+
+    /// Created on first use. Of processes that do so at the same time, one wins.
+    async fn place(&self) -> Result<Option<String>> {
+        if let Some(id) = self.read_place().await? {
+            return Ok(Some(id));
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let (path, partial) = (self.directory.join(PLACE), self.directory.join(format!("{PLACE}.{id}.partial")));
+        fs::create_dir_all(&self.directory).await.map_err(self.unwritten(&self.directory))?;
+        fs::write(&partial, &id).await.map_err(self.unwritten(&partial))?;
+        // A link never replaces a file, a rename does; not every file system has links.
+        match fs::hard_link(&partial, &path).await {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                fs::rename(&partial, &path).await.map_err(self.unwritten(&path))?;
+            }
+            _ => fs::remove_file(&partial).await.map_err(self.unwritten(&partial))?,
+        }
+        self.read_place().await
     }
 }
 
@@ -262,6 +310,39 @@ mod tests {
         assert!(!files.replace_version(&again, &read.version).await.unwrap());
         assert!(files.delete("w").await.unwrap());
         assert!(files.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_directory_has_one_lasting_id() {
+        let directory = tempdir().unwrap();
+        let graphs = directory.path().join("graphs");
+        let replicas: Vec<_> = (0..8).map(|_| WorkflowFiles::new(&graphs, false)).collect();
+        let ids = futures::future::try_join_all(replicas.iter().map(|files| files.place())).await.unwrap();
+        assert!(ids[0].is_some() && ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+        assert_eq!(WorkflowFiles::new(&graphs, false).place().await.unwrap(), ids[0]);
+        assert!(replicas[0].list().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&graphs).unwrap().count(), 1, "nothing is left over");
+        let other = WorkflowFiles::new(directory.path().join("other"), false);
+        assert_ne!(other.place().await.unwrap(), ids[0]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_written_says_what_to_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempdir().unwrap();
+        write(&directory, "a.yaml", &format!("id: a\n{STEP}"));
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let files = WorkflowFiles::new(directory.path(), false);
+        let expected = format!(
+            "carrier cannot write to the workflow directory {}: Permission denied (os error 13); make it writable \
+             for carrier's user, or set WORKFLOW_BACKEND=mongodb",
+            directory.path().display()
+        );
+        assert_eq!(files.place().await, Err(Error::Forbidden(expected.clone())));
+        assert_eq!(files.insert(&definition("w")).await, Err(Error::Forbidden(expected.clone())));
+        assert_eq!(files.delete("a").await, Err(Error::Forbidden(expected)));
+        assert_eq!(files.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

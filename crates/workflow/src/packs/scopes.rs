@@ -35,6 +35,13 @@ pub trait IntegrationScopes: Send + Sync {
 
     async fn all_scopes(&self) -> Result<Vec<String>>;
 
+    /// Whether what is in effect for the whole carrier was configured by the
+    /// deployment. Nobody was asked then what of a pack that is installed on
+    /// request they want, so its workflows are created switched off.
+    async fn is_deployed(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Follows "not configured for team <id>" with what to do instead.
     fn team_hint(&self) -> String {
         format!("{} is configured for the whole carrier: omit team_id", self.label())

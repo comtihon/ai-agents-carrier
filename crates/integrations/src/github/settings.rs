@@ -188,6 +188,15 @@ impl GitHub {
         Ok(slug)
     }
 
+    /// The login of what carrier's App writes.
+    pub(super) async fn own_bot(&self) -> Result<String> {
+        Ok(format!("{}[bot]", self.app_slug().await?))
+    }
+
+    pub(super) fn base_notes(&self) -> super::base::Notes {
+        super::base::Notes::new(Arc::clone(&self.deps.claims))
+    }
+
     pub(super) fn followups(&self) -> Followups {
         Followups::new(Arc::clone(&self.deps.claims))
     }
@@ -239,7 +248,13 @@ impl GitHub {
 
     /// The routing policy. A stored one that is invalid routes nothing.
     pub async fn policy(&self) -> Result<GitHubPolicy> {
-        Ok(in_effect(self.policy.load().await?.as_ref()))
+        let mut policy = in_effect(self.policy.load().await?.as_ref());
+        if !policy.rules.is_empty() {
+            // Not known: then no pull request is taken for carrier's own.
+            let bot = self.own_bot().await.unwrap_or_default();
+            policy.rules.iter_mut().for_each(|rule| rule.own_bot.clone_from(&bot));
+        }
+        Ok(policy)
     }
 
     /// The stored policy for adding to it.

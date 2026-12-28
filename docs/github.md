@@ -93,7 +93,9 @@ organization's: *Organization settings → Developer settings*):
 
 The permissions and events are the ones the one-click manifest asks for
 (`app.infrastructure.github.manifest`, `APP_PERMISSIONS` / `APP_EVENTS`; a
-test keeps this table in step). Then *Generate a private key*. Either import it into Cloud KMS as an
+test keeps this table in step). The manifest also asks for one that is optional:
+Actions, read and write, to
+[run the checks of a base branch again](#broken-base). Then *Generate a private key*. Either import it into Cloud KMS as an
 asymmetric signing key (`RSA_SIGN_PKCS1_2048_SHA256`) and give carrier the key
 version, so the key never reaches carrier, or paste the PEM into carrier's UI,
 where it is stored encrypted. Both the App ID and the slug (the last part
@@ -129,7 +131,9 @@ current carrier needs; compare them with the App's page after an upgrade.
 
 The main App receives events, and agents act as it. Some writes need more than
 agents should have, above all **Workflows: write**. For these, add a further App
-with a name, and let single `github` steps write as it (`app`, `fallback_app`):
+with a name, and let single `github` steps write as it (`app`, `fallback_app`),
+or carrier finish an agent's merges as it
+([`github_fallback_app`](#merges-with-workflow-files)):
 
 - **It only writes, in one repository, with one short-lived token** that has just
   the permissions the operation needs. Carrier reads everything with the main
@@ -483,6 +487,231 @@ event. `unapprove` in
 [`fix-pull-requests.yaml`](https://github.com/comtihon/ai-agents-carrier/blob/main/crates/integrations/packs/github/fix-pull-requests.yaml)
 does that.
 
+### A broken base branch {#broken-base}
+
+A new version of a linter can fail every pull request of a repository, whatever
+it changes, while the last checks of the base branch are still green: they ran
+before. No change to such a pull request helps. The shipped
+[`fix-pull-requests`](workflows.md#on_finish-dependabot) deals with it in three
+steps:
+
+1. **`check_base`** compares the red checks with the same checks of the base
+   branch. A result there counts for 6 hours; an older one is asked for again, by
+   running the last GitHub Actions run of that commit once more. That happens
+   once for all pull requests of the repository, and before any agent starts.
+   A check that was skipped there counts as one that never ran. If the base branch
+   moved on since the run began, the pull request is brought up to date first:
+   that may be all it needs.
+2. If the base branch is broken, **`fix_base`** opens one pull request that
+   repairs it, from a branch `carrier/fix-base-…`. The others get the label
+   `carrier-waiting` and a comment with the link; nobody has to do anything there.
+   `github.reconcile` starts the same workflow for the repair, with the same
+   reviewer and the same rules for workflow files. The coder is told not to
+   disable or loosen anything: if only that would help, a person is asked in that
+   pull request.
+3. `github.reconcile` starts the workflow again for every pull request that
+   waits, once the repair is merged or the checks pass on the base branch again,
+   also when a person fixed it. An open repair that is not needed any more is
+   closed. A repair that a person closed leaves the question to them, in every
+   pull request that waits. If the base branch then gets a new commit and none of
+   these checks runs there, they try again with it, at most three times in 30 days.
+   `carrier-needs-human` is removed only where carrier added it because it could
+   not repair the base branch.
+
+While a repair is open, every pull request whose red checks it is about waits for
+it, and no agent looks at them. One that is blocked by another check as well adds
+that to the repair.
+
+Limits: one repair at a time per base branch, one per commit of it, three a week.
+A repair gets three runs (one that could not be started does not count), then a
+person is asked, and it never leads to another repair. The [update of a fork](github-setup.md#forks) leads to none either: it goes on
+when its checks fail on the fork, too. Other pull requests in a fork get a repair as
+everywhere; the workflow `carrier-fork-merge.yml` never merges it.
+A pull request is started again at most three times per head commit. No
+routing rule matches a repair, `auto_merge` rules included: a person merges it, or
+the [merge workflow](github-setup.md#dependabot-from-zero) with `BASE_FIXES`.
+
+Carrier does not run the base branch's checks again, and lets the coder find out
+instead, when
+
+- the App lacks **Actions: write**;
+- the check is not a job of GitHub Actions, or never ran on that commit. A merge
+  with a workflow's `GITHUB_TOKEN` starts no checks there;
+- the first run of the workflow for that commit is more than 30 days old: GitHub
+  repeats no older ones;
+- several checks have the same name and do not agree;
+- running the workflow again may deploy or release something. In doubt it may:
+    - it ran a job there that the pull request does not run;
+    - a job uses an `environment`, or may write more than `checks`, `statuses` and
+      `security-events` (`permissions`);
+    - a step, or an `env`, reads what started the workflow, for example
+      `if: github.event_name == 'push'` or `github.ref`. Only steps for nothing but
+      `github.event_name == 'pull_request'` are fine;
+    - it uses a workflow of another repository;
+    - another workflow starts after it with `on: workflow_run`: that happens again
+      after every new run.
+
+So keep what deploys in a workflow of its own that starts with `on: push`, not with
+`workflow_run`, and give the one with the checks `permissions: {contents: read}`.
+Carrier cannot see what an action or a script decides by itself: a release tool
+that looks at the branch does not belong into the workflow with the checks either.
+
+A check that was red on the base branch and turns green when it runs again fails
+by chance. Then the failed jobs of the pull request run again, once per head
+commit, and no agent starts for it.
+
+#### A workflow of your own, made from version 1 {#own-workflow-2}
+
+Version 1 of `fix-pull-requests` came with carriers before 2.0.0. If you changed it or made
+your own workflow from it, bring it to version 2 in this order:
+
+1. Update carrier. The workflow goes on as before.
+2. [The approval](#approval-own-workflow): the step `approve` becomes three steps.
+3. [The repair of the base branch](#broken-base-own-workflow): new steps after `triage`, other
+   routes, three texts.
+4. In the step `repair`, give the coder's entry in `agent_pool` the
+   [`mcp_access`](#agents-never) of a coder, and keep `github_fallback_app: workflows` if you
+   have a second App. In `validate` and `repair`, set
+   `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
+   request need a person.
+5. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
+
+Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
+together. The result works like version 2, except for [updates of forks](github-setup.md#forks):
+these need the shipped workflow.
+
+#### The repair in a workflow of your own {#broken-base-own-workflow}
+
+`check_base` and `fix_base` work in every workflow that a routing rule starts for a pull
+request. `github.reconcile` starts **the workflow that called `fix_base`**, under any id:
+once for the repair, with `github_event.base_fix` and `github_event.brief`, and again for each
+pull request that waited. The routing rule stays as it is; it needs no entry for carrier's own
+pull requests. A workflow with `fix_base` that never looks at `github_event.base_fix` cannot be
+saved: its agents would take the repair for any other pull request.
+
+This is for a workflow made from version 1 of `fix-pull-requests`; other names of steps need
+the same routes. What is said about `upstream` ([updates of forks](github-setup.md#forks)) does
+no harm in one that knows no forks.
+**Add these steps** after `triage`:
+
+```yaml
+- id: check_base
+  type: github
+  operation: check_base
+  wait_seconds: 3600
+  max_loops: 4
+  output_key: base
+- id: diagnosed
+  type: switch
+  routes:
+    - {when: "base['result']['status'] == 'broken' and github_event.get('upstream')", next: before}
+    - {when: "base['result']['status'] == 'broken'", next: fix_base}
+    - {when: "base['result']['status'] == 'outdated' and sync['result']['status'] == 'conflict'", next: tell_branch}
+    - {when: "base['result']['status'] == 'outdated'", next: sync_first}
+    - {when: "base['result']['status'] == 'rerun'", next: before}
+    - {next: repair}
+- id: fix_base
+  type: github
+  operation: fix_base
+  diagnosis: "{work.blocked_by_repository}"
+  fallback_app: workflows
+  max_loops: 4
+  output_key: repair_of_base
+- id: base_told
+  type: switch
+  routes:
+    - {when: "repair_of_base['result']['status'] == 'waiting'", next: tell_waiting}
+    - when: >-
+        repair_of_base['result']['status'] == 'outdated' and sync['result']['status'] == 'conflict' and
+        not sync['result']['conflicts']
+      next: tell_branch
+    - {when: "repair_of_base['result']['status'] == 'outdated'", next: sync_first}
+    - {when: "work.get('blocked_by_repository')", next: tell_repository}
+    - {next: tell_base}
+- id: tell_waiting
+  type: github
+  operation: comment
+  text: >-
+    The checks fail because {github_event.base_branch} is broken, not because of this pull
+    request. carrier repairs that in {repair_of_base.result.url}. This pull request continues
+    by itself afterwards; nobody has to do anything here.
+- {id: waiting, type: github, operation: add_labels, labels: [carrier-waiting], next: END}
+```
+
+**Change the routes** of steps that are there. In `triage` these take the place of the two
+routes about `only_base_failures` and about `red`, in `repair` of the one about
+`blocked_by_repository`. In `synced` and `hand_over` they come first. In `decide` only delete the
+route about `only_base_failures`:
+
+```yaml
+synced:
+  # The repair begins with an empty commit: nothing to wait for.
+  - when: "github_event.get('base_fix') and sync['result']['head_sha'] == github_event['base_fix']['start']"
+    next: repair
+triage:
+  - {when: "ready['result']['checks']['state'] == 'red' and github_event.get('base_fix')", next: repair}
+  - {when: "ready['result']['checks']['state'] == 'red'", next: check_base}
+repair:
+  - when: "work.get('blocked_by_repository') and (github_event.get('base_fix') or github_event.get('upstream'))"
+    next: tell_repository
+  - {when: "work.get('blocked_by_repository')", next: fix_base}
+hand_over:
+  - {when: "github_event.get('base_fix')", next: approve}
+```
+
+**Change three texts:**
+
+- `unapprove` removes `carrier-waiting`, too: `labels: [carrier-approved, carrier-waiting]`.
+- The `request_template` of `validate` and `repair` gets the line `{github_event.brief}`, unless
+  it is there. It is empty for other pull requests.
+- The coder is told to leave alone what also fails on the base branch: add *unless the request
+  says that this pull request repairs it*.
+
+A repair that has to change a workflow file takes the usual way: the coder reports
+`proposed_change`, and `check_workflow`, `workflow_guard` and `commit_workflow` bring it in with
+the App `workflows`. So the main App needs no **Workflows** permission. What the
+[rules](#changes-agents-may-not-push) do not allow is left to a person, as are repairs that need
+such a file when the workflow lacks these steps. `fallback_app` of `fix_base` creates the branch
+of a repair with that App, too, if GitHub refuses it to the main one because the base branch has
+other workflow files than the default branch. Without a second App leave the line out.
+
+**Going back** to a carrier before 2.0.0: it does not know `check_base` and `fix_base`, so a
+workflow with them cannot be loaded there. Before you go back, reset the shipped workflow or take
+these steps out of your own, and remove the label `carrier-waiting` by hand: nothing else
+continues those pull requests.
+
+#### The approval in a workflow of your own {#approval-own-workflow}
+
+A merge workflow from carrier 2.0 or later merges only what the operation
+[`approve`](#github-steps-approve) approved. In a workflow made from version 1 of
+`fix-pull-requests`, replace the step `approve`, which adds the label with `add_labels`, by
+these three:
+
+```yaml
+- id: approve
+  type: github
+  operation: approve
+  expected_head_sha: "{ready.result.head_sha}"
+  expected_base_branch: "{github_event.base_branch}"
+  max_loops: 4
+  output_key: approval
+- id: approved
+  type: switch
+  routes:
+    - {when: "approval['result']['status'] == 'approved'", next: END}
+    - {when: "approval['result']['status'] == 'outdated'", next: sync_first}
+    - {next: tell_approval}
+- id: tell_approval
+  type: github
+  operation: comment
+  text: "carrier validated this pull request for another branch: {approval.result.reason}"
+  next: needs_human
+```
+
+`ready` is the result of the last `check_mergeable`, whose head the reviewer passed. Change the
+workflow first and the file in the repository afterwards: the old file accepts both kinds of
+approval, the new one only this.
+
 ### Stale claims
 
 A workflow that claims a pull request with a label (`carrier-fixing`), which
@@ -511,8 +740,8 @@ run stays as it is, but for [conflicts](#restart-on-conflict).
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported
 unmergeable; the base branch is in `auto_merge.base_branches` (never `main` or
-`master`, which the policy refuses to store and the action refuses to merge
-into); the author is in `auto_merge.authors`; the update type is patch or
+`master`, which the policy refuses to store, and never the repository's default
+branch, whatever its name: the action refuses to merge into these); the author is in `auto_merge.authors`; the update type is patch or
 minor; and the head commit's checks are green (at least one check run or
 commit status; every check run completed with success, neutral or skipped; no
 failing or pending commit status). It merges with the head SHA pinned, so a
@@ -607,7 +836,7 @@ event's (`{github_event.repo}`), `number` to its `issue_number`, else
 requests too), `installation_id` to the event's, else the installation
 connected for the repository. `app` (not a template) names an
 [additional App](#additional-apps) that writes instead of the main one, for
-`comment`, labels, `merge`, `sync_branch` and the operations on changes. All
+`comment`, labels, `merge`, `sync_branch`, `forward_base` and the operations on changes. All
 others are `{key}` templates; set `repo` and
 `number` in a workflow not started by a rule. The result is under
 `output_key` (default the step id) as `{ok, operation, repo, number,
@@ -629,11 +858,28 @@ It reads the pull request and its head commit's checks fresh, and waits while
 they are pending (none reported yet, or still running; a push restarts the
 wait on the new head). Red stops at once. Green merges with that head SHA
 pinned. The guards of the `auto_merge` action hold, except the update type:
-the base branch must be in `auto_merge.base_branches` (never `main` /
-`master`), the author in `auto_merge.authors`, and the pull request open, not
+the base branch must be in `auto_merge.base_branches` (never `main`,
+`master` or the default branch), the author in `auto_merge.authors`, and the pull request open, not
 a draft and mergeable. Not merged fails the step with the reason
 (`ignore_errors` stores `{ok: false, error}`); merged stores `{merged: true,
 sha}` under `result`. Agents get no merge tool: merging stays with carrier.
+
+**`operation: approve`**{#github-steps-approve} approves a pull request for the
+[merge workflow](github-setup.md#dependabot-from-zero) of its repository.
+`expected_head_sha` and `expected_base_branch` are required and say what was validated.
+If the pull request still has that head and that base branch, carrier's main App writes a
+comment that names both and then adds the label `carrier-approved`. `result.status` is
+
+| `status` | Meaning |
+|---|---|
+| `approved` | Done. Once more changes nothing. |
+| `outdated` | Somebody pushed: the new head has to be validated. |
+| `retargeted` | It has another base branch now. |
+
+with `head_sha`, `base_branch` and a `reason`. The label alone, as `add_labels` sets it,
+says nothing about a commit, so the merge workflow does not take it for an approval.
+The comment is worth something because nobody else writes as the App: carrier changes
+that line in every other text it posts, and refuses it to agents.
 
 **`operation: submit_review`**{#github-steps-review} gives a review: `verdict` is `approve`, `comment` or
 `request_changes`, `text` its body. The verdict is fixed in the workflow and is not a
@@ -710,19 +956,60 @@ Everything else is a conflict: the same lines changed, a file changed here and
 deleted there, binary files, symlinks and submodules, other lock files.
 
 It writes to branches of the pull request's own repository only, never to
-`main`, `master` or a protected branch, and never with force: when the head
+`main`, `master`, the default branch or a protected branch, and never with force: when the head
 moves meanwhile it starts again. The App needs **Contents: write**, and
 **Workflows: write** when the base branch changed files in `.github/workflows`.
 With `fallback_app: <name>` an [additional App](#additional-apps) does the merge
-when the main one is refused for that; it only brings what the base branch has
-already. Any other refusal is reported as `conflict` with that reason. A
+when the main one is refused for that; it only brings what the base branch or the
+pull request has already. Any other refusal is reported as `conflict` with that reason. A
 workflow file that both sides changed is always a conflict: carrier does not
 make up a version nobody wrote. A closed pull request
 ends the run like `check_pr_open`; a branch that is not updated in time fails
 the step.
 
-**`merge_base_branch`** is how an agent finishes a `conflict`. When the merge
-would change workflow files and the agent may not write them, it says so at once. GitHub's own
+**`operation: sync_forks`**{#github-steps-sync-forks} keeps forks up to date with their
+upstream; it is about no single pull request. The setup
+[*Keep forks up to date*](github-setup.md#forks) installs a workflow with it:
+
+```yaml
+- id: forks
+  type: github
+  operation: sync_forks
+  mode: auto                       # or only / except, with repositories: [owner/name]
+  settings:
+    acme/api: {target: staging, upstream: main}   # or follow: release; upstream_id
+  workflow_id: github-fix-pull-requests           # works on each pull request
+  check_workflow_id: github-check-fork-update     # looks at files Actions run, before a push
+  fallback_app: workflows
+  max_parallel: 2                  # default 2, at most 10
+  brief: "Bring {fork.repo} up to date with {upstream.repo}"
+```
+
+It opens a pull request for each fork that lacks something, or adds to the open one, and
+starts `workflow_id` with the event of that pull request. In the event are also `brief`,
+rendered with `fork` (`repo`, `target`) and `upstream` (`repo`, `name`, `sha`,
+`last_common`), and `upstream` itself, by which the workflow recognises such a run. The
+step waits for the runs, at most `wait_seconds` (default and most 72000) and looks every
+`poll_seconds` (60). `result.forks` has for each fork `repo`, `state` (`up_to_date`,
+`updated`, `ready`, `needs_person`, `declined`, `skipped`, `failed`), `reason`, `pull_request`
+and `run_id`. Before it writes anything it looks at files Actions run
+([how](github-setup.md#forks-workflow-files)): `check_workflow_id` gets them as `change`
+(`files`, `diff`) in the event and passes them by reaching its step `passed`. What does not
+pass is left out of the update and listed in the pull request; without `check_workflow_id`
+that is every such change. When GitHub's rate limit is used up, no further fork is started until it
+resets. One fork that fails does not stop the others; the step fails when all are
+done. Routing rules leave these pull requests alone.
+
+**`operation: forward_base`** ends such a run: it moves the base branch forward to the head
+of the pull request, which must be `expected_head_sha`, the validated commit, and
+contain everything the base branch has. `result.status` is `moved`, `protected` (`main`,
+`master`, the default branch or a protected branch: nothing was written), `outdated` (one of the branches
+moved) or `refused`, with a `reason`. It works only for pull requests `sync_forks` opened, and
+takes `fallback_app` as `sync_branch` does. Such a pull request is one that carrier's App
+opened from a branch `carrier/upstream-sync-…` of the repository; the name of the branch
+alone counts for nothing.
+
+**`merge_base_branch`** is how an agent finishes a `conflict`. GitHub's own
 tools make commits with one parent, after which the pull request still
 conflicts. Carrier adds this tool to a brokered GitHub MCP server
 (`auth: github_app`) for agents that
@@ -739,6 +1026,36 @@ or `delete: true`) for every conflict, it commits the merge. Files that are not
 in conflict are refused. The limits of `sync_branch` hold, and the token is the
 agent's own, so GitHub enforces its permissions as well.
 
+<a id="merges-with-workflow-files"></a>
+**When the base branch has newer workflow files**, the merge brings them along,
+which the agent's token may not. With `github_fallback_app: <name>` next to
+`github_repositories`, on a `dynamic` or an agent step, carrier commits such a
+merge as that [additional App](#additional-apps):
+
+```yaml
+- id: repair
+  type: dynamic
+  github_repositories: ["{github_event.repo}"]
+  github_fallback_app: workflows     # `main`: the main App, if it has Workflows: write
+```
+
+- Only the workflow's author names the App; a template is refused. The agent
+  gets no token of it and can only call the tool, with contents for files in
+  conflict. A file in `.github/workflows` among them is refused.
+- Before the commit carrier reads the merged files back from GitHub. Every
+  workflow file must be exactly the version of the side that changed it, or
+  nothing is committed. `base_sha` must have the workflow files the base branch
+  has now.
+- The App needs **Contents: write** and **Workflows: write** and must be
+  installed on the repository; its token is for that repository only.
+- The answer and the `broker_audit` line name the App (`"app": "workflows"`).
+- Without the field, or when the App cannot be used, the tool says at once that
+  a person has to merge. The first call tells, before the agent does any work.
+
+Workflow files that **both sides** changed are not merged this way: the agent
+[proposes](#changes-agents-may-not-push) what they become. When other files are
+in conflict in the same merge, a person has to do it.
+
 **`upload_files`** is how an agent commits files that are too large to pass
 through the model, such as a regenerated `package-lock.json`. Carrier adds it
 to the same servers, for agents that meet the same three conditions (an
@@ -754,8 +1071,8 @@ request's branch and prints its `head_sha`, or what to do differently.
   repository, the pull request, the head, the message and the files are fixed
   by the tool call. It keeps working when carrier restarts, and stops when the
   run ends. After a failed upload the agent calls the tool again.
-- The limits of `sync_branch` hold: no forks, no protected branches, no force.
-  When the head moved, nothing is committed.
+- The limits of `sync_branch` hold: no forks, no default or protected branches, no
+  force. When the head moved, nothing is committed.
 - At most 100 files and 20 MiB together. Files keep their mode, new ones are
   not executable, and symlinks and submodules are refused, as is everything in
   `.github/workflows`.
@@ -813,6 +1130,32 @@ as it is now:
 - A closed pull request ends the run like `check_pr_open`.
 
 [`fix-pull-requests`](workflows.md#on_finish-dependabot) uses all of these.
+
+**`operation: check_base`** says whether the red checks of a pull request fail on
+its base branch, too ([why](#broken-base)). It waits for them (`wait_seconds`,
+default 3600; `poll_seconds`, default 30) and answers
+`{"status", "base_branch", "base_sha", "reason"}`:
+
+| `status` | Meaning |
+|---|---|
+| `broken` | Every red check fails on the base branch, too, or is what an open repair of it is about. |
+| `healthy` | One of them passes there, so the pull request has to be repaired. |
+| `outdated` | The base branch has commits the pull request lacks, and is not known to be broken: bring the branch up to date with `sync_branch` and look again. At most once for each run, so a base branch that moves all the time does not keep it from the work. |
+| `rerun` | They failed by chance and run again, or are not red any more: wait for them with `check_mergeable`. |
+| `unknown` | It could not be found out; `reason` says why. |
+
+**`operation: fix_base`** opens the pull request that repairs the base branch, or
+finds the open one, and remembers that this one waits for it. `diagnosis`
+(optional) is what an agent found out; it is passed on as data. The answer is
+`{"status": "waiting", "number", "url"}`; `{"status": "outdated", "reason"}` when the
+pull request first needs what is new on its base branch, such as a repair that was just
+merged; or `{"status": "person", "reason"}` when carrier opens none: never for a pull
+request that repairs the base branch itself, or that brings a fork up to date.
+`fallback_app` (optional) is the App that creates the branch of the repair when GitHub
+refuses it to the main one because of workflow files the base branch has. The run it starts gets
+`github_event.base_fix` and `github_event.brief`. Label and comment are up to the workflow; the label has to be
+`carrier-waiting`, or `carrier-needs-human` for `person`, because those are the ones
+`github.reconcile` removes. The App needs **Contents** and **Pull requests: write**.
 
 #### Changes agents may not push
 
@@ -930,7 +1273,7 @@ workflow:
 
 | Level | Tools | Token permissions | Clone |
 |---|---|---|---|
-| `full` (or `true`) | the server's `allowed_tools` | everything the App has, except **Workflows** | yes |
+| `full` (or `true`) | the server's `allowed_tools` | everything the App has, except **Workflows**; Actions: read | yes |
 | `read_write` | the server's `allowed_tools` | contents, pull_requests, issues: write; checks, statuses, actions, metadata: read | yes |
 | `read_only` | `get_*`, `list_*`, `search_*`, `*_read` | contents, pull_requests, issues, checks, statuses, actions, metadata: read | yes |
 | `issues` | issue tools only (`get_issue*`, `list_issue*`, `search_issues`, `add_issue_comment`, `create_issue`, `update_issue`, `get_me`) | issues: write, metadata: read | no |
@@ -947,6 +1290,76 @@ runs code with the repository's secrets. Carrier leaves it out of an agent's
 token unless its `permissions` say `workflows: write`. Carriers before this rule
 passed it on, so an agent that has to push such files itself needs that entry now.
 [Changes agents may not push](#changes-agents-may-not-push) is the other way.
+In the same way an agent may only read **Actions** unless its `permissions` say
+`actions: write`: whoever writes there can start deployments.
+
+### Logs of failed checks {#check-logs}
+
+Carrier adds the tool **`get_check_logs`** to every GitHub MCP server with
+`auth: github_app`, so that an agent can read why a check failed instead of guessing.
+`full`, `read_write` and `read_only` include it; an `allowed_tools` or `tools` list needs
+`get_*` or its name. The agent decides whether it calls it. It only reads, and only in the
+step's `github_repositories`, if there are any.
+
+| Argument | Meaning |
+|---|---|
+| `owner`, `repo` | the repository |
+| `pullNumber` or `commit` | whose checks: the head of a pull request, or a commit |
+| `check` | only the check of this name, also when it succeeded |
+| `lines` | most lines of each log, 150 by default and at most 500 |
+| `from_line` | with `check`: read the log from this line on |
+
+Without `check` the answer has the failed checks, at most five with details and the rest by
+name: the failed steps, and the lines of the log up to the error. It says which lines
+these are and how many there are. Checks of other apps have no log on GitHub; the agent gets what
+they report and their link. Colours and timestamps are removed, and secrets carrier knows are masked.
+
+The tool needs `checks: read`, and for logs `actions: read`, in the agent's access and in
+the App; `statuses: read` adds commit statuses. When something is missing, or the log
+expired, the answer says so and the run goes on.
+
+### What no agent may do {#agents-never}
+
+A token knows repositories and permissions, but no branches and no labels. So the broker
+looks at every call of an agent to a `github_app` server before it passes it on, and
+refuses these whatever the agent's level says:
+
+- writing files to `main`, `master`, the default branch or a protected branch, or without
+  naming the branch, and merging into the branch of a pull request that is one of these;
+- merging a pull request, or switching its auto-merge on;
+- adding or removing `carrier-approved`, `carrier-fixing`, `carrier-needs-human` and
+  `carrier-waiting`, also by replacing all labels or by renaming one. Other labels are fine;
+- creating branches `carrier/fix-base-…`, `carrier/upstream-sync-…` and
+  `carrier/setup-github…`, or opening pull requests from them;
+- writing what looks like an [approval](#github-steps-approve);
+- a tool carrier does not know, unless the server marks it as read-only
+  (`readOnlyHint`). GitHub's own server is known; another one may need that mark.
+
+Opening pull requests, comments, reviews, other labels and pushes to other branches work as
+before. **There is no switch for this.** To merge, use the `merge` step; to push to the
+default branch, let the agent open a pull request.
+
+An agent never sees the token behind these calls, with two exceptions:
+
+- the read-only git credentials (`git_read`), which cannot write anything;
+- a tool of `AGENT_TOOLS` with `github_app: true`. It puts an installation token into the
+  agent's environment, and nothing above is checked. Give it `permissions` with the least
+  it needs, do not use such an agent as the coder of the workflows here, and protect the
+  default branch with a ruleset. With **Issues: write** or **Pull requests: write** such an
+  agent can write as carrier's App, approvals included.
+
+A **ruleset** for the default branch is worth having in any case: then GitHub refuses, too.
+
+A coder needs no more than this, which is what the shipped workflows give it:
+
+```yaml
+mcp_access:
+  github:
+    tools: ["get_*", "list_*", "search_*", "*_read", actions_get, actions_list,
+            push_files, create_or_update_file, delete_file, upload_files, merge_base_branch]
+    permissions: {contents: write, pull_requests: read, issues: read, checks: read,
+                  statuses: read, actions: read, metadata: read}
+```
 
 A QA agent that may read code, pull requests and CI results but change
 nothing:

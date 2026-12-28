@@ -36,6 +36,10 @@ impl RunStarter for DeferredRuns {
     async fn start(&self, request: StartRun) -> Result<String> {
         self.get()?.start(request).await
     }
+
+    async fn check(&self, workflow_id: &str) -> Result<()> {
+        self.get()?.check(workflow_id).await
+    }
 }
 
 #[async_trait]

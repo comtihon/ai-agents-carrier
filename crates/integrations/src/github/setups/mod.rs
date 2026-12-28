@@ -1,13 +1,16 @@
 //! What carrier ships for GitHub, and how it is set up.
 //!
 //! The agents, workflows and rules are data in `packs/github`. Here is what
-//! only GitHub knows: whether the prerequisites are met ([`needs`]), where the
-//! rules go ([`rules`]) and the files repositories need ([`files`]), which
-//! carrier only ever proposes as a pull request ([`proposal`]).
+//! only GitHub knows: whether the prerequisites are met ([`needs`], and
+//! [`repository`] for its files), where the rules go ([`rules`]) and what is in
+//! the files repositories need ([`files`]), which carrier only ever proposes as
+//! a pull request ([`proposal`]).
 
 mod files;
+mod forks;
 mod needs;
 mod proposal;
+mod repository;
 mod rules;
 
 use std::sync::Arc;
@@ -19,10 +22,20 @@ use carrier_workflow::packs::{IntegrationScopes, Pack, GLOBAL};
 
 use super::settings::GitHub;
 use crate::mcp::McpServers;
+use crate::shared::settings::Source;
+use needs::places;
+pub(super) use proposal::BRANCH as PROPOSAL_BRANCH;
 
-const WORKFLOWS: [&str; 2] = [
+const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/review-pull-requests.yaml"),
     include_str!("../../../packs/github/fix-pull-requests.yaml"),
+    include_str!("../../../packs/github/update-forks.yaml"),
+    include_str!("../../../packs/github/check-fork-update.yaml"),
+];
+/// What was shipped before under the same names.
+const EARLIER: [&str; 2] = [
+    include_str!("../../../packs/github/earlier/fix-pull-requests-1.yaml"),
+    include_str!("../../../packs/github/earlier/fix-pull-requests-1b.yaml"),
 ];
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),
@@ -35,7 +48,7 @@ const WORKFLOWS_APP: &str = "workflows";
 
 /// The agents and workflows carrier ships for GitHub.
 pub fn pack() -> Result<Pack> {
-    Pack::embedded("github", &WORKFLOWS, &AGENTS)
+    Pack::embedded("github", &WORKFLOWS, &AGENTS)?.with_earlier(&EARLIER)
 }
 
 /// The setups of [`pack`], carried out by `support`.
@@ -82,12 +95,12 @@ impl SetupSupport for GitHubSetups {
 
     async fn propose(&self, keys: &[&str], scope: &Scope) -> Result<Vec<Proposal>> {
         let mut proposals = Vec::new();
-        for target in &scope.targets {
-            let proposal = self.propose_in(target, keys, &scope.options).await;
-            proposals.push(proposal.unwrap_or_else(|error| Proposal {
-                target: target.clone(),
-                url: None,
-                detail: format!("carrier could not open a pull request: {error}"),
+        let forks = self.forks_of(keys, scope).await?;
+        for place in places(keys, scope, &forks) {
+            let proposed = self.propose_in(&place, &scope.options).await;
+            proposals.extend(proposed.unwrap_or_else(|error| {
+                let detail = format!("carrier could not open a pull request: {error}");
+                vec![Proposal { target: place.target.to_owned(), url: None, detail }]
             }));
         }
         Ok(proposals)
@@ -121,6 +134,11 @@ impl IntegrationScopes for GitHubScopes {
 
     async fn all_scopes(&self) -> Result<Vec<String>> {
         Ok(self.active_scope(None).await?.into_iter().collect())
+    }
+
+    /// Not when the UI overrides the deployment: there somebody is asked.
+    async fn is_deployed(&self) -> Result<bool> {
+        Ok(self.0.config().await?.is_some_and(|config| config.source == Source::Env))
     }
 }
 

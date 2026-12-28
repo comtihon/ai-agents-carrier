@@ -75,6 +75,7 @@ impl Session<'_> {
             }
         }
         self.create().await?;
+        self.pictures = self.take_pictures().await?;
         let mut text = self.job.task.prompt.clone();
         let system = &self.job.options.setup.system_prompt;
         if self.job.input("system_prompt_in_prompt").is_some() && !system.is_empty() {

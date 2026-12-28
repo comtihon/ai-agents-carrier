@@ -5,6 +5,8 @@ use axum::body::Body;
 use axum::http::Request;
 use carrier_auth::oidc::{OidcConfig, TokenValidator};
 use carrier_core::json;
+use carrier_core::model::WorkflowDefinition;
+use carrier_core::ports::Repository;
 use carrier_net::jws::RsaSigner;
 use carrier_net::test_keys::rsa;
 use carrier_net::test_server::TestServer;
@@ -29,6 +31,10 @@ const USERS: [(&str, &str); 8] = [
 async fn only_super_admins_see_or_change_settings_of_the_organisation() {
     let provider = TestServer::with(|_| (200, json!({ "keys": [rsa().jwk("k1")] }))).await;
     let mut foundation = Foundation::memory(&USERS).unwrap();
+    // As carrier creates those of an integration when nobody asked for them.
+    let waiting = json!({ "id": "waiting", "integration": "github", "awaits_setup": true, "enabled": false });
+    let workflows: std::sync::Arc<dyn Repository<WorkflowDefinition>> = foundation.store.repository();
+    workflows.insert(&serde_json::from_value(waiting).unwrap()).await.unwrap();
     let config = OidcConfig {
         issuer: Some(provider.url()),
         jwks_url: Some(format!("{}/keys", provider.url())),
@@ -45,12 +51,13 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         RsaSigner::from_pem(&rsa().pem).unwrap().sign(header, &claims).unwrap()
     };
     let (writer, root) = (token("WRITER"), token("ROOT"));
-    let call = |token: &str, method: &str, path: &str| {
-        let request = Request::builder().method(method).uri(format!("/api/v1/integrations/{path}"));
+    let ask = |token: &str, method: &str, path: &str| {
+        let request = Request::builder().method(method).uri(format!("/api/v1/{path}"));
         let request = request.header("authorization", format!("Bearer {token}"));
         let request = request.header("content-type", "application/json").body(Body::from("{}")).unwrap();
         api.send(request)
     };
+    let call = |token: &str, method: &str, path: &str| ask(token, method, &format!("integrations/{path}"));
     for (method, path) in [
         ("GET", "github"),
         ("PUT", "github"),
@@ -84,6 +91,11 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
     for (method, path) in [("GET", ""), ("POST", ""), ("POST", "/check"), ("POST", "/skip")] {
         call(&writer, method, &format!("github/setups{path}")).await.expect(403);
     }
+    // It has no owner, and still not everybody may see or change it.
+    for method in ["GET", "PUT", "DELETE"] {
+        ask(&writer, method, "workflows/waiting").await.expect(404);
+    }
+    ask(&root, "GET", "workflows/waiting").await.expect(200);
     for path in ["github", "github/apps", "github/policy", "github/setups", "sentry", "gbrain"] {
         call(&root, "GET", path).await.expect(200);
     }

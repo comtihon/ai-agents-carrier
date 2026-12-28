@@ -83,4 +83,8 @@ impl<T: Document> Repository<T> for Announced<T> {
         }
         Ok(replaced)
     }
+
+    async fn place(&self) -> Result<Option<String>> {
+        self.stored.place().await
+    }
 }
