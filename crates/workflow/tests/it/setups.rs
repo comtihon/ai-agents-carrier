@@ -441,3 +441,16 @@ async fn an_option_that_makes_no_sense_installs_nothing() {
     }
     assert!(hub.workflow("hub-nightly").await.is_none());
 }
+
+#[tokio::test]
+async fn the_view_says_whether_targets_have_to_be_selected() {
+    let hub = fixture(true, true);
+    let shown: Vec<bool> = hub.view().await.setups.iter().map(|setup| setup.needs_targets).collect();
+    assert_eq!(shown, [true, true, false]);
+    // As applying them does.
+    for (setup, needs_targets) in ["watch", "repair", "nightly"].into_iter().zip(shown) {
+        let selection = Selection { setups: vec![setup.into()], ..Selection::default() };
+        let refused = hub.service.apply_setups(&admin(), "hub", &selection).await;
+        assert_eq!(matches!(&refused, Err(Error::Invalid(why)) if why.contains("targets")), needs_targets, "{setup}");
+    }
+}

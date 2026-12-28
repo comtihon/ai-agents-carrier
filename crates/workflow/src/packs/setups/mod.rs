@@ -149,6 +149,8 @@ pub struct SetupView {
     pub name: String,
     pub description: String,
     pub includes: Vec<String>,
+    /// Repositories, or whatever the targets are, have to be selected for it.
+    pub needs_targets: bool,
     /// Its workflows and the rules that start them are there.
     pub installed: bool,
     pub workflows: Vec<super::DefaultWorkflow>,

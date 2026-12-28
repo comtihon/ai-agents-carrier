@@ -87,6 +87,7 @@ impl IntegrationWorkflows {
                 name: setup.name.clone(),
                 description: setup.description.clone(),
                 includes: setup.includes.clone(),
+                needs_targets: needs_targets(&parts),
                 installed: there && offer.support.has_rules(&rules_of(&parts)).await?,
                 workflows,
                 agents: castings(&staffed, &agents),
@@ -131,8 +132,7 @@ impl IntegrationWorkflows {
         let known = offer.support.targets().await?;
         let targets = known_targets(&selection.scope.targets, &known)?;
         let rules = rules_of(&parts);
-        // Workflows without a rule, such as scheduled ones, find their work themselves.
-        if targets.is_empty() && !rules.is_empty() {
+        if targets.is_empty() && needs_targets(&parts) {
             return Err(Error::Invalid("targets is empty: say where the workflows shall work".into()));
         }
         let options = self.options(pack, offer).await?;
@@ -336,6 +336,12 @@ fn options_of(parts: &[&Setup], options: &[OptionView]) -> Vec<OptionView> {
 
 fn workflows_of<'a>(pack: &'a Pack, parts: &[&'a Setup]) -> Vec<&'a PackWorkflow> {
     unique(parts.iter().flat_map(|s| &s.workflows)).into_iter().filter_map(|key| pack.workflow(key)).collect()
+}
+
+/// Whether somebody has to say where the workflows work. Those without a rule,
+/// such as scheduled ones, find their work themselves.
+fn needs_targets(parts: &[&Setup]) -> bool {
+    !rules_of(parts).is_empty()
 }
 
 fn rules_of<'a>(parts: &[&'a Setup]) -> Vec<&'a Object> {

@@ -271,6 +271,8 @@ async fn a_selected_setup_is_ready_to_work() {
     let workflow = api.get("/api/v1/workflows/github-update-forks").await.expect(200);
     assert_eq!(workflow["steps"][0]["schedule"], "0 4 * * *");
     let shown = api.get(SETUPS).await.expect(200);
+    let needs_targets: Vec<&Value> = (0..4).map(|at| &shown["setups"][at]["needs_targets"]).collect();
+    assert_eq!(needs_targets, [true, true, true, false]);
     let option = &shown["setups"][3]["options"][0];
     assert_eq!((&option["type"], &option["value"]), (&json!("schedule"), &json!("0 4 * * *")));
     assert_eq!(option["default"], "0 0 * * *");

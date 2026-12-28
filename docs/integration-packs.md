@@ -98,7 +98,8 @@ is `null` when nothing is stored, or when somebody removed the step. Send only t
 shall change. A workflow with a changed option counts as `modified`, and *recreate* resets it
 to the defaults.
 
-A setup without `rules`, such as one with a scheduled workflow, needs no targets.
+A setup without `rules`, such as one with a scheduled workflow, needs no targets. The API says
+so with `needs_targets`, which counts the setups it includes as well.
 
 - **Nothing of yours changes.** Agents, workflows and rules that are there are kept,
   edited or not. When an id belongs to something people made, the setup is refused
