@@ -143,6 +143,7 @@ impl Machines {
         }
         let limits = runner.limits.iter().filter(|(agent, _)| runner.active_limit(agent, now).is_some());
         data["limits"] = json!(limits.collect::<BTreeMap<_, _>>());
+        data["agent_auth"] = json!(runner.logins());
         data["online"] = json!(self.hub.is_online(&runner.id).await?);
         data["proxy"] = ProxyUpdates::summary(runner, self.updates.default_release().await?.as_ref());
         let agents = self.agents.list().await?;
@@ -280,6 +281,7 @@ impl Machines {
             let mut row = ProxyUpdates::summary(&runner, default.as_ref());
             row["id"] = json!(runner.id);
             row["name"] = json!(runner.name);
+            row["agent_auth"] = json!(runner.logins());
             row["online"] = json!(self.hub.is_online(&runner.id).await?);
             rows.push(row);
         }

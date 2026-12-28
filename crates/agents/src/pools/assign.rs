@@ -48,7 +48,8 @@ pub enum Choice {
 }
 
 impl RuntimePools {
-    /// The next member in turn that is connected; one with quota if possible.
+    /// The next member in turn that is connected: one that can work now, else
+    /// one that waits for quota, else one that is signed out.
     async fn next(&self, pool: &RuntimePool, exclude: &[String]) -> Result<Option<Member>> {
         let eligible: Vec<&str> =
             pool.members.iter().map(|m| m.agent_id.as_str()).filter(|id| !exclude.iter().any(|e| e == id)).collect();
@@ -63,16 +64,19 @@ impl RuntimePools {
         })
         .await?;
         let start = usize::try_from(turn % eligible.len() as u64).unwrap_or_default();
-        let mut limited = None;
+        let (mut limited, mut signed_out) = (None, None);
         for id in eligible[start..].iter().chain(&eligible[..start]) {
             match self.member(id).await?.filter(|m| m.here) {
+                // Its step then says that somebody has to sign in, or works
+                // because somebody did.
+                Some(member) if member.signed_out => signed_out = signed_out.or(Some(member)),
                 Some(member) if member.limit.is_none() => return Ok(Some(member)),
                 // Its step then waits for the quota.
                 Some(member) => limited = limited.or(Some(member)),
                 None => {}
             }
         }
-        Ok(limited)
+        Ok(limited.or(signed_out))
     }
 
     /// Store `agent_id` as the run's member in place of `replaced`; the member
@@ -103,10 +107,10 @@ impl RuntimePools {
     /// The member run `run_id` uses.
     ///
     /// A run keeps its member while that is connected, or offline for no longer
-    /// than the grace time, and has quota as long as another one has. `lost`:
-    /// the member the run was just thrown off; it moves on to another connected
-    /// one. While nobody is connected all are eligible again, the run's own
-    /// member first: it has the run's workspace.
+    /// than the grace time, and is not out of quota or signed out while another
+    /// one can work. `lost`: the member the run was just thrown off; it moves on
+    /// to another connected one. While nobody is connected all are eligible
+    /// again, the run's own member first: it has the run's workspace.
     pub async fn assign(
         &self,
         pool_id: &str,
@@ -126,10 +130,10 @@ impl RuntimePools {
         let current = stored.map(|a| a.agent_id);
         if let Some(id) = current.as_ref().filter(|id| pool.has(id) && !exclude.contains(id)) {
             let member = self.member(id).await?;
-            // Out of quota while another member is not: do not wait for it.
+            // It cannot work while another member can: do not wait for it.
             let spent = !any
-                && member.as_ref().is_some_and(|m| m.here && m.limit.is_some())
-                && self.with_quota(&pool, std::slice::from_ref(id)).await?.is_some();
+                && member.as_ref().is_some_and(|m| m.here && (m.limit.is_some() || m.signed_out))
+                && self.available(&pool, std::slice::from_ref(id)).await?.is_some();
             match member {
                 Some(member) if member.here && !spent => {
                     return Ok(Choice::Member(Box::new(Assignment { pool, member })))
