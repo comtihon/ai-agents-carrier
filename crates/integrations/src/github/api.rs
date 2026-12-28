@@ -68,8 +68,9 @@ pub(super) struct Rest {
 }
 
 impl Rest {
-    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message`,
-    /// never the body. An empty `token` sends none.
+    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message` and
+    /// what it says about single fields, never the body. An empty `token` sends
+    /// none.
     pub async fn call(
         &self,
         method: Method,
@@ -128,12 +129,28 @@ impl Rest {
 
 /// What GitHub's error answer means.
 fn refusal(reply: &Reply, what: &str) -> ApiError {
-    let message = cut(&text(&reply.json()["message"]), 200);
+    let message = said(&reply.json());
     let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
     let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
     match limit(reply, &message) {
         Some(wait) => ApiError::limited(wait, why),
         None => ApiError::refused(reply.status, why),
+    }
+}
+
+/// "Validation Failed" alone helps nobody; `errors` says what is wrong.
+fn said(refusal: &Value) -> String {
+    let detail = |error: &Value| match text(&error["message"]) {
+        message if !message.is_empty() => message,
+        _ if error.is_string() => text(error),
+        _ => format!("{} {}", text(&error["field"]), text(&error["code"])).trim().to_owned(),
+    };
+    let details: Vec<String> = items(&refusal["errors"]).iter().map(detail).filter(|d| !d.is_empty()).collect();
+    let message = cut(&text(&refusal["message"]), 200);
+    if details.is_empty() {
+        message
+    } else {
+        format!("{message} ({})", cut(&details.join("; "), 300))
     }
 }
 
@@ -174,6 +191,13 @@ impl AppApi<'_> {
         self.0.app_get(&format!("/app/installations/{id}"), "reading the installation").await
     }
 }
+
+/// Between the attempts to open a pull request.
+const PULL_WAITS: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(1); 3]
+} else {
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)]
+};
 
 /// A new pull request.
 #[derive(Debug, Clone, Default)]
@@ -351,12 +375,24 @@ impl Installation {
         self.call(Method::POST, &format!("/repos/{}/git/refs", repo.0), "creating the branch", Some(body)).await
     }
 
-    /// Open a pull request.
+    /// Open a pull request. GitHub may not know a branch yet that was created
+    /// a moment ago, so a refusal is not believed at once.
     pub async fn create_pull(&self, repo: &Repo, pull: &NewPull) -> ApiResult<Value> {
         let body = json!({
             "title": pull.title, "head": pull.head, "base": pull.base, "body": pull.body, "draft": pull.draft,
         });
-        self.call(Method::POST, &format!("/repos/{}/pulls", repo.0), "creating the pull request", Some(body)).await
+        let path = format!("/repos/{}/pulls", repo.0);
+        let mut waits = PULL_WAITS.into_iter();
+        loop {
+            let opened = self.call(Method::POST, &path, "creating the pull request", Some(body.clone())).await;
+            match opened {
+                Err(error) if error.is(422) && !error.to_string().contains("already exists") => match waits.next() {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => return Err(error),
+                },
+                opened => return opened,
+            }
+        }
     }
 
     /// Change the fields of `change`, such as `state`.

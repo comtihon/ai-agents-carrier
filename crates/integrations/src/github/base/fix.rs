@@ -324,7 +324,16 @@ impl Blocked<'_> {
             body: self.body(case, checks),
             draft: false,
         };
-        let pr = pulls.create_pull(repo, &pull).await?;
+        let pr = match pulls.create_pull(repo, &pull).await {
+            Ok(pr) => pr,
+            Err(refused) => {
+                tracing::warn!(repo = repo.as_str(), base = case.base, error = %refused, "GitHub: no base repair opened");
+                if let Err(error) = files.delete_branch(repo, &pull.head).await {
+                    tracing::warn!(repo = repo.as_str(), branch = pull.head, %error, "GitHub: the branch stays");
+                }
+                return Err(refused.into());
+            }
+        };
         tracing::info!(repo = repo.as_str(), base = case.base, number = %pr["number"], "GitHub: opened a base repair");
         Ok((pr, commit))
     }

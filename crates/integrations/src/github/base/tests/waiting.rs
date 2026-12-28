@@ -123,6 +123,35 @@ async fn a_new_commit_without_checks_lets_it_try_again_for_a_limited_number_of_t
     assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
 }
 
+/// GitHub does not know the new branch for a moment.
+#[tokio::test]
+async fn a_repair_github_refuses_at_first_is_opened_all_the_same() {
+    let hub = broken().await;
+    let refusal = json!({"message": "Validation Failed", "errors": [{"field": "head", "code": "invalid"}]});
+    hub.api.on(OPEN, 422, refusal).then(OPEN, 201, repair(json!({})));
+    assert_eq!(fix(&hub, 7, "").await["status"], "waiting");
+    assert_eq!(hub.api.calls(OPEN).await.len(), 2);
+    assert!(hub.api.calls("DELETE").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_repair_says_why_and_leaves_no_branch() {
+    let hub = broken().await;
+    let errors = json!([{"field": "head", "code": "invalid"}, {"code": "custom", "message": "No commits"}, "odd"]);
+    hub.api.on(OPEN, 422, json!({"message": "Validation Failed", "errors": errors}));
+    let answer = fix(&hub, 7, "").await;
+    assert_eq!(answer["status"], "person");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.ends_with("Validation Failed (head invalid; No commits; odd)"), "{reason}");
+    assert_eq!(hub.api.calls(OPEN).await.len(), 4);
+    let deleted = hub.api.calls(&format!("DELETE {REPO}/git/refs/heads/carrier/")).await;
+    assert_eq!(deleted.len(), 1, "{deleted:?}");
+    // What exists already is not asked for again.
+    hub.api.on(OPEN, 422, json!({"message": "Validation Failed", "errors": [{"message": "It already exists"}]}));
+    fix(&hub, 7, "").await;
+    assert_eq!(hub.api.calls(OPEN).await.len(), 5);
+}
+
 #[tokio::test]
 async fn a_run_that_did_not_start_is_no_attempt() {
     use carrier_core::Error;
