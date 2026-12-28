@@ -1,21 +1,24 @@
 //! The step types of gbrain. They use carrier's own credential, which agents
 //! never see.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_expr::render_value;
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
-use carrier_steps::triggers::EventTrigger;
+use carrier_steps::triggers::{CronConfig, EventTrigger, CRON};
 use serde::Deserialize;
 
-use super::brain::Brain;
-use super::brains::{BrainRef, Brains};
+use super::brains::BrainRef;
 use super::client::BrainCall;
 use super::events::Trigger;
+use super::jobs::ServerJobs;
 use super::maintenance::{Pass, Phase, Progress as PhaseProgress, DEFAULT_MAX_BATCHES};
+use super::turns::{from_event, occasion, skipped, Admission, Turn, Work};
 use crate::shared::json::text;
 use crate::shared::signature::idempotency_key;
 use crate::shared::steps::{flag, render, text_field, Recorder};
@@ -30,6 +33,11 @@ pub const GBRAIN_TRIGGER: EventTrigger =
     EventTrigger::payload(TRIGGER_TYPE, "gbrain event", Some("gbrain"), "gbrain_event", |step| {
         Trigger::of(step).map(drop)
     });
+
+/// A run an event started waits this long, this often, for another run that is
+/// at the same phase: that one may have passed what the event is about.
+const TURN_WAIT: Duration = Duration::from_secs(15);
+const MAX_TURN_WAITS: u64 = 120;
 
 const fn info(name: &'static str, label: &'static str) -> StepTypeInfo {
     StepTypeInfo { name, label, integration: Some("gbrain"), trigger: false }
@@ -54,25 +62,46 @@ fn number(name: &str, value: &Value, state: &Object) -> Result<Option<f64>> {
 
 /// What the steps that call gbrain share.
 struct Caller {
-    brains: Arc<Brains>,
+    jobs: Arc<ServerJobs>,
     team: Option<String>,
+    /// Of the `cron` steps of the workflow, by step.
+    schedules: HashMap<String, String>,
     brain: Option<String>,
     recorder: Recorder,
 }
 
 impl Caller {
-    fn new(brains: &Arc<Brains>, step: &Step, ctx: &BuildContext<'_>, brain: Option<String>, ignore: bool) -> Self {
-        let team = ctx.workflow.ownership.team_id.clone();
-        Self { brains: Arc::clone(brains), team, brain, recorder: Recorder::new(step, step.kind.clone(), ignore) }
+    fn new(jobs: &Arc<ServerJobs>, step: &Step, ctx: &BuildContext<'_>, brain: Option<String>, ignore: bool) -> Self {
+        let schedule = |step: &Step| Some((step.id.clone(), CronConfig::of(step).ok()?.timing?.to_string()));
+        Self {
+            jobs: Arc::clone(jobs),
+            team: ctx.workflow.ownership.team_id.clone(),
+            schedules: ctx.workflow.steps.iter().filter(|s| s.kind == CRON.info.name).filter_map(schedule).collect(),
+            brain,
+            recorder: Recorder::new(step, step.kind.clone(), ignore),
+        }
     }
 
-    async fn brain(&self, state: &Object) -> Result<Arc<Brain>> {
-        let named = BrainRef::from(render(self.brain.as_ref(), state).as_str());
-        self.brains.for_step(self.team.as_deref(), &named).await
+    fn named(&self, state: &Object) -> BrainRef {
+        BrainRef::from(render(self.brain.as_ref(), state).as_str())
+    }
+
+    /// May this step run `phase` now, and by which brain? A run that only
+    /// looks (`counts` false) leaves its time to others.
+    async fn admit(&self, ctx: &NodeContext, phase: &str, inline: bool, counts: bool) -> Result<Admission> {
+        let work = Work {
+            team: self.team.as_deref(),
+            brain: self.named(&ctx.state),
+            phase,
+            run: &ctx.run_id,
+            node: inline.then_some(ctx.node.as_str()),
+            occasion: occasion(&ctx.state, |step| self.schedules.get(step).cloned()).filter(|_| counts),
+        };
+        self.jobs.admit(&work).await
     }
 
     fn options<'a>(&self, ctx: &'a NodeContext) -> BrainCall<'a> {
-        BrainCall { run_id: Some(&ctx.run_id), timeout: Some(self.brains.step_timeout()) }
+        BrainCall { run_id: Some(&ctx.run_id), timeout: Some(self.jobs.brains().step_timeout()) }
     }
 
     fn finish(
@@ -130,13 +159,13 @@ fn yes() -> bool {
 
 /// `gbrain_maintenance`: one phase of gbrain's maintenance, batch by batch.
 pub struct BrainMaintenanceStep {
-    brains: Arc<Brains>,
+    jobs: Arc<ServerJobs>,
 }
 
 impl BrainMaintenanceStep {
     /// The step type.
-    pub fn new(brains: Arc<Brains>) -> Self {
-        Self { brains }
+    pub fn new(jobs: Arc<ServerJobs>) -> Self {
+        Self { jobs }
     }
 }
 
@@ -155,7 +184,7 @@ impl StepType for BrainMaintenanceStep {
         if config.phase.is_none() {
             return Err(missing(step, "a phase"));
         }
-        let caller = Caller::new(&self.brains, step, ctx, config.brain.clone(), config.ignore_errors);
+        let caller = Caller::new(&self.jobs, step, ctx, config.brain.clone(), config.ignore_errors);
         Ok(Arc::new(MaintenanceNode { caller, config }))
     }
 }
@@ -182,19 +211,63 @@ impl MaintenanceNode {
 impl Node for MaintenanceNode {
     async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
         let phase = render(self.config.phase.as_ref(), &ctx.state);
-        let brain = self.caller.brain(&ctx.state).await;
-        let id = brain.as_ref().ok().map(|b| b.id().to_owned());
-        let progress = ctx.scratch.as_ref().and_then(|s| PhaseProgress::deserialize(s).ok());
-        let work = async { self.phase(&ctx)?.run(&brain?.client().await?, self.caller.options(&ctx), progress).await };
-        let result = match work.await {
-            Ok(Pass::Busy(after, progress)) => return Ok(NodeOutcome::again(after, json!(progress))),
-            Ok(Pass::Ended(outcome)) => match json!(outcome) {
-                Value::Object(fields) => Ok(fields),
-                _ => Err(Error::internal("an outcome is an object")),
-            },
-            Err(error) => Err(error),
+        let fact = ("phase", phase.as_str());
+        let jobs = &self.caller.jobs;
+        let progress = ctx.scratch.as_ref().and_then(|s| PhaseProgress::deserialize(s).ok()).unwrap_or_default();
+        let mut held = ctx.scratch.as_ref().and_then(|s| Turn::deserialize(&s["turn"]).ok());
+        if let Some(held) = &mut held {
+            // A pass that was cut off or failed since may have done a batch.
+            held.is_first &= progress.is_idle() && !ctx.recovered && ctx.attempt == 1;
+        }
+        let mut admitted = self.caller.admit(&ctx, &phase, true, !self.config.dry_run).await;
+        match (held, &mut admitted) {
+            (Some(held), Ok(Admission::Go(_, Some(turn)))) if held.is_same(turn) => turn.is_first |= held.is_first,
+            // Disabled meanwhile, or on another server.
+            (Some(held), _) => {
+                if held.is_first {
+                    jobs.unserve(&held).await;
+                }
+                jobs.give_back(held).await;
+            }
+            (None, _) => {}
+        }
+        let (brain, turn) = match admitted {
+            Ok(Admission::Go(brain, turn)) => (brain, turn),
+            Ok(Admission::Busy(why)) => {
+                let waits = ctx.scratch.as_ref().and_then(|s| s["turn_waits"].as_u64()).unwrap_or_default();
+                if from_event(&ctx.state) && waits < MAX_TURN_WAITS {
+                    return Ok(NodeOutcome::again(TURN_WAIT, json!({ "turn_waits": waits + 1 })));
+                }
+                return self.caller.finish(&ctx, fact, None, Ok(skipped(&why)));
+            }
+            Ok(Admission::Skip(why)) => return self.caller.finish(&ctx, fact, None, Ok(skipped(&why))),
+            Err(error) => return self.caller.finish(&ctx, fact, None, Err(error)),
         };
-        self.caller.finish(&ctx, ("phase", &phase), id.as_deref(), result)
+        let work = async {
+            Ok::<_, Error>(self.phase(&ctx)?.run(&brain.client().await?, self.caller.options(&ctx), progress).await)
+        };
+        let (result, idle) = match work.await {
+            // Keeps its turn meanwhile.
+            Ok(Pass::Busy(after, progress)) => {
+                let mut scratch = json!(progress);
+                scratch["turn"] = json!(turn);
+                return Ok(NodeOutcome::again(after, scratch));
+            }
+            Ok(Pass::Ended(outcome)) => match json!(outcome) {
+                Value::Object(fields) => (Ok(fields), false),
+                _ => (Err(Error::internal("an outcome is an object")), false),
+            },
+            Ok(Pass::Failed { error, idle }) => (Err(error), idle),
+            // gbrain was not asked.
+            Err(error) => (Err(error), true),
+        };
+        if let Some(turn) = turn {
+            if idle && turn.is_first {
+                jobs.unserve(&turn).await;
+            }
+            jobs.give_back(turn).await;
+        }
+        self.caller.finish(&ctx, fact, Some(brain.id()), result)
     }
 }
 
@@ -212,13 +285,13 @@ struct CallConfig {
 
 /// `gbrain_call`: one allowed operation.
 pub struct BrainCallStep {
-    brains: Arc<Brains>,
+    jobs: Arc<ServerJobs>,
 }
 
 impl BrainCallStep {
     /// The step type.
-    pub fn new(brains: Arc<Brains>) -> Self {
-        Self { brains }
+    pub fn new(jobs: Arc<ServerJobs>) -> Self {
+        Self { jobs }
     }
 }
 
@@ -238,8 +311,8 @@ impl StepType for BrainCallStep {
         let operation = config.operation.map(|o| o.trim().to_owned()).filter(|o| !o.is_empty());
         let operation = operation.ok_or_else(|| missing(step, "an operation"))?;
         let named = |error| Error::Invalid(format!("step '{}': {error}", step.id));
-        self.brains.check_operation(&operation).map_err(named)?;
-        let caller = Caller::new(&self.brains, step, ctx, config.brain, config.ignore_errors);
+        self.jobs.brains().check_operation(&operation).map_err(named)?;
+        let caller = Caller::new(&self.jobs, step, ctx, config.brain, config.ignore_errors);
         Ok(Arc::new(CallNode { caller, operation, arguments: Value::Object(config.arguments.unwrap_or_default()) }))
     }
 }
@@ -264,15 +337,43 @@ impl CallNode {
 #[async_trait]
 impl Node for CallNode {
     async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
-        let brain = self.caller.brain(&ctx.state).await;
-        let id = brain.as_ref().ok().map(|b| b.id().to_owned());
-        let work = async {
-            let client = brain?.client().await?;
-            let answer = client.call(&self.operation, &self.arguments(&ctx), self.caller.options(&ctx)).await?;
-            Ok(Object::from_iter([("result".to_owned(), answer)]))
+        let fact = ("operation", self.operation.as_str());
+        let arguments = self.arguments(&ctx);
+        let inline = self.operation == "run_maintenance";
+        let admitted = if inline || matches!(fact.1, "plan_maintenance" | "submit_maintenance_result") {
+            let phase = arguments.get("phase").map(text).unwrap_or_default();
+            let counts = !arguments.get("dry_run").is_some_and(carrier_expr::truthy);
+            self.caller.admit(&ctx, &phase, inline, counts).await
+        } else {
+            let (team, named) = (self.caller.team.as_deref(), self.caller.named(&ctx.state));
+            self.caller.jobs.brains().for_step(team, &named).await.map(|brain| Admission::Go(brain, None))
         };
-        let result = work.await;
-        self.caller.finish(&ctx, ("operation", &self.operation), id.as_deref(), result)
+        let (brain, turn) = match admitted {
+            Ok(Admission::Go(brain, turn)) => (brain, turn),
+            Ok(Admission::Skip(why) | Admission::Busy(why)) => {
+                return self.caller.finish(&ctx, fact, None, Ok(skipped(&why)));
+            }
+            Err(error) => return self.caller.finish(&ctx, fact, None, Err(error)),
+        };
+        let (result, idle) = match brain.client().await {
+            Ok(client) => {
+                let answer = client.call(&self.operation, &arguments, self.caller.options(&ctx)).await;
+                let idle = answer.as_ref().is_err_and(|refused| !refused.error.is_transient());
+                (answer.map_err(Error::from), idle)
+            }
+            Err(error) => (Err(error), true),
+        };
+        let result = result.map(|answer| Object::from_iter([("result".to_owned(), answer)]));
+        if let Some(turn) = turn {
+            if idle && turn.is_first {
+                self.caller.jobs.unserve(&turn).await;
+            }
+            // A planned phase is worked on until its run ends.
+            if inline {
+                self.caller.jobs.give_back(turn).await;
+            }
+        }
+        self.caller.finish(&ctx, fact, Some(brain.id()), result)
     }
 }
 

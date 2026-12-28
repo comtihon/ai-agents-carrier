@@ -145,6 +145,7 @@ def test_every_pack_workflow_builds():
     assert keys == {
         "sync-on-change", "ingest-on-receive", "embed-backfill", "extract-facts", "lint-integrity", "daily-maintenance",
         "dream-synthesize", "dream-patterns", "dream-drift", "dream-enrich-thin",
+        "server-maintenance", "server-lint", "facts-drain",
     }
     assert [a["id"] for a in pack.agents] == ["gbrain-maintainer"]
     mcp = MagicMock(spec=McpToolsProvider)
@@ -162,7 +163,7 @@ async def test_pack_is_seeded_once_disabled_and_recreate_resets_it(tmp_path, as_
     container = _Container(tmp_path)
     packs = IntegrationPacks(container)
     created = await packs.seed("gbrain", "global")
-    assert len(created) == 10 and await packs.seed("gbrain", "global") == []
+    assert len(created) == 13 and await packs.seed("gbrain", "global") == []
     inner = container.workflow_backend.inner
     sync = await inner.get(workflow_id_for("gbrain", "sync-on-change", "global"))
     assert sync.enabled is False and sync.managed_by == "integration:gbrain" and sync.integration == "gbrain"
@@ -319,13 +320,14 @@ def test_gbrain_pack_handles_every_work_signal():
     assert handled == GBRAIN_WORK_SIGNAL_TYPES
 
 
-def test_gbrain_daily_pass_keeps_cycle_order_and_continues_on_errors():
-    steps = [s for s in _pack_steps()["daily-maintenance"] if s.get("type") == "gbrain_maintenance"]
+@pytest.mark.parametrize("key", ["daily-maintenance", "server-maintenance"])
+def test_gbrain_daily_pass_keeps_cycle_order_and_continues_on_errors(key):
+    steps = [s for s in _pack_steps()[key] if s.get("type") == "gbrain_maintenance"]
     phases = [s["phase"] for s in steps]
     assert phases == [p for p in GBRAIN_CYCLE_PHASES if p in phases]
     assert all(s.get("ignore_errors") is True for s in steps)
     # The chain is linear and ends the run.
-    by_id = {s["id"]: s for s in _pack_steps()["daily-maintenance"]}
+    by_id = {s["id"]: s for s in _pack_steps()[key]}
     seen, cur = [], by_id["daily"]["next"]
     while cur != "END":
         seen.append(cur)
