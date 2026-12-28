@@ -40,6 +40,18 @@ pub struct Member {
     /// Connected to this process, so that a step can use it.
     pub here: bool,
     pub limit: Option<AgentLimit>,
+    /// Known to be signed out on the machine.
+    pub signed_out: bool,
+}
+
+/// See [`RuntimePools::reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Some member can take a step now.
+    Ready,
+    /// Every connected member is signed out.
+    SignedOut,
+    Nobody,
 }
 
 /// See the module documentation.
@@ -190,27 +202,33 @@ impl RuntimePools {
         let Some(runner) = self.runners.get(&runner_id).await? else { return Ok(None) };
         let acp_agent = acp_agent(&agent, Some(&runner));
         let limit = acp_agent.as_deref().and_then(|name| RunnerHub::limit_of(&runner, name, Utc::now())).cloned();
-        Ok(Some(Member { here: self.hub.is_here(&runner.id), agent, runner, acp_agent, limit }))
+        let signed_out = acp_agent.as_deref().is_some_and(|name| runner.is_signed_out(name));
+        Ok(Some(Member { here: self.hub.is_here(&runner.id), agent, runner, acp_agent, limit, signed_out }))
     }
 
-    /// A member outside `exclude` that is connected and has quota.
-    pub(crate) async fn with_quota(&self, pool: &RuntimePool, exclude: &[String]) -> Result<Option<Member>> {
+    /// A member outside `exclude` that is connected, has quota and is not
+    /// signed out.
+    pub(crate) async fn available(&self, pool: &RuntimePool, exclude: &[String]) -> Result<Option<Member>> {
         for candidate in pool.members.iter().filter(|m| !exclude.contains(&m.agent_id)) {
-            if let Some(member) = self.member(&candidate.agent_id).await?.filter(|m| m.here && m.limit.is_none()) {
+            let member = self.member(&candidate.agent_id).await?;
+            if let Some(member) = member.filter(|m| m.here && m.limit.is_none() && !m.signed_out) {
                 return Ok(Some(member));
             }
         }
         Ok(None)
     }
 
-    /// Whether some member can be used by a step now.
-    pub(crate) async fn is_reachable(&self, pool: &RuntimePool) -> Result<bool> {
+    /// Whether a step can use some member now.
+    pub(crate) async fn reach(&self, pool: &RuntimePool) -> Result<Reach> {
+        let mut reach = Reach::Nobody;
         for candidate in &pool.members {
-            if self.member(&candidate.agent_id).await?.is_some_and(|m| m.here) {
-                return Ok(true);
+            match self.member(&candidate.agent_id).await?.filter(|m| m.here) {
+                Some(member) if !member.signed_out => return Ok(Reach::Ready),
+                Some(_) => reach = Reach::SignedOut,
+                None => {}
             }
         }
-        Ok(false)
+        Ok(reach)
     }
 
     pub(crate) async fn owned_by(&self, owner_id: &str) -> Result<Vec<RuntimePool>> {
@@ -267,10 +285,12 @@ impl RuntimePools {
                 if online {
                     *agents_online.entry(name.clone()).or_insert(0) += 1;
                     online_count += 1;
-                    available_count += u32::from(limit.is_none());
+                    available_count += u32::from(limit.is_none() && !member.signed_out);
                 }
                 *agents.entry(name).or_insert(0) += 1;
             }
+            let auth = member.as_ref().and_then(|m| m.runner.agent_auth.get(m.acp_agent.as_ref()?)).cloned();
+            let auth = auth.unwrap_or_default();
             let (agent, runner) = (member.as_ref().map(|m| &m.agent), member.as_ref().map(|m| &m.runner));
             members.push(json!({
                 "agent_id": entry.agent_id,
@@ -282,6 +302,8 @@ impl RuntimePools {
                 "acp_agent": member.as_ref().and_then(|m| m.acp_agent.as_ref()),
                 "online": online,
                 "usable": member.is_some(),
+                "signed_in": auth.signed_in,
+                "auth_checked_at": auth.checked_at,
                 "limited_until": limit.map(|l| l.until.map_or(json!("unknown"), |until| json!(until))),
                 "added_by_name": entry.added_by_name,
                 "added_at": entry.added_at,
@@ -310,7 +332,7 @@ impl Capacity for RuntimePools {
     async fn has_capacity(&self, key: &str) -> Result<bool> {
         let Some(id) = key.strip_prefix("pool:") else { return Ok(false) };
         match self.pools.get(id).await? {
-            Some(pool) => Ok(self.with_quota(&pool, &[]).await?.is_some()),
+            Some(pool) => Ok(self.available(&pool, &[]).await?.is_some()),
             None => Ok(false),
         }
     }
