@@ -30,7 +30,7 @@ mongodb = { version = "3", default-features = false, features = ["bson-3", "comp
 serde_path_to_error = "0.1"
 wiremock = "0.6"
 aho-corasick = "1"
-base64 = "0.22"
+base64 = "0.23"
 # The newest version that builds with our rust-version.
 boa_engine = "0.20"
 crc32c = "0.6"
