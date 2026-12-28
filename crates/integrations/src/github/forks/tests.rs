@@ -136,8 +136,9 @@ async fn what_was_decided_costs_nothing_until_something_changes() {
     hub.api.on(&format!("DELETE {REPO}/issues/7/labels/carrier%2Dneeds%2Dhuman"), 200, json!([]));
     hub.upstream("def456", "4");
     waiting(look(&hub, json!({}), None).await);
-    assert_eq!(hub.api.bodies(COMMITS).await[0]["parents"], json!(["abc123", "def456"]));
-    assert_eq!(hub.api.bodies(SYNCED).await, [json!({"sha": "merged", "force": false})]);
+    // The branch is still at a commit of upstream, so it needs no merge.
+    assert_eq!(hub.api.bodies(SYNCED).await, [json!({"sha": "def456", "force": false})]);
+    assert!(hub.api.bodies(COMMITS).await.is_empty());
     assert_eq!((hub.started().len(), hub.api.bodies(OPEN).await.len()), (2, 1));
 }
 

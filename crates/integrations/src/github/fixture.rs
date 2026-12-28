@@ -12,10 +12,10 @@ use super::installations::Details;
 use super::router::{Decision, Outcome, Router, RouterConfig};
 use super::settings::{GitHub, GitHubDeployment, GitHubDeps, GitHubSettingsRequest};
 use super::sweep::WaitChecksJob;
-use super::{ExtraApp, GitHubInstallation, ReconcileJob};
+use super::{AgentAccess, ExtraApp, GitHubInstallation, ReconcileJob, ResolveTool};
 use crate::shared::secrets::SecretInput;
 use crate::shared::settings::IntegrationDoc;
-use crate::testing::{clients, vault, Api, FixedToken, MemoryKv, MemoryRepo, Starter};
+use crate::testing::{clients, object, vault, Api, FixedToken, MemoryKv, MemoryRepo, Starter};
 
 pub const KEY_VERSION: &str = "kms/github-app/1";
 pub const WEBHOOK_SECRET: &str = "gh-webhook-secret-value";
@@ -356,6 +356,22 @@ pub fn blob_id(content: &str) -> String {
 /// Characters as single bytes, so that a test can write what is not UTF-8.
 fn latin1(content: &str) -> Vec<u8> {
     content.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect()
+}
+
+/// An agent calls `merge_base_branch` on pull request 7; `fallback_app` is what
+/// the workflow's author wrote.
+pub async fn resolve_as(
+    hub: &Hub,
+    fallback_app: Option<&str>,
+    permissions: Value,
+    more: Value,
+) -> carrier_core::Result<Value> {
+    let repositories = ["acme/api".to_owned()];
+    let permissions = serde_json::from_value(permissions).unwrap();
+    let access =
+        AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions, fallback_app };
+    let arguments = with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more);
+    ResolveTool(access).call(object(arguments)).await
 }
 
 pub fn installation() -> Value {
