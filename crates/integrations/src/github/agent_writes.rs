@@ -139,6 +139,11 @@ fn branch_name(written: &str) -> &str {
     name.split_once(':').map_or(name, |(_, name)| name)
 }
 
+/// `7` of `7` and `"7"`. Not of `7.0`, which servers may read as 7 as well.
+fn whole_number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 fn is_carriers(branch: &str) -> bool {
     BRANCHES.iter().any(|prefix| branch.to_lowercase().starts_with(prefix))
 }
@@ -155,8 +160,19 @@ impl Call<'_> {
         values.into_iter().find(|value| !value.trim().is_empty()).unwrap_or_default()
     }
 
-    fn number(&self) -> Option<u64> {
-        self.field(&["issue_number", "issueNumber", "pullNumber", "pull_number", "number"]).trim().parse().ok()
+    /// The issue or pull request of the call; `None`: it names none. `Err`: what
+    /// the server would take is not certain, so nothing can be checked.
+    fn number(&self) -> std::result::Result<Option<u64>, String> {
+        let names = ["issue_number", "issueNumber", "pullNumber", "pull_number", "number"];
+        let mut found = None;
+        for value in names.iter().filter_map(|name| self.arguments.get(*name)).filter(|value| !value.is_null()) {
+            let number = whole_number(value).ok_or("write the number as a whole number")?;
+            if found.is_some_and(|other| other != number) {
+                return Err("name one issue or pull request, not several".into());
+            }
+            found = Some(number);
+        }
+        Ok(found)
     }
 
     /// Whether the branch is protected; `None`: there is none.
@@ -195,7 +211,11 @@ impl Call<'_> {
 
     /// The head of the pull request gets commits.
     async fn updated_branch(&self) -> Result<Option<String>> {
-        let Some(number) = self.number() else { return Ok(Some("name the pull request".into())) };
+        let number = match self.number() {
+            Ok(Some(number)) => number,
+            Ok(None) => return Ok(Some("name the pull request".into())),
+            Err(why) => return Ok(Some(why)),
+        };
         let pr = self.client.pull(&self.repo, number).await?;
         let branch = text(&pr["head"]["ref"]);
         let is_here = text(&pr["head"]["repo"]["full_name"]).eq_ignore_ascii_case(self.repo.as_str());
@@ -207,8 +227,12 @@ impl Call<'_> {
         let wanted = own_labels(wanted);
         // The new list replaces the old one.
         let now = match self.number() {
-            Some(number) => own_labels(label_names(&self.client.issue(&self.repo, number).await?)),
-            None => Vec::new(),
+            Ok(Some(number)) => own_labels(label_names(&self.client.issue(&self.repo, number).await?)),
+            Ok(None) if self.field(&["method"]).trim().eq_ignore_ascii_case("update") => {
+                return Ok(Some("name the issue".into()));
+            }
+            Ok(None) => Vec::new(),
+            Err(why) => return Ok(Some(why)),
         };
         let changed: Vec<&str> =
             LABELS.into_iter().filter(|label| wanted.contains(label) != now.contains(label)).collect();

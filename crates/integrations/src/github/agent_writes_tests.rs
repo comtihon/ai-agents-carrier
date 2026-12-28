@@ -89,6 +89,31 @@ async fn agents_label_with_everything_but_carriers_labels() {
     assert_eq!(ask(&hub, "label_write", json!({"name": "bug"})).await, None);
 }
 
+/// The server must not change another one than the one that was looked at.
+#[tokio::test]
+async fn a_call_names_one_issue_or_pull_request_and_clearly() {
+    let hub = hub().await;
+    let labels = json!([{"name": "carrier-needs-human"}]);
+    hub.api.on(&format!("GET {REPO}/issues/7"), 200, json!({"number": 7, "labels": labels}));
+    hub.api.on(&format!("GET {REPO}/issues/8"), 200, json!({"number": 8, "labels": []}));
+    for number in [json!(7.0), json!("7.0"), json!(-7), json!("seven"), json!(""), json!([7])] {
+        let answer = ask(&hub, "issue_write", json!({"method": "update", "issue_number": number, "labels": []})).await;
+        assert!(answer.unwrap().contains("whole number"), "{number}");
+    }
+    let update = |numbers: Value| with(json!({"method": "update", "labels": []}), numbers);
+    let two = ask(&hub, "issue_write", update(json!({"issue_number": 7, "number": 8}))).await;
+    assert!(two.unwrap().contains("not several"));
+    assert_eq!(ask(&hub, "issue_write", update(json!({}))).await.unwrap(), "name the issue");
+    assert_eq!(ask(&hub, "issue_write", update(json!({"issue_number": "8", "number": 8}))).await, None);
+
+    let head = json!({"ref": "ada/feature", "sha": "abc123", "repo": {"full_name": "acme/api"}});
+    hub.pulls(&[with(pull(), json!({"head": head}))]);
+    let both = ask(&hub, "update_pull_request_branch", json!({"pullNumber": 8, "issue_number": 7})).await;
+    assert!(both.unwrap().contains("not several"));
+    let unclear = ask(&hub, "update_pull_request_branch", json!({"pullNumber": 7.0})).await;
+    assert!(unclear.unwrap().contains("whole number"));
+}
+
 #[tokio::test]
 async fn agents_comment_but_not_with_an_approval() {
     let hub = hub().await;
