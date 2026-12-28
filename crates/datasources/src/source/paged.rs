@@ -29,6 +29,10 @@ pub(super) struct Arguments {
 pub(super) trait Protocol: Send + Sync + 'static {
     fn build(&self, client: &HttpClient, call: &Call, arguments: Arguments) -> Result<reqwest::RequestBuilder>;
     fn target(&self, call: &Call) -> Result<String>;
+    /// Whether an answer with a success status is one.
+    fn check(&self, _call: &Call, _raw: &Value) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct Shared<P> {
@@ -183,6 +187,8 @@ impl<P: Protocol> Walk<P> {
             }
             Err(error) => return Err(error.error),
         };
+        // After the retries: the server did answer, and a mutation may have run.
+        self.shared.protocol.check(&self.call, &raw)?;
         let extracted = self.extract(&raw)?;
         let result = extracted.as_ref().unwrap_or(&raw);
         let items = match result {
