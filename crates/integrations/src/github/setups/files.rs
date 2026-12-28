@@ -11,7 +11,7 @@ use crate::github::sync::Tree;
 pub(super) const DEPENDABOT: &str = ".github/dependabot.yml";
 const DEPENDABOT_NAMES: [&str; 2] = [DEPENDABOT, ".github/dependabot.yaml"];
 pub(super) const WORKFLOWS: &str = ".github/workflows/";
-const MERGE: &str = ".github/workflows/dependabot-merge.yml";
+pub(super) const MERGE: &str = ".github/workflows/dependabot-merge.yml";
 const APPROVED: &str = ".github/workflows/carrier-approved.yml";
 const MERGE_TEXT: &str = include_str!("../../../packs/github/repository/dependabot-merge.yml");
 const APPROVED_TEXT: &str = include_str!("../../../packs/github/repository/carrier-approved.yml");
@@ -76,13 +76,27 @@ pub(super) fn ci_workflow(files: &Tree, options: &Object) -> Result<String, Stri
     }
 }
 
+/// Whether the merge workflow is to take carrier's repairs of the base branch,
+/// too (option merge_base_fixes; off unless somebody says so).
+pub(super) fn merges_base_fixes(options: &Object) -> bool {
+    options.get("merge_base_fixes").is_some_and(|value| *value == true || *value == "yes")
+}
+
+/// The line of the merge workflow that does it.
+pub(super) fn base_fixes_line() -> String {
+    format!("BASE_FIXES: {}", json!(crate::github::base::BRANCH))
+}
+
 /// The merge workflow and the one that starts it, without those that are there.
-pub(super) fn merge_files(at: &Snapshot, bot: &str, ci: &str) -> Vec<ProposedFile> {
+pub(super) fn merge_files(at: &Snapshot, bot: &str, ci: &str, base_fixes: bool) -> Vec<ProposedFile> {
     // JSON strings are YAML strings: no name can break out of its value.
     let mut text = MERGE_TEXT
         .replace("CARRIER_BOT: acme-carrier[bot]", &format!("CARRIER_BOT: {}", json!(bot)))
         .replace("CI_WORKFLOW: ci.yml", &format!("CI_WORKFLOW: {}", json!(ci)))
         .replace("BASE: main", &format!("BASE: {}", json!(at.branch)));
+    if base_fixes {
+        text = text.replace(r#"BASE_FIXES: """#, &base_fixes_line());
+    }
     if at.private {
         // Its minutes are paid for.
         text = text.replace(r#"- cron: "*/10 * * * *" # private repository: "17 * * * *""#, r#"- cron: "17 * * * *""#);

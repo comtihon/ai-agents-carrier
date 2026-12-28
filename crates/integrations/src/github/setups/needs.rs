@@ -8,7 +8,7 @@ use super::files::{self, Snapshot};
 use super::{GitHubSetups, WORKFLOWS_APP};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
-use crate::github::manifest::APP_PERMISSIONS;
+use crate::github::manifest::{APP_PERMISSIONS, OPTIONAL_PERMISSIONS};
 use crate::github::policy::any_glob;
 use crate::shared::http::Health;
 use crate::shared::json::text;
@@ -44,6 +44,7 @@ impl GitHubSetups {
                 "tool_server" => needs.push(self.tool_server().await),
                 "researcher" => needs.extend(self.researcher(&scope.targets).await?),
                 "workflows_app" => needs.extend(self.workflows_app(&scope.targets).await?),
+                "reruns" => needs.extend(self.reruns(&scope.targets).await?),
                 // Both are about the files of each repository; see below.
                 "dependabot" | "merge_workflow" => {}
                 other => return Err(Error::internal(format!("setups.yaml names the unknown prerequisite '{other}'"))),
@@ -112,6 +113,32 @@ impl GitHubSetups {
             lacking.push(need("permissions", title, NeedStatus::Done, detail));
         }
         Ok(lacking)
+    }
+
+    /// Whether carrier may let GitHub run checks again.
+    async fn reruns(&self, targets: &[String]) -> Result<Vec<Need>> {
+        let title = "Running checks again";
+        let mut rows = Vec::new();
+        for target in targets {
+            // Unknown until GitHub answers, as for the other permissions.
+            let Some(granted) = self.github.granted_permissions(std::slice::from_ref(target)).await else { continue };
+            if OPTIONAL_PERMISSIONS.iter().all(|(name, level)| granted.get(*name).is_some_and(|given| given == level)) {
+                continue;
+            }
+            let detail = "Give the App actions: write on GitHub and accept the change there. Then carrier can run the \
+                          checks of the base branch again when a pull request fails for no reason of its own. Without \
+                          it everything works, but a coder has to find out that the base branch is broken.";
+            rows.push(Need {
+                target: Some(target.clone()),
+                link: self.installation_page(target).await?,
+                ..need("reruns", title, NeedStatus::User, detail)
+            });
+        }
+        if rows.is_empty() {
+            let detail = if targets.is_empty() { "Checked for the repositories you select." } else { "Allowed." };
+            rows.push(need("reruns", title, NeedStatus::Done, detail));
+        }
+        Ok(rows)
     }
 
     /// Tells for which repositories tickets are looked up. Nothing to do: the
@@ -268,7 +295,18 @@ impl GitHubSetups {
 
     async fn merge_workflow(&self, main: &Installation, repo: &Repo, at: &Snapshot, options: &Object) -> Result<Need> {
         let with = |status, detail: String| need("merge_workflow", "Merging approved updates", status, detail);
+        let base_fixes = files::merges_base_fixes(options);
         if files::has_merge_files(&at.files) {
+            let line = files::base_fixes_line();
+            if base_fixes && !self.has_text(main, repo, at, files::MERGE, &line).await? {
+                let detail = format!(
+                    "The workflow {} merges approved updates, but not carrier's repairs of {}. Set `{line}` in it; if \
+                     it does not know that value, delete the file and let carrier propose it again.",
+                    files::MERGE,
+                    at.branch
+                );
+                return Ok(with(NeedStatus::User, detail));
+            }
             return Ok(with(NeedStatus::Done, "The workflow that merges approved updates is there.".into()));
         }
         let ci = match files::ci_workflow(&at.files, options) {
@@ -278,13 +316,26 @@ impl GitHubSetups {
         let Some(slug) = self.github.status().await.app_slug.filter(|slug| !slug.is_empty()) else {
             return Ok(with(NeedStatus::User, "GitHub does not say what carrier's App is called; try again.".into()));
         };
-        let files = files::merge_files(at, &format!("{slug}[bot]"), &ci);
-        let what = format!("They merge an approved update into {} when {ci} succeeded.", at.branch);
+        let files = files::merge_files(at, &format!("{slug}[bot]"), &ci, base_fixes);
+        let also = if base_fixes { " They merge carrier's approved repairs of that branch, too." } else { "" };
+        let what = format!("They merge an approved update into {} when {ci} succeeded.{also}", at.branch);
         let need = match self.workflows_writer(main, repo).await? {
             Ok(_) => with(NeedStatus::Carrier, format!("carrier can propose the workflow files. {what}")),
             Err(why) => with(NeedStatus::User, format!("Add these files by hand: {why}. {what}")),
         };
         Ok(Need { files, ..need })
+    }
+
+    async fn has_text(
+        &self,
+        main: &Installation,
+        repo: &Repo,
+        at: &Snapshot,
+        path: &str,
+        wanted: &str,
+    ) -> Result<bool> {
+        let Some(entry) = at.files.get(path) else { return Ok(false) };
+        Ok(main.file_text(repo, &entry.sha).await?.is_some_and(|text| text.contains(wanted)))
     }
 }
 

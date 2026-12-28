@@ -13,6 +13,9 @@
 #   - no label says that carrier is still at work or that a person is needed;
 #   - the latest CI run of exactly this head succeeded.
 #   It merges only that head (--match-head-commit).
+#   With BASE_FIXES it does the same for the pull requests in which carrier
+#   repairs the base branch: opened by carrier's App from such a branch of this
+#   repository.
 #
 # When
 #   When carrier adds the label: carrier-approved.yml, which you copy too, runs
@@ -26,7 +29,8 @@
 #   the pull request. Keep it that way. Names and labels only reach the script
 #   as environment variables.
 #
-# What you must configure: the three values below. Merges made with GITHUB_TOKEN
+# What you must configure: CARRIER_BOT, CI_WORKFLOW and BASE below. BASE_FIXES is
+# up to you: without it a person merges repairs of the base branch. Merges made with GITHUB_TOKEN
 # start no other workflows. If a deployment has to start on a push to the base
 # branch, let it run on a schedule or give this job the token of an App.
 name: Dependabot merge
@@ -52,7 +56,8 @@ jobs:
        github.event.workflow_run.conclusion == 'success') ||
       (github.event_name == 'pull_request_target' &&
        github.event.label.name == 'carrier-approved' &&
-       github.event.pull_request.user.login == 'dependabot[bot]' &&
+       (github.event.pull_request.user.login == 'dependabot[bot]' ||
+        startsWith(github.event.pull_request.head.ref, 'carrier/fix-base-')) &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -71,6 +76,8 @@ jobs:
           # File of the workflow that has to succeed.
           CI_WORKFLOW: ci.yml
           BASE: main
+          # carrier/fix-base- merges carrier's repairs of BASE, too; empty: a person does.
+          BASE_FIXES: ""
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -108,14 +115,24 @@ jobs:
             if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
           }
 
-          numbers=${NUMBER:-$(gh pr list --author app/dependabot --base "$BASE" --state open --limit 100 --json number --jq '.[].number')}
+          open_by() { gh pr list --author "app/$1" --base "$BASE" --state open --limit 100 --json number --jq '.[].number'; }
+          numbers=${NUMBER:-$(open_by dependabot)}
+          if [ -z "$NUMBER" ] && [ -n "$BASE_FIXES" ]; then
+            fixes=$(open_by "${CARRIER_BOT%\[bot\]}")
+            # First, because the others may wait for them.
+            numbers="$fixes $numbers"
+          fi
           for number in $numbers; do
             pr=$(gh api "repos/$GH_REPO/pulls/$number")
             author=$(jq -r .user.login <<<"$pr")
             base=$(jq -r .base.ref <<<"$pr")
             from=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
-            if [ "$author" != "dependabot[bot]" ] || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
-              say "#$number: not an update of $BASE by Dependabot"; continue
+            branch=$(jq -r .head.ref <<<"$pr")
+            ours=""
+            if [ "$author" = "dependabot[bot]" ]; then ours=yes; fi
+            if [ -n "$BASE_FIXES" ] && [ "$author" = "$CARRIER_BOT" ] && [[ "$branch" == "$BASE_FIXES"* ]]; then ours=yes; fi
+            if [ -z "$ours" ] || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
+              say "#$number: not an update of $BASE by Dependabot, nor a repair by carrier"; continue
             fi
             head=$(jq -r .head.sha <<<"$pr")
             labels=$(jq -r '"," + ([.labels[].name] | join(",")) + ","' <<<"$pr")

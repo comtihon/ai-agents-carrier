@@ -381,3 +381,43 @@ async fn the_wizard_says_where_tickets_are_looked_up() {
     let need = world.need("review", "researcher", json!({})).await;
     assert!(need.detail.contains("no agent with the role researcher is asked"), "{}", need.detail);
 }
+
+#[tokio::test]
+async fn carrier_asks_for_the_permission_to_run_checks_again_but_does_not_insist() {
+    let world = World::new().await;
+    let need = world.need("autofix", "reruns", json!({})).await;
+    assert_eq!((need.status, need.required), (NeedStatus::User, false));
+    assert!(need.detail.contains("actions: write") && need.detail.contains("Without it"), "{}", need.detail);
+    assert_eq!(need.target.as_deref(), Some("acme/api"));
+    world.apply(&["autofix"], false).await.unwrap();
+
+    let world = World::new().await;
+    let mut view = crate::github::fixture::installation();
+    view["permissions"] = json!({"actions": "write"});
+    world.hub.api.on("GET /app/installations/42", 200, view);
+    assert_eq!(world.need("autofix", "reruns", json!({})).await.status, NeedStatus::Done);
+}
+
+#[tokio::test]
+async fn repairs_of_the_base_branch_are_merged_only_when_somebody_wants_that() {
+    let world = World::on(with_workflows_app().await, true);
+    world.repository(&[CI, MANIFEST], false);
+    let merges = async |options| {
+        let need = world.need("autobump", "merge_workflow", options).await;
+        let job: Value = serde_norway::from_str(&need.files[0].content).unwrap();
+        job["jobs"]["merge"]["steps"][0]["env"]["BASE_FIXES"].clone()
+    };
+    assert_eq!(merges(json!({})).await, "");
+    assert_eq!(merges(json!({"merge_base_fixes": false})).await, "");
+    assert_eq!(merges(json!({"merge_base_fixes": true})).await, "carrier/fix-base-");
+    assert_eq!(merges(json!({"merge_base_fixes": "yes"})).await, "carrier/fix-base-");
+
+    // An older file does not know it.
+    let approved = (".github/workflows/carrier-approved.yml", "100644", "x");
+    for (text, wanted) in [("BASE: main", NeedStatus::User), (r#"BASE_FIXES: "carrier/fix-base-""#, NeedStatus::Done)] {
+        world.repository(&[CI, approved, (files::MERGE, "100644", text)], false);
+        let need = world.need("autobump", "merge_workflow", json!({"merge_base_fixes": true})).await;
+        assert_eq!(need.status, wanted, "{}", need.detail);
+        assert_eq!(world.need("autobump", "merge_workflow", json!({})).await.status, NeedStatus::Done);
+    }
+}
