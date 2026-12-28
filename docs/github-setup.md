@@ -89,7 +89,9 @@ App** button is disabled: the private key would have nowhere safe to go. Use
 4. GitHub sends you back to carrier, which exchanges GitHub's one-time code
    (valid one hour) for the App's ID, slug, private key, webhook secret and
    OAuth client. The page shows the App and **Install on GitHub**.
-5. Continue with [Install the App](#install-the-app-on-your-repositories).
+5. Continue with [Install the App](#install-the-app-on-your-repositories). carrier
+   creates no workflows by itself on this path: the page suggests to
+   [set them up](#set-up-default-workflows).
 
 If the page lands on `#github-app-error`, carrier's log says why (an expired
 or reused link, an App already configured without *Replace the configured
@@ -258,7 +260,11 @@ App by hand* in [GitHub integration](github.md)).
    `GET /app` and lists the App's installations (none yet). An error here is
    almost always the key or the App ID, see
    [Troubleshooting](#troubleshooting).
-3. Delete the downloaded `.pem` from your laptop once carrier has it (or keep
+3. The workflows carrier ships for GitHub are there now, **switched off**, with ids that
+   start with `github-`. Nothing starts them until you
+   [set them up](#set-up-default-workflows). If the App was also saved in the UI, that one
+   counts, and they are not created.
+4. Delete the downloaded `.pem` from your laptop once carrier has it (or keep
    it in your password manager, not in Downloads).
 
 ### B′. Optional: the manifest flow by hand
@@ -416,6 +422,12 @@ remembered; *Set up workflows* on the same page starts it at any time. An
 assistant does the same with the [management MCP](mcp-integrations.md) tools
 `list_integration_setups`, `apply_integration_setups` and
 `skip_integration_setups`.
+
+With the App from the environment ([path B](#path-b-by-hand-configured-through-the-environment))
+the workflows are there already, switched off. Set them up in the same way: this switches
+on the ones you select, makes you their owner and adds their agents and rules. A workflow
+that somebody has saved before stays as it is
+([details](integration-packs.md#switched-off)).
 
 | Setup | What it does | What it needs besides the App |
 |---|---|---|

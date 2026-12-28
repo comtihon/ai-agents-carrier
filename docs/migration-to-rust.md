@@ -92,6 +92,22 @@ read:
 - the records of processed GitHub and Sentry events: a webhook that is sent
   again across the switch can start a second run.
 
+**What appears after the switch.**
+
+- The housekeeping workflows `system-…`, switched on ([more](#periodic-work)).
+- The default workflows of gbrain and Sentry, where these are configured, switched off.
+- With a GitHub App from the environment (`GITHUB_APP_*`): `github-review-pull-requests`,
+  `github-fix-pull-requests`, `github-update-forks` and `github-check-fork-update`,
+  **switched off**. Your own workflows and routing rules stay as they are and go on
+  deciding what happens to pull requests. With an App from the UI, or one you configure there
+  later, nothing appears; the page suggests to
+  [set them up](github-setup.md#set-up-default-workflows).
+- Workflows that a setup created before stay unchanged. Only missing ones are added, also
+  one you had deleted, once.
+
+They appear where `WORKFLOW_BACKEND` stores workflows
+([more](integration-packs.md#workflow-backends)).
+
 ## Rolling back
 
 Point the image back at the last Python version, again with `Recreate`. The

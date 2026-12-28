@@ -82,6 +82,10 @@ pub struct WorkflowDefinition {
     pub default_key: Option<String>,
     #[serde(default)]
     pub pack_version: Option<String>,
+    /// Carrier created it switched off and nobody saved it since, so a setup
+    /// may switch it on. Else it is off because somebody wants that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_setup: bool,
     #[serde(default)]
     pub source: Option<ItemSource>,
     #[serde(flatten)]

@@ -14,8 +14,8 @@ use super::{
 };
 use crate::definition::{change_stored, Written};
 use crate::packs::{
-    build, default_workflow, state_of, workflow_id, DefaultState, Integration, IntegrationWorkflows, Pack,
-    PackWorkflow, GLOBAL,
+    awaits_setup, build, default_workflow, state_of, workflow_id, DefaultState, Integration, IntegrationWorkflows,
+    Pack, PackWorkflow, GLOBAL,
 };
 
 /// Key-value namespace of "do not suggest the setups of this integration".
@@ -83,7 +83,8 @@ impl IntegrationWorkflows {
                 if let Some(stored) = stored.as_ref().filter(|_| row.state != DefaultState::Missing) {
                     outdated.extend(versions::need(pack, offer, &parts, workflow, stored));
                 }
-                let (steps, owner_id) = match stored.filter(|_| row.state != DefaultState::Missing) {
+                let is_set_up = row.state != DefaultState::Missing && !row.awaits_setup;
+                let (steps, owner_id) = match stored.filter(|_| is_set_up) {
                     Some(stored) => (stored.steps, stored.ownership.owner_id),
                     None => (workflow.definition.steps.clone(), owner(caller).map(str::to_owned)),
                 };
@@ -91,7 +92,7 @@ impl IntegrationWorkflows {
                 workflows.push(row);
             }
             let mut needs = offer.support.needs(&unique(parts.iter().flat_map(|s| &s.needs)), &scope).await?;
-            let there = workflows.iter().all(|w| w.state != DefaultState::Missing);
+            let there = workflows.iter().all(|w| w.state != DefaultState::Missing && !w.awaits_setup);
             let installed = there && outdated.is_empty() && offer.support.has_rules(&rules_of(&parts)).await?;
             needs.extend(outdated);
             setups.push(SetupView {
@@ -214,7 +215,8 @@ impl IntegrationWorkflows {
     }
 
     /// Of a workflow that is there only the fields of `chosen` are touched,
-    /// unless it is an earlier version as it was shipped.
+    /// unless it is an earlier version as it was shipped, or nobody set it up
+    /// yet: that one becomes what would be created now.
     async fn install(
         &self,
         (pack, offer): (&Pack, &Offer),
@@ -235,6 +237,9 @@ impl IntegrationWorkflows {
             Err(Error::Conflict(_)) => {
                 let update = |stored: Option<&WorkflowDefinition>| {
                     let stored = stored?;
+                    if awaits_setup(pack, workflow, stored) {
+                        return Some(WorkflowDefinition { created_at: stored.created_at, ..fresh.clone() });
+                    }
                     let current = versions::refreshed(pack, offer, workflow, stored);
                     let is_newer = current.is_some();
                     let mut new = current.unwrap_or_else(|| stored.clone());
@@ -287,7 +292,12 @@ impl IntegrationWorkflows {
             if let Some(place) = &option.sets {
                 if !stored.contains_key(&place.workflow) {
                     let id = workflow_id(&pack.integration, &place.workflow, GLOBAL);
-                    stored.insert(&place.workflow, self.deps.workflows.get(&id).await?);
+                    let there = self.deps.workflows.get(&id).await?;
+                    // Nobody chose what one that waits to be set up has.
+                    let is_waiting = |w: &WorkflowDefinition| {
+                        pack.workflow(&place.workflow).is_some_and(|shipped| awaits_setup(pack, shipped, w))
+                    };
+                    stored.insert(&place.workflow, there.filter(|w| !is_waiting(w)));
                 }
                 if let Some(Some(workflow)) = stored.get(&place.workflow) {
                     value = place.read(&workflow.steps).unwrap_or_default();

@@ -12,6 +12,7 @@ use crate::github::fixture::{check, forked_from, pull, with, Files, Hub, REPO};
 use crate::mcp::McpDeps;
 use crate::testing::{clients, Secrets};
 
+mod deployed;
 #[cfg(unix)]
 mod merge_script;
 mod merging;

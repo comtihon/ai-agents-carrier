@@ -194,10 +194,10 @@ pub enum Installed {
     Created,
     /// There already, and left as it is.
     Kept,
-    /// There already, and has the options that were chosen now, or was an
-    /// earlier version that nobody had changed.
+    /// There already, and has the options that were chosen now, was an earlier
+    /// version that nobody had changed, or was waiting to be set up.
     Updated,
-    /// There already and switched off: whoever did it switches it on again.
+    /// There already and switched off by somebody: whoever did it switches it on again.
     SwitchedOff,
 }
 

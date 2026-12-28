@@ -214,6 +214,7 @@ impl Owned for WorkflowDefinition {
     fn stamp(&mut self, stored: Option<&Self>, now: DateTime<Utc>) {
         self.created_at = stored.map_or(now, |s| s.created_at);
         self.updated_at = now;
+        self.awaits_setup = false;
     }
 
     fn integration(&self) -> Option<&str> {

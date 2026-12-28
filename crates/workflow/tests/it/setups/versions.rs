@@ -3,7 +3,7 @@
 use super::*;
 
 /// As it was shipped first: without the step that sweeps.
-const FIRST: &str = r#"
+pub(super) const FIRST: &str = r#"
 default_key: nightly
 pack_version: 1
 enabled: true
@@ -11,18 +11,18 @@ steps:
   - {id: clock, type: cron, schedule: "0 1 * * *", timezone: UTC}
 "#;
 
-fn setups(at_least: &str) -> String {
+pub(super) fn setups(at_least: &str) -> String {
     SETUPS.replace("  workflows: [nightly]\n", &format!("  workflows: [nightly]\n{at_least}"))
 }
 
-fn second() -> Pack {
+pub(super) fn second() -> Pack {
     let nightly = NIGHTLY.replace("pack_version: 1", "pack_version: 2");
     Pack::embedded("hub", &[WATCH, REPAIR, &nightly], &AGENTS).unwrap().with_earlier(&[FIRST]).unwrap()
 }
 
 /// The first version is installed; `change` is what became of it since.
 async fn installed(at_least: &str, change: impl FnOnce(&mut WorkflowDefinition)) -> Fixture {
-    let hub = fixture_of(second(), &setups(at_least), true, true);
+    let hub = fixture_of(World::new(), second(), &setups(at_least), HubScopes::Ui, true);
     hub.nightly(json!({})).await.unwrap();
     let mut workflow = hub.workflow("hub-nightly").await.unwrap();
     workflow.pack_version = Some("1".into());
@@ -33,7 +33,7 @@ async fn installed(at_least: &str, change: impl FnOnce(&mut WorkflowDefinition))
     hub
 }
 
-const NEEDS_SECOND: &str = "  at_least: {nightly: 2}\n";
+pub(super) const NEEDS_SECOND: &str = "  at_least: {nightly: 2}\n";
 
 async fn need(hub: &Fixture) -> Option<Need> {
     hub.view().await.setups[2].needs.iter().find(|need| need.key == "workflow").cloned()

@@ -82,6 +82,8 @@ pub struct DefaultWorkflow {
     pub description: String,
     pub pack_version: String,
     pub installed_version: Option<String>,
+    /// Created switched off, and nobody set it up or changed it yet.
+    pub awaits_setup: bool,
     pub scope: String,
 }
 
@@ -124,6 +126,17 @@ fn state_of(pack: &Pack, workflow: &PackWorkflow, stored: Option<&WorkflowDefini
     }
 }
 
+/// Whether carrier created `stored` by itself and nobody touched it since. A
+/// file may have been edited without going through carrier.
+fn awaits_setup(pack: &Pack, workflow: &PackWorkflow, stored: &WorkflowDefinition) -> bool {
+    let is_shipped = |shipped: &PackWorkflow| {
+        shipped.default_key == workflow.default_key
+            && stored.pack_version.as_ref() == Some(&shipped.pack_version)
+            && shipped.definition.is_in(stored)
+    };
+    stored.awaits_setup && !stored.enabled && (is_shipped(workflow) || pack.earlier.iter().any(is_shipped))
+}
+
 fn default_workflow(
     pack: &Pack,
     workflow: &PackWorkflow,
@@ -140,6 +153,7 @@ fn default_workflow(
         description: workflow.definition.description.clone(),
         pack_version: workflow.pack_version.clone(),
         installed_version: stored.and_then(|s| s.pack_version.clone()),
+        awaits_setup: stored.is_some_and(|s| awaits_setup(pack, workflow, s)),
         workflow_id: stored.map(|s| s.id.clone()),
         scope: scope.to_owned(),
     }
@@ -172,6 +186,7 @@ fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&Work
         managed_by: Some(pack.managed_by()),
         default_key: Some(workflow.default_key.clone()),
         pack_version: Some(workflow.pack_version.clone()),
+        awaits_setup: stored.is_some_and(|s| s.awaits_setup),
         source: None,
         ownership,
         created_at: stored.map_or_else(Utc::now, |s| s.created_at),
@@ -259,7 +274,9 @@ impl IntegrationWorkflows {
 
     /// Create default workflows that were never created where their
     /// integration is configured. Call at start-up and after an integration
-    /// was configured. Best effort: problems are logged. Returns the new ids.
+    /// was configured. Those of a pack that is installed on request are created
+    /// switched off, and only where the deployment configured the integration.
+    /// Best effort: problems are logged. Returns the new ids.
     pub async fn seed(&self) -> Vec<String> {
         let mut created = Vec::new();
         let marks = match self.marks().await {
@@ -270,8 +287,14 @@ impl IntegrationWorkflows {
             }
         };
         for Integration { scopes, pack, .. } in &self.integrations {
-            let Some(pack) = pack.as_ref().filter(|pack| !pack.on_request) else { continue };
-            let places = scopes.all_scopes().await.unwrap_or_else(|error| {
+            let Some(pack) = pack else { continue };
+            let places = async {
+                if pack.on_request && !scopes.is_deployed().await? {
+                    return Ok(Vec::new());
+                }
+                scopes.all_scopes().await
+            };
+            let places = places.await.unwrap_or_else(|error: Error| {
                 tracing::warn!(integration = scopes.name(), %error, "where the integration is configured is unknown");
                 Vec::new()
             });
@@ -310,10 +333,13 @@ impl IntegrationWorkflows {
             if marks.adopted && self.deps.values.get(SEEDED, &earlier).await?.is_some() {
                 continue;
             }
-            if created.is_empty() {
+            let mut fresh = build(pack, workflow, scope, None);
+            if pack.on_request {
+                // Its agents come with the setup, which gives them an owner.
+                (fresh.enabled, fresh.awaits_setup) = (false, true);
+            } else if created.is_empty() {
                 self.ensure_agents(pack).await?;
             }
-            let fresh = build(pack, workflow, scope, None);
             match self.deps.workflows.insert(&fresh).await {
                 Ok(()) => created.push(fresh.id),
                 // There already; a user's workflow may have the id.
@@ -364,6 +390,7 @@ impl IntegrationWorkflows {
             managed_by: None,
             default_key: None,
             pack_version: None,
+            awaits_setup: false,
             source: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
