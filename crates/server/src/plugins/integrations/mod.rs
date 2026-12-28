@@ -20,8 +20,8 @@ use carrier_core::ports::{MaintenanceJob, McpTools, Messaging, Publisher, Worksp
 use carrier_core::step::StepType;
 use carrier_core::Result;
 use carrier_integrations::gbrain::{
-    BrainCallStep, BrainDeps, BrainEvents, BrainMaintenanceStep, BrainNextItemStep, Brains, PollEventsJob,
-    GBRAIN_TRIGGER,
+    BrainCallStep, BrainDeps, BrainEvents, BrainMaintenanceStep, BrainNextItemStep, Brains, PollEventsJob, ServerJobs,
+    ServerJobsDeps, GBRAIN_TRIGGER,
 };
 use carrier_integrations::github::setups::{self, GitHubScopes, GitHubSetups};
 use carrier_integrations::github::{
@@ -79,6 +79,7 @@ struct Parts {
     sentry: Arc<Sentry>,
     dispatcher: SentryDispatcher,
     brains: Arc<Brains>,
+    server_jobs: Arc<ServerJobs>,
     brain_events: Arc<BrainEvents>,
     events: Events,
     chat: Option<Arc<dyn Messaging>>,
@@ -140,8 +141,15 @@ impl IntegrationsPlugin {
                 egress: deployment::egress(settings),
             },
         )?);
+        let server_jobs = Arc::new(ServerJobs::new(ServerJobsDeps {
+            brains: Arc::clone(&brains),
+            values: store.key_values(),
+            leases: store.leases(),
+            runs: store.runs(),
+            workflows: Arc::clone(&base.workflows),
+        }));
         let brain_events = BrainEvents::new(
-            Arc::clone(&brains),
+            Arc::clone(&server_jobs),
             Arc::clone(&base.workflows),
             Arc::clone(&base.runs) as _,
             store.key_values(),
@@ -168,6 +176,7 @@ impl IntegrationsPlugin {
             sentry: Arc::new(sentry),
             dispatcher,
             brains,
+            server_jobs,
             brain_events: Arc::new(brain_events),
             events: Events::new(store.repository(), store.repository()),
             chat: self.endpoints.chat.clone().or_else(slack),
@@ -228,8 +237,8 @@ fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
         Arc::new(SENTRY_TRIGGER),
         Arc::new(SentryStep::new(Arc::clone(&parts.sentry), effects)),
         Arc::new(GBRAIN_TRIGGER),
-        Arc::new(BrainMaintenanceStep::new(Arc::clone(&parts.brains))),
-        Arc::new(BrainCallStep::new(Arc::clone(&parts.brains))),
+        Arc::new(BrainMaintenanceStep::new(Arc::clone(&parts.server_jobs))),
+        Arc::new(BrainCallStep::new(Arc::clone(&parts.server_jobs))),
         Arc::new(BrainNextItemStep),
     ]
 }
@@ -253,7 +262,10 @@ fn integrations(base: &Base, parts: &Parts) -> Result<Vec<Integration>> {
             offer: Some(setups::offer(&shipped, github)?),
             pack: Some(shipped),
         },
-        with_pack(Arc::new(BrainScopes { brains: Arc::clone(&parts.brains), directory: Arc::clone(&base.directory) })),
+        with_pack(Arc::new(BrainScopes {
+            jobs: Arc::clone(&parts.server_jobs),
+            directory: Arc::clone(&base.directory),
+        })),
         with_pack(Arc::new(SentryScopes(Arc::clone(&parts.sentry)))),
     ])
 }

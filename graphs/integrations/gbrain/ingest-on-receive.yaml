@@ -1,7 +1,8 @@
-# gbrain default workflow (integration pack). Seeded disabled; edit freely —
+# gbrain default workflow (integration pack). Seeded disabled, one per gbrain server; edit freely —
 # "Recreate default workflows" resets it to this file, a duplicate is yours.
 default_key: ingest-on-receive
-pack_version: "2"
+pack_version: "3"
+per_server: true
 name: "gbrain: write received ingest captures"
 description: >-
   Writes the bodies gbrain received on POST /ingest as pages (gbrain's
@@ -18,18 +19,21 @@ steps:
     next: ingest_received
   - id: ingest_received
     type: gbrain_events
+    brain: server
     types: [ingest_received]
     poll_interval_s: 60
     output_key: gbrain_event
     next: ingest
   - id: ingest
     type: gbrain_maintenance
+    brain: server
     phase: ingest
     max_items: 50
     max_batches: 20
     next: embed
   - id: embed
     type: gbrain_maintenance
+    brain: server
     phase: embed
     max_usd_per_batch: 0.25
     max_usd: 1.0
