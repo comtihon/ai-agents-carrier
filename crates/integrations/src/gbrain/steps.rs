@@ -18,7 +18,7 @@ use super::client::BrainCall;
 use super::events::Trigger;
 use super::jobs::ServerJobs;
 use super::maintenance::{Pass, Phase, Progress as PhaseProgress, DEFAULT_MAX_BATCHES};
-use super::turns::{from_event, occasion, skipped, Admission, Work};
+use super::turns::{from_event, occasion, skipped, Admission, Turn, Work};
 use crate::shared::json::text;
 use crate::shared::signature::idempotency_key;
 use crate::shared::steps::{flag, render, text_field, Recorder};
@@ -212,7 +212,26 @@ impl Node for MaintenanceNode {
     async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
         let phase = render(self.config.phase.as_ref(), &ctx.state);
         let fact = ("phase", phase.as_str());
-        let (brain, turn) = match self.caller.admit(&ctx, &phase, true, !self.config.dry_run).await {
+        let jobs = &self.caller.jobs;
+        let progress = ctx.scratch.as_ref().and_then(|s| PhaseProgress::deserialize(s).ok()).unwrap_or_default();
+        let mut held = ctx.scratch.as_ref().and_then(|s| Turn::deserialize(&s["turn"]).ok());
+        if let Some(held) = &mut held {
+            // A pass that was cut off or failed since may have done a batch.
+            held.is_first &= progress.is_idle() && !ctx.recovered && ctx.attempt == 1;
+        }
+        let mut admitted = self.caller.admit(&ctx, &phase, true, !self.config.dry_run).await;
+        match (held, &mut admitted) {
+            (Some(held), Ok(Admission::Go(_, Some(turn)))) if held.is_same(turn) => turn.is_first |= held.is_first,
+            // Disabled meanwhile, or on another server.
+            (Some(held), _) => {
+                if held.is_first {
+                    jobs.unserve(&held).await;
+                }
+                jobs.give_back(held).await;
+            }
+            (None, _) => {}
+        }
+        let (brain, turn) = match admitted {
             Ok(Admission::Go(brain, turn)) => (brain, turn),
             Ok(Admission::Busy(why)) => {
                 let waits = ctx.scratch.as_ref().and_then(|s| s["turn_waits"].as_u64()).unwrap_or_default();
@@ -224,19 +243,29 @@ impl Node for MaintenanceNode {
             Ok(Admission::Skip(why)) => return self.caller.finish(&ctx, fact, None, Ok(skipped(&why))),
             Err(error) => return self.caller.finish(&ctx, fact, None, Err(error)),
         };
-        let progress = ctx.scratch.as_ref().and_then(|s| PhaseProgress::deserialize(s).ok());
-        let work = async { self.phase(&ctx)?.run(&brain.client().await?, self.caller.options(&ctx), progress).await };
-        let result = match work.await {
+        let work = async {
+            Ok::<_, Error>(self.phase(&ctx)?.run(&brain.client().await?, self.caller.options(&ctx), progress).await)
+        };
+        let (result, idle) = match work.await {
             // Keeps its turn meanwhile.
-            Ok(Pass::Busy(after, progress)) => return Ok(NodeOutcome::again(after, json!(progress))),
+            Ok(Pass::Busy(after, progress)) => {
+                let mut scratch = json!(progress);
+                scratch["turn"] = json!(turn);
+                return Ok(NodeOutcome::again(after, scratch));
+            }
             Ok(Pass::Ended(outcome)) => match json!(outcome) {
-                Value::Object(fields) => Ok(fields),
-                _ => Err(Error::internal("an outcome is an object")),
+                Value::Object(fields) => (Ok(fields), false),
+                _ => (Err(Error::internal("an outcome is an object")), false),
             },
-            Err(error) => Err(error),
+            Ok(Pass::Failed { error, idle }) => (Err(error), idle),
+            // gbrain was not asked.
+            Err(error) => (Err(error), true),
         };
         if let Some(turn) = turn {
-            self.caller.jobs.give_back(turn).await;
+            if idle && turn.is_first {
+                jobs.unserve(&turn).await;
+            }
+            jobs.give_back(turn).await;
         }
         self.caller.finish(&ctx, fact, Some(brain.id()), result)
     }
@@ -326,14 +355,23 @@ impl Node for CallNode {
             }
             Err(error) => return self.caller.finish(&ctx, fact, None, Err(error)),
         };
-        let work = async {
-            let answer = brain.client().await?.call(&self.operation, &arguments, self.caller.options(&ctx)).await?;
-            Ok(Object::from_iter([("result".to_owned(), answer)]))
+        let (result, idle) = match brain.client().await {
+            Ok(client) => {
+                let answer = client.call(&self.operation, &arguments, self.caller.options(&ctx)).await;
+                let idle = answer.as_ref().is_err_and(|refused| !refused.error.is_transient());
+                (answer.map_err(Error::from), idle)
+            }
+            Err(error) => (Err(error), true),
         };
-        let result = work.await;
-        // A planned phase is worked on until its run ends.
-        if let Some(turn) = turn.filter(|_| inline) {
-            self.caller.jobs.give_back(turn).await;
+        let result = result.map(|answer| Object::from_iter([("result".to_owned(), answer)]));
+        if let Some(turn) = turn {
+            if idle && turn.is_first {
+                self.caller.jobs.unserve(&turn).await;
+            }
+            // A planned phase is worked on until its run ends.
+            if inline {
+                self.caller.jobs.give_back(turn).await;
+            }
         }
         self.caller.finish(&ctx, fact, Some(brain.id()), result)
     }

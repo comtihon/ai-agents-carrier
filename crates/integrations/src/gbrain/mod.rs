@@ -29,3 +29,5 @@ const NAMESPACE: &str = "gbrain";
 mod jobs_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turns_tests;

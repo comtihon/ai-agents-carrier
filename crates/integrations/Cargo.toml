@@ -46,6 +46,7 @@ granit-parser.workspace = true
 carrier-dynamic.workspace = true
 carrier-net = { workspace = true, features = ["test-server"] }
 carrier-store.workspace = true
+mongodb.workspace = true
 ring.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

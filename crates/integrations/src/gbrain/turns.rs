@@ -7,11 +7,12 @@ use std::time::Duration;
 use carrier_core::{json, Object, Result, Value};
 use carrier_steps::triggers::TRIGGER_INFO;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
 use super::brain::Brain;
 use super::brains::BrainRef;
 use super::jobs::{server_job, Place, ServerJobs};
-use crate::shared::json::text;
+use crate::shared::json::{first_text, text};
 
 /// Key-value namespace of "this phase had its run for this time".
 const SERVED: &str = "gbrain_job_runs";
@@ -33,10 +34,23 @@ pub(super) struct Work<'a> {
     pub occasion: Option<String>,
 }
 
-/// The right to run a phase; give it back with [`ServerJobs::give_back`].
+/// The right to run a phase; give it back with [`ServerJobs::give_back`]. A
+/// step that waits keeps it in its scratch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Turn {
     key: String,
     holder: String,
+    /// The mark that this run serves its time or event.
+    served: Option<String>,
+    /// The mark was made with this turn, so the run did nothing for it before.
+    pub is_first: bool,
+}
+
+impl Turn {
+    /// Whether both are the same hold on the same phase.
+    pub fn is_same(&self, other: &Self) -> bool {
+        (&self.key, &self.holder) == (&other.key, &other.holder)
+    }
 }
 
 pub(super) enum Admission {
@@ -57,7 +71,9 @@ pub(super) fn occasion(state: &Object, schedule_of: impl Fn(&str) -> Option<Stri
         let schedule = schedule_of(info["step_id"].as_str()?)?;
         return Some(format!("{schedule} at {}", info["scheduled_at"].as_str()?));
     }
-    from_event(state).then(|| format!("event {}", text(&info["event_id"])))
+    // What a run is started once for; those of earlier versions have the id only.
+    let event = first_text([&info["event_key"], &info["event_id"]]);
+    (from_event(state) && !event.is_empty()).then(|| format!("event {event}"))
 }
 
 /// Whether an event of gbrain started the run.
@@ -82,16 +98,17 @@ impl ServerJobs {
             return Ok(Admission::Skip(why));
         }
         let holder = work.node.map_or_else(|| work.run.to_owned(), |node| format!("{}/{node}", work.run));
-        let turn = Turn { key: format!("gbrain:{what}"), holder };
+        let mut turn = Turn { key: format!("gbrain:{what}"), holder, served, is_first: false };
         if !self.take(&turn).await? {
             let why = format!("another run is working on '{}' of this gbrain server", work.phase);
             return Ok(Admission::Busy(why));
         }
-        if let Some(key) = &served {
+        if let Some(key) = &turn.served {
             // Between the look above and the turn somebody may have been faster.
             let mine = json!({ "run": work.run });
-            if !self.deps.values.set_once(SERVED, key, mine, Some(SERVED_TTL)).await? {
-                if let Some(why) = self.served_by_other(served.as_deref(), work).await? {
+            turn.is_first = self.deps.values.set_once(SERVED, key, mine, Some(SERVED_TTL)).await?;
+            if !turn.is_first {
+                if let Some(why) = self.served_by_other(Some(key), work).await? {
                     self.give_back(turn).await;
                     return Ok(Admission::Skip(why));
                 }
@@ -128,6 +145,15 @@ impl ServerJobs {
         // Leaves the queue: who comes first is not worth waiting for.
         leases.release(&turn.key, &turn.holder).await?;
         Ok(false)
+    }
+
+    /// Leave the time or event of `turn` to others: nothing was done for it.
+    /// Only while the turn is held, which keeps them from looking meanwhile.
+    pub(super) async fn unserve(&self, turn: &Turn) {
+        let Some(key) = &turn.served else { return };
+        if let Err(error) = self.deps.values.delete(SERVED, key).await {
+            tracing::warn!(turn = turn.key, %error, "a time was not given back; only a retry of its run serves it");
+        }
     }
 
     pub(super) async fn give_back(&self, turn: Turn) {

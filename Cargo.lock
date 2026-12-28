@@ -680,6 +680,7 @@ dependencies = [
  "chrono",
  "futures",
  "granit-parser",
+ "mongodb",
  "percent-encoding",
  "regex",
  "reqwest",

@@ -37,10 +37,10 @@ pub(super) struct FakeState {
     /// Calls of tools with the authorization and run id they came with.
     pub(super) calls: Mutex<Vec<(String, Object, String, String)>>,
     pub(super) busy: Mutex<u32>,
-    events: Mutex<Vec<Value>>,
+    pub(super) events: Mutex<Vec<Value>>,
     pub(super) items: Mutex<Vec<Value>>,
     /// Bearers it accepts; empty = any.
-    accepts: Mutex<Vec<String>>,
+    pub(super) accepts: Mutex<Vec<String>>,
     minted: Mutex<Vec<(String, String)>>,
 }
 
@@ -695,7 +695,8 @@ async fn each_new_event_starts_one_run() {
     assert_eq!(
         request.state["trigger_info"],
         json!({
-        "source": "gbrain", "type": "source_changed", "event_id": "ev-2", "brain": "global", "step_id": "on_change"})
+        "source": "gbrain", "type": "source_changed", "event_id": "ev-2", "event_key": "key-2",
+        "brain": "global", "step_id": "on_change"})
     );
 }
 

@@ -277,8 +277,12 @@ the others.
 - *no two runs serve the same time.* The same schedule expression at the same
   scheduled time, or the same gbrain event, is served by one run, whichever
   workflow, copy, brain or replica it comes from; carrier remembers it for 7
-  days. A failed run keeps its time: retry that run. Different schedules that
-  meet at one time both run, one after the other or one of them skipped.
+  days. A run that fails before gbrain did any work for it, for example because
+  its credential was refused, leaves the time to runs that come later. Once a
+  batch is done, or when it is unknown what became of one (no answer from gbrain,
+  connection lost, HTTP 429 or 5xx), a failed run keeps its time: retry that
+  run. Different schedules that meet at one time both run, one after the other
+  or one of them skipped.
 
 A run started by a person is bound to the first rule only. A `dry_run` does not
 use up a time.

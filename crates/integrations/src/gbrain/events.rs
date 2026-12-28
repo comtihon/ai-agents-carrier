@@ -317,8 +317,8 @@ impl BrainEvents {
             request.push_str(&format!(" (source {source})"));
         }
         let info = json!({
-            "source": "gbrain", "type": event["type"], "event_id": event["id"], "brain": brain.id(),
-            "step_id": due.step.id,
+            "source": "gbrain", "type": event["type"], "event_id": event["id"], "event_key": id.trim(),
+            "brain": brain.id(), "step_id": due.step.id,
         });
         let start = StartRun {
             workflow_id: due.workflow.id.clone(),
