@@ -287,11 +287,11 @@ async fn a_failed_delivery_can_be_redelivered() {
     broken["issue"] = json!({"number": 1});
     let doc = hub.settings.0.lock().unwrap().get("github").cloned().unwrap();
     hub.settings.0.lock().unwrap().get_mut("github").unwrap().fields.insert("api_url".into(), json!("ftp://x"));
-    hub.github.invalidate().await;
+    hub.github.main.invalidate().await;
     let comment = issue_event("created", 1, Some(1), "bob");
     assert!(hub.router.accept("issue_comment", Some("d"), &comment).await.is_err());
     hub.settings.0.lock().unwrap().insert("github".into(), doc);
-    hub.github.invalidate().await;
+    hub.github.main.invalidate().await;
     let again = hub.router.accept("issue_comment", Some("d"), &comment).await.unwrap();
     assert_eq!(again, Accepted::Accepted { subjects: 1 });
 }
@@ -321,4 +321,41 @@ async fn a_failed_run_gets_another_attempt_while_the_pull_request_needs_it() {
     assert_eq!(pass().await, 1);
     fail();
     assert_eq!(pass().await, 0, "two attempts are enough");
+}
+
+#[tokio::test]
+async fn a_cancelled_run_leaves_the_head_open() {
+    let hub = hub(json!([head_rule()])).await;
+    let set = |status| hub.starter.runs.0.lock().unwrap().iter_mut().for_each(|r| r.status = status);
+    let keys = || hub.starter.requests().into_iter().filter_map(|r| r.pr_head_dedup_key).collect::<Vec<_>>();
+    hub.deliver("check_run", "a", &red()).await;
+    for done in [RunStatus::Completed, RunStatus::Failed] {
+        set(done);
+        hub.deliver("check_run", &format!("{done:?}"), &red()).await;
+        assert_eq!(keys().len(), 1, "{done:?} runs have dealt with the head");
+    }
+    for attempt in 1..=4 {
+        set(RunStatus::Cancelled);
+        hub.deliver("check_run", &format!("again-{attempt}"), &red()).await;
+        hub.deliver("check_run", &format!("double-{attempt}"), &red()).await;
+    }
+    let expected = ["", ":retry1", ":retry2", ":retry3"].map(|suffix| format!("acme/api:7:abc123{suffix}"));
+    assert_eq!(keys(), expected, "one run at a time, and not for ever");
+}
+
+#[tokio::test]
+async fn a_later_attempt_that_got_through_ends_the_retries() {
+    use carrier_core::ports::MaintenanceJob;
+    let hub = hub(json!([head_rule()])).await;
+    hub.deliver("check_run", "a", &red()).await;
+    let pass = || async {
+        hub.reconciler().run(json!({"min_age_minutes": 0}).as_object().cloned().unwrap()).await.unwrap()["started"]
+            .clone()
+    };
+    let set = |index: usize, status| hub.starter.runs.0.lock().unwrap()[index].status = status;
+    set(0, RunStatus::Failed);
+    assert_eq!(pass().await, 1);
+    set(1, RunStatus::Completed);
+    assert_eq!(pass().await, 0);
+    assert_eq!(hub.starter.requests().len(), 2);
 }

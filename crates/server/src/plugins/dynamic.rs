@@ -48,6 +48,7 @@ impl Plugin for DynamicPlugin {
         let (executor, queue) = (parts.executor.agents, parts.executor.queue);
         let dynamic = Dynamic::new(DynamicDeps {
             runs: base.store.runs(),
+            tokens: base.store.repository(),
             agents: Arc::clone(&executor.agents),
             runners: Arc::clone(&executor.runners),
             planner: Planner {

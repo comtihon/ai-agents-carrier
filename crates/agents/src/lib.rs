@@ -8,9 +8,11 @@ pub mod cleanup;
 pub mod concurrency;
 pub mod default_agent;
 pub mod failure;
+pub mod images;
 pub mod inbox;
 pub mod limits;
 pub mod model;
+pub mod models;
 pub mod outcome;
 pub mod pools;
 pub mod ports;
@@ -21,6 +23,7 @@ pub mod runtimes;
 pub mod setup;
 pub mod step;
 mod text;
+pub mod tokens;
 pub mod usage;
 
 #[cfg(test)]

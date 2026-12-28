@@ -1,10 +1,12 @@
 //! `/mcp/proxy` and `/llm-proxy`: agents reach credentialed services through
 //! carrier, with a grant instead of the credential.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::multipart::{Multipart, MultipartError};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -12,7 +14,8 @@ use axum::RequestExt;
 use carrier_auth::identity::{POD_TOKEN_HEADER, PROOF_HEADER};
 use carrier_core::{json, Error, Value};
 use carrier_integrations::mcp::broker::{
-    Forwarded, GitCredentials, LlmProxy, LlmRequest, McpBroker, McpSession, Sender,
+    Forwarded, GitCredentials, LlmProxy, LlmRequest, McpBroker, McpSession, Sender, Upload, UPLOAD_LIMIT, UPLOAD_PATH,
+    UPLOAD_WINDOW,
 };
 use carrier_integrations::mcp::respond;
 
@@ -23,6 +26,7 @@ use crate::http::{header_text, read_body, Admitted, ApiError, Evidence, Param, P
 /// Made only for a sender whose grant was checked.
 impl Evidence for McpSession {}
 impl Evidence for GitCredentials {}
+impl Evidence for Upload {}
 impl Evidence for Forwarded {}
 
 /// What the largest provider accepts.
@@ -56,15 +60,61 @@ fn sender<'a>(parts: &'a Parts, url: &'a str) -> Sender<'a> {
     }
 }
 
-/// `/mcp/proxy/<server>`, or `/mcp/proxy/<server>/git-credentials`.
+/// `/mcp/proxy/<server>/uploads/<id>`: files `upload_files` announced.
+async fn upload(broker: &McpBroker, server: &str, id: &str, request: Request) -> Result<Admitted, ApiError> {
+    let authorization = header_text(request.headers(), header::AUTHORIZATION.as_str());
+    let upload = broker.upload(server, id, authorization).await?;
+    let proof = Proof::of(&upload);
+    let late = |_| Err(ApiError::status(StatusCode::REQUEST_TIMEOUT, "The files did not arrive in time"));
+    match tokio::time::timeout(UPLOAD_WINDOW, form_files(request)).await.unwrap_or_else(late) {
+        Ok(files) => Ok(proof.admit(axum::Json(upload.commit(files).await?))),
+        Err(error) => {
+            upload.abandon("the files could not be read");
+            Err(error)
+        }
+    }
+}
+
+/// The parts of a form by name. Without a form there are none.
+async fn form_files(mut request: Request) -> Result<BTreeMap<String, Vec<u8>>, ApiError> {
+    let mut files = BTreeMap::new();
+    if !request.headers().contains_key(header::CONTENT_TYPE) {
+        return Ok(files);
+    }
+    let unreadable = |error: MultipartError| match error.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            let most = format!("The files are larger than {} MiB together; nothing was committed", UPLOAD_LIMIT >> 20);
+            ApiError::status(StatusCode::PAYLOAD_TOO_LARGE, most)
+        }
+        status => ApiError::status(status, error.body_text()),
+    };
+    DefaultBodyLimit::max(UPLOAD_LIMIT).apply(&mut request);
+    let form = Multipart::from_request(request, &()).await;
+    let mut form = form.map_err(|error| ApiError::status(error.status(), error.body_text()))?;
+    while let Some(part) = form.next_field().await.map_err(unreadable)? {
+        let name = part.name().unwrap_or_default().to_owned();
+        let content = part.bytes().await.map_err(unreadable)?;
+        if files.insert(name, content.to_vec()).is_some() {
+            return Err(Error::Invalid("the upload has two files of one name".into()).into());
+        }
+    }
+    Ok(files)
+}
+
+/// `/mcp/proxy/<server>`, `/mcp/proxy/<server>/git-credentials`, or
+/// `/mcp/proxy/<server>/uploads/<id>`.
 async fn mcp(_: Arc<Services>, api: Arc<AgentApi>, mut request: Request) -> Result<Admitted, ApiError> {
     let (broker, _) = api.proxies()?;
     let Param(rest) = request.extract_parts::<Param<String>>().await?;
     let rest = rest.trim_end_matches('/');
     let not_allowed = || ApiError::status(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
     let git = rest.strip_suffix("/git-credentials");
-    if git.is_some() && request.method() != Method::POST {
+    let uploaded = rest.split_once(UPLOAD_PATH);
+    if (git.is_some() || uploaded.is_some()) && request.method() != Method::POST {
         return Err(not_allowed());
+    }
+    if let Some((server, id)) = uploaded {
+        return upload(broker, server, id, request).await;
     }
     let (parts, body) = request.into_parts();
     let url = url_of(&parts);

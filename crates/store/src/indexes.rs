@@ -104,6 +104,7 @@ pub(crate) const INDEXES: &[Index] = &[
     Index::on("integration_pack_markers", &[("integration", 1)]),
     Index::on("acp_runtime_pool_assignments", &[("assigned_at", 1)]).expiring(ASSIGNMENT_TTL),
     Index::on("acp_runtime_pool_assignments", &[("pool_id", 1), ("assigned_at", -1)]),
+    Index::on("dynamic_token_usage", &[("subject", 1)]),
     Index::on("agent_grant_revocations", &[("expires_at", 1)]).expiring(Duration::ZERO),
 ];
 

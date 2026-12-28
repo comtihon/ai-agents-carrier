@@ -13,6 +13,7 @@ pub mod model;
 pub mod ports;
 pub mod schema;
 pub mod secret;
+pub mod selection;
 pub mod step;
 
 pub use error::{Error, Result};

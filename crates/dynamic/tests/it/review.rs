@@ -1,7 +1,7 @@
 //! Validators send work back without asking the model.
 
-use carrier_core::json;
 use carrier_core::model::RunStatus;
+use carrier_core::{json, Value};
 use carrier_dynamic::outcome::JobOutcome;
 
 use crate::support::*;
@@ -66,12 +66,10 @@ async fn a_crashed_validator_is_only_retried() {
 async fn reviews_that_lead_nowhere_are_escalated() {
     let rejects = || finished(json!({"verdict": "fail", "feedback": "still wrong"}));
     let pushed = |sha| finished(json!({"summary": "v", "head_sha": sha}));
-    let nothing = finished(json!({"summary": "v"}));
     // Outcomes of the code job, what it depends on, and what is said.
     let cases = [
         ("rounds", vec![], vec!["a"], "a"),
-        ("same commit", vec![pushed("abc123"), pushed("abc123")], vec!["a"], "abc123"),
-        ("no commit", vec![pushed("abc123"), nothing], vec!["a"], "head_sha"),
+        ("same commit", vec![pushed("abc123"), pushed("abc123")], vec!["a"], "still wrong"),
         ("nobody to send it to", vec![], vec![], "no execution targets"),
     ];
     for (case, outcomes, after, expected) in cases {
@@ -96,6 +94,28 @@ async fn reviews_that_lead_nowhere_are_escalated() {
     }
 }
 
+/// The validator may have been wrong, or a check that failed passes now: no
+/// reason to call a person.
+#[tokio::test]
+async fn without_a_new_commit_the_validator_decides_again() {
+    let first = json!({"summary": "done", "head_sha": "abc123"});
+    for sha in [json!("abc123"), Value::Null] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(first.clone()));
+        world.workers.will("a", finished(json!({"summary": "the test was flaky", "head_sha": sha})));
+        world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "a test fails"})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({"automation": "bypass"})).await;
+        completed(&run);
+        assert_eq!(world.workers.order(), ["a", "test", "a", "test"], "{sha}");
+        assert!(!record(&run).needs_human && result(&run)["approved"] == true, "{sha}: {:?}", result(&run));
+        let notes = world.workers.input("test", 2)["notes"].to_string();
+        assert!(notes.contains("the test was flaky") && notes.contains("decide again"), "{notes}");
+    }
+}
+
 #[tokio::test]
 async fn a_handoff_to_the_next_job_is_a_note() {
     for (delegate, asks_for_help) in [
@@ -116,4 +136,149 @@ async fn a_handoff_to_the_next_job_is_a_note() {
         let noted = world.workers.input("test", 1).get("notes").is_some_and(|n| n.to_string().contains(delegate));
         assert_eq!(noted, !asks_for_help && delegate != "None", "{delegate}");
     }
+}
+
+#[tokio::test]
+async fn a_problem_of_the_repository_is_reported_and_not_worked_on() {
+    let why = "`make lint` fails on main, too: the runner has no node";
+    let pushed = finished(json!({"summary": "v", "head_sha": "abc1234"}));
+    let same = finished(json!({"summary": "v", "head_sha": "abc1234", "outside_change": why}));
+    let nothing = finished(json!({"summary": "v", "outside_change": why}));
+    for (outcomes, validated) in
+        [(vec![nothing.clone()], 0), (vec![pushed.clone(), nothing], 1), (vec![pushed, same], 1)]
+    {
+        for automation in ["bypass", "auto"] {
+            let world = World::new().await;
+            world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+            outcomes.iter().for_each(|o| world.workers.will("a", o.clone()));
+            world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "lint is red"})));
+            let mapping = json!({"approved": "ok", "needs_human": "blocked", "blocked_by_repository": "repository"});
+            let run = world.run(json!({"automation": automation, "output_mapping": mapping})).await;
+            completed(&run);
+            assert_eq!((world.workers.ran("a"), world.workers.ran("test")), (outcomes.len(), validated));
+            assert_eq!((&run.state["ok"], &run.state["blocked"]), (&json!(false), &json!(false)));
+            assert_eq!((&run.state["repository"], world.model.asked()), (&json!(why), 1));
+            assert_eq!(result(&run)["blocked_by_repository"], why);
+        }
+    }
+}
+
+/// A coder names the commit it was shown, although it pushed nothing.
+#[tokio::test]
+async fn the_commit_of_the_request_is_no_new_one() {
+    let why = "main is red, too";
+    for (sha, validated) in [("abc1234", 0), ("def5678", 1)] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(json!({"summary": "v", "head_sha": sha, "outside_change": why})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({"request_template": "Pull request 7. Head: abc1234"})).await;
+        completed(&run);
+        assert_eq!(world.workers.ran("test"), validated, "{sha}");
+        assert_eq!(result(&run)["blocked_by_repository"], if validated == 0 { json!(why) } else { json!(null) });
+    }
+}
+
+#[tokio::test]
+async fn a_proposed_change_ends_the_step_for_others_to_decide() {
+    let edit = json!({"path": "ci/build.yml", "find": "22", "replace": "24", "all": false});
+    let change = json!({"reason": "the build still uses the old version", "edits": [edit]});
+    let says = |more: Value| finished(with(json!({"summary": "v", "proposed_change": change.clone()}), more));
+    let pushed = finished(json!({"summary": "v", "head_sha": "abc1234"}));
+    for (outcomes, validated) in [
+        (vec![says(json!({}))], 0),
+        // The rest of the work is pushed. It is not complete without the change.
+        (vec![says(json!({"head_sha": "abc1234"}))], 0),
+        (vec![pushed, says(json!({"head_sha": "def5678"}))], 1),
+        // It wins, because it says what can be done.
+        (vec![says(json!({"outside_change": "I may not push ci/build.yml"}))], 0),
+    ] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        outcomes.iter().for_each(|o| world.workers.will("a", o.clone()));
+        world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "the build is red"})));
+        let mapping = json!({"approved": "ok", "needs_human": "person", "needs_human_question": "why",
+            "proposed_change": "change"});
+        let run = world.run(json!({"output_mapping": mapping})).await;
+        completed(&run);
+        assert_eq!((world.workers.ran("a"), world.workers.ran("test")), (outcomes.len(), validated));
+        // A workflow that knows nothing about the change asks a person.
+        assert_eq!((&run.state["ok"], &run.state["person"]), (&json!(false), &json!(true)));
+        let why = run.state["why"].as_str().unwrap();
+        assert!(why.contains("ci/build.yml") && why.contains("still uses the old version"), "{why}");
+        assert_eq!((&run.state["change"], &result(&run)["proposed_change"]), (&change, &change));
+        assert_eq!(result(&run)["blocked_by_repository"], json!(null));
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_proposal_changes_nothing() {
+    for (written, logged) in [(json!("n/a"), false), (json!({"edits": []}), false), (json!({"edits": [1]}), true)] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(json!({"head_sha": "abc1234", "proposed_change": written})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({})).await;
+        completed(&run);
+        let result = result(&run);
+        assert_eq!((&result["proposed_change"], &result["approved"]), (&json!(null), &json!(true)));
+        assert_eq!(result.get("needs_human"), None);
+        assert_eq!(record(&run).events.iter().any(|e| e.kind == "proposed_change_ignored"), logged);
+    }
+}
+
+#[tokio::test]
+async fn a_reason_next_to_a_new_commit_or_without_words_changes_nothing() {
+    for (sha, why) in [("def5678", "main is red, too"), ("def5678", "none"), ("def5678", "true")] {
+        let world = World::new().await;
+        world.model.will(add(&[code("a", &[]), check("test", &["a"])]));
+        world.model.will(finish());
+        world.workers.will("a", finished(json!({"head_sha": "abc1234", "outside_change": "n/a"})));
+        world.workers.will("test", finished(json!({"verdict": "fail", "feedback": "x"})));
+        world.workers.will("a", finished(json!({"head_sha": sha, "outside_change": why})));
+        world.workers.will("test", finished(json!({"verdict": "pass"})));
+        let run = world.run(json!({})).await;
+        completed(&run);
+        assert_eq!((world.workers.ran("test"), &result(&run)["blocked_by_repository"]), (2, &json!(null)));
+        assert_eq!((&result(&run)["validated_head_sha"], &result(&run)["approved"]), (&json!(sha), &json!(true)));
+    }
+}
+
+#[tokio::test]
+async fn only_a_pass_of_the_last_commit_counts() {
+    let pushed = |sha| finished(json!({"summary": "v", "head_sha": sha}));
+    let says = |verdict| finished(json!({"verdict": verdict}));
+    let world = |plan: Value, outcomes: Vec<(&'static str, JobOutcome)>| async move {
+        let world = World::new().await;
+        outcomes.into_iter().for_each(|(job, outcome)| world.workers.will(job, outcome));
+        let run = world.run(json!({"plan": plan})).await;
+        completed(&run);
+        (result(&run)["validated_head_sha"].clone(), result(&run)["approved"].clone())
+    };
+    let one = json!([code("a", &[]), check("test", &["a"])]);
+    let passed = world(one.clone(), vec![("a", pushed("aaaaaaa1")), ("test", says("pass"))]).await;
+    assert_eq!(passed, (json!("aaaaaaa1"), json!(true)));
+    // Neither a pass nor a fail.
+    let unclear = world(one.clone(), vec![("a", pushed("aaaaaaa1")), ("test", says("probably"))]).await;
+    assert_eq!(unclear, (json!(null), json!(false)));
+    // A later validation without a verdict: the older pass is no longer the last word.
+    let twice = json!([code("a", &[]), check("test", &["a"]), check("again", &["test"])]);
+    let silent = finished(json!({"summary": "looked at it"}));
+    let mute = world(twice, vec![("a", pushed("aaaaaaa1")), ("test", says("pass")), ("again", silent)]).await;
+    assert_eq!(mute, (json!(null), json!(false)));
+    // No commit, no claim about one.
+    assert_eq!(world(one, vec![("test", says("pass"))]).await, (json!(null), json!(true)));
+    // Pushed after the validation.
+    let late = json!([code("a", &[]), check("test", &["a"]), code("b", &["test"])]);
+    let stale = vec![("a", pushed("aaaaaaa1")), ("test", says("pass")), ("b", pushed("bbbbbbb2"))];
+    assert_eq!(world(late, stale).await, (json!("aaaaaaa1"), json!(false)));
+    // Pushed by a job the validator knows nothing of.
+    let apart = json!([code("b", &[]), code("a", &[]), check("test", &["a"]), research("end", &["b", "test"])]);
+    let other = vec![("a", pushed("aaaaaaa1")), ("test", says("pass"))];
+    assert_eq!(world(apart, other).await, (json!("aaaaaaa1"), json!(true)));
+    // Nobody validated.
+    let alone = world(json!([code("a", &[])]), vec![("a", pushed("aaaaaaa1"))]).await;
+    assert_eq!(alone, (json!(null), json!(false)));
 }

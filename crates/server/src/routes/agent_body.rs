@@ -70,6 +70,8 @@ pub struct AgentBody {
     #[serde(default, deserialize_with = "limit")]
     max_concurrency: Option<Option<u32>>,
     #[serde(default)]
+    roles: Option<Vec<String>>,
+    #[serde(default)]
     visibility: Option<Visibility>,
     #[serde(default)]
     team_id: Option<String>,
@@ -96,6 +98,17 @@ pub struct Placement {
     acp_agent: Option<String>,
     runner_id: Option<String>,
     pool_id: Option<String>,
+}
+
+/// Role names are compared exactly, so they are stored in one form.
+fn clean_roles(roles: &[String]) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for role in roles.iter().map(|role| role.trim().to_lowercase()) {
+        if !role.is_empty() && !clean.contains(&role) {
+            clean.push(role);
+        }
+    }
+    clean
 }
 
 fn filled(text: &Option<String>) -> Option<String> {
@@ -152,6 +165,7 @@ impl AgentBody {
             addons,
             brain_access: self.brain_access.unwrap_or(stored.brain_access),
             max_concurrency: self.max_concurrency.unwrap_or(stored.max_concurrency),
+            roles: self.roles.map_or(stored.roles, |roles| clean_roles(&roles)),
             ..stored
         })
     }

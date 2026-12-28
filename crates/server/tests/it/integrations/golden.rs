@@ -5,6 +5,8 @@ use crate::golden::compare_script;
 
 /// Places in answers that are not compared: request, pointer, why.
 const DIFFERENT: &[(&str, &str, &str)] = &[
+    ("github policy, default", "/revision", NEW),
+    ("github policy, read", "/revision", NEW),
     ("github policy", "/detail", WORDING),
     ("github policy, bad rule", "/detail", WORDING),
     ("gbrain bad url", "/detail", WORDING),
@@ -14,6 +16,7 @@ const DIFFERENT: &[(&str, &str, &str)] = &[
     ("callback reject", "/status", GOES_ON),
 ];
 
+const NEW: &str = "the Python app has no such field";
 const WORDING: &str = "says the same without the names of Python types";
 const GOES_ON: &str = "answered at once, not when the rest of the workflow is done";
 

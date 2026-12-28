@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_core::model::Permission;
-use carrier_core::Value;
+use carrier_core::{json, Value};
 use carrier_server::app::Foundation;
 use carrier_server::http::{shape, RouteAuth};
 
@@ -21,6 +21,40 @@ const DROPPED: &[(&str, &str)] = &[
     ("GET /redoc", GENERATED),
 ];
 const GENERATED: &str = "a generated description of the API that no client reads; docs/api.md describes it";
+
+/// What the Python app never had.
+const NEW: &[(&str, Permission)] = &[
+    ("GET /api/v1/integrations/github/app-names", Permission::Read),
+    ("GET /api/v1/integrations/github/apps", Permission::Read),
+    ("PUT /api/v1/integrations/github/apps/{}", Permission::Write),
+    ("DELETE /api/v1/integrations/github/apps/{}", Permission::Delete),
+    ("POST /api/v1/integrations/github/apps/{}/manifest", Permission::Write),
+    ("POST /api/v1/integrations/github/apps/{}/test", Permission::Write),
+    ("GET /api/v1/integrations/{}/setups", Permission::Read),
+    ("POST /api/v1/integrations/{}/setups", Permission::Write),
+    ("POST /api/v1/integrations/{}/setups/check", Permission::Write),
+    ("POST /api/v1/integrations/{}/setups/skip", Permission::Write),
+    ("GET /api/v1/apps", Permission::Read),
+    ("PATCH /api/v1/apps/{}", Permission::Write),
+    ("DELETE /api/v1/apps/{}", Permission::Delete),
+    ("POST /api/v1/apps/keys", Permission::Write),
+    ("POST /api/v1/apps/connections/lookup", Permission::Write),
+    ("POST /api/v1/apps/connections/{}/approve", Permission::Write),
+    ("POST /api/v1/apps/connections/{}/deny", Permission::Write),
+];
+
+/// The same, for routes that authenticate their requests themselves.
+const NEW_OPEN: &[&str] = &[
+    "POST /api/v1/apps/connections",
+    "POST /api/v1/apps/connections/redeem",
+    "GET /api/v1/apps/connections/{}/poll",
+    "GET /api/v1/apps/self",
+    "DELETE /api/v1/apps/self",
+    "POST /api/v1/apps/self/rotate",
+    "POST /api/v1/apps/self/runs",
+    "GET /api/v1/apps/self/runs/{}",
+    "DELETE /api/v1/apps/self/runs/{}",
+];
 
 /// The program with every plugin.
 async fn whole() -> Api {
@@ -57,7 +91,14 @@ async fn every_route_is_served_or_listed_as_missing() {
     let api = whole().await;
     let served = api.app.routes().iter().map(|route| (named(&route.method, &route.path), route.auth));
     let served: BTreeMap<String, RouteAuth> = served.collect();
-    let python = python();
+    let mut python = python();
+    for (route, permission) in NEW {
+        assert!(python.insert((*route).to_owned(), RouteAuth::User(*permission)).is_none(), "{route} is not new");
+    }
+
+    for route in NEW_OPEN {
+        assert!(python.insert((*route).to_owned(), RouteAuth::Open).is_none(), "{route} is not new");
+    }
 
     let missing: BTreeSet<&str> =
         python.keys().filter(|route| !served.contains_key(*route)).map(String::as_str).collect();
@@ -97,5 +138,30 @@ async fn open_routes_are_the_public_paths() {
 async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
-    assert_eq!(jobs.len(), 12);
+    assert_eq!(jobs.len(), 13);
+}
+
+/// The compiler's tests use stand-ins for the types of other crates; these
+/// are the real ones.
+#[tokio::test]
+async fn the_types_that_choose_a_way_may_have_several_routes() {
+    let services = whole().await.app.services.clone();
+    for kind in ["switch", "langgraph-agent", "claude-agent", "human_approval", "dynamic"] {
+        let workflow = json!({ "id": kind, "name": kind, "steps": [
+            { "id": "start", "type": "http", "next": "choose" },
+            { "id": "choose", "type": kind, "agent_id": "a", "user_template": "x", "agents": ["a"], "goal": "x",
+              "routes": [
+                { "when": "str(verdict).strip().upper().startswith('PASS')", "next": "good" },
+                { "when": "pr_url", "next": "good" },
+                { "next": "bad" },
+            ] },
+            { "id": "good", "type": "python", "code": "pass" },
+            { "id": "bad", "type": "python", "code": "pass" },
+        ] });
+        services.stored_workflows.put(&serde_json::from_value(workflow).unwrap()).await.unwrap();
+    }
+    let problems = services.definitions.check_stored(&*services.stored_workflows).await.unwrap();
+    let ours: Vec<_> = problems.iter().map(|p| (&p.workflow_id, &p.message)).collect();
+    assert!(ours.iter().all(|(_, message)| !message.contains("more than 1 route")), "{ours:?}");
+    assert!(!ours.iter().any(|(id, _)| id.ends_with("-agent")), "{ours:?}");
 }

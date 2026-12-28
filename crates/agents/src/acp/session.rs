@@ -15,17 +15,20 @@ use super::mcp::session_servers;
 use super::permission::PermissionPolicy;
 use super::prompt::{message_text, output_reminder, Checkpoint};
 use super::site::{Address, Site};
-use super::turn::{Said, Turn};
+use super::turn::{add_counts, used, used_by_meta, Said, Turn};
 use crate::concurrency::Slot;
+use crate::images;
 use crate::limits::acp::{classify_prompt_error, PromptLimit};
 use crate::limits::LimitKind;
 use crate::model::{AgentLimit, AgentSession, Runner, TaskStatus};
+use crate::models;
 use crate::outcome::{extract_report, has_expected_fields, Report};
 use crate::runtimes::{Assignment, Desk};
 use crate::setup::Issued;
 
 mod gate;
 mod open;
+mod pictures;
 
 pub(crate) use gate::look;
 use gate::{gate, give_back};
@@ -51,6 +54,10 @@ pub(crate) async fn run(desk: &Desk, job: &Assignment, site: &dyn Site) -> Resul
         }
         Ok(None) => {
             let mut session = Session::new(desk, job, site, machine);
+            if job.options.recovered {
+                // Turns that ended before the restart.
+                session.spent = session.view.notes.stored(live::LIVE_TOKEN_USAGE).await;
+            }
             let result = session.work(&mut slot).await;
             if let Err(error) = &result {
                 give_back(desk, job, error).await?;
@@ -87,6 +94,12 @@ struct Session<'a> {
     checkpoint: Option<Checkpoint>,
     issued: Issued,
     transient: u32,
+    /// What the turns of this attempt used.
+    spent: Option<Value>,
+    /// A turn did not say what it used.
+    unreported: bool,
+    /// The task's pictures, until the first prompt took them along.
+    pictures: Vec<Value>,
 }
 
 impl<'a> Session<'a> {
@@ -115,6 +128,9 @@ impl<'a> Session<'a> {
             checkpoint,
             issued: Issued::default(),
             transient: 0,
+            spent: None,
+            unreported: false,
+            pictures: Vec::new(),
         }
     }
 
@@ -188,8 +204,26 @@ impl<'a> Session<'a> {
 
     async fn take_turn(&mut self, reply: Reply) -> Result<Said, AcpError> {
         let Some(link) = &mut self.link else { return Err(AcpError::Lost("not connected".into())) };
-        let result = link.turn(&mut self.view, &self.session_id, reply, &self.desk.inbox).await?;
-        Ok(self.view.turn.finish(&result))
+        let result = link.turn(&mut self.view, &self.session_id, reply, &self.desk.inbox).await;
+        match &result {
+            Ok(result) => self.spend(result).await,
+            Err(AcpError::Method { data, .. }) => self.spend(data).await,
+            Err(_) => self.spend(&Value::Null).await,
+        }
+        Ok(self.view.turn.finish(&result?))
+    }
+
+    /// Show what the attempt used so far: however it ends, that is known then.
+    async fn spend(&mut self, result: &Value) {
+        let used = add_counts(used(result), used_by_meta(result));
+        self.unreported |= used.is_none();
+        self.spent = add_counts(self.spent.take(), used);
+        let Some(spent) = &mut self.spent else { return };
+        if self.unreported {
+            spent["incomplete"] = true.into();
+        }
+        let spent = spent.clone();
+        self.view.notes.show(live::LIVE_TOKEN_USAGE, true, spent).await;
     }
 
     /// Another turn of the session once the task itself was answered.
@@ -245,6 +279,9 @@ impl<'a> Session<'a> {
         let id =
             session["sessionId"].as_str().ok_or_else(|| self.job.error("the agent opened a session without an id"))?;
         self.session_id = id.to_owned();
+        if let (Some(machine), Some(agent)) = (&self.machine, self.site.acp_agent()) {
+            models::remember(&*self.desk.values, &machine.id, agent, &session).await;
+        }
         self.set_mode().await?;
         self.set_options(true).await
     }
@@ -353,7 +390,9 @@ impl<'a> Session<'a> {
             cwd: self.cwd.clone(),
         };
         self.desk.update(self.job, |record| record.acp = Some(session.clone())).await?;
-        let params = json!({ "sessionId": self.session_id, "prompt": [{ "type": "text", "text": text }] });
+        let mut prompt = vec![json!({ "type": "text", "text": text })];
+        prompt.append(&mut self.pictures);
+        let params = json!({ "sessionId": self.session_id, "prompt": prompt });
         Ok(link.connection.start("session/prompt", params).1)
     }
 

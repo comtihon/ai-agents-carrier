@@ -5,44 +5,87 @@ use super::Dag;
 use crate::checks::list;
 use crate::config::JobCategory;
 use crate::outcome::JobOutcome;
-use crate::record::{AttemptReason, JobStatus};
-use crate::text::clip;
+use crate::record::{AttemptReason, Job, JobStatus};
+use crate::text::{clip, shorten};
 
 impl Dag<'_> {
-    /// Whether an execution job that was sent back did not change its commit.
-    /// Validating the same commit again would only repeat the verdict.
-    pub(super) fn pushed_nothing_new(&mut self, job_id: &str, n: u32, outcome: &JobOutcome) -> bool {
-        let Some(sha) = outcome.text("head_sha") else {
-            let reason = self.record.job(job_id).and_then(|j| j.attempt(n)).map(|a| a.reason);
-            // Without an earlier commit the work may not be in git at all.
-            let expected = reason == Some(AttemptReason::Rewind) && self.record.job_head_sha.contains_key(job_id);
-            if expected {
-                self.record.log("head_sha_missing", Some(job_id), "rework attempt reported no head_sha");
-                let problem = format!(
-                    "Execution job '{job_id}' was asked to rework but did not report `head_sha`, although an earlier \
-                     attempt did; cannot verify a new commit was pushed."
-                );
-                self.escalate(job_id, n, &problem);
+    /// End the step: nothing the jobs could change solves the problem. That is
+    /// neither a failure nor a question about the work.
+    fn blocked_by_repository(&mut self, job_id: &str, why: &str) {
+        self.record.blocked_by_repository = Some(shorten(why, 4000));
+        self.record.log("blocked_by_repository", Some(job_id), why);
+        self.close();
+    }
+
+    /// Whether the job needs changes in files it may not push. That ends the
+    /// step: the work is not complete, so there is nothing to validate, and
+    /// whoever may decide about such files is not among the jobs.
+    pub(super) fn proposes_change(&mut self, job_id: &str, outcome: &JobOutcome) -> bool {
+        let change = match outcome.proposed_change() {
+            Ok(None) => return false,
+            Ok(Some(change)) => change,
+            Err(why) => {
+                self.record.log("proposed_change_ignored", Some(job_id), &why);
+                return false;
             }
-            return expected;
         };
-        let reviewed = self.record.jobs.iter().find(|v| {
-            v.category == JobCategory::Validation
-                && v.status == JobStatus::Pending
-                && v.depends_on.iter().any(|dep| dep == job_id)
-                && self.record.validator_last_sha.get(&v.id) == Some(&sha)
-        });
-        let validator = reviewed.map(|v| v.id.clone());
-        self.record.job_head_sha.insert(job_id.to_owned(), sha.clone());
-        let Some(validator) = validator else { return false };
-        let detail = format!("sha='{sha}' already reviewed by '{validator}'; skipping validator re-run");
-        self.record.log("stale_sha_detected", Some(job_id), &detail);
-        let problem = format!(
-            "Execution job '{job_id}' was asked to rework but pushed sha '{sha}', which validator '{validator}' \
-             already reviewed — the coder pushed no new commit."
-        );
-        self.escalate(job_id, n, &problem);
+        self.record.log("proposed_change", Some(job_id), clip(&change.to_string(), 500));
+        if let Some(sha) = outcome.text("head_sha") {
+            self.record.job_head_sha.insert(job_id.to_owned(), sha);
+        }
+        self.record.proposed_change = Some(change);
+        self.close();
         true
+    }
+
+    /// Whether the job says that only the repository can be fixed, and pushed
+    /// nothing. With a new commit there is something to validate after all. One
+    /// the request names is not new: jobs repeat what they were told.
+    pub(super) fn finds_the_repository_broken(&mut self, job_id: &str, outcome: &JobOutcome) -> bool {
+        let Some(why) = outcome.outside_change() else { return false };
+        let before = self.record.job_head_sha.get(job_id);
+        let is_old = |sha: String| before == Some(&sha) || (sha.len() >= 7 && self.scope.request.contains(&sha));
+        if outcome.text("head_sha").is_none_or(is_old) {
+            self.blocked_by_repository(job_id, &why);
+            return true;
+        }
+        self.record.log("outside_change_ignored", Some(job_id), &format!("a new commit was pushed: {why}"));
+        false
+    }
+
+    /// Note the commit of an execution job. One that was sent back and pushed
+    /// nothing new may be right: the validator can have been wrong, or a check
+    /// that failed passes now. So the validator decides again, knowing what the
+    /// job says about it. `max_review_rounds` ends it if they never agree.
+    pub(super) fn note_commit(&mut self, job_id: &str, n: u32, outcome: &JobOutcome) {
+        let sha = outcome.text("head_sha");
+        let reason = self.record.job(job_id).and_then(|j| j.attempt(n)).map(|a| a.reason);
+        let sent_back = reason == Some(AttemptReason::Rewind);
+        let before = match &sha {
+            Some(sha) => self.record.job_head_sha.insert(job_id.to_owned(), sha.clone()),
+            None => self.record.job_head_sha.get(job_id).cloned(),
+        };
+        // Without an earlier commit the work may not be in git at all.
+        let Some(before) = before.filter(|before| sent_back && sha.as_ref().is_none_or(|sha| sha == before)) else {
+            return;
+        };
+        let what = if sha.is_some() { "pushed no new commit" } else { "reported no head_sha" };
+        self.record.log("no_new_commit", Some(job_id), &format!("{what}; the last one is '{before}'"));
+        let says = outcome.text("summary").unwrap_or_else(|| "nothing".into());
+        let note = format!(
+            "Job '{job_id}' got your feedback and {what} (the last one it named is '{before}'). It says: {}\nLook at \
+             the branch and its checks as they are now and decide again. Pass if your objection does not hold; \
+             otherwise say exactly what has to change.",
+            clip(&says, 2000)
+        );
+        let validates = |j: &Job| {
+            j.category == JobCategory::Validation
+                && j.status == JobStatus::Pending
+                && j.depends_on.iter().any(|dep| dep == job_id)
+        };
+        for validator in self.ids(validates) {
+            self.note(&validator, "system", &note);
+        }
     }
 
     /// Send the work back to the jobs the validator names, else to the

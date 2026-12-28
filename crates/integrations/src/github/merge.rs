@@ -26,6 +26,7 @@ pub(super) enum Merge {
 /// unchecked code. `refuse` adds a guard that sees the pull request.
 async fn attempt(
     client: &Installation,
+    writer: &Installation,
     (repo, number): (&Repo, u64),
     policy: &AutoMergePolicy,
     method: Option<MergeMethod>,
@@ -49,7 +50,7 @@ async fn attempt(
         Checks::Red(why) => return Ok(Merge::Refused(why)),
     }
     let method = method.unwrap_or(policy.merge_method).as_str();
-    match client.merge(repo, number, &sha, method).await {
+    match writer.merge(repo, number, &sha, method).await {
         Ok(_) => {
             tracing::info!(repo = repo.as_str(), number, sha, "GitHub: merged a pull request");
             Ok(Merge::Merged { sha, already: false })
@@ -60,8 +61,10 @@ async fn attempt(
 
 /// One look at a pull request a workflow wants merged. The update type is not
 /// a guard here: this is how a workflow merges a major update it made green.
+/// `writer` merges, `client` reads.
 pub(super) async fn poll(
     client: &Installation,
+    writer: &Installation,
     repo: &Repo,
     number: u64,
     policy: &AutoMergePolicy,
@@ -71,7 +74,7 @@ pub(super) async fn poll(
     if pr["merged"] == true {
         return Ok(Merge::Merged { sha: text(&pr["head"]["sha"]), already: true });
     }
-    attempt(client, (repo, number), policy, method, &pr, None).await
+    attempt(client, writer, (repo, number), policy, method, &pr, None).await
 }
 
 /// The `auto_merge` action of a rule: merge now or not at all.
@@ -84,7 +87,7 @@ pub(super) async fn auto_merge(
     let pr = client.pull(repo, number).await?;
     let (update, _) = update_type(client, repo, &pr, policy).await;
     let too_big = policy.auto_merge.update_refusal(update);
-    attempt(client, (repo, number), &policy.auto_merge, None, &pr, too_big).await
+    attempt(client, client, (repo, number), &policy.auto_merge, None, &pr, too_big).await
 }
 
 /// The size of the update a pull request makes, from its head commit's

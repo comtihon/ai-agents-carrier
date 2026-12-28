@@ -2,7 +2,7 @@
 
 use carrier_core::model::{RunKind, RunStatus, StepStatus};
 use carrier_core::ports::RunFilter;
-use carrier_core::{json, Value};
+use carrier_core::{json, Error, Value};
 use carrier_dynamic::outcome::JobOutcome;
 use carrier_dynamic::record::{CreatedBy, JobStatus};
 
@@ -275,27 +275,75 @@ async fn a_long_chain_runs_to_its_end() {
 }
 
 #[tokio::test]
-async fn an_answer_is_repaired_once() {
+async fn an_answer_is_repaired() {
     let bad = add(&[with(code("a", &[]), json!({"datasources": ["billing"]}))]);
     let world = World::new().await;
-    world.model.will(bad.clone());
+    world.model.will(bad);
     world.model.will(add(&[code("a", &[])]));
     world.model.will(finish());
     completed(&world.run(json!({})).await);
     assert!(world.model.prompt(0).contains("Data sources you may grant:\n- crm: operations get_account"));
     assert!(world.model.prompt(1).contains("data source 'billing' is not enabled"));
     assert!(world.model.prompt(2).contains("- a [execution] agent=coder status=finished"));
+    // Where a provider can, it holds the model to the form.
+    let schemas = world.model.schemas.lock().unwrap();
+    assert!(schemas.iter().all(|schema| schema.as_ref().is_some_and(|s| s["type"] == "object")));
+}
 
-    // Without anybody to ask, finished work must not be thrown away.
-    for (automation, status) in [("auto", "failed"), ("bypass", "needs_human")] {
+#[tokio::test]
+async fn malformed_answers_are_asked_for_again_later_and_never_a_persons_business() {
+    for automation in ["auto", "bypass"] {
+        // Two whole decisions without JSON, then one that works.
         let world = World::new().await;
-        world.model.will(bad.clone());
-        world.model.will(bad.clone());
-        let record = record(&world.run(json!({"automation": automation})).await);
-        assert_eq!(record.status.name(), status);
-        let told = record.error.or(record.needs_human_question).unwrap();
-        assert!(told.contains("still invalid"), "{told}");
+        (0..6).for_each(|_| world.model.will(json!("{\"summary\": \"cut o")));
+        world.model.will(add(&[code("a", &[])]));
+        world.model.will(finish());
+        let run = world.run(json!({"automation": automation})).await;
+        completed(&run);
+        let record = record(&run);
+        assert_eq!((world.model.asked(), record.needs_human, record.meta_failures), (8, false, 0));
+        assert_eq!(record.events.iter().filter(|e| e.kind == "meta_retry").count(), 2);
+
+        // Never one that works: three answers each time, four times.
+        let world = World::new().await;
+        (0..12).for_each(|_| world.model.will(json!("no idea")));
+        let run = world.run(json!({"automation": automation})).await;
+        let record = self::record(&run);
+        assert_eq!((run.status, record.status.name(), record.needs_human), (RunStatus::Failed, "failed", false));
+        let error = record.error.unwrap();
+        assert!(error.contains("no usable decision 4 times in a row") && error.contains("not valid JSON"), "{error}");
+        assert_eq!(world.model.asked(), 12);
     }
+}
+
+#[tokio::test]
+async fn jobs_work_on_while_the_model_talks_nonsense() {
+    let world = World::new().await;
+    world.workers.hold("slow");
+    world.model.will(add(&[code("a", &[]), code("slow", &[]), check("test", &["slow"])]));
+    (0..3).for_each(|_| world.model.will(json!("hm")));
+    world.model.will(act("answer", "a", "postgres"));
+    world.model.will(finish());
+    world.workers.will("a", asks("which db?"));
+    let id = world.start(json!({})).await;
+    world.started("a", 2).await;
+    world.workers.release("slow");
+    let run = world.settled(&id).await;
+    completed(&run);
+    assert_eq!((world.workers.ran("slow"), world.workers.ran("test")), (1, 1));
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_the_schema_is_asked_without_one() {
+    let world = World::new().await;
+    world.model.breaks(Error::Invalid("response_format is not supported".into()));
+    world.model.will(add(&[code("a", &[])]));
+    // An answer that is lost says nothing about the next one.
+    world.model.breaks(Error::Unavailable("the answer did not match the schema".into()));
+    world.model.will(finish());
+    completed(&world.run(json!({})).await);
+    let schemas: Vec<bool> = world.model.schemas.lock().unwrap().iter().map(Option::is_some).collect();
+    assert_eq!(schemas, [true, false, true, true]);
 }
 
 #[tokio::test]

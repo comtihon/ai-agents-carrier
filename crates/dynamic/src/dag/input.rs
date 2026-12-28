@@ -8,13 +8,18 @@ use crate::record::{AttemptReason, Job, JobAttempt};
 use crate::text::bounded;
 
 /// Fields an agent is asked to return.
-pub(crate) fn output_fields(category: JobCategory) -> &'static [&'static str] {
-    match category {
+pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
+    let fields: &'static [&'static str] = match job.category {
         JobCategory::Planning => &["summary", "plan", "delegate"],
-        JobCategory::Execution => &["summary", "branch", "head_sha", "artifacts", "delegate"],
+        JobCategory::Execution => {
+            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change"]
+        }
         JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
         JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
-    }
+    };
+    // A validator may only ask when somebody is there to answer it.
+    let asks = (job.category == JobCategory::Validation && job.helper.is_some()).then_some("delegate");
+    fields.iter().copied().chain(asks)
 }
 
 /// Fields it must return. The others stay optional: an agent must not make up
@@ -41,7 +46,13 @@ fn instructions(category: JobCategory) -> &'static str {
              pushed code, and `artifacts` (paths/URLs of files you produced). If you are blocked on missing \
              information, return `delegate` with a precise request. Do not use `delegate` to ask for a review or \
              test of finished work: the jobs that depend on yours (validation included) start on their own once \
-             you finish."
+             you finish. If no commit of yours can solve the problem (the failing check fails on the base branch, \
+             too, or because of something outside this change), do not push: return `outside_change` with the \
+             reason and what you saw that proves it. That ends the workflow, so never use it for work that is \
+             merely hard. If files have to change that you are not allowed to push, push the rest and return \
+             `proposed_change`: {\"reason\": why, \"edits\": [{\"path\", \"find\": text that is in the file exactly \
+             once, \"replace\", \"all\": true to replace every occurrence}]}. That ends your part: others decide about \
+             the edits, so they must be complete and exact."
         }
         JobCategory::Validation => {
             "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the \
@@ -57,9 +68,14 @@ fn instructions(category: JobCategory) -> &'static str {
     }
 }
 
+const MAY_ASK: &str = "\n\nIf you need information you cannot reach yourself, return `delegate` with one precise request, \
+    and `verdict`: \"fail\" for now. Somebody looks it up, then you are started again with the answer in `upstream` or a \
+    note that nobody could find it, and decide. You can ask once, so ask for everything you need.";
+
 const REWORK: &str = "\n\nYou are reworking a previous submission. Continue from the branch's current state, address \
     the findings in your feedback, push your changes, and report the new commit SHA as `head_sha` in your output \
-    (required: a rework without a new `head_sha` is escalated to a human).";
+    (required: a rework without a new `head_sha` is escalated to a human). Only when no commit of yours can help, \
+    return `outside_change` with the reason instead; `proposed_change` for files you may not push still works.";
 
 impl Dag<'_> {
     /// The input of `attempt`, which is not part of the record yet.
@@ -78,7 +94,12 @@ impl Dag<'_> {
                 "id": job.id, "category": job.category, "title": job.title, "attempt": attempt.n, "owns": job.owns,
             }),
         );
-        add("instructions", (instructions(job.category).to_owned() + if rework { REWORK } else { "" }).into());
+        let extra = match (rework, job.category == JobCategory::Validation && job.may_ask_helper()) {
+            (true, _) => REWORK,
+            (_, true) => MAY_ASK,
+            _ => "",
+        };
+        add("instructions", (instructions(job.category).to_owned() + extra).into());
         let upstream: Object = job
             .depends_on
             .iter()

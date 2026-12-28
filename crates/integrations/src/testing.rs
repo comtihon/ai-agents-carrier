@@ -161,6 +161,7 @@ pub fn vault(hosts: &[&str]) -> Vault {
         keys: Arc::new(FakeKms),
         refs: Arc::new(Secrets(HashMap::from([("ref-1".to_owned(), "from-ref".to_owned())]))),
         kms_key: Some("key".into()),
+        local_key: None,
         bindings: Arc::new(BTreeMap::from([("ref-1".to_owned(), hosts)])),
     }
 }
@@ -209,6 +210,10 @@ impl RunStarter for Starter {
         self.runs.0.lock().unwrap().push(run);
         started.push(request);
         Ok(id)
+    }
+
+    async fn check(&self, _: &str) -> Result<()> {
+        self.refuse.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 }
 
@@ -272,11 +277,17 @@ pub fn fatal(outcome: Result<NodeOutcome, NodeError>) -> String {
 }
 
 type Answers = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
+/// Request → the answer it changes, once.
+type Changes = Arc<Mutex<HashMap<String, (String, u16, Value)>>>;
+/// Answers what it knows, before the script is asked.
+type Service = Box<dyn FnMut(&wiremock::Request) -> Option<(u16, Value)> + Send>;
 
 /// A scripted JSON API. Requests nobody scripted get 404.
 pub struct Api {
     pub server: wiremock::MockServer,
     answers: Answers,
+    changes: Changes,
+    service: Arc<Mutex<Option<Service>>>,
 }
 
 impl Api {
@@ -284,11 +295,21 @@ impl Api {
         let server = wiremock::MockServer::start().await;
         let answers = Answers::default();
         let script = Arc::clone(&answers);
+        let changes = Changes::default();
+        let changing = Arc::clone(&changes);
+        let service = Arc::<Mutex<Option<Service>>>::default();
+        let serving = Arc::clone(&service);
         let respond = move |request: &wiremock::Request| {
+            if let Some((status, body)) = serving.lock().unwrap().as_mut().and_then(|service| service(request)) {
+                return wiremock::ResponseTemplate::new(status).set_body_json(body);
+            }
             let method = &request.method;
             let path = request.url.path();
             let query = request.url.query().map(|q| format!("?{q}")).unwrap_or_default();
             let mut script = script.lock().unwrap();
+            if let Some((call, status, body)) = changing.lock().unwrap().remove(&format!("{method} {path}")) {
+                script.insert(call, vec![(status, body)]);
+            }
             let key = [format!("{method} {path}{query}"), format!("{method} {path}")]
                 .into_iter()
                 .find(|key| script.contains_key(key));
@@ -309,11 +330,16 @@ impl Api {
             }
         };
         wiremock::Mock::given(wiremock::matchers::any()).respond_with(respond).mount(&server).await;
-        Self { server, answers }
+        Self { server, answers, changes, service }
     }
 
     pub fn url(&self) -> String {
         self.server.uri()
+    }
+
+    /// Let `service` answer what it wants to.
+    pub fn serve(&self, service: impl FnMut(&wiremock::Request) -> Option<(u16, Value)> + Send + 'static) {
+        *self.service.lock().unwrap() = Some(Box::new(service));
     }
 
     /// Answer `METHOD /path` (query optional) with this from now on.
@@ -325,6 +351,12 @@ impl Api {
     /// Answer so once the earlier answers are used up.
     pub fn then(&self, call: &str, status: u16, body: Value) -> &Self {
         self.answers.lock().unwrap().entry(call.to_owned()).or_default().push((status, body));
+        self
+    }
+
+    /// The next request `METHOD /path` changes the answer to `call`.
+    pub fn when(&self, request: &str, call: &str, status: u16, body: Value) -> &Self {
+        self.changes.lock().unwrap().insert(request.to_owned(), (call.to_owned(), status, body));
         self
     }
 

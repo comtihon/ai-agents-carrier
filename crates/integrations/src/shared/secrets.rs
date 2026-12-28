@@ -1,5 +1,5 @@
-//! Secrets typed into the UI: stored as KMS ciphertext or as a reference to a
-//! secret store, never as plain text.
+//! Secrets typed into the UI: stored encrypted (with Cloud KMS, else with a key
+//! of the deployment) or as a reference to a secret store, never as plain text.
 //!
 //! The additional authenticated data of a ciphertext names the integration, the
 //! field and the host the secret is sent to, so editing the database cannot
@@ -18,19 +18,51 @@ use carrier_core::{Error, Result};
 use carrier_net::binding::url_host;
 use carrier_net::egress::host_matches;
 use carrier_net::gcp::GcpClient;
+use carrier_net::local_key::LocalKey;
 use carrier_net::mask::masker;
 use serde::{Deserialize, Serialize};
 
-/// Marks the format of a stored ciphertext.
-const PREFIX: &str = "kms1:";
+/// What encrypted a stored secret, which its first characters say. A secret
+/// stays readable after the deployment changed to the other one, as long as it
+/// has both keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Kms,
+    Local,
+}
 
-/// Encrypts with a key carrier never sees (Cloud KMS).
+impl Scheme {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Kms => "kms1:",
+            Self::Local => "local1:",
+        }
+    }
+
+    /// How `stored` is encrypted, and the ciphertext.
+    fn of(stored: &str) -> Option<(Self, &str)> {
+        [Self::Kms, Self::Local].into_iter().find_map(|scheme| Some((scheme, stored.strip_prefix(scheme.prefix())?)))
+    }
+}
+
+/// Encrypts with the key called `key`.
 #[async_trait]
 pub trait KeyService: Send + Sync {
     /// `aad` must be given again to decrypt.
     async fn encrypt(&self, key: &str, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
     /// The inverse of [`Self::encrypt`].
     async fn decrypt(&self, key: &str, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>>;
+}
+
+#[async_trait]
+impl KeyService for LocalKey {
+    async fn encrypt(&self, _: &str, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        Self::encrypt(self, plaintext, aad)
+    }
+
+    async fn decrypt(&self, _: &str, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        Self::decrypt(self, ciphertext, aad)
+    }
 }
 
 #[async_trait]
@@ -113,12 +145,15 @@ impl fmt::Debug for SecretInput {
 /// The deployment's means of protecting secrets, shared by all integrations.
 #[derive(Clone)]
 pub struct Vault {
-    /// Encrypts typed-in secrets.
+    /// Encrypts typed-in secrets with `kms_key`.
     pub keys: Arc<dyn KeyService>,
     /// Resolves references.
     pub refs: Arc<dyn SecretSource>,
     /// `INTEGRATION_SECRET_KMS_KEY`, else `DATASOURCE_SECRET_KMS_KEY`.
     pub kms_key: Option<String>,
+    /// `INTEGRATION_SECRET_LOCAL_KEY`: encrypts them where there is no
+    /// `kms_key`.
+    pub local_key: Option<LocalKey>,
     /// `SECRET_HOST_BINDINGS`: reference → hosts it may be sent to.
     pub bindings: Arc<BTreeMap<String, Vec<String>>>,
 }
@@ -150,11 +185,23 @@ impl SecretCodec {
 
     /// Whether a typed-in secret can be stored.
     pub fn can_encrypt(&self) -> bool {
-        self.key().is_some()
+        self.scheme().is_some()
     }
 
-    fn key(&self) -> Option<&str> {
-        self.vault.kms_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+    /// What encrypts new secrets.
+    fn scheme(&self) -> Option<Scheme> {
+        [Scheme::Kms, Scheme::Local].into_iter().find(|scheme| self.keys(*scheme).is_some())
+    }
+
+    /// `None` when the deployment has no such key.
+    fn keys(&self, scheme: Scheme) -> Option<(&dyn KeyService, &str)> {
+        match scheme {
+            Scheme::Kms => {
+                let key = self.vault.kms_key.as_deref().map(str::trim).filter(|k| !k.is_empty())?;
+                Some((&*self.vault.keys, key))
+            }
+            Scheme::Local => self.vault.local_key.as_ref().map(|key| (key as &dyn KeyService, "")),
+        }
     }
 
     fn aad(&self, field: &str, url: &str) -> Vec<u8> {
@@ -196,17 +243,20 @@ impl SecretCodec {
         if value.is_empty() {
             return Ok(None);
         }
-        let key = self.key().ok_or_else(|| {
+        let with = self.scheme().and_then(|scheme| Some((scheme, self.keys(scheme)?)));
+        let (scheme, (keys, key)) = with.ok_or_else(|| {
             Error::Invalid(format!(
-                "{label}: no KMS key is configured (INTEGRATION_SECRET_KMS_KEY / DATASOURCE_SECRET_KMS_KEY), so a \
-                 typed secret cannot be stored safely. Use a Secret Manager reference or the Helm values."
+                "{label}: no key to encrypt it with is configured (INTEGRATION_SECRET_KMS_KEY / \
+                 DATASOURCE_SECRET_KMS_KEY / INTEGRATION_SECRET_LOCAL_KEY), so a typed secret cannot be stored \
+                 safely. Use a Secret Manager reference or the settings of the deployment."
             ))
         })?;
-        let sealed = self.vault.keys.encrypt(key, value.as_bytes(), &self.aad(field, url)).await.map_err(|error| {
+        let sealed = keys.encrypt(key, value.as_bytes(), &self.aad(field, url)).await.map_err(|error| {
             tracing::warn!(integration = self.name, field, %error, "encrypting a secret failed");
-            Error::Upstream(format!("{label}: KMS encryption failed"))
+            Error::Upstream(format!("{label}: encryption failed"))
         })?;
-        Ok(Some(StoredSecret { secret_enc: format!("{PREFIX}{}", STANDARD.encode(sealed)), ..StoredSecret::default() }))
+        let secret_enc = format!("{}{}", scheme.prefix(), STANDARD.encode(sealed));
+        Ok(Some(StoredSecret { secret_enc, ..StoredSecret::default() }))
     }
 
     /// The plain text of a stored secret; empty when unset. It is made known to
@@ -221,11 +271,14 @@ impl SecretCodec {
                 value.ok_or_else(|| failed("the Secret Manager reference could not be read"))?
             }
             Some(_) => {
-                let sealed = stored.secret_enc.strip_prefix(PREFIX);
-                let sealed = sealed.ok_or_else(|| failed("unknown encrypted secret format"))?;
-                let key = self.key().ok_or_else(|| failed("no KMS key configured to decrypt it"))?;
+                let (scheme, sealed) =
+                    Scheme::of(&stored.secret_enc).ok_or_else(|| failed("unknown encrypted secret format"))?;
+                let (keys, key) = self.keys(scheme).ok_or_else(|| match scheme {
+                    Scheme::Kms => failed("no KMS key configured to decrypt it"),
+                    Scheme::Local => failed("INTEGRATION_SECRET_LOCAL_KEY is not set, which it is encrypted with"),
+                })?;
                 let sealed = STANDARD.decode(sealed).map_err(|_| failed("malformed ciphertext"))?;
-                let plain = self.vault.keys.decrypt(key, &sealed, &self.aad(field, url)).await.map_err(|error| {
+                let plain = keys.decrypt(key, &sealed, &self.aad(field, url)).await.map_err(|error| {
                     tracing::warn!(integration = self.name, field, %error, "decrypting a secret failed");
                     failed("decryption failed")
                 })?;
@@ -239,14 +292,65 @@ impl SecretCodec {
     /// Seal short text so that only this carrier can read it back; URL-safe.
     pub async fn seal(&self, field: &str, text: &str, url: &str) -> Result<String> {
         let sealed = self.protect(field, &SecretInput::typed(text), url).await?.unwrap_or_default();
-        let raw = STANDARD.decode(sealed.secret_enc.trim_start_matches(PREFIX)).map_err(Error::internal)?;
+        let (_, sealed) = Scheme::of(&sealed.secret_enc).ok_or_else(|| Error::internal("nothing was sealed"))?;
+        let raw = STANDARD.decode(sealed).map_err(Error::internal)?;
         Ok(carrier_net::jws::encode(raw))
     }
 
     /// The inverse of [`Self::seal`]; `None` when it was not sealed here.
     pub async fn open(&self, field: &str, sealed: &str, url: &str) -> Option<String> {
         let raw = carrier_net::jws::decode(sealed)?;
-        let plain = self.vault.keys.decrypt(self.key()?, &raw, &self.aad(field, url)).await.ok()?;
+        let (keys, key) = self.keys(self.scheme()?)?;
+        let plain = keys.decrypt(key, &raw, &self.aad(field, url)).await.ok()?;
         String::from_utf8(plain).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vault;
+
+    const URL: &str = "https://api.example.com";
+
+    fn codec(kms: bool, local: bool) -> SecretCodec {
+        let kms_key = kms.then(|| "key".to_owned());
+        let local_key = local.then(|| LocalKey::parse(&STANDARD.encode([1; 32])).unwrap());
+        SecretCodec::new("github", Vault { kms_key, local_key, ..vault(&[]) })
+    }
+
+    async fn stored(codec: &SecretCodec) -> StoredSecret {
+        codec.protect("private_key", &SecretInput::typed("sk-unit-test"), URL).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn kms_is_preferred_and_both_stay_readable() {
+        let (local, both) = (stored(&codec(false, true)).await, stored(&codec(true, true)).await);
+        assert!(local.secret_enc.starts_with("local1:") && both.secret_enc.starts_with("kms1:"));
+        for secret in [&local, &both] {
+            assert_eq!(codec(true, true).reveal("private_key", secret, URL).await.unwrap(), "sk-unit-test");
+        }
+        let error = codec(true, false).reveal("private_key", &local, URL).await.unwrap_err().to_string();
+        assert!(error.contains("INTEGRATION_SECRET_LOCAL_KEY is not set"), "{error}");
+        let codec = codec(false, true);
+        // It belongs to its field and host.
+        assert!(codec.reveal("webhook_secret", &local, URL).await.is_err());
+        assert!(codec.reveal("private_key", &local, "https://other.example.com").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn without_any_key_nothing_is_stored() {
+        let codec = codec(false, false);
+        assert!(!codec.can_encrypt());
+        let refused = codec.protect("private_key", &SecretInput::typed("sk-unit-test"), URL).await.unwrap_err();
+        assert!(refused.to_string().contains("INTEGRATION_SECRET_LOCAL_KEY"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn sealed_text_opens_with_the_local_key_too() {
+        let codec = codec(false, true);
+        let sealed = codec.seal("state", "claims", URL).await.unwrap();
+        assert_eq!(codec.open("state", &sealed, URL).await.as_deref(), Some("claims"));
+        assert_eq!(codec.open("other", &sealed, URL).await, None);
     }
 }

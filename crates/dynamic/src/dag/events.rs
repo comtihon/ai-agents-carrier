@@ -53,7 +53,7 @@ impl Dag<'_> {
             News::Ended(outcome) if working || (running && is_last && attempt.status != AttemptStatus::Cancelled) => {
                 self.ended(&job_id, n, &outcome);
             }
-            News::Asked(_) | News::Lost | News::Ended(_) => {}
+            News::Asked(_) | News::Used | News::Lost | News::Ended(_) => {}
         }
     }
 
@@ -94,6 +94,9 @@ impl Dag<'_> {
         }
         match (outcome.status, spent) {
             (OutcomeStatus::NeedsInput, _) => {
+                if self.no_help_from(job_id, &outcome.questions.join(" / ")) {
+                    return;
+                }
                 self.set_status(job_id, JobStatus::Waiting);
                 let detail = Object::from_iter([("questions".to_owned(), json!(outcome.questions))]);
                 self.situation(SituationKind::Question, Some((job_id, n)), detail);
@@ -124,6 +127,9 @@ impl Dag<'_> {
         }
         self.record.log("attempt_failed", Some(job_id), error);
         if outcome.needs_human {
+            if self.no_help_from(job_id, &outcome.human_reason()) {
+                return;
+            }
             // No retry and no other plan grants a permission; working around
             // it would hide what is missing.
             return self.needs_human(&format!("job {job_id}: {}", outcome.human_reason()));
@@ -153,15 +159,24 @@ impl Dag<'_> {
         let summary = outcome.text("summary").unwrap_or_default();
         self.record.log("attempt_finished", Some(job_id), clip(&summary, 300));
         let Some(category) = self.record.job(job_id).map(|j| j.category) else { return };
-        if category == JobCategory::Execution && self.pushed_nothing_new(job_id, n, outcome) {
-            return;
+        if category == JobCategory::Execution {
+            if self.proposes_change(job_id, outcome) || self.finds_the_repository_broken(job_id, outcome) {
+                return;
+            }
+            self.note_commit(job_id, n, outcome);
         }
         if !outcome.unread.is_empty() {
             // The messages are in its notes already.
             self.queue(job_id, AttemptReason::Message);
             return self.record.log("messages_unread", Some(job_id), clip(&outcome.unread.join(" / "), 500));
         }
-        if let Some(request) = outcome.help_request() {
+        let looks_up = self.record.job(job_id).is_some_and(|j| j.delegated_by.is_some());
+        let may_ask = self.record.job(job_id).is_some_and(|j| j.helper.is_some());
+        if let Some(request) = outcome.help_request().filter(|_| may_ask) {
+            if self.ask_helper(job_id, &request) {
+                return;
+            }
+        } else if let Some(request) = outcome.help_request().filter(|_| !looks_up) {
             let next = self.addressed(job_id, category, outcome, &request);
             if next.is_empty() {
                 self.set_status(job_id, JobStatus::Waiting);

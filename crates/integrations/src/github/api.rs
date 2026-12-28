@@ -5,16 +5,24 @@ use std::time::Duration;
 
 use carrier_core::{json, Error, Value};
 use carrier_net::HttpClient;
+use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::Method;
+use reqwest::{Method, RequestBuilder};
+use url::Url;
 
-use super::tokens::{AppTokens, Permissions};
-use crate::shared::http::{context, exchange, ApiError, ApiResult};
+use super::approval::harmless;
+use super::tokens::{AppTokens, Scope};
+use crate::shared::http::{context, exchange, read_reply, ApiError, ApiResult, Reply};
 use crate::shared::json::{cut, items, text};
 
 const API_VERSION: &str = "2022-11-28";
+/// A request gets a second more for each such part of its body.
+const BYTES_PER_SECOND: usize = 128 << 10;
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
+/// The least GitHub asks for after a rate limit, and longer than any lasts.
+const SHORT_WAIT: Duration = Duration::from_secs(60);
+const LONG_WAIT: Duration = Duration::from_secs(3700);
 /// Tokens are replaced this long before they expire.
 pub(super) const REFRESH_BEFORE: Duration = Duration::from_secs(300);
 
@@ -60,8 +68,9 @@ pub(super) struct Rest {
 }
 
 impl Rest {
-    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message`,
-    /// never the body. An empty `token` sends none.
+    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message` and
+    /// what it says about single fields, never the body. An empty `token` sends
+    /// none.
     pub async fn call(
         &self,
         method: Method,
@@ -70,27 +79,92 @@ impl Rest {
         what: &str,
         body: Option<&Value>,
     ) -> ApiResult<Value> {
-        let mut request = self
+        let mut request = self.request(method, path, token);
+        let mut timeout = self.timeout;
+        if let Some(body) = body {
+            let body = body.to_string();
+            timeout += Duration::from_secs((body.len() / BYTES_PER_SECOND) as u64);
+            request = request.header("Content-Type", "application/json").body(body);
+        }
+        let reply = exchange(&self.http, request, timeout).await;
+        let reply = reply.map_err(|e| context(&format!("GitHub {what} failed"), e))?;
+        if reply.is_success() {
+            return Ok(reply.json());
+        }
+        Err(refusal(&reply, what))
+    }
+
+    /// Where GitHub redirects a request to. Nothing is sent there.
+    pub async fn redirect(&self, path: &str, token: &str, what: &str) -> ApiResult<Url> {
+        let request = self.request(Method::GET, path, token).timeout(self.timeout);
+        let failed = |e| context(&format!("GitHub {what} failed"), e);
+        let response = self.http.send(request).await.map_err(failed)?;
+        if response.status().is_redirection() {
+            let location = response.headers().get("location").and_then(|location| location.to_str().ok());
+            let target = location.and_then(|location| response.url().join(location).ok());
+            return target
+                .ok_or_else(|| Error::Upstream(format!("GitHub {what} failed: a redirect to nowhere")).into());
+        }
+        let reply = read_reply(response).await.map_err(failed)?;
+        if reply.is_success() {
+            return Err(Error::Upstream(format!("GitHub {what} failed: no redirect in the answer")).into());
+        }
+        Err(refusal(&reply, what))
+    }
+
+    fn request(&self, method: Method, path: &str, token: &str) -> RequestBuilder {
+        let request = self
             .http
             .request(method, &format!("{}{path}", self.api_url))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "carrier")
             .header("X-GitHub-Api-Version", API_VERSION);
-        if !token.is_empty() {
-            request = request.bearer_auth(token);
+        if token.is_empty() {
+            request
+        } else {
+            request.bearer_auth(token)
         }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let reply = exchange(&self.http, request, self.timeout).await;
-        let reply = reply.map_err(|e| context(&format!("GitHub {what} failed"), e))?;
-        if reply.is_success() {
-            return Ok(reply.json());
-        }
-        let message = cut(&text(&reply.json()["message"]), 200);
-        let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
-        Err(ApiError::refused(reply.status, format!("GitHub {what} failed: HTTP {}{suffix}", reply.status)))
     }
+}
+
+/// What GitHub's error answer means.
+fn refusal(reply: &Reply, what: &str) -> ApiError {
+    let message = said(&reply.json());
+    let suffix = if message.is_empty() { String::new() } else { format!(": {message}") };
+    let why = format!("GitHub {what} failed: HTTP {}{suffix}", reply.status);
+    match limit(reply, &message) {
+        Some(wait) => ApiError::limited(wait, why),
+        None => ApiError::refused(reply.status, why),
+    }
+}
+
+/// "Validation Failed" alone helps nobody; `errors` says what is wrong.
+fn said(refusal: &Value) -> String {
+    let detail = |error: &Value| match text(&error["message"]) {
+        message if !message.is_empty() => message,
+        _ if error.is_string() => text(error),
+        _ => format!("{} {}", text(&error["field"]), text(&error["code"])).trim().to_owned(),
+    };
+    let details: Vec<String> = items(&refusal["errors"]).iter().map(detail).filter(|d| !d.is_empty()).collect();
+    let message = cut(&text(&refusal["message"]), 200);
+    if details.is_empty() {
+        message
+    } else {
+        format!("{message} ({})", cut(&details.join("; "), 300))
+    }
+}
+
+/// How long to wait when the answer is about too many requests. GitHub sends
+/// 403 as well for that, with a header or only the text to tell it from a
+/// missing permission.
+fn limit(reply: &Reply, message: &str) -> Option<Duration> {
+    if !matches!(reply.status, 403 | 429) {
+        return None;
+    }
+    let until_reset = |at: i64| Duration::from_secs(u64::try_from(at - Utc::now().timestamp()).unwrap_or_default());
+    let named = reply.retry_after.or(reply.exhausted_until.map(until_reset));
+    let is_told = reply.status == 429 || message.to_lowercase().contains("rate limit");
+    named.or(is_told.then_some(SHORT_WAIT)).map(|wait| wait.clamp(SHORT_WAIT, LONG_WAIT))
 }
 
 /// What carrier asks as the App itself.
@@ -116,25 +190,14 @@ impl AppApi<'_> {
     pub async fn installation(&self, id: u64) -> ApiResult<Value> {
         self.0.app_get(&format!("/app/installations/{id}"), "reading the installation").await
     }
-
-    /// Full names of the repositories an installation covers, sorted.
-    pub async fn repositories(&self, id: u64) -> ApiResult<Vec<String>> {
-        let token = self.0.token(id, &[], &Permissions::new()).await?;
-        let what = "listing the installation's repositories";
-        let mut names = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let path = paged("/installation/repositories", page);
-            let answer = self.0.rest().call(Method::GET, &path, &token, what, None).await?;
-            let batch = items(&answer["repositories"]);
-            names.extend(batch.iter().map(|r| text(&r["full_name"])).filter(|n| !n.is_empty()));
-            if batch.len() < PAGE {
-                break;
-            }
-        }
-        names.sort_unstable();
-        Ok(names)
-    }
 }
+
+/// Between the attempts to open a pull request.
+const PULL_WAITS: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(1); 3]
+} else {
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)]
+};
 
 /// A new pull request.
 #[derive(Debug, Clone, Default)]
@@ -156,26 +219,48 @@ pub struct NewPull {
 #[derive(Clone)]
 pub struct Installation {
     pub(super) tokens: Arc<AppTokens>,
-    pub(super) id: u64,
+    pub(super) scope: Scope,
 }
 
 impl Installation {
-    async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
-        let none = Permissions::new();
-        let token = self.tokens.token(self.id, &[], &none).await?;
+    pub(super) async fn token(&self) -> Result<String, Error> {
+        self.tokens.token(&self.scope).await
+    }
+
+    pub(super) async fn forget_token(&self) {
+        self.tokens.invalidate(&self.scope).await;
+    }
+
+    pub(super) async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
+        let token = self.token().await?;
         let first = self.tokens.rest().call(method.clone(), path, &token, what, body.as_ref()).await;
         match first {
             Err(error) if error.is(401) => {
-                self.tokens.invalidate(self.id, &[], &none).await;
-                let token = self.tokens.token(self.id, &[], &none).await?;
+                self.forget_token().await;
+                let token = self.token().await?;
                 self.tokens.rest().call(method, path, &token, what, body.as_ref()).await
             }
             other => other,
         }
     }
 
-    async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
+    pub(super) async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
         self.call(Method::GET, path, what, None).await
+    }
+
+    /// The repositories the installation covers.
+    pub async fn repositories(&self) -> ApiResult<Vec<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = paged("/installation/repositories", page);
+            let answer = self.get(&path, "listing the installation's repositories").await?;
+            let batch = items(&answer["repositories"]);
+            all.extend_from_slice(batch);
+            if batch.len() < PAGE {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// A pull request.
@@ -188,7 +273,8 @@ impl Installation {
         self.get(&format!("/repos/{}/commits/{}", repo.0, encoded(sha)), "reading the commit").await
     }
 
-    /// The latest check runs of a commit.
+    /// The latest check runs of a commit. A cancelled one that a newer run of
+    /// the same check replaced says nothing about the commit and is left out.
     pub async fn check_runs(&self, repo: &Repo, sha: &str) -> ApiResult<Vec<Value>> {
         let path = format!("/repos/{}/commits/{}/check-runs?filter=latest", repo.0, encoded(sha));
         let mut runs = Vec::new();
@@ -200,7 +286,7 @@ impl Installation {
                 break;
             }
         }
-        Ok(runs)
+        Ok(without_superseded(runs))
     }
 
     /// One page of a commit's combined status.
@@ -221,10 +307,11 @@ impl Installation {
         self.get(&format!("/repos/{}/issues/{number}", repo.0), "reading the issue").await
     }
 
-    /// Comment on an issue or pull request.
+    /// Comment on an issue or pull request. Whatever `body` says, it is no
+    /// approval.
     pub async fn comment(&self, repo: &Repo, number: u64, body: &str) -> ApiResult<Value> {
         let path = format!("/repos/{}/issues/{number}/comments", repo.0);
-        self.call(Method::POST, &path, "commenting", Some(json!({"body": body}))).await
+        self.call(Method::POST, &path, "commenting", Some(json!({"body": harmless(body)}))).await
     }
 
     /// Add labels; the issue's labels afterwards.
@@ -264,18 +351,54 @@ impl Installation {
         Ok(text(&self.get(&path, "reading the branch").await?["object"]["sha"]))
     }
 
+    /// The branches that begin with `prefix`, with the commits they point to.
+    pub async fn branches_like(&self, repo: &Repo, prefix: &str) -> ApiResult<Vec<(String, String)>> {
+        let prefix: Vec<_> = prefix.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/matching-refs/heads/{}", repo.0, prefix.join("/"));
+        let found = self.get(&path, "listing branches").await?;
+        let branch = |entry: &Value| {
+            Some((entry["ref"].as_str()?.strip_prefix("refs/heads/")?.to_owned(), text(&entry["object"]["sha"])))
+        };
+        Ok(items(&found).iter().filter_map(branch).collect())
+    }
+
+    /// Delete a branch.
+    pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> ApiResult<()> {
+        let branch: Vec<_> = branch.split('/').map(encoded).collect();
+        let path = format!("/repos/{}/git/refs/heads/{}", repo.0, branch.join("/"));
+        self.call(Method::DELETE, &path, "deleting the branch", None).await.map(drop)
+    }
+
     /// Create a branch at `sha`.
     pub async fn create_branch(&self, repo: &Repo, branch: &str, sha: &str) -> ApiResult<Value> {
         let body = json!({"ref": format!("refs/heads/{branch}"), "sha": sha});
         self.call(Method::POST, &format!("/repos/{}/git/refs", repo.0), "creating the branch", Some(body)).await
     }
 
-    /// Open a pull request.
+    /// Open a pull request. GitHub may not know a branch yet that was created
+    /// a moment ago, so a refusal is not believed at once.
     pub async fn create_pull(&self, repo: &Repo, pull: &NewPull) -> ApiResult<Value> {
         let body = json!({
             "title": pull.title, "head": pull.head, "base": pull.base, "body": pull.body, "draft": pull.draft,
         });
-        self.call(Method::POST, &format!("/repos/{}/pulls", repo.0), "creating the pull request", Some(body)).await
+        let path = format!("/repos/{}/pulls", repo.0);
+        let mut waits = PULL_WAITS.into_iter();
+        loop {
+            let opened = self.call(Method::POST, &path, "creating the pull request", Some(body.clone())).await;
+            match opened {
+                Err(error) if error.is(422) && !error.to_string().contains("already exists") => match waits.next() {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => return Err(error),
+                },
+                opened => return opened,
+            }
+        }
+    }
+
+    /// Change the fields of `change`, such as `state`.
+    pub(super) async fn edit_pull(&self, repo: &Repo, number: u64, change: Value) -> ApiResult<()> {
+        let path = format!("/repos/{}/pulls/{number}", repo.0);
+        self.call(Method::PATCH, &path, "editing the pull request", Some(change)).await.map(drop)
     }
 }
 
@@ -322,4 +445,50 @@ pub(super) async fn user_sees_installation(
         }
     }
     Ok(false)
+}
+
+/// GitHub lists the latest run per suite, and every workflow run has its own:
+/// after `cancel-in-progress` the cancelled checks stay next to the new ones.
+fn without_superseded(runs: Vec<Value>) -> Vec<Value> {
+    let key = |run: &Value| (text(&run["app"]["slug"]), text(&run["name"]));
+    let id = |run: &Value| run["id"].as_u64().unwrap_or_default();
+    let mut newest = std::collections::HashMap::new();
+    for run in &runs {
+        let latest = newest.entry(key(run)).or_insert(0);
+        *latest = id(run).max(*latest);
+    }
+    runs.into_iter().filter(|run| run["conclusion"] != "cancelled" || id(run) >= newest[&key(run)]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::clients;
+
+    /// GitHub sends 403 for a rate limit and for a missing permission.
+    #[tokio::test]
+    async fn a_rate_limit_is_no_missing_permission() {
+        let reset = (Utc::now().timestamp() + 600).to_string();
+        for (status, headers, message, waits) in [
+            (403, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", Some(500..=600)),
+            (403, vec![("retry-after", "120")], "", Some(120..=120)),
+            (403, vec![], "You have exceeded a secondary rate limit.", Some(60..=60)),
+            (429, vec![], "", Some(60..=60)),
+            (403, vec![("x-ratelimit-remaining", "7"), ("x-ratelimit-reset", reset.as_str())], "No.", None),
+            (404, vec![("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.as_str())], "", None),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let answer = wiremock::ResponseTemplate::new(status).set_body_json(json!({"message": message}));
+            let answer = headers.iter().fold(answer, |answer, (name, value)| answer.insert_header(*name, *value));
+            wiremock::Mock::given(wiremock::matchers::any()).respond_with(answer).mount(&server).await;
+            let rest = Rest { http: clients().trusted, api_url: server.uri(), timeout: Duration::from_secs(5) };
+            let error = rest.call(Method::GET, "/x", "", "asking", None).await.unwrap_err();
+            let Some(expected) = waits else {
+                assert!(error.is(status) && error.wait.is_none() && !error.error.is_transient(), "{error:?}");
+                continue;
+            };
+            assert!(error.wait.is_some_and(|wait| expected.contains(&wait.as_secs())), "{error:?}");
+            assert!(error.error.is_transient() && !error.is(403), "{error:?}");
+        }
+    }
 }

@@ -66,7 +66,7 @@ fn every_tool_is_published_with_the_permission_it_checks() {
     let published: BTreeSet<String> =
         catalogue().tools.iter().map(|t| format!("{} {:?}", t.name, t.permission)).collect();
     assert_eq!(have, published);
-    assert_eq!(catalogue().tools.len(), 93);
+    assert_eq!(catalogue().tools.len(), 96);
 }
 
 /// A handler that reads an argument clients are not told about, or ignores

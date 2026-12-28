@@ -18,6 +18,7 @@ use carrier_graph::Node;
 use crate::config::{read, DynamicConfig};
 use crate::crew::{Crew, Pace};
 use crate::job::JobAgent;
+use crate::ledger::{Ledger, TokenEntry};
 use crate::node::DynamicNode;
 
 /// The LLM that plans, where a step does not name its own.
@@ -33,6 +34,8 @@ pub struct Planner {
 #[derive(Clone)]
 pub struct DynamicDeps {
     pub runs: Arc<dyn RunStore>,
+    /// The tokens used, by pull request or run.
+    pub tokens: Arc<dyn Repository<TokenEntry>>,
     /// Unfiltered: who may use an agent is decided when a workflow is saved.
     pub agents: Arc<dyn Repository<AgentDefinition>>,
     pub runners: Arc<dyn Repository<Runner>>,
@@ -70,7 +73,8 @@ struct Surroundings {
 impl Dynamic {
     pub fn new(deps: DynamicDeps) -> Self {
         let (runs, workers) = (Arc::clone(&deps.runs), Arc::clone(&deps.workers));
-        let crew = Arc::new(Crew::new(runs, workers, deps.instance.clone(), deps.pace));
+        let crew =
+            Arc::new(Crew::new(runs, Ledger::new(Arc::clone(&deps.tokens)), workers, deps.instance.clone(), deps.pace));
         Self { deps, crew }
     }
 
@@ -88,6 +92,14 @@ impl Dynamic {
     /// The node of `step`, or everything that is wrong with it.
     fn node(&self, step: &Step, workflow: &WorkflowDefinition) -> Result<DynamicNode> {
         let config = DynamicConfig::of(step)?;
+        let is_other = |id: &&String| {
+            let other = workflow.steps.iter().find(|other| other.id == **id);
+            **id != step.id && other.is_some_and(|other| other.kind == "dynamic")
+        };
+        if let Some(id) = config.independent_of.iter().find(|id| !is_other(id)) {
+            let problem = format!("step '{}': independent_of: '{id}' is no other dynamic step", step.id);
+            return Err(carrier_core::Error::Invalid(problem));
+        }
         let around: Surroundings = read(step.config.clone())
             .map_err(|problem| carrier_core::Error::Invalid(format!("step '{}': {problem}", step.id)))?;
         let mapping = around.output_mapping.as_object().cloned().unwrap_or_default();

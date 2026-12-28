@@ -10,7 +10,8 @@ use crate::record::{
     AttemptReason, CreatedBy, Decision, DecisionKind, DynamicStatus, Job, JobStatus, Situation, SituationKind,
 };
 
-const UPDATABLE: [&str; 6] = ["prompt", "title", "agent_id", "depends_on", "owns", "datasources"];
+/// Fields of a job that `update_job` may change.
+pub(crate) const UPDATABLE: [&str; 6] = ["prompt", "title", "agent_id", "depends_on", "owns", "datasources"];
 
 /// What a person would be asked to approve; `None` for answers and messages.
 pub(crate) fn kind_of(decision: &MetaDecision, situations: &[Situation], jobs: &[Job]) -> Option<DecisionKind> {
@@ -37,7 +38,7 @@ impl Dag<'_> {
         if !problems.is_empty() {
             return problems;
         }
-        let mut trial = Dag::new(self.scope, self.record.clone());
+        let mut trial = Dag::new(self.scope, self.record.clone(), self.now);
         trial.live.clone_from(&self.live);
         if let Err(problem) = trial.perform(decision, CreatedBy::Meta) {
             return vec![problem];

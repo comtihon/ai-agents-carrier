@@ -77,7 +77,7 @@ fn judge(rule: &Rule, own_slug: &str, runs: Vec<Value>, statuses: &[Value]) -> G
 }
 
 /// Every status context; `None` when GitHub lists fewer than it counts.
-async fn all_statuses(client: &Installation, repo: &Repo, sha: &str) -> ApiResult<Option<Vec<Value>>> {
+pub(super) async fn all_statuses(client: &Installation, repo: &Repo, sha: &str) -> ApiResult<Option<Vec<Value>>> {
     let first = client.status(repo, sha, 1).await?;
     let total = first["total_count"].as_u64().unwrap_or_default() as usize;
     let mut statuses = items(&first["statuses"]).to_vec();

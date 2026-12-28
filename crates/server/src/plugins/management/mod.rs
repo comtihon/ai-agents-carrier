@@ -22,6 +22,7 @@ mod run_data;
 mod runners;
 mod runs;
 mod scripts;
+mod setups;
 mod sharing;
 mod sources;
 mod tool;
@@ -69,6 +70,7 @@ impl Default for Toolbox {
             bindings::tools(),
             compute::tools(),
             scripts::tools(),
+            setups::tools(),
             events::tools(),
             messages::tools(),
             people::tools(),

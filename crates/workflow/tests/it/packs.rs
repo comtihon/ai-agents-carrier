@@ -17,13 +17,14 @@ use carrier_workflow::scheduler::schedules_of;
 
 use crate::support::{registry, user, workflow, TestAccess, World};
 
-const SYSTEM_JOBS: [&str; 12] = [
+const SYSTEM_JOBS: [&str; 13] = [
     "agents.volumes",
     "agents.warm_pods",
     "approvals.settle",
     "definition_repos.sync",
     "gbrain.poll_events",
     "github.reconcile",
+    "github.release_claims",
     "github.wait_checks",
     "quota.queue",
     "runners.proxy_release",
@@ -50,7 +51,7 @@ impl MaintenanceJob for Job {
     }
 }
 
-fn jobs(names: &[&'static str]) -> MaintenanceJobs {
+pub fn jobs(names: &[&'static str]) -> MaintenanceJobs {
     let mut jobs = MaintenanceJobs::new();
     for name in names {
         jobs.register(Arc::new(Job(name, Mutex::default()))).unwrap();
@@ -136,7 +137,7 @@ fn setup_with(scopes: &[&str], workflows: impl FnOnce(Workflows) -> Workflows) -
         values: Arc::new(world.store.key_values()),
         access: Arc::new(TestAccess),
     };
-    let integration = Integration { scopes: brain.clone(), pack: Some(pack) };
+    let integration = Integration { scopes: brain.clone(), pack: Some(pack), offer: None };
     Setup { service: IntegrationWorkflows::new(deps, vec![integration]), world, brain }
 }
 
@@ -150,7 +151,7 @@ impl Setup {
     }
 }
 
-fn admin() -> Caller {
+pub fn admin() -> Caller {
     user("eve", &[Permission::Write, Permission::Admin, Permission::SuperAdmin])
 }
 
@@ -437,7 +438,7 @@ async fn the_system_integration_is_always_there() {
         access: Arc::new(TestAccess),
     };
     let pack = system_pack(&jobs(&["streams.sweep"]), &[]).unwrap();
-    let system = Integration { scopes: Arc::new(SystemIntegration), pack: Some(pack) };
+    let system = Integration { scopes: Arc::new(SystemIntegration), pack: Some(pack), offer: None };
     let service = IntegrationWorkflows::new(deps, vec![system]);
     assert_eq!(service.seed().await, ["system-data-streams"]);
     let stored = world.store.repository::<WorkflowDefinition>().get("system-data-streams").await.unwrap().unwrap();

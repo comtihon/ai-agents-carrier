@@ -131,6 +131,13 @@ fn short(presenter: &Presenter, agent: &AgentDefinition, granted: bool) -> carri
         "builtin": agent.builtin,
         "source": agent.source,
     }))?;
+    // As in the whole definition: only when there is something to say.
+    if !agent.roles.is_empty() {
+        entry.insert("roles".into(), json!(agent.roles));
+    }
+    if let Some(origin) = &agent.managed_by {
+        entry.insert("managed_by".into(), json!(origin));
+    }
     entry.extend(presenter.ownership(agent)?);
     if granted {
         entry.insert("granted_to_workflow".into(), "read".into());

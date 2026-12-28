@@ -364,8 +364,11 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     for job in own.into_iter().chain(run_jobs(&run_slot)).chain(extensions.jobs) {
         jobs.register(job)?;
     }
-    let system =
-        Integration { scopes: Arc::new(SystemIntegration), pack: Some(system_pack(&jobs, &intervals(&settings))?) };
+    let system = Integration {
+        scopes: Arc::new(SystemIntegration),
+        pack: Some(system_pack(&jobs, &intervals(&settings))?),
+        offer: None,
+    };
     let maintenance_jobs = jobs.list().map(|(name, _)| name).collect();
     registry.register(Arc::new(MaintenanceStep::new(Arc::new(jobs))))?;
     let registry = Arc::new(registry);

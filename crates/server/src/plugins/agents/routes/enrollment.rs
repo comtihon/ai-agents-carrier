@@ -64,7 +64,7 @@ async fn install(app: Arc<Services>, _: Request) -> Result<Admitted, ApiError> {
 
 /// The address an approver is shown and requests are counted by: the last one
 /// in the list is what our own ingress added, the others the client chose.
-fn client_ip(request: &Parts) -> Option<String> {
+pub(in crate::plugins) fn client_ip(request: &Parts) -> Option<String> {
     if let Some(forwarded) = header_text(&request.headers, "x-forwarded-for").filter(|list| !list.is_empty()) {
         return forwarded.rsplit(',').next().map(|ip| ip.trim().to_owned());
     }

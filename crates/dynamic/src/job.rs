@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use crate::dag::{output_fields, required_fields, Launch, Scope};
+use crate::ledger::Account;
 use crate::outcome::{JobOutcome, Spent};
 use crate::text::clip;
 
@@ -25,6 +26,8 @@ const ANSWERS: &str = "clarification_context";
 #[derive(Debug, Clone)]
 pub struct JobTask {
     pub parent_run_id: String,
+    /// Whom its tokens are counted for.
+    pub account: Account,
     pub run_id: String,
     pub job_id: String,
     pub attempt: u32,
@@ -76,11 +79,12 @@ impl JobTask {
             "type": "langgraph-agent",
             "agent_id": job.agent_id,
             "input_mapping": same(&mut payload.keys().map(String::as_str).filter(|key| *key != ANSWERS)),
-            "output_mapping": same(&mut output_fields(job.category).iter().copied()),
+            "output_mapping": same(&mut output_fields(job)),
             "success_criteria": { "required": required_fields(job.category) },
         });
         if !config.github_repositories.is_empty() {
             step["github_repositories"] = json!(config.github_repositories);
+            step["github_fallback_app"] = json!(config.github_fallback_app);
         }
         if let Some(agent) = config.agent(&job.agent_id) {
             step["runtime"] = json!(agent.runtime);
@@ -94,6 +98,7 @@ impl JobTask {
         let step = serde_json::from_value(step).map_err(|e| Error::Internal(format!("job '{}': {e}", job.id)))?;
         Ok(Self {
             parent_run_id: scope.run_id.clone(),
+            account: scope.account.clone(),
             run_id: child_run_id.clone(),
             job_id: job.id.clone(),
             attempt: *attempt,

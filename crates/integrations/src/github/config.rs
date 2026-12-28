@@ -37,6 +37,21 @@ pub struct GitHubDeployment {
     pub installation_id: String,
     /// `GITHUB_TIMEOUT_SECONDS`; zero = 15 s.
     pub timeout: Duration,
+    /// `GITHUB_EXTRA_APPS`.
+    pub extra_apps: Vec<ExtraApp>,
+}
+
+/// An App besides the main one. Empty strings are unset.
+#[derive(Clone, Default)]
+pub struct ExtraApp {
+    /// What steps call it.
+    pub name: String,
+    /// `GITHUB_EXTRA_APP_<NAME>_ID`.
+    pub app_id: String,
+    /// `GITHUB_EXTRA_APP_<NAME>_KMS_KEY_VERSION`.
+    pub kms_key_version: String,
+    /// `GITHUB_EXTRA_APP_<NAME>_PRIVATE_KEY`, PEM.
+    pub private_key: String,
 }
 
 impl GitHubDeployment {

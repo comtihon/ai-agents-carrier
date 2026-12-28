@@ -44,6 +44,8 @@ pub(super) fn all(api: &Arc<AgentApi>, prefix: &str) -> Routes {
     versioned.merge(proxies::routes(api)).provide(Arc::clone(api))
 }
 
+pub(in crate::plugins) use enrollment::client_ip;
+
 /// `handler` for a route that authenticates its requests itself.
 fn open<F, R>(api: &Arc<AgentApi>, handler: F) -> impl Fn(Arc<Services>, Request) -> R + Clone + Send + Sync + 'static
 where
@@ -70,12 +72,12 @@ fn url_of(request: &axum::http::request::Parts) -> String {
     public_url(header, "http", request.uri.path())
 }
 
-fn authorization(request: &axum::http::request::Parts) -> Option<&str> {
+pub(in crate::plugins) fn authorization(request: &axum::http::request::Parts) -> Option<&str> {
     header_text(&request.headers, header::AUTHORIZATION.as_str())
 }
 
 /// A body that must be a JSON document, whatever its content type says.
-async fn json_body(request: Request) -> Result<Value, ApiError> {
+pub(in crate::plugins) async fn json_body(request: Request) -> Result<Value, ApiError> {
     let bytes = crate::http::read_body(request).await?;
     serde_json::from_slice(&bytes).map_err(|_| Error::BadRequest("JSON body required".into()).into())
 }

@@ -4,9 +4,10 @@ use carrier_core::{Error, Object, Result, Value};
 use carrier_expr::{python_str, render, render_value};
 use serde::{Deserialize, Deserializer};
 
+use crate::images::ImageRef;
 use crate::outcome::{Criteria, OutputPolicy};
 use crate::runtimes::Volume;
-use crate::setup::access::{parse_access, AccessMap};
+use crate::setup::access::{check_fallback_app, parse_access, AccessMap};
 use crate::setup::{Compression, EnvVar};
 use crate::usage::AgentUse;
 
@@ -25,12 +26,18 @@ pub struct AgentConfig {
     pub output_mapping: Vec<(String, String)>,
     /// The agent's whole task instead of the run's request.
     pub user_template: Option<String>,
+    /// Pictures shown to the agent with its task: a placeholder that names
+    /// [`crate::images::ImageRef`]s in the state.
+    pub images: Option<String>,
     pub success_criteria: Option<Value>,
     pub fail_criteria: Option<String>,
     #[serde(deserialize_with = "or_default")]
     pub env_vars: Vec<EnvVar>,
     #[serde(deserialize_with = "or_default")]
     pub github_repositories: Vec<String>,
+    /// GitHub App that commits merges which bring workflow files along.
+    #[serde(deserialize_with = "text")]
+    pub github_fallback_app: Option<String>,
     pub mcp_access: Option<Value>,
     #[serde(deserialize_with = "keyword")]
     pub compression_level: Option<Compression>,
@@ -93,6 +100,8 @@ impl AgentConfig {
             spec.validate().map_err(|e| invalid(format!("on_start_publish: {e}")))?;
         }
         config.access().map_err(|e| invalid(e.to_string()))?;
+        check_fallback_app(config.github_fallback_app.as_deref(), &config.github_repositories)
+            .map_err(|e| invalid(e.to_string()))?;
         config.policy(&step.id, None).map_err(|e| invalid(e.to_string()))?;
         Ok(config)
     }
@@ -128,6 +137,19 @@ impl AgentConfig {
             }
         }
         usage
+    }
+
+    /// What `images` names in the state.
+    pub(super) fn image_refs(&self, state: &Object) -> Result<Vec<ImageRef>> {
+        let Some(named) = self.images.as_deref().filter(|text| !text.trim().is_empty()) else { return Ok(Vec::new()) };
+        let value = match placeholder(named, state) {
+            Some(Value::String(_)) | None => Value::Null,
+            Some(Value::Object(one)) => Value::Array(vec![one.into()]),
+            Some(other) => other,
+        };
+        serde_json::from_value::<Option<Vec<ImageRef>>>(value)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| Error::Invalid(format!("images: {named} is no list of pictures: {e}")))
     }
 
     /// The step's own `brain_write_prefixes`; `None` = the workflow's apply.
@@ -190,6 +212,11 @@ mod tests {
             (json!({"agent_id": "a", "runtime": {"kind": "moon"}}), "moon"),
             (json!({"agent_id": "a", "mcp_access": ["jira"]}), "mcp_access must be a mapping"),
             (json!({"agent_id": "a", "mcp_access": {"jira": {"tools": "x"}}}), "mcp_access.jira"),
+            (json!({"agent_id": "a", "github_fallback_app": "workflows"}), "needs github_repositories"),
+            (
+                json!({"agent_id": "a", "github_fallback_app": "{app}", "github_repositories": ["o/r"]}),
+                "github_fallback_app: '{app}'",
+            ),
             (json!({"agent_id": "a", "success_criteria": {"must": 1}}), "success_criteria"),
             (json!({"agent_id": "a", "on_start_publish": {"topic": ""}}), "on_start_publish: 'topic' is required"),
         ] {
@@ -210,6 +237,19 @@ mod tests {
         assert_eq!(config.usage.image_override.as_deref(), Some("img"));
         assert_eq!((config.health_timeout, config.compression_level, config.volume()), (Some(90), None, None));
         assert!(config.chat.attached() && !config.ignore_errors);
+    }
+
+    #[test]
+    fn pictures_come_from_the_state() {
+        let step = config(json!({ "agent_id": "a", "images": "{input.images}" })).unwrap();
+        let picture = json!({ "file": "f1", "mime": "image/png" });
+        for (images, count) in [(json!([picture, picture]), 2), (picture, 1), (json!(null), 0), (json!([]), 0)] {
+            let state = json!({ "input": { "images": images } });
+            assert_eq!(step.image_refs(state.as_object().unwrap()).unwrap().len(), count);
+        }
+        assert_eq!(step.image_refs(&Object::new()).unwrap(), []);
+        let state = json!({ "input": { "images": ["data"] } });
+        assert!(step.image_refs(state.as_object().unwrap()).is_err());
     }
 
     #[test]

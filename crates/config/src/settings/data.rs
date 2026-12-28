@@ -106,6 +106,9 @@ settings! {
         secret_kms_key: Option<String> = optional("DATASOURCE_SECRET_KMS_KEY"),
         /// For secrets typed into the UI of any integration.
         integration_kms_key: Option<String> = optional("INTEGRATION_SECRET_KMS_KEY"),
+        /// Encrypts them where no KMS key is set; see
+        /// [`carrier_net::local_key`].
+        integration_local_key: Option<Secret> = secret("INTEGRATION_SECRET_LOCAL_KEY"),
     }
 }
 

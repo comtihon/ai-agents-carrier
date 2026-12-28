@@ -214,6 +214,7 @@ impl Owned for WorkflowDefinition {
     fn stamp(&mut self, stored: Option<&Self>, now: DateTime<Utc>) {
         self.created_at = stored.map_or(now, |s| s.created_at);
         self.updated_at = now;
+        self.awaits_setup = false;
     }
 
     fn integration(&self) -> Option<&str> {
@@ -268,6 +269,7 @@ impl Owned for AgentDefinition {
     }
 
     fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        self.managed_by = stored.and_then(|s| s.managed_by.clone());
         if !written_back {
             self.source = stored.and_then(|s| s.source.clone());
         }

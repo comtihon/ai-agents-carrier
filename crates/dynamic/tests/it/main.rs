@@ -2,11 +2,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod agents;
+mod budget;
 mod database;
 mod people;
 mod planning;
 mod quota;
 mod restarts;
 mod review;
+mod roles;
 mod support;
 mod wire;

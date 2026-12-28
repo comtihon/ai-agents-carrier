@@ -9,7 +9,9 @@ mod job;
 
 use std::collections::BTreeMap;
 
+use carrier_agents::tokens::Tokens;
 use carrier_core::ports::Usage;
+use carrier_core::Value;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -83,6 +85,9 @@ pub struct DynamicRecord {
     pub step_id: String,
     pub status: DynamicStatus,
     pub jobs: Vec<Job>,
+    /// Which agent took each place of the pool that asks for a role.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cast: BTreeMap<String, String>,
     pub decisions: Vec<Decision>,
     pub events: Vec<DagEvent>,
     /// Not decided yet.
@@ -106,6 +111,17 @@ pub struct DynamicRecord {
     pub job_head_sha: BTreeMap<String, String>,
     /// Validator → the commit it last turned down.
     pub validator_last_sha: BTreeMap<String, String>,
+    /// Why no change of the jobs can solve the problem.
+    pub blocked_by_repository: Option<String>,
+    /// Edits in files the jobs may not push, for somebody else to decide about.
+    pub proposed_change: Option<Value>,
+    /// The step ended because of `limits.token_budget`.
+    pub budget_exceeded: bool,
+    /// Decisions in a row the meta-agent gave no usable answer for.
+    pub meta_failures: u32,
+    /// It is not asked again before.
+    #[serde(deserialize_with = "job::moment")]
+    pub meta_retry_at: Option<DateTime<Utc>>,
     // Of older records.
     pub delegations: u32,
     pub expanded: bool,
@@ -143,10 +159,23 @@ impl DynamicRecord {
         keep_last(&mut self.events, MAX_EVENTS);
     }
 
+    /// Whether the meta-agent is given time before it is asked again.
+    pub(crate) fn meta_rests(&self, now: DateTime<Utc>) -> bool {
+        self.meta_retry_at.is_some_and(|at| at > now)
+    }
+
+    pub(crate) fn meta_answered(&mut self) {
+        (self.meta_failures, self.meta_retry_at) = (0, None);
+    }
+
     pub(crate) fn spend(&mut self, usage: &Usage) {
-        let total = usage.input_tokens + usage.output_tokens;
-        let tokens =
-            [("input_tokens", usage.input_tokens), ("output_tokens", usage.output_tokens), ("total_tokens", total)];
+        let tokens = Tokens::of_call(usage);
+        let tokens = [
+            ("input_tokens", tokens.input - tokens.cached_input),
+            ("cache_read_tokens", tokens.cached_input),
+            ("output_tokens", tokens.output),
+            ("total_tokens", tokens.total()),
+        ];
         for (kind, tokens) in tokens.into_iter().filter(|(_, tokens)| *tokens > 0) {
             *self.usage.entry(kind.to_owned()).or_default() += tokens;
         }

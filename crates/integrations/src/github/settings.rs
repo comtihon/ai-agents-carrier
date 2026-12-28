@@ -1,27 +1,25 @@
 //! The GitHub integration: settings, secrets, tokens and the connection test.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use carrier_core::ports::{KeyValueStore, Repository};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::gcp::GcpClient;
-use carrier_net::jws::{self, RsaSigner};
+use carrier_net::jws;
 use serde::Serialize;
 
-use super::api::{AppApi, Installation, Rest};
+use super::api::Installation;
+use super::app::AppSettings;
+pub use super::app::GitHubStatus;
+use super::apps::Apps;
+use super::followups::Followups;
 use super::installations::GitHubInstallation;
 use super::policy::GitHubPolicy;
-use super::tokens::{AppKey, AppTokens, Permissions};
+use super::tokens::{AppTokens, Permissions, Scope};
 use super::NAMESPACE;
-use crate::shared::cache::Cached;
 use crate::shared::claims::Claims;
-use crate::shared::http::{ApiError, Status};
-use crate::shared::json::first_text;
-use crate::shared::secrets::{SecretInput, Vault};
-use crate::shared::settings::{
-    Clients, IntegrationDoc, Overrides, SecretEdit, SettingsView, Source, CONFIG_TTL, STATUS_TTL,
-};
+use crate::shared::secrets::Vault;
+use crate::shared::settings::{Clients, IntegrationDoc, Overrides, SettingsView};
 use crate::shared::signature;
 
 pub(super) use super::config::{github_url, GitHubConfig, DEFAULT_API_URL, DEFAULT_WEB_URL, SECRETS};
@@ -59,77 +57,32 @@ pub struct GitHubView {
     pub can_create_app: bool,
 }
 
-/// Result of the connection test.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GitHubStatus {
-    /// Whether carrier can act as the App.
-    #[serde(flatten)]
-    pub status: Status,
-    /// The slug GitHub reports, when it answered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_slug: Option<String>,
-}
-
-impl From<Status> for GitHubStatus {
-    fn from(status: Status) -> Self {
-        Self { status, app_slug: None }
-    }
-}
-
-type KeyedTokens = Option<(GitHubConfig, Arc<AppTokens>)>;
-
 /// The GitHub App integration.
 pub struct GitHub {
-    pub(super) deployment: GitHubDeployment,
+    /// The App that receives events and that agents act as.
+    pub(super) main: AppSettings,
+    /// The others.
+    pub(super) apps: Apps,
     pub(super) deps: GitHubDeps,
-    pub(super) overrides: Overrides,
     policy: Overrides,
     pub(super) claims: Claims,
-    config: Cached<Option<Arc<GitHubConfig>>>,
-    status: Cached<GitHubStatus>,
-    tokens: Mutex<KeyedTokens>,
 }
 
 impl GitHub {
     /// An integration; nothing is contacted yet.
     pub fn new(deployment: GitHubDeployment, deps: GitHubDeps) -> Self {
         Self {
-            overrides: Overrides::new("github", deps.settings.clone(), deps.vault.clone()),
+            apps: Apps::new(&deployment),
             policy: Overrides::new("github_policy", deps.settings.clone(), deps.vault.clone()),
             claims: Claims::new(Arc::clone(&deps.claims), NAMESPACE),
-            config: Cached::new(CONFIG_TTL),
-            status: Cached::new(STATUS_TTL),
-            tokens: Mutex::default(),
-            deployment,
+            main: AppSettings::new("github".into(), true, deployment, &deps),
             deps,
         }
     }
 
-    pub(super) async fn invalidate(&self) {
-        self.config.clear().await;
-        self.status.clear().await;
-    }
-
-    /// The settings in effect; `None` when GitHub is not set up. A stored
-    /// override that cannot be used is an error, never the deployment's App.
+    /// The settings of the main App in effect; `None` when it is not set up.
     pub(super) async fn config(&self) -> Result<Option<Arc<GitHubConfig>>> {
-        self.config.get(|| self.resolve()).await
-    }
-
-    async fn resolve(&self) -> Result<Option<Arc<GitHubConfig>>> {
-        if let Some(doc) = self.overrides.load().await?.filter(|d| !d.text("app_id").is_empty()) {
-            let plain = PlainSettings::of(&doc).with_urls()?;
-            let mut secrets = [const { String::new() }; 3];
-            for (secret, field) in secrets.iter_mut().zip(SECRETS) {
-                *secret = self.overrides.codec().reveal(field, &doc.secret(field), &plain.api_url).await?;
-            }
-            return Ok(Some(Arc::new(GitHubConfig::new(Source::Ui, plain, secrets))));
-        }
-        if !self.deployment.configured() {
-            return Ok(None);
-        }
-        let secrets = SECRETS.map(|f| self.deployment.secret(f).to_owned());
-        Ok(Some(Arc::new(GitHubConfig::new(Source::Env, self.deployment.plain().with_urls()?, secrets))))
+        self.main.config().await
     }
 
     pub(super) async fn require(&self) -> Result<Arc<GitHubConfig>> {
@@ -137,30 +90,8 @@ impl GitHub {
         config.ok_or_else(|| Error::Conflict("GitHub is not configured on this carrier".into()))
     }
 
-    pub(super) fn rest(&self, source: Source, api_url: &str) -> Rest {
-        let timeout = if self.deployment.timeout.is_zero() { Duration::from_secs(15) } else { self.deployment.timeout };
-        Rest { http: self.deps.clients.of(source).clone(), api_url: api_url.to_owned(), timeout }
-    }
-
-    /// One token source per App key, so tokens stay cached across calls.
-    pub(super) fn tokens(&self, config: &GitHubConfig) -> Result<Arc<AppTokens>> {
-        let mut slot = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, tokens)) = slot.as_ref().filter(|(known, _)| known == config) {
-            return Ok(Arc::clone(tokens));
-        }
-        let key = if !config.kms_key_version.is_empty() {
-            let gcp = self.deps.gcp.clone().ok_or_else(|| {
-                Error::Unavailable("the GitHub App key is in Cloud KMS, which this carrier cannot reach".into())
-            })?;
-            AppKey::Kms { version: config.kms_key_version.clone(), gcp }
-        } else if !config.private_key.is_empty() {
-            AppKey::Pem(RsaSigner::from_pem(&config.private_key)?)
-        } else {
-            return Err(Error::Conflict("the GitHub App needs a KMS key version or a private key".into()));
-        };
-        let tokens = Arc::new(AppTokens::new(config.app_id.clone(), key, self.rest(config.source, &config.api_url)));
-        *slot = Some((config.clone(), Arc::clone(&tokens)));
-        Ok(tokens)
+    fn tokens(&self, config: &GitHubConfig) -> Result<Arc<AppTokens>> {
+        self.main.tokens(config)
     }
 
     /// Actions in a connected installation that is not suspended.
@@ -170,8 +101,17 @@ impl GitHub {
         match self.installation(installation).await? {
             None => refuse("not connected to carrier"),
             Some(i) if i.details.suspended => refuse("suspended"),
-            Some(_) => Ok(Installation { tokens: self.tokens(&config)?, id: installation }),
+            Some(_) => Ok(Installation { tokens: self.tokens(&config)?, scope: Scope::everything(installation) }),
         }
+    }
+
+    /// Actions with a token that is limited as an agent's is
+    /// ([`Self::installation_token`]).
+    pub(super) async fn narrowed(&self, repositories: &[String], permissions: &Permissions) -> Result<Installation> {
+        let config = self.require().await?;
+        let installation = self.select_installation(&config, repositories).await?;
+        let scope = Scope::of_agent(installation, repositories, permissions);
+        Ok(Installation { tokens: self.tokens(&config)?, scope })
     }
 
     /// Actions in the installation an event names, else in the one that serves
@@ -199,18 +139,15 @@ impl GitHub {
     }
 
     /// A token for an agent or a tool server, narrowed to `repositories`
-    /// (`owner/name`) and `permissions` when given.
+    /// (`owner/name`) and `permissions` when given. Workflow files are only
+    /// within reach when `permissions` names them.
     pub async fn installation_token(&self, repositories: &[String], permissions: &Permissions) -> Result<String> {
-        let config = self.require().await?;
-        let installation = self.select_installation(&config, repositories).await?;
-        self.tokens(&config)?.token(installation, repositories, permissions).await
+        self.narrowed(repositories, permissions).await?.token().await
     }
 
     /// Forget a token GitHub refused; the next one is minted anew.
     pub async fn invalidate_token(&self, repositories: &[String], permissions: &Permissions) -> Result<()> {
-        let config = self.require().await?;
-        let installation = self.select_installation(&config, repositories).await?;
-        self.tokens(&config)?.invalidate(installation, repositories, permissions).await;
+        self.narrowed(repositories, permissions).await?.forget_token().await;
         Ok(())
     }
 
@@ -236,54 +173,45 @@ impl GitHub {
 
     /// Whether carrier can act as the App. Kept for a short while.
     pub async fn status(&self) -> GitHubStatus {
-        let probed = self.status.get(|| async { Ok::<_, Error>(self.probe().await) }).await;
-        probed.unwrap_or_else(|e| Status::unavailable(e).into())
+        self.main.probe().await.status
+    }
+
+    /// What GitHub calls the App, which is how its reviews are signed. The
+    /// configured name may be missing or wrong, so it counts only while GitHub
+    /// does not say.
+    pub(super) async fn app_slug(&self) -> Result<String> {
+        let configured = self.require().await?.app_slug.clone();
+        let slug = self.status().await.app_slug.unwrap_or(configured);
+        if slug.is_empty() {
+            return Err(Error::Unavailable("GitHub does not say what carrier's App is called; try again".into()));
+        }
+        Ok(slug)
+    }
+
+    /// The login of what carrier's App writes.
+    pub(super) async fn own_bot(&self) -> Result<String> {
+        Ok(format!("{}[bot]", self.app_slug().await?))
+    }
+
+    pub(super) fn base_notes(&self) -> super::base::Notes {
+        super::base::Notes::new(Arc::clone(&self.deps.claims))
+    }
+
+    pub(super) fn followups(&self) -> Followups {
+        Followups::new(Arc::clone(&self.deps.claims))
     }
 
     /// [`Self::status`] asked anew.
     pub async fn test_connection(&self) -> GitHubStatus {
-        self.status.clear().await;
-        self.status().await
-    }
-
-    async fn probe(&self) -> GitHubStatus {
-        let config = match self.config().await {
-            Ok(Some(config)) => config,
-            Ok(None) => return Status::not_configured().into(),
-            Err(error) => return Status::unavailable(error).into(),
-        };
-        let tokens = match self.tokens(&config) {
-            Ok(tokens) => tokens,
-            Err(error) => return Status::unavailable(error).into(),
-        };
-        let api = AppApi(&tokens);
-        let answers = async { Ok::<_, ApiError>((api.app().await?, api.installations().await?)) };
-        match answers.await {
-            Err(error) if error.is(401) => {
-                Status::unavailable("GitHub rejected the App JWT (App ID or key wrong?)").into()
-            }
-            Err(error) => Status::unavailable(error).into(),
-            Ok((app, installations)) => {
-                let name = first_text([&app["slug"], &app["name"], &json!(config.app_id)]);
-                let mut detail = format!("App '{name}'; {} installation(s) on GitHub", installations.len());
-                if config.webhook_secret.is_empty() {
-                    detail += "; no webhook secret: GitHub events are refused";
-                }
-                GitHubStatus { status: Status::ok(Some(detail)), app_slug: app["slug"].as_str().map(str::to_owned) }
-            }
-        }
+        self.main.probe_again().await.status
     }
 
     /// The settings page.
     pub async fn describe(&self, webhook_url: &str, setup_url: &str) -> Result<SettingsView<GitHubView>> {
-        let doc = self.overrides.load().await?;
-        let deployed = self.deployment.deployed();
+        let doc = self.main.overrides.load().await?;
+        let deployed = self.main.deployment.deployed();
         let GitHubStatus { status, app_slug } = self.status().await;
-        let mut plain = match (&doc, &deployed) {
-            (Some(doc), _) => PlainSettings::of(doc),
-            (None, Some(_)) => self.deployment.plain(),
-            (None, None) => PlainSettings::default(),
-        };
+        let mut plain = self.main.plain(doc.as_ref());
         let or_default = |url: &mut String, default: &str| {
             if url.is_empty() {
                 default.clone_into(url);
@@ -300,96 +228,131 @@ impl GitHub {
         plain.app_slug = app_slug.unwrap_or(plain.app_slug);
         let fields = GitHubView {
             can_install,
-            can_create_app: self.overrides.editable() && self.overrides.codec().can_encrypt(),
+            can_create_app: self.main.can_store_keys(),
             webhook_url: webhook_url.to_owned(),
             setup_url: setup_url.to_owned(),
             plain,
         };
-        Ok(self.overrides.view(doc.as_ref(), deployed.as_deref(), &SECRETS, fields, status))
+        Ok(self.main.overrides.view(doc.as_ref(), deployed.as_deref(), &SECRETS, fields, status))
     }
 
-    /// Store or change the override. A first override of deployment settings
-    /// starts from their plain values.
+    /// Store or change the override of the App.
     pub async fn save(&self, update: &GitHubSettingsRequest, actor: Option<&str>) -> Result<()> {
-        self.overrides.require_store()?;
-        let current = self.overrides.load().await?;
-        let deployed = self.deployment.deployed();
-        let base = match (&current, &deployed) {
-            (Some(doc), _) => PlainSettings::of(doc),
-            (None, Some(_)) => self.deployment.plain(),
-            (None, None) => PlainSettings::default(),
-        };
-        let pick = |new: &Option<String>, old: &str| new.as_deref().unwrap_or(old).trim().to_owned();
-        let plain = PlainSettings {
-            app_id: pick(&update.app_id, &base.app_id),
-            app_slug: pick(&update.app_slug, &base.app_slug),
-            client_id: pick(&update.client_id, &base.client_id),
-            api_url: pick(&update.api_url, &base.api_url),
-            web_url: pick(&update.web_url, &base.web_url),
-            kms_key_version: pick(&update.kms_key_version, &base.kms_key_version),
-        };
-        let plain = plain.with_urls()?;
-        plain.check()?;
-        if let Some(key) = update.private_key.as_ref().map(SecretInput::text).filter(|k| !k.is_empty()) {
-            // Refuse a malformed key now, not when it is first used.
-            RsaSigner::from_pem(key)?;
-        }
-        let Value::Object(mut fields) = json!(plain) else { return Err(Error::internal("settings are not an object")) };
-        let inputs = [&update.private_key, &update.webhook_secret, &update.client_secret];
-        let deployed = |field| deployed.as_ref().is_some_and(|d| d.contains(&field));
-        let edits: Vec<_> = SECRETS
-            .into_iter()
-            .zip(inputs)
-            .map(|(field, input)| SecretEdit { field, input: input.as_ref(), deployed: deployed(field) })
-            .collect();
-        let old_url = if base.api_url.is_empty() { DEFAULT_API_URL } else { &base.api_url };
-        self.overrides.merge_secrets(&mut fields, &edits, current.as_ref(), (old_url, &plain.api_url)).await?;
-        if plain.kms_key_version.is_empty() && !fields.contains_key("private_key") {
-            return Err(Error::Invalid("give the App's KMS key version or its private key".into()));
-        }
-        self.overrides.save(fields, actor).await?;
-        self.invalidate().await;
-        Ok(())
+        self.main.save(update, actor).await
     }
 
     /// Remove the override: the deployment's App, if any, is used again.
     pub async fn delete(&self) -> Result<()> {
-        self.overrides.delete().await?;
-        self.invalidate().await;
-        Ok(())
+        self.main.delete().await
     }
 
     /// The routing policy. A stored one that is invalid routes nothing.
     pub async fn policy(&self) -> Result<GitHubPolicy> {
-        let Some(doc) = self.policy.load().await? else { return Ok(GitHubPolicy::default()) };
-        Ok(GitHubPolicy::parse(doc.fields.into()).unwrap_or_else(|error| {
-            tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
-            GitHubPolicy::default()
-        }))
+        let mut policy = in_effect(self.policy.load().await?.as_ref());
+        if !policy.rules.is_empty() {
+            // Not known: then no pull request is taken for carrier's own.
+            let bot = self.own_bot().await.unwrap_or_default();
+            policy.rules.iter_mut().for_each(|rule| rule.own_bot.clone_from(&bot));
+        }
+        Ok(policy)
+    }
+
+    /// The stored policy for adding to it.
+    pub(super) async fn policy_to_change(&self) -> Result<GitHubPolicy> {
+        to_change(self.policy.load().await?.as_ref())
+    }
+
+    /// Change the stored policy, whoever else changes it at the same time.
+    /// `change` may be asked more than once; what it returns comes from the
+    /// call whose policy was stored.
+    pub(super) async fn change_policy<T: Send>(
+        &self,
+        actor: Option<&str>,
+        change: impl Fn(GitHubPolicy) -> Result<(GitHubPolicy, T)> + Send + Sync,
+    ) -> Result<T> {
+        let result = Mutex::new(None);
+        let apply = |doc: Option<&IntegrationDoc>| {
+            let before = to_change(doc)?;
+            let (after, answer) = change(before.clone())?;
+            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            if after == before {
+                Ok(None)
+            } else {
+                fields_of(&after).map(Some)
+            }
+        };
+        self.policy.change(actor, apply).await?;
+        let answer = result.into_inner().unwrap_or_else(PoisonError::into_inner);
+        answer.ok_or_else(|| Error::internal("the policy was not changed"))
     }
 
     /// The policy page.
     pub async fn describe_policy(&self) -> Result<PolicyView> {
         let doc = self.policy.load().await?;
         Ok(PolicyView {
-            policy: self.policy().await?,
+            policy: in_effect(doc.as_ref()),
             known_events: super::events::EventKind::ALL.iter().map(|k| k.as_str()).collect(),
             editable: self.policy.editable(),
+            revision: revision_of(doc.as_ref()),
             updated_by: doc.as_ref().and_then(|d| d.updated_by.clone()),
             updated_at: doc.and_then(|d| d.updated_at).map(|t| t.to_rfc3339()),
         })
     }
 
-    /// Validate and store a policy. Unknown top-level keys are ignored.
+    /// Validate and store a policy. Unknown top-level keys are ignored. With
+    /// the `revision` it was made from, a policy that somebody changed since is
+    /// not replaced.
     pub async fn save_policy(&self, body: &Object, actor: Option<&str>) -> Result<()> {
         self.policy.require_store()?;
-        let known = ["rules", "auto_merge", "dependabot_groups"];
+        let from = match body.get("revision") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(revision)) => Some(revision),
+            Some(_) => return Err(Error::Invalid("revision is not a text".into())),
+        };
+        let known = ["rules", "auto_merge", "dependabot_groups", "research_in_public_repos"];
         let body: Object =
             body.iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let policy = GitHubPolicy::parse(body.into())?;
-        let Value::Object(fields) = json!(policy) else { return Err(Error::internal("policy is not an object")) };
-        self.policy.save(fields, actor).await
+        let fields = fields_of(&GitHubPolicy::parse(body.into())?)?;
+        let replace = |stored: Option<&IntegrationDoc>| {
+            if from.is_some_and(|from| *from != revision_of(stored)) {
+                let why = "somebody changed the GitHub policy in the meantime: load it again and repeat your change";
+                return Err(Error::Conflict(why.into()));
+            }
+            Ok(Some(fields.clone()))
+        };
+        self.policy.change(actor, replace).await
     }
+}
+
+fn in_effect(doc: Option<&IntegrationDoc>) -> GitHubPolicy {
+    let Some(doc) = doc else { return GitHubPolicy::default() };
+    GitHubPolicy::parse(doc.fields.clone().into()).unwrap_or_else(|error| {
+        tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
+        GitHubPolicy::default()
+    })
+}
+
+/// One that is invalid is not replaced unasked, because the rules in it would
+/// be lost.
+fn to_change(doc: Option<&IntegrationDoc>) -> Result<GitHubPolicy> {
+    let Some(doc) = doc else { return Ok(GitHubPolicy::default()) };
+    GitHubPolicy::parse(doc.fields.clone().into())
+        .map_err(|error| Error::Conflict(format!("the stored GitHub policy is invalid, repair it first: {error}")))
+}
+
+fn fields_of(policy: &GitHubPolicy) -> Result<Object> {
+    match json!(policy) {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(Error::internal("policy is not an object")),
+    }
+}
+
+/// Names what is stored, whoever wrote it: a counter would not notice a writer
+/// that does not count.
+fn revision_of(doc: Option<&IntegrationDoc>) -> String {
+    let Some(doc) = doc else { return "none".into() };
+    let digest = jws::hmac_sha256(b"carrier-github-policy", json!([doc.fields, doc.updated_at]).to_string().as_bytes());
+    digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The policy page.
@@ -402,6 +365,9 @@ pub struct PolicyView {
     pub known_events: Vec<&'static str>,
     /// Whether it can be saved.
     pub editable: bool,
+    /// Send it back when storing a change, so that it does not undo anybody
+    /// else's.
+    pub revision: String,
     /// Who saved it.
     pub updated_by: Option<String>,
     /// When, RFC 3339.

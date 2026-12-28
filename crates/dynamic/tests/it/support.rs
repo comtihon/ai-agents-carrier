@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_agents::limits::LimitPolicy;
-use carrier_agents::quota::{Capacity, QuotaQueue, QuotaRelease};
+use carrier_agents::quota::{Capacity, Clock, QuotaQueue, QuotaRelease};
 use carrier_core::interrupt::Decision;
 use carrier_core::model::{AgentDefinition, Caller, Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::ports::{
@@ -17,6 +17,7 @@ use carrier_dynamic::record::{DynamicRecord, Job};
 use carrier_dynamic::{Dynamic, DynamicDeps, JobAgent, JobTask, Pace, Planner};
 use carrier_store::Store;
 use carrier_workflow::{Compiler, RunConfig, RunDeps, RunService, StepRegistry};
+use chrono::Utc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +30,7 @@ pub const STEP: &str = "orchestrator";
 pub struct Model {
     answers: Mutex<VecDeque<Result<String>>>,
     pub prompts: Mutex<Vec<(String, String)>>,
+    pub schemas: Mutex<Vec<Option<Value>>>,
 }
 
 impl Model {
@@ -63,6 +65,7 @@ impl Llm for Model {
             found.map(|m| m.content.clone()).unwrap_or_default()
         };
         self.prompts.lock().unwrap().push((text(ChatRole::System), text(ChatRole::User)));
+        self.schemas.lock().unwrap().push(request.response_schema.clone());
         let answer = self.answers.lock().unwrap().pop_front();
         let content = answer.unwrap_or_else(|| Err(Error::Invalid("the model was asked more than scripted".into())))?;
         let usage = Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() };
@@ -162,6 +165,12 @@ impl JobAgent for Workers {
 
 pub fn finished(output: Value) -> JobOutcome {
     JobOutcome::finished(output.as_object().unwrap().clone())
+}
+
+/// `output` of an agent that says what it used in the job `id`.
+pub fn using(id: &str, output: Value, tokens: u64) -> JobOutcome {
+    let usage = json!({"input_tokens": tokens - 1, "output_tokens": 1, "total_tokens": tokens});
+    finished(with(output, json!({ format!("_agent_token_usage_{id}"): usage })))
 }
 
 pub fn failed(error: &str) -> JobOutcome {
@@ -292,6 +301,15 @@ impl World {
         world
     }
 
+    /// One whose limits pass by `clock`.
+    pub async fn at(clock: Clock) -> Self {
+        let workers = Arc::<Workers>::default();
+        let world = Self::with_clock(Store::memory(), "a", workers.clone(), clock);
+        let world = Self { workers, ..world };
+        world.prepare().await;
+        world
+    }
+
     pub async fn prepare(&self) {
         for id in ["researcher", "coder", "tester"] {
             let agent = json!({
@@ -310,10 +328,15 @@ impl World {
 
     /// One whose jobs are done by `agents` instead of [`Self::workers`].
     pub fn with_agents(store: Store, name: &str, agents: Arc<dyn JobAgent>) -> Self {
+        Self::with_clock(store, name, agents, Arc::new(Utc::now))
+    }
+
+    fn with_clock(store: Store, name: &str, agents: Arc<dyn JobAgent>, clock: Clock) -> Self {
         let (model, chat) = (Arc::<Model>::default(), Arc::<Chat>::default());
-        let queue = QuotaQueue::new(store.repository(), Arc::new(NoPools));
+        let queue = QuotaQueue::new(store.repository(), Arc::new(NoPools)).with_clock(clock);
         let dynamic = Dynamic::new(DynamicDeps {
             runs: store.runs(),
+            tokens: store.repository(),
             agents: store.repository(),
             runners: store.repository(),
             workers: agents,
@@ -327,6 +350,7 @@ impl World {
                 look: Duration::from_millis(5),
                 lease: Duration::from_millis(150),
                 step: Duration::from_millis(5),
+                retry: Duration::from_millis(2),
             },
         });
         let mut registry = StepRegistry::new();
@@ -353,11 +377,20 @@ impl World {
     }
 
     pub async fn start_all(&self, steps: Value, workflow: Value) -> String {
+        self.start_with(steps, workflow, Value::Null).await
+    }
+
+    /// `trigger`: what started the run.
+    pub async fn start_with(&self, steps: Value, workflow: Value, trigger: Value) -> String {
         let workflow = with(json!({ "id": "wf", "steps": steps }), workflow);
         let workflow: WorkflowDefinition = serde_json::from_value(workflow).unwrap();
         self.store.repository::<WorkflowDefinition>().put(&workflow).await.unwrap();
-        let request =
-            StartRun { workflow_id: "wf".into(), user_request: "build A and B".into(), ..StartRun::default() };
+        let request = StartRun {
+            workflow_id: "wf".into(),
+            user_request: "build A and B".into(),
+            state: Object::from_iter([("trigger_payload".to_owned(), trigger)]),
+            ..StartRun::default()
+        };
         self.runs.start_as(&Caller::System, request).await.unwrap().id
     }
 

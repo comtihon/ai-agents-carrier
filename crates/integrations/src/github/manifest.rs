@@ -3,6 +3,8 @@
 //! The browser posts the manifest to GitHub, the admin confirms, and GitHub
 //! redirects back with a code that is exchanged for the App's credentials.
 
+use std::collections::BTreeMap;
+
 use carrier_core::{Error, Result};
 use carrier_net::binding::url_host;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,12 @@ pub const APP_PERMISSIONS: [(&str, &str); 7] = [
     ("statuses", "read"),
     ("metadata", "read"),
     ("vulnerability_alerts", "read"),
+];
+
+/// What a new App asks for besides. An App without it works, too.
+pub const OPTIONAL_PERMISSIONS: [(&str, &str); 1] = [
+    // To run the checks of a base branch again.
+    ("actions", "write"),
 ];
 
 /// Events the App subscribes to. GitHub always sends `installation` and
@@ -103,8 +111,8 @@ pub(super) fn organization(login: Option<&str>) -> Result<String> {
 /// The manifest. It holds no secret: GitHub generates the key and the webhook
 /// secret and hands them over when the code is exchanged.
 pub(super) fn build(name: &str, public: bool, urls: &CarrierUrls) -> carrier_core::Value {
-    let permissions: carrier_core::Object =
-        APP_PERMISSIONS.iter().map(|(name, level)| ((*name).to_owned(), (*level).into())).collect();
+    let all = APP_PERMISSIONS.iter().chain(&OPTIONAL_PERMISSIONS);
+    let permissions: carrier_core::Object = all.map(|(name, level)| ((*name).to_owned(), (*level).into())).collect();
     carrier_core::json!({
         "name": name,
         "url": urls.base,
@@ -115,6 +123,45 @@ pub(super) fn build(name: &str, public: bool, urls: &CarrierUrls) -> carrier_cor
         "public": public,
         "default_permissions": permissions,
         "default_events": APP_EVENTS,
+    })
+}
+
+/// What an additional App may ask for, besides reading metadata.
+const NAMED_PERMISSIONS: [&str; 7] =
+    ["contents", "workflows", "pull_requests", "issues", "checks", "actions", "statuses"];
+
+/// The permissions of an additional App.
+pub(super) fn permissions(asked: &BTreeMap<String, String>) -> Result<carrier_core::Object> {
+    if asked.is_empty() {
+        return Err(Error::Invalid("permissions are missing: an App without any can do nothing".into()));
+    }
+    let mut permissions = carrier_core::Object::from_iter([("metadata".to_owned(), "read".into())]);
+    for (name, level) in asked {
+        // Workflows has no other level.
+        let level_fits = level == "write" || level == "read" && name != "workflows";
+        if !NAMED_PERMISSIONS.contains(&name.as_str()) || !level_fits {
+            return Err(Error::Invalid(format!(
+                "'{}: {}' is not possible: permissions are {} with read or write (workflows: write only)",
+                cut(name, 40),
+                cut(level, 40),
+                NAMED_PERMISSIONS.join(", ")
+            )));
+        }
+        permissions.insert(name.clone(), level.as_str().into());
+    }
+    Ok(permissions)
+}
+
+/// The manifest of an additional App: carrier only writes with it, so GitHub
+/// has nothing to send.
+pub(super) fn build_named(name: &str, permissions: &carrier_core::Object, urls: &CarrierUrls) -> carrier_core::Value {
+    carrier_core::json!({
+        "name": name,
+        "url": urls.base,
+        "redirect_url": urls.manifest_callback,
+        "public": false,
+        "default_permissions": permissions,
+        "default_events": [],
     })
 }
 

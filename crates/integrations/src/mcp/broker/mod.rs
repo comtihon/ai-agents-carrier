@@ -7,16 +7,19 @@
 
 mod llm;
 mod tools;
+mod uploads;
 
 use std::sync::Arc;
 
 use carrier_auth::grants::{AgentGrant, GrantAuthority};
 use carrier_auth::identity::{Presented, SenderCheck};
 use carrier_core::{json, Error, Result, Value};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 pub use llm::{Forwarded, LlmProxy, LlmRefusal, LlmRequest};
 pub use tools::{GitCredentials, McpBroker, McpSession};
+pub use uploads::{Upload, UPLOAD_LIMIT, UPLOAD_PATH, UPLOAD_WINDOW};
 
 const UNAUTHORIZED: &str = "Missing or invalid Authorization header";
 const FORBIDDEN: &str = "Not authorized to access this service";
@@ -58,7 +61,7 @@ pub struct Gate {
 }
 
 /// A sender that was let in.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Admitted {
     grant: AgentGrant,
     identity: String,
@@ -126,6 +129,14 @@ impl<'a> Audit<'a> {
         Self { kind, target, started: Instant::now() }
     }
 
+    /// The line of a write that carrier made as the GitHub App `app` instead
+    /// of with the agent's token.
+    fn record_as(&self, app: &str, sender: &Admitted, item: &str, outcome: &str) -> Value {
+        let mut record = self.record(Some(sender), item, outcome, None);
+        record["app"] = json!(app);
+        record
+    }
+
     fn log(&self, sender: Option<&Admitted>, item: &str, outcome: &str, status: Option<u16>) {
         tracing::info!("broker_audit {}", self.record(sender, item, outcome, status));
     }
@@ -153,3 +164,5 @@ impl<'a> Audit<'a> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upload_tests;

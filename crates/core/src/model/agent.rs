@@ -107,6 +107,14 @@ pub struct AgentDefinition {
     pub max_concurrency: Option<u32>,
     #[serde(default)]
     pub builtin: bool,
+    /// What the agent is good for (`coder`, `reviewer`, `researcher`, …). A
+    /// workflow may ask for a role instead of naming an agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// `integration:<name>` when an integration shipped it. Only carrier sets
+    /// it; see [`Self::is_shipped`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
     #[serde(default)]
     pub source: Option<ItemSource>,
     #[serde(flatten)]
@@ -120,6 +128,12 @@ pub struct AgentDefinition {
 impl AgentDefinition {
     const fn default_health_timeout() -> u64 {
         300
+    }
+
+    /// Whether it came with an integration or with carrier. Such an agent does
+    /// a job only when nobody made one for it.
+    pub fn is_shipped(&self) -> bool {
+        self.builtin || self.managed_by.is_some()
     }
 }
 

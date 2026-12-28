@@ -6,7 +6,9 @@
 //! which [`crate::pass`] asks.
 
 mod apply;
+mod commits;
 mod events;
+mod help;
 mod input;
 mod launch;
 mod result;
@@ -16,21 +18,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use carrier_agents::limits::UsageLimit;
 use carrier_core::{json, Object, Value};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::config::DynamicConfig;
+use crate::ledger::{Account, Used};
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DynamicRecord, DynamicStatus, Job, JobStatus, Situation, SituationKind,
 };
 use crate::text::clip;
 
 pub(crate) use apply::kind_of;
+#[cfg(test)]
+pub(crate) use apply::UPDATABLE;
 pub(crate) use input::{output_fields, required_fields};
 pub(crate) use result::{lifted_outputs, reset_for_retry, result_of};
 
 /// What does not change while the step runs.
 pub(crate) struct Scope {
+    /// Nobody independent is left for a place: a person has to do it.
+    pub vacancy: Option<String>,
     pub run_id: String,
+    /// Whom the tokens are counted for.
+    pub account: Account,
     pub config: DynamicConfig,
     pub request: String,
     pub roster: String,
@@ -88,19 +97,23 @@ pub(crate) struct Dag<'a> {
     pub scope: &'a Scope,
     pub record: DynamicRecord,
     pub orders: Orders,
+    /// The moment waits are judged by, set once per pass. If each question
+    /// read the clock, a limit could pass between two of them: not over when
+    /// the jobs are started, over when the step decides what to wait for.
+    pub now: DateTime<Utc>,
     /// Jobs whose agent waits for the answer to a question.
     live: BTreeSet<String>,
 }
 
 impl<'a> Dag<'a> {
-    pub fn new(scope: &'a Scope, record: DynamicRecord) -> Self {
+    pub fn new(scope: &'a Scope, record: DynamicRecord, now: DateTime<Utc>) -> Self {
         let live_job = |situation: &Situation| {
             (situation.kind == SituationKind::LiveQuestion).then(|| situation.job_id.clone()).flatten()
         };
         let mut live: BTreeSet<String> = record.situations.iter().filter_map(live_job).collect();
         // Those already shown to the meta-agent, whose answer waits for a person.
         live.extend(record.open_decisions().flat_map(situations_of).filter_map(|s| live_job(&s)));
-        Self { scope, record, orders: Orders::default(), live }
+        Self { scope, record, orders: Orders::default(), now, live }
     }
 
     pub fn failed(&self) -> bool {
@@ -130,19 +143,42 @@ impl<'a> Dag<'a> {
         self.record.error = Some(error);
     }
 
+    /// Whether the meta-agent is given time before it is asked again.
+    pub fn meta_rests(&self) -> bool {
+        self.record.meta_rests(self.now)
+    }
+
     /// End the step without failing it: a person must act, and the workflow
     /// can route on that.
     pub(crate) fn needs_human(&mut self, question: &str) {
-        // An old gate must not start jobs after the end.
-        for decision in self.record.decisions.iter_mut().filter(|d| !d.resolved) {
-            decision.resolve(false, Some("superseded by needs_human".into()));
-        }
         self.record.needs_human = true;
         self.record.needs_human_question = Some(question.to_owned());
+        self.close();
+        self.record.log("needs_human", None, question);
+    }
+
+    /// Stop everything: how the step ends is decided.
+    fn close(&mut self) {
+        // An old gate must not start jobs after the end.
+        for decision in self.record.decisions.iter_mut().filter(|d| !d.resolved) {
+            decision.resolve(false, Some("superseded by the end of the step".into()));
+        }
         self.record.finished = true;
         self.record.situations.clear();
         self.stop_all();
-        self.record.log("needs_human", None, question);
+    }
+
+    /// The subject has used its token budget: whether to spend more is a
+    /// person's decision, in every mode.
+    pub(crate) fn out_of_tokens(&mut self, used: &Used, budget: u64) {
+        self.record.budget_exceeded = true;
+        let account = &self.scope.account;
+        let what = if account.subject == account.run_id { "this run" } else { account.subject.as_str() };
+        self.needs_human(&format!(
+            "The agents used {} tokens for {what}, and limits.token_budget allows {budget}. Do you want to raise the \
+             budget and retry, or finish the work without them?",
+            used.tokens.total()
+        ));
     }
 
     /// Rules cannot go on with `job`. In bypass nobody can help, so that ends
@@ -156,6 +192,9 @@ impl<'a> Dag<'a> {
 
     /// The job waits for a decision about its failure.
     fn give_up_on(&mut self, job_id: &str, attempt: u32, problem: &str) {
+        if self.no_help_from(job_id, problem) {
+            return;
+        }
         let Some(job) = self.record.job_mut(job_id) else { return };
         job.status = JobStatus::Waiting;
         let attempts = job.attempts.len();

@@ -15,6 +15,10 @@ const SECRET: &str = "sk-unit-test-github";
 
 /// An App whose installation 42 is connected, with a rule for new issues.
 async fn connected(github: &MockServer) -> Api {
+    connected_with(github, &[]).await
+}
+
+async fn connected_with(github: &MockServer, more: &[(&str, &str)]) -> Api {
     let token = json!({ "token": "ghs_unit", "expires_at": "2099-01-01T00:00:00Z" });
     Mock::given(method("POST"))
         .and(path("/app/installations/42/access_tokens"))
@@ -28,7 +32,7 @@ async fn connected(github: &MockServer) -> Api {
         ("GITHUB_APP_WEBHOOK_SECRET", SECRET),
         ("GITHUB_API_URL", &github.uri()),
     ];
-    let foundation = Foundation::memory(&vars).unwrap();
+    let foundation = Foundation::memory(&[&vars[..], more].concat()).unwrap();
     let installation = json!({ "id": "42", "account": "acme", "repositories": ["acme/api"] });
     let installation: GitHubInstallation = serde_json::from_value(installation).unwrap();
     let installations: std::sync::Arc<dyn Repository<GitHubInstallation>> = foundation.store.repository();
@@ -134,4 +138,202 @@ async fn settings_show_where_github_reaches_carrier_and_no_secret() {
     assert_eq!(gone, json!({ "detail": "installation 7 is not connected" }));
     assert_eq!(api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.status.as_u16(), 204);
     api.call("DELETE", "/api/v1/integrations/github/installations/42", None).await.expect(404);
+}
+
+#[tokio::test]
+async fn additional_apps_show_their_names_and_never_a_key() {
+    let github = MockServer::start().await;
+    let vars = [
+        ("GITHUB_API_URL", github.uri()),
+        ("GITHUB_EXTRA_APPS", "workflows,half".into()),
+        ("GITHUB_EXTRA_APP_WORKFLOWS_ID", "99".into()),
+        ("GITHUB_EXTRA_APP_WORKFLOWS_PRIVATE_KEY", rsa().pem.clone()),
+    ];
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let api = api(&vars).await;
+    let names = api.get("/api/v1/integrations/github/app-names").await.expect(200);
+    assert_eq!(names, json!({ "names": ["half", "workflows"] }));
+    let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
+    assert!(!shown.to_string().contains("PRIVATE KEY"), "{shown}");
+    let [half, workflows] = [0, 1].map(|at| &shown["apps"][at]);
+    assert_eq!((&workflows["app_id"], &workflows["source"]), (&json!("99"), &json!("env")));
+    assert_eq!((&workflows["private_key"], &half["source"]), (&json!("deployment"), &json!("env")));
+    assert!(half["detail"].as_str().unwrap().contains("GITHUB_EXTRA_APP_HALF_ID"), "{half}");
+
+    let put = |name: &str, body: Value| {
+        let path = format!("/api/v1/integrations/github/apps/{name}");
+        let api = &api;
+        async move { api.call("PUT", &path, Some(&body)).await }
+    };
+    for (name, body) in [
+        ("main", json!({ "app_id": "1", "private_key": { "value": rsa().pem } })),
+        ("Workflows", json!({ "app_id": "1", "private_key": { "value": rsa().pem } })),
+        ("other", json!({ "app_id": "x", "private_key": { "value": rsa().pem } })),
+        ("other", json!({ "app_id": "1", "private_key": { "value": "sk-unit-test-no-key" } })),
+        ("other", json!({ "app_id": "1" })),
+    ] {
+        let refused = put(name, body).await.expect(422);
+        assert!(!refused.to_string().contains("sk-unit-test"), "{refused}");
+    }
+    let typed = json!({ "app_id": "7", "private_key": { "value": rsa().pem } });
+    put("other", typed).await.expect(422);
+    let kms = json!({ "app_id": "7", "kms_key_version": "projects/p/keys/k/1" });
+    let saved = put("other", kms).await.expect(200);
+    assert_eq!((&saved["name"], &saved["source"], &saved["app_id"]), (&json!("other"), &json!("ui"), &json!("7")));
+    let gone = |name: &str| {
+        let path = format!("/api/v1/integrations/github/apps/{name}");
+        let api = &api;
+        async move { api.call("DELETE", &path, None).await }
+    };
+    assert_eq!(gone("other").await.status.as_u16(), 204);
+    gone("other").await.expect(404);
+    api.post("/api/v1/integrations/github/apps/other/test", json!({})).await.expect(404);
+}
+
+#[tokio::test]
+async fn with_a_local_key_a_typed_app_key_is_stored_and_used() {
+    let github = MockServer::start().await;
+    let app = json!({ "id": 7, "slug": "acme-workflows", "permissions": { "workflows": "write" } });
+    for (at, body) in [("/app", app), ("/app/installations", json!([]))] {
+        let answer = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&github).await;
+    }
+    // 32 bytes of zeros.
+    let local = format!("{}=", "A".repeat(43));
+    let vars = [
+        ("GITHUB_API_URL", github.uri()),
+        ("EGRESS_ALLOWED_INTERNAL_HOSTS", "127.0.0.1".into()),
+        ("INTEGRATION_SECRET_LOCAL_KEY", local),
+    ];
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+    let api = api(&vars).await;
+    let body = json!({ "app_id": "7", "private_key": { "value": rsa().pem } });
+    let saved = api.call("PUT", "/api/v1/integrations/github/apps/workflows", Some(&body)).await.expect(200);
+    assert_eq!((&saved["private_key"], &saved["status"]), (&json!("encrypted"), &json!("ok")), "{saved}");
+    assert!(!saved.to_string().contains("PRIVATE KEY") && !saved.to_string().contains("local1:"), "{saved}");
+    let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
+    assert_eq!(shown["can_create_app"], true);
+}
+
+const SETUPS: &str = "/api/v1/integrations/github/setups";
+
+#[tokio::test]
+async fn setups_say_what_is_missing_and_install_nothing_before() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["targets"]), (&json!(true), &json!(["acme/api"])), "{shown}");
+    let selection = json!({ "setups": ["review"], "targets": ["acme/api"] });
+    let refused = api.post(SETUPS, selection).await.expect(409);
+    assert!(refused["detail"].as_str().unwrap().contains("MCP_INTEGRATIONS"), "{refused}");
+    api.get("/api/v1/workflows/github-review-pull-requests").await.expect(404);
+
+    api.post(&format!("{SETUPS}/skip"), json!({ "skipped": true })).await.expect(200);
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["skipped"]), (&json!(false), &json!(true)));
+    api.get("/api/v1/integrations/sentry/setups").await.expect(404);
+}
+
+#[tokio::test]
+async fn a_selected_setup_is_ready_to_work() {
+    let github = MockServer::start().await;
+    for (at, answer) in [("/app", json!({ "slug": "carrier-test" })), ("/app/installations", json!([]))] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&github)
+            .await;
+    }
+    let servers = json!([{ "name": "github", "url": "https://mcp.example.com/", "auth": "github_app" }]).to_string();
+    let vars = [("MCP_INTEGRATIONS", servers.as_str()), ("MCP_BROKER_ENABLED", "true")];
+    let api = connected_with(&github, &vars).await;
+    let selection = json!({ "setups": ["review", "autofix"], "targets": ["acme/api"] });
+    let applied = api.post(SETUPS, selection).await.expect(200);
+    assert_eq!(applied["workflows"].as_array().unwrap().len(), 2, "{applied}");
+    for id in ["github-review-pull-requests", "github-fix-pull-requests"] {
+        let workflow = api.get(&format!("/api/v1/workflows/{id}")).await.expect(200);
+        assert_eq!((&workflow["enabled"], &workflow["integration"]), (&json!(true), &json!("github")));
+    }
+    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
+    assert_eq!(
+        (&agent["roles"], &agent["managed_by"]),
+        (&json!(["reviewer", "validator"]), &json!("integration:github"))
+    );
+    let rules = api.get("/api/v1/integrations/github/policy").await.expect(200)["rules"].clone();
+    // What was there decides first.
+    assert_eq!((rules.as_array().unwrap().len(), &rules[0]["name"]), (3, &json!("new issues")));
+
+    // A setup that runs by the clock takes no repositories, and keeps its options in the workflow.
+    let nightly = json!({ "setups": ["forks"], "options": { "schedule": "0 4 * * *" } });
+    let applied = api.post(SETUPS, nightly).await.expect(200);
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["created", "kept", "created"], "{applied}");
+    let workflow = api.get("/api/v1/workflows/github-update-forks").await.expect(200);
+    assert_eq!(workflow["steps"][0]["schedule"], "0 4 * * *");
+    let shown = api.get(SETUPS).await.expect(200);
+    let needs_targets: Vec<&Value> = (0..4).map(|at| &shown["setups"][at]["needs_targets"]).collect();
+    assert_eq!(needs_targets, [true, true, true, false]);
+    let option = &shown["setups"][3]["options"][0];
+    assert_eq!((&option["type"], &option["value"]), (&json!("schedule"), &json!("0 4 * * *")));
+    assert_eq!(option["default"], "0 0 * * *");
+    let bad = json!({ "setups": ["forks"], "options": { "time_zone": "Mars" } });
+    api.post(SETUPS, bad).await.expect(422);
+
+    // Whoever edits the agent cannot take its origin away.
+    let edited =
+        json!({ "name": "Strict", "default_runtime": "local", "roles": [" Reviewer", "reviewer"], "managed_by": null });
+    api.call("PUT", "/api/v1/agents/github-reviewer", Some(&edited)).await.expect(200);
+    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
+    assert_eq!((&agent["roles"], &agent["managed_by"]), (&json!(["reviewer"]), &json!("integration:github")));
+    let mine = json!({ "id": "mine", "name": "Mine", "managed_by": "integration:github" });
+    assert!(api.post("/api/v1/agents", mine).await.expect(201)["managed_by"].is_null());
+}
+
+#[tokio::test]
+async fn the_app_of_the_environment_brings_its_workflows_switched_off() {
+    let github = MockServer::start().await;
+    for (at, answer) in [("/app", json!({ "slug": "carrier-test" })), ("/app/installations", json!([]))] {
+        let answer = ResponseTemplate::new(200).set_body_json(answer);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&github).await;
+    }
+    let servers = json!([{ "name": "github", "url": "https://mcp.example.com/", "auth": "github_app" }]).to_string();
+    let vars = [("MCP_INTEGRATIONS", servers.as_str()), ("MCP_BROKER_ENABLED", "true")];
+    let api = connected_with(&github, &vars).await;
+    let policy = api.get("/api/v1/integrations/github/policy").await.expect(200);
+    let running = api.app.start().await.unwrap();
+    let rows = api.until("/api/v1/integrations/github/default-workflows", "/3/state", "default").await;
+    for row in rows.as_array().unwrap() {
+        assert_eq!((&row["enabled"], &row["awaits_setup"]), (&json!(false), &json!(true)), "{row}");
+    }
+    assert_eq!(api.get("/api/v1/integrations/github/policy").await.expect(200), policy);
+    let shown = api.get(SETUPS).await.expect(200);
+    assert_eq!((&shown["suggested"], &shown["setups"][0]["installed"]), (&json!(true), &json!(false)));
+
+    // Somebody tries one: from then on it is theirs, also when it is off again.
+    let forks = "/api/v1/workflows/github-update-forks";
+    for enabled in [true, false] {
+        let mut workflow = api.get(forks).await.expect(200);
+        workflow["enabled"] = json!(enabled);
+        assert_eq!(api.call("PUT", forks, Some(&workflow)).await.expect(200)["enabled"], enabled);
+    }
+    let selection = json!({ "setups": ["autofix", "forks"], "targets": ["acme/api"] });
+    let applied = api.post(SETUPS, selection).await.expect(200);
+    let outcomes: Vec<&Value> = (0..3).map(|at| &applied["workflows"][at]["outcome"]).collect();
+    assert_eq!(outcomes, ["updated", "switched_off", "updated"], "{applied}");
+    let fixes = api.get("/api/v1/workflows/github-fix-pull-requests").await.expect(200);
+    assert_eq!((&fixes["enabled"], &fixes["awaits_setup"]), (&json!(true), &Value::Null));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn two_people_who_edit_the_rules_do_not_undo_each_others_work() {
+    let github = MockServer::start().await;
+    let api = connected(&github).await;
+    let path = "/api/v1/integrations/github/policy";
+    let policy = api.call("GET", path, None).await.expect(200);
+    let stored = api.call("PUT", path, Some(&policy)).await.expect(200);
+    assert_ne!(stored["revision"], policy["revision"]);
+    api.call("PUT", path, Some(&policy)).await.expect(409);
+    // Without a revision nothing is compared.
+    api.call("PUT", path, Some(&json!({ "rules": policy["rules"] }))).await.expect(200);
 }

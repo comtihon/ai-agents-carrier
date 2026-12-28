@@ -23,8 +23,9 @@ use carrier_integrations::gbrain::{
     BrainCallStep, BrainDeps, BrainEvents, BrainMaintenanceStep, BrainNextItemStep, Brains, PollEventsJob,
     GBRAIN_TRIGGER,
 };
+use carrier_integrations::github::setups::{self, GitHubScopes, GitHubSetups};
 use carrier_integrations::github::{
-    GitHub, GitHubDeps, GitHubStep, GitHubTrigger, ReconcileJob, Router, WaitChecksJob,
+    GitHub, GitHubDeps, GitHubStep, GitHubTrigger, ReconcileJob, ReleaseClaimsJob, Router, WaitChecksJob,
 };
 use carrier_integrations::llm::{LlmClients, LlmEndpoint, Llms};
 use carrier_integrations::mcp::{McpDeps, McpRegistry, McpServers};
@@ -209,6 +210,7 @@ impl IntegrationsPlugin {
                 max_evaluations: base.settings.github.wait_checks_max_evaluations,
             }),
             Arc::new(ReconcileJob::new(Arc::clone(&parts.router))),
+            Arc::new(ReleaseClaimsJob::new(Arc::clone(&parts.router))),
             Arc::new(PollEventsJob::new(Arc::clone(&parts.brain_events))),
         ];
         if base.settings.definition_repos.enabled {
@@ -222,7 +224,7 @@ fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
     let effects = Effects::new(base.store.key_values());
     vec![
         Arc::new(GitHubTrigger::new(Arc::clone(&parts.github))),
-        Arc::new(GitHubStep::new(Arc::clone(&parts.github), effects.clone())),
+        Arc::new(GitHubStep::new(Arc::clone(&parts.github), effects.clone()).starting_runs(Arc::clone(&parts.router))),
         Arc::new(SENTRY_TRIGGER),
         Arc::new(SentryStep::new(Arc::clone(&parts.sentry), effects)),
         Arc::new(GBRAIN_TRIGGER),
@@ -233,16 +235,27 @@ fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
 }
 
 /// The integrations with default workflows of their own.
-fn integrations(base: &Base, parts: &Parts) -> Vec<Integration> {
+fn integrations(base: &Base, parts: &Parts) -> Result<Vec<Integration>> {
     let packs = Path::new(&base.settings.app.integration_packs_path);
     let with_pack = |scopes: Arc<dyn IntegrationScopes>| {
         let pack = Pack::load(&packs.join(scopes.name()), scopes.name());
-        Integration { scopes, pack }
+        Integration { scopes, pack, offer: None }
     };
-    vec![
+    let github = GitHubSetups {
+        github: Arc::clone(&parts.github),
+        mcp: parts.mcp.clone(),
+        broker_enabled: base.settings.agent_grants.broker_enabled,
+    };
+    let shipped = setups::pack()?;
+    Ok(vec![
+        Integration {
+            scopes: Arc::new(GitHubScopes(Arc::clone(&parts.github))),
+            offer: Some(setups::offer(&shipped, github)?),
+            pack: Some(shipped),
+        },
         with_pack(Arc::new(BrainScopes { brains: Arc::clone(&parts.brains), directory: Arc::clone(&base.directory) })),
         with_pack(Arc::new(SentryScopes(Arc::clone(&parts.sentry)))),
-    ]
+    ])
 }
 
 impl From<Status> for Health {
@@ -318,7 +331,7 @@ impl Plugin for IntegrationsPlugin {
             workspaces,
             step_types: step_types(base, &parts),
             jobs: self.jobs(base, &parts),
-            integrations: integrations(base, &parts),
+            integrations: integrations(base, &parts)?,
             managed: Some(Arc::new(self.repos.clone())),
             probes: [
                 ("brain", Arc::new(BrainProbe(Arc::clone(&parts.brains))) as Arc<dyn Probe>),

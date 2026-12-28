@@ -23,7 +23,7 @@ impl Broker {
         }
         let services = upstreams.map(|to| {
             let gate = Gate::new(Arc::clone(authority), Arc::clone(&base.sender));
-            let mcp = McpBroker::new(gate.clone(), to.mcp.clone(), config.tools_cache);
+            let mcp = McpBroker::new(gate.clone(), to.mcp.clone(), base.store.key_values(), config.tools_cache);
             (mcp, LlmProxy::new(gate, to.llms.clone(), to.clients.clone()))
         });
         Some(Self { services })

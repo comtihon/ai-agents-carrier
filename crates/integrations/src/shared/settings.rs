@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use carrier_core::model::Document;
-use carrier_core::ports::Repository;
+use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::HttpClient;
 use chrono::{DateTime, Utc};
@@ -25,6 +25,9 @@ use super::secrets::{SecretCodec, SecretInput, SecretKind, StoredSecret, Vault};
 pub const CONFIG_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the result of a connection test is shown.
 pub const STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a change is tried again when others write at the same time.
+const ATTEMPTS: usize = 8;
 
 /// One document of the `integrations` collection. Secrets are only ever
 /// [`StoredSecret`]s.
@@ -146,17 +149,53 @@ impl Overrides {
         self.store.as_ref().ok_or_else(|| Error::Unavailable("no settings store on this carrier".into()))
     }
 
-    /// Replace the stored document.
-    pub async fn save(&self, fields: Object, actor: Option<&str>) -> Result<()> {
-        let doc = IntegrationDoc {
+    fn doc(&self, fields: Object, actor: Option<&str>) -> IntegrationDoc {
+        IntegrationDoc {
             id: self.id.clone(),
             updated_by: actor.map(str::to_owned),
             updated_at: Some(Utc::now()),
             fields,
-        };
-        self.require_store()?.put(&doc).await?;
+        }
+    }
+
+    fn log_stored(&self, actor: Option<&str>) {
         tracing::info!(integration = self.id, actor = actor.unwrap_or("?"), "integration settings stored");
+    }
+
+    /// Replace the stored document.
+    pub async fn save(&self, fields: Object, actor: Option<&str>) -> Result<()> {
+        self.require_store()?.put(&self.doc(fields, actor)).await?;
+        self.log_stored(actor);
         Ok(())
+    }
+
+    /// Replace the stored document with what `change` makes of it, `None`:
+    /// leave it. When somebody else wrote in between, `change` is asked again
+    /// about what they wrote, so that no change is lost.
+    pub async fn change(
+        &self,
+        actor: Option<&str>,
+        change: impl Fn(Option<&IntegrationDoc>) -> Result<Option<Object>> + Send + Sync,
+    ) -> Result<()> {
+        let store = self.require_store()?;
+        for _ in 0..ATTEMPTS {
+            let stored = store.get_versioned(&self.id).await?;
+            let Some(fields) = change(stored.as_ref().map(|s| &s.item))? else { return Ok(()) };
+            let doc = self.doc(fields, actor);
+            let written = match stored {
+                Some(Versioned { version, .. }) => store.replace_version(&doc, &version).await?,
+                None => match store.insert(&doc).await {
+                    Ok(()) => true,
+                    Err(Error::Conflict(_)) => false,
+                    Err(error) => return Err(error),
+                },
+            };
+            if written {
+                self.log_stored(actor);
+                return Ok(());
+            }
+        }
+        Err(Error::Conflict("the settings are being changed by others; try again".into()))
     }
 
     /// Remove the override: the deployment's settings apply again.

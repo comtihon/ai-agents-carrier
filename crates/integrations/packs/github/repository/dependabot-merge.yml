@@ -1,0 +1,188 @@
+# Dependabot merge: merges what carrier approved
+#
+# A GitHub Actions workflow, not a carrier one: copy it to
+# .github/workflows/dependabot-merge.yml of the repository. docs/github-setup.md,
+# "Dependabot, from zero", has the rest.
+#
+# What it does
+#   carrier's workflow `fix-pull-requests` ends with the label `carrier-approved`. This
+#   merges such a pull request of Dependabot when
+#   - carrier's own App added the label, last: anybody with triage access can
+#     add one;
+#   - a comment of carrier's App, which nobody edited, says that exactly this
+#     head was validated for exactly this base branch. What was pushed later, or
+#     goes into another branch now, was not;
+#   - no label says that carrier is still at work or that a person is needed;
+#   - the latest CI run of exactly this head, for this branch of this
+#     repository, succeeded.
+#   It merges only that head (--match-head-commit).
+#   With BASE_FIXES it does the same for the pull requests in which carrier
+#   repairs the base branch: opened by carrier's App from such a branch of this
+#   repository.
+#   carrier writes that comment since version 2.0. A pull request that an earlier
+#   one approved stays open, and the summary of the run says so: merge it by hand,
+#   or take the label away and comment `@dependabot recreate`.
+#
+# When
+#   When carrier adds the label: carrier-approved.yml, which you copy too, runs
+#   then, and this starts when it is done. In a private repository the trigger
+#   pull_request_target below does the same without a second file. In public ones
+#   GitHub refuses it ("startup failure") unless a policy allows it.
+#   The schedule is for what could not be merged then. GitHub often starts
+#   scheduled workflows hours late, so do not rely on it alone.
+#
+#   The job has a token that can write and never checks out or runs anything of
+#   the pull request. Keep it that way. Names and labels only reach the script
+#   as environment variables.
+#
+# What you must configure: CARRIER_BOT, CI_WORKFLOW and BASE below. BASE_FIXES is
+# up to you: without it a person merges repairs of the base branch.
+#
+# A merge made with GITHUB_TOKEN starts no workflow, also none that runs on a
+# push to the base branch, such as a build or a deployment. If you have one,
+# give it the trigger `workflow_dispatch`, name its file in AFTER_MERGE and make
+# `actions: read` below `actions: write`: it is started after each merge.
+name: Dependabot merge
+
+on:
+  workflow_run:
+    workflows: ["Carrier approved"]
+    types: [completed]
+  # Private repository, instead of workflow_run:
+  # pull_request_target:
+  #   types: [labeled]
+  schedule:
+    - cron: "*/10 * * * *" # private repository: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.label.name == 'carrier-approved' &&
+       (github.event.pull_request.user.login == 'dependabot[bot]' ||
+        startsWith(github.event.pull_request.head.ref, 'carrier/fix-base-')) &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      actions: read # write, if AFTER_MERGE is set
+    steps:
+      - name: Merge approved pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Login of carrier's GitHub App: its slug and [bot].
+          CARRIER_BOT: acme-carrier[bot]
+          # Whose pull requests, and what their branches begin with.
+          AUTHOR: dependabot[bot]
+          HEADS: ""
+          # File of the workflow that has to succeed.
+          CI_WORKFLOW: ci.yml
+          BASE: main
+          # carrier/fix-base- merges carrier's repairs of BASE, too; empty: a person does.
+          BASE_FIXES: ""
+          # File of a workflow to start after a merge, on BASE.
+          AFTER_MERGE: ""
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          # Why pull request $1 with head $2, labels $3 and branch $4 must wait; nothing if it need not.
+          # `set -e` does not reach into $(...), so each call says itself that it failed:
+          # no answer must never look like an approval.
+          waits_for() {
+            local number=$1 head=$2 labels=$3 branch=$4 approval record ci
+            local silent="GitHub did not answer"
+            case "$labels" in
+              *,carrier-fixing,*) echo "carrier is still working on it"; return ;;
+              *,carrier-needs-human,*) echo "it needs a person"; return ;;
+              *,carrier-approved,*) ;;
+              *) echo "carrier did not approve it"; return ;;
+            esac
+            approval=$(gh api "repos/$GH_REPO/issues/$number/events" --paginate \
+              --jq '.[] | select(.event == "labeled" and .label.name == "carrier-approved") | .actor.login' | tail -n1) \
+              || { echo "$silent"; return; }
+            if [ "$approval" != "$CARRIER_BOT" ]; then
+              echo "the label was not added by $CARRIER_BOT"; return
+            fi
+            # The first line of carrier's last record. Who may write to the repository can
+            # edit a comment of the App, so an edited one counts for nothing.
+            record=$(gh api "repos/$GH_REPO/issues/$number/comments?per_page=100" --paginate \
+              | jq -r --arg bot "$CARRIER_BOT" '.[] | select(.user.login == $bot and (.body | startswith("<!-- carrier:approved ")))
+                  | if .created_at == .updated_at then .body | split("\n")[0] | rtrimstr("\r") else "edited" end' | tail -n1) \
+              || { echo "$silent"; return; }
+            case "$record" in
+              "<!-- carrier:approved head=$head base=$BASE -->") ;;
+              "") echo "an earlier version of carrier approved it, without saying which commit: merge it by hand." \
+                    "For an update of Dependabot you can also remove the label and comment '@dependabot recreate'"; return ;;
+              edited) echo "somebody edited the comment that says what carrier approved"; return ;;
+              *) echo "carrier approved another commit or another base branch, not $head for $BASE"; return ;;
+            esac
+            # Somebody else's fork can have the same commit, and CI of its own.
+            ci=$(gh api "repos/$GH_REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$head&event=pull_request&per_page=100" \
+              | jq -r --arg repo "$GH_REPO" --arg branch "$branch" '
+                  [.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped"
+                    and .head_repository.full_name == $repo and .head_branch == $branch)]
+                  | sort_by(.created_at) | last | .conclusion // "not done"') \
+              || { echo "$silent"; return; }
+            if [ "$ci" != success ]; then echo "CI of $head: $ci"; fi
+          }
+
+          open_by() { gh pr list --author "app/${1%\[bot\]}" --base "$BASE" --state open --limit 100 --json number --jq '.[].number'; }
+          # Whether a pull request by $1 from branch $2 is one this may merge. A repair of
+          # BASE needs BASE_FIXES, whatever AUTHOR and HEADS say; nothing else is one.
+          is_ours() {
+            case "$2" in
+              carrier/fix-base-*) [ -n "$BASE_FIXES" ] && [ "$1" = "$CARRIER_BOT" ] && [[ "$2" == "$BASE_FIXES"* ]] ;;
+              *) [ "$1" = "$AUTHOR" ] && [[ "$2" == "$HEADS"* ]] ;;
+            esac
+          }
+
+          numbers=${NUMBER:-$(open_by "$AUTHOR")}
+          if [ -z "$NUMBER" ] && [ -n "$BASE_FIXES" ] && [ "$CARRIER_BOT" != "$AUTHOR" ]; then
+            fixes=$(open_by "$CARRIER_BOT")
+            # First, because the others may wait for them.
+            numbers="$fixes $numbers"
+          fi
+          merged=""
+          for number in $numbers; do
+            pr=$(gh api "repos/$GH_REPO/pulls/$number")
+            author=$(jq -r .user.login <<<"$pr")
+            base=$(jq -r .base.ref <<<"$pr")
+            from=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
+            branch=$(jq -r .head.ref <<<"$pr")
+            if ! is_ours "$author" "$branch" || [ "$base" != "$BASE" ] || [ "$from" != "$GH_REPO" ]; then
+              say "#$number: not a pull request for $BASE that this merges"; continue
+            fi
+            head=$(jq -r .head.sha <<<"$pr")
+            labels=$(jq -r '"," + ([.labels[].name] | join(",")) + ","' <<<"$pr")
+            why=$(waits_for "$number" "$head" "$labels" "$branch")
+            if [ -n "$why" ]; then
+              say "#$number: left open, $why"
+              case "$why" in "an earlier version"*) echo "::warning::#$number: $why" ;; esac
+              continue
+            fi
+            if gh pr merge "$number" --merge --match-head-commit "$head"; then
+              say "#$number: merged at $head"
+              merged=yes
+            else
+              say "#$number: GitHub refused the merge, left open"
+            fi
+          done
+          if [ -n "$merged" ] && [ -n "$AFTER_MERGE" ]; then
+            if gh workflow run "$AFTER_MERGE" --ref "$BASE"; then
+              say "Started $AFTER_MERGE on $BASE"
+            else
+              say "GitHub did not start $AFTER_MERGE on $BASE: start it by hand"; exit 1
+            fi
+          fi

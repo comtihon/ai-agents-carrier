@@ -28,6 +28,8 @@ settings! {
         webhook_secret: Option<Secret> = secret("GITHUB_APP_WEBHOOK_SECRET"),
         client_id: Option<String> = optional("GITHUB_APP_CLIENT_ID"),
         client_secret: Option<Secret> = secret("GITHUB_APP_CLIENT_SECRET"),
+        /// Apps besides this one, which `github` steps name.
+        extra_apps: Vec<GitHubExtraApp> = github_extra_apps("GITHUB_EXTRA_APPS"),
         api_url: String = text("GITHUB_API_URL", "https://api.github.com"),
         web_url: String = text("GITHUB_WEB_URL", "https://github.com"),
         secret_kms_key: Option<String> = optional("GITHUB_SECRET_KMS_KEY"),
@@ -49,6 +51,57 @@ impl GitHub {
     /// sign its JWT.
     pub fn is_configured(&self) -> bool {
         self.app_id.is_some() && (self.kms_key_version.is_some() || self.private_key.is_some())
+    }
+}
+
+/// How every variable of an extra App begins. None of the main App's does, so
+/// no name can collide with them.
+pub(crate) const GITHUB_EXTRA_APP: &str = "GITHUB_EXTRA_APP_";
+
+/// A GitHub App besides the main one: `GITHUB_EXTRA_APP_<NAME>_ID` and
+/// `_PRIVATE_KEY` or `_KMS_KEY_VERSION`, dashes of the name as underscores.
+#[derive(Debug, Clone)]
+pub struct GitHubExtraApp {
+    pub name: String,
+    pub app_id: Option<String>,
+    pub kms_key_version: Option<String>,
+    pub private_key: Option<Secret>,
+}
+
+impl Reader<'_> {
+    /// What is wrong with one App is a warning: the steps that name it say so,
+    /// everything else works without it.
+    fn github_extra_apps(&mut self, variable: &str) -> Vec<GitHubExtraApp> {
+        let mut apps: Vec<GitHubExtraApp> = Vec::new();
+        for name in self.list(variable, &[]) {
+            let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+            let valid = name.len() <= 32
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && !name.ends_with('-')
+                && name != "main";
+            if !valid || !name.chars().all(allowed) || apps.iter().any(|app| app.name == name) {
+                self.warnings.push(format!(
+                    "{variable}: ignoring '{name}' (names are unique, not 'main', and have at most 32 lower case letters, digits and inner dashes)"
+                ));
+                continue;
+            }
+            let prefix = format!("{GITHUB_EXTRA_APP}{}", name.to_uppercase().replace('-', "_"));
+            let app = GitHubExtraApp {
+                app_id: self.optional(&format!("{prefix}_ID")),
+                kms_key_version: self.optional(&format!("{prefix}_KMS_KEY_VERSION")),
+                private_key: self.secret(&format!("{prefix}_PRIVATE_KEY")),
+                name,
+            };
+            if app.app_id.is_none() || app.kms_key_version.is_none() && app.private_key.is_none() {
+                self.warnings.push(format!(
+                    "{variable}: the App '{}' cannot be used without {prefix}_ID and {prefix}_PRIVATE_KEY or \
+                     {prefix}_KMS_KEY_VERSION",
+                    app.name
+                ));
+            }
+            apps.push(app);
+        }
+        apps
     }
 }
 

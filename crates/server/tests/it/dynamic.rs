@@ -145,4 +145,21 @@ async fn a_plan_is_approved_worked_off_and_shown() {
     assert_eq!((&row["status"], &row["job_id"]), (&json!("completed"), &json!("code")));
     assert!(planned.to_string().contains(run_id.as_str()), "{planned} does not name its run {run_id}");
     assert_eq!(done["steps"][0]["status"], "finished");
+    let result = &done["intermediate_outputs"]["develop"];
+    assert_eq!((&result["token_budget"], &result["budget_exceeded"]), (&json!(null), &json!(false)), "{result}");
+    assert_eq!(result["usage_unknown_jobs"], json!(["code"]));
+}
+
+#[tokio::test]
+async fn a_token_budget_that_is_none_is_refused_by_name() {
+    let api = api(Vec::new()).await;
+    for (budget, status) in [(json!(0), 422), (json!(-1), 422), (json!(1.5), 422), (json!(null), 201)] {
+        let step = json!({ "id": "develop", "type": "dynamic", "limits": { "token_budget": budget } });
+        let body = json!({ "id": "dyn", "name": "Dyn", "steps": [step] });
+        let answer = api.post("/api/v1/workflows", body).await;
+        let text = answer.json().to_string();
+        assert_eq!(answer.status.as_u16(), status, "{text}");
+        let named = text.contains("develop") && text.contains("limits.token_budget");
+        assert!(status == 201 || named, "{text}");
+    }
 }

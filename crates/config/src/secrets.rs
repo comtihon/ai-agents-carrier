@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::env::Vars;
 use crate::reader::Reader;
-use crate::settings::{SecretsBackend, SecretsConfig, Settings};
+use crate::settings::{SecretsBackend, SecretsConfig, Settings, GITHUB_EXTRA_APP};
 
 /// Reads one secret version, `projects/*/secrets/*/versions/*`.
 #[async_trait]
@@ -76,7 +76,7 @@ impl SecretRef {
 /// Names that hold carrier's own access keys and signing material, or
 /// credentials only a built-in integration may use. Never handed to an agent,
 /// a data source or a step, whatever refers to them.
-const CARRIER_ONLY: [&str; 25] = [
+const CARRIER_ONLY: [&str; 26] = [
     "WEBHOOK_SECRET",
     "SLACK_BOT_TOKEN",
     "SLACK_SIGNING_SECRET",
@@ -95,6 +95,7 @@ const CARRIER_ONLY: [&str; 25] = [
     "GITHUB_APP_CLIENT_SECRET",
     "MANAGEMENT_MCP_API_KEY",
     "MCP_DATASOURCES_API_KEY",
+    "INTEGRATION_SECRET_LOCAL_KEY",
     "DATASOURCE_GRANT_SIGNING_KEY",
     "BRAIN_GRANT_SIGNING_KEY",
     "CALLBACK_GRANT_SIGNING_KEY",
@@ -106,8 +107,15 @@ const CARRIER_ONLY: [&str; 25] = [
 
 const CREDENTIAL_SUFFIXES: [&str; 5] = ["_API_KEY", "_TOKEN", "_SECRET", "_JSON", "_CREDENTIALS"];
 
+/// Names made from what a deployment calls its extra GitHub Apps. In any case,
+/// as they are read.
+fn is_of_extra_app(name: &str) -> bool {
+    name.to_uppercase().starts_with(GITHUB_EXTRA_APP)
+}
+
 fn is_forwardable(name: &str) -> bool {
-    CREDENTIAL_SUFFIXES.iter().any(|s| name.ends_with(s)) && !CARRIER_ONLY.contains(&name)
+    let credential = CREDENTIAL_SUFFIXES.iter().any(|s| name.ends_with(s));
+    credential && !CARRIER_ONLY.contains(&name) && !is_of_extra_app(name)
 }
 
 /// Configuration values by name: from the environment, or, for the names in
@@ -340,5 +348,14 @@ mod tests {
         let (secrets, _) = secrets(r#"{"HUB_TOKEN": "h", "GBRAIN_API_KEY": "g"}"#, vars);
         assert_eq!(secrets.forwardable_names(), ["HUB_TOKEN", "JIRA_API_TOKEN"]);
         assert!(secrets.is_forwardable("HUB_TOKEN") && !secrets.is_forwardable("GBRAIN_API_KEY"));
+    }
+
+    #[test]
+    fn keys_of_extra_github_apps_are_never_forwarded() {
+        let names = ["GITHUB_EXTRA_APP_ANY_NAME_PRIVATE_KEY", "GITHUB_EXTRA_APP_X_SECRET", "github_extra_app_x_TOKEN"];
+        let (secrets, _) = secrets(r#"{"GITHUB_EXTRA_APP_Y_TOKEN": "y"}"#, &names.map(|name| (name, "x")));
+        assert!(secrets.forwardable_names().is_empty());
+        // Templates and logs go by the name alone.
+        assert!(carrier_net::mask::is_secret_name(names[0]));
     }
 }

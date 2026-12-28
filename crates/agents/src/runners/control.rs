@@ -25,13 +25,21 @@ const SEEN_EVERY: Duration = Duration::from_secs(60);
 /// A machine that does not take a frame in this time is gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the machine may take to answer a close.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Whether the machine took `frame`.
 async fn send(socket: &mut BoxSocket, frame: Frame) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(frame)).await, Ok(Ok(())))
 }
 
+/// Close `socket` and read until the machine has closed too. Dropped earlier,
+/// anything the machine still sends resets the connection, and the close code
+/// that tells it why may be lost with it.
 async fn close(socket: &mut BoxSocket) {
     let _ = tokio::time::timeout(SEND_TIMEOUT, socket.close()).await;
+    let ended = async { while !matches!(socket.next().await, None | Some(Frame::Close { .. })) {} };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, ended).await;
 }
 
 /// Entry points for the server's two runner socket routes. Authenticate
@@ -70,6 +78,7 @@ impl RunnerSockets {
         let (session, Orders { mut messages, mut closing }) = Session::new(&runner.id);
         if !self.hub.attach(&session) {
             send(&mut socket, Frame::Close { code: CLOSE_SUPERSEDED, reason: String::new() }).await;
+            close(&mut socket).await;
             return;
         }
         self.seen(&runner.id, true).await;

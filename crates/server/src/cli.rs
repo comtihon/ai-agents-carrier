@@ -52,7 +52,10 @@ fn command(args: &[String]) -> Result<Command> {
 /// besides the built-in step types.
 pub async fn run(args: &[String], plugins: Vec<Box<dyn Plugin>>) -> ExitCode {
     let outcome = match command(args) {
-        Ok(Command::Serve) => serve(plugins).await.map(|()| true),
+        Ok(Command::Serve) => {
+            let served = serve(plugins).await;
+            served.inspect_err(|error| tracing::error!(%error, "carrier stopped")).map(|()| true)
+        }
         Ok(Command::Check) => check(plugins).await,
         Ok(Command::Healthcheck) => healthcheck().await.map(|()| true),
         Ok(Command::Help) => {

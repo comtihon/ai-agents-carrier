@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use super::http::HttpSession;
 use super::protocol::{call_tool, list_tools, Rpc};
 use super::stdio::StdioServer;
-use crate::github::{GitHub, Permissions};
+use crate::github::{forges_approval, GitHub, Permissions};
 use crate::shared::http::{context, ApiResult};
 
 /// Everything done in one session, a slow tool included.
@@ -77,6 +77,10 @@ impl Upstream {
 
     /// Call a tool; the raw result, which may say `isError`.
     pub async fn call_tool(&self, tool: &str, arguments: &Object, narrowing: &Narrowing) -> Result<Value> {
+        // Steps of workflows hand on what agents and strangers wrote, too.
+        if self.server.auth == McpAuth::GithubApp && forges_approval(tool, arguments) {
+            return Err(Error::Forbidden("only carrier writes what looks like its approval".into()));
+        }
         self.ask(Ask::Call(tool, arguments), narrowing).await
     }
 

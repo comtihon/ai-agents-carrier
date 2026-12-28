@@ -3,9 +3,12 @@ use std::sync::Arc;
 use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::{Json as Body, RequestExt};
+use carrier_core::model::Permission;
 use carrier_core::{json, Error, Object};
 use carrier_integrations::github::manifest::{CarrierUrls, ManifestRequest};
-use carrier_integrations::github::{GitHubSettingsRequest, InstallationView, SetupQuery};
+use carrier_integrations::github::{
+    AppManifestRequest, AppRequest, GitHubSettingsRequest, InstallationView, SetupQuery,
+};
 
 use super::{opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
 use crate::app::Services;
@@ -32,6 +35,12 @@ pub(super) fn routes() -> Routes {
         .get("/integrations/github/installations", installations)
         .post("/integrations/github/installations/{id}/refresh", refresh)
         .delete("/integrations/github/installations/{id}", disconnect)
+        .get("/integrations/github/apps", apps)
+        .put("/integrations/github/apps/{name}", save_app)
+        .delete("/integrations/github/apps/{name}", delete_app)
+        .post("/integrations/github/apps/{name}/test", test_app)
+        .post("/integrations/github/apps/{name}/manifest", start_app_manifest)
+        .get("/integrations/github/app-names", app_names)
         .get("/integrations/github/policy", policy)
         .put("/integrations/github/policy", save_policy)
         .open(Method::POST, EVENTS, receive)
@@ -104,6 +113,15 @@ async fn setup_done(app: Arc<Services>, mut request: Request) -> Result<Admitted
     Ok(to_ui(&app, &format!("github-setup-{status}")))
 }
 
+fn urls(app: &Services) -> CarrierUrls {
+    CarrierUrls {
+        base: app.settings.app.base_url.trim_end_matches('/').to_owned(),
+        events: public_url(&app.settings, EVENTS),
+        setup: public_url(&app.settings, SETUP),
+        manifest_callback: public_url(&app.settings, MANIFEST_CALLBACK),
+    }
+}
+
 async fn start_manifest(
     State(app): App,
     User(caller): User,
@@ -111,13 +129,7 @@ async fn start_manifest(
     Json(request): Json<ManifestRequest>,
 ) -> ApiResult {
     let actor = super_admin(&caller)?;
-    let urls = CarrierUrls {
-        base: app.settings.app.base_url.trim_end_matches('/').to_owned(),
-        events: public_url(&app.settings, EVENTS),
-        setup: public_url(&app.settings, SETUP),
-        manifest_callback: public_url(&app.settings, MANIFEST_CALLBACK),
-    };
-    answer(parts.github.start_manifest(&request, &urls, actor.as_deref()).await?)
+    answer(parts.github.start_manifest(&request, &urls(&app), actor.as_deref()).await?)
 }
 
 /// Where GitHub sends the browser after it created the App; authenticated by
@@ -135,6 +147,53 @@ async fn manifest_done(app: Arc<Services>, mut request: Request) -> Result<Admit
         }
     };
     Ok(to_ui(&app, &format!("github-app-{status}")))
+}
+
+async fn apps(User(caller): User, Extension(parts): Integrations) -> ApiResult {
+    super_admin(&caller)?;
+    answer(parts.github.describe_apps().await?)
+}
+
+async fn save_app(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(name): Param<String>,
+    Json(update): Json<AppRequest>,
+) -> ApiResult {
+    parts.github.save_app(&name, &update, super_admin(&caller)?.as_deref()).await?;
+    answer(parts.github.describe_app(&name).await?)
+}
+
+async fn delete_app(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(name): Param<String>,
+) -> ApiResult<StatusCode> {
+    super_admin(&caller)?;
+    parts.github.delete_app(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_app(User(caller): User, Extension(parts): Integrations, Param(name): Param<String>) -> ApiResult {
+    super_admin(&caller)?;
+    answer(parts.github.test_app(&name).await?)
+}
+
+async fn start_app_manifest(
+    State(app): App,
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(name): Param<String>,
+    Json(request): Json<AppManifestRequest>,
+) -> ApiResult {
+    let actor = super_admin(&caller)?;
+    answer(parts.github.start_app_manifest(&name, &request, &urls(&app), actor.as_deref()).await?)
+}
+
+/// For whoever edits workflows: the names and nothing else.
+async fn app_names(User(caller): User, Extension(parts): Integrations) -> ApiResult {
+    caller.require(Permission::Write)?;
+    answer(json!({ "names": parts.github.app_names().await? }))
 }
 
 async fn installations(User(caller): User, Extension(parts): Integrations) -> ApiResult {

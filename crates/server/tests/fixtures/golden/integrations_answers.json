@@ -147,7 +147,7 @@
  "github manifest": {
   "status": 422,
   "body": {
-   "detail": "no KMS key is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY), so the App's private key could not be stored; set one, or create the App by hand"
+   "detail": "no key to encrypt secrets with is configured (GITHUB_SECRET_KMS_KEY / INTEGRATION_SECRET_KMS_KEY / INTEGRATION_SECRET_LOCAL_KEY), so the App's private key could not be stored; set one, or create the App by hand"
   }
  },
  "sentry, nothing": {

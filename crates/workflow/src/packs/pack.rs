@@ -34,11 +34,19 @@ pub struct PackDefinition {
     pub use_storage: bool,
     #[serde(default)]
     pub keep_runs: Option<u32>,
+    /// Housekeeping fails and runs again at its next time; work somebody waits
+    /// for should wait for the quota.
+    #[serde(default = "yes")]
+    pub fail_on_quota: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl PackDefinition {
     /// The same part of a stored workflow.
-    fn of(workflow: &WorkflowDefinition) -> Self {
+    pub(super) fn of(workflow: &WorkflowDefinition) -> Self {
         let mut steps = workflow.steps.clone();
         normalize_edges(&mut steps);
         Self {
@@ -51,6 +59,7 @@ impl PackDefinition {
             use_meta_llm: workflow.use_meta_llm,
             use_storage: workflow.use_storage,
             keep_runs: workflow.keep_runs,
+            fail_on_quota: workflow.fail_on_quota,
         }
     }
 
@@ -112,9 +121,45 @@ pub struct Pack {
     pub integration: String,
     pub workflows: Vec<PackWorkflow>,
     pub agents: Vec<AgentDefinition>,
+    /// Earlier versions of `workflows`: an installed one that is still like that
+    /// was changed by nobody.
+    pub earlier: Vec<PackWorkflow>,
+    /// Installed by a setup somebody selected (see [`super::setups`]). By
+    /// itself carrier creates at most its workflows, switched off (see
+    /// [`super::IntegrationScopes::is_deployed`]).
+    pub on_request: bool,
 }
 
 impl Pack {
+    /// A pack that is part of the program: the texts of its workflows and
+    /// agents. It is installed on request.
+    pub fn embedded(integration: &str, workflows: &[&str], agents: &[&str]) -> Result<Self> {
+        let agent = |text: &&str| serde_norway::from_str(text).map_err(|e| Error::Invalid(format!("pack agent: {e}")));
+        Ok(Self {
+            integration: integration.to_owned(),
+            workflows: workflows.iter().map(|text| PackWorkflow::parse(text)).collect::<Result<_>>()?,
+            agents: agents.iter().map(agent).collect::<Result<_>>()?,
+            earlier: Vec::new(),
+            on_request: true,
+        })
+    }
+
+    /// With `texts`, earlier versions of its workflows.
+    pub fn with_earlier(mut self, texts: &[&str]) -> Result<Self> {
+        for text in texts {
+            let earlier = PackWorkflow::parse(text)?;
+            let (key, version) = (&earlier.default_key, &earlier.pack_version);
+            let current = self.workflow(key).map(|workflow| &workflow.pack_version);
+            if current.is_none_or(|current| current == version) {
+                return Err(Error::Invalid(format!(
+                    "'{key}' {version} is no earlier version of a workflow of the pack"
+                )));
+            }
+            self.earlier.push(earlier);
+        }
+        Ok(self)
+    }
+
     /// Read `dir/*.yaml` and `dir/agents/*.yaml`. A malformed file is logged
     /// and left out; `None` when no workflow remains.
     pub fn load(dir: &Path, integration: &str) -> Option<Self> {
@@ -135,10 +180,20 @@ impl Pack {
                 Err(error) => tracing::error!(integration, file, %error, "pack agent skipped"),
             }
         }
-        (!workflows.is_empty()).then(|| Self { integration: integration.to_owned(), workflows, agents })
+        (!workflows.is_empty()).then(|| Self {
+            integration: integration.to_owned(),
+            workflows,
+            agents,
+            earlier: Vec::new(),
+            on_request: false,
+        })
     }
 
-    /// Value of `managed_by` on workflows this pack created.
+    pub(super) fn workflow(&self, key: &str) -> Option<&PackWorkflow> {
+        self.workflows.iter().find(|workflow| workflow.default_key == key)
+    }
+
+    /// Value of `managed_by` on workflows and agents this pack created.
     pub(super) fn managed_by(&self) -> String {
         format!("integration:{}", self.integration)
     }

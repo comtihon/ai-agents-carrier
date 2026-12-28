@@ -247,6 +247,9 @@ impl RunService {
         step: Option<&str>,
         error: &str,
     ) -> Result<()> {
+        // Error reporting groups by message: one group per place that fails.
+        let place = step.map_or_else(String::new, |step| format!(", step '{step}'"));
+        tracing::error!(run = %writer.run_id, error, "workflow '{}'{place} failed", workflow.id);
         let fail = |run: &mut Run| {
             if let Some(step) = step {
                 fail_step(run, step, error);
