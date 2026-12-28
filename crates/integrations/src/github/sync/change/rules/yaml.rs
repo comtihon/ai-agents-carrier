@@ -57,29 +57,31 @@ pub(super) fn nodes(text: &str) -> Result<Vec<Node>, (usize, String)> {
         let line = span.start.line();
         let refuse = |why: &str| Err((line, why.to_owned()));
         let (kind, value, style) = match event {
-            Event::DocumentStart(_, version) => {
+            Event::DocumentStart { version, .. } => {
                 documents += 1;
                 if documents > 1 || version.is_some() {
                     return refuse("it must be a single YAML document without directives");
                 }
                 continue;
             }
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 open.pop();
                 next(&mut open);
                 continue;
             }
-            Event::Scalar(_, _, anchor, ref tag)
-            | Event::SequenceStart(_, anchor, ref tag)
-            | Event::MappingStart(_, anchor, ref tag)
-                if anchor != 0 || tag.is_some() =>
+            Event::Scalar { anchor_id, ref tag, .. }
+            | Event::SequenceStart { anchor_id, ref tag, .. }
+            | Event::MappingStart { anchor_id, ref tag, .. }
+                if anchor_id != 0 || tag.is_some() =>
             {
                 return refuse("anchors and tags are not allowed");
             }
-            Event::Scalar(value, style, ..) => (Kind::Scalar, value.into_owned(), style),
-            Event::SequenceStart(..) => (Kind::List, String::new(), ScalarStyle::Plain),
-            Event::MappingStart(..) => (Kind::Map, String::new(), ScalarStyle::Plain),
-            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Comment(..) => continue,
+            Event::Scalar { value, style, .. } => (Kind::Scalar, value.into_owned(), style),
+            Event::SequenceStart { .. } => (Kind::List, String::new(), ScalarStyle::plain()),
+            Event::MappingStart { .. } => (Kind::Map, String::new(), ScalarStyle::plain()),
+            Event::StreamStart { .. } | Event::StreamEnd { .. } | Event::DocumentEnd { .. } | Event::Comment { .. } => {
+                continue;
+            }
             _ => return refuse("aliases are not allowed"),
         };
         let mut place = None;
