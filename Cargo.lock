@@ -498,7 +498,7 @@ name = "carrier-agents"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bollard",
  "carrier-core",
  "carrier-expr",
@@ -531,7 +531,7 @@ name = "carrier-auth"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "boa_engine",
  "carrier-core",
  "carrier-net",
@@ -585,7 +585,7 @@ name = "carrier-datasources"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "carrier-auth",
  "carrier-core",
  "carrier-expr",
@@ -666,7 +666,7 @@ name = "carrier-integrations"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "carrier-agents",
  "carrier-auth",
  "carrier-core",
@@ -706,7 +706,7 @@ dependencies = [
  "aho-corasick",
  "async-trait",
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "carrier-core",
  "chrono",
  "crc32c",
@@ -731,7 +731,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "carrier-agents",
  "carrier-auth",
  "carrier-config",
@@ -771,7 +771,7 @@ name = "carrier-steps"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bollard",
  "carrier-core",
  "carrier-datasources",
@@ -803,7 +803,7 @@ name = "carrier-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "carrier-core",
  "carrier-graph",
  "carrier-net",
