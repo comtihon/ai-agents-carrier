@@ -11,6 +11,7 @@ use carrier_core::step::StepType;
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{NodeContext, NodeOutcome};
 use carrier_net::EgressPolicy;
+use carrier_store::memory::MemoryLeaseStore;
 use chrono::Utc;
 use futures::FutureExt;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -22,24 +23,24 @@ use crate::shared::secrets::SecretInput;
 use crate::shared::settings::IntegrationDoc;
 use crate::shared::signature;
 use crate::testing::{
-    build, clients, context, done, fatal, object, run, vault, workflow, MemoryKv, MemoryRepo, Starter,
+    build, clients, context, done, fatal, object, run, vault, workflow, MemoryKv, MemoryRepo, Runs, Starter,
 };
 
 /// A gbrain that implements the executor contract, with its token endpoint.
-struct Fake {
+pub(super) struct Fake {
     server: MockServer,
-    state: Arc<FakeState>,
+    pub(super) state: Arc<FakeState>,
 }
 
 #[derive(Default)]
-struct FakeState {
+pub(super) struct FakeState {
     /// Calls of tools with the authorization and run id they came with.
-    calls: Mutex<Vec<(String, Object, String, String)>>,
-    busy: Mutex<u32>,
-    events: Mutex<Vec<Value>>,
-    items: Mutex<Vec<Value>>,
+    pub(super) calls: Mutex<Vec<(String, Object, String, String)>>,
+    pub(super) busy: Mutex<u32>,
+    pub(super) events: Mutex<Vec<Value>>,
+    pub(super) items: Mutex<Vec<Value>>,
     /// Bearers it accepts; empty = any.
-    accepts: Mutex<Vec<String>>,
+    pub(super) accepts: Mutex<Vec<String>>,
     minted: Mutex<Vec<(String, String)>>,
 }
 
@@ -120,7 +121,7 @@ impl FakeState {
 }
 
 impl Fake {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let server = MockServer::start().await;
         let state = Arc::new(FakeState::default());
         let script = Arc::clone(&state);
@@ -133,7 +134,7 @@ impl Fake {
         format!("{}/mcp", self.server.uri())
     }
 
-    fn deployment(&self, key: &str) -> BrainDeployment {
+    pub(super) fn deployment(&self, key: &str) -> BrainDeployment {
         BrainDeployment {
             url: self.url(),
             auth: BrainAuth::ApiKey(key.into()),
@@ -155,12 +156,12 @@ impl Fake {
         BrainDeployment { auth: BrainAuth::ClientCredentials(client), ..self.deployment("") }
     }
 
-    fn calls(&self, tool: &str) -> Vec<Object> {
+    pub(super) fn calls(&self, tool: &str) -> Vec<Object> {
         let calls = self.state.calls.lock().unwrap();
         calls.iter().filter(|call| call.0 == tool).map(|call| call.1.clone()).collect()
     }
 
-    fn add_event(&self, kind: &str) {
+    pub(super) fn add_event(&self, kind: &str) {
         let mut events = self.state.events.lock().unwrap();
         let n = events.len() + 1;
         events.push(json!({"id": format!("ev-{n}"), "cursor": format!("c{n:04}"), "type": kind, "source_id": "src",
@@ -168,22 +169,37 @@ impl Fake {
     }
 }
 
-struct Setup {
+pub(super) struct Setup {
     settings: Arc<MemoryRepo<IntegrationDoc>>,
-    brains: Arc<Brains>,
+    pub(super) brains: Arc<Brains>,
 }
 
-fn config(global: Option<BrainDeployment>) -> BrainsConfig {
+pub(super) fn config(global: Option<BrainDeployment>) -> BrainsConfig {
     BrainsConfig { global, ..BrainsConfig::default() }
 }
 
-fn setup(config: BrainsConfig) -> Setup {
+pub(super) fn setup(config: BrainsConfig) -> Setup {
     let settings = Arc::new(MemoryRepo::default());
     let brains = brains_on(config, &settings, &["127.0.0.1", "gbrain.internal"]);
     Setup { settings, brains }
 }
 
-fn brains_on(config: BrainsConfig, settings: &Arc<MemoryRepo<IntegrationDoc>>, internal: &[&str]) -> Arc<Brains> {
+/// The server-wide jobs of a carrier with these brains and nothing else.
+fn jobs(brains: &Arc<Brains>) -> Arc<ServerJobs> {
+    Arc::new(ServerJobs::new(ServerJobsDeps {
+        brains: Arc::clone(brains),
+        values: Arc::new(MemoryKv::default()),
+        leases: Arc::new(MemoryLeaseStore::default()),
+        runs: Arc::new(Runs::default()),
+        workflows: Arc::new(MemoryRepo::default()),
+    }))
+}
+
+pub(super) fn brains_on(
+    config: BrainsConfig,
+    settings: &Arc<MemoryRepo<IntegrationDoc>>,
+    internal: &[&str],
+) -> Arc<Brains> {
     let teams = MemoryRepo::<Team>::default();
     for (id, name) in [("t-p", "Personal"), ("t-sc", "Supply")] {
         let team = Team { id: id.into(), name: name.into(), created_at: Utc::now() };
@@ -204,7 +220,7 @@ fn call(client: &BrainClient, tool: &'static str) -> impl std::future::Future<Ou
     async move { client.call(tool, &Object::new(), BrainCall::default()).await }
 }
 
-fn request(value: Value) -> BrainSettingsRequest {
+pub(super) fn request(value: Value) -> BrainSettingsRequest {
     serde_json::from_value(value).unwrap()
 }
 
@@ -491,7 +507,7 @@ async fn maintenance_runs_until_done_and_waits_out_a_busy_brain() {
     let setup = setup(config(Some(fake.deployment("k"))));
     *fake.state.busy.lock().unwrap() = 1;
     let step = json!({"id": "sync", "type": "gbrain_maintenance", "phase": "sync", "source_id": "{src}"});
-    let node = build(&BrainMaintenanceStep::new(setup.brains.clone()), step, json!([])).unwrap();
+    let node = build(&BrainMaintenanceStep::new(jobs(&setup.brains)), step, json!([])).unwrap();
     let state = json!({"src": "repo-1"});
     let Ok(NodeOutcome::Again { after, scratch, .. }) = run(&node, state.clone()).await else { panic!("not busy") };
     // What gbrain asked for, but at least half a second.
@@ -521,7 +537,7 @@ async fn a_busy_brain_is_asked_again_with_the_progress_so_far() {
     let fake = Fake::start().await;
     let setup = setup(config(Some(fake.deployment("k"))));
     let step = json!({"id": "s", "type": "gbrain_maintenance", "phase": "sync"});
-    let node = build(&BrainMaintenanceStep::new(setup.brains.clone()), step, json!([])).unwrap();
+    let node = build(&BrainMaintenanceStep::new(jobs(&setup.brains)), step, json!([])).unwrap();
     let progress = json!({"busy": 0, "outcome": {
         "phase": "sync", "done": false, "batches": 2, "cursor": "c2", "spent_usd": 0.8, "busy_waits": 0,
         "stats": {"processed": 20, "written": 0, "skipped": 0, "errors": 0}, "stopped": null}});
@@ -549,7 +565,7 @@ async fn maintenance_stops_at_its_limits() {
     ] {
         let mut step = json!({"id": "s", "type": "gbrain_maintenance", "phase": "embed"});
         step.as_object_mut().unwrap().extend(object(limits));
-        let node = build(&BrainMaintenanceStep::new(setup.brains.clone()), step, json!([])).unwrap();
+        let node = build(&BrainMaintenanceStep::new(jobs(&setup.brains)), step, json!([])).unwrap();
         let update = done(run(&node, json!({"budget": 1.0})).await);
         assert_eq!((&update["s"]["batches"], &update["s"]["stopped"]), (&json!(batches), &stopped));
         assert_eq!(update["s"]["done"], false);
@@ -564,10 +580,10 @@ async fn steps_say_what_is_wrong() {
     let fake = Fake::start().await;
     let good = setup(config(Some(fake.deployment("k")))).brains;
     let refused = |kind: &dyn StepType, step: Value| build(kind, step, json!([])).err().unwrap().to_string();
-    let call = BrainCallStep::new(good.clone());
+    let call = BrainCallStep::new(jobs(&good));
     let error = refused(&call, json!({"id": "x", "type": "gbrain_call", "operation": "delete_page"}));
     assert!(error.contains("step 'x': gbrain operation 'delete_page' is not allowed"), "{error}");
-    let error = refused(&BrainMaintenanceStep::new(good.clone()), json!({"id": "x", "type": "gbrain_maintenance"}));
+    let error = refused(&BrainMaintenanceStep::new(jobs(&good)), json!({"id": "x", "type": "gbrain_maintenance"}));
     assert!(error.contains("needs a phase"), "{error}");
     assert!(refused(&BrainNextItemStep, json!({"id": "x", "type": "gbrain_next_item"})).contains("needs items"));
     let trigger = json!({"id": "x", "type": "gbrain_events", "poll_interval_s": 1});
@@ -575,17 +591,17 @@ async fn steps_say_what_is_wrong() {
 
     let none = setup(config(None)).brains;
     let mut step = json!({"id": "s", "type": "gbrain_call", "operation": "search"});
-    let node = build(&BrainCallStep::new(none.clone()), step.clone(), json!([])).unwrap();
+    let node = build(&BrainCallStep::new(jobs(&none)), step.clone(), json!([])).unwrap();
     let error = fatal(run(&node, json!({})).await);
     assert_eq!(error, "gbrain_call failed: gbrain brain 'global' is not configured");
     step["ignore_errors"] = json!(true);
-    let node = build(&BrainCallStep::new(none), step, json!([])).unwrap();
+    let node = build(&BrainCallStep::new(jobs(&none)), step, json!([])).unwrap();
     let Ok(NodeOutcome::SoftFailed { update, .. }) = run(&node, json!({})).await else { panic!() };
     assert_eq!((&update["s"]["ok"], &update["s"]["operation"]), (&json!(false), &json!("search")));
 
     let only = BrainsConfig { call_operations: vec!["whoami".into()], ..config(None) };
     let error =
-        refused(&BrainCallStep::new(setup(only).brains), json!({"id": "s", "type": "x", "operation": "search"}));
+        refused(&BrainCallStep::new(jobs(&setup(only).brains)), json!({"id": "s", "type": "x", "operation": "search"}));
     assert!(error.contains("(allowed: whoami;"), "{error}");
 }
 
@@ -594,7 +610,7 @@ async fn an_agentic_loop_submits_each_item_once_within_its_budget() {
     let fake = Fake::start().await;
     *fake.state.items.lock().unwrap() = (0..4).map(|n| json!({"item_id": format!("i{n}"), "max_usd": 0.6})).collect();
     let brains = setup(config(Some(fake.deployment("k")))).brains;
-    let call = BrainCallStep::new(brains);
+    let call = BrainCallStep::new(jobs(&brains));
     let plan = json!({"id": "plan", "type": "gbrain_call", "operation": "plan_maintenance",
         "arguments": {"phase": "synthesize"}});
     let next = json!({"id": "next", "type": "gbrain_next_item", "items": "{plan.result.items}", "max_usd": 1.5,
@@ -641,7 +657,7 @@ impl Outbox {
         let workflows = Arc::new(MemoryRepo::default());
         workflows.put(&workflow(json!([step]))).await.unwrap();
         let (starter, store) = (Arc::new(Starter::default()), Arc::new(MemoryKv::default()));
-        let events = BrainEvents::new(brains, workflows.clone(), starter.clone(), store.clone());
+        let events = BrainEvents::new(jobs(&brains), workflows.clone(), starter.clone(), store.clone());
         Self { fake, starter, store, workflows, events: Arc::new(events) }
     }
 
@@ -679,7 +695,8 @@ async fn each_new_event_starts_one_run() {
     assert_eq!(
         request.state["trigger_info"],
         json!({
-        "source": "gbrain", "type": "source_changed", "event_id": "ev-2", "brain": "global", "step_id": "on_change"})
+        "source": "gbrain", "type": "source_changed", "event_id": "ev-2", "event_key": "key-2",
+        "brain": "global", "step_id": "on_change"})
     );
 }
 

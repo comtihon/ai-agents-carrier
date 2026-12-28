@@ -31,6 +31,9 @@ pub struct WorkflowScope {
     pub fail_on_quota: bool,
     pub brain_access: BrainAccess,
     pub brain_write_prefixes: Vec<String>,
+    /// Its steps may name the brain of another team: only administrators of
+    /// gbrain can save such a workflow.
+    pub is_gbrains: bool,
 }
 
 impl WorkflowScope {
@@ -42,6 +45,7 @@ impl WorkflowScope {
             fail_on_quota: workflow.fail_on_quota,
             brain_access: workflow.brain_access,
             brain_write_prefixes: workflow.brain_write_prefixes.clone(),
+            is_gbrains: workflow.integration.as_deref() == Some("gbrain"),
         }
     }
 }
@@ -333,6 +337,7 @@ impl AgentExecutor {
                 .brain_prefixes(call.state)
                 .unwrap_or_else(|| workflow.brain_write_prefixes.clone()),
             team_id: workflow.team_id.clone(),
+            brain_team: config.brain_team(call.state).filter(|_| workflow.is_gbrains),
             workspace_run_id: workspace_run.unwrap_or_else(|| call.run_id.to_owned()),
             project_id: call.state.get("project_id").and_then(Value::as_str).unwrap_or_default().to_owned(),
         };

@@ -13,7 +13,12 @@ workflow: an ordinary workflow definition (`name`, `description`, `steps`,
 `brain_access`, …, no `id`) plus
 
 - `default_key`: stable name of the default workflow (`sync-on-change`);
-- `pack_version`: bumped when the file changes.
+- `pack_version`: bumped when the file changes;
+- `per_server: true`: there is one for all scopes that share a server (gbrain:
+  brains with the same URL), not one per scope;
+- `split_from`: the default workflow that did this work before. When *recreate*
+  replaces an older version of that one while it is on, this one is switched
+  on, so that nothing stops running.
 
 `agents/*.yaml` holds agent definitions the pack's workflows use; each is
 created once if absent and never overwritten.
@@ -76,16 +81,24 @@ the same, and the log names those workflows (`other workflows use a shipped agen
   deployment-configured scopes. Deleting a default workflow does not bring it
   back on restart. If creating one fails, carrier tries again at the next start.
   GitHub's are created by themselves [in one case only](#switched-off).
+  A `per_server` workflow is created in one scope of each server only: where
+  the workflow it was split from is on, else in the first one. Copies that
+  earlier versions created in every scope are neither changed nor deleted.
 - **List.** `GET /api/v1/integrations/{integration}/default-workflows[?team_id=]`
   → `[{default_key, workflow_id, state, enabled, name, description,
   pack_version, installed_version, awaits_setup, scope}]`, `state` being `default`
   (unchanged), `modified` (edited, or from an older pack version) or
   `missing` (deleted). Turning a workflow on or off is not a modification.
+  A `per_server` workflow also has `per_server: true`; its `scope` says where
+  it is, which may be another team than was asked for, and `duplicates` lists
+  the ids of left-over copies in other scopes (the one that is on counts as
+  the workflow). They can be deleted.
 - **Recreate.** `POST /api/v1/integrations/{integration}/default-workflows/recreate`
   with `{team_id?}` resets every default workflow of the scope to the pack and
   creates missing ones → `{recreated: [ids], created: [ids]}`. Each keeps its
   on/off state. A workflow that has the id but is not managed by the pack is
-  left alone.
+  left alone. A `per_server` workflow is reset only from the scope it is in;
+  `switched_on: [ids]` names those switched on because of `split_from`.
 - **Duplicate.** `POST /api/v1/workflows/{id}/duplicate` with `{name?}` copies
   any workflow the caller can see: new id (`<id>-copy-<hex>`), `enabled:
   false`, same steps and scope, owned by the caller. It keeps `integration` but

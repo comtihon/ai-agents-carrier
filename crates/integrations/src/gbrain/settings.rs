@@ -258,6 +258,16 @@ pub(super) fn check_url(what: &str, url: &str, egress: &EgressPolicy) -> Result<
     Ok(text.to_owned())
 }
 
+/// Host, port and path of a checked URL in one spelling. Other names of a host
+/// (DNS aliases, its address, a proxy) cannot be recognised.
+pub(super) fn server_of(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url.trim()) else { return url.trim().to_owned() };
+    let host = parsed.host_str().unwrap_or_default().trim_end_matches('.');
+    let host = if matches!(host, "127.0.0.1" | "[::1]") { "localhost" } else { host };
+    let port = parsed.port_or_known_default().unwrap_or_default();
+    format!("{host}:{port}{}", parsed.path().trim_end_matches('/'))
+}
+
 fn matches(pattern: &str, text: &str) -> Result<bool> {
     Ok(Regex::new(pattern).map_err(Error::internal)?.is_match(text))
 }
