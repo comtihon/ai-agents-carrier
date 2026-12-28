@@ -183,7 +183,7 @@ pub(super) fn check(file: &Versions<'_>, allow: &BTreeSet<Kind>, known: &BTreeSe
     }
     let mut check = Check { allow, known, lines, tokens: BTreeMap::new(), settled: BTreeSet::new(), found: Vec::new() };
     for (old, new) in old.iter().zip(&new).filter(|(_, new)| new.kind == yaml::Kind::Scalar) {
-        if old.value != new.value || old.style != new.style {
+        if old.value != new.value || old.style.kind() != new.style.kind() {
             check.value(old, new);
         }
     }
@@ -236,7 +236,7 @@ impl Check<'_> {
         if !self.allow.contains(&kind) {
             return self.refuse(first..=last, format!("{} may not change here", name(&new.path)));
         }
-        if matches!(new.style, ScalarStyle::Literal | ScalarStyle::Folded) {
+        if matches!(new.style, ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }) {
             return self.block(old, new, role);
         }
         if [old, new].iter().any(|node| node.span.start.line() != first || node.span.end.line() != first) {
@@ -246,7 +246,7 @@ impl Check<'_> {
             Role::Uses => action(&old.value, &new.value, self.known),
             Role::Image => image(&old.value, &new.value, self.known),
             Role::Script => script_line(&old.value, &new.value),
-            Role::Tool if new.style == ScalarStyle::Plain && versions::loses_digits(&new.value) => {
+            Role::Tool if new.style.is_plain() && versions::loses_digits(&new.value) => {
                 Err(format!("{0} without quotes is a number and loses its zero: write '{0}'", new.value))
             }
             Role::Tool => versions::tool(&old.value, &new.value),
@@ -265,7 +265,7 @@ impl Check<'_> {
     /// The lines of a script below its key. They are found by their
     /// indentation, which is what makes them part of it.
     fn block(&mut self, old: &Node, new: &Node, role: Role) {
-        let (Some((key, column)), true) = (new.key, old.key == new.key && old.style == new.style) else {
+        let (Some((key, column)), true) = (new.key, old.key == new.key && old.style.kind() == new.style.kind()) else {
             let line = new.span.start.line();
             return self.refuse(line..=line, format!("{} is written in another way", name(&new.path)));
         };

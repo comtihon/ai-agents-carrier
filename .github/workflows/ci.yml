@@ -260,7 +260,7 @@ jobs:
           rate = float(ET.parse("coverage.xml").getroot().get("line-rate")) * 100
           print(f"### Coverage: {rate:.1f}% of lines in app/")
           EOF
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage-${{ github.sha }}
@@ -278,7 +278,7 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Build the slim image
         uses: docker/build-push-action@v7
         with:
