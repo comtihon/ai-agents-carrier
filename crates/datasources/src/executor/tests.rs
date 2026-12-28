@@ -204,6 +204,57 @@ async fn every_way_to_page_collects_every_record() {
 }
 
 #[tokio::test]
+async fn graphql_errors_without_data_fail_the_call() {
+    let server = api(|r| {
+        let denied = json!([{"message": "not allowed", "path": ["rows"]}, {"message": "second"}]);
+        ok(match r.body["variables"]["case"].as_str().unwrap() {
+            "no data" => json!({"errors": denied}),
+            "null data" => json!({"data": null, "errors": denied}),
+            "null fields" => json!({"data": {"rows": null}, "errors": denied}),
+            "partial" => json!({"data": {"rows": [{"id": 1}], "more": null}, "errors": denied}),
+            "nothing found" => json!({"data": {"rows": null}}),
+            _ => json!({"data": {"rows": []}, "errors": []}),
+        })
+    })
+    .await;
+    let operation = |name: &str, cut: Value| {
+        let mut op = json!({"name": name, "query": "query { rows }", "variables": {"case": "{params.case}"},
+                            "params": [{"name": "case"}]});
+        op.as_object_mut().unwrap().extend(object(cut));
+        op
+    };
+    let source = source(
+        &server.uri(),
+        json!({"kind": "graphql", "retries": {"attempts": 3, "backoff": 0.0}, "operations": [
+            operation("mapped", json!({"mapping": "data.rows"})),
+            operation("paged", json!({"paginate": {"type": "offset", "param": "at", "items_path": "data.rows"}})),
+            operation("whole", json!({})),
+            operation("both", json!({"mapping": "{rows: data.rows, errors: errors[].message}"})),
+        ]}),
+    );
+    let bench = bench();
+    let case = |name: &str| json!({"case": name});
+    for op in ["mapped", "paged"] {
+        for failure in ["no data", "null data", "null fields"] {
+            let error = refused(&bench, &source, op, case(failure)).await;
+            assert!(error.contains(&format!("operation '{op}': GraphQL error: not allowed; second")), "{error}");
+        }
+    }
+    assert_eq!(seen(&server).await.len(), 6, "an answer is not asked for again");
+
+    // Data next to errors, and results that show the errors, stay as they are.
+    let partial = value(&bench, &source, "mapped", case("partial")).await.unwrap();
+    assert_eq!(partial, json!([{"id": 1}]));
+    let whole = value(&bench, &source, "whole", case("null data")).await.unwrap();
+    assert_eq!(whole["errors"][0]["message"], "not allowed");
+    let both = value(&bench, &source, "both", case("null fields")).await.unwrap();
+    assert_eq!(both, json!({"rows": null, "errors": ["not allowed", "second"]}));
+    // No errors, no failure.
+    assert_eq!(value(&bench, &source, "mapped", case("nothing found")).await.unwrap(), json!(null));
+    assert_eq!(value(&bench, &source, "mapped", case("empty")).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
 async fn an_incomplete_result_says_so() {
     let server = api(|r| ok(json!(items((number(r, "page").max(1) - 1) * 2, 2, 100)))).await;
     let paged = json!({"type": "page", "param": "page", "max_pages": 3});
