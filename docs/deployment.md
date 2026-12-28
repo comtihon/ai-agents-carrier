@@ -18,6 +18,11 @@ is wrong with the configuration and the stored workflows without changing
 anything, and `carrier healthcheck`. `--build-arg SCRIPT_PACKAGES="…"` installs
 Python packages for `sandbox: false` scripts.
 
+Set `WORKFLOW_BACKEND: mongodb` in the chart's `config` before the first start, unless you
+only run workflows from `graphs`: the default writes files to a directory the pod
+[cannot write to](integration-packs.md#workflow-backends), and the default workflows are not
+created.
+
 ## ServiceAccount and cloud identity
 
 By default the chart creates a ServiceAccount named after the release and runs the pod as it. That account carries no cloud identity, so anything reaching a cloud API from inside the pod (`gcloud`, Cloud Logging, Pub/Sub) has none either. Two ways to give it one:

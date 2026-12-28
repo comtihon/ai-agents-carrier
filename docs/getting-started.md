@@ -25,5 +25,36 @@ docker build -t carrier .
 docker run --rm -p 8000:8000 --env-file .env carrier
 ```
 
+## Run the published image
+
+```yaml
+# docker-compose.yml
+services:
+  carrier:
+    image: ghcr.io/comtihon/ai-agents-carrier:v2.0.0
+    restart: unless-stopped
+    env_file: carrier.env
+    environment:
+      MONGODB_URI: mongodb://mongodb:27017
+      WORKFLOW_BACKEND: mongodb
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on: [mongodb]
+  mongodb:
+    image: mongo:8
+    restart: unless-stopped
+    volumes: ["mongodb_data:/data/db"]
+volumes:
+  mongodb_data:
+```
+
+`carrier.env` holds the rest, at least `LLM_PROVIDER` and the key of that provider.
+
+- **Set `WORKFLOW_BACKEND=mongodb` before the first start.** The default keeps workflows
+  as files in a directory the image cannot write to. The log then says `creating default
+  workflows failed`, and carrier does not try again by itself: set the variable and use
+  [*recreate*](integration-packs.md#workflow-backends).
+- Without [sign-in and permissions](access-control.md) everybody who reaches the port may do
+  everything. Set them up before you publish it.
+
 Next: connect GitHub with your own GitHub App, so carrier reacts to pull
 requests, checks and issues: [Set up GitHub, step by step](github-setup.md).
