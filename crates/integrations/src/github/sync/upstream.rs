@@ -8,8 +8,7 @@ use carrier_core::{json, Error, Value};
 use super::change::{is_workflow, Incoming};
 use super::git::{Entry, Tree, FILE};
 use super::tree::{self, Commits, Merge, Resolution, Resolutions};
-use super::workflows::trees;
-use super::{explain, Writers};
+use super::{explain, Sides, Writers};
 use crate::github::api::{Installation, Repo};
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
@@ -30,7 +29,7 @@ pub(in crate::github) async fn disputed(
     repo: &Repo,
     commits: &Commits,
 ) -> ApiResult<Vec<String>> {
-    let Some([(_, last), (_, ours), (_, theirs)]) = trees(client, repo, commits).await? else { return Ok(Vec::new()) };
+    let Some(Sides { last, ours, theirs }) = Sides::of(client, repo, commits).await? else { return Ok(Vec::new()) };
     Ok(kept(&last, &ours, &theirs).into_iter().filter(|file| file.is_disputed).map(|file| file.path).collect())
 }
 
@@ -45,7 +44,7 @@ pub(in crate::github) struct News {
 impl News {
     pub async fn read(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Self> {
         let commits = commits.clone();
-        let Some([(_, last), (_, ours), (_, theirs)]) = trees(client, repo, &commits).await? else {
+        let Some(Sides { last, ours, theirs }) = Sides::of(client, repo, &commits).await? else {
             let incoming = Some(Incoming::unknown(repo, &commits.theirs));
             return Ok(Self { commits, kept: Vec::new(), incoming });
         };
@@ -174,4 +173,18 @@ fn kept(last: &Tree, ours: &Tree, theirs: &Tree) -> Vec<Kept> {
         is_disputed: theirs.get(path) != last.get(path),
     };
     paths.filter(differs).map(keep).collect()
+}
+
+/// [`tree::merge`] of the base branch into an update of its fork. In workflow
+/// files the fork's side counts, which the base branch has: it runs there
+/// already, and nobody has to look at it.
+pub(super) async fn merge_into_update(client: &Installation, repo: &Repo, commits: &Commits) -> ApiResult<Merge> {
+    let merge = tree::merge(client, repo, commits, &Resolutions::new()).await?;
+    let Merge::Conflicts(found) = &merge else { return Ok(merge) };
+    let workflows = found.iter().filter(|conflict| is_workflow(&conflict.path));
+    let fork_side: Resolutions = workflows.map(|c| (c.path.clone(), Resolution::Theirs)).collect();
+    if fork_side.is_empty() {
+        return Ok(merge);
+    }
+    tree::merge(client, repo, commits, &fork_side).await
 }

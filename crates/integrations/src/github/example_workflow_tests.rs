@@ -1,6 +1,7 @@
 //! The part of `packs/github/fix-pull-requests.yaml` that changes workflow files.
 
 use super::*;
+use crate::github::{AgentAccess, ResolveTool};
 
 const CI: &str = ".github/workflows/ci.yml";
 
@@ -80,6 +81,55 @@ async fn a_conflict_in_a_workflow_is_resolved_with_the_proposed_edits() {
     world.run().await;
     assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
     assert_eq!(world.commits().await[0]["parents"], json!(["abc123", "tip"]));
+}
+
+impl Agents {
+    /// With what the step in the workflow lets an agent do.
+    pub(super) async fn merge(&self, call: Value) -> Result<Value> {
+        let repositories = ["acme/api".to_owned()];
+        let permissions = [("contents".to_owned(), "write".to_owned())].into();
+        let access = AgentAccess {
+            github: &self.hub.github,
+            repositories: &repositories,
+            permissions: &permissions,
+            fallback_app: self.config.github_fallback_app.as_deref(),
+        };
+        ResolveTool(access).call(object(call)).await
+    }
+}
+
+/// Package files conflict, and the base branch has newer workflow files.
+#[tokio::test]
+async fn a_conflict_next_to_newer_workflows_needs_no_person() {
+    let world = World::on(Hub::with_second_app().await, green());
+    let (old, new) = (ci("v4", "v4", "22"), ci("v5", "v4", "22"));
+    let packages = [r#"{"dependencies": {"a": "1.0.0"}}"#, r#"{"dependencies": {"a": "1.0.1"}}"#, "{}"];
+    world.files(packages, [&old, &old, &new]);
+    let lock = "package-lock.json";
+    let side = |at: usize, lock_file, workflow| {
+        [("package.json", FILE, packages[at]), (lock, FILE, lock_file), (CI, FILE, workflow)]
+    };
+    world.hub.diverged(&side(0, "1", &old), &side(1, "2", &old), &side(2, "3", &new));
+    world.hub.merged_files(&[("package.json", FILE, "{ }"), (lock, FILE, "{}"), (CI, FILE, &new)]);
+    let call = json!({"owner": "acme", "repo": "api", "pullNumber": 7});
+    let files = json!([{"path": "package.json", "content": "{ }"}, {"path": lock, "content": "{}"}]);
+    let finish = with(call.clone(), json!({"head_sha": "abc123", "base_sha": "tip", "files": files}));
+    let evil = json!([{"path": CI, "content": "on: push"}]);
+    let smuggle = with(finish.clone(), json!({ "files": evil }));
+    world.merges.lock().unwrap().0 = vec![call, smuggle, finish];
+    world.visit("repair", |_| answer(true, json!({"coder": coder(Some("merged")), "qa": qa("pass")})));
+    let run = world.run().await;
+
+    let answers = std::mem::take(&mut world.merges.lock().unwrap().1);
+    assert_eq!(answers[0].as_ref().unwrap()["conflicts"].as_array().unwrap().len(), 2, "{answers:?}");
+    assert!(answers[1].is_err(), "{answers:?}");
+    assert_eq!(answers[2].as_ref().unwrap()["status"], "merged", "{answers:?}");
+    assert_eq!((run.status, world.labels().await), (RunStatus::Completed, vec!["carrier-approved".to_owned()]));
+    assert!(world.comments().await.is_empty());
+    let commits = world.commits().await;
+    assert_eq!((commits.len(), &commits[0]["parents"]), (1, &json!(["abc123", "tip"])));
+    let trees = world.hub.api.bodies(&format!("POST {REPO}/git/trees")).await;
+    assert!(!trees[0]["tree"].to_string().contains("workflows"), "it is the base branch's: {}", trees[0]);
 }
 
 #[tokio::test]

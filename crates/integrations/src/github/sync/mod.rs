@@ -15,13 +15,13 @@ mod lock;
 mod manifest;
 mod npm_lock;
 mod resolve;
+mod sides;
 mod text;
 mod toml;
 mod tree;
 mod upload;
 mod upstream;
 mod uv_lock;
-mod workflows;
 
 use std::future::Future;
 
@@ -36,8 +36,9 @@ use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
+use sides::Sides;
 use tree::{Conflict, Merge, Resolutions};
-use workflows::{brings_workflows, merge_into_update};
+use upstream::merge_into_update;
 
 pub(crate) use access::AgentAccess;
 pub(super) use change::{Answer, Incoming, Kind, Policy, Task};
@@ -177,7 +178,7 @@ pub(super) struct Writers<'a> {
     /// Writes instead of the main App.
     pub app: Option<&'a str>,
     /// Writes when that is refused because of workflow files, which the base
-    /// branch has already.
+    /// branch or the pull request has already.
     pub fallback: Option<&'a str>,
 }
 
@@ -205,7 +206,7 @@ impl Writers<'_> {
     }
 
     /// Write once more with the fallback App if `error` says that the first one
-    /// may not write the workflow files `theirs` of `commits` brings.
+    /// may not write the workflow files a merge of `commits` has.
     async fn again<F, W>(
         &self,
         main: &Installation,
@@ -220,7 +221,7 @@ impl Writers<'_> {
     {
         let may_help = self.fallback.is_some() && may_lack_workflows(&error);
         // Not known is no reason to give up: GitHub checks the other App as well.
-        if !may_help || brings_workflows(main, repo, commits).await? == Some(false) {
+        if !may_help || Sides::of(main, repo, commits).await?.is_some_and(|sides| !sides.touches_workflows()) {
             return Err(error);
         }
         match self.named(self.fallback, main, repo, &Needs::WORKFLOWS).await {
@@ -333,13 +334,6 @@ pub(super) async fn look(
         Some(true) => Update::Theirs,
         Some(false) => match branches.merge(client, repo, &commits).await? {
             Merge::Conflicts(found) => {
-                if progress.starts < MAX_STARTS
-                    && workflows::bring_ahead((client, writers), repo, &branches, &commits, &found).await?
-                {
-                    // The new head still lacks the merge, so the next look goes on with it.
-                    let awaited = Awaited { from: head_sha, base: commits.theirs, status: Status::Merged };
-                    return Ok(Look::Again(Progress { starts: progress.starts + 1, awaited: Some(awaited) }));
-                }
                 let reason = explain(&found);
                 return Ok(conflict(head_sha, paths(found), reason));
             }

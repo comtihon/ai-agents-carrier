@@ -109,6 +109,7 @@ async fn brokered_servers_carry_a_grant_only() {
             .unwrap();
     let ctx =
         SetupContext { github_repositories: vec!["o/r".into()], mcp_access: vec![limits], ..SetupContext::default() };
+    let ctx = SetupContext { github_fallback_app: Some("workflows".into()), ..ctx };
     let setup = build(&agent, &ctx, &grants).await;
     assert!(setup.system_prompt.contains("read-only over HTTPS: o/r "));
     let binding = Binding::Pod { namespace: "n".into(), release: "rel".into() };
@@ -126,7 +127,9 @@ async fn brokered_servers_carry_a_grant_only() {
         access,
         json!({
             "mcp": {"github": ["get_*"]}, "mcp_layers": {"github": [["get_issue"]]},
-            "mcp_opts": {"github": {"repositories": ["o/r"], "permissions": {"contents": "read"}}},
+            "mcp_opts": {"github": {
+                "repositories": ["o/r"], "fallback_app": "workflows", "permissions": {"contents": "read"},
+            }},
             "llm": {"anthropic": ["*"]},
         })
     );

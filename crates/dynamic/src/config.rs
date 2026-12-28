@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use carrier_agents::default_agent::DEFAULT_AGENT_ID;
-use carrier_agents::setup::access::{parse_access, AccessMap};
+use carrier_agents::setup::access::{check_fallback_app, parse_access, AccessMap};
 use carrier_agents::usage::{AgentUse, RuntimeSelection};
 use carrier_core::model::AgentAddon;
 use carrier_core::selection::role_names;
@@ -312,6 +312,8 @@ pub struct DynamicConfig {
     /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to. May
     /// be templates, such as `{github_event.repo}`.
     pub github_repositories: Vec<String>,
+    /// GitHub App that commits the jobs' merges which bring workflow files along.
+    pub github_fallback_app: Option<String>,
     /// Narrows the MCP servers of every job; `null` denies a server.
     pub mcp_access: Object,
 }
@@ -333,6 +335,7 @@ impl Default for DynamicConfig {
             shared_volume: None,
             repo: None,
             github_repositories: Vec::new(),
+            github_fallback_app: None,
             mcp_access: Object::new(),
         }
     }
@@ -476,6 +479,8 @@ impl DynamicConfig {
             }
         }
         found.extend(access(&self.mcp_access).err().map(|e| e.to_string()));
+        let fallback = check_fallback_app(self.github_fallback_app.as_deref(), &self.github_repositories);
+        found.extend(fallback.err().map(|e| e.to_string()));
         for category in JobCategory::ALL {
             let JobSlot { min, max } = self.slots.of(category);
             if min > max {

@@ -22,7 +22,7 @@ const INSTALLED_TTL: Duration = Duration::from_secs(600);
 /// Id of a stored App in the `integrations` collection, before its name.
 pub(super) const STORED: &str = "github_app:";
 /// What people may call the App that has no name.
-const MAIN: &str = "main";
+pub(super) const MAIN: &str = "main";
 const MAX_NAME: usize = 32;
 
 /// The permissions an operation writes with.

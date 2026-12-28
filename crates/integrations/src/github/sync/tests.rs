@@ -4,7 +4,7 @@ use carrier_core::{json, Object, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 
 use super::uv_lock::tests::lock;
-use crate::github::fixture::{blob_id, pull, with, Files, Hub, BRANCH_PATH, REPO, SECOND};
+use crate::github::fixture::{blob_id, installation, pull, with, Files, Hub, BRANCH_PATH, REPO, SECOND};
 use crate::github::{AgentAccess, GitHubStep, ResolveTool};
 use crate::testing::{build, context, done, fatal, object};
 
@@ -244,9 +244,20 @@ fn conflict(hub: &Hub) {
 }
 
 async fn resolve(hub: &Hub, permissions: Value, more: Value) -> carrier_core::Result<Value> {
+    resolve_as(hub, None, permissions, more).await
+}
+
+/// `fallback_app` is what the workflow's author wrote.
+async fn resolve_as(
+    hub: &Hub,
+    fallback_app: Option<&str>,
+    permissions: Value,
+    more: Value,
+) -> carrier_core::Result<Value> {
     let repositories = ["acme/api".to_owned()];
     let permissions = serde_json::from_value(permissions).unwrap();
-    let access = AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions };
+    let access =
+        AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions, fallback_app };
     let arguments: Object = object(with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more));
     ResolveTool(access).call(arguments).await
 }
@@ -318,6 +329,9 @@ async fn what_an_agent_may_not_resolve() {
 
 const CI: &str = ".github/workflows/ci.yml";
 
+#[path = "merge_app_tests.rs"]
+mod merge_app;
+
 /// The base branch changed a workflow file, which the main App may not push.
 async fn workflows_ahead(mergeable: bool) -> Hub {
     let hub = Hub::with_second_app().await;
@@ -387,6 +401,21 @@ async fn the_fallback_app_is_for_nothing_else() {
     assert_eq!(hub.writes().await.len(), 1);
 }
 
+/// Carrier's own merge names the workflow files of the pull request, too.
+#[tokio::test]
+async fn the_fallback_app_keeps_workflow_files_of_the_pull_request() {
+    let hub = Hub::with_second_app().await;
+    hub.diverged(
+        &[("a", FILE, "1"), (CI, FILE, "1")],
+        &[("a", FILE, "1"), (CI, FILE, "2")],
+        &[("a", FILE, "2"), (CI, FILE, "1")],
+    );
+    let trees = format!("POST {REPO}/git/trees");
+    hub.api.on(&trees, 404, json!({"message": "Not Found"})).then(&trees, 201, json!({"sha": "t"}));
+    waiting(look(&node(&hub, json!({"fallback_app": SECOND})), None).await);
+    assert_eq!(hub.writers().await, ["ghs_inst42", "ghs_inst43", "ghs_inst43", "ghs_inst43"]);
+}
+
 #[tokio::test]
 async fn a_named_app_does_all_the_writing() {
     let hub = workflows_ahead(true).await;
@@ -434,6 +463,7 @@ async fn an_agent_learns_at_once_that_it_cannot_push_workflow_files() {
     for (code, ci, why) in [
         (["1", "1", "1"], ["1", "2", "3"], "`proposed_change`"),
         (["1", "2", "3"], ["1", "1", "3"], "A person has to merge the base branch: a: "),
+        (["1", "2", "3"], ["1", "2", "3"], "A person has to merge the base branch: .github/workflows/ci.yml: "),
         (["1", "2", "1"], ["1", "1", "3"], "leave the merge to carrier"),
     ] {
         let hub = Hub::start().await;
@@ -447,43 +477,4 @@ async fn an_agent_learns_at_once_that_it_cannot_push_workflow_files() {
         assert!(resolve(&hub, all, json!({})).await.is_ok());
         assert!(hub.writes().await.is_empty());
     }
-}
-
-/// Only code is in conflict, but the merge would bring a workflow file, which
-/// no agent may push: carrier commits that one first.
-#[tokio::test]
-async fn workflow_files_of_the_base_branch_go_ahead_of_a_conflict_in_code() {
-    let sides =
-        |code: [&'static str; 3], ci: [&'static str; 3]| [0, 1, 2].map(|i| [("a", FILE, code[i]), (CI, FILE, ci[i])]);
-    let fallback = || json!({"fallback_app": SECOND});
-    let hub = Hub::with_second_app().await;
-    let [last, head, tip] = sides(["1", "2", "3"], ["1", "1", "3"]);
-    hub.diverged(&last, &head, &tip);
-    let scratch = waiting(look(&node(&hub, fallback()), None).await);
-    let tree = &hub.api.bodies(&format!("POST {REPO}/git/trees")).await[0];
-    let taken = json!([{"path": CI, "mode": FILE, "type": "blob", "sha": blob_id("3")}]);
-    assert_eq!((&tree["base_tree"], &tree["tree"]), (&json!("abc123tree"), &taken));
-    let commit = &hub.api.bodies(&format!("POST {REPO}/git/commits")).await[0];
-    assert_eq!(commit["parents"], json!(["abc123"]));
-    assert!(hub.writers().await.iter().all(|token| token == "ghs_inst43"));
-
-    // Then the conflict is as an agent can solve it.
-    let [last, head, tip] = sides(["1", "2", "3"], ["1", "3", "3"]);
-    hub.diverged(&last, &head, &tip);
-    let mut pr = with(pull(), json!({"mergeable": false}));
-    pr["head"]["sha"] = json!("ahead");
-    hub.pulls(&[pr]);
-    hub.compared("tip", "ahead", 1);
-    hub.api.on(&format!("GET {REPO}/git/commits/ahead"), 200, json!({"tree": {"sha": "abc123tree"}}));
-    let report = result(look(&node(&hub, fallback()), Some(scratch)).await);
-    assert_eq!((&report["status"], &report["conflicts"]), (&json!("conflict"), &json!(["a"])));
-    hub.diverged(&last, &head, &tip);
-    assert!(resolve(&hub, json!({"contents": "write"}), json!({})).await.is_ok());
-
-    // A workflow file both sides changed is for a person or the workflow guard.
-    let hub = Hub::with_second_app().await;
-    let [last, head, tip] = sides(["1", "2", "3"], ["1", "2", "3"]);
-    hub.diverged(&last, &head, &tip);
-    assert_eq!(result(look(&node(&hub, fallback()), None).await)["status"], "conflict");
-    assert!(hub.writes().await.is_empty());
 }
