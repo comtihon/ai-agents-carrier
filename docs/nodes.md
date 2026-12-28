@@ -921,6 +921,7 @@ both are present the library copy wins. See
 | `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
 | `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
 | `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
+| `fail_on_error` | no | `false` | `true`: an error fails the step and stops the run. |
 | `workspace` | no | — | `{bucket, path, exclude}`: restore the run's workspace archive (the one agents' `s3` add-on uses) into the sandbox and upload it again if a file changed. `docker` / `k8s` only. |
 | `output_key` | no | step id | Where `output` goes. |
 
@@ -928,7 +929,11 @@ both are present the library copy wins. See
 under `_workspace_<step id>`.
 
 **Failure:** an exception (or a timeout) is stored as `{"error": "..."}` and the
-run goes on.
+run goes on. The run then ends `completed`, as if nothing had happened, unless a
+later step looks at the error. With `fail_on_error: true` the step fails and the
+run stops there with status `failed`: the steps after it do not run, so put it
+on a step whose successors must not run without its result. Either way the script
+has to let the exception through; one it catches is not an error.
 
 **Sandbox.** The script gets `state` as JSON and returns `output` as JSON, so
 both must be JSON-serialisable. It has no network, no environment, no installed

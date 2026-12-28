@@ -9,7 +9,7 @@ use carrier_datasources::LibraryScript;
 use carrier_store::MemoryStore;
 
 use crate::scripts::{slugify, ScriptDefinition};
-use crate::testing::{build, done, library, python, step, workflow, FakeScripts, FakeStreams};
+use crate::testing::{build, done, failed, library, python, step, workflow, FakeScripts, FakeStreams};
 use crate::Python;
 
 /// Scripts that return what they were given.
@@ -96,6 +96,30 @@ async fn a_failing_script_is_recorded() {
     let (store, streams) = (MemoryStore::new(), Arc::default());
     let kind = kind(&store, &streams, FakeScripts::new(|_, _| Err(Error::Upstream("exited with code 1: boom".into()))));
     assert_eq!(done(&kind, json!({"code": "x"}), json!({})).await, json!({"s": {"error": "exited with code 1: boom"}}));
+}
+
+#[tokio::test]
+async fn a_failing_script_fails_its_step_when_asked_to() {
+    let (store, streams) = (MemoryStore::new(), Arc::default());
+    let broken = FakeScripts::new(|_, _| Err(Error::Upstream("exited with code 1: boom".into())));
+    let kind = kind(&store, &streams, broken);
+    let recorded = json!({"s": {"error": "exited with code 1: boom"}});
+    let (update, error) = failed(&kind, json!({"code": "x", "fail_on_error": true}), json!({})).await;
+    assert_eq!((&update, error.as_str()), (&recorded, "exited with code 1: boom"));
+    for off in [json!(false), json!(null)] {
+        assert_eq!(done(&kind, json!({"code": "x", "fail_on_error": off}), json!({})).await, recorded);
+    }
+    // A script that is not there is an error like any other.
+    let (_, error) = failed(&kind, json!({"script_id": "gone", "fail_on_error": true}), json!({})).await;
+    assert_eq!(error, "Script 'gone' not found in the library");
+}
+
+#[tokio::test]
+async fn failing_on_errors_leaves_a_good_result_alone() {
+    let (store, streams) = (MemoryStore::new(), Arc::default());
+    let kind = kind(&store, &streams, echo());
+    let update = done(&kind, json!({"code": "fine", "fail_on_error": true}), json!({})).await;
+    assert_eq!(update["s"]["code"], "fine");
 }
 
 #[tokio::test]
