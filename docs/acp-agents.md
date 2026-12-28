@@ -244,25 +244,35 @@ A directory set with `agent_input.acp_cwd` is never removed by carrier.
 
 **Failed and terminated runs:** carrier does **not** remove the workspace
 so a retry or restart-from-step can resume in the same directory. The proxy's
-own periodic sweep is the backstop (`workspace_autoclean_days: 7` deletes
-directories whose session ended more than a week ago).
+own periodic sweep is the backstop: it deletes directories whose session ended
+more than `workspace_autoclean_days` ago.
+
+**Runs that wait:** the proxy cannot see that a run waits, and its sweep goes by
+the last use. Carrier therefore sends each machine the directories that
+unfinished runs have on it (`_proxy/keep_workspaces {dirs}`): when the machine
+connects, and every hour. The sweep leaves those alone, however long the run
+waits. An older proxy does not know the method (carrier logs that once per
+connection); there, a run that waits longer than `workspace_autoclean_days` loses
+its directory.
 
 **Restart from a completed run:** when `restart-from-step` is called on a
 completed run, the workspace has already been removed on completion. The step
 starts from a fresh workspace on the machine. If the s3 add-on is configured,
 the archived copy is restored before the step starts.
 
-The machine decides: acp-web-proxy deletes only when its `config.yaml` sets
-`workspace_autoclean_days` (`0` or more; the default `-1` keeps everything),
-never a directory a connection still uses, and an older proxy answers "unknown
+The machine decides, with `workspace_autoclean_days` in its `config.yaml`: `-1`
+keeps everything and refuses carrier's request (carrier logs `workspace kept`
+with the reason), any other number allows it. Newer versions of an installed
+acp-web-proxy use `7` when nothing is set, older ones `-1`. A directory a
+connection still uses is never deleted, and an older proxy answers "unknown
 method". A machine that is offline when the run ends, or a carrier restart in
 between, leaves the directory to the proxy's own sweep.
 
 > **Warning — `workspace_autoclean_days: 0`:** Setting this to `0` tells
 > acp-web-proxy to delete a run directory the moment its ACP connection
 > closes. Because carrier multi-step and paused (waiting_approval, waiting_agent)
-> runs close and re-open their connection between steps, `0` removes the
-> directory mid-run. Use a value of `1` or more for machines that run carrier
+> runs close and re-open their connection between steps, `0` can remove the
+> directory mid-run, before carrier's next list names it. Use a value of `1` or more for machines that run carrier
 > workflows.
 
 Retrying a failed run whose directory was already removed (for example by the
