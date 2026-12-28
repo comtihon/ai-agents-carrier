@@ -1,5 +1,6 @@
 //! Sockets that carry text frames, whoever opened them.
 
+use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -53,9 +54,39 @@ pub struct Opened {
     pub socket: BoxSocket,
 }
 
+/// The machine came back without the connection: its proxy, and the agent with
+/// it, was started anew. The text is for the agent that tries next, too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    /// False when the proxy may as well have given up the agent, because the
+    /// machine was away for long.
+    pub certain: bool,
+    /// For whoever looks into it.
+    pub detail: String,
+}
+
+impl fmt::Display for Restart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = if self.certain {
+            "the runner restarted while the agent was working"
+        } else {
+            "the runner was away for long and probably restarted while the agent was working"
+        };
+        write!(
+            f,
+            "{what}; what the agent was doing is lost. A frequent cause is running out of memory, so do not repeat the \
+             same heavy command: build or test less at once ({})",
+            self.detail
+        )
+    }
+}
+
 /// Why no socket could be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DialError {
+    /// Trying again cannot help, either.
+    #[error("{0}")]
+    Restarted(Restart),
     /// Trying again cannot help.
     #[error("{0}")]
     Lost(String),
