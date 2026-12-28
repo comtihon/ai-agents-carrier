@@ -134,26 +134,16 @@ impl Slots {
     /// they use the same machine.
     pub async fn limits(&self) -> Result<BTreeMap<RuntimeKey, u32>> {
         let runners = self.runners.list().await?;
+        let agents = self.agents.list().await?;
         let mut limits = BTreeMap::new();
-        let mut lower = |key: RuntimeKey, limit: u32| {
-            if limit > 0 {
-                limits.entry(key).and_modify(|l: &mut u32| *l = limit.min(*l)).or_insert(limit);
-            }
-        };
         for runner in &runners {
-            for (agent, limit) in &runner.agent_concurrency {
-                lower(RuntimeKey::Runner { runner_id: runner.id.clone(), acp_agent: agent.clone() }, *limit);
+            for (acp_agent, limit) in runner_limits(runner, &agents) {
+                limits.insert(RuntimeKey::Runner { runner_id: runner.id.clone(), acp_agent }, limit);
             }
         }
-        for agent in self.agents.list().await? {
-            let Some(limit) = agent.max_concurrency else { continue };
-            if agent.default_runtime == RuntimeKind::Runner {
-                let runner = runners.iter().find(|r| Some(&r.id) == agent.runner_id.as_ref());
-                if let Some(runner) = runner {
-                    lower(RuntimeKey::of(&agent, Some(runner)), limit);
-                }
-            } else {
-                lower(RuntimeKey::Agent(agent.id.clone()), limit);
+        for agent in agents.iter().filter(|a| a.default_runtime != RuntimeKind::Runner) {
+            if let Some(limit) = agent.max_concurrency.filter(|limit| *limit > 0) {
+                limits.insert(RuntimeKey::Agent(agent.id.clone()), limit);
             }
         }
         Ok(limits)
@@ -289,6 +279,20 @@ impl Slot {
             }
         }
     }
+}
+
+/// The lowest limit configured for each agent on `runner`, by the machine or
+/// by one of `agents`.
+pub(crate) fn runner_limits(runner: &Runner, agents: &[AgentDefinition]) -> BTreeMap<String, u32> {
+    let own = runner.agent_concurrency.iter().map(|(agent, limit)| (agent.clone(), *limit));
+    let there = agents.iter().filter(|a| a.default_runtime == RuntimeKind::Runner);
+    let there = there.filter(|a| a.runner_id.as_ref() == Some(&runner.id));
+    let defined = there.filter_map(|a| Some((acp_agent(a, Some(runner)).unwrap_or_default(), a.max_concurrency?)));
+    let mut limits = BTreeMap::new();
+    for (agent, limit) in own.chain(defined).filter(|(_, limit)| *limit > 0) {
+        limits.entry(agent).and_modify(|l: &mut u32| *l = limit.min(*l)).or_insert(limit);
+    }
+    limits
 }
 
 /// `current` with `changes` applied; 0 or `None` removes a limit.

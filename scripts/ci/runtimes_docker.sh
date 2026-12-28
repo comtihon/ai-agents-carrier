@@ -21,6 +21,12 @@ finish() {
 }
 trap finish EXIT
 
+# What `sandbox: false` scripts may import (SCRIPT_PACKAGES in the Dockerfile).
+docker run --rm "$image" python3 -c '
+import google.auth.transport.requests
+from google.auth import impersonated_credentials
+from google.cloud import storage'
+
 docker run -d --name carrier-ci-mongo -p 127.0.0.1:27018:27017 mongo:7
 # The docker runtime always pulls, so the agent needs a registry.
 docker run -d --name carrier-ci-registry -p 127.0.0.1:5000:5000 registry:2

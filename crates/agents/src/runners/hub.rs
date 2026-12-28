@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::is_agent_name;
 use crate::acp::{BoxSocket, Dial, DialError, Opened, Resumption};
+use crate::limits::meters::QuotaMeter;
 use crate::model::{edit, AgentLimit, Runner};
 
 /// The machine connects again, and so reaches whoever serves it now.
@@ -184,7 +185,7 @@ impl Drop for Expecting<'_> {
 pub struct RunnerHub {
     replica: String,
     pub(super) runners: Arc<dyn Repository<Runner>>,
-    leases: Arc<dyn LeaseStore>,
+    pub(super) leases: Arc<dyn LeaseStore>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Counts connects and disconnects.
     changes: watch::Sender<u64>,
@@ -398,6 +399,19 @@ impl RunnerHub {
                 true
             }
             None => runner.limits.remove(agent).is_some(),
+        };
+        edit(&*self.runners, runner_id, change).await.map(drop)
+    }
+
+    /// Remember what an agent said about its account's quota.
+    pub async fn set_quota(&self, runner_id: &str, agent: &str, meters: Vec<QuotaMeter>) -> Result<()> {
+        if !is_agent_name(agent) {
+            return Ok(());
+        }
+        let change = |runner: &mut Runner| {
+            let new = runner.quota.get(agent) != Some(&meters);
+            runner.quota.insert(agent.to_owned(), meters.clone());
+            new
         };
         edit(&*self.runners, runner_id, change).await.map(drop)
     }

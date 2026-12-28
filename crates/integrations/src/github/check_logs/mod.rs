@@ -93,6 +93,16 @@ fn shown(text: &str, limit: usize) -> String {
     }
 }
 
+/// Like [`shown`], but the end of `text`: some apps put a log there, and what
+/// went wrong comes last.
+fn shown_end(text: &str, limit: usize) -> String {
+    let text = mask_text(text);
+    match text.chars().count().saturating_sub(limit) {
+        0 => text,
+        more => format!("[{more} characters before this] {}", text.chars().skip(more).collect::<String>()),
+    }
+}
+
 /// The tool for agents with this access.
 pub(crate) struct CheckLogsTool<'a>(pub AgentAccess<'a>);
 
@@ -326,7 +336,7 @@ impl CheckLogsTool<'_> {
 
 /// What a check says about itself, in at most `room` characters.
 async fn report(client: &Installation, repo: &Repo, check: &Value, mut room: usize) -> Value {
-    let mut take = |written: &Value| {
+    let mut take = |written: &Value, shown: fn(&str, usize) -> String| {
         if room == 0 {
             return String::new();
         }
@@ -336,10 +346,10 @@ async fn report(client: &Installation, repo: &Repo, check: &Value, mut room: usi
     };
     let output = &check["output"];
     let mut report =
-        json!({"app": shown(&text(&check["app"]["name"]), 200), "details_url": take(&check["details_url"])});
-    for key in ["title", "summary", "text"] {
+        json!({"app": shown(&text(&check["app"]["name"]), 200), "details_url": take(&check["details_url"], shown)});
+    for (key, part) in [("title", shown as fn(&str, usize) -> String), ("summary", shown), ("text", shown_end)] {
         if !text(&output[key]).is_empty() {
-            report[key] = json!(take(&output[key]));
+            report[key] = json!(take(&output[key], part));
         }
     }
     let Some(id) = check["id"].as_u64().filter(|_| output["annotations_count"].as_u64() > Some(0)) else {
@@ -351,7 +361,7 @@ async fn report(client: &Installation, repo: &Repo, check: &Value, mut room: usi
             let one = |note: &Value| {
                 let place = format!("{}:{}", text(&note["path"]), text(&note["start_line"]));
                 let said = format!("{place} {}: {}", text(&note["annotation_level"]), text(&note["message"]));
-                take(&json!(shown(&said, 500)))
+                take(&json!(shown(&said, 500)), shown)
             };
             json!(items(&found).iter().map(one).filter(|note| !note.is_empty()).collect::<Vec<_>>())
         }

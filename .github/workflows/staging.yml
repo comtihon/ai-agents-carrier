@@ -28,7 +28,7 @@ jobs:
           version="$base-staging.$GITHUB_RUN_NUMBER"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Staging $version from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: Build Helm package
         env:
           VERSION: ${{ steps.version.outputs.version }}

@@ -4,6 +4,7 @@
 //! every agent connection carrier asks for, it dials a data socket back, which
 //! then carries ACP exactly as a pod's socket does.
 
+mod availability;
 mod control;
 mod enrollment;
 mod hub;
@@ -20,11 +21,14 @@ pub use releases::{ReleasePolicy, ReleaseWatch};
 pub use updates::{ProxyUpdates, RunnerSetting};
 pub use workspaces::RunnerWorkspaces;
 
+use std::collections::BTreeMap;
+
 use carrier_core::ports::Repository;
 use carrier_core::{Error, Result, Value};
 use carrier_net::jws;
+use chrono::{DateTime, Utc};
 
-use crate::model::Runner;
+use crate::model::{AgentAuth, Runner, SignedIn};
 use crate::text::clip;
 
 /// Longest list of agents a machine may offer.
@@ -68,6 +72,26 @@ fn agent_names(value: &Value) -> Vec<String> {
 fn default_agent(value: &Value, agents: &[String]) -> Option<String> {
     let named = value.as_str().filter(|name| agents.iter().any(|a| a == name));
     named.map(str::to_owned).or_else(|| agents.first().cloned())
+}
+
+/// The logins a machine reports for the `agents` it offers. Of anything else it
+/// says about them nothing is taken over.
+fn agent_auth(value: &Value, agents: &[String]) -> BTreeMap<String, AgentAuth> {
+    let now = Utc::now();
+    let read = |said: &Value| AgentAuth {
+        signed_in: match said["signed_in"].as_str() {
+            Some("yes") => SignedIn::Yes,
+            Some("no") => SignedIn::No,
+            _ => SignedIn::Unknown,
+        },
+        checked_at: said["checked_at"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            // The machine's clock may be ahead.
+            .map(|at| at.with_timezone(&Utc).min(now)),
+    };
+    let said = |name: &String| Some((name.clone(), read(value.get(name).filter(|said| said.is_object())?)));
+    agents.iter().filter_map(said).collect()
 }
 
 fn reported(value: &Value, max: usize) -> Option<String> {

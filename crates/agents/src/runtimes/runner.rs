@@ -11,6 +11,7 @@ use super::{Assignment, Desk};
 use crate::acp::site::{Absence, Address, Site};
 use crate::acp::{session, Dial};
 use crate::concurrency::acp_agent;
+use crate::limits::meters::QuotaMeter;
 use crate::model::{AgentLimit, Runner};
 use crate::ports::Binding;
 use crate::runners::RunnerHub;
@@ -138,6 +139,13 @@ impl Site for Machine<'_> {
         let Some(agent) = &self.acp_agent else { return };
         if let Err(error) = self.runtime.hub.set_limit(&self.runner.id, agent, limit).await {
             tracing::warn!(runner = self.runner.id, agent, %error, "could not store the limit of an agent");
+        }
+    }
+
+    async fn set_quota(&self, meters: Vec<QuotaMeter>) {
+        let Some(agent) = &self.acp_agent else { return };
+        if let Err(error) = self.runtime.hub.set_quota(&self.runner.id, agent, meters).await {
+            tracing::warn!(runner = self.runner.id, agent, %error, "could not store the quota of an agent");
         }
     }
 }

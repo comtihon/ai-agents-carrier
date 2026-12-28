@@ -13,7 +13,8 @@ use carrier_core::{Error, Result};
 pub use pool::{PoolAssignment, PoolMember, RuntimePool};
 pub use quota::{QuotaEntry, QuotaLock};
 pub use runner::{
-    AgentLimit, EnrollmentStatus, ProxyRef, Runner, RunnerEnrollment, UpdateSettings, UpdateState, UpdateStatus,
+    AgentAuth, AgentLimit, EnrollmentStatus, ProxyRef, Runner, RunnerEnrollment, SignedIn, UpdateSettings, UpdateState,
+    UpdateStatus,
 };
 pub use runtime::{AgentSession, AgentTaskRecord, PoolProgress, PvcLease, TaskStatus, TaskWait, WaitKind, WarmPod};
 

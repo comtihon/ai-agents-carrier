@@ -14,6 +14,7 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationScopes, I
 use crate::support::{registry, user, TestAccess, World};
 
 mod deployed;
+mod privacy;
 mod versions;
 
 const WATCH: &str = "
@@ -253,7 +254,6 @@ async fn nothing_is_there_before_somebody_selects_it() {
     assert_eq!((watch.integration.as_deref(), watch.ownership.owner_id.as_deref()), (Some("hub"), Some("eve")));
     assert!(hub.workflow("hub-repair").await.is_none());
     let agent = hub.world.store.repository::<AgentDefinition>().get("hub-reviewer").await.unwrap().unwrap();
-    // A public agent without an owner could be changed by everyone.
     assert_eq!((agent.is_shipped(), agent.ownership.owner_id.as_deref()), (true, Some("eve")));
 
     let view = hub.view().await;

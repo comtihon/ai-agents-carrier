@@ -15,7 +15,7 @@ use carrier_core::{json, Error, Result, Value};
 use chrono::Utc;
 
 use super::{AuthenticatedRunner, ProxyUpdates, RunnerHub};
-use crate::concurrency::merge_limits;
+use crate::concurrency::{merge_limits, runner_limits};
 use crate::model::{edit, ProxyRef, Runner};
 use crate::ports::Visibility;
 use crate::text::clip;
@@ -143,9 +143,20 @@ impl Machines {
         }
         let limits = runner.limits.iter().filter(|(agent, _)| runner.active_limit(agent, now).is_some());
         data["limits"] = json!(limits.collect::<BTreeMap<_, _>>());
-        data["online"] = json!(self.hub.is_online(&runner.id).await?);
+        data["agent_auth"] = json!(runner.logins());
+        let online = self.hub.is_online(&runner.id).await?;
+        data["online"] = json!(online);
         data["proxy"] = ProxyUpdates::summary(runner, self.updates.default_release().await?.as_ref());
         let agents = self.agents.list().await?;
+        let slots = runner_limits(runner, &agents);
+        let (mut availability, mut quota) = (BTreeMap::new(), BTreeMap::new());
+        for agent in &runner.agents {
+            let limit = slots.get(agent).copied();
+            availability.insert(agent, self.hub.availability(runner, agent, online, limit).await?);
+            quota.insert(agent, runner.current_quota(agent, now));
+        }
+        data["availability"] = json!(availability);
+        data["quota"] = json!(quota);
         let mine = agents.iter().filter(|a| a.runner_id.as_ref() == Some(&runner.id));
         let shown = mine.filter(|a| self.visibility.can_see(caller, a.standing()));
         data["agent_definitions"] =
@@ -280,6 +291,7 @@ impl Machines {
             let mut row = ProxyUpdates::summary(&runner, default.as_ref());
             row["id"] = json!(runner.id);
             row["name"] = json!(runner.name);
+            row["agent_auth"] = json!(runner.logins());
             row["online"] = json!(self.hub.is_online(&runner.id).await?);
             rows.push(row);
         }
