@@ -289,7 +289,7 @@ impl Repository<WorkflowDefinition> for Contested {
     }
     async fn get_versioned(&self, id: &str) -> Result<Option<Versioned<WorkflowDefinition>>> {
         let found = self.stored.get_versioned(id).await?;
-        let racing = self.races.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
+        let racing = self.races.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
         if let Some(found) = found.as_ref().filter(|_| racing) {
             let mut saved = found.item.clone();
             saved.ownership.grants.clear();

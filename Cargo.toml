@@ -20,6 +20,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tokio-util = "0.7"
 tracing = "0.1"
 url = "2"
+# Which characters Python prints as they are.
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["v4"] }
 graphql-parser = "0.4"
 jmespath = "0.5"
