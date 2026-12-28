@@ -43,6 +43,10 @@ pub struct AgentConfig {
     pub compression_level: Option<Compression>,
     /// A list, or a placeholder that names one.
     pub brain_write_prefixes: Option<Value>,
+    /// The brain a step of gbrain chose, `{plan.brain}`, instead of that of
+    /// the workflow's team.
+    #[serde(deserialize_with = "text")]
+    brain: Option<String>,
     #[serde(deserialize_with = "or_default")]
     pub ignore_errors: bool,
     pub on_start_publish: Option<PublishSpec>,
@@ -150,6 +154,13 @@ impl AgentConfig {
         serde_json::from_value::<Option<Vec<ImageRef>>>(value)
             .map(Option::unwrap_or_default)
             .map_err(|e| Error::Invalid(format!("images: {named} is no list of pictures: {e}")))
+    }
+
+    /// The team whose brain the agent gets, empty = the global one; `None` = the
+    /// workflow's.
+    pub(super) fn brain_team(&self, state: &Object) -> Option<String> {
+        let brain = render(self.brain.as_deref()?, state).trim().to_owned();
+        (!brain.is_empty()).then(|| if brain == "global" { String::new() } else { brain })
     }
 
     /// The step's own `brain_write_prefixes`; `None` = the workflow's apply.
@@ -271,5 +282,15 @@ mod tests {
         let fixed = AgentConfig { brain_write_prefixes: Some(json!("wiki/")), ..AgentConfig::default() };
         assert_eq!(fixed.brain_prefixes(state), Some(vec!["wiki/".into()]));
         assert_eq!(AgentConfig::default().brain_prefixes(state), None);
+        let state = json!({"plan": {"brain": "t2"}, "other": {"brain": "global"}});
+        let brain = |text: &str| {
+            let config = AgentConfig { brain: Some(text.into()), ..AgentConfig::default() };
+            config.brain_team(state.as_object().unwrap())
+        };
+        assert_eq!(
+            (brain("{plan.brain}"), brain("{other.brain}"), brain(" ")),
+            (Some("t2".into()), Some(String::new()), None)
+        );
+        assert_eq!(AgentConfig::default().brain_team(&Object::new()), None);
     }
 }

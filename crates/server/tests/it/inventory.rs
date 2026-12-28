@@ -30,6 +30,8 @@ const NEW: &[(&str, Permission)] = &[
     ("DELETE /api/v1/integrations/github/apps/{}", Permission::Delete),
     ("POST /api/v1/integrations/github/apps/{}/manifest", Permission::Write),
     ("POST /api/v1/integrations/github/apps/{}/test", Permission::Write),
+    ("GET /api/v1/integrations/gbrain/server-jobs", Permission::Read),
+    ("PUT /api/v1/integrations/gbrain/server-jobs/{}", Permission::Write),
     ("GET /api/v1/integrations/{}/setups", Permission::Read),
     ("POST /api/v1/integrations/{}/setups", Permission::Write),
     ("POST /api/v1/integrations/{}/setups/check", Permission::Write),

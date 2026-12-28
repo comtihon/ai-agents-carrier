@@ -161,7 +161,9 @@ async fn answer(mut agent: BoxSocket, signed_in: bool) {
 fn sockets(bench: &Bench) -> RunnerSockets {
     let client = HttpClient::trusted(HttpOptions::default()).unwrap();
     let settings = Arc::new(bench.store.repository::<RunnerSetting>());
-    RunnerSockets::new(bench.hub.clone(), Arc::new(ProxyUpdates::new(bench.hub.clone(), settings, client, "o/proxy")))
+    let updates = ProxyUpdates::new(bench.hub.clone(), settings, client, "o/proxy");
+    let workspaces = RunnerWorkspaces::new(bench.hub.clone(), bench.desk.runs.clone());
+    RunnerSockets::new(bench.hub.clone(), Arc::new(updates), workspaces)
 }
 
 fn on(bench: &Bench) -> Arc<RunnerRuntime> {
