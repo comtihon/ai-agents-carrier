@@ -211,7 +211,7 @@ impl RunnerSockets {
                 let change = |runner: &mut Runner| {
                     let said = agent_auth(&params["agents"], &runner.agents);
                     let new = said != runner.agent_auth;
-                    runner.agent_auth = said;
+                    runner.set_logins(said);
                     new
                 };
                 if let Err(error) = edit(self.runners(), runner_id, change).await {
@@ -228,7 +228,7 @@ impl RunnerSockets {
             runner.agents = agent_names(&params["agents"]);
             runner.default_agent = default_agent(&params["default_agent"], &runner.agents);
             // A build that does not report logins says nothing.
-            runner.agent_auth = agent_auth(&params["agent_auth"], &runner.agents);
+            runner.set_logins(agent_auth(&params["agent_auth"], &runner.agents));
             let labels = params["labels"].as_object().into_iter().flatten().take(20);
             let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
             runner.labels = labels.map(|(k, v)| (clip(k, 64).to_owned(), clip(&text(v), 256).to_owned())).collect();

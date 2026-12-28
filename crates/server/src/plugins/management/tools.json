@@ -977,7 +977,7 @@
   {
    "name": "get_runtime_pool",
    "permission": "read",
-   "description": "One runtime pool: members, online status, whether their agent is signed in (signed_in yes|no|unknown), quota limits and the runs holding each member.",
+   "description": "One runtime pool: members, online status, whether their agent is signed in (signed_in yes|no|unknown), whether it can start now or why not (availability), what is known of its quota, and the runs holding each member.",
    "inputSchema": {
     "properties": {
      "pool_id": {

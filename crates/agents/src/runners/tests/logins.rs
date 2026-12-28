@@ -2,11 +2,11 @@
 //! them, and what becomes of a step that gets one without a login.
 
 use carrier_core::model::Caller;
-use carrier_core::ports::{AgentRuntime, AgentTask, Launched};
+use carrier_core::ports::{AgentRuntime, AgentTask, Launched, LeaseStore};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::model::{SignedIn, TaskStatus};
+use crate::model::{AgentLimit, SignedIn, TaskStatus};
 use crate::pools::{PoolStores, RuntimePools};
 use crate::runtimes::{PoolRuntime, PoolTimes, RunnerRuntime};
 use crate::testing::{agent_with, Bench};
@@ -57,6 +57,55 @@ async fn a_machine_reports_the_logins_of_its_agents() {
     assert_eq!(login(&world, "claude").await, None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn availability_says_why_an_agent_cannot_start() {
+    let world = world();
+    let fields = json!({"id": "r", "name": "box", "agents": ["claude", "codex"], "agent_concurrency": {"claude": 1}});
+    let runner = add(&world, fields).await;
+    let state = || async {
+        let runner = world.hub.runners.get("r").await.unwrap().unwrap();
+        let shown = world.machines.present(&Caller::System, &runner).await.unwrap();
+        (shown["availability"]["claude"]["state"].clone(), shown["availability"]["codex"].clone())
+    };
+    assert_eq!(state().await.0, "offline");
+    let auth = |claude: &str| json!({"claude": {"signed_in": claude, "checked_at": null}});
+    let agents = json!(["claude", "codex"]);
+    let mut machine = connect(&world, &runner, json!({"agents": agents, "agent_auth": auth("yes")})).await;
+    let unchecked = json!({"state": "unchecked", "slots": null, "slots_used": null, "waiting": null});
+    assert_eq!(state().await, (json!("available"), unchecked));
+
+    let leases = world.store.leases();
+    for step in ["one", "two"] {
+        let minute = Duration::from_secs(60);
+        leases.acquire("runner:r:claude", step, 1, minute, chrono::Utc::now()).await.unwrap();
+    }
+    let runner = world.hub.runners.get("r").await.unwrap().unwrap();
+    let shown = world.machines.present(&Caller::System, &runner).await.unwrap();
+    let busy = json!({"state": "busy", "slots": 1, "slots_used": 1, "waiting": 1});
+    assert_eq!(shown["availability"]["claude"], busy);
+    let limit = AgentLimit { updated_at: Some(chrono::Utc::now()), ..AgentLimit::default() };
+    world.hub.set_limit("r", "claude", Some(limit)).await.unwrap();
+    assert_eq!(state().await.0, "out_of_quota");
+
+    // Whoever signs in next has a quota of their own.
+    let meter = |id: &str, resets_at: &str| {
+        let meter = json!({"id": id, "label": id, "used_percent": 62.0, "resets_at": resets_at, "seen_at": resets_at});
+        serde_json::from_value(meter).unwrap()
+    };
+    let meters = vec![meter("over", "2020-01-01T00:00:00Z"), meter("now", "2999-01-01T00:00:00Z")];
+    world.hub.set_quota("r", "claude", meters).await.unwrap();
+    let runner = world.hub.runners.get("r").await.unwrap().unwrap();
+    let shown = world.machines.present(&Caller::System, &runner).await.unwrap();
+    assert_eq!(
+        (&shown["quota"]["claude"][0]["id"], shown["quota"]["claude"].as_array().unwrap().len()),
+        (&json!("now"), 1)
+    );
+    assert_eq!(shown["quota"]["codex"], json!([]));
+    tell(&mut machine, json!({"method": "_proxy/agent_auth", "params": {"agents": auth("no")}})).await;
+    assert_eq!(state().await.0, "signed_out");
+    assert!(world.hub.runners.get("r").await.unwrap().unwrap().quota.is_empty());
+}
+
 /// A connected machine whose agent answers, or asks for a login.
 async fn serve(bench: &Bench, sockets: &RunnerSockets, id: &str, signed_in: bool) {
     let fields = json!({"id": id, "name": id, "agents": ["claude"], "labels": {"workspace": "/w"}});
@@ -92,7 +141,12 @@ async fn answer(mut agent: BoxSocket, signed_in: bool) {
         }
         let body = match asked["method"].as_str() {
             Some("session/new") => json!({"id": asked["id"], "result": {"sessionId": "s"}}),
-            Some("session/prompt") if signed_in => json!({"id": asked["id"], "result": {"stopReason": "end_turn"}}),
+            Some("session/prompt") if signed_in => {
+                let meter = json!({"meterId": "five_hour", "label": "5-hour limit", "usedPercent": 62, "resetsAt": "2999-01-01T00:00:00Z"});
+                let pools = json!([{"poolId": "plan", "meters": [meter]}]);
+                say(&mut agent, json!({"method": "quota/status_update", "params": {"pools": pools}})).await;
+                json!({"id": asked["id"], "result": {"stopReason": "end_turn"}})
+            }
             Some("session/prompt") => {
                 json!({"id": asked["id"], "error": {"code": -32000, "message": "Authentication required"}})
             }
@@ -168,6 +222,8 @@ async fn a_pool_step_moves_on_from_a_member_without_a_login() {
     assert!(matches!(launch(&runtime, task).await.unwrap(), Launched::Finished(_)));
     let record = bench.record("t").await;
     assert_eq!((record.pool.member.as_deref(), record.status), (Some("on-desk"), TaskStatus::Finished));
+    let quota = bench.runners.get("desk").await.unwrap().unwrap().quota;
+    assert_eq!(quota["claude"][0].used_percent, Some(62.0));
     let lines = bench.state().await["_agent_progress_t"].to_string();
     assert!(lines.contains("'airteam-box' is not signed in on machine 'airteam-box'; moving to another"), "{lines}");
 

@@ -7,6 +7,7 @@ use carrier_core::model::RunnerWorkspace;
 use carrier_core::ports::{AgentOutput, Launched, Usage};
 use carrier_core::{json, live, Error, Object, Result, Value};
 use chrono::Utc;
+use tokio::sync::watch;
 
 use super::connection::{AcpError, Reply};
 use super::files::{self, FileLog};
@@ -19,6 +20,7 @@ use super::turn::{add_counts, used, used_by_meta, Said, Turn};
 use crate::concurrency::Slot;
 use crate::images;
 use crate::limits::acp::{classify_prompt_error, PromptLimit};
+use crate::limits::meters::Meters;
 use crate::limits::LimitKind;
 use crate::model::{AgentLimit, AgentSession, Runner, TaskStatus};
 use crate::models;
@@ -28,6 +30,7 @@ use crate::setup::Issued;
 
 mod gate;
 mod login;
+mod meters;
 mod open;
 mod pictures;
 
@@ -89,6 +92,7 @@ struct Session<'a> {
     address: Address,
     link: Option<Link>,
     view: View,
+    quota: meters::Keeper,
     capabilities: Value,
     session_id: String,
     cwd: Option<String>,
@@ -108,8 +112,12 @@ impl<'a> Session<'a> {
         let runner_id = machine.as_ref().map(|m| m.id.as_str());
         let checkpoint = job.checkpoint.clone();
         let checkpoint = checkpoint.and_then(|c| c.usable(&job.task.agent.id, runner_id, site.acp_agent()));
+        let (quota, heard) = watch::channel(None);
         Self {
+            quota: meters::Keeper::new(heard),
             view: View {
+                meters: Meters::default(),
+                quota,
                 notes: job.notes.clone(),
                 turn: Turn::default(),
                 files: FileLog::default(),
@@ -211,7 +219,11 @@ impl<'a> Session<'a> {
 
     async fn take_turn(&mut self, reply: Reply) -> Result<Said, AcpError> {
         let Some(link) = &mut self.link else { return Err(AcpError::Lost("not connected".into())) };
-        let result = link.turn(&mut self.view, &self.session_id, reply, &self.desk.inbox).await;
+        let result = tokio::select! {
+            result = link.turn(&mut self.view, &self.session_id, reply, &self.desk.inbox) => result,
+            () = self.quota.follow(self.site) => return Err(AcpError::Lost("not followed any more".into())),
+        };
+        self.quota.catch_up(self.site).await;
         match &result {
             Ok(result) => self.spend(result).await,
             Err(AcpError::Method { data, .. }) => self.spend(data).await,

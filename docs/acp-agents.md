@@ -187,6 +187,38 @@ member:
 The state of a machine that is offline is the last one it reported. Only the
 state and its time are sent and stored, nothing about the account.
 
+### Availability and quota
+
+`availability` says per agent whether it can start work now, or the first thing in
+the way. A pool member has the same field for its own agent.
+
+| `state` | Meaning |
+|---|---|
+| `available` | online, signed in, in quota, and a slot is free |
+| `unchecked` | nothing is known to be in the way, but the login is `unknown` |
+| `busy` | all slots of its [concurrency limit](agents.md#concurrency-limits) are taken |
+| `out_of_quota` | it hit its usage limit; `limits` says until when |
+| `signed_out` | nobody is signed in |
+| `offline` | the machine is not connected |
+
+`slots`, `slots_used` and `waiting` count the runs under the concurrency limit; they
+are `null` without one.
+
+`quota` is what the agent last said about its account, for example
+`{"label": "5-hour limit", "used_percent": 62, "resets_at": "…", "seen_at": "…"}`.
+Carrier does not ask for it: adapters report it while a step runs, so `seen_at` is
+the time of the last step. A window that was reset since is left out, and signing
+out clears it. Balances, amounts of money and account names are not stored. What
+there is depends on the adapter:
+
+| Adapter | Reports |
+|---|---|
+| `claude-agent-acp` with ACP's `quota/status_update` (0.120.1) | every window with its usage |
+| older `claude-agent-acp` (`_claude/rateLimit`) | the window that limits the account now, with its reset time; its usage near the limit, or for every window with a recent Claude Code |
+| `@agentclientprotocol/codex-acp` (2.18.0) | every window with its usage |
+| `@zed-industries/codex-acp` (deprecated) | nothing |
+| any, with an API key | nothing |
+
 ### Run directories on the machine
 
 A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
