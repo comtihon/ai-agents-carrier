@@ -66,12 +66,20 @@ pub(crate) struct Kept {
 }
 
 /// The attempts of one step that this process looks after.
-#[derive(Default)]
 pub(crate) struct Room {
     events: Mutex<Vec<JobEvent>>,
     kept: Mutex<Option<Kept>>,
     /// By job run.
     watchers: Mutex<HashMap<String, AbortHandle>>,
+    /// When its step last came for it.
+    visited: Mutex<Instant>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        let (events, kept, watchers) = Default::default();
+        Self { events, kept, watchers, visited: Mutex::new(Instant::now()) }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,6 +112,11 @@ impl Room {
 
     fn is_idle(&self) -> bool {
         lock(&self.watchers).values().all(AbortHandle::is_finished)
+    }
+
+    /// Whether its step has not come for it for `long`.
+    fn is_deserted(&self, long: Duration) -> bool {
+        lock(&self.visited).elapsed() >= long
     }
 
     fn drop_watcher(&self, run_id: &str) {
@@ -146,15 +159,21 @@ impl Crew {
 
     /// The room of a step this process looks after already.
     pub fn find(&self, run_id: &str, step_id: &str) -> Option<Arc<Room>> {
-        lock(&self.rooms).get(&(run_id.to_owned(), step_id.to_owned())).cloned()
+        let room = lock(&self.rooms).get(&(run_id.to_owned(), step_id.to_owned())).cloned()?;
+        *lock(&room.visited) = Instant::now();
+        Some(room)
     }
 
     pub fn open(&self, run_id: &str, step_id: &str) -> Arc<Room> {
         let room = Arc::<Room>::default();
         let mut rooms = lock(&self.rooms);
         // Steps that another process continued never come back for theirs.
-        // What such a room knows is in the store, too.
-        rooms.retain(|_, room| !room.is_idle());
+        // What such a room knows is in the store, too. A step that is still
+        // here comes every `pace.step`: one whose jobs have just ended must
+        // find what they said, or steps that open rooms in turn keep emptying
+        // each other's and none goes on.
+        let long = self.pace.lease.max(self.pace.step * 2);
+        rooms.retain(|_, room| !(room.is_idle() && room.is_deserted(long)));
         if let Some(before) = rooms.insert((run_id.to_owned(), step_id.to_owned()), Arc::clone(&room)) {
             before.leave();
         }
