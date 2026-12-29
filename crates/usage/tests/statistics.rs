@@ -1,4 +1,5 @@
 //! The ledger and what it tells to whom, on the in-memory store.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
