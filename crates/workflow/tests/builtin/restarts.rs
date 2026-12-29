@@ -6,7 +6,6 @@ use std::time::Duration;
 use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::model::{Caller, Run, RunStatus, StepStatus};
 use carrier_core::{json, Object, Value};
-use carrier_graph::Checkpointer;
 use carrier_workflow::outputs::{Origin, OutputLimits, StepOutputs};
 
 use crate::chaos::faults::{Journal, Life};
@@ -179,7 +178,9 @@ async fn approvals_given_at_the_same_time_all_stay_in_the_history(database: Data
         let id = world.run(steps.clone()).await.id;
         let decide = |step, name| world.runs.decide_at(&Caller::System, &id, step, by(name));
         let (a, b, c) = tokio::join!(decide("a", "Ann"), decide("b", "Bob"), decide("c", "Cid"));
-        (a.unwrap(), b.unwrap(), c.unwrap());
+        for decided in [a, b, c] {
+            decided.unwrap();
+        }
         let run = world.settled(&id).await;
         assert_eq!((run.status, approvers(&run)), (RunStatus::Completed, vec!["Ann", "Bob", "Cid"]));
     }
