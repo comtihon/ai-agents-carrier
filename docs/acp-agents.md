@@ -22,8 +22,8 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 
 ## How an ACP step runs
 
-1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot if the
-   runtime has a limit. A runtime out of quota is handled before that, by the
+1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot of the agent
+   and then one of the machine, if they have limits. A runtime out of quota is handled before that, by the
    workflow's quota queue (see [Usage limits](#usage-limits)).
 2. It opens a connection and sends `_proxy/launch` (with `agent` = the
    definition's `acp_agent`, and the workspace for a runner), then
@@ -202,7 +202,7 @@ the way. A pool member has the same field for its own agent.
 | `signed_out` | nobody is signed in |
 | `offline` | the machine is not connected |
 
-`slots`, `slots_used` and `waiting` count the runs under the concurrency limit; they
+`slots`, `slots_used` and `waiting` count the runs under the machine's concurrency limit; they
 are `null` without one.
 
 `quota` is what the agent last said about its account, for example

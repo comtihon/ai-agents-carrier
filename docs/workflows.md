@@ -45,6 +45,7 @@ steps:
 | `enabled` | `true` | A disabled workflow keeps its triggers registered but starts no run, from any trigger or by hand. |
 | `use_meta_llm` | `true` | Run the meta-LLM quality gate after each agent step. See [agent steps](nodes.md#agent). |
 | `fail_on_quota` | `true` | Fail the run when an agent or the meta-LLM is out of quota or credits; `false` parks it in the runtime's queue until the quota is back. See [usage limits](#usage-limits-and-credits-fail_on_quota). |
+| `max_concurrency` | — | Most runs of this workflow at once; more wait their turn and never fail. See [concurrency limits](agents.md#concurrency-limits). |
 | `use_storage` | `false` | Allow `storage` steps. A `storage` step in a workflow with this off fails. |
 | `brain_access` | `none` | `none`, `read` or `write`. Each agent step gets the lower of this and the agent's own level. Unknown values count as `none`. See [Shared memory (gbrain)](gbrain.md). |
 | `brain_write_prefixes` | `[]` | Extra gbrain slug prefixes (for example `kb/initiatives/`) the workflow's agents may write under. Only prefixes in the operator allowlist `GBRAIN_WRITE_PREFIXES_ALLOWED` take effect, and only for agents whose effective level is `write`. |
