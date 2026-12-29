@@ -26,6 +26,11 @@ pub struct Versioned<T> {
 pub trait Repository<T: Document>: Send + Sync {
     async fn get(&self, id: &str) -> Result<Option<T>>;
     async fn list(&self) -> Result<Vec<T>>;
+    /// [`Self::list`], which leaves out what cannot be read, or an error when
+    /// it would: for deciding what nothing needs any more.
+    async fn list_all(&self) -> Result<Vec<T>> {
+        unsupported("listing without leaving anything out")
+    }
     /// Documents whose fields equal those of `filter` (dotted paths allowed).
     async fn find(&self, filter: Object) -> Result<Vec<T>>;
     /// [`crate::Error::Conflict`] when the id is taken.

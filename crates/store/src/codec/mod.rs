@@ -80,6 +80,11 @@ pub(crate) fn to_models<T: Model>(documents: impl IntoIterator<Item = Document>)
     read.filter_map(|item| item.inspect_err(|e| tracing::error!("{e}")).ok()).collect()
 }
 
+/// Read many, or none when one cannot be read.
+pub(crate) fn to_all_models<T: Model>(documents: impl IntoIterator<Item = Document>) -> Result<Vec<T>> {
+    documents.into_iter().map(to_model).collect()
+}
+
 pub(crate) fn with_id(id: &str, fields: Document) -> Document {
     let mut document = Document::new();
     document.insert("_id", id);

@@ -40,6 +40,10 @@ impl<T: Document> Repository<T> for Announced<T> {
         self.stored.list().await
     }
 
+    async fn list_all(&self) -> Result<Vec<T>> {
+        self.stored.list_all().await
+    }
+
     async fn find(&self, filter: Object) -> Result<Vec<T>> {
         self.stored.find(filter).await
     }

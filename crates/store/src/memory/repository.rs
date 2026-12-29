@@ -7,7 +7,7 @@ use carrier_core::{Object, Result, Value};
 use mongodb::bson::Document;
 
 use super::{lock, Documents, Shared};
-use crate::codec::{is_version, to_model, to_models, to_new_version, to_versioned};
+use crate::codec::{is_version, to_all_models, to_model, to_models, to_new_version, to_versioned};
 use crate::indexes::unique_fields;
 use crate::query::Condition;
 use crate::{already_exists, not_unique};
@@ -53,6 +53,11 @@ impl<T: Model> Repository<T> for MemoryRepository<T> {
     async fn list(&self) -> Result<Vec<T>> {
         let documents: Vec<_> = lock(&self.documents).values().cloned().collect();
         Ok(to_models(documents))
+    }
+
+    async fn list_all(&self) -> Result<Vec<T>> {
+        let documents: Vec<_> = lock(&self.documents).values().cloned().collect();
+        to_all_models(documents)
     }
 
     async fn find(&self, filter: Object) -> Result<Vec<T>> {
