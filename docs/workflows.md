@@ -483,8 +483,10 @@ mode, its approval.
 
 When several validators look at the same work, a `fail` waits until the others
 have answered. Then the coder gets the feedback of all of them at once, and that
-counts as one round. Nobody waits for a validator that is out of quota, waits for
-an answer, or failed for good; it looks at the reworked code like the others.
+counts as one round. A validator that is out of quota is awaited as well: the step
+waits like it does for a coder, and goes on when the quota is back. Nobody waits
+for a validator that waits for an answer or failed for good; it looks at the
+reworked code like the others.
 Without a coder to hand back to, `needs_human_question` holds what all of them
 found, and `jobs` their verdicts, so that a route can send both on:
 

@@ -120,9 +120,6 @@ impl Pass<'_, '_> {
                 continue;
             }
             self.launch_ready().await?;
-            if !self.dag.record.situations.is_empty() {
-                continue;
-            }
             let dag = &mut *self.dag;
             if round == ROUNDS || dag.failed() || dag.is_working() || dag.is_done() || dag.wake_at().is_some() {
                 break;
@@ -190,15 +187,6 @@ impl Pass<'_, '_> {
     }
 
     async fn launch_ready(&mut self) -> Result<()> {
-        self.launch_once().await?;
-        // A validator that has to wait for quota now holds up nobody.
-        while self.dag.settle_reviews() {
-            self.launch_once().await?;
-        }
-        Ok(())
-    }
-
-    async fn launch_once(&mut self) -> Result<()> {
         self.dag.forget_passed_limits();
         let ready = self.dag.ready();
         if ready.is_empty() || self.over_budget(Asking::MayStart).await? {

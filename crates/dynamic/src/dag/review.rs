@@ -102,10 +102,9 @@ impl Dag<'_> {
 
     /// Send work back once every validator of it has answered, with all they
     /// found, so that the coder does not repair it once for each of them.
-    /// Whether there was something to send back.
-    pub(crate) fn settle_reviews(&mut self) -> bool {
+    pub(crate) fn settle_reviews(&mut self) {
         if self.failed() || self.record.finished {
-            return false;
+            return;
         }
         let held = std::mem::take(&mut self.record.rejections);
         // Whoever started a validator again wants another answer.
@@ -117,7 +116,7 @@ impl Dag<'_> {
         let (waiting, ready): (Vec<_>, Vec<_>) = held.into_iter().partition(|r| self.others_still_look(r));
         self.record.rejections = waiting;
         if ready.is_empty() {
-            return false;
+            return;
         }
         for rejection in &ready {
             let last = self.record.job(&rejection.validator).and_then(Job::last);
@@ -126,7 +125,6 @@ impl Dag<'_> {
             }
         }
         self.hand_back(ready);
-        true
     }
 
     /// Whether another validator of the same work is going to answer.
@@ -143,8 +141,9 @@ impl Dag<'_> {
         })
     }
 
-    /// Whether the job works or can start without anybody's help. One that
-    /// waits for quota or for an answer may take hours: nobody waits for it.
+    /// Whether the job works or starts without anybody's help, also when it has
+    /// to wait for quota first. One that waits for an answer may never go on:
+    /// nobody waits for it.
     fn will_answer(&self, job: &Job) -> bool {
         let settles = |id: &String| {
             self.record.job(id).is_some_and(|dep| match dep.status {
@@ -155,7 +154,7 @@ impl Dag<'_> {
         };
         match job.status {
             JobStatus::Running => !self.live.contains(&job.id),
-            JobStatus::Pending => !self.is_limited(&job.id) && job.depends_on.iter().all(settles),
+            JobStatus::Pending => job.depends_on.iter().all(settles),
             _ => false,
         }
     }

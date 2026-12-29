@@ -53,6 +53,9 @@ struct Missed {
 pub(super) struct Held {
     /// Whose run it was; empty when somebody started it by hand.
     pub rule: String,
+    /// The additional App that approves; `None`: the main one.
+    #[serde(default)]
+    pub app: Option<String>,
     pub repo: String,
     pub number: u64,
     pub installation: String,
@@ -232,7 +235,7 @@ async fn approve(router: &Router, policy: &GitHubPolicy, notes: &Followups, key:
         Look::Done(answer) if !answer.is_ready() => return Ok(End::Wait),
         Look::Done(_) => {}
     }
-    let writer = github.writer(None, &client, &repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+    let writer = github.writer(held.app.as_deref(), &client, &repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
     let pull = Pull { client: &writer, repo: &repo, number: held.number };
     let review = Review { verdict: Verdict::Approve, head: &held.head, base: &held.base, text: &held.text };
     // A pass that died after the approval is not to repeat it.

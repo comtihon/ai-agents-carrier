@@ -171,21 +171,22 @@ pub(super) enum Void<'a> {
     Outdated(Option<&'a str>),
 }
 
-/// Take back approvals of `slug`, carrier's App.
-pub(super) async fn dismiss(pull: &Pull<'_>, slug: &str, void: Void<'_>) -> Result<Value> {
+/// Take back approvals of `slugs`, carrier's Apps.
+pub(super) async fn dismiss(pull: &Pull<'_>, slugs: &[String], void: Void<'_>) -> Result<Value> {
     let Ok(At { head, base }) = pull.now().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
     let (all, why) = match void {
         Void::All => (true, "carrier is reviewing it again."),
         Void::Outdated(Some(reviewed)) if reviewed != base => (true, "The base branch changed after this approval."),
         Void::Outdated(_) => (false, "New commits were pushed after this approval."),
     };
-    let own = format!("{slug}[bot]");
+    let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut dismissed = Vec::new();
     for page in 1..=MAX_PAGES {
         let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
         let listed = pull.client.get(&path, "listing the reviews").await?;
         for review in items(&listed) {
-            let ours = text(&review["user"]["login"]).eq_ignore_ascii_case(&own) && review["state"] == "APPROVED";
+            let login = text(&review["user"]["login"]);
+            let ours = review["state"] == "APPROVED" && own.iter().any(|own| login.eq_ignore_ascii_case(own));
             let id = review["id"].as_u64().filter(|_| ours && (all || text(&review["commit_id"]) != head));
             if let Some(id) = id {
                 pull.dismiss(id, why).await?;

@@ -1091,7 +1091,8 @@ event's (`{github_event.repo}`), `number` to its `issue_number`, else
 requests too), `installation_id` to the event's, else the installation
 connected for the repository. `app` (not a template) names an
 [additional App](#additional-apps) that writes instead of the main one, for
-`comment`, labels, `merge`, `sync_branch`, `forward_base` and the operations on changes. All
+`comment`, labels, `merge`, `sync_branch`, `forward_base`, `submit_review`, `dismiss_reviews`
+and the operations on changes. All
 others are `{key}` templates; set `repo` and
 `number` in a workflow not started by a rule. The result is under
 `output_key` (default the step id) as `{ok, operation, repo, number,
@@ -1150,7 +1151,15 @@ as the checks of this commit are green and the pull request can be merged, witho
 run. It forgets about it when the head or the base branch changed, the pull request was
 closed, the run's rule was switched off, another review was given, or after 7 days.
 
-**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier.
+GitHub lets no App approve a pull request it opened itself; the review becomes a comment
+then. To approve what carrier's coders open, add an [additional App](#additional-apps) with
+only **Pull requests: write**, for example `approvals`, install it on the repositories and
+write `app: approvals` in every `submit_review` and `dismiss_reviews` step. Approvals held
+back for the checks are given as that App, too. If a branch rule requires an approval, this
+App's counts, so then nobody but carrier has to have looked at a change of carrier.
+
+**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and with
+`app` those of the main App and of that one.
 GitHub keeps counting them after a push unless the branch's rules dismiss stale
 approvals, and always after the base branch was changed. By default it takes back those for
 other commits than the head; with `expected_base_branch` all of them if the pull request

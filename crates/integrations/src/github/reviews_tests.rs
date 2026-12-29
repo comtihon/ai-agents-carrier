@@ -1,4 +1,6 @@
 use super::*;
+use carrier_core::ports::MaintenanceJob as _;
+
 use crate::github::fixture::{pull, with, Hub, REPO};
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, fatal, run};
@@ -112,6 +114,64 @@ async fn carriers_own_pull_request_gets_a_comment_instead() {
     assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("posted"), &json!(false)));
 }
 
+/// GitHub counts the approval of an App only for pull requests of others, so
+/// another App can approve what carrier's main one opened.
+#[tokio::test]
+async fn an_app_of_its_own_can_give_the_reviews() {
+    let hub = Hub::with_named_app("approvals").await;
+    hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5}));
+    let approval = with(approval(), json!({"app": "approvals"}));
+    // It lacks the permission: the main App does not step in.
+    let why = fatal(run(&node(&hub, approval.clone()).unwrap(), state()).await);
+    assert!(why.contains("'approvals'") && why.contains("pull_requests: write"), "{why}");
+    assert!(hub.writes().await.is_empty());
+
+    hub.second_app(json!({"pull_requests": "write", "metadata": "read"}));
+    assert_eq!(result(&hub, approval).await["approved"], true);
+    let asked = hub.api.bodies("POST /app/installations/43/access_tokens").await;
+    assert_eq!(asked.last().unwrap()["permissions"], json!({"pull_requests": "write"}));
+}
+
+/// The approval that had to wait for the checks comes from the same App.
+#[tokio::test]
+async fn an_approval_held_back_is_given_by_the_same_app() {
+    let hub = Hub::with_named_app("approvals").await;
+    hub.second_app(json!({"pull_requests": "write", "metadata": "read"}));
+    hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5}));
+    let held = json!({"app": "approvals", "verdict": "comment", "approve_when_ready": "Green now."});
+    result(&hub, with(approval(), held)).await;
+    let outcome = hub.reconciler().run(carrier_core::Object::new()).await.unwrap();
+    assert_eq!(outcome["approved"], 1, "{outcome:?}");
+    let posted = hub.api.calls(&format!("POST {REPO}/pulls/7/reviews")).await;
+    assert_eq!(posted.len(), 2);
+    let review = hub.api.bodies(&format!("POST {REPO}/pulls/7/reviews")).await;
+    assert_eq!((&review[1]["event"], &review[1]["body"]), (&json!("APPROVE"), &json!("Green now.")));
+    // The main App never asked for a token that may write reviews.
+    let main = hub.api.bodies("POST /app/installations/42/access_tokens").await;
+    assert!(main.iter().all(|asked| asked["permissions"]["pull_requests"] != "write"), "{main:?}");
+}
+
+/// Also what the main App approved before there was another one.
+#[tokio::test]
+async fn approvals_of_both_apps_are_taken_back() {
+    let hub = Hub::with_named_app("approvals").await;
+    hub.second_app(json!({"pull_requests": "write", "metadata": "read"}));
+    hub.api.on("GET /app", 200, json!({"slug": "carrier-test"})).then(
+        "GET /app",
+        200,
+        json!({"slug": "carrier-approvals"}),
+    );
+    let by =
+        |id: u64, login: &str| json!({"id": id, "user": {"login": login}, "state": "APPROVED", "commit_id": "old"});
+    let reviews = json!([by(5, "carrier-test[bot]"), by(6, "carrier-approvals[bot]"), by(8, "ada")]);
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, reviews);
+    for id in [5, 6] {
+        hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/{id}/dismissals"), 200, json!({}));
+    }
+    let outcome = result(&hub, json!({"operation": "dismiss_reviews", "app": "approvals"})).await;
+    assert_eq!(outcome["dismissed"], json!([5, 6]));
+}
+
 fn given(login: &str) -> Value {
     let review = |id: u64, login: &str, state: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": state, "commit_id": commit});
     json!([
@@ -173,7 +233,7 @@ async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
         with(approval(), json!({"expected_base_branch": null})),
         with(approval(), json!({"approve_when_ready": "Fine."})),
         with(approval(), json!({"all": true})),
-        with(approval(), json!({"app": "workflows"})),
+        with(approval(), json!({"app": "{app}"})),
         json!({"operation": "comment", "text": "x", "verdict": "approve"}),
     ] {
         assert!(node(&hub, bad.clone()).is_err(), "{bad}");
