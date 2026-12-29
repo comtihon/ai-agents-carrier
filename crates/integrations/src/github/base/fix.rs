@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use carrier_core::model::WorkflowRef;
 use carrier_core::{json, Error, Value};
 use chrono::Utc;
 use serde::Serialize;
@@ -16,6 +17,7 @@ use super::tip::Tip;
 use super::BRANCH;
 use crate::github::api::{Installation, NewPull, Repo};
 use crate::github::apps::Needs;
+use crate::github::limits::{is_limit, Place};
 use crate::github::sync::{Commits, Writers};
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::{cut, text};
@@ -39,6 +41,8 @@ pub(in crate::github) struct Blocked<'a> {
     /// Creates the branch when the main App may not, because of workflow files
     /// the base branch has already.
     pub fallback_app: Option<&'a str>,
+    /// The workflow that names it.
+    pub workflow: &'a WorkflowRef,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,7 +83,8 @@ enum Failure {
 
 impl From<ApiError> for Failure {
     fn from(error: ApiError) -> Self {
-        if error.error.is_transient() {
+        // A limit of an App is the step's error, not a reason to ask a person.
+        if error.error.is_transient() || is_limit(&error) {
             Self::Error(error)
         } else {
             Self::Refused(error.to_string())
@@ -324,7 +329,7 @@ impl Blocked<'_> {
 
     async fn writer(&self, needs: &Needs) -> Result<Installation, Failure> {
         let Patient { github, client, repo, .. } = self.patient;
-        github.writer(None, client, repo, needs).await?.map_err(Failure::Refused)
+        github.writer(None, client, repo, needs).await?.map_err(|why| Failure::Refused(why.to_string()))
     }
 
     async fn create(&self, case: &Case, checks: &[Name]) -> Result<(Value, String), Failure> {
@@ -341,7 +346,13 @@ impl Blocked<'_> {
                 writer.create_branch(repo, branch, &commit).await?;
                 Ok(commit)
             };
-            let writers = Writers { github: self.patient.github, app: None, fallback: self.fallback_app };
+            let writers = Writers {
+                github: self.patient.github,
+                app: None,
+                fallback: self.fallback_app,
+                workflow: Some(self.workflow),
+                place: Place::Branch { base: &case.base, written: branch },
+            };
             writers.write(&files, repo, &self.compared(case).await?, write).await?
         };
         let pull = NewPull {

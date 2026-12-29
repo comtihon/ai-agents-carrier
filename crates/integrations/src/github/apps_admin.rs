@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::app::Probe;
 use super::apps::{check_name, STORED};
 use super::config::{GitHubSettingsRequest, PlainSettings, DEFAULT_API_URL, DEFAULT_WEB_URL};
+use super::limits::AppLimits;
 use super::manifest::{self, CarrierUrls, ManifestStart};
 use super::settings::GitHub;
 use super::setup::Target;
@@ -66,6 +67,9 @@ pub struct AppView {
     pub installations: Vec<Value>,
     /// GitHub's page to install it, when its slug is known.
     pub install_url: Option<String>,
+    /// What it may be used for; `None` when that cannot be read, and then it is
+    /// not used at all.
+    pub limits: Option<AppLimits>,
 }
 
 fn unknown(name: &str) -> Error {
@@ -84,7 +88,7 @@ impl GitHub {
         Ok(names.into_iter().collect())
     }
 
-    async fn require_app(&self, name: &str) -> Result<()> {
+    pub(super) async fn require_app(&self, name: &str) -> Result<()> {
         check_name(name)?;
         if self.apps.deployed.contains_key(name) || self.app(name).overrides.load().await?.is_some() {
             return Ok(());
@@ -125,7 +129,8 @@ impl GitHub {
             })
         };
         let installations = installations.iter().map(installation).collect();
-        let fields = AppView { name: name.into(), plain, permissions, installations, install_url };
+        let limits = self.describe_limits(name).await?;
+        let fields = AppView { name: name.into(), plain, permissions, installations, install_url, limits };
         let configured = doc.is_some() || deployed.is_some();
         let status = if configured { status.status } else { Status::unavailable(self.what_is_missing(name)) };
         let mut view = app.overrides.view(doc.as_ref(), deployed.as_deref(), &["private_key"], fields, status);
@@ -169,7 +174,7 @@ impl GitHub {
     }
 
     /// Remove what is stored: the deployment's App of that name, if any, is
-    /// used again.
+    /// used again. Its limits stay, for that one or the next of this name.
     pub async fn delete_app(&self, name: &str) -> Result<()> {
         self.require_app(name).await?;
         self.app(name).delete().await

@@ -110,6 +110,10 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
         let refused = call(&writer, method, path).await.expect(403);
         assert_eq!(refused, json!({ "detail": "Integration settings need super admin" }), "{method} {path}");
     }
+    let lifted = json!({ "allow": [], "deny": [] });
+    let limits = "integrations/github/apps/workflows/limits";
+    let refused = self::ask(&api, &writer, "PUT", limits, &lifted).await.expect(403);
+    assert_eq!(refused, json!({ "detail": "Integration settings need super admin" }));
     for (method, path) in [("GET", ""), ("POST", ""), ("POST", "/check"), ("POST", "/skip")] {
         call(&writer, method, &format!("github/setups{path}")).await.expect(403);
     }

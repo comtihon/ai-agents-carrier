@@ -126,6 +126,7 @@ GET    /api/v1/integrations/github/installations             connected installat
 POST   /api/v1/integrations/github/installations/{id}/refresh  re-read one from GitHub (super admin)
 DELETE /api/v1/integrations/github/installations/{id}        stop acting on one (super admin)
 GET    /api/v1/integrations/github/apps       additional GitHub Apps with source, status, permissions and installations (super admin; no secret values)
+PUT    /api/v1/integrations/github/apps/{name}/limits    replace what it may be used for: allow, deny (super admin)
 PUT    /api/v1/integrations/github/apps/{name}  add one or change its UI override: app_id, kms_key_version, private_key (super admin)
 DELETE /api/v1/integrations/github/apps/{name}  remove what the UI stored; the deployment's App of that name applies again (super admin)
 POST   /api/v1/integrations/github/apps/{name}/test      ask GitHub about it anew (super admin)

@@ -185,6 +185,28 @@ async fn additional_apps_show_their_names_and_never_a_key() {
         let api = &api;
         async move { api.call("DELETE", &path, None).await }
     };
+    // Limits: of an App of the UI or of the deployment, and only as a whole.
+    let shown = |view: &Value, name: &str| {
+        let apps = view["apps"].as_array().unwrap().clone();
+        apps.into_iter().find(|app| app["name"] == name).unwrap()["limits"].clone()
+    };
+    let view = api.get("/api/v1/integrations/github/apps").await.expect(200);
+    assert_eq!(shown(&view, "other"), json!({ "allow": [], "deny": [] }));
+    let deny = json!({ "repos": ["acme/terraform"], "branches": ["main"] });
+    let limits = json!({ "allow": [], "deny": [deny] });
+    for name in ["other", "workflows"] {
+        let saved = put(&format!("{name}/limits"), limits.clone()).await.expect(200);
+        assert_eq!(saved["limits"]["deny"][0]["repos"], json!(["acme/terraform"]), "{saved}");
+    }
+    for body in [json!({ "deny": [] }), json!({ "allow": [], "deny": [{ "branch": "main" }] })] {
+        assert!(put("other/limits", body).await.status.is_client_error());
+    }
+    let unknown = json!({ "allow": [{ "workflows": ["no-such-workflow"] }], "deny": [] });
+    put("other/limits", unknown).await.expect(422);
+    put("missing/limits", limits).await.expect(404);
+    // As a UI that knows no limits saves the App.
+    let saved = put("other", json!({ "app_id": "8" })).await.expect(200);
+    assert_eq!((&saved["app_id"], &saved["limits"]["deny"][0]["branches"]), (&json!("8"), &json!(["main"])));
     assert_eq!(gone("other").await.status.as_u16(), 204);
     gone("other").await.expect(404);
     api.post("/api/v1/integrations/github/apps/other/test", json!({})).await.expect(404);

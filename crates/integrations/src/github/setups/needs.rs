@@ -9,6 +9,7 @@ use super::forks::Forks;
 use super::{GitHubSetups, WORKFLOWS_APP};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
+use crate::github::limits::{Place as Target, Unusable, Use};
 use crate::github::manifest::{APP_PERMISSIONS, OPTIONAL_PERMISSIONS};
 use crate::github::policy::any_glob;
 use crate::shared::http::Health;
@@ -255,8 +256,11 @@ impl GitHubSetups {
         &self,
         main: &Installation,
         repo: &Repo,
-    ) -> Result<Result<Installation, String>> {
-        Ok(self.github.writer(Some(WORKFLOWS_APP), main, repo, &Needs::WORKFLOWS).await?)
+        place: Target<'_>,
+    ) -> Result<Result<Installation, Unusable>> {
+        // A setup is no workflow.
+        let app = Use { app: WORKFLOWS_APP, workflow: None, place };
+        Ok(self.github.writer(Some(app), main, repo, &Needs::WORKFLOWS).await?)
     }
 
     async fn workflows_app(&self, targets: &[String]) -> Result<Vec<Need>> {
@@ -274,7 +278,7 @@ impl GitHubSetups {
         for target in targets {
             let repo = Repo::parse(target)?;
             let main = self.github.client_for("", target).await?;
-            if let Err(why) = self.workflows_writer(&main, &repo).await? {
+            if let Err(why) = self.workflows_writer(&main, &repo, Target::Default).await? {
                 lacking.push(Need {
                     target: Some(target.clone()),
                     link: link.clone(),

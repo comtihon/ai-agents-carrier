@@ -3,6 +3,8 @@ use std::time::Duration;
 use carrier_auth::grants::GrantKey;
 use carrier_auth::identity::jwk_thumbprint;
 use carrier_core::integrations::{McpAuth, McpBroker as McpBrokerMode, McpIntegration};
+use carrier_core::model::{WorkflowDefinition, WorkflowRef};
+use carrier_core::ports::Repository;
 use carrier_core::Object;
 use carrier_net::jws;
 use chrono::Utc;
@@ -329,7 +331,7 @@ async fn the_grant_names_the_app_for_merges_with_workflow_files() {
     for (options, arguments, answer) in [
         (unnamed.clone(), call.clone(), "A person has to merge the base branch"),
         (unnamed, chosen, "unknown field"),
-        (named, call, "merged"),
+        (named, call.clone(), "merged"),
     ] {
         assert!(hub.writes().await.is_empty());
         let grant = AgentGrant {
@@ -343,6 +345,39 @@ async fn the_grant_names_the_app_for_merges_with_workflow_files() {
         assert!(result.contains(answer) && !result.contains("ghs_"), "{answer}: {result}");
     }
     assert_eq!(hub.writers().await, ["ghs_inst43"; 3]);
+
+    // An App only `fix` may use: the grant says which workflow the agent is of.
+    let written = hub.writes().await.len();
+    let fix: WorkflowDefinition =
+        serde_json::from_value(json!({"id": "fix", "created_at": "2026-12-01T10:00:00Z"})).unwrap();
+    let stored = MemoryRepo::default();
+    stored.put(&fix).await.unwrap();
+    let only_fix = serde_json::from_value(json!({"allow": [{"workflows": ["fix"]}], "deny": []})).unwrap();
+    hub.github.save_app_limits(SECOND, &only_fix, &stored, None).await.unwrap();
+    let another = WorkflowRef { id: "other".into(), ..WorkflowRef::from(&fix) };
+    for (workflow, answer) in [
+        (None, "its allow list has no entry"),
+        (Some(another), "its allow list has no entry for workflow 'other'"),
+        (Some(WorkflowRef::from(&fix)), "merged"),
+    ] {
+        assert_eq!(hub.writes().await.len(), written);
+        let mut options =
+            json!({"repositories": ["acme/api"], "permissions": {"contents": "write"}, "fallback_app": SECOND});
+        if let Some(workflow) = workflow {
+            options["fallback_app_for"] = json!(workflow);
+        }
+        let grant = AgentGrant {
+            // As older grants have it; an id proves nothing.
+            workflow_id: "fix".into(),
+            mcp: [("github".to_owned(), vec!["*".to_owned()])].into(),
+            mcp_opts: [("github".to_owned(), object(options))].into(),
+            ..AgentGrant::default()
+        };
+        let bearer = format!("Bearer {}", grants.mint(grant, None).await.unwrap());
+        let session = proxy.admit("github", &sender(&bearer)).await.unwrap();
+        let result = session.call_tool(ResolveTool::NAME, object(call.clone())).await.unwrap().to_string();
+        assert!(result.contains(answer), "{answer}: {result}");
+    }
 }
 
 #[tokio::test]

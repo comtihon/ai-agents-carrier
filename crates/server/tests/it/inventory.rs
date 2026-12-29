@@ -28,6 +28,7 @@ const NEW: &[(&str, Permission)] = &[
     ("GET /api/v1/integrations/github/apps", Permission::Read),
     ("PUT /api/v1/integrations/github/apps/{}", Permission::Write),
     ("DELETE /api/v1/integrations/github/apps/{}", Permission::Delete),
+    ("PUT /api/v1/integrations/github/apps/{}/limits", Permission::Write),
     ("POST /api/v1/integrations/github/apps/{}/manifest", Permission::Write),
     ("POST /api/v1/integrations/github/apps/{}/test", Permission::Write),
     ("GET /api/v1/integrations/gbrain/server-jobs", Permission::Read),

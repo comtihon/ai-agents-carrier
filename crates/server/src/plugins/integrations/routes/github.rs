@@ -7,7 +7,7 @@ use carrier_core::model::Permission;
 use carrier_core::{json, Error, Object};
 use carrier_integrations::github::manifest::{CarrierUrls, ManifestRequest};
 use carrier_integrations::github::{
-    AppManifestRequest, AppRequest, GitHubSettingsRequest, InstallationView, SetupQuery,
+    AppLimits, AppManifestRequest, AppRequest, GitHubSettingsRequest, InstallationView, SetupQuery,
 };
 
 use super::{dependents, opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
@@ -38,6 +38,7 @@ pub(super) fn routes() -> Routes {
         .get("/integrations/github/apps", apps)
         .put("/integrations/github/apps/{name}", save_app)
         .delete("/integrations/github/apps/{name}", delete_app)
+        .put("/integrations/github/apps/{name}/limits", save_app_limits)
         .post("/integrations/github/apps/{name}/test", test_app)
         .post("/integrations/github/apps/{name}/manifest", start_app_manifest)
         .get("/integrations/github/app-names", app_names)
@@ -162,6 +163,20 @@ async fn save_app(
     Json(update): Json<AppRequest>,
 ) -> ApiResult {
     parts.github.save_app(&name, &update, super_admin(&caller)?.as_deref()).await?;
+    answer(parts.github.describe_app(&name).await?)
+}
+
+/// Apart from its settings: a client that does not know the limits cannot
+/// remove them, and a backend without them refuses instead of ignoring them.
+async fn save_app_limits(
+    State(app): App,
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(name): Param<String>,
+    Json(limits): Json<AppLimits>,
+) -> ApiResult {
+    let actor = super_admin(&caller)?;
+    parts.github.save_app_limits(&name, &limits, &*app.stored_workflows, actor.as_deref()).await?;
     answer(parts.github.describe_app(&name).await?)
 }
 

@@ -106,6 +106,7 @@ impl GitHubNode {
             rule: rule_of(state),
             diagnosis: render(self.config.diagnosis.as_ref(), state),
             fallback_app: self.options.fallback_app.as_deref(),
+            workflow: &self.workflow,
         }
     }
 

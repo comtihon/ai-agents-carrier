@@ -2,7 +2,8 @@
 //!
 //! They only write, in one repository at a time and with a token that has no
 //! more than the operation needs. Everything is read with the main App, and no
-//! agent gets a token of theirs.
+//! agent gets a token of theirs. [`GitHub::writer`] is the only way to write as
+//! one, so that the [`super::limits`] hold for every write.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ use tokio::time::Instant;
 use super::api::{Installation, Repo};
 use super::app::AppSettings;
 use super::config::GitHubDeployment;
+use super::limits::{Unusable, Use};
 use super::settings::GitHub;
 use super::tokens::{permissions_in, AppTokens, Installed, Permissions, Scope, ACTIONS, WORKFLOWS};
 use crate::shared::http::ApiResult;
@@ -194,16 +196,17 @@ impl GitHub {
         app.tokens(&config)
     }
 
-    /// Writes to `repo` as the App `app`, or as the main one, which `main`
-    /// acts for. The inner error says what a person has to set up.
+    /// Writes to `repo` as the App `wanted` names, or as the main one, which
+    /// `main` acts for. The inner error says what a person has to set up, or
+    /// which limit forbids it; the limits are only for the write that follows.
     pub(super) async fn writer(
         &self,
-        app: Option<&str>,
+        wanted: Option<Use<'_>>,
         main: &Installation,
         repo: &Repo,
         needs: &Needs,
-    ) -> ApiResult<Result<Installation, String>> {
-        let Some(name) = app else {
+    ) -> ApiResult<Result<Installation, Unusable>> {
+        let Some(wanted) = wanted else {
             let asked = match main.tokens.permissions(main.scope.installation).await {
                 Some(granted) => needs.of(&granted),
                 // GitHub refuses the write if it is not granted.
@@ -212,9 +215,13 @@ impl GitHub {
             let scope = |p| Scope::one(main.scope.installation, repo.as_str(), &p);
             return Ok(asked
                 .map(|permissions| Installation { scope: scope(permissions), ..main.clone() })
-                .map_err(|missing| format!("the GitHub App lacks the permission {missing}")));
+                .map_err(|missing| Unusable::Lacking(format!("the GitHub App lacks the permission {missing}"))));
         };
-        let unusable = |why: String| format!("the GitHub App '{name}' cannot be used: {why}");
+        if let Err(why) = self.permit(&wanted, main, repo).await? {
+            return Ok(Err(Unusable::Limited(why)));
+        }
+        let name = wanted.app;
+        let unusable = |why: String| Unusable::Lacking(format!("the GitHub App '{name}' cannot be used: {why}"));
         let tokens = match self.tokens_of(name, &main.tokens.rest().api_url).await {
             Ok(tokens) => tokens,
             Err(error) => return Ok(Err(unusable(error.to_string()))),

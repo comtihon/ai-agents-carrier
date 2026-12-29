@@ -15,6 +15,7 @@ use carrier_core::{json, Error, Object, Result, Value};
 use carrier_steps::TopicPublisher;
 use carrier_store::memory::MemoryStore;
 
+use crate::acp::granted::MachineAccess;
 use crate::concurrency::Slots;
 use crate::inbox::Inbox;
 use crate::limits::LimitPolicy;
@@ -230,6 +231,7 @@ impl Bench {
             publisher: TopicPublisher::new(None, TopicPolicy::default()),
             inbox: Inbox::default(),
             limits: LimitPolicy::default(),
+            machine_access: MachineAccess::default(),
             judge: Judge { llm: Arc::new(ScriptedLlm::new([])), provider: None, model: None },
             values: Arc::new(store.key_values()),
             usage: usage.clone(),

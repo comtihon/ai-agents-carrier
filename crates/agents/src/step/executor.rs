@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::{AgentDefinition, AgentProtocol, BrainAccess, RuntimeKind, WorkflowDefinition};
+use carrier_core::model::{AgentDefinition, AgentProtocol, BrainAccess, RuntimeKind, WorkflowDefinition, WorkflowRef};
 use carrier_core::ports::{AgentTask, Launched, Repository, SecretSource};
 use carrier_core::{Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
@@ -28,6 +28,8 @@ use crate::tokens::Tokens;
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowScope {
     pub id: String,
+    /// More than the id, which a later workflow may have as well.
+    pub reference: Option<WorkflowRef>,
     pub team_id: Option<String>,
     pub use_meta_llm: bool,
     pub fail_on_quota: bool,
@@ -42,6 +44,7 @@ impl WorkflowScope {
     pub fn of(workflow: &WorkflowDefinition) -> Self {
         Self {
             id: workflow.id.clone(),
+            reference: Some(workflow.into()),
             team_id: workflow.ownership.team_id.clone(),
             use_meta_llm: workflow.use_meta_llm,
             fail_on_quota: workflow.fail_on_quota,
@@ -371,6 +374,7 @@ impl AgentExecutor {
             mcp_access: config.access()?.into_iter().chain(call.mcp_access.iter().cloned()).collect(),
             github_repositories: config.github_repositories.clone(),
             github_fallback_app: config.github_fallback_app.clone(),
+            workflow: workflow.reference.clone(),
             data_sources: call.data_sources.clone(),
             brain_access: workflow.brain_access,
             brain_write_prefixes: config

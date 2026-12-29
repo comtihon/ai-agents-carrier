@@ -35,13 +35,17 @@ impl Session<'_> {
     }
 
     /// `agent_input.claude_code_options`, with the model of the definition
-    /// unless they name one. Only claude-agent-acp reads them.
+    /// unless they name one, and held to what the agent was granted. Only
+    /// claude-agent-acp reads them.
     pub(super) fn claude_code_options(&self) -> Object {
         let mut options = self.job.input("claude_code_options").and_then(Value::as_object).cloned().unwrap_or_default();
         if let Some(model) = self.own_model() {
             options.entry("model").or_insert_with(|| model.into());
         }
-        options
+        if self.desk.machine_access.allows(&self.job.task.agent.id) {
+            return options;
+        }
+        granted::limit(options, self.view.permissions.blocked_commands())
     }
 
     /// Choose the model in a session that was just opened: `session` is the
