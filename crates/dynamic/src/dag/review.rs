@@ -1,11 +1,13 @@
 //! Coders and validators: a `fail` verdict sends the work back without asking
 //! the meta-agent, within a budget and only while the coder makes progress.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::Dag;
 use crate::checks::list;
 use crate::config::JobCategory;
 use crate::outcome::JobOutcome;
-use crate::record::{AttemptReason, Job, JobStatus};
+use crate::record::{AttemptReason, AttemptStatus, Job, JobStatus, Rejection};
 use crate::text::{clip, shorten};
 
 impl Dag<'_> {
@@ -88,62 +90,188 @@ impl Dag<'_> {
         }
     }
 
-    /// Send the work back to the jobs the validator names, else to the
-    /// execution jobs it depends on.
+    /// A validator turned the work down. Its answer is held until the others
+    /// that look at the same work have theirs: see [`Self::settle_reviews`].
     pub(super) fn turned_down(&mut self, validator: &str, n: u32, feedback: &str, handback: &[String]) {
-        let targets = self.handback_targets(validator, handback);
-        if targets.is_empty() {
-            let detail = format!("verdict-fail but no execution targets found; handback_to={}", list(handback));
-            self.record.log("handback_no_targets", Some(validator), &detail);
-            let problem = format!(
-                "Validator '{validator}' returned verdict:fail but no execution targets were found (handback_to was \
-                 empty and the validator has no execution dependencies). Last feedback:\n{feedback}"
-            );
-            return self.escalate(validator, n, &problem);
+        // Not finished, so that nothing starts that waits for its answer.
+        self.set_status(validator, JobStatus::Waiting);
+        self.record.rejections.retain(|r| r.validator != validator);
+        let (validator, feedback, handback) = (validator.to_owned(), feedback.to_owned(), handback.to_vec());
+        self.record.rejections.push(Rejection { validator, attempt: n, feedback, handback });
+    }
+
+    /// Send work back once every validator of it has answered, with all they
+    /// found, so that the coder does not repair it once for each of them.
+    /// Whether there was something to send back.
+    pub(crate) fn settle_reviews(&mut self) -> bool {
+        if self.failed() || self.record.finished {
+            return false;
+        }
+        let held = std::mem::take(&mut self.record.rejections);
+        // Whoever started a validator again wants another answer.
+        let stands = |r: &Rejection| {
+            let job = self.record.job(&r.validator);
+            job.is_some_and(|j| j.status == JobStatus::Waiting && j.last().is_some_and(|a| a.n == r.attempt))
+        };
+        let held: Vec<Rejection> = held.into_iter().filter(stands).collect();
+        let (waiting, ready): (Vec<_>, Vec<_>) = held.into_iter().partition(|r| self.others_still_look(r));
+        self.record.rejections = waiting;
+        if ready.is_empty() {
+            return false;
+        }
+        for rejection in &ready {
+            let last = self.record.job(&rejection.validator).and_then(Job::last);
+            if last.is_some_and(|a| a.status == AttemptStatus::Finished) {
+                self.set_status(&rejection.validator, JobStatus::Finished);
+            }
+        }
+        self.hand_back(ready);
+        true
+    }
+
+    /// Whether another validator of the same work is going to answer.
+    fn others_still_look(&self, rejection: &Rejection) -> bool {
+        let after = self.dependents(&rejection.validator);
+        let targets = self.handback_targets(&rejection.validator, &rejection.handback);
+        let built_on: Vec<String> = targets.iter().flat_map(|target| self.dependents(target)).collect();
+        self.record.active_jobs().any(|job| {
+            job.category == JobCategory::Validation
+                && job.id != rejection.validator
+                && !after.contains(&job.id)
+                && (targets.is_empty() || built_on.contains(&job.id))
+                && self.will_answer(job)
+        })
+    }
+
+    /// Whether the job works or can start without anybody's help. One that
+    /// waits for quota or for an answer may take hours: nobody waits for it.
+    fn will_answer(&self, job: &Job) -> bool {
+        let settles = |id: &String| {
+            self.record.job(id).is_some_and(|dep| match dep.status {
+                JobStatus::Finished | JobStatus::Skipped => true,
+                // What it asked its helper, or a validator before it.
+                _ => matches!(dep.category, JobCategory::Planning | JobCategory::Validation) && self.will_answer(dep),
+            })
+        };
+        match job.status {
+            JobStatus::Running => !self.live.contains(&job.id),
+            JobStatus::Pending => !self.is_limited(&job.id) && job.depends_on.iter().all(settles),
+            _ => false,
+        }
+    }
+
+    /// Send the work back to the jobs the validators name, else to the
+    /// execution jobs they depend on.
+    fn hand_back(&mut self, rejections: Vec<Rejection>) {
+        let addressed = rejections.into_iter().map(|r| (self.handback_targets(&r.validator, &r.handback), r));
+        let (lost, sent): (Vec<_>, Vec<_>) = addressed.partition(|(targets, _)| targets.is_empty());
+        if !lost.is_empty() {
+            let lost: Vec<Rejection> = lost.into_iter().map(|(_, rejection)| rejection).collect();
+            for rejection in &lost {
+                let detail =
+                    format!("verdict-fail but no execution targets found; handback_to={}", list(&rejection.handback));
+                self.record.log("handback_no_targets", Some(&rejection.validator), &detail);
+            }
+            self.turn_to_others(&lost, |who, feedback| {
+                format!(
+                    "Validator {who} returned verdict:fail but no execution targets were found (handback_to was \
+                     empty and the validator has no execution dependencies). Last feedback:\n{feedback}"
+                )
+            });
+            if self.record.finished {
+                return;
+            }
         }
         let budget = self.scope.config.limits.max_review_rounds;
         // Counted per coder, so that two validators do not double its budget.
-        let round = |id: &String| self.record.review_rounds.get(id).copied().unwrap_or_default() + 1;
-        let rounds: Vec<(String, u32)> = targets.iter().map(|id| (id.clone(), round(id))).collect();
-        let over: Vec<&String> = rounds.iter().filter(|(_, round)| *round > budget).map(|(id, _)| id).collect();
-        if !over.is_empty() {
-            let over = list(over);
-            self.record.log("review_rounds_exhausted", Some(validator), &format!("over_budget={over} budget={budget}"));
-            if self.scope.config.bypass() {
-                return self.needs_human(&format!(
-                    "Execution job(s) {over} have exhausted {budget} review round(s) with validator '{validator}'. \
-                     Last feedback:\n{feedback}"
-                ));
-            }
-            let problem = format!("review budget exhausted after {budget} round(s): {feedback}");
-            return self.give_up_on(validator, n, &problem);
+        let mut rounds: BTreeMap<String, u32> = BTreeMap::new();
+        for target in sent.iter().flat_map(|(targets, _)| targets) {
+            let round = self.record.review_rounds.get(target).copied().unwrap_or_default() + 1;
+            rounds.insert(target.clone(), round);
         }
-        let counts: Vec<String> = rounds.iter().map(|(id, round)| format!("{id}={round}")).collect();
-        let detail = format!("rounds [{}] budget={budget}: routing feedback to {}", counts.join(", "), list(&targets));
-        self.record.log("handback", Some(validator), &detail);
-        for (target, round) in &rounds {
-            self.record.review_rounds.insert(target.clone(), *round);
-            if let Some(sha) = self.record.job_head_sha.get(target).cloned() {
-                self.record.validator_last_sha.insert(validator.to_owned(), sha);
+        let (over, sent): (Vec<_>, Vec<_>) =
+            sent.into_iter().partition(|(targets, _)| targets.iter().any(|t| rounds[t] > budget));
+        if !over.is_empty() {
+            let spent = list(rounds.iter().filter(|(_, round)| **round > budget).map(|(id, _)| id));
+            let over: Vec<Rejection> = over.into_iter().map(|(_, rejection)| rejection).collect();
+            for rejection in &over {
+                let detail = format!("over_budget={spent} budget={budget}");
+                self.record.log("review_rounds_exhausted", Some(&rejection.validator), &detail);
             }
+            let bypass = self.scope.config.bypass();
+            self.turn_to_others(&over, |who, feedback| {
+                if bypass {
+                    format!(
+                        "Execution job(s) {spent} have exhausted {budget} review round(s) with validator {who}. Last \
+                         feedback:\n{feedback}"
+                    )
+                } else {
+                    format!("review budget exhausted after {budget} round(s): {feedback}")
+                }
+            });
+            if self.record.finished {
+                return;
+            }
+        }
+        self.rework(&sent, &rounds, budget);
+    }
+
+    /// Rules cannot go on with these answers. In bypass that ends the step,
+    /// with one question for all of them.
+    fn turn_to_others(&mut self, rejections: &[Rejection], problem: impl Fn(&str, &str) -> String) {
+        if self.scope.config.bypass() {
+            let names: Vec<String> = rejections.iter().map(|r| format!("'{}'", r.validator)).collect();
+            return self.needs_human(&problem(&names.join(", "), &together(rejections)));
+        }
+        for rejection in rejections {
+            let problem = problem(&format!("'{}'", rejection.validator), &rejection.feedback);
+            self.give_up_on(&rejection.validator, rejection.attempt, &problem);
+        }
+    }
+
+    fn rework(&mut self, sent: &[(Vec<String>, Rejection)], rounds: &BTreeMap<String, u32>, budget: u32) {
+        let targets: BTreeSet<&String> = sent.iter().flat_map(|(targets, _)| targets).collect();
+        for &target in &targets {
+            self.record.review_rounds.insert(target.clone(), rounds[target]);
             self.reset(target, AttemptReason::Rewind);
-            self.note(target, format!("validator:{validator}"), &format!("round {round}/{budget}: {feedback}"));
+        }
+        for (targets, Rejection { validator, feedback, .. }) in sent {
+            let counts: Vec<String> = targets.iter().map(|id| format!("{id}={}", rounds[id])).collect();
+            let detail =
+                format!("rounds [{}] budget={budget}: routing feedback to {}", counts.join(", "), list(targets));
+            self.record.log("handback", Some(validator), &detail);
+            for target in targets {
+                if let Some(sha) = self.record.job_head_sha.get(target).cloned() {
+                    self.record.validator_last_sha.insert(validator.clone(), sha);
+                }
+                let round = rounds[target];
+                self.note(target, format!("validator:{validator}"), &format!("round {round}/{budget}: {feedback}"));
+            }
         }
         // Everything else built on that work is out of date, a `pass` of
         // another validator included.
-        let handled: Vec<String> = targets.iter().cloned().chain([validator.to_owned()]).collect();
-        for (target, round) in &rounds {
-            let note =
-                format!("Upstream job '{target}' is being redone (round {round}/{budget}): {}", clip(feedback, 200));
-            self.redo_dependents(target, &handled, &note);
+        let validators = sent.iter().map(|(_, rejection)| &rejection.validator);
+        let handled: Vec<String> = targets.iter().copied().chain(validators).cloned().collect();
+        for (targets, Rejection { feedback, .. }) in sent {
+            for target in targets {
+                let round = rounds[target];
+                let note = format!(
+                    "Upstream job '{target}' is being redone (round {round}/{budget}): {}",
+                    clip(feedback, 200)
+                );
+                self.redo_dependents(target, &handled, &note);
+            }
         }
-        let round = rounds.iter().map(|(_, round)| *round).max().unwrap_or_default();
-        self.reset(validator, AttemptReason::UpstreamChanged);
-        let note = format!("Rewound to validate again after coder feedback (round {round}/{budget}).");
-        self.note(validator, "system", &note);
-        if let Some(job) = self.record.job_mut(validator) {
-            let missing: Vec<String> = targets.into_iter().filter(|t| !job.spec.depends_on.contains(t)).collect();
-            job.spec.depends_on.extend(missing);
+        for (targets, Rejection { validator, .. }) in sent {
+            let round = targets.iter().map(|target| rounds[target]).max().unwrap_or_default();
+            self.reset(validator, AttemptReason::UpstreamChanged);
+            let note = format!("Rewound to validate again after coder feedback (round {round}/{budget}).");
+            self.note(validator, "system", &note);
+            if let Some(job) = self.record.job_mut(validator) {
+                let missing: Vec<String> =
+                    targets.iter().filter(|t| !job.spec.depends_on.contains(t)).cloned().collect();
+                job.spec.depends_on.extend(missing);
+            }
         }
     }
 
@@ -164,5 +292,16 @@ impl Dag<'_> {
         let executes = |id: &&String| self.record.job(id).is_some_and(|j| j.category == JobCategory::Execution);
         let checked = self.record.job(validator).map(|j| j.depends_on.as_slice()).unwrap_or_default();
         checked.iter().filter(possible).filter(active).filter(executes).cloned().collect()
+    }
+}
+
+/// What all of them found.
+fn together(rejections: &[Rejection]) -> String {
+    match rejections {
+        [one] => one.feedback.clone(),
+        all => {
+            let parts: Vec<String> = all.iter().map(|r| format!("[{}] {}", r.validator, r.feedback)).collect();
+            parts.join("\n\n")
+        }
     }
 }

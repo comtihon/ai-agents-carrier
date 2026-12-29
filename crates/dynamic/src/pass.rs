@@ -81,6 +81,7 @@ impl Pass<'_, '_> {
         for event in events {
             self.dag.ingest(event);
         }
+        self.dag.settle_reviews();
         self.over_budget(Asking::Used).await?;
         let mut parked = match resolution {
             Some(resolution) if !self.dag.failed() && !self.dag.record.budget_exceeded => {
@@ -104,6 +105,8 @@ impl Pass<'_, '_> {
             if parked.is_some() || self.dag.failed() || self.dag.has_open_decision() {
                 break;
             }
+            // The meta-agent may have dropped the validator others waited for.
+            self.dag.settle_reviews();
             if !self.dag.record.situations.is_empty() && self.dag.meta_rests() {
                 // What the meta-agent is not needed for goes on.
                 self.launch_ready().await?;
@@ -117,6 +120,9 @@ impl Pass<'_, '_> {
                 continue;
             }
             self.launch_ready().await?;
+            if !self.dag.record.situations.is_empty() {
+                continue;
+            }
             let dag = &mut *self.dag;
             if round == ROUNDS || dag.failed() || dag.is_working() || dag.is_done() || dag.wake_at().is_some() {
                 break;
@@ -184,6 +190,15 @@ impl Pass<'_, '_> {
     }
 
     async fn launch_ready(&mut self) -> Result<()> {
+        self.launch_once().await?;
+        // A validator that has to wait for quota now holds up nobody.
+        while self.dag.settle_reviews() {
+            self.launch_once().await?;
+        }
+        Ok(())
+    }
+
+    async fn launch_once(&mut self) -> Result<()> {
         self.dag.forget_passed_limits();
         let ready = self.dag.ready();
         if ready.is_empty() || self.over_budget(Asking::MayStart).await? {
