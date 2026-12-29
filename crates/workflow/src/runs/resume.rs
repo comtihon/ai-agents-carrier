@@ -9,6 +9,7 @@ use carrier_graph::{Command, ResumeError};
 use carrier_net::mask::masker;
 use chrono::{SecondsFormat, Utc};
 
+use super::admission::Turn;
 use super::{document, label, seed, unknown_run, RunService};
 use crate::compile::ending_rejection;
 
@@ -41,8 +42,13 @@ impl RunService {
         require_control(caller)?;
         let run = self.get(caller, run_id).await?;
         let waiting = self.waiting(&run).await?;
-        let found = waiting.into_iter().find(|(_, waiting)| is_for_people(waiting));
-        let (step, waiting) = found.ok_or_else(|| not_awaiting_approval(run.status))?;
+        let mut open: Vec<_> = waiting.into_iter().filter(|(_, waiting)| is_for_people(waiting)).collect();
+        if open.len() > 1 {
+            // Some may be answered already, while the run queues to go on.
+            let mail = self.0.mailbox.all(run_id).await?;
+            open.sort_by_key(|(step, _)| mail.iter().any(|(answered, _)| answered == step));
+        }
+        let (step, waiting) = open.into_iter().next().ok_or_else(|| not_awaiting_approval(run.status))?;
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
         let approved = decision.approved;
         let (resume, continues) = match waiting {
@@ -82,7 +88,7 @@ impl RunService {
     async fn deliver(&self, run: &Run, step: &str, value: Value) -> Result<()> {
         // It is stored before the step sees it, and agents echo what they read.
         let value = masker().mask_known(value);
-        if let Some(active) = self.local(&run.id) {
+        if let Some(active) = self.local(&run.id).filter(|active| !active.queued) {
             match active.handle.resume(step, value.clone()).await {
                 Ok(()) => return Ok(()),
                 Err(ResumeError::NotWaiting) => return Err(already_answered(step)),
@@ -127,11 +133,13 @@ impl RunService {
         // The previous executor may not have released its lease yet.
         let Some(run) = self.claim(run_id, true).await? else { return Err(unknown_run()) };
         let checkpoints = &self.deps().checkpoints;
-        if checkpoints.load(run_id).await.map_err(Error::internal)?.is_none() {
+        let mut stood = checkpoints.load(run_id).await.map_err(Error::internal)?;
+        if stood.is_none() {
             if let Some((step, waiting)) = seed::waiting_from_document(&paused) {
                 let graph = self.deps().compiler.compile(&workflow).ok();
                 let checkpoint = seed::suspended_checkpoint(&paused, &workflow.steps, graph.as_ref(), &step, waiting);
                 checkpoints.commit(&checkpoint).await.map_err(Error::internal)?;
+                stood = Some(checkpoint);
             }
         }
         let mail = self.0.mailbox.all(run_id).await?;
@@ -139,7 +147,11 @@ impl RunService {
             Some((node, value)) => Command::Resume { node, value },
             None => Command::Recover,
         };
-        self.launch(run, workflow, command);
+        // One that waited for quota keeps the place it had before.
+        let since = paused.pause.as_ref().filter(|_| paused.status == RunStatus::WaitingQuota).map(|p| p.since);
+        let since = since.unwrap_or_else(Utc::now);
+        let turn = stood.map_or(Turn::Queue { since }, |checkpoint| Turn::of_suspended(&checkpoint, since));
+        self.launch(run, workflow, command, turn);
         Ok(())
     }
 }

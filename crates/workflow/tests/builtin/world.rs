@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::model::{Caller, Run, WorkflowDefinition};
 use carrier_core::ports::{AccessPolicy, DataStreams, KeyValueStore, RunStore, StartRun, StreamRetention};
 use carrier_core::step::StepType;
@@ -66,7 +67,8 @@ pub struct Process {
 
 impl Process {
     pub fn new(name: &str) -> Self {
-        let config = RunConfig { heartbeat: Duration::from_millis(20), ..RunConfig::new(name) };
+        let slots = SlotTiming { poll: Duration::from_millis(5), ..SlotTiming::default() };
+        let config = RunConfig { heartbeat: Duration::from_millis(20), slots, ..RunConfig::new(name) };
         Self { types: Vec::new(), config, unowned_grace: Duration::from_secs(60), storage: Box::new(|ports| ports) }
     }
 }
@@ -147,6 +149,7 @@ impl World {
             workflows: store.repository(),
             checkpoints,
             values: key_values,
+            leases: store.leases(),
             compiler: compiler.clone(),
             outputs: Some(outputs),
             access: Arc::new(Everybody),

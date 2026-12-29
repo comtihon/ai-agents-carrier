@@ -74,6 +74,10 @@ pub struct WorkflowDefinition {
     /// Keep only this many finished runs; for workflows that tick often.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_runs: Option<u32>,
+    /// Most runs at once; more queue. `None`: no limit. What counts is the
+    /// stored definition, not the one a run was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
     #[serde(default)]
     pub integration: Option<String>,
     #[serde(default)]

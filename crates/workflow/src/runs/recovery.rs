@@ -3,12 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::live::is_live;
 use carrier_core::model::{Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::{Error, Result};
 use carrier_graph::{Checkpoint, Command};
 use chrono::Utc;
 use futures::future::join_all;
 
+use super::admission::Turn;
 use super::document::{show_ended, RunWriter};
 use super::{seed, RunService};
 use crate::definition::change_stored;
@@ -69,16 +71,20 @@ impl RunService {
         let Some(workflow) = self.definition_of(&run).await? else {
             let error = "Workflow definition not available after a server restart";
             writer.edit(|run| show_ended(run, RunStatus::Failed, Some(error))).await?;
+            self.end_turn(&run).await;
             self.release(&writer, false).await;
             return Ok(false);
         };
         let checkpoint = self.deps().checkpoints.load(&run.id).await.map_err(Error::internal)?;
+        let turn = Turn::of_abandoned(&run, checkpoint.as_ref());
         let started = run.step_statuses.values().any(|s| *s != StepStatus::Pending);
         let command = if let Some(checkpoint) = checkpoint {
             self.drop_taken_mail(&checkpoint).await?;
             Command::Recover
         } else if !started {
-            Command::Start(run.state.clone())
+            // Not what was noted while the run waited for its turn.
+            let state = run.state.iter().filter(|(key, _)| !is_live(key));
+            Command::Start(state.map(|(key, value)| (key.clone(), value.clone())).collect())
         } else {
             // One that does not compile is reported when the run is launched.
             let graph = self.deps().compiler.compile(&workflow).ok();
@@ -96,7 +102,7 @@ impl RunService {
                 }
             }
         };
-        self.launch(run, workflow, command);
+        self.launch(run, workflow, command, turn);
         Ok(true)
     }
 
@@ -132,6 +138,7 @@ impl RunService {
             Some(workflow) => self.end_failed(&writer, &workflow, run.current_step.as_deref(), &error).await,
             None => {
                 writer.edit(|run| show_ended(run, RunStatus::Failed, Some(&error))).await?;
+                self.end_turn(&run).await;
                 self.release(&writer, false).await;
                 Ok(())
             }

@@ -246,13 +246,14 @@ async fn a_pack_is_seeded_once_and_recreate_resets_it() {
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Default, false));
 
     stored.enabled = true;
+    stored.max_concurrency = Some(2);
     stored.description = "Mine".into();
     setup.put(&stored).await;
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Modified, true));
     let result = setup.service.recreate(&admin(), "brain", None).await.unwrap();
     assert_eq!(json!(result), json!({"recreated": ["brain-nightly"], "created": []}));
     let reset = setup.stored("brain-nightly").await.unwrap();
-    assert_eq!((reset.description.as_str(), reset.enabled), ("Dreams", true));
+    assert_eq!((reset.description.as_str(), reset.enabled, reset.max_concurrency), ("Dreams", true, Some(2)));
 
     setup.world.store.repository::<WorkflowDefinition>().delete("brain-nightly").await.unwrap();
     assert!(setup.service.seed().await.is_empty());

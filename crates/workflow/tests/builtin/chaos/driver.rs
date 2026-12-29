@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::interrupt::Decision;
 use carrier_core::model::{Caller, Run, RunStatus, StepStatus};
 use carrier_core::ports::{RunFilter, StartRun};
@@ -123,6 +124,7 @@ impl Case {
             lease_ttl: LEASE,
             heartbeat: Duration::from_millis(10),
             max_recoveries: 0,
+            slots: SlotTiming { ttl: LEASE, poll: Duration::from_millis(3) },
             ..RunConfig::new(&*name)
         };
         let process = Process {
@@ -169,8 +171,9 @@ impl Case {
         let child = json!([{"id": "born", "type": "worker"}, {"id": "asked", "type": "human_approval"},
             {"id": "grown", "type": "worker"}]);
         let world = &self.instances[0].world;
-        world.save(json!({"id": "child", "steps": child})).await;
-        world.save(json!({"id": "wf", "steps": self.plan.steps, "on_finish": finish})).await;
+        // Under limits, runs also crash and move while they queue or hold a slot.
+        world.save(json!({"id": "child", "steps": child, "max_concurrency": 1})).await;
+        world.save(json!({"id": "wf", "steps": self.plan.steps, "on_finish": finish, "max_concurrency": 1})).await;
         let deadline = Instant::now() + PATIENCE;
         loop {
             let at = self.instance().await;

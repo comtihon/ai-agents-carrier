@@ -176,8 +176,8 @@ fn default_workflow(
 }
 
 /// The workflow as its pack has it: shared with the team of its scope, else
-/// private. An existing one keeps its switch, its owner, its grants and its
-/// age.
+/// private. An existing one keeps its switch, its owner, its grants, its
+/// concurrency limit and its age.
 fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&WorkflowDefinition>) -> WorkflowDefinition {
     let definition = workflow.definition.clone();
     let team = (scope != GLOBAL).then(|| scope.to_owned());
@@ -199,6 +199,7 @@ fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&Work
         brain_access: definition.brain_access,
         brain_write_prefixes: definition.brain_write_prefixes,
         keep_runs: definition.keep_runs,
+        max_concurrency: stored.and_then(|s| s.max_concurrency),
         integration: Some(pack.integration.clone()),
         managed_by: Some(pack.managed_by()),
         default_key: Some(workflow.default_key.clone()),

@@ -22,7 +22,7 @@ pub fn runtime_names() -> [&'static str; 5] {
 }
 
 /// Tells `null` from a field that was left out, and refuses 0.
-fn limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u32>>, D::Error> {
+pub(super) fn limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u32>>, D::Error> {
     match Option::<u32>::deserialize(deserializer)? {
         Some(0) => Err(serde::de::Error::custom("Input should be greater than or equal to 1")),
         limit => Ok(Some(limit)),

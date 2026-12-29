@@ -11,6 +11,7 @@ use carrier_core::{json, Error, Object, Value};
 use carrier_workflow::definition::graph_view;
 use serde::Deserialize;
 
+use super::agent_body::limit;
 use super::grants::{mark_granted, Presenter};
 use super::{answer, managed, step_label};
 use crate::app::Services;
@@ -106,6 +107,9 @@ struct WorkflowBody {
     brain_access: Option<BrainAccess>,
     #[serde(default)]
     brain_write_prefixes: Option<Vec<String>>,
+    /// `Some(None)`: no limit.
+    #[serde(default, deserialize_with = "limit")]
+    max_concurrency: Option<Option<u32>>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -151,6 +155,7 @@ impl WorkflowBody {
             use_storage: self.use_storage.unwrap_or(stored.use_storage),
             brain_access: self.brain_access.unwrap_or(stored.brain_access),
             brain_write_prefixes: prefixes,
+            max_concurrency: self.max_concurrency.unwrap_or(stored.max_concurrency),
             enabled: self.enabled.unwrap_or(stored.enabled),
             ..stored
         })

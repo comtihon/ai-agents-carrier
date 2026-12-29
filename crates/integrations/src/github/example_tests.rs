@@ -161,6 +161,7 @@ impl World {
             workflows: store.repository(),
             checkpoints: store.checkpointer(),
             values: store.key_values(),
+            leases: store.leases(),
             compiler: compiler.clone(),
             outputs: None,
             access: Arc::new(Everybody),
