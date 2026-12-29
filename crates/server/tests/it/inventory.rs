@@ -58,6 +58,8 @@ const NEW: &[(&str, Permission)] = &[
     ("GET /api/v1/definition-repos/{}/restore", Permission::Read),
     ("POST /api/v1/definition-repos/{}/restore", Permission::Write),
     ("GET /api/v1/backup-state", Permission::Read),
+    ("GET /api/v1/integrations/{}/dependents", Permission::Read),
+    ("PUT /api/v1/integrations/{}/enabled", Permission::Write),
 ];
 
 /// The same, for routes that authenticate their requests themselves.

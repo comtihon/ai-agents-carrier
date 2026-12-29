@@ -74,6 +74,7 @@ pub struct IntegrationsPlugin {
 /// What the routes work with.
 struct Parts {
     mcp: McpServers,
+    tools: Arc<McpRegistry>,
     github: Arc<GitHub>,
     router: Arc<Router>,
     sentry: Arc<Sentry>,
@@ -170,6 +171,7 @@ impl IntegrationsPlugin {
             Some(Arc::new(Slack::new(base.trusted.clone(), Arc::clone(&base.secrets) as _)))
         };
         Ok(Parts {
+            tools: Arc::new(McpRegistry::new(mcp.clone())),
             mcp,
             router: Arc::new(router),
             github,
@@ -336,7 +338,7 @@ impl Plugin for IntegrationsPlugin {
         });
         Ok(Extensions {
             llms: Some(llms),
-            mcp: Some(Arc::new(Tools::new(McpRegistry::new(parts.mcp.clone()))) as Arc<dyn McpTools>),
+            mcp: Some(Arc::new(Tools::new(Arc::clone(&parts.tools))) as Arc<dyn McpTools>),
             chats: parts.chat.iter().cloned().collect(),
             publisher,
             coding: Some(Arc::new(OpenHands::new(base.trusted.clone(), deployment::open_hands(settings)))),

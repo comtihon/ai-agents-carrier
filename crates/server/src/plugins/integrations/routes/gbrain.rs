@@ -11,7 +11,7 @@ use carrier_core::model::Caller;
 use carrier_core::Error;
 use carrier_integrations::gbrain::{Brain, BrainSettingsRequest, ServerJobRequest, WakeAccepted, WakeHeaders};
 
-use super::{seed, super_admin, Delivery, Integrations, Parts};
+use super::{dependents, seed, super_admin, Delivery, Integrations, Parts};
 use crate::app::Services;
 use crate::http::{Admitted, ApiError, ApiResult, App, Evidence, Json, Param, Proof, Routes, User};
 use crate::routes::answer;
@@ -53,6 +53,7 @@ async fn save(
 async fn delete(User(caller): User, Extension(parts): Integrations) -> ApiResult<StatusCode> {
     super_admin(&caller)?;
     parts.brains.global().delete().await?;
+    dependents::deleted(&parts, "gbrain").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

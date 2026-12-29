@@ -270,8 +270,20 @@ impl Brains {
         Some(active.write_namespace.clone())
     }
 
+    /// Turn gbrain on or off, for every team; the settings stay.
+    pub async fn turn(&self, on: bool, actor: Option<&str>) -> Result<()> {
+        self.global.turn(on, actor).await?;
+        for (brain, _) in self.all().await? {
+            brain.invalidate().await;
+        }
+        Ok(())
+    }
+
     /// Whether there is any brain at all.
     pub async fn any_configured(&self) -> bool {
+        if self.global.is_off().await.unwrap_or_default() {
+            return false;
+        }
         if self.global.usable().await.is_some() || !self.shared.config.teams.is_empty() {
             return true;
         }

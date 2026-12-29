@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,12 +16,12 @@ const FRESH: Duration = Duration::from_secs(10);
 /// The tools of all MCP servers. Carrier's own server of data sources cannot be
 /// loaded with the others, as it starts with this very process.
 pub(super) struct Tools {
-    registry: McpRegistry,
+    registry: Arc<McpRegistry>,
     read: Mutex<Option<Instant>>,
 }
 
 impl Tools {
-    pub(super) fn new(registry: McpRegistry) -> Self {
+    pub(super) fn new(registry: Arc<McpRegistry>) -> Self {
         Self { registry, read: Mutex::new(None) }
     }
 
