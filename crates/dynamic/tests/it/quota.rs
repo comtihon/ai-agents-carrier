@@ -88,6 +88,30 @@ async fn a_step_that_can_only_wait_for_quota_holds_nothing() {
     assert!(world.queue.list().await.unwrap().iter().all(|lock| lock.queue.is_empty() && lock.active.is_none()));
 }
 
+/// A validator out of quota is waited for as a coder is, before the coder gets
+/// what another one found.
+#[tokio::test]
+async fn a_rejection_waits_for_a_validator_out_of_quota() {
+    let world = World::new().await;
+    let qa = job("qa", "validation", "researcher", &["a"]);
+    let says = |feedback: &str| finished(json!({"verdict": "fail", "feedback": feedback}));
+    world.workers.will("bugs", says("off by one"));
+    world.workers.will("qa", limited("researcher"));
+    world.workers.will("qa", says("no tests"));
+    let plan = json!([code("a", &[]), check("bugs", &["a"]), qa]);
+    let pool = json!([{"agent_id": "coder"}, {"agent_id": "tester"}, {"agent_id": "researcher"}]);
+    let run = world.run(json!({"plan": plan, "automation": "bypass", "agent_pool": pool})).await;
+    parked(&run, "agent:researcher");
+    assert_eq!((world.workers.ran("a"), record(&run).rejections.len()), (1, 1));
+
+    assert!(world.releases().resume_now("agent:researcher").await.unwrap());
+    let run = world.settled(&run.id).await;
+    completed(&run);
+    assert_eq!((world.workers.ran("a"), record(&run).review_rounds["a"]), (2, 1));
+    let notes = world.workers.input("a", 2)["notes"].to_string();
+    assert!(notes.contains("off by one") && notes.contains("no tests"), "{notes}");
+}
+
 #[tokio::test]
 async fn while_others_work_the_step_takes_its_turn_itself() {
     let time = Time::stopped();

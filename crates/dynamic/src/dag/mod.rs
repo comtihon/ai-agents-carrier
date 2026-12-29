@@ -181,15 +181,6 @@ impl<'a> Dag<'a> {
         ));
     }
 
-    /// Rules cannot go on with `job`. In bypass nobody can help, so that ends
-    /// the step.
-    fn escalate(&mut self, job_id: &str, attempt: u32, problem: &str) {
-        if self.scope.config.bypass() {
-            return self.needs_human(problem);
-        }
-        self.give_up_on(job_id, attempt, problem);
-    }
-
     /// The job waits for a decision about its failure.
     fn give_up_on(&mut self, job_id: &str, attempt: u32, problem: &str) {
         if self.no_help_from(job_id, problem) {

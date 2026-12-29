@@ -25,7 +25,8 @@ impl GitHubNode {
         let body = cut(&of(&self.config.text), MAX_COMMENT);
         let review =
             Review { verdict: self.config.verdict.unwrap_or(Verdict::Comment), head: &head, base: &base, text: &body };
-        let writer = self.github.writer(None, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+        let app = self.options.app.as_deref();
+        let writer = self.github.writer(app, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
         let pull = Pull { client: &writer, repo, number };
         let result = match reviews::submit(&pull, &review, (&self.effects, &EffectKey::of(ctx, "review"))).await? {
             Submitted::Over(reason) => return Ok(Done::Cancel(reason)),
@@ -39,6 +40,7 @@ impl GitHubNode {
                     let rule = ctx.state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default();
                     let held = Held {
                         rule,
+                        app: self.options.app.clone(),
                         repo: repo.as_str().to_owned(),
                         number,
                         installation: subject.installation.clone(),
@@ -62,8 +64,14 @@ impl GitHubNode {
         repo: &Repo,
         number: u64,
     ) -> Result<Done> {
-        let slug = self.github.app_slug().await?;
-        let writer = self.github.writer(None, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+        let app = self.options.app.as_deref();
+        let writer = self.github.writer(app, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+        // Those of the main App, too: it may have approved before the workflow
+        // got an App for its reviews.
+        let mut slugs = vec![self.github.app_slug().await?];
+        if let Some(app) = app {
+            slugs.push(self.github.slug_of(app).await?);
+        }
         let base = self.config.expected_base_branch.as_ref().map(|template| render(Some(template), state));
         let void = if self.config.all { Void::All } else { Void::Outdated(base.as_deref()) };
         if self.config.all {
@@ -71,6 +79,6 @@ impl GitHubNode {
             self.github.followups().let_go(repo, number).await?;
         }
         let pull = Pull { client: &writer, repo, number };
-        reviews::dismiss(&pull, &slug, void).await.map(Done::Result)
+        reviews::dismiss(&pull, &slugs, void).await.map(Done::Result)
     }
 }

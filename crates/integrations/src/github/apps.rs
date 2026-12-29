@@ -169,6 +169,12 @@ impl GitHub {
         Arc::clone(app)
     }
 
+    /// What GitHub calls the App `name`, which is how its reviews are signed.
+    pub(super) async fn slug_of(&self, name: &str) -> Result<String> {
+        let unknown = || Error::Unavailable(format!("GitHub does not say what the App '{name}' is called; try again"));
+        self.app(name).probe().await.status.app_slug.filter(|slug| !slug.is_empty()).ok_or_else(unknown)
+    }
+
     pub(super) fn what_is_missing(&self, name: &str) -> String {
         if !self.apps.deployed.contains_key(name) {
             return "this carrier has no App of that name".into();
