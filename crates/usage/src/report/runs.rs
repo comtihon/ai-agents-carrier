@@ -27,7 +27,9 @@ impl Statistics {
     /// `active`: the workflow of every run that has not ended.
     pub async fn runs(&self, caller: &Caller, asked: Question, top: usize, active: &[String]) -> Result<Object> {
         let scene = Scene::new(&self.ledger, &self.catalog, caller, asked).await?;
-        let (runs, work) = (scene.read(&[UsageKind::Run]).await?, scene.read(&WORK).await?);
+        let (runs, mut work) = (scene.read(&[UsageKind::Run]).await?, scene.read(&WORK).await?);
+        // Calls outside any run are the business of who made them.
+        work.retain(|bucket| bucket.key.workflow_id.is_some());
         let window = &scene.window;
         let mut series = std::collections::BTreeMap::new();
         for at in window.steps() {

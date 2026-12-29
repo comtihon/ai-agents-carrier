@@ -73,7 +73,8 @@ impl Llm for Script {
         self.asked.lock().unwrap().push(request);
         let message = self.answers.lock().unwrap().pop_front();
         let message = message.ok_or_else(|| Error::Upstream("the model is out of answers".into()))?;
-        Ok(ChatResponse { message, usage: Usage::default(), model: "m".into() })
+        let usage = Usage { input_tokens: 7, cache_read_tokens: 3, output_tokens: 2, ..Usage::default() };
+        Ok(ChatResponse { message, usage, model: "m".into() })
     }
 
     async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {

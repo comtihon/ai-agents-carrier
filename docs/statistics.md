@@ -11,6 +11,7 @@ stored apart from the runs, so deleting runs does not change any statistics.
 | Run | when it ends | one retried later stays one run, with its last outcome; "completed with errors" and a run somebody terminated are failures |
 | Agent step | at the end of every attempt | tokens as the agent reports them, also of a failed attempt; an agent that reports none counts with zero tokens |
 | LLM calls of carrier | with their run | without what the provider's prompt cache answered |
+| AI search of the script library | at once | for the person who asks and their team; not part of the statistics of runs |
 | Data source call | when it is over | bytes in: bodies of the answers; bytes out: bodies of requests of operations that write. An answer from carrier's cache costs nothing |
 | Event | when its message is settled | Pub/Sub only; once per message, however many workflows it starts |
 | Script | when it starts | scripts of the library, not code written into a step |
