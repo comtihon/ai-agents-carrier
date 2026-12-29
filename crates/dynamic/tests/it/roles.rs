@@ -148,6 +148,62 @@ async fn repositories_come_from_the_event_or_the_step_fails() {
     }
 }
 
+/// The review of a pull request in `acme/api`, whose researcher reads what
+/// `opened.research` lists and nothing else.
+async fn researched(world: &World, listed: Value) -> carrier_core::model::Run {
+    let pool = json!([
+        {"agent_id": "github-reviewer", "role": "reviewer", "categories": ["validation"]},
+        {"role": "researcher", "optional": true, "categories": ["planning"],
+         "when": "trigger_payload['opened'].get('research')",
+         "github_repositories": ["{trigger_payload.opened.research}"]},
+    ]);
+    let more = json!({
+        "agent_pool": pool, "github_repositories": ["{trigger_payload.repo}"], "github_fallback_app": "workflows",
+    });
+    let payload = json!({"repo": "acme/api", "opened": listed});
+    let id = world.start_with(json!([step(review(more))]), json!({}), payload).await;
+    world.settled(&id).await
+}
+
+#[tokio::test]
+async fn a_researcher_reads_only_its_own_repositories() {
+    let world = shipped().await;
+    store(&world, json!({"id": "library", "roles": ["researcher"]})).await;
+    world.workers.will("review", wants("Which PostgreSQL does api run on?"));
+    world.workers.will("review-help", finished(json!({"summary": "18, see sql.tf"})));
+    world.workers.will("review", passes());
+    let run = researched(&world, json!({"research": ["acme/terraform", "acme/charts"]})).await;
+    completed(&run);
+    let config = |job: &str| world.workers.task(job, 1).step.config.clone();
+    assert_eq!(config("review")["github_repositories"], json!(["acme/api"]));
+    assert_eq!(config("review")["github_fallback_app"], "workflows");
+    let helper = config("review-help");
+    assert_eq!(helper["github_repositories"], json!(["acme/terraform", "acme/charts"]));
+    assert!(helper.get("github_fallback_app").is_none(), "{helper:?}");
+}
+
+#[tokio::test]
+async fn no_researcher_starts_when_there_is_nothing_to_read() {
+    for opened in [json!({"research": []}), json!({}), Value::Null] {
+        let world = shipped().await;
+        store(&world, json!({"id": "library", "roles": ["researcher"]})).await;
+        world.workers.will("review", wants("Which PostgreSQL does api run on?"));
+        world.workers.will("review", passes());
+        completed(&researched(&world, opened).await);
+        assert_eq!(world.workers.order(), ["review", "review"]);
+    }
+    // What is no list of repositories never becomes "all of them".
+    for listed in [json!("terraform"), json!([""]), json!(["acme/api/x"]), json!([7])] {
+        let world = shipped().await;
+        store(&world, json!({"id": "library", "roles": ["researcher"]})).await;
+        let run = researched(&world, json!({"research": listed})).await;
+        assert_eq!((run.status, world.workers.ran("review")), (RunStatus::Failed, 0), "{listed}");
+    }
+    let empty = json!({"id": "s", "type": "dynamic", "agent_pool": [{"agent_id": "a", "github_repositories": []}]});
+    let refused = carrier_dynamic::DynamicConfig::of(&serde_json::from_value(empty).unwrap()).unwrap_err();
+    assert!(refused.to_string().contains("all of them"), "{refused}");
+}
+
 /// `repair`, then `guard` checks what it did.
 fn guarded(more: Value) -> Value {
     let one = |id: &str, category: &str, role: &str| {

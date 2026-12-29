@@ -195,3 +195,52 @@ async fn internal_sources_are_only_for_people_in_private_repositories() {
         }
     }
 }
+
+/// Updates of bots, too: the shipped repair asks its researcher only if the
+/// first step lists repositories.
+#[tokio::test]
+async fn how_things_run_is_looked_up_for_members_only() {
+    let hub = Hub::start().await;
+    let shipped: Value = serde_norway::from_str(include_str!("../../packs/github/fix-pull-requests.yaml")).unwrap();
+    let steps = shipped["steps"].as_array().unwrap();
+    let first = steps.iter().find(|step| step["operation"] == "check_pr_open").unwrap();
+    let places: Vec<&Value> = steps
+        .iter()
+        .filter_map(|step| step["agent_pool"].as_array())
+        .flatten()
+        .filter(|entry| entry["role"] == "repository-researcher")
+        .collect();
+    assert_eq!(places.len(), 2);
+    hub.policy(json!({"research_repositories": ["Acme/terraform", "other/terraform"]})).await;
+    let by_bot = |base: Value, head: &str| {
+        with(
+            pull(),
+            json!({
+                "user": {"login": "dependabot[bot]", "type": "Bot"}, "base": {"ref": "staging", "repo": base},
+                "head": {"ref": "bump", "sha": "abc123", "repo": {"full_name": head}},
+            }),
+        )
+    };
+    let private = json!({"full_name": "acme/api", "private": true});
+    for (pull, expected) in [
+        (by_bot(private.clone(), "acme/api"), json!(["Acme/terraform"])),
+        (by_bot(private.clone(), "eve/api"), json!([])),
+        (by_bot(private, ""), json!([])),
+        (by_bot(json!({"full_name": "acme/api", "private": false}), "acme/api"), json!([])),
+        (by_bot(json!({"full_name": "acme/api"}), "acme/api"), json!([])),
+    ] {
+        hub.pulls(std::slice::from_ref(&pull));
+        let step = json!({"operation": "check_pr_open", "output_key": first["output_key"]});
+        let state = done(ask(&node(&hub, step), None).await);
+        assert_eq!(state["opened"]["result"]["research_repositories"], expected, "{pull}");
+        for place in &places {
+            let when = carrier_expr::Condition::parse(place["when"].as_str().unwrap()).unwrap();
+            let asked = when.try_eval(&state, carrier_expr::Missing::Fallback).unwrap();
+            assert_eq!(asked, expected != json!([]));
+            if asked {
+                let names = carrier_expr::render_value(&place["github_repositories"][0], &state);
+                assert_eq!(names, expected);
+            }
+        }
+    }
+}
