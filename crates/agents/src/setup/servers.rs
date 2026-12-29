@@ -182,7 +182,7 @@ impl AgentSetup {
         if access == BrainAccess::None {
             return Ok(());
         }
-        let Some(namespace) = from.memory.namespace(ctx.team_id.as_deref()).await? else {
+        let Some(namespace) = from.memory.namespace(ctx.brain_team.as_deref().or(ctx.team_id.as_deref())).await? else {
             tracing::warn!(agent = agent.id, ?access, "shared memory access requested but gbrain is not configured");
             return Ok(());
         };
@@ -202,6 +202,7 @@ impl AgentSetup {
             }
         }
         self.brain = access;
+        self.brain_team.clone_from(&ctx.brain_team);
         let namespace = Some(namespace.trim_matches('/')).filter(|n| !n.is_empty()).unwrap_or("carrier").to_owned();
         self.tell(&prompts::shared_memory(access, &namespace, &self.brain_prefixes));
         self.mcp_servers.push(McpServer { name: BRAIN.into(), credential: Credential::Brain, ..McpServer::default() });

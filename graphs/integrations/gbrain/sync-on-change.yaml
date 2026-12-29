@@ -8,6 +8,9 @@ description: >-
   absorb facts and embed the new chunks. Replaces the per-source autopilot
   freshness cycle.
 use_meta_llm: false
+# One per brain although sync and embed are server-wide: the event is about the
+# brain's own source, and the phases after sync need its result. Both run only
+# while their server-wide jobs are enabled for this brain.
 steps:
   - id: source_changed
     type: gbrain_events

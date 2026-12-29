@@ -25,7 +25,7 @@ ARG PI_AGENT_IMAGE=ghcr.io/comtihon/pi-cloud-agent:latest
 # The Rust version here is the one CI tests with: ci.yml reads it from this
 # line. The Debian release must not be newer than the runtime stage's, or the
 # program asks for a glibc that is not there.
-FROM rust:1.98.1-slim-trixie AS build
+FROM rust:1.100.1-slim-trixie AS build
 
 WORKDIR /src
 

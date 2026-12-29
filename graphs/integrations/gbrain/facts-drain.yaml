@@ -1,0 +1,34 @@
+# gbrain default workflow (integration pack). Seeded disabled, one per gbrain
+# server.
+default_key: facts-drain
+pack_version: "1"
+per_server: true
+split_from: extract-facts
+name: "gbrain: absorb queued facts"
+description: >-
+  Absorbs the server's queue of facts work (what gbrain's facts-absorb minion
+  jobs did), when gbrain reports pending facts and every two hours.
+use_meta_llm: false
+steps:
+  - id: every_2h
+    type: cron
+    schedule: "15 */2 * * *"
+    timezone: UTC
+    misfire: skip
+    max_pending: 1
+    next: facts_pending
+  - id: facts_pending
+    type: gbrain_events
+    brain: server
+    types: [facts_pending]
+    poll_interval_s: 300
+    output_key: gbrain_event
+    next: facts_drain
+  - id: facts_drain
+    type: gbrain_maintenance
+    brain: server
+    phase: facts_drain
+    max_usd_per_batch: 0.25
+    max_usd: 1.0
+    max_batches: 20
+    next: END

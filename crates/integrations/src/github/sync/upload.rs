@@ -51,7 +51,8 @@ static DESCRIPTION: LazyLock<Value> = LazyLock::new(|| {
             shell command that sends them. Run it once, within ten minutes, in the root of your checkout: it makes \
             one commit with all the files, byte for byte, and prints the new head_sha. Files keep their mode, new \
             ones are not executable. Files in .github/workflows are refused; the base branch's changes of them come \
-            with merge_base_branch.",
+            with merge_base_branch. This does not finish a merge: for large files in conflict use merge_base_branch \
+            with upload: true.",
         "inputSchema": {
             "type": "object",
             "required": ["owner", "repo", "pullNumber", "head_sha", "message", "files"],
@@ -183,23 +184,15 @@ impl UploadTool<'_> {
     }
 
     /// Create the commit from the parts [`Plan::parts`] names. No branch moves.
-    pub async fn commit(&self, plan: &Plan, mut parts: BTreeMap<String, Vec<u8>>) -> Result<Ready> {
-        let missing: Vec<&str> =
-            plan.parts().filter(|(name, _)| !parts.contains_key(name)).map(|(_, path)| path).collect();
-        if !missing.is_empty() {
-            return Err(Error::Invalid(format!("the upload lacks {}", missing.join(", "))));
-        }
-        if parts.len() > plan.parts().count() {
-            return Err(Error::Invalid("the upload has files that were not named in the tool call".into()));
-        }
+    pub async fn commit(&self, plan: &Plan, parts: BTreeMap<String, Vec<u8>>) -> Result<Ready> {
+        let contents = by_path(plan.parts(), parts)?;
         let repo = self.0.repo(&plan.repo)?;
         let (client, branches) = self.0.branches(&repo, plan.pull_number).await?;
         if plan.head_sha != branches.head_sha {
             return Err(moved(&branches.head_sha));
         }
         let mut blobs = BTreeMap::new();
-        for (name, path) in plan.parts() {
-            let content = parts.remove(&name).unwrap_or_default();
+        for (path, content) in contents {
             blobs.insert(path, client.create_blob(&repo, &content).await.map_err(refused)?);
         }
         let entry = |file: &Planned| {
@@ -246,20 +239,47 @@ fn moved(now: &str) -> Error {
     Error::Conflict(format!("the branch is at {now} now: bring your checkout up to date and call {tool} again"))
 }
 
-fn refused(error: ApiError) -> Error {
+/// The contents of exactly the files that were announced, in that order.
+pub(super) fn by_path<'a>(
+    announced: impl Iterator<Item = (String, &'a str)>,
+    mut parts: BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(&'a str, Vec<u8>)>> {
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for (name, path) in announced {
+        match parts.remove(&name) {
+            Some(content) => found.push((path, content)),
+            None => missing.push(path),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Error::Invalid(format!("the upload lacks {}", missing.join(", "))));
+    }
+    if !parts.is_empty() {
+        return Err(Error::Invalid("the upload has files that were not named in the tool call".into()));
+    }
+    Ok(found)
+}
+
+pub(super) fn refused(error: ApiError) -> Error {
     if is_forbidden(&error) {
         return Error::Forbidden(format!("{error}. The GitHub App needs the permission Contents: write"));
     }
     error.into()
 }
 
-fn check_path(path: &str) -> Result<()> {
+/// A path that means the same file to `curl` in a checkout.
+pub(super) fn check_plain(path: &str) -> Result<()> {
     let part = |part: &str| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git");
     let drive = path.as_bytes().get(1) == Some(&b':');
     let odd = path.contains('\\') || path.chars().any(char::is_control);
     if path.len() > MAX_PATH || drive || odd || !path.split('/').all(part) {
         return Err(Error::Invalid(format!("{path:?} is not a plain path relative to the repository's root")));
     }
+    Ok(())
+}
+
+fn check_path(path: &str) -> Result<()> {
+    check_plain(path)?;
     if is_workflow(path) {
         let merge = super::ResolveTool::NAME;
         return Err(Error::Forbidden(format!(

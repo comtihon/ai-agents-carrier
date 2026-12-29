@@ -1022,7 +1022,12 @@ conflicts. Carrier adds this tool to a brokered GitHub MCP server
 Called with `owner`, `repo` and `pullNumber` it changes nothing and returns
 `head_sha`, `base_sha`, `merge_base_sha` and the `conflicts`. Called again with
 these `head_sha` and `base_sha` and `files` (`path` with the complete `content`,
-or `delete: true`) for every conflict, it commits the merge. Files that are not
+or `delete: true`) for every conflict, it commits the merge. A file too large to
+pass through the model, such as a lock file, gets `upload: true` instead of
+`content`: carrier checks the merge, writes nothing and answers with a `curl`
+command that sends those files from the agent's checkout and commits the merge.
+For that command holds what [`upload_files`](#upload-files) says about its own:
+once, ten minutes, 20 MiB, exactly this merge. Files that are not
 in conflict are refused. The limits of `sync_branch` hold, and the token is the
 agent's own, so GitHub enforces its permissions as well.
 
@@ -1056,6 +1061,7 @@ Workflow files that **both sides** changed are not merged this way: the agent
 [proposes](#changes-agents-may-not-push) what they become. When other files are
 in conflict in the same merge, a person has to do it.
 
+<a id="upload-files"></a>
 **`upload_files`** is how an agent commits files that are too large to pass
 through the model, such as a regenerated `package-lock.json`. Carrier adds it
 to the same servers, for agents that meet the same three conditions (an

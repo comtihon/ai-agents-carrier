@@ -184,6 +184,33 @@ impl Trial {
     }
 }
 
+/// The model of the definition reaches Claude Code; what names one more closely wins.
+#[tokio::test(start_paused = true)]
+async fn the_model_of_the_agent() {
+    let cases = [
+        (json!({"model": "opus-a"}), json!({"options": {"model": "opus-a"}})),
+        (
+            json!({"model": "opus-a", "claude_code_options": {"maxTurns": 3}}),
+            json!({"options": {"model": "opus-a", "maxTurns": 3}}),
+        ),
+        (
+            json!({"model": "opus-a", "claude_code_options": {"model": "sonnet-b"}}),
+            json!({"options": {"model": "sonnet-b"}}),
+        ),
+        (json!({"model": "opus-a", "acp_config_options": {"model": "sonnet-b"}}), Value::Null),
+        (json!({"model": ""}), Value::Null),
+        (json!({}), Value::Null),
+    ];
+    for (agent_input, expected) in cases {
+        let fake = fake([vec![says("ok"), ended()]]);
+        let trial = trial_with(json!({ "agent_input": agent_input }), &[], None).await;
+        trial.output(&fake).await;
+        let heard = fake.heard.lock().unwrap().clone();
+        let new = heard.iter().find(|m| m["method"] == "session/new").unwrap();
+        assert_eq!(new["params"]["_meta"]["claudeCode"], expected, "{agent_input}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_task_from_launch_to_output() {
     let ask = json!({ "id": 90, "method": "session/request_permission", "params": {

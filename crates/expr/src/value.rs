@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{Map, Value};
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::number;
 
@@ -459,18 +460,8 @@ fn escape(c: char) -> String {
     }
 }
 
+// Python's `str.isprintable`: the space, and whatever is neither a separator
+// nor in one of the "other" categories (controls, format, unassigned, …).
 fn is_printable(c: char) -> bool {
-    if c.is_ascii() {
-        return !c.is_ascii_control();
-    }
-    // Invisible, but printable to Python: joiners, fillers and the variation
-    // selectors in emoji.
-    if matches!(u32::from(c), 0x34f | 0x115f | 0x1160 | 0x17b4 | 0x17b5 | 0x180b..=0x180d | 0x180f | 0x3164
-        | 0xfe00..=0xfe0f | 0xffa0 | 0xe0100..=0xe01ef)
-    {
-        return true;
-    }
-    // This escapes exactly what Unicode calls not printable, and a combining
-    // mark at the start of the text; hence the `a`.
-    !format!("a{c}").escape_debug().any(|c| c == '\\')
+    c == ' ' || !matches!(c.general_category_group(), GeneralCategoryGroup::Separator | GeneralCategoryGroup::Other)
 }

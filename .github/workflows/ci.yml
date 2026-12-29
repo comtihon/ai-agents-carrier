@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run actionlint
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - name: ruff check (rules in pyproject [tool.ruff.lint])
         run: uvx ruff@0.17.7 check --output-format=github .
@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust (version from the Dockerfile)
         run: bash scripts/ci/rust_toolchain.sh
       - uses: Swatinem/rust-cache@v2
@@ -135,7 +135,7 @@ jobs:
       # Fails the tests that need MongoDB instead of skipping them.
       CARRIER_REQUIRE_MONGO: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust (version from the Dockerfile)
         run: bash scripts/ci/rust_toolchain.sh
       - uses: Swatinem/rust-cache@v2
@@ -151,7 +151,7 @@ jobs:
 
       # Tests against the real proxy are `ignored`, as are helper processes of
       # other tests: hence by name.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: comtihon/acp-web-proxy
           ref: a40a0483ed970edf382ed258966c9d626f805a0e # main after v0.5.124
@@ -176,7 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # gitleaks scans the whole history
       - name: gitleaks (accepted findings in .gitleaksignore)
@@ -194,7 +194,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -239,7 +239,7 @@ jobs:
           --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -260,7 +260,7 @@ jobs:
           rate = float(ET.parse("coverage.xml").getroot().get("line-rate")) * 100
           print(f"### Coverage: {rate:.1f}% of lines in app/")
           EOF
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage-${{ github.sha }}
@@ -277,8 +277,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - name: Build the slim image
         uses: docker/build-push-action@v7
         with:

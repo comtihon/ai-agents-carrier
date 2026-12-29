@@ -93,6 +93,8 @@ pub enum BrainRef {
     Global,
     /// This team's, which must be the workflow's own.
     Of(String),
+    /// One on the same server that the server-wide job is enabled for.
+    Server,
 }
 
 impl From<&str> for BrainRef {
@@ -100,6 +102,7 @@ impl From<&str> for BrainRef {
         match text.trim() {
             "" | "team" => Self::Team,
             GLOBAL => Self::Global,
+            "server" => Self::Server,
             id => Self::Of(id.to_owned()),
         }
     }
@@ -215,6 +218,11 @@ impl Brains {
             BrainRef::Team => self.resolve(team).await,
             BrainRef::Global => Arc::clone(&self.global),
             BrainRef::Of(id) if team == Some(id) => self.team(id).await,
+            BrainRef::Server => {
+                return Err(Error::Invalid(
+                    "brain 'server' is for the server-wide phases of gbrain's maintenance only".into(),
+                ));
+            }
             BrainRef::Of(id) => {
                 return Err(Error::Forbidden(format!(
                     "brain '{id}' is not this workflow's: use 'team' (default), 'global' or the workflow's team id"
@@ -225,6 +233,34 @@ impl Brains {
             return Err(Error::Invalid(format!("gbrain brain '{}' is not configured", brain.id())));
         }
         Ok(brain)
+    }
+
+    /// The global brain, then those of teams by id, configured or not, each
+    /// with its [`Brain::server`].
+    async fn all(&self) -> Result<Vec<(Arc<Brain>, Option<String>)>> {
+        let mut teams = self.teams.list().await?;
+        teams.sort_by(|a, b| a.id.cmp(&b.id));
+        let teams = teams.into_iter().map(|t| self.of_team(TeamOf { id: t.id, name: Some(t.name) }));
+        let brains: Vec<_> = std::iter::once(Arc::clone(&self.global)).chain(teams).collect();
+        let servers = futures::future::join_all(brains.iter().map(|brain| brain.server())).await;
+        Ok(brains.into_iter().zip(servers).collect())
+    }
+
+    /// Every brain with settings that can be used, and its server.
+    pub(super) async fn usable(&self) -> Result<Vec<(Arc<Brain>, String)>> {
+        Ok(self.all().await?.into_iter().filter_map(|(brain, server)| Some((brain, server?))).collect())
+    }
+
+    /// Every configured brain and its server; `None` while its settings cannot
+    /// be used. An error when it is unknown whether a brain is configured.
+    pub(super) async fn configured(&self) -> Result<Vec<(Arc<Brain>, Option<String>)>> {
+        let mut found = Vec::new();
+        for (brain, server) in self.all().await? {
+            if server.is_some() || brain.is_set().await? {
+                found.push((brain, server));
+            }
+        }
+        Ok(found)
     }
 
     /// The namespace agents of `team`'s workflows write under; `None` without
@@ -304,7 +340,7 @@ async fn info(brain: &Brain) -> Result<Option<BrainInfo>> {
     Ok(Some(BrainInfo {
         id: brain.id().to_owned(),
         scope: if team.is_some() { "team" } else { GLOBAL },
-        name: team.as_ref().map_or_else(|| "Default".into(), |t| t.name.clone().unwrap_or_else(|| t.id.clone())),
+        name: brain.name(),
         team_id: team.as_ref().map(|t| t.id.clone()),
         team_name: team.and_then(|t| t.name),
         source: active.as_ref().map_or(fallback, |a| a.source),

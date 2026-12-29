@@ -35,6 +35,20 @@ pub trait IntegrationScopes: Send + Sync {
 
     async fn all_scopes(&self) -> Result<Vec<String>>;
 
+    /// What `scope` shares with other scopes: of a default workflow that is
+    /// [`super::PackWorkflow::per_server`] there is one for all scopes with the
+    /// same server. `None`: it shares nothing.
+    async fn server_of(&self, scope: &str) -> Result<Option<String>> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// Called before default workflows are created: decide what depends on
+    /// which workflows were there before.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether what is in effect for the whole carrier was configured by the
     /// deployment. Nobody was asked then what of a pack that is installed on
     /// request they want, so its workflows are created switched off.
