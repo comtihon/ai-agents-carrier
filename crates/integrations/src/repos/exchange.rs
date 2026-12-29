@@ -76,7 +76,11 @@ impl DefinitionRepos {
     }
 
     pub(super) async fn side(&self, repo: &DefinitionRepo) -> Result<Side> {
-        let (repos, records) = (self.repos.list().await?, self.records.list().await?);
+        let (mut repos, records) = (self.repos.list().await?, self.records.list().await?);
+        // Judged as given: its settings may have changed since.
+        if let Some(stored) = repos.iter_mut().find(|stored| stored.id == repo.id) {
+            stored.clone_from(repo);
+        }
         Side::read(repo, &repos, records, &self.items).await
     }
 
