@@ -63,6 +63,10 @@ pub(super) struct Fix {
     /// When an earlier repair of the branch helped: somebody may still wait for
     /// that one.
     pub helped_before: Option<DateTime<Utc>>,
+    /// Opened because the branch itself was red, and no pull request waits for it
+    /// so far: whether a commit can help is not known.
+    #[serde(default)]
+    pub from_branch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

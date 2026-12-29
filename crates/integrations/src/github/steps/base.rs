@@ -5,7 +5,7 @@ use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result};
 use carrier_graph::NodeContext;
 
-use super::{Done, GitHubNode, Operation, Waiting};
+use super::{Done, GitHubNode, Operation, Subject, Waiting};
 use crate::github::api::{Installation, Repo};
 use crate::github::base::{Answer, Blocked, Look, Patient};
 use crate::shared::json::text;
@@ -66,17 +66,43 @@ impl GitHubNode {
         }
     }
 
+    /// Open the repair of the branch the event is about, which is about no pull
+    /// request.
+    pub(super) async fn fix_branch(&self, ctx: &NodeContext, subject: &Subject) -> Result<Done> {
+        let event = self.event(&ctx.state);
+        let (branch, sha) = (text(&event["branch"]), text(&event["sha"]));
+        if branch.is_empty() || sha.is_empty() {
+            return Err(Error::Invalid("the event is about no pull request, and names no branch and commit".into()));
+        }
+        let repo = Repo::parse(&subject.repo)?;
+        let client = self.github.client_for(&subject.installation, repo.as_str()).await?;
+        let config = self.github.config().await?;
+        let own_slug = config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default();
+        let patient =
+            Patient { github: &self.github, client: &client, repo: &repo, number: 0, own_slug, run_id: &ctx.run_id };
+        Ok(match self.blocked(&ctx.state, patient, &subject.installation).fix_branch(&branch, &sha).await? {
+            Answer::Over(reason) => Done::Cancel(reason),
+            Answer::Done(result) => Done::Result(result),
+            Answer::Busy => Done::Result(json!({
+                "status": "waiting", "number": null, "url": null, "reason": "another run opens the repair right now",
+            })),
+        })
+    }
+
+    fn blocked<'a>(&'a self, state: &Object, patient: Patient<'a>, installation: &'a str) -> Blocked<'a> {
+        Blocked {
+            patient,
+            installation,
+            rule: state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default(),
+            diagnosis: render(self.config.diagnosis.as_ref(), state),
+            fallback_app: self.options.fallback_app.as_deref(),
+        }
+    }
+
     /// Let the pull request wait for a repair of its base branch.
     async fn fix_base(&self, ctx: &NodeContext, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
         let every = self.every(&ctx.state)?;
-        let blocked = Blocked {
-            patient,
-            installation: &waiting.subject.installation,
-            rule: ctx.state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default(),
-            diagnosis: render(self.config.diagnosis.as_ref(), &ctx.state),
-            fallback_app: self.options.fallback_app.as_deref(),
-        };
-        let failed = match blocked.fix().await {
+        let failed = match self.blocked(&ctx.state, patient, &waiting.subject.installation).fix().await {
             Ok(Answer::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(Answer::Done(result)) => return Ok(Done::Result(result)),
             Ok(Answer::Busy) => None,

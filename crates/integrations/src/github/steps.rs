@@ -243,9 +243,13 @@ enum Done {
 }
 
 impl GitHubNode {
-    fn subject(&self, state: &Object) -> Subject {
+    fn event<'a>(&self, state: &'a Object) -> &'a Value {
         let is_event = |key: &str| state.get(key).filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
-        let event = is_event(&self.event_key).or_else(|| is_event(TRIGGER_PAYLOAD)).unwrap_or(&Value::Null);
+        is_event(&self.event_key).or_else(|| is_event(TRIGGER_PAYLOAD)).unwrap_or(&Value::Null)
+    }
+
+    fn subject(&self, state: &Object) -> Subject {
+        let event = self.event(state);
         let field = |template: &Option<String>, keys: &[&str]| match template {
             Some(template) => render(Some(template), state),
             None => keys.iter().map(|k| text(&event[*k]).trim().to_owned()).find(|t| !t.is_empty()).unwrap_or_default(),
@@ -258,6 +262,9 @@ impl GitHubNode {
     }
 
     async fn act(&self, ctx: &NodeContext, subject: &Subject) -> Result<Done> {
+        if self.config.operation == Operation::FixBase && !subject.repo.is_empty() && subject.number.is_empty() {
+            return self.fix_branch(ctx, subject).await;
+        }
         if subject.repo.is_empty() || subject.number.is_empty() {
             return Err(Error::Invalid(
                 "no repository or issue number: the run was not started by a GitHub routing rule (a run started by \

@@ -522,6 +522,24 @@ steps:
    `carrier-needs-human` is removed only where carrier added it because it could
    not repair the base branch.
 
+**A branch that is red by itself** {#red-branch} gets its repair before it blocks anybody,
+if a rule starts the workflow for it:
+
+```json
+{"name": "red staging", "events": ["check_run"], "pull_request": false, "branches": ["staging"],
+ "conclusions": ["failure", "timed_out"], "wait_for_all_checks": true,
+ "repos": ["acme/api"], "action": "workflow", "workflow_id": "fix-pull-requests"}
+```
+
+What runs after a merge is often more than what checks a pull request, such as a
+deployment. So carrier opens the repair with a commit that changes nothing and
+waits for its checks. If they fail, the code is broken: a coder repairs it and
+the reviewer validates it. If they pass, no commit helps and no agent starts: the
+pull request says so and gets `carrier-needs-human`. Where nothing checks pull
+requests, a coder has to find out. The repair is closed when the branch passes
+the checks again. The limits below hold here, too. This needs version 4 of
+`fix-pull-requests`.
+
 While a repair is open, every pull request whose red checks it is about waits for
 it, and no agent looks at them. One that is blocked by another check as well adds
 that to the repair.
@@ -585,7 +603,8 @@ together. The result works like version 2, except for [updates of forks](github-
 these need the shipped workflow.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
-things run. It is optional.
+things run. Version 4 adds [the repair of a branch that is red by itself](#red-branch-own-workflow).
+Both are optional.
 
 #### The repair in a workflow of your own {#broken-base-own-workflow}
 
@@ -743,6 +762,58 @@ mcp_access:
       actions: read
       metadata: read
 ```
+
+#### A red branch in a workflow of your own {#red-branch-own-workflow}
+
+For a rule about [a branch that is red by itself](#red-branch) the workflow needs the
+[repair of the base branch](#broken-base-own-workflow) and three steps more: `about` right after
+the trigger, the others anywhere behind.
+
+```yaml
+- id: about
+  type: switch
+  routes:
+    - {when: "not github_event.get('pr_number')", next: fix_branch}
+    - {next: check_open}
+- id: fix_branch
+  type: github
+  operation: fix_base
+  fallback_app: workflows
+  output_key: repair_of_base
+  next: END
+- id: tell_deployment
+  type: github
+  operation: comment
+  text: >-
+    The checks of this pull request pass without any change, so no commit here repairs
+    {github_event.base_branch}. What fails there runs only after a merge, such as building an image or a
+    deployment: {github_event.base_fix.checks}. Somebody has to look at that. carrier closes this pull request
+    once {github_event.base_branch} passes again.
+  next: needs_human
+```
+
+In `synced` the first of these takes the place of the route about `base_fix`; in `triage` the
+others come before the one about `base_fix`:
+
+```yaml
+synced:
+  - when: >-
+      github_event.get('base_fix') and not github_event['base_fix'].get('from_branch') and
+      sync['result']['head_sha'] == github_event['base_fix']['start']
+    next: repair
+triage:
+  - when: >-
+      (github_event.get('base_fix') or {}).get('from_branch') and ready['result']['changed_files'] == 0 and
+      ready['result']['checks']['state'] == 'green'
+    next: tell_deployment
+  - when: >-
+      (github_event.get('base_fix') or {}).get('from_branch') and ready['result']['changed_files'] == 0 and
+      ready['result']['checks']['state'] == 'none'
+    next: repair
+```
+
+In `on_finish`, let `explain` comment only when there is a pull request:
+`and github_event.get("pr_number")`.
 
 ### Stale claims
 
@@ -1144,6 +1215,7 @@ as it is now:
 ```json
 {"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
  "internal_sources": false,
+ "changed_files": 3,
  "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
@@ -1187,7 +1259,10 @@ default 3600; `poll_seconds`, default 30) and answers
 | `unknown` | It could not be found out; `reason` says why. |
 
 **`operation: fix_base`** opens the pull request that repairs the base branch, or
-finds the open one, and remembers that this one waits for it. `diagnosis`
+finds the open one, and remembers that this one waits for it. For an event about no pull
+request it does this for [the branch of the event](#red-branch), if that still has the event's
+commit and red checks (else `outdated`), and `github_event.base_fix.from_branch` is `true` in
+the run it starts. `diagnosis`
 (optional) is what an agent found out; it is passed on as data. The answer is
 `{"status": "waiting", "number", "url"}`; `{"status": "outdated", "reason"}` when the
 pull request first needs what is new on its base branch, such as a repair that was just
