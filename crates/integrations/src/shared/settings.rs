@@ -131,6 +131,43 @@ impl Overrides {
         &self.codec
     }
 
+    /// Where it is noted that the whole integration is turned off: one note
+    /// for all of its settings, e.g. those of every team.
+    fn switch(&self) -> String {
+        let family = self.id.split([':', '_']).next().unwrap_or(&self.id);
+        format!("off:{family}")
+    }
+
+    /// Whether an administrator turned the integration off. Its settings stay,
+    /// and it is as if there were none.
+    pub async fn is_off(&self) -> Result<bool> {
+        match &self.store {
+            Some(store) => Ok(store.get(&self.switch()).await?.is_some()),
+            None => Ok(false),
+        }
+    }
+
+    /// Turn the integration on or off. Settings that were read before have to
+    /// be forgotten; other replicas do so within [`CONFIG_TTL`].
+    pub async fn turn(&self, on: bool, actor: Option<&str>) -> Result<()> {
+        let (store, id) = (self.require_store()?, self.switch());
+        if on {
+            store.delete(&id).await?;
+        } else {
+            store.put(&IntegrationDoc { id, ..self.doc(Object::new(), actor) }).await?;
+        }
+        tracing::info!(integration = self.id, on, actor = actor.unwrap_or("?"), "integration switched");
+        Ok(())
+    }
+
+    /// Why there are no settings to work with. `what` starts the sentence.
+    pub async fn missing(&self, what: &str) -> Error {
+        Error::Conflict(match self.is_off().await {
+            Ok(true) => format!("{what} is turned off on this carrier"),
+            _ => format!("{what} is not configured on this carrier"),
+        })
+    }
+
     /// Whether settings can be saved.
     pub fn editable(&self) -> bool {
         self.store.is_some()

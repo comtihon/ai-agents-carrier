@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_core::model::{Document, Owned, Ownership, ResourceKind};
+use carrier_core::model::{Document, ItemSource, Owned, Ownership, ResourceKind};
 use carrier_core::ports::{InlineScript, Repository, ScriptCapture};
 use carrier_core::{json, Error, Result};
 use carrier_datasources::service::ScriptShelf;
@@ -23,6 +23,9 @@ pub struct ScriptDefinition {
     pub code: String,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+    /// The definition repository it is synced with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ItemSource>,
     #[serde(flatten)]
     pub ownership: Ownership,
 }
@@ -55,7 +58,17 @@ impl Owned for ScriptDefinition {
         self.created_at = stored.and_then(|s| s.created_at).or(Some(now));
         self.updated_at = Some(now);
     }
+
+    fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        if !written_back {
+            self.source = stored.and_then(|s| s.source.clone());
+        }
+    }
 }
+
+/// The mode of a repository whose items are edited in carrier as well, without
+/// asking it first.
+const TWO_WAY: &str = "both";
 
 /// Library id of a name: lower case, everything else collapsed to dashes.
 pub fn slugify(name: &str) -> String {
@@ -117,9 +130,16 @@ impl ScriptLibrary {
             if content(&stored) == content(&script) {
                 return Ok(());
             }
+            if let Some(source) = stored.source.as_ref().filter(|source| source.mode != TWO_WAY) {
+                return Err(Error::Forbidden(format!(
+                    "script '{}' is managed by repository '{}'",
+                    script.id, source.repo_name
+                )));
+            }
             script.stamp(Some(&stored), now);
             let owner = json!(stored.ownership.owner_id);
             script.ownership = stored.ownership;
+            script.source = stored.source;
             if self.scripts.replace_if(&script, "owner_id", &owner).await? {
                 return Ok(());
             }

@@ -155,6 +155,9 @@ impl Brain {
 
     async fn resolve(&self) -> Result<Option<Arc<Active>>> {
         let refused = |error| Error::Unavailable(format!("gbrain: stored settings refused ({error})"));
+        if self.overrides.is_off().await? {
+            return Ok(None);
+        }
         let stored = self.overrides.load().await?.filter(|doc| !doc.text("url").is_empty());
         let (source, settings) = match (stored, &self.deployment) {
             (Some(doc), _) => (Source::Ui, self.read(&doc).await.map_err(refused)?),
@@ -199,11 +202,10 @@ impl Brain {
 
     /// Calls with the settings in effect.
     pub async fn client(&self) -> Result<BrainClient> {
-        let active = self.active().await?;
-        let active = active.ok_or_else(|| {
-            Error::Conflict(format!("gbrain brain '{}' is not configured on this carrier", self.id()))
-        })?;
-        Ok(active.client.clone())
+        match self.active().await? {
+            Some(active) => Ok(active.client.clone()),
+            None => Err(self.overrides.missing(&format!("gbrain brain '{}'", self.id())).await),
+        }
     }
 
     /// Whether gbrain answers. Kept for a short while.
@@ -218,8 +220,26 @@ impl Brain {
         self.status.get(probe).await.unwrap_or_else(Status::unavailable)
     }
 
+    /// Whether an administrator turned gbrain off, for every team.
+    pub async fn is_off(&self) -> Result<bool> {
+        self.overrides.is_off().await
+    }
+
+    pub(super) async fn turn(&self, on: bool, actor: Option<&str>) -> Result<()> {
+        self.overrides.turn(on, actor).await
+    }
+
+    /// Where its settings come from, also while gbrain is off.
+    pub async fn source(&self) -> Result<Option<Source>> {
+        let stored = self.overrides.load().await?.filter(|doc| !doc.text("url").is_empty());
+        Ok(stored.map(|_| Source::Ui).or_else(|| self.deployment.as_ref().map(|_| Source::Env)))
+    }
+
     /// Whether anything is configured, usable or not.
     pub(super) async fn is_set(&self) -> Result<bool> {
+        if self.is_off().await? {
+            return Ok(false);
+        }
         if self.deployment.is_some() {
             return Ok(true);
         }

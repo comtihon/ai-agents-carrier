@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use carrier_core::model::{
@@ -109,6 +109,16 @@ impl<T: Owned> Source for Stored<T> {
     }
 }
 
+/// Told about every change to a definition, after it is stored, whichever
+/// surface it came through. Without authentication everyone is
+/// [`Caller::System`], so that says nothing about who made it.
+#[async_trait]
+pub trait ChangeObserver: Send + Sync {
+    /// `ownership`: as stored now; `None` when it was deleted. Cannot refuse
+    /// anything, and must not take long.
+    async fn changed(&self, caller: &Caller, kind: ResourceKind, id: &str, ownership: Option<&Ownership>);
+}
+
 /// Every definition of the deployment, whoever may see it, and the rules for
 /// one using another.
 ///
@@ -124,12 +134,13 @@ impl<T: Owned> Source for Stored<T> {
 pub struct Catalog {
     sources: BTreeMap<ResourceKind, Box<dyn Source>>,
     directory: Option<Arc<Directory>>,
+    observer: OnceLock<Arc<dyn ChangeObserver>>,
 }
 
 impl Catalog {
     /// Without a directory nobody is in a team.
     pub fn new(directory: Option<Arc<Directory>>) -> Self {
-        Self { sources: BTreeMap::new(), directory }
+        Self { sources: BTreeMap::new(), directory, observer: OnceLock::new() }
     }
 
     /// Include a type. References to a type that is not included are not
@@ -138,6 +149,18 @@ impl Catalog {
     pub fn with<T: Owned>(mut self, repository: Arc<dyn Repository<T>>) -> Self {
         self.sources.insert(T::RESOURCE, Box::new(Stored(repository)));
         self
+    }
+
+    /// Tell `observer` about changes from now on. There is one; later ones are
+    /// ignored.
+    pub fn observe(&self, observer: Arc<dyn ChangeObserver>) {
+        let _ = self.observer.set(observer);
+    }
+
+    pub(super) async fn changed(&self, caller: &Caller, kind: ResourceKind, id: &str, ownership: Option<&Ownership>) {
+        if let Some(observer) = self.observer.get() {
+            observer.changed(caller, kind, id, ownership).await;
+        }
     }
 
     pub(super) fn directory(&self) -> Option<&Arc<Directory>> {

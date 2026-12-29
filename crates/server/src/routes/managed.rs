@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use carrier_auth::access::{ScopeRequest, Scoped};
 use carrier_core::model::{AgentDefinition, Caller, ItemSource, Owned, Visibility, WorkflowDefinition};
 use carrier_core::{Error, Result};
+use carrier_steps::scripts::ScriptDefinition;
 use tracing::Instrument;
 
 use crate::app::ManagedItems;
@@ -69,6 +70,27 @@ impl Synced for WorkflowDefinition {
 
     async fn deleting(&self, managed: &dyn ManagedItems, caller: &Caller) -> Result<()> {
         managed.deleting_workflow(caller, self).await
+    }
+}
+
+#[async_trait]
+impl Synced for ScriptDefinition {
+    fn source(&self) -> Option<&ItemSource> {
+        self.source.as_ref()
+    }
+
+    async fn saving(
+        &mut self,
+        managed: &dyn ManagedItems,
+        caller: &Caller,
+        stored: &Self,
+        visibility: Option<Visibility>,
+    ) -> Result<bool> {
+        managed.saving_script(caller, stored, self, visibility).await
+    }
+
+    async fn deleting(&self, managed: &dyn ManagedItems, caller: &Caller) -> Result<()> {
+        managed.deleting_script(caller, self).await
     }
 }
 
@@ -146,7 +168,7 @@ pub(crate) async fn delete<T: Synced>(
     let (managed, definitions, caller) = (Arc::clone(managed), definitions.clone(), caller.clone());
     to_the_end(async move {
         stored.deleting(&*managed, &caller).await?;
-        definitions.delete_written_back(&stored).await
+        definitions.delete_written_back(&caller, &stored).await
     })
     .await
 }

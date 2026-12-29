@@ -150,6 +150,19 @@ POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}:
 POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones and change the options that are given (targets may be empty for setups without `needs_targets`) → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
 POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
+GET    /api/v1/integrations/{integration}/dependents    github, sentry or gbrain: the workflows and agents that need it, whether it is on and can be deleted (super admin)
+PUT    /api/v1/integrations/{integration}/enabled       body {enabled}: turn it off or on; its settings stay (super admin)
+
+# Autoclean (super admin; see autoclean.md; the rules are the settings `autoclean`)
+GET    /api/v1/autoclean                      the last pass, the size of the trash, whether usage is recorded
+POST   /api/v1/autoclean/preview              body: rules, not stored → what they would delete now; deletes nothing
+GET    /api/v1/autoclean/log[?limit=]         what was deleted and why, newest first
+GET    /api/v1/autoclean/trash                deleted scripts and agents
+POST   /api/v1/autoclean/trash/{id}/restore   bring one back, pinned; 409 when its id is taken
+GET    /api/v1/autoclean/pins                 what is never cleaned
+PUT    /api/v1/autoclean/pins/{kind}/{id}     never clean this script, agent or run
+DELETE /api/v1/autoclean/pins/{kind}/{id}     let the rules apply to it again
+
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)
 POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
@@ -158,6 +171,12 @@ PUT    /api/v1/definition-repos/{id}          change settings; secrets left out 
 DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are deleted (runners revoked) or detached
 POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
+POST   /api/v1/definition-repos/{id}/confirm-deletions  body {items: ["script:a", ...]}: let these held deletions happen
+GET    /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  both versions of an item changed in carrier and in git
+POST   /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  body {keep: "carrier"|"git"}
+GET    /api/v1/definition-repos/{id}/restore  what restoring from a backup repository would do
+POST   /api/v1/definition-repos/{id}/restore  body {commit, items, enable_workflows}; 409 when git has a newer commit
+GET    /api/v1/backup-state[?kind=]           agent, workflow or script: how each item the caller sees is backed up (any user)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
 
 # Connected apps (see connected-apps.md)

@@ -32,6 +32,7 @@ conformance!(
     groups_count_by_status,
     runs_are_found_by_commit,
     prune_keeps_the_newest_finished,
+    only_an_ended_run_nobody_holds_is_deleted,
 );
 
 fn object(value: Value) -> Object {
@@ -474,4 +475,31 @@ async fn prune_keeps_the_newest_finished(store: Store) {
     let left: BTreeSet<_> = ids(&left).into_iter().collect();
     assert_eq!(left, BTreeSet::from(["new", "newer", "waiting", "elsewhere", "new-job"]));
     assert!(runs.prune("w", 2).await.unwrap().is_empty());
+}
+
+async fn only_an_ended_run_nobody_holds_is_deleted(store: Store) {
+    let runs = store.runs();
+    for status in RunStatus::INCOMPLETE {
+        let id = format!("{status:?}");
+        runs.create(&run(&id, "w", status, 0)).await.unwrap();
+        assert!(runs.delete_ended(&id).await.unwrap().is_empty(), "{id}");
+        assert!(runs.get(&id).await.unwrap().is_some(), "{id}");
+    }
+    let later = Utc::now() + chrono::TimeDelta::minutes(1);
+    let held = Run { lease_expires_at: Some(later), ..run("held", "w", RunStatus::Failed, 0) };
+    runs.create(&held).await.unwrap();
+    assert!(runs.delete_ended("held").await.unwrap().is_empty());
+
+    let released = Run { lease_expires_at: Some(moment(0)), ..run("done", "w", RunStatus::Completed, 0) };
+    runs.create(&released).await.unwrap();
+    let job =
+        Run { kind: RunKind::Job, parent_run_id: Some("done".into()), ..run("job", "w", RunStatus::Completed, 0) };
+    runs.create(&job).await.unwrap();
+    // A run of its own, which only was started by it.
+    let child = Run { parent_run_id: Some("done".into()), ..run("child", "w", RunStatus::Completed, 0) };
+    runs.create(&child).await.unwrap();
+    assert_eq!(runs.delete_ended("done").await.unwrap(), ["done", "job"]);
+    assert!(runs.get("child").await.unwrap().is_some());
+    assert!(runs.delete_ended("done").await.unwrap().is_empty());
+    assert!(runs.delete_ended("nobody").await.unwrap().is_empty());
 }

@@ -26,6 +26,11 @@ pub struct Versioned<T> {
 pub trait Repository<T: Document>: Send + Sync {
     async fn get(&self, id: &str) -> Result<Option<T>>;
     async fn list(&self) -> Result<Vec<T>>;
+    /// [`Self::list`], which leaves out what cannot be read, or an error when
+    /// it would: for deciding what nothing needs any more.
+    async fn list_all(&self) -> Result<Vec<T>> {
+        unsupported("listing without leaving anything out")
+    }
     /// Documents whose fields equal those of `filter` (dotted paths allowed).
     async fn find(&self, filter: Object) -> Result<Vec<T>>;
     /// [`crate::Error::Conflict`] when the id is taken.
@@ -151,6 +156,13 @@ pub trait RunStore: Send + Sync {
     async fn remove_workspaces(&self, id: &str, dirs: &[(String, String)]) -> Result<()>;
     /// Delete finished runs of a workflow beyond the newest `keep`; their ids.
     async fn prune(&self, workflow_id: &str, keep: u32) -> Result<Vec<String>>;
+    /// Delete one run and its jobs, in one step only if it has ended and nobody
+    /// holds it: a run that is retried at the same moment stays. What was
+    /// deleted, the run first.
+    async fn delete_ended(&self, id: &str) -> Result<Vec<String>> {
+        let _ = id;
+        unsupported("deleting an ended run")
+    }
 
     /// Remove top-level entries of the state in one step. A key is taken
     /// literally: `a.b` names the entry `a.b`, never `b` inside `a`. Absent

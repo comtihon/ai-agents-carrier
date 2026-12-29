@@ -23,6 +23,7 @@ use carrier_core::ports::{
 use carrier_core::step::StepType;
 use carrier_core::Result;
 use carrier_net::HttpClient;
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_store::Store;
 use carrier_usage::Ledger;
 use carrier_workflow::outputs::StepOutputs;
@@ -133,6 +134,20 @@ pub trait ManagedItems: Send + Sync {
         visibility: Option<Visibility>,
     ) -> Result<bool>;
     async fn deleting_workflow(&self, caller: &Caller, stored: &WorkflowDefinition) -> Result<()>;
+    async fn saving_script(
+        &self,
+        caller: &Caller,
+        stored: &ScriptDefinition,
+        new: &mut ScriptDefinition,
+        visibility: Option<Visibility>,
+    ) -> Result<bool> {
+        let _ = (caller, stored, new, visibility);
+        Ok(false)
+    }
+    async fn deleting_script(&self, caller: &Caller, stored: &ScriptDefinition) -> Result<()> {
+        let _ = (caller, stored);
+        Ok(())
+    }
 }
 
 /// Work that runs on every replica for as long as the process does, e.g. a

@@ -3,6 +3,7 @@
 
 mod brain;
 mod callbacks;
+mod dependents;
 mod events;
 mod gbrain;
 mod github;
@@ -29,6 +30,7 @@ use crate::routes::answer;
 pub(super) fn all(api: &str) -> Routes {
     let versioned = [
         callbacks::routes(),
+        dependents::routes(),
         events::routes(),
         gbrain::routes(),
         github::routes(),

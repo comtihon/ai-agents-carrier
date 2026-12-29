@@ -12,7 +12,7 @@ use carrier_steps::scripts::{search, slugify, ScriptDefinition};
 use serde::Deserialize;
 
 use super::grants::Presenter;
-use super::{answer, wants_summary};
+use super::{answer, managed, wants_summary};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User};
 use crate::sections::LibrarySettings;
@@ -162,11 +162,12 @@ async fn update(
             ScriptDefinition { name: name.clone(), description: description.clone(), code: code.clone(), ..stored };
         std::future::ready(Ok(script))
     };
-    let saved = app.scripts.edit(&caller, &id, &ScopeRequest { visibility, team_id }, changed).await?;
+    let saved =
+        managed::edit(&app.managed, &app.scripts, &caller, &id, &ScopeRequest { visibility, team_id }, changed).await?;
     answer(Presenter::new(&app, &caller).await?.whole(&saved)?)
 }
 
 async fn delete(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
-    app.scripts.delete(&caller, &id).await?;
+    managed::delete(&app.managed, &app.scripts, &caller, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

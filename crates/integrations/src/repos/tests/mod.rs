@@ -2,7 +2,10 @@
 
 mod admin;
 mod edits;
+mod exports;
 mod files;
+mod leaks;
+mod reviews;
 mod syncing;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +22,7 @@ use carrier_core::ports::Repository;
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo};
 use carrier_core::{json, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_store::MemoryStore;
 use carrier_workflow::compile::Compiler;
 use carrier_workflow::definition::Definitions as Preparation;
@@ -148,10 +152,13 @@ impl ItemFollower for Followed {
 /// A carrier with nothing in it but one team, `t1`.
 struct World {
     agents: Arc<MemoryRepo<AgentDefinition>>,
+    scripts: Arc<MemoryRepo<ScriptDefinition>>,
     workflows: Arc<MemoryRepo<WorkflowDefinition>>,
     pools: Arc<MemoryRepo<RuntimePool>>,
     runners: Arc<MemoryRepo<Runner>>,
     repos: Arc<MemoryRepo<DefinitionRepo>>,
+    records: Arc<MemoryRepo<ItemRecord>>,
+    changes: Arc<MemoryRepo<ItemChange>>,
     followed: Arc<Followed>,
     service: Arc<DefinitionRepos>,
 }
@@ -164,7 +171,8 @@ impl World {
     async fn with(vault: Vault, webhook_secret: Option<&str>) -> Self {
         let (agents, workflows) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<_>>::default());
         let (pools, runners) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<_>>::default());
-        let repos = Arc::<MemoryRepo<_>>::default();
+        let (repos, scripts) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<ScriptDefinition>>::default());
+        let (records, changes) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<_>>::default());
         let followed = Arc::<Followed>::default();
         let teams = MemoryRepo::<Team>::default();
         teams.put(&serde_json::from_value(json!({"id": "t1", "name": "Team"})).unwrap()).await.unwrap();
@@ -175,10 +183,12 @@ impl World {
         let catalog = Catalog::new(None)
             .with::<AgentDefinition>(agents.clone())
             .with::<WorkflowDefinition>(workflows.clone())
+            .with::<ScriptDefinition>(scripts.clone())
             .with::<RuntimePool>(pools.clone())
             .with::<Runner>(runners.clone());
         let items = Items {
             agents: agents.clone(),
+            scripts: scripts.clone(),
             workflows: workflows.clone(),
             pools: pools.clone(),
             runners: runners.clone(),
@@ -196,6 +206,8 @@ impl World {
         };
         let deps = ReposDeps {
             repos: repos.clone(),
+            records: records.clone(),
+            changes: changes.clone(),
             items,
             teams: Arc::new(teams),
             leases: Arc::new(store.leases()),
@@ -204,7 +216,7 @@ impl World {
             config_secrets: Arc::new(Secrets([("GIT_TOKEN".to_owned(), "from-config".to_owned())].into())),
         };
         let service = Arc::new(DefinitionRepos::new(config, deps));
-        Self { agents, workflows, pools, runners, repos, followed, service }
+        Self { agents, scripts, workflows, pools, runners, repos, records, changes, followed, service }
     }
 
     /// Connect `origin` as `market` with these settings on top, and sync.

@@ -15,6 +15,7 @@ conformance!(
     a_version_is_replaced_once,
     counters_add_up,
     find_matches_fields,
+    only_a_full_list_tells_of_what_cannot_be_read,
     unique_names_are_enforced,
     repositories_of_one_type_share_data,
     unsuitable_documents_are_refused,
@@ -63,6 +64,30 @@ fn item(id: &str, version: u32) -> Item {
 
 fn object(value: Value) -> Object {
     value.as_object().unwrap().clone()
+}
+
+/// In the collection of [`Item`], which cannot read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Broken {
+    id: String,
+    version: String,
+}
+
+impl Document for Broken {
+    const COLLECTION: &'static str = "items";
+    const KIND: &'static str = "item";
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+async fn only_a_full_list_tells_of_what_cannot_be_read(store: Store) {
+    let items = store.repository::<Item>();
+    items.put(&item("a", 1)).await.unwrap();
+    assert_eq!(items.list_all().await.unwrap(), [item("a", 1)]);
+    store.repository::<Broken>().put(&Broken { id: "b".into(), version: "x".into() }).await.unwrap();
+    assert_eq!(items.list().await.unwrap(), [item("a", 1)]);
+    assert!(items.list_all().await.is_err());
 }
 
 async fn definitions_are_stored_whole(store: Store) {

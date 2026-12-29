@@ -3,11 +3,13 @@
 //! The items' ownership comes from the repository, not from a caller. Only
 //! items that came from the same repository are changed.
 
+mod pools;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_agents::model::{PoolMember, Runner, RuntimePool};
+use carrier_agents::model::{Runner, RuntimePool};
 use carrier_auth::access::{operation_denied, Catalog, Resource, Scoped};
 use carrier_auth::visibility::granted;
 use carrier_core::model::{
@@ -15,12 +17,15 @@ use carrier_core::model::{
 };
 use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{json, Error, Result};
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_workflow::definition::Definitions as Preparation;
 use chrono::Utc;
 
-use super::document::{canonical, RepoItem, Sourced};
+use super::document::{canonical, digest, RepoItem, Sourced};
 use super::model::{DefinitionRepo, RepoProblem, RunnerKey};
-use super::parser::{runner_id, Definitions, Parsed, PoolSpec, RunnerSpec};
+use super::parser::{runner_id, Definitions, Parsed, RunnerSpec};
+use super::record::key;
+use super::restore::Restoring;
 use crate::shared::json::cut;
 
 /// Lost races before [`edit`] gives up.
@@ -41,6 +46,8 @@ pub trait ItemFollower: Send + Sync {
 pub struct Items {
     /// Agents.
     pub agents: Arc<dyn Repository<AgentDefinition>>,
+    /// Library scripts.
+    pub scripts: Arc<dyn Repository<ScriptDefinition>>,
     /// Workflows.
     pub workflows: Arc<dyn Repository<WorkflowDefinition>>,
     /// Runtime pools.
@@ -66,11 +73,11 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    fn problem(&mut self, path: &str, error: impl Into<String>) {
+    pub fn problem(&mut self, path: &str, error: impl Into<String>) {
         self.problems.push(RepoProblem { path: path.to_owned(), error: error.into() });
     }
 
-    fn failed(&self, path: &str) -> bool {
+    pub fn failed(&self, path: &str) -> bool {
         self.problems.iter().any(|problem| problem.path == path)
     }
 
@@ -124,33 +131,43 @@ fn path_of<T: Sourced>(item: &T) -> &str {
     item.source().map_or("", |source| &source.path)
 }
 
+/// What a pass does with items that are stored already.
+#[derive(Clone, Copy)]
+pub(super) enum Rule<'a> {
+    /// Git is right about the items that came from it; others are left alone.
+    Git,
+    /// The caller decided about each item on the version with this digest, by
+    /// key; `None`: there was none. Any other version is left alone.
+    TwoWay(&'a BTreeMap<String, Option<String>>),
+    /// An administrator asked for these.
+    Restore(&'a Restoring),
+}
+
 /// One sync.
-struct Pass<'a> {
-    repo: &'a DefinitionRepo,
-    commit: &'a str,
-    items: &'a Items,
-    out: Outcome,
+pub(super) struct Pass<'a> {
+    pub repo: &'a DefinitionRepo,
+    pub commit: &'a str,
+    pub items: &'a Items,
+    pub rule: Rule<'a>,
+    pub out: Outcome,
 }
 
 /// Apply everything `commit` defines.
 pub(super) async fn apply(repo: &DefinitionRepo, commit: &str, parsed: Definitions, items: &Items) -> Result<Outcome> {
-    let Definitions { mut agents, workflows, pools, runners, problems } = parsed;
-    let mut pass = Pass { repo, commit, items, out: Outcome { problems, ..Outcome::default() } };
-    let adopted = pass.runners(&runners).await?;
-    for agent in &mut agents {
-        // A machine that was connected before keeps its id.
-        if let Some(id) = agent.item.runner_id.as_ref().and_then(|id| adopted.get(id)) {
-            agent.item.runner_id = Some(id.clone());
-        }
-    }
+    let Definitions { mut agents, scripts, workflows, pools, runners, problems } = parsed;
+    let mut pass = Pass { repo, commit, items, rule: Rule::Git, out: Outcome { problems, ..Outcome::default() } };
+    pass.machines(&runners, &mut agents).await?;
     // Each kind may use the ones before it.
     pass.definitions(&items.agents, &agents).await?;
     pass.pools(&pools).await?;
+    pass.definitions(&items.scripts, &scripts).await?;
     pass.definitions(&items.workflows, &workflows).await?;
-    let keep = pass.out.runner_keys.iter().map(|key| key.runner_id.clone()).collect();
-    pass.prune(&items.runners, &keep, repo.prune).await?;
+    pass.prune_runners().await?;
     pass.out.count("agents", &agents);
     pass.out.count("workflows", &workflows);
+    if !scripts.is_empty() {
+        pass.out.count("scripts", &scripts);
+    }
     pass.out.count("pools", &pools);
     pass.out.count("runners", &runners);
     Ok(pass.out)
@@ -158,9 +175,11 @@ pub(super) async fn apply(repo: &DefinitionRepo, commit: &str, parsed: Definitio
 
 /// The repository goes away: delete or detach everything it brought.
 pub(super) async fn remove_all(repo: &DefinitionRepo, items: &Items, keep_items: bool) -> Result<Vec<String>> {
-    let mut pass = Pass { repo, commit: "", items, out: Outcome::default() };
-    let (none, delete) = (BTreeSet::new(), !keep_items);
+    let mut pass = Pass { repo, commit: "", items, rule: Rule::Git, out: Outcome::default() };
+    // Carrier has a say in these, and made some of them itself.
+    let (none, delete) = (BTreeSet::new(), !keep_items && !repo.mode.exports());
     pass.prune(&items.workflows, &none, delete).await?;
+    pass.prune(&items.scripts, &none, delete).await?;
     pass.prune(&items.pools, &none, delete).await?;
     pass.prune(&items.agents, &none, delete).await?;
     pass.prune(&items.runners, &none, delete).await?;
@@ -169,13 +188,21 @@ pub(super) async fn remove_all(repo: &DefinitionRepo, items: &Items, keep_items:
 
 /// An item with the checks its kind needs before it is stored.
 #[async_trait]
-trait Definition: RepoItem {
+pub(super) trait Definition: RepoItem {
     async fn prepare(&mut self, items: &Items) -> Result<()>;
     async fn saved(&self, items: &Items);
 }
 
 #[async_trait]
 impl Definition for AgentDefinition {
+    async fn prepare(&mut self, _: &Items) -> Result<()> {
+        Ok(())
+    }
+    async fn saved(&self, _: &Items) {}
+}
+
+#[async_trait]
+impl Definition for ScriptDefinition {
     async fn prepare(&mut self, _: &Items) -> Result<()> {
         Ok(())
     }
@@ -196,6 +223,28 @@ impl Definition for WorkflowDefinition {
 impl Pass<'_> {
     fn source<T>(&self, parsed: &Parsed<T>) -> ItemSource {
         self.repo.source(&parsed.path, self.commit, &parsed.blob)
+    }
+
+    /// The machines, and the agents on those that were connected before, which
+    /// keep their ids.
+    pub async fn machines(
+        &mut self,
+        runners: &[Parsed<RunnerSpec>],
+        agents: &mut [Parsed<AgentDefinition>],
+    ) -> Result<()> {
+        let adopted = self.runners(runners).await?;
+        for agent in agents {
+            if let Some(id) = agent.item.runner_id.as_ref().and_then(|id| adopted.get(id)) {
+                agent.item.runner_id = Some(id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Revoke the machines that are not listed any more.
+    pub async fn prune_runners(&mut self) -> Result<()> {
+        let keep = self.out.runner_keys.iter().map(|key| key.runner_id.clone()).collect();
+        self.prune(&self.items.runners, &keep, self.repo.prune).await
     }
 
     /// Whether `existing` stands in the way of the item in `path`.
@@ -281,6 +330,17 @@ impl Pass<'_> {
         repository: &Arc<dyn Repository<T>>,
         parsed: &[Parsed<T>],
     ) -> Result<()> {
+        self.store(repository, parsed).await?;
+        let wanted = parsed.iter().map(|file| file.item.id().to_owned()).collect();
+        self.prune(repository, &wanted, self.repo.prune).await
+    }
+
+    /// Store every definition of one kind.
+    pub async fn store<T: Definition>(
+        &mut self,
+        repository: &Arc<dyn Repository<T>>,
+        parsed: &[Parsed<T>],
+    ) -> Result<()> {
         // They may refer to each other in any order, so whatever fails is
         // tried again as long as others succeed.
         let mut waiting: Vec<&Parsed<T>> = parsed.iter().collect();
@@ -305,8 +365,46 @@ impl Pass<'_> {
             }
             waiting = failed.into_iter().map(|(file, _)| file).collect();
         }
-        let wanted = parsed.iter().map(|file| file.item.id().to_owned()).collect();
-        self.prune(repository, &wanted, self.repo.prune).await
+        Ok(())
+    }
+
+    /// Whether the rule lets the file replace what is stored.
+    fn may_replace<T: Definition>(&mut self, existing: Option<&T>, file: &Parsed<T>) -> Result<bool> {
+        let Rule::TwoWay(expected) = self.rule else {
+            return Ok(matches!(self.rule, Rule::Restore(_)) || !self.taken(existing, &file.path));
+        };
+        let now = existing.map(|item| digest(item, self.repo.mode)).transpose()?;
+        let same = expected.get(&key(T::RESOURCE, file.item.id())) == Some(&now);
+        if !same {
+            self.out.problem(&file.path, "changed in carrier at the same moment; compared again with the next sync");
+        }
+        Ok(same)
+    }
+
+    /// `file` as it is to be stored over `existing`.
+    fn merged<T: Definition>(&self, existing: Option<&T>, file: &Parsed<T>) -> T {
+        let mut item = file.item.clone();
+        item.set_source(Some(self.source(file)));
+        *item.ownership_mut() = self.repo.ownership();
+        if let Some(stored) = existing {
+            item.keep_local(stored);
+            item.ownership_mut().grants.clone_from(&stored.ownership().grants);
+        }
+        match (self.rule, existing) {
+            (Rule::Git, _) | (Rule::TwoWay(_), None) => {}
+            // Who sees it was decided in carrier.
+            (Rule::TwoWay(_), Some(stored)) => item.ownership_mut().clone_from(stored.ownership()),
+            (Rule::Restore(_), Some(stored)) => {
+                item.ownership_mut().clone_from(stored.ownership());
+                item.set_source(stored.source().cloned());
+            }
+            (Rule::Restore(restoring), None) => {
+                item.set_source(None);
+                *item.ownership_mut() = restoring.ownership(&file.file);
+                item.restore_local(&file.file, restoring.enable);
+            }
+        }
+        item
     }
 
     async fn save<T: Definition>(&mut self, repository: &Arc<dyn Repository<T>>, file: &Parsed<T>) -> Result<()> {
@@ -329,16 +427,10 @@ impl Pass<'_> {
             Some(Versioned { item, version }) => (Some(item), version),
             None => (None, json!(null)),
         };
-        if self.taken(existing.as_ref(), &file.path) {
+        if !self.may_replace(existing.as_ref(), file)? {
             return Ok(true);
         }
-        let mut item = file.item.clone();
-        item.set_source(Some(self.source(file)));
-        *item.ownership_mut() = self.repo.ownership();
-        if let Some(stored) = &existing {
-            item.keep_local(stored);
-            item.ownership_mut().grants.clone_from(&stored.ownership().grants);
-        }
+        let mut item = self.merged(existing.as_ref(), file);
         self.check_references(&item).await?;
         if let Some(stored) = &existing {
             if item.ownership() == stored.ownership() && canonical(&item)? == canonical(stored)? {
@@ -395,58 +487,15 @@ impl Pass<'_> {
         Ok(())
     }
 
-    async fn pools(&mut self, parsed: &[Parsed<PoolSpec>]) -> Result<()> {
-        let repository = &self.items.pools;
-        for file in parsed {
-            let spec = &file.item;
-            let existing = repository.get(&spec.id).await?;
-            if self.taken(existing.as_ref(), &file.path) {
-                continue;
-            }
-            let source = self.source(file);
-            let mut ownership = self.repo.ownership();
-            let describe = |pool: &mut RuntimePool| {
-                let member = |id: &String| {
-                    let known = pool.members.iter().find(|member| member.agent_id == *id).cloned();
-                    known.unwrap_or_else(|| PoolMember {
-                        agent_id: id.clone(),
-                        added_by: Some(format!("repo:{}", source.repo_id)),
-                        added_by_name: Some(source.repo_name.clone()),
-                        added_at: Some(Utc::now()),
-                    })
-                };
-                pool.members = spec.members.iter().map(member).collect();
-                pool.name.clone_from(&spec.name);
-                pool.description.clone_from(&spec.description);
-                pool.source = Some(source.clone());
-                ownership.grants.clone_from(&pool.ownership.grants);
-                pool.ownership.clone_from(&ownership);
-            };
-            let mut describe = describe;
-            let mut pool = existing.clone().unwrap_or_default();
-            describe(&mut pool);
-            if existing.as_ref() == Some(&pool) {
-                continue;
-            }
-            match &existing {
-                Some(_) => {
-                    let now = Some(Utc::now());
-                    edit(&**repository, &spec.id, |pool| {
-                        describe(pool);
-                        pool.updated_at = now;
-                    })
-                    .await?;
-                }
-                None => {
-                    pool.id.clone_from(&spec.id);
-                    pool.stamp(None, Utc::now());
-                    repository.insert(&pool).await?;
-                }
-            }
-            self.out.changed.push(format!("pool:{}", spec.id));
+    /// Delete an item whose file is gone, with the grants a workflow was given.
+    pub async fn delete<T: Sourced>(&mut self, repository: &Arc<dyn Repository<T>>, id: &str) -> Result<()> {
+        let scoped = Scoped::new(Arc::clone(repository), Arc::clone(&self.items.catalog));
+        match scoped.delete(&Caller::System, id).await {
+            Err(Error::NotFound(_)) => {}
+            other => other?,
         }
-        let wanted = parsed.iter().map(|file| file.item.id.clone()).collect();
-        self.prune(repository, &wanted, self.repo.prune).await
+        self.items.follower.deleted(T::RESOURCE, id).await;
+        Ok(())
     }
 
     /// Delete, or turn into ordinary items, those of this repository that are
@@ -463,13 +512,7 @@ impl Pass<'_> {
                 continue;
             }
             let how = if delete {
-                // Also withdraws the grants a workflow was given.
-                let scoped = Scoped::new(Arc::clone(repository), Arc::clone(&self.items.catalog));
-                match scoped.delete(&Caller::System, item.id()).await {
-                    Err(Error::NotFound(_)) => {}
-                    other => other?,
-                }
-                self.items.follower.deleted(T::RESOURCE, item.id()).await;
+                self.delete(repository, item.id()).await?;
                 if T::RESOURCE == ResourceKind::Runner {
                     "revoked"
                 } else {

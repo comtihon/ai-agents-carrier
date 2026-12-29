@@ -7,6 +7,7 @@
 
 pub mod agents;
 pub mod apps;
+pub mod autoclean;
 pub mod chat;
 pub mod dynamic;
 pub mod integrations;
@@ -91,6 +92,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Box::new(agents::AgentsPlugin::new(Arc::clone(&links))),
         Box::new(dynamic::DynamicPlugin::new(Arc::clone(&links))),
         Box::new(apps::AppsPlugin::new(Arc::clone(&links))),
+        // Until something records the use of scripts and agents.
+        Box::new(autoclean::AutocleanPlugin::default()),
         Box::new(management::ManagementPlugin::new(Arc::clone(&toolbox), Arc::clone(&links))),
         Box::new(chat::ChatPlugin::new(toolbox, links)),
         Box::new(statistics::StatisticsPlugin),

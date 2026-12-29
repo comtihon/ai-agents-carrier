@@ -10,7 +10,7 @@ use carrier_integrations::github::{
     AppManifestRequest, AppRequest, GitHubSettingsRequest, InstallationView, SetupQuery,
 };
 
-use super::{opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
+use super::{dependents, opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
 use crate::app::Services;
 use crate::http::{Admitted, ApiError, ApiResult, App, Json, Param, Params, Proof, Routes, User};
 use crate::plugins::integrations::deployment::public_url;
@@ -69,6 +69,7 @@ async fn save(
 async fn delete(User(caller): User, Extension(parts): Integrations) -> ApiResult<StatusCode> {
     super_admin(&caller)?;
     parts.github.delete().await?;
+    dependents::deleted(&parts, "github").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -6,7 +6,7 @@ use axum::Json as Body;
 use carrier_core::Error;
 use carrier_integrations::sentry::{Dispatched, SentrySettingsRequest};
 
-use super::{seed, super_admin, verified, Delivery, Integrations, Parts};
+use super::{dependents, seed, super_admin, verified, Delivery, Integrations, Parts};
 use crate::app::Services;
 use crate::http::{Admitted, ApiError, ApiResult, App, Json, Routes, User};
 use crate::plugins::integrations::deployment::public_url;
@@ -45,6 +45,7 @@ async fn save(
 async fn delete(User(caller): User, Extension(parts): Integrations) -> ApiResult<StatusCode> {
     super_admin(&caller)?;
     parts.sentry.delete().await?;
+    dependents::deleted(&parts, "sentry").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

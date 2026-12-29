@@ -11,7 +11,7 @@ use mongodb::Collection;
 
 use super::error::{duplicate_key, fault};
 use super::row::Row;
-use crate::codec::{is_version, to_models, to_new_version, to_versioned, Addition};
+use crate::codec::{is_version, to_all_models, to_models, to_new_version, to_versioned, Addition};
 use crate::query::{to_filter, Condition};
 use crate::{already_exists, not_unique};
 
@@ -55,6 +55,11 @@ impl<T: Model> Repository<T> for MongoRepository<T> {
 
     async fn list(&self) -> Result<Vec<T>> {
         self.select(Document::new()).await
+    }
+
+    async fn list_all(&self) -> Result<Vec<T>> {
+        let cursor = self.collection.find(Document::new()).sort(doc! {"_id": 1}).await.map_err(fault(T::COLLECTION))?;
+        to_all_models(cursor.map_ok(Document::from).try_collect::<Vec<_>>().await.map_err(fault(T::COLLECTION))?)
     }
 
     async fn find(&self, filter: Object) -> Result<Vec<T>> {

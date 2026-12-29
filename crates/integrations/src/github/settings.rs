@@ -19,7 +19,7 @@ use super::tokens::{AppTokens, Permissions, Scope};
 use super::NAMESPACE;
 use crate::shared::claims::Claims;
 use crate::shared::secrets::Vault;
-use crate::shared::settings::{Clients, IntegrationDoc, Overrides, SettingsView};
+use crate::shared::settings::{Clients, IntegrationDoc, Overrides, SettingsView, Source};
 use crate::shared::signature;
 
 pub(super) use super::config::{github_url, GitHubConfig, DEFAULT_API_URL, DEFAULT_WEB_URL, SECRETS};
@@ -86,8 +86,31 @@ impl GitHub {
     }
 
     pub(super) async fn require(&self) -> Result<Arc<GitHubConfig>> {
-        let config = self.config().await?;
-        config.ok_or_else(|| Error::Conflict("GitHub is not configured on this carrier".into()))
+        match self.config().await? {
+            Some(config) => Ok(config),
+            None => Err(self.main.overrides.missing("GitHub").await),
+        }
+    }
+
+    /// Whether an administrator turned it off.
+    pub async fn is_off(&self) -> Result<bool> {
+        self.main.overrides.is_off().await
+    }
+
+    /// Turn it on or off, with every App; the settings stay.
+    pub async fn turn(&self, on: bool, actor: Option<&str>) -> Result<()> {
+        self.main.overrides.turn(on, actor).await?;
+        self.main.invalidate().await;
+        for name in self.app_names().await? {
+            self.app(&name).invalidate().await;
+        }
+        Ok(())
+    }
+
+    /// Where the settings of the main App come from, also while it is off.
+    pub async fn source(&self) -> Result<Option<Source>> {
+        let deployed = self.main.deployment.configured().then_some(Source::Env);
+        Ok(self.main.overrides.load().await?.map(|_| Source::Ui).or(deployed))
     }
 
     fn tokens(&self, config: &GitHubConfig) -> Result<Arc<AppTokens>> {

@@ -16,6 +16,7 @@ use super::scoped::{ScopeRequest, Scoped, MAX_RACES};
 pub struct Checked<T> {
     item: T,
     read: Versioned<T>,
+    by: Caller,
 }
 
 impl<T> Checked<T> {
@@ -52,14 +53,18 @@ impl<T: Owned> Scoped<T> {
         scope: &ScopeRequest,
     ) -> Result<Checked<T>> {
         let item = self.checked(caller, item, &read.item, scope).await?;
-        Ok(Checked { item, read })
+        Ok(Checked { item, read, by: caller.clone() })
     }
 
     /// Store a change nobody else has yet. `None` when the definition was
     /// changed since it was read: begin again with [`Self::read`].
     pub async fn store_change(&self, change: Checked<T>) -> Result<Option<T>> {
-        let Checked { item, read } = change;
-        Ok(self.stored.replace_version(&item, &read.version).await?.then_some(item))
+        let Checked { item, read, by } = change;
+        if !self.stored.replace_version(&item, &read.version).await? {
+            return Ok(None);
+        }
+        self.changed(&by, &item).await;
+        Ok(Some(item))
     }
 
     /// Store a change its repository has already.
@@ -70,7 +75,7 @@ impl<T: Owned> Scoped<T> {
     /// names the fields, with everything else stored. So is a definition that
     /// follows a newer commit by now, which is left as it is.
     pub async fn store_written_back(&self, change: Checked<T>) -> Result<T> {
-        let Checked { item, read } = change;
+        let Checked { item, read, .. } = change;
         let id = item.id().to_owned();
         self.settle(item, read).await.map_err(|error| match error {
             Error::Conflict(_) => error,
@@ -128,8 +133,8 @@ impl<T: Owned> Scoped<T> {
 
     /// Delete what [`Self::check_delete`] returned and its repository does not
     /// have any more. Nothing is refused.
-    pub async fn delete_written_back(&self, item: &T) -> Result<()> {
-        self.remove(item.id()).await
+    pub async fn delete_written_back(&self, caller: &Caller, item: &T) -> Result<()> {
+        self.remove(caller, item.id()).await
     }
 }
 

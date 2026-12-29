@@ -346,6 +346,21 @@ impl RunStore for MongoRunStore {
         Ok(deleted)
     }
 
+    async fn delete_ended(&self, id: &str) -> Result<Vec<String>> {
+        // Also true of a run without the field.
+        let free = doc! {"$not": {"$gt": date_from(Utc::now())}};
+        let ended = doc! {"_id": id, "status": {"$nin": names(RunStatus::INCOMPLETE)?}, "lease_expires_at": free};
+        if self.runs.delete_one(ended).await.map_err(fault(&what(id)))?.deleted_count == 0 {
+            return Ok(Vec::new());
+        }
+        let jobs = doc! {"kind": "job", "parent_run_id": id};
+        let children = self.runs.find(jobs.clone()).projection(doc! {"_id": 1}).await.map_err(fault(&what(id)))?;
+        let children: Vec<Row> = children.try_collect().await.map_err(fault(&what(id)))?;
+        self.runs.delete_many(jobs).await.map_err(fault(&what(id)))?;
+        let children = children.iter().filter_map(|row| row.0.get_str("_id").ok()).map(str::to_owned);
+        Ok(std::iter::once(id.to_owned()).chain(children).collect())
+    }
+
     async fn unset_state(&self, id: &str, keys: &[String]) -> Result<()> {
         if self.write(id, doc! {"_id": id}, Changes::unset_state(keys).into_update()).await? {
             return Ok(());
