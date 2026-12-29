@@ -38,6 +38,7 @@ when the model asks for it anyway.
 |---|---|
 | `workflows`, `runs`, `agents`, `scripts`, … | Carrier's own, by what they are about |
 | `datasource_operations` | Every data source operation the user may use |
+| `gbrain` | Reading the [shared memory](gbrain.md#the-chat) |
 | `mcp:<server>` | The tools of one MCP server |
 | `cli:<program>` | A program an agent that answers may have |
 

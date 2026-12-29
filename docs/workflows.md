@@ -481,6 +481,23 @@ mode: `bypass` ends the step with `needs_human`; `ask` and `plan` raise a
 `failure` situation, so the run waits on the meta-agent decision and, per the
 mode, its approval.
 
+When several validators look at the same work, a `fail` waits until the others
+have answered. Then the coder gets the feedback of all of them at once, and that
+counts as one round. A validator that is out of quota is awaited as well: the step
+waits like it does for a coder, and goes on when the quota is back. Nobody waits
+for a validator that waits for an answer or failed for good; it looks at the
+reworked code like the others.
+Without a coder to hand back to, `needs_human_question` holds what all of them
+found, and `jobs` their verdicts, so that a route can send both on:
+
+```yaml
+routes:
+  - when: >-
+      any((j.get('output') or {}).get('verdict') == 'fail'
+      for j in work['jobs'].values() if j['category'] == 'validation')
+    next: repair
+```
+
 ### Usage limits and credits: `fail_on_quota`
 
 Agents on subscription runtimes (Codex on a ChatGPT plan, Claude Code on a

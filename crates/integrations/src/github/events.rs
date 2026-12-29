@@ -337,6 +337,11 @@ fn checks(mut base: GitHubEvent, check: &Value, kind: EventKind) -> Vec<GitHubEv
         })
         .collect();
     if for_pull_requests.is_empty() {
+        // GitHub reports Dependabot's own update job as a check of the default branch. When it
+        // fails, the branch is not broken: no commit to the repository repairs it.
+        if base.check_app == "github-actions" && base.check_name == "Dependabot" {
+            return Vec::new();
+        }
         vec![base]
     } else {
         for_pull_requests

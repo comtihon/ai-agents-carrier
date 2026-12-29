@@ -158,6 +158,7 @@ pub(crate) fn reset_for_retry(record: &mut DynamicRecord) -> Vec<String> {
     record.situations.retain(|s| !s.kind.blocks());
     record.limited.clear();
     record.review_rounds.clear();
+    record.rejections.clear();
     record.job_head_sha.clear();
     record.validator_last_sha.clear();
     (record.needs_human, record.needs_human_question) = (false, None);

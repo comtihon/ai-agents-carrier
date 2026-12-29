@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use carrier_core::ports::{McpTools, ToolSpec};
 use carrier_core::{json, Value};
+use carrier_integrations::gbrain::reads_memory;
 
 use super::tools::{ASK_USER, SOURCE_TOOLS};
 use crate::plugins::management::group_of;
 
 /// The operations of data sources.
 const SOURCES: &str = "datasource_operations";
+/// Reading the shared memory.
+const MEMORY: &str = "gbrain";
 /// Before the name of a program an agent is given.
 const PROGRAM: &str = "cli:";
 /// Before the name of an MCP server.
@@ -28,6 +31,9 @@ fn group(tool: &str, mcp: &dyn McpTools) -> Option<String> {
     }
     if tool.starts_with(SOURCE_TOOLS) {
         return Some(SOURCES.to_owned());
+    }
+    if reads_memory(tool) {
+        return Some(MEMORY.to_owned());
     }
     mcp.server_of(tool).map(|server| format!("{SERVER}{server}"))
 }

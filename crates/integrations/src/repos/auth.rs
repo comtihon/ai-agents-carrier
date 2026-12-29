@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::git::Credentials;
 use super::model::{AuthKind, DefinitionRepo, RepoAuth, RepoMode, RepoSecret, SourceOfTruth};
 use super::target::{check_ref, is_commit, Scheme, Target};
+use crate::github::GitHub;
 use crate::shared::secrets::{SecretCodec, SecretInput, Vault};
 use crate::shared::signature;
 
@@ -183,6 +184,7 @@ impl RepoInput {
         let ssh = target.scheme == Scheme::Ssh;
         match self.auth.kind {
             AuthKind::Token if target.scheme != Scheme::Https => invalid("token authentication needs an https:// URL"),
+            AuthKind::GithubApp if target.scheme != Scheme::Https => invalid("the GitHub App needs an https:// URL"),
             AuthKind::Ssh if !ssh => invalid("SSH authentication needs an ssh:// or git@host:path URL"),
             AuthKind::Ssh if filled(self.auth.known_hosts.as_ref()).is_none() => {
                 invalid("SSH needs known_hosts: the server's host key line(s), e.g. from `ssh-keyscan <host>`")
@@ -222,6 +224,8 @@ pub(super) struct Secrets {
     pub config: Arc<dyn SecretSource>,
     /// `WEBHOOK_SECRET`.
     pub webhook_key: Option<String>,
+    /// Makes the tokens of [`AuthKind::GithubApp`].
+    pub github: Option<Arc<GitHub>>,
 }
 
 fn label(field: &str) -> String {
@@ -229,9 +233,18 @@ fn label(field: &str) -> String {
 }
 
 impl Secrets {
-    pub fn new(vault: Vault, config: Arc<dyn SecretSource>, webhook_key: Option<String>) -> Self {
+    pub fn new(
+        vault: Vault,
+        config: Arc<dyn SecretSource>,
+        webhook_key: Option<String>,
+        github: Option<Arc<GitHub>>,
+    ) -> Self {
         let webhook_key = webhook_key.filter(|key| !key.is_empty());
-        Self { codec: SecretCodec::new("definition-repo", vault), config, webhook_key }
+        Self { codec: SecretCodec::new("definition-repo", vault), config, webhook_key, github }
+    }
+
+    fn github(&self) -> Result<&GitHub> {
+        self.github.as_deref().ok_or_else(|| Error::Conflict("this carrier has no GitHub integration".into()))
     }
 
     async fn config_value(&self, name: &str) -> Result<Option<String>> {
@@ -296,6 +309,9 @@ impl Secrets {
                 let key = self.secret(id, "private_key", given.private_key.as_ref(), target, stored).await?;
                 auth.private_key = Some(key);
             }
+            // Settings can be changed while the App is off.
+            AuthKind::GithubApp if current.is_some_and(|(_, old)| old.url == target.url) => {}
+            AuthKind::GithubApp => drop(self.github()?.repository_at(&target.url).await?),
         }
         Ok(auth)
     }
@@ -339,6 +355,12 @@ impl Secrets {
                 private_key: self.reveal(repo, "private_key", auth.private_key.as_ref()).await?,
                 known_hosts: auth.known_hosts.clone().unwrap_or_default(),
             },
+            AuthKind::GithubApp => {
+                let write = repo.mode != RepoMode::ReadOnly;
+                let token = self.github()?.git_token(&repo.url, write).await?;
+                masker().add(&token);
+                Credentials::Token { username: None, token }
+            }
         })
     }
 

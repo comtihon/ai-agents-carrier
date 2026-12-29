@@ -137,6 +137,11 @@ impl Tool {
     }
 }
 
+/// Whether `name` is one of the tools that read the shared memory.
+pub fn reads_memory(name: &str) -> bool {
+    Tool::ALL.into_iter().any(|tool| tool.name() == name && !tool.writes())
+}
+
 /// Arguments of the read tools; each uses some.
 #[derive(Default, Deserialize)]
 #[serde(default)]

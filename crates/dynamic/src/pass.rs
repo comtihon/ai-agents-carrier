@@ -81,6 +81,7 @@ impl Pass<'_, '_> {
         for event in events {
             self.dag.ingest(event);
         }
+        self.dag.settle_reviews();
         self.over_budget(Asking::Used).await?;
         let mut parked = match resolution {
             Some(resolution) if !self.dag.failed() && !self.dag.record.budget_exceeded => {
@@ -104,6 +105,8 @@ impl Pass<'_, '_> {
             if parked.is_some() || self.dag.failed() || self.dag.has_open_decision() {
                 break;
             }
+            // The meta-agent may have dropped the validator others waited for.
+            self.dag.settle_reviews();
             if !self.dag.record.situations.is_empty() && self.dag.meta_rests() {
                 // What the meta-agent is not needed for goes on.
                 self.launch_ready().await?;

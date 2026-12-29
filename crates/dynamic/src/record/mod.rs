@@ -79,6 +79,17 @@ impl DynamicStatus {
     }
 }
 
+/// A validator's `fail`, not sent back yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rejection {
+    pub validator: String,
+    pub attempt: u32,
+    pub feedback: String,
+    /// The jobs it wants to redo their part.
+    pub handback: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DynamicRecord {
@@ -109,6 +120,9 @@ pub struct DynamicRecord {
     pub needs_human_question: Option<String>,
     /// Execution job → the commit it last pushed.
     pub job_head_sha: BTreeMap<String, String>,
+    /// Validators that turned the work down while others still look at it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<Rejection>,
     /// Validator → the commit it last turned down.
     pub validator_last_sha: BTreeMap<String, String>,
     /// Why no change of the jobs can solve the problem.

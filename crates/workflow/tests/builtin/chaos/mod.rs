@@ -7,7 +7,7 @@
 //! run. With MongoDB, timing differs from run to run: repeat a seed.
 
 mod driver;
-mod faults;
+pub mod faults;
 mod plan;
 mod worker;
 

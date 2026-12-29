@@ -211,6 +211,11 @@ impl Brains {
         Arc::clone(&self.global)
     }
 
+    /// Whether [`Self::resolve`] finds one that is configured and on.
+    pub async fn serves(&self, team: Option<&str>) -> bool {
+        self.resolve(team).await.usable().await.is_some()
+    }
+
     /// The brain a step of a workflow of `team` reaches. It can never be
     /// another team's.
     pub async fn for_step(&self, team: Option<&str>, brain: &BrainRef) -> Result<Arc<Brain>> {

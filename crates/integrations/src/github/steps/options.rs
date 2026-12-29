@@ -14,8 +14,8 @@ use crate::shared::json::string_list;
 impl Operation {
     /// Whether it writes, or looks at what another step will write.
     fn takes_app(self) -> bool {
-        // Reviews and approvals are always the main App's: it, and the merge
-        // workflow, must know them again.
+        // The label and comment of `approve` are always the main App's: the
+        // merge workflow must know them again.
         !matches!(
             self,
             Self::GetIssue
@@ -25,8 +25,6 @@ impl Operation {
                 | Self::RetryChecks
                 | Self::FixBase
                 | Self::Approve
-                | Self::SubmitReview
-                | Self::DismissReviews
         )
     }
 

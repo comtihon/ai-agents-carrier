@@ -51,6 +51,83 @@ async fn every_validator_looks_at_reworked_code() {
     assert_eq!(["a", "one", "two"].map(|job| world.workers.ran(job)), [2, 2, 2]);
 }
 
+/// The coder gets what all of them found at once, and nothing that waits for
+/// their answers starts before.
+#[tokio::test]
+async fn validators_answer_together() {
+    let fails = |feedback: &str| finished(json!({"verdict": "fail", "feedback": feedback}));
+    let passes = || finished(json!({"verdict": "pass"}));
+    for (slow, found) in [(fails("no tests"), vec!["off by one", "no tests"]), (passes(), vec!["off by one"])] {
+        // One at a time, too: the second has not even started when the first answers.
+        for parallel in [4, 1] {
+            let world = World::new().await;
+            let plan =
+                json!([code("a", &[]), check("bugs", &["a"]), check("qa", &["a"]), code("end", &["bugs", "qa"])]);
+            world.workers.will("bugs", fails("off by one"));
+            world.workers.will("qa", slow.clone());
+            world.workers.hold("qa");
+            let limits = json!({"max_parallel": parallel, "max_review_rounds": 1});
+            let id = world.start(json!({"plan": plan, "automation": "bypass", "limits": limits})).await;
+            world.started("qa", 1).await;
+            eventually("bugs has answered", || async {
+                let run = world.get(&id).await;
+                run.dynamic.contains_key(STEP) && record(&run).rejections.len() == 1
+            })
+            .await;
+            assert_eq!(["a", "end"].map(|job| world.workers.ran(job)), [1, 0]);
+            world.workers.release("qa");
+            let run = world.settled(&id).await;
+            completed(&run);
+            assert_eq!(["a", "bugs", "qa", "end"].map(|job| world.workers.ran(job)), [2, 2, 2, 1]);
+            let notes = world.workers.input("a", 2)["notes"].to_string();
+            assert!(found.iter().all(|what| notes.contains(what)), "{notes}");
+            // One round, however many turned it down.
+            let record = record(&run);
+            assert_eq!((record.review_rounds["a"], record.needs_human, record.rejections.len()), (1, false, 0));
+        }
+    }
+}
+
+/// Nobody in the step can repair it: the workflow gets all answers.
+#[tokio::test]
+async fn validators_without_a_coder_are_all_heard() {
+    for first in ["bugs", "qa"] {
+        let world = World::new().await;
+        let second = if first == "bugs" { "qa" } else { "bugs" };
+        for job in ["bugs", "qa"] {
+            world.workers.will(job, finished(json!({"verdict": "fail", "feedback": format!("{job} found this")})));
+        }
+        world.workers.hold(second);
+        let plan = json!([check("bugs", &[]), check("qa", &[])]);
+        let id = world.start(json!({"plan": plan, "automation": "bypass"})).await;
+        eventually("the first has answered", || async {
+            let run = world.get(&id).await;
+            run.dynamic.contains_key(STEP) && record(&run).rejections.len() == 1
+        })
+        .await;
+        world.workers.release(second);
+        let run = world.settled(&id).await;
+        let (result, question) = (result(&run), record(&run).needs_human_question.unwrap());
+        for job in ["bugs", "qa"] {
+            assert_eq!(result["jobs"][job]["output"]["verdict"], "fail", "{result}");
+            assert!(question.contains(&format!("{job} found this")), "{question}");
+        }
+    }
+}
+
+/// A validator that crashes for good is no reason to keep the answer of another.
+#[tokio::test]
+async fn a_validator_that_never_answers_holds_up_nobody() {
+    let world = World::new().await;
+    world.workers.will("bugs", finished(json!({"verdict": "fail", "feedback": "off by one"})));
+    world.workers.will("qa", failed("agent crashed"));
+    world.model.will(finish());
+    let plan = json!([code("a", &[]), check("bugs", &["a"]), check("qa", &["a"])]);
+    let run = world.run(json!({"plan": plan, "limits": {"max_retries": 0}})).await;
+    completed(&run);
+    assert_eq!(["a", "bugs", "qa"].map(|job| world.workers.ran(job)), [2, 2, 2]);
+}
+
 #[tokio::test]
 async fn a_crashed_validator_is_only_retried() {
     let world = World::new().await;

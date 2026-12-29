@@ -48,6 +48,18 @@ fn a_check_becomes_one_event_per_pull_request_or_one_for_the_branch() {
 }
 
 #[test]
+fn a_failed_update_job_of_dependabot_does_not_say_the_branch_is_broken() {
+    let job = |app: &str| {
+        let mut check = check_run(&[]);
+        check["name"] = json!("Dependabot");
+        check["app"] = json!({"slug": app});
+        events(EventKind::CheckRun, &with(json!({"action": "completed", "check_run": check})), "")
+    };
+    assert!(job("github-actions").is_empty());
+    assert_eq!(job("google-cloud-build").len(), 1);
+}
+
+#[test]
 fn pushes_pull_requests_and_alerts() {
     let push = one(EventKind::Push, &with(json!({"ref": "refs/heads/staging", "after": "f00"})));
     assert_eq!((push.branch.as_str(), push.sha.as_str()), ("staging", "f00"));
