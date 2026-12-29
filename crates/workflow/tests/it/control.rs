@@ -286,6 +286,17 @@ async fn runs_of_a_workflow_one_cannot_see_do_not_exist() {
 }
 
 #[tokio::test]
+async fn a_run_keeps_who_started_it() {
+    let world = World::new();
+    world.save(json!({"id": "wf", "steps": gated()})).await;
+    let start = || StartRun { workflow_id: "wf".into(), started_by: Some("somebody".into()), ..StartRun::default() };
+    let by_ada = world.runs.start_as(&user("ada", &[Permission::Write]), start()).await.unwrap();
+    assert_eq!(world.get(&by_ada.id).await.started_by.as_deref(), Some("ada"));
+    let by_carrier = world.runs.start_as(&Caller::System, start()).await.unwrap();
+    assert_eq!(world.get(&by_carrier.id).await.started_by, None);
+}
+
+#[tokio::test]
 async fn a_disabled_workflow_starts_nothing_but_paused_runs_can_be_closed() {
     let world = World::new();
     let steps = json!([{"id": "ok", "type": "human_approval"}, {"id": "x", "type": "work", "fail": "boom"}]);
