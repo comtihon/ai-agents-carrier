@@ -49,6 +49,17 @@ DELETE /api/v1/events/{id}                    delete event definition
 ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
 ALL    /mcp/management                        MCP tools that manage carrier itself (see mcp-integrations.md)
 
+# Statistics (see statistics.md); period=24h|7d|30d, include_system=true|false
+GET    /api/v1/statistics/agents              tokens, steps and workflows of every agent, agents at work now
+GET    /api/v1/statistics/runs                runs by outcome, per hour or day, and tokens per workflow; top
+GET    /api/v1/statistics/datasources         bytes read and written, risk and source system of every data source
+GET    /api/v1/statistics/events              the most used events with their workflows and agents; top
+GET    /api/v1/statistics/runtimes            runs, workflows, agents and tokens of every runtime
+GET    /api/v1/statistics/runtimes/{key}/usage   the workflows and agents that used one runtime
+GET    /api/v1/statistics/teams/{id}          a team's totals (members, super admins); per person for its admins
+GET    /api/v1/statistics/scripts             who uses every script, its creator and its last use
+GET    /api/v1/statistics/scripts/{id}        the same for one script
+
 # Chat (see "Chat" below)
 POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
 POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
