@@ -1,6 +1,8 @@
 use carrier_core::Error;
 
 use super::*;
+use crate::github::fixture::Hub;
+use crate::github::{GitHubDeployment, GitHubSettingsRequest};
 use crate::shared::signature::sign;
 
 fn input(body: Value) -> RepoInput {
@@ -75,6 +77,44 @@ async fn references_and_config_values_go_only_to_their_hosts() {
     // Nor by moving the repository afterwards.
     let moved = world.service.change(&admin(), "x", body(evil, Value::Null)).await.unwrap_err();
     assert!(moved.to_string().contains("may only be sent to github.com"), "{moved}");
+}
+
+#[tokio::test]
+async fn the_github_app_needs_no_secret_and_gets_a_token_for_one_repository() {
+    let hub = Hub::blank(GitHubDeployment { web_url: "https://github.com".into(), ..Default::default() }).await;
+    hub.github.save(&GitHubSettingsRequest { web_url: None, ..hub.app() }, None).await.unwrap();
+    hub.connect(42, "o", &["o/r"]).await;
+    let world = World::build(vault(&["github.com"]), None, Some(Arc::clone(&hub.github))).await;
+    let body = |url: &str, more: Value| {
+        let mut body = json!({"id": "x", "url": url, "enabled": false, "auth": {"kind": "github_app"}});
+        body.as_object_mut().unwrap().extend(crate::testing::object(more));
+        input(body)
+    };
+    let url = "https://github.com/o/r.git";
+    for (url, expected) in [("https://gitlab.com/o/r.git", "only works for"), ("git@github.com:o/r.git", "https://")] {
+        let error = world.service.add(&admin(), body(url, json!({}))).await.unwrap_err();
+        assert!(matches!(&error, Error::Invalid(why) if why.contains(expected)), "{expected}: {error}");
+    }
+    let mint = "POST /app/installations/42/access_tokens";
+    for (truth, level) in [("git", "read"), ("carrier", "write")] {
+        let settings = body(url, json!({"source_of_truth": truth}));
+        if level == "read" {
+            world.service.add(&admin(), settings).await.unwrap();
+        } else {
+            world.service.change(&admin(), "x", settings).await.unwrap();
+        }
+        let repo = world.repos.get("x").await.unwrap().unwrap();
+        assert_eq!((&repo.auth.token, &repo.auth.private_key), (&None, &None));
+        let credentials = world.service.secrets.credentials(&repo).await.unwrap();
+        let super::super::git::Credentials::Token { token, username } = credentials else { panic!("no token") };
+        assert_eq!((token.as_str(), username), ("ghs_inst42", None));
+        let asked = hub.api.bodies(mint).await.pop().unwrap();
+        assert_eq!(asked, json!({"repositories": ["r"], "permissions": {"contents": level}}));
+    }
+    // Moving it elsewhere is checked anew, and without GitHub it is refused.
+    world.service.change(&admin(), "x", body("https://evil.example/o/r.git", json!({}))).await.unwrap_err();
+    let without = World::new().await.service.add(&admin(), body(url, json!({}))).await.unwrap_err();
+    assert!(without.to_string().contains("no GitHub integration"), "{without}");
 }
 
 #[tokio::test]

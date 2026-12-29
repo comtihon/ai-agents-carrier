@@ -1,13 +1,19 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
 use carrier_auth::grants::{BrainGrant, DatasourceGrant, Envelope, GrantedBrain, SignedGrant};
 use carrier_core::{json, Value};
+use carrier_server::app::{Foundation, Plugin};
+use carrier_server::plugins::chat::ChatPlugin;
+use carrier_server::plugins::integrations::IntegrationsPlugin;
+use carrier_server::plugins::Links;
 use wiremock::matchers::any;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request as Asked, ResponseTemplate};
 
 use super::{api, deliver, hex_hmac};
+use crate::chat::{calls, events, text, Outside, Script};
 use crate::support::{Api, Reply};
 
 const KEY: &str = "sk-unit-test-brain-grant-signing-key";
@@ -61,6 +67,61 @@ async fn the_memory_opens_for_a_brain_grant_and_nothing_else() {
     assert_eq!(hidden, json!({ "detail": "Not Found" }));
     let keyless = api(&vars[..2]).await;
     ask(&keyless, Some(&grant(GrantedBrain::Read)), "tools/list").await.expect(401);
+}
+
+/// gbrain, as far as a search needs it.
+fn answer(request: &Asked) -> ResponseTemplate {
+    let asked: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let result = match asked["method"].as_str() {
+        Some("initialize") => json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {
+            "name": "gbrain", "version": "1" } }),
+        Some("tools/call") => json!({ "content": [{ "type": "text", "text": "page: services/uploader" }] }),
+        _ => return ResponseTemplate::new(202),
+    };
+    ResponseTemplate::new(200).set_body_json(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": result }))
+}
+
+#[tokio::test]
+async fn the_chat_reads_the_memory_and_cannot_write() {
+    let gbrain = MockServer::start().await;
+    Mock::given(any()).respond_with(answer).mount(&gbrain).await;
+    let chat = |script: &Script, vars: Vec<(&'static str, String)>| {
+        let links = Arc::new(Links::default());
+        let plugins: Vec<Box<dyn Plugin>> = vec![
+            // Its model is used, not one of the integrations.
+            Box::new(Outside(script.clone())),
+            Box::new(IntegrationsPlugin::new(Arc::clone(&links))),
+            Box::new(ChatPlugin::new(Arc::default(), links)),
+        ];
+        async move {
+            let vars: Vec<_> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            Api::from(Foundation::memory(&vars).unwrap(), plugins).await
+        }
+    };
+    let script = Script::default();
+    let api = chat(&script, vec![("GBRAIN_URL", gbrain.uri()), ("GBRAIN_API_KEY", "k".into())]).await;
+    let search = calls("", &[("brain_search", json!({ "query": "uploads" })), ("brain_put_page", json!({}))]);
+    script.next(vec![search, text("Done")]);
+    events(api.post("/api/v1/chat", json!({ "message": "who handles uploads?", "thread_id": "t" })).await);
+    let results = script.results();
+    assert!(results[0].contains("services/uploader"), "{results:?}");
+    let offered: Vec<_> = script.last().tools.into_iter().map(|tool| tool.name).collect();
+    let memory: Vec<_> = offered.iter().filter(|name| name.starts_with("brain_")).collect();
+    assert_eq!(memory, ["brain_search", "brain_query", "brain_get_page", "brain_recall", "brain_list_pages"]);
+    let asked = gbrain.received_requests().await.unwrap();
+    let asked: Vec<Value> = asked.iter().filter_map(|request| serde_json::from_slice(&request.body).ok()).collect();
+    let called: Vec<_> = asked.iter().filter(|call| call["method"] == "tools/call").collect();
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(called[0]["params"], json!({ "name": "search", "arguments": { "query": "uploads", "limit": 10 } }));
+    let groups = api.get("/api/v1/chat/tools").await.expect(200);
+    let group = groups["groups"].as_array().unwrap().iter().find(|group| group["id"] == "gbrain").unwrap();
+    assert_eq!(group["tools"].as_array().unwrap().len(), 5);
+
+    let script = Script::default();
+    let without = chat(&script, Vec::new()).await;
+    script.next(vec![text("Hi")]);
+    events(without.post("/api/v1/chat", json!({ "message": "hi", "thread_id": "t" })).await);
+    assert!(!script.last().tools.iter().any(|tool| tool.name.starts_with("brain_")));
 }
 
 #[tokio::test]

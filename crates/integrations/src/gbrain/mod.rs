@@ -15,7 +15,7 @@ mod turns;
 
 pub use brain::{Brain, BrainSettingsRequest, BrainView};
 pub use brains::{BrainDeps, BrainInfo, BrainRef, Brains, BrainsConfig};
-pub use bridge::BrainSession;
+pub use bridge::{reads_memory, BrainSession};
 pub use client::{BrainCall, BrainClient, BrainError};
 pub use events::{BrainEvents, PollEventsJob, WakeAccepted, WakeHeaders};
 pub use jobs::{ServerJob, ServerJobRequest, ServerJobs, ServerJobsDeps, ServerJobsView};

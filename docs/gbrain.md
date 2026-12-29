@@ -79,6 +79,13 @@ A read grant does not even list the write tools.
   `carrier run=<run> workflow=<workflow> agent=<agent>`. Every write is
   logged.
 
+## The chat
+
+The [chat](chat.md) of the web UI has the five read tools of the table above once gbrain is
+configured, for everybody with the `read` permission. It uses the brain of the team of whoever
+chats if that team has one, else the global brain, and it never writes. A super admin can leave the
+group `gbrain` out of the tools of a team or a user.
+
 ## Team brains
 
 A team can have a gbrain of its own — typically a separate gbrain *source*

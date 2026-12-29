@@ -25,6 +25,7 @@ pub(crate) mod fixture;
 mod followups;
 mod forks;
 mod gate;
+mod git_access;
 pub mod installations;
 pub mod manifest;
 mod merge;

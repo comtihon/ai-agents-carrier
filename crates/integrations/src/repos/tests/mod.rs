@@ -32,6 +32,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use tempfile::TempDir;
 
 use super::*;
+use crate::github::GitHub;
 use crate::shared::claims::Claims;
 use crate::shared::secrets::Vault;
 use crate::testing::{vault, MemoryRepo, Secrets};
@@ -169,6 +170,10 @@ impl World {
     }
 
     async fn with(vault: Vault, webhook_secret: Option<&str>) -> Self {
+        Self::build(vault, webhook_secret, None).await
+    }
+
+    async fn build(vault: Vault, webhook_secret: Option<&str>, github: Option<Arc<GitHub>>) -> Self {
         let (agents, workflows) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<_>>::default());
         let (pools, runners) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<_>>::default());
         let (repos, scripts) = (Arc::<MemoryRepo<_>>::default(), Arc::<MemoryRepo<ScriptDefinition>>::default());
@@ -214,6 +219,7 @@ impl World {
             claims: Claims::new(Arc::new(store.key_values()), "definition_repos"),
             vault,
             config_secrets: Arc::new(Secrets([("GIT_TOKEN".to_owned(), "from-config".to_owned())].into())),
+            github,
         };
         let service = Arc::new(DefinitionRepos::new(config, deps));
         Self { agents, scripts, workflows, pools, runners, repos, records, changes, followed, service }

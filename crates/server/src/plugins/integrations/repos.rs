@@ -53,6 +53,7 @@ impl Repos {
             claims: Claims::new(store.key_values(), "definition_repos"),
             vault: secrets::vault(base, base.settings.definition_repos.secret_kms_key.as_deref()),
             config_secrets: secrets::forwardable(base),
+            github: links.support.get().and_then(|support| support.github.clone()),
         };
         let repos = Arc::new(DefinitionRepos::new(deployment::repos(&base.settings), deps));
         base.catalog.observe(Arc::new(RepoObserver::new(&repos)));
