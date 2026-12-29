@@ -13,6 +13,7 @@ use carrier_auth::access::Catalog;
 use carrier_auth::directory::Directory;
 use carrier_auth::identity::SenderCheck;
 use carrier_auth::service_identity::ServiceIdentities;
+use carrier_auth::settings::{AdminSettings, SectionEntry};
 use carrier_config::{Secrets, Settings};
 use carrier_core::model::{AgentAddon, AgentDefinition, Caller, Visibility, WorkflowDefinition};
 use carrier_core::ports::{
@@ -56,6 +57,8 @@ pub struct Base {
     pub directory: Arc<Directory>,
     pub catalog: Arc<Catalog>,
     pub access: Arc<dyn AccessPolicy>,
+    /// What super admins set at run time; see [`Extensions::sections`].
+    pub admin_settings: AdminSettings,
     /// Starts and resumes runs. Usable once the process is built.
     pub runs: Arc<DeferredRuns>,
     /// Enforces the sender binding of every grant.
@@ -165,6 +168,8 @@ pub struct Extensions {
     pub probes: BTreeMap<&'static str, Arc<dyn Probe>>,
     /// Served beside the built-in ones; a path taken twice fails the build.
     pub routes: Routes,
+    /// Areas of settings super admins may change at run time.
+    pub sections: Vec<SectionEntry>,
     pub background: Vec<Arc<dyn Background>>,
     pub closing: Vec<Arc<dyn Closing>>,
 }
@@ -179,6 +184,7 @@ impl Extensions {
         self.jobs.extend(other.jobs);
         self.integrations.extend(other.integrations);
         self.probes.extend(other.probes);
+        self.sections.extend(other.sections);
         self.background.extend(other.background);
         self.closing.extend(other.closing);
         Self {

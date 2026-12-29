@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::golden::compare_script;
+use crate::golden::{compare_script, NEW};
 use crate::support::{Api, Reply};
 
 const KEY: &str = "sk-unit-test-callback-signing-key-0123456789";
@@ -35,6 +35,9 @@ const DIFFERENT: &[(&str, &str, &str)] = &[
     ("lookup", "/request_ip", "the test has no socket, and so no address of the client"),
     ("approve", "/agents/0/can_share", "shown like any other agent"),
     ("runner agent", "/can_share", "shown like any other agent"),
+    ("pool agent", "/system", NEW),
+    ("limited agent", "/system", NEW),
+    ("addon with access", "/system", NEW),
 ];
 
 #[tokio::test]

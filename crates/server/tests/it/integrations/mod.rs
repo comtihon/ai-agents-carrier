@@ -98,6 +98,9 @@ impl Messaging for Chat {
     async fn open_dm(&self, user_id: &str) -> Result<String> {
         Ok(format!("D-{user_id}"))
     }
+    async fn email_of(&self, user_id: &str) -> Result<Option<String>> {
+        Ok((user_id == "U1").then(|| "Ada@example.com".to_owned()))
+    }
     async fn history(&self, _: &str, _: Option<&str>, _: Option<&str>, _: u32) -> Result<Vec<Value>> {
         Ok(Vec::new())
     }

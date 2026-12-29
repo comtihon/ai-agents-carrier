@@ -247,14 +247,8 @@ async fn delete(
 
 // ── as the app ──────────────────────────────────────────────────────────
 
-/// The model an agent uses unless told otherwise.
-fn own_model(agent: &AgentDefinition) -> Option<&str> {
-    agent.agent_input.get("acp_config_options")?.get("model")?.as_str()
-}
-
 async fn agent_of(api: &AppsApi, agent: &AgentDefinition) -> Result<Value> {
-    let mut row =
-        json!({ "id": agent.id, "name": agent.name, "model": own_model(agent), "models": [], "online": null });
+    let mut row = json!({ "id": agent.id, "name": agent.name, "model": agent.model(), "models": [], "online": null });
     let runner = match &agent.runner_id {
         Some(id) => api.runners.get(id).await?,
         None => None,

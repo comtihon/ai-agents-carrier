@@ -9,3 +9,5 @@ pub mod cli;
 pub mod http;
 pub mod plugins;
 mod routes;
+pub mod sections;
+pub mod stars;

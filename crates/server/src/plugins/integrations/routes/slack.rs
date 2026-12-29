@@ -3,11 +3,13 @@
 //! Slack gives up after three seconds, so the answer goes out first and the
 //! run goes on in the background.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::Method;
 use axum::Json as Body;
+use carrier_auth::approvals::can_approve;
 use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::model::{Caller, Run};
 use carrier_core::ports::{Messaging, RunResumer};
@@ -49,6 +51,16 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
     let response = click.response();
     let chat = delivery.parts.chat.clone();
     tokio::spawn(async move {
+        if let Err(error) = check_approver(&app, chat.as_deref(), &click).await {
+            tracing::warn!(target = click.target, %error, "a decision made in Slack was refused");
+            if let Some(chat) = chat.filter(|_| !click.channel.is_empty() && !click.message_ts.is_empty()) {
+                let text = json!({ "text": format!("<@{}> {error}", click.user_id) });
+                if let Err(error) = chat.post(&click.channel, Some(&click.message_ts), text).await {
+                    tracing::warn!(%error, "a refusal could not be noted in its Slack thread");
+                }
+            }
+            return;
+        }
         // First: the run may work for hours before it pauses again.
         if let Some(chat) = chat.filter(|_| !click.channel.is_empty() && !click.message_ts.is_empty()) {
             tell(&*chat, &click).await;
@@ -59,6 +71,49 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
         }
     });
     Ok(proof.admit(Body(response)))
+}
+
+/// Whether whoever clicked may decide this. While nobody is limited everybody
+/// in the channel may; afterwards it takes a user of carrier with the same
+/// email.
+async fn check_approver(app: &Services, chat: Option<&dyn Messaging>, click: &Click) -> Result<()> {
+    if !app.directory.limits_approvals().await? {
+        return Ok(());
+    }
+    let email = match chat {
+        Some(chat) => chat.email_of(&click.user_id).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Slack did not tell who made a decision; the app needs users:read.email");
+            None
+        }),
+        None => None,
+    };
+    let person = match email {
+        Some(email) => app.directory.by_email(&email).await?,
+        None => None,
+    };
+    let Some(subject) = person else {
+        return Err(Error::Forbidden("Carrier does not know you by your Slack email; answer in carrier".into()));
+    };
+    let person = Caller::User { subject, permissions: BTreeSet::new() };
+    let theirs = match click.action {
+        ClickAction::Approve | ClickAction::Reject => match app.run_store.get(&click.target).await? {
+            Some(run) => app.runs.may_decide(&person, &run).await?,
+            None => true,
+        },
+        ClickAction::CaseApprove | ClickAction::CaseReject | ClickAction::CaseVeto => {
+            match app.approvals.get(&click.target).await? {
+                Some(case) => {
+                    let workflow = app.stored_workflows.get(&case.workflow_id).await?;
+                    can_approve(&person, workflow.as_ref().map(|w| &w.ownership), &case.approvers)
+                }
+                None => true,
+            }
+        }
+    };
+    if theirs {
+        return Ok(());
+    }
+    Err(Error::Forbidden("You may not decide this approval".into()))
 }
 
 async fn tell(chat: &dyn Messaging, click: &Click) {
