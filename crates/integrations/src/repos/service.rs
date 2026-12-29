@@ -19,6 +19,7 @@ use super::model::{DefinitionRepo, RepoMode, RepoStatus, RunnerKey, SyncState};
 use super::parser::{self, Origin};
 use super::record::{split, ItemChange, ItemRecord};
 use super::target::Target;
+use crate::github::GitHub;
 use crate::shared::claims::Claims;
 use crate::shared::secrets::Vault;
 use crate::shared::signature::same_secret;
@@ -61,6 +62,8 @@ pub struct ReposDeps {
     pub vault: Vault,
     /// Backend config values that may leave carrier, for `from_config`.
     pub config_secrets: Arc<dyn SecretSource>,
+    /// For repositories carrier reaches as its GitHub App.
+    pub github: Option<Arc<GitHub>>,
 }
 
 /// The connected definition repositories.
@@ -86,7 +89,7 @@ pub(super) struct Lock {
 impl DefinitionRepos {
     /// Without any I/O.
     pub fn new(config: ReposConfig, deps: ReposDeps) -> Self {
-        let secrets = Secrets::new(deps.vault, deps.config_secrets, config.webhook_secret.clone());
+        let secrets = Secrets::new(deps.vault, deps.config_secrets, config.webhook_secret.clone(), deps.github);
         Self {
             config,
             repos: deps.repos,

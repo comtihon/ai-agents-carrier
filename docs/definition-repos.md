@@ -23,7 +23,7 @@ marketplace of ready-made ones.
 | `prune` | On by default: an item whose file disappears from the repository is deleted from carrier (a runner is revoked). Off: it is detached instead and stays as an ordinary item. |
 | `enabled` | Off: no syncing, items stay as they are. |
 | `poll_interval_s` | How often carrier fetches the repository (60 – 86400, default 300). A webhook makes it fetch at once. |
-| `auth` | `{"kind": "none"}`, `{"kind": "token", "username", "token": <secret>}` (HTTPS; `username` defaults to `x-access-token`, which GitHub accepts; GitLab wants `oauth2`) or `{"kind": "ssh", "private_key": <secret>, "known_hosts": "<line(s)>"}`. |
+| `auth` | `{"kind": "none"}`, `{"kind": "token", "username", "token": <secret>}` (HTTPS; `username` defaults to `x-access-token`, which GitHub accepts; GitLab wants `oauth2`), `{"kind": "ssh", "private_key": <secret>, "known_hosts": "<line(s)>"}` or `{"kind": "github_app"}`, see [GitHub App](#github-app). |
 
 A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted
 before it is stored, needs `INTEGRATION_SECRET_KMS_KEY`,
@@ -36,6 +36,18 @@ UI or with the REST API.
 
 SSH needs `known_hosts`: carrier checks the server's host key strictly and
 never trusts a key on first use.
+
+### GitHub App
+
+`{"kind": "github_app"}` reaches a repository on GitHub as the App of the
+[GitHub integration](github.md). Prefer it to a token or a deploy key: no secret is
+entered or stored for the repository. For each sync carrier uses an installation token that ends
+after at most an hour and reaches the files of this one repository only: `contents: read`, or
+`contents: write` when carrier also writes to it.
+
+The App needs the permission *Contents* (*Read and write* for a repository that carrier writes to),
+and its installation has to include the repository. The URL must be the `https://` one on the GitHub
+the App belongs to; the App's tokens are sent nowhere else.
 
 ## Files
 

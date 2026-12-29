@@ -3,10 +3,13 @@
 
 use std::sync::{Arc, LazyLock};
 
-use carrier_auth::grants::{DatasourceGrant, Envelope};
+use carrier_auth::grants::{BrainGrant, DatasourceGrant, Envelope, GrantedBrain};
+use carrier_core::model::Permission;
 use carrier_core::ports::{ToolCall, ToolSpec};
 use carrier_core::{json, Object, Result, Value};
 use carrier_datasources::service::ToolAnswer;
+use carrier_integrations::gbrain::{reads_memory, BrainSession};
+use carrier_integrations::mcp::McpService;
 use carrier_net::mask::masker;
 use carrier_steps::mcp_result_text;
 
@@ -20,6 +23,9 @@ pub const ASK_USER: &str = "ask_user";
 /// How the names of data source tools begin. The `datasources` server among
 /// the MCP servers would call every source there is, as carrier.
 pub(super) const SOURCE_TOOLS: &str = "ds_";
+
+/// Who the chat is for the services it calls.
+const AGENT: &str = "chat-agent";
 
 /// Characters of one result a model gets to see.
 const RESULT_CHARS: usize = 100_000;
@@ -85,8 +91,36 @@ impl Tools {
         let operations = |source: &carrier_datasources::model::DataSourceDefinition| {
             (source.id.clone(), source.operations.iter().map(|op| op.name.clone()).collect())
         };
-        let envelope = Envelope { agent_id: "chat-agent".into(), ..Envelope::default() };
+        let envelope = Envelope { agent_id: AGENT.into(), ..Envelope::default() };
         Ok(DatasourceGrant { envelope, grants: sources.iter().map(operations).collect() })
+    }
+
+    /// The shared memory, to read: that of the caller's team if it has one, else
+    /// the global one. `None` without gbrain.
+    async fn memory(&self) -> Option<BrainSession> {
+        if !self.ctx.caller.has(Permission::Read) {
+            return None;
+        }
+        let brains = self.ctx.links.support.get()?.brains.as_ref()?;
+        let team_id = self.ctx.caller.subject().and_then(|subject| subject.team.as_ref()).map(|(id, _)| id.clone());
+        if !brains.serves(team_id.as_deref()).await {
+            return None;
+        }
+        let envelope = Envelope { agent_id: AGENT.into(), ..Envelope::default() };
+        let access = GrantedBrain::Read;
+        let grant = BrainGrant { envelope, access, team_id: team_id.unwrap_or_default(), ..BrainGrant::default() };
+        Some(BrainSession::new(Arc::clone(brains), grant))
+    }
+
+    async fn memory_specs(&self) -> Result<Vec<ToolSpec>> {
+        let Some(memory) = self.memory().await else { return Ok(Vec::new()) };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let spec = |mut tool: Value| ToolSpec {
+            name: text(&tool["name"]),
+            description: text(&tool["description"]),
+            input_schema: tool["inputSchema"].take(),
+        };
+        Ok(memory.list_tools().await?.into_iter().map(spec).collect())
     }
 
     /// What there is now: servers and sources come and go while carrier runs.
@@ -98,6 +132,7 @@ impl Tools {
         }
         specs.push(ASK.clone());
         specs.extend(self.ctx.app.source_tools.list(Some(&self.grant().await?)).await?);
+        specs.extend(self.memory_specs().await?);
         let connected = self.ctx.app.mcp.list().await.unwrap_or_else(|error| {
             tracing::warn!(%error, "the chat goes on without the tools of the MCP servers");
             Vec::new()
@@ -184,6 +219,11 @@ impl Tools {
     }
 
     async fn elsewhere(&self, name: &str, arguments: Object) -> Result<String> {
+        if reads_memory(name) {
+            if let Some(memory) = self.memory().await {
+                return Ok(mcp_result_text(&memory.call_tool(name, arguments).await?));
+            }
+        }
         if !name.starts_with(SOURCE_TOOLS) {
             return Ok(mcp_result_text(&self.ctx.app.mcp.call(name, arguments).await?));
         }

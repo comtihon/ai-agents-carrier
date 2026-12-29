@@ -84,6 +84,9 @@ pub enum AuthKind {
     Token,
     /// A deploy key.
     Ssh,
+    /// Carrier's GitHub App: a token for this one repository, made for each
+    /// sync. Nothing secret is stored.
+    GithubApp,
 }
 
 /// A stored secret, never plain.
