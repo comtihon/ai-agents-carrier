@@ -3182,7 +3182,7 @@
   {
    "name": "list_definition_repos",
    "permission": "read",
-   "description": "Git repositories carrier syncs agents, workflows, pools and runners from (super admins).\n\n        Returns JSON per repository: url, ref, path, mode (read_only |\n        read_write), visibility, trusted, enabled and the last sync status\n        (state, commit, counts, problems).\n        ",
+   "description": "Git repositories carrier syncs agents, workflows, scripts, pools and runners with (super admins).\n\n        Returns JSON per repository: url, ref, path, mode (read_only |\n        read_write | backup | both), visibility, trusted, enabled and the last sync status\n        (state, commit, counts, problems).\n        ",
    "inputSchema": {
     "properties": {},
     "title": "list_definition_reposArguments",
@@ -3236,7 +3236,7 @@
   {
    "name": "create_definition_repo",
    "permission": "write",
-   "description": "Connect a git repository of agents/workflows/pools/runners and sync it (super admins).\n\n        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.\n        path: folder inside the repository holding agents/, workflows/,\n        pools/, runners/. mode: read_only, or read_write (edits in carrier\n        are committed and pushed). visibility: public | team (team_id) |\n        private — every item gets it. trusted: allow executable content\n        (python/execute steps, docker/k8s agents, brain access) and runners.\n        This tool takes no credentials: a private repository needs its token\n        or SSH key set in Administration → Repositories.\n        ",
+   "description": "Connect a git repository of agents/workflows/pools/runners and sync it (super admins).\n\n        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.\n        path: folder inside the repository holding agents/, workflows/,\n        pools/, runners/. mode: read_only, read_write (edits in carrier\n        are committed and pushed first), backup (carrier commits all its agents,\n        workflows and scripts there) or both (two ways). visibility: public | team (team_id) |\n        private — every item gets it. trusted: allow executable content\n        (python/execute steps, docker/k8s agents, brain access) and runners.\n        This tool takes no credentials: a private repository needs its token\n        or SSH key set in Administration → Repositories.\n        ",
    "inputSchema": {
     "properties": {
      "repo_id": {

@@ -13,8 +13,39 @@ pub enum RepoMode {
     /// Items are changed in git only.
     #[default]
     ReadOnly,
-    /// Edits of agents and workflows are pushed.
+    /// Edits of agents and workflows are pushed before carrier stores them.
     ReadWrite,
+    /// Carrier is the source of truth; git holds a copy.
+    Backup,
+    /// Changes go both ways, and carrier never waits for git.
+    Both,
+}
+
+/// Who is right, as administrators choose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOfTruth {
+    /// Items are changed in git only.
+    Git,
+    /// Every change in carrier is copied to git.
+    Carrier,
+    /// Items are changed on both sides.
+    Both,
+}
+
+impl SourceOfTruth {
+    /// The mode that stands for it. `mode`: the one asked for as well, which
+    /// may be more precise.
+    pub(super) fn mode(self, mode: Option<RepoMode>) -> RepoMode {
+        match mode.filter(|mode| mode.source_of_truth() == self) {
+            Some(mode) => mode,
+            None => match self {
+                Self::Git => RepoMode::ReadOnly,
+                Self::Carrier => RepoMode::Backup,
+                Self::Both => RepoMode::Both,
+            },
+        }
+    }
 }
 
 impl RepoMode {
@@ -22,7 +53,23 @@ impl RepoMode {
         match self {
             Self::ReadOnly => "read_only",
             Self::ReadWrite => "read_write",
+            Self::Backup => "backup",
+            Self::Both => "both",
         }
+    }
+
+    /// What administrators see.
+    pub fn source_of_truth(self) -> SourceOfTruth {
+        match self {
+            Self::ReadOnly => SourceOfTruth::Git,
+            Self::Backup => SourceOfTruth::Carrier,
+            Self::ReadWrite | Self::Both => SourceOfTruth::Both,
+        }
+    }
+
+    /// Whether it takes items from carrier, after carrier stored them.
+    pub(super) fn exports(self) -> bool {
+        matches!(self, Self::Backup | Self::Both)
     }
 }
 
@@ -94,6 +141,29 @@ pub enum SyncState {
     Syncing,
 }
 
+/// An item that waits for a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemProblem {
+    /// `agent`, `workflow` or `script`.
+    pub kind: String,
+    /// Its id.
+    pub id: String,
+    /// Its file.
+    pub path: String,
+    /// What is wrong.
+    pub reason: String,
+}
+
+/// Deletions that wait for an administrator, as `kind:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeldDeletions {
+    /// Gone from carrier, still in git.
+    pub in_git: Vec<String>,
+    /// Gone from git, still in carrier.
+    pub in_carrier: Vec<String>,
+}
+
 /// Outcome of the last sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -110,6 +180,16 @@ pub struct RepoStatus {
     pub counts: BTreeMap<String, u32>,
     /// Files that could not be used.
     pub problems: Vec<RepoProblem>,
+    /// Changes in carrier that are not in git yet.
+    pub pending: u32,
+    /// Changes in git that carrier replaced.
+    pub warnings: Vec<RepoProblem>,
+    /// Items that were changed on both sides.
+    pub conflicts: Vec<ItemProblem>,
+    /// Items that are kept out of git, e.g. because of a credential in them.
+    pub blocked: Vec<ItemProblem>,
+    /// Too many deletions at once.
+    pub held_deletions: HeldDeletions,
 }
 
 /// A machine a trusted repository lets in by its device key.
@@ -191,6 +271,9 @@ pub struct DefinitionRepo {
     /// The machines the last good commit lists.
     #[serde(default)]
     pub runner_keys: Vec<RunnerKey>,
+    /// Held deletions an administrator has allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_deletions: Vec<String>,
     /// The admin who added it.
     #[serde(default)]
     pub created_by: Option<String>,

@@ -11,7 +11,8 @@ use serde::Serialize;
 
 use super::apply::{edit, remove_all};
 use super::auth::{check_id, RepoInput, WebhookProof};
-use super::model::{AuthKind, DefinitionRepo, RepoMode, RepoSecret, RepoStatus};
+use super::exchange::forget;
+use super::model::{AuthKind, DefinitionRepo, RepoMode, RepoSecret, RepoStatus, SourceOfTruth};
 use super::service::DefinitionRepos;
 use super::target::Target;
 
@@ -87,7 +88,9 @@ pub struct RepoView {
     pub git_ref: String,
     /// Folder with the definitions.
     pub path: String,
-    /// Whether edits are pushed.
+    /// Who is right.
+    pub source_of_truth: SourceOfTruth,
+    /// The same in detail.
     pub mode: RepoMode,
     /// Of every item.
     pub visibility: Visibility,
@@ -184,6 +187,7 @@ impl DefinitionRepos {
             url: repo.url,
             git_ref: repo.git_ref,
             path: repo.path,
+            source_of_truth: repo.mode.source_of_truth(),
             mode: repo.mode,
             visibility: repo.visibility,
             team_id: repo.team_id,
@@ -242,11 +246,30 @@ impl DefinitionRepos {
     }
 
     /// Should carrier stop meanwhile, `definition_repos.sync` does it later.
-    fn sync_in_background(self: &Arc<Self>, id: &str, force: bool) {
+    pub(super) fn sync_in_background(self: &Arc<Self>, id: &str, force: bool) {
         let (repos, id) = (Arc::clone(self), id.to_owned());
         tokio::spawn(async move {
             if let Err(error) = repos.sync(&id, force).await {
                 tracing::warn!(repository = id, %error, "definition repository not synced");
+            }
+        });
+    }
+
+    /// Bring a change to git. A sync that is going on may have read the item
+    /// before it changed, so this waits for its end; the poll does the rest.
+    pub(super) fn export_soon(self: &Arc<Self>, id: String) {
+        const TRIES: u32 = 30;
+        let repos = Arc::clone(self);
+        tokio::spawn(async move {
+            for _ in 0..TRIES {
+                match repos.export_news(&id).await {
+                    Ok(true) => return,
+                    Ok(false) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                    Err(error) => {
+                        tracing::warn!(repository = id, %error, "a change is not in its repository yet");
+                        return;
+                    }
+                }
             }
         });
     }
@@ -266,6 +289,7 @@ impl DefinitionRepos {
         check_id(&id)?;
         let (input, target) = input.checked()?;
         self.check_team(&input).await?;
+        let mode = input.chosen_mode();
         let creator = caller.subject();
         let creator_id = creator.map(|subject| subject.id.clone());
         let (mut owner_id, mut owner_name) = (None, None);
@@ -286,7 +310,7 @@ impl DefinitionRepos {
             url: input.url,
             git_ref: input.git_ref,
             path: input.path,
-            mode: input.mode,
+            mode,
             visibility: input.visibility,
             team_id: input.team_id.filter(|_| input.visibility == Visibility::Team),
             owner_id,
@@ -299,6 +323,7 @@ impl DefinitionRepos {
             webhook_secret,
             status: RepoStatus::default(),
             runner_keys: Vec::new(),
+            confirmed_deletions: Vec::new(),
             created_by: creator_id,
             created_at: now,
             updated_at: now,
@@ -317,6 +342,7 @@ impl DefinitionRepos {
         let current = self.find(id).await?;
         let (input, target) = input.checked()?;
         self.check_team(&input).await?;
+        let mode = input.chosen_mode();
         let old = Target::parse(&current.url)?;
         let auth = self.secrets.auth(id, &input.auth, &target, Some((&current.auth, &old))).await?;
         let private = input.visibility == Visibility::Private;
@@ -334,7 +360,7 @@ impl DefinitionRepos {
             repo.url.clone_from(&input.url);
             repo.git_ref.clone_from(&input.git_ref);
             repo.path.clone_from(&input.path);
-            repo.mode = input.mode;
+            repo.mode = mode;
             repo.visibility = input.visibility;
             repo.team_id.clone_from(&team_id);
             repo.owner_id.clone_from(&owner_id);
@@ -386,6 +412,7 @@ impl DefinitionRepos {
         };
         let removed = async {
             let items = remove_all(&repo, &self.items, keep_items).await?;
+            forget(self, id).await?;
             self.repos.delete(id).await?;
             Ok(items)
         };

@@ -3,8 +3,8 @@
 use carrier_core::model::{AgentProtocol, Visibility};
 use carrier_core::Error;
 
-use super::super::git::{parse_version, Credentials, File, Session};
-use super::super::parser::{parse, runner_id, Definitions};
+use super::super::git::{parse_version, Credentials, File, Limits, Session};
+use super::super::parser::{parse, runner_id, Definitions, Origin as FilesFrom};
 use super::super::target::{check_ref, Scheme, Target};
 use super::*;
 
@@ -113,7 +113,7 @@ async fn a_snapshot_needs_no_working_tree() {
     let open = || Session::open(Target::parse(&origin.url).unwrap(), Credentials::None, None, Duration::from_secs(30));
     let session = open().await.unwrap();
     assert_eq!(session.fetch("main").await.unwrap(), commit);
-    let (files, problems) = session.snapshot(&commit, "defs", &[".yaml"], 10).await.unwrap();
+    let (files, problems) = session.snapshot(&commit, "defs", &[".yaml"], Limits::SHARED).await.unwrap();
     let found: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.content.as_slice())).collect();
     assert_eq!(found, [("defs/agents/a.yaml", &b"id: a\n"[..])]);
     let too_big = RepoProblem { path: "defs/agents/big.yaml".into(), error: "larger than 256 KiB; skipped".into() };
@@ -148,7 +148,7 @@ fn parsed(trusted: bool, files: Value) -> Definitions {
             File { path, blob: "b".into(), content }
         })
         .collect();
-    parse(&repo(trusted), &files)
+    parse(&repo(trusted), &files, &FilesFrom::default())
 }
 
 impl Definitions {

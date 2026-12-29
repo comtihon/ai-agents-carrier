@@ -3,7 +3,12 @@
 use carrier_agents::model::{Runner, RuntimePool};
 use carrier_core::model::{AgentDefinition, ItemSource, Owned, WorkflowDefinition};
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_net::jws;
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_workflow::definition::normalize_edges;
+
+use super::model::RepoMode;
+use crate::shared::signature::hex;
 
 /// Fields a file cannot set: ownership, sharing and the server's own marks.
 pub(super) const SERVER_FIELDS: [&str; 18] = [
@@ -47,30 +52,79 @@ macro_rules! sourced {
         }
     )*};
 }
-sourced!(AgentDefinition, WorkflowDefinition, RuntimePool, Runner);
+sourced!(AgentDefinition, WorkflowDefinition, ScriptDefinition, RuntimePool, Runner);
 
-/// An item that is edited in carrier and written back: agents and workflows.
+/// An item that is edited in carrier and written back.
 pub trait RepoItem: Sourced {
+    /// The folder of its files.
+    const FOLDER: &'static str;
     /// Fields whose change alone does not concern the repository.
     const LOCAL: &'static [&'static str];
 
     /// Take over what belongs to this carrier, not to the repository.
     fn keep_local(&mut self, stored: &Self);
+
+    /// Comes with carrier or with an integration, so every carrier has it.
+    fn shipped(&self) -> bool;
+
+    /// What only a backup says about it, besides who sees it.
+    fn local_fields(&self) -> Object {
+        Object::new()
+    }
+
+    /// Take [`Self::local_fields`] back from a file. `enable`: also switch on
+    /// what was on.
+    fn restore_local(&mut self, file: &Object, enable: bool) {
+        let _ = (file, enable);
+    }
 }
 
 impl RepoItem for AgentDefinition {
+    const FOLDER: &'static str = "agents";
     const LOCAL: &'static [&'static str] = &["max_concurrency"];
 
     fn keep_local(&mut self, stored: &Self) {
         self.max_concurrency = stored.max_concurrency;
     }
+
+    fn shipped(&self) -> bool {
+        self.is_shipped()
+    }
 }
 
 impl RepoItem for WorkflowDefinition {
+    const FOLDER: &'static str = "workflows";
     const LOCAL: &'static [&'static str] = &["ui"];
 
     fn keep_local(&mut self, stored: &Self) {
         self.enabled = stored.enabled;
+    }
+
+    fn shipped(&self) -> bool {
+        self.readonly || self.managed_by.is_some()
+    }
+
+    fn local_fields(&self) -> Object {
+        let mut fields = Object::from_iter([("enabled".to_owned(), json!(self.enabled))]);
+        // Limits who sees it.
+        fields.extend(self.integration.as_ref().map(|name| ("integration".to_owned(), json!(name))));
+        fields
+    }
+
+    fn restore_local(&mut self, file: &Object, enable: bool) {
+        self.enabled = enable && file.get("enabled") == Some(&Value::Bool(true));
+        self.integration = file.get("integration").and_then(Value::as_str).map(str::to_owned);
+    }
+}
+
+impl RepoItem for ScriptDefinition {
+    const FOLDER: &'static str = "scripts";
+    const LOCAL: &'static [&'static str] = &[];
+
+    fn keep_local(&mut self, _: &Self) {}
+
+    fn shipped(&self) -> bool {
+        false
     }
 }
 
@@ -118,10 +172,38 @@ pub(super) fn canonical<T: RepoItem>(item: &T) -> Result<Object> {
 
 /// The content of the file at `path`.
 pub(super) fn render<T: RepoItem>(item: &T, path: &str) -> Result<Vec<u8>> {
-    let document = document(item)?;
+    write(&document(item)?, path)
+}
+
+/// What a repository of `mode` keeps of an item. A backup also says who sees it
+/// and whether it is on, so that it can be restored as it was.
+pub(super) fn exported<T: RepoItem>(item: &T, mode: RepoMode) -> Result<Object> {
+    let mut document = document(item)?;
+    if mode == RepoMode::Backup {
+        let ownership = item.ownership();
+        document.insert("visibility".into(), json!(ownership.visibility));
+        document.extend(ownership.team_id.as_ref().map(|team| ("team_id".to_owned(), json!(team))));
+        document.extend(item.local_fields());
+    }
+    Ok(document)
+}
+
+/// Changes whenever a repository of `mode` has to hear of a change.
+pub(super) fn digest<T: RepoItem>(item: &T, mode: RepoMode) -> Result<String> {
+    // The two hold different things, so one never passes for the other.
+    let (name, document) = match mode {
+        RepoMode::Backup => ("backup", exported(item, mode)?),
+        _ => ("both", canonical(item)?),
+    };
+    let text = serde_json::to_string(&document).map_err(Error::internal)?;
+    Ok(format!("{name}:{}", hex(&jws::sha256(text))))
+}
+
+/// A document as the content of the file at `path`.
+pub(super) fn write(document: &Object, path: &str) -> Result<Vec<u8>> {
     if path.to_lowercase().ends_with(".json") {
-        let text = serde_json::to_string_pretty(&document).map_err(Error::internal)?;
+        let text = serde_json::to_string_pretty(document).map_err(Error::internal)?;
         return Ok(format!("{text}\n").into_bytes());
     }
-    serde_norway::to_string(&document).map(String::into_bytes).map_err(Error::internal)
+    serde_norway::to_string(document).map(String::into_bytes).map_err(Error::internal)
 }

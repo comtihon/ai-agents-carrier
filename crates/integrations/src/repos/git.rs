@@ -15,6 +15,8 @@
 //! is refused. A token travels in an environment variable, never on the command
 //! line or in the URL; host keys must match the configured ones.
 
+mod commit;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -46,9 +48,22 @@ const MAX_OUTPUT: usize = 64 << 20;
 const MAX_ERROR: usize = 600;
 
 /// How much of a repository is read.
-pub(super) const MAX_FILES: usize = 500;
-const MAX_FILE_BYTES: usize = 256 << 10;
-const MAX_TOTAL_BYTES: usize = 8 << 20;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    pub files: usize,
+    pub file_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Limits {
+    /// Of a repository somebody else fills.
+    pub const SHARED: Self = Self { files: 500, file_bytes: 256 << 10, total_bytes: 8 << 20 };
+    /// Of one that takes everything carrier has.
+    pub const EXPORT: Self = Self { files: 5000, file_bytes: 1 << 20, total_bytes: 48 << 20 };
+}
+
+/// Files to write (git's id of the content) or, with `None`, to remove.
+pub(super) type FileChanges = [(String, Option<String>)];
 
 /// Credentials in plain text, for one operation.
 #[derive(Default)]
@@ -357,6 +372,32 @@ impl Session {
         Ok(commit)
     }
 
+    /// [`Self::fetch`] for a repository carrier may be the first to write to:
+    /// `None` while it has no branch at all.
+    pub async fn head(&self, git_ref: &str) -> Result<Option<String>> {
+        match self.fetch(git_ref).await {
+            Ok(commit) => Ok(Some(commit)),
+            Err(error) => {
+                let arguments = ["ls-remote", "--heads", "--", &self.target.url];
+                // A branch that is missing beside others is a wrong setting.
+                match self.in_repo(&arguments, Call::default()).await {
+                    Ok(heads) if heads.is_empty() => Ok(None),
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    /// Path and content id of every regular file of `commit` under `root`.
+    pub async fn tree(&self, commit: &str, root: &str) -> Result<BTreeMap<String, String>> {
+        let root = root.trim_matches('/');
+        let mut arguments = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", commit, "--"];
+        arguments.extend(Some(root).filter(|root| !root.is_empty()));
+        let listing = self.in_repo(&arguments, Call::default()).await?;
+        let entries = listing.split(|b| *b == 0).filter_map(Entry::parse).filter(|entry| entry.kind == "blob");
+        Ok(entries.map(|entry| (entry.path, entry.blob.to_owned())).collect())
+    }
+
     /// The regular files of `commit` under `root` that end in one of
     /// `suffixes`, and why others were left out.
     pub async fn snapshot(
@@ -364,7 +405,7 @@ impl Session {
         commit: &str,
         root: &str,
         suffixes: &[&str],
-        max_files: usize,
+        limits: Limits,
     ) -> Result<(Vec<File>, Vec<RepoProblem>)> {
         let root = root.trim_matches('/');
         let mut arguments = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", commit, "--"];
@@ -378,12 +419,12 @@ impl Session {
             }
             let problem = if entry.kind != "blob" || !matches!(entry.mode, "100644" | "100755") {
                 Some("not a regular file (symlink or submodule); skipped".to_owned())
-            } else if entry.size > MAX_FILE_BYTES {
-                Some(format!("larger than {} KiB; skipped", MAX_FILE_BYTES >> 10))
-            } else if files.len() >= max_files {
-                Some(format!("more than {max_files} files; skipped"))
-            } else if total + entry.size > MAX_TOTAL_BYTES {
-                Some(format!("repository content over {} MiB; skipped", MAX_TOTAL_BYTES >> 20))
+            } else if entry.size > limits.file_bytes {
+                Some(format!("larger than {} KiB; skipped", limits.file_bytes >> 10))
+            } else if files.len() >= limits.files {
+                Some(format!("more than {} files; skipped", limits.files))
+            } else if total + entry.size > limits.total_bytes {
+                Some(format!("repository content over {} MiB; skipped", limits.total_bytes >> 20))
             } else {
                 None
             };
@@ -396,14 +437,14 @@ impl Session {
             }
         }
         if !files.is_empty() {
-            self.read_contents(&mut files).await?;
+            self.read_contents(&mut files, limits).await?;
         }
         Ok((files, problems))
     }
 
-    async fn read_contents(&self, files: &mut [File]) -> Result<()> {
+    async fn read_contents(&self, files: &mut [File], limits: Limits) -> Result<()> {
         let wanted: String = files.iter().map(|file| format!("{}\n", file.blob)).collect();
-        let max_output = Some(MAX_TOTAL_BYTES + 1024 * (files.len() + 1));
+        let max_output = Some(limits.total_bytes + 1024 * (files.len() + 1));
         let call = Call { input: Some(wanted.as_bytes()), max_output, ..Call::default() };
         let output = self.in_repo(&["cat-file", "--batch"], call).await?;
         let mut rest = output.as_slice();
@@ -430,48 +471,10 @@ impl Session {
         Ok(entry.filter(|entry| entry.kind == "blob").map(|entry| entry.blob.to_owned()))
     }
 
-    /// A commit on top of `parent` with `content` at `path`; `None` removes
-    /// the file.
-    pub async fn commit(
-        &self,
-        parent: &str,
-        path: &str,
-        content: Option<&[u8]>,
-        message: &str,
-        author: Signature<'_>,
-    ) -> Result<String> {
-        let index = self.path("index");
-        let env = [("GIT_INDEX_FILE", index.as_str())];
-        // Mode 0 removes the entry.
-        let removal = format!("0 {}\t{path}\0", "0".repeat(parent.len()));
-        let with = |input| Call { input, env: &env, ..Call::default() };
-        self.in_repo(&["read-tree", parent], with(None)).await?;
-        match content {
-            None => {
-                self.in_repo(&["update-index", "-z", "--index-info"], with(Some(removal.as_bytes()))).await?;
-            }
-            Some(content) => {
-                let blob = self.line(&["hash-object", "-w", "--stdin"], with(Some(content))).await?;
-                let entry = format!("100644,{blob},{path}");
-                self.in_repo(&["update-index", "--add", "--cacheinfo", &entry], with(None)).await?;
-            }
-        }
-        let tree = self.line(&["write-tree"], with(None)).await?;
-        let env = [
-            ("GIT_AUTHOR_NAME", author.name),
-            ("GIT_AUTHOR_EMAIL", author.email),
-            ("GIT_COMMITTER_NAME", "carrier"),
-            ("GIT_COMMITTER_EMAIL", author.email),
-        ];
-        let call = Call { input: Some(message.as_bytes()), env: &env, ..Call::default() };
-        self.line(&["commit-tree", &tree, "-p", parent, "-F", "-"], call).await
-    }
-
-    /// Push `commit` as the new head of `branch`.
-    pub async fn push(&self, commit: &str, branch: &str) -> Result<()> {
-        let refspec = format!("{commit}:refs/heads/{}", check_ref(branch)?);
-        self.in_repo(&["push", "-q", "--no-verify", "--", &self.target.url, &refspec], Call::default()).await?;
-        Ok(())
+    /// The text of the file with id `blob`, which was fetched.
+    pub async fn text(&self, blob: &str) -> Result<String> {
+        let output = self.in_repo(&["cat-file", "blob", blob], Call::default()).await?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
     }
 
     #[cfg(test)]

@@ -10,8 +10,9 @@ use carrier_agents::ports::KnownMachines;
 use carrier_core::model::{AgentDefinition, Caller, ResourceKind, Visibility, WorkflowDefinition};
 use carrier_core::ports::MaintenanceJob;
 use carrier_core::{Error, Object, Result, Value};
-use carrier_integrations::repos::{DefinitionRepos, ItemFollower, Items, ReposDeps, SyncReposJob};
+use carrier_integrations::repos::{DefinitionRepos, ItemFollower, Items, RepoObserver, ReposDeps, SyncReposJob};
 use carrier_integrations::shared::claims::Claims;
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_workflow::Scheduler;
 
 use super::{deployment, secrets};
@@ -35,8 +36,11 @@ impl Repos {
         };
         let deps = ReposDeps {
             repos: store.repository(),
+            records: store.repository(),
+            changes: store.repository(),
             items: Items {
                 agents: Arc::clone(&base.agents),
+                scripts: store.repository(),
                 workflows: Arc::clone(&base.workflows),
                 pools: store.repository(),
                 runners: store.repository(),
@@ -50,7 +54,9 @@ impl Repos {
             vault: secrets::vault(base, base.settings.definition_repos.secret_kms_key.as_deref()),
             config_secrets: secrets::forwardable(base),
         };
-        let _ = self.0.set(Arc::new(DefinitionRepos::new(deployment::repos(&base.settings), deps)));
+        let repos = Arc::new(DefinitionRepos::new(deployment::repos(&base.settings), deps));
+        base.catalog.observe(Arc::new(RepoObserver::new(&repos)));
+        let _ = self.0.set(repos);
     }
 
     pub(super) fn get(&self) -> Result<&Arc<DefinitionRepos>> {
@@ -105,6 +111,26 @@ impl ManagedItems for Repos {
     }
 
     async fn deleting_workflow(&self, caller: &Caller, stored: &WorkflowDefinition) -> Result<()> {
+        match self.0.get() {
+            Some(repos) => repos.before_delete(caller, stored).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn saving_script(
+        &self,
+        caller: &Caller,
+        stored: &ScriptDefinition,
+        new: &mut ScriptDefinition,
+        visibility: Option<Visibility>,
+    ) -> Result<bool> {
+        match self.0.get() {
+            Some(repos) => repos.before_save(caller, stored, new, visibility).await,
+            None => Ok(false),
+        }
+    }
+
+    async fn deleting_script(&self, caller: &Caller, stored: &ScriptDefinition) -> Result<()> {
         match self.0.get() {
             Some(repos) => repos.before_delete(caller, stored).await,
             None => Ok(()),

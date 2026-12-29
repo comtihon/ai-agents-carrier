@@ -2,6 +2,7 @@
 //! the router, with the services they talk to mocked.
 
 mod access;
+mod backup;
 mod brain;
 mod events;
 mod github;

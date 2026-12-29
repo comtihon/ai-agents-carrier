@@ -126,6 +126,7 @@ POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}:
 POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones and change the options that are given (targets may be empty for setups without `needs_targets`) → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
 POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
+
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)
 POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
@@ -134,6 +135,12 @@ PUT    /api/v1/definition-repos/{id}          change settings; secrets left out 
 DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are deleted (runners revoked) or detached
 POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
+POST   /api/v1/definition-repos/{id}/confirm-deletions  body {items: ["script:a", ...]}: let these held deletions happen
+GET    /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  both versions of an item changed in carrier and in git
+POST   /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  body {keep: "carrier"|"git"}
+GET    /api/v1/definition-repos/{id}/restore  what restoring from a backup repository would do
+POST   /api/v1/definition-repos/{id}/restore  body {commit, items, enable_workflows}; 409 when git has a newer commit
+GET    /api/v1/backup-state[?kind=]           agent, workflow or script: how each item the caller sees is backed up (any user)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
 
 # Connected apps (see connected-apps.md)

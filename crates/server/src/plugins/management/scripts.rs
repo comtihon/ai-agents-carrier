@@ -8,6 +8,7 @@ use serde::Deserialize;
 use super::resolve::{self, or};
 use super::tool::{say, Ctx, Nothing, Outcome, Tool};
 use crate::http::segment;
+use crate::routes::managed;
 
 pub fn tools() -> Vec<Tool> {
     vec![
@@ -116,6 +117,6 @@ async fn delete(ctx: Ctx, args: Delete) -> Outcome {
             users.join(", ")
         ));
     }
-    ctx.app.scripts.delete(&ctx.caller, &script.id).await?;
+    managed::delete(&ctx.app.managed, &ctx.app.scripts, &ctx.caller, &script.id).await?;
     Ok(format!("Script '{}' deleted.", script.id))
 }

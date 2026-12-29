@@ -9,6 +9,7 @@ use carrier_auth::identity::{jwk_thumbprint, normalize_public_jwk};
 use carrier_core::model::{AgentDefinition, AgentProtocol, BrainAccess, RuntimeKind, WorkflowDefinition};
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_steps::scripts::ScriptDefinition;
 use granit_parser::{Event, Parser};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -31,6 +32,8 @@ pub(super) struct Parsed<T> {
     pub path: String,
     pub blob: String,
     pub item: T,
+    /// The file as it is, with the fields a repository has no say in.
+    pub file: Object,
 }
 
 /// A runtime pool as a file describes it.
@@ -55,6 +58,7 @@ pub(super) struct RunnerSpec {
 #[derive(Debug, Default)]
 pub(super) struct Definitions {
     pub agents: Vec<Parsed<AgentDefinition>>,
+    pub scripts: Vec<Parsed<ScriptDefinition>>,
     pub workflows: Vec<Parsed<WorkflowDefinition>>,
     pub pools: Vec<Parsed<PoolSpec>>,
     pub runners: Vec<Parsed<RunnerSpec>>,
@@ -105,7 +109,7 @@ fn load(path: &str, content: &[u8]) -> Result<Object> {
     }
 }
 
-fn is_name(name: &str, longest: usize) -> bool {
+pub(super) fn is_name(name: &str, longest: usize) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     name.len() <= longest && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(allowed)
 }
@@ -122,20 +126,33 @@ fn typed<T: DeserializeOwned>(mut fields: Object) -> Result<T> {
     serde_json::from_value(Value::Object(fields)).or_else(|e| invalid(format!("invalid: {}", cut(&e.to_string(), 300))))
 }
 
+/// Where the files come from, beyond the settings of the repository.
+#[derive(Debug, Default)]
+pub(super) struct Origin {
+    /// Carrier wrote them itself, and an administrator asks for them back.
+    pub backup: bool,
+    /// Agent ids with the machine and the pool each has already. Naming these
+    /// again gives nobody anything.
+    pub places: BTreeMap<String, (Option<String>, Option<String>)>,
+}
+
 /// What the other files of the repository offer to its agents.
 struct Machines {
     runners: BTreeMap<String, String>,
     pools: BTreeSet<String>,
 }
 
-fn agent(mut fields: Object, repo: &DefinitionRepo, machines: &Machines) -> Result<AgentDefinition> {
-    item_id(&fields)?;
+fn agent(mut fields: Object, repo: &DefinitionRepo, machines: &Machines, origin: &Origin) -> Result<AgentDefinition> {
+    let id = item_id(&fields)?;
     let named = |fields: &Object, name: &str| fields.get(name).map(text).filter(|t| !t.is_empty());
     // An id could name somebody's private machine or pool.
-    if named(&fields, "runner_id").is_some() {
+    let place = origin.places.get(&id);
+    let kept_runner = |runner: &String| origin.backup || place.is_some_and(|(kept, _)| kept.as_ref() == Some(runner));
+    let kept_pool = |pool: &String| origin.backup || place.is_some_and(|(_, kept)| kept.as_ref() == Some(pool));
+    if named(&fields, "runner_id").is_some_and(|runner| !kept_runner(&runner)) {
         return invalid("use `runner: <name>` (a runner of this repository), not runner_id");
     }
-    if let Some(pool) = named(&fields, "pool_id").filter(|pool| !machines.pools.contains(pool)) {
+    if let Some(pool) = named(&fields, "pool_id").filter(|pool| !(machines.pools.contains(pool) || kept_pool(pool))) {
         return invalid(format!("pool_id '{pool}' is not a pool of this repository"));
     }
     if let Some(name) = fields.shift_remove("runner").filter(|name| !name.is_null()).map(|name| text(&name)) {
@@ -185,7 +202,19 @@ fn step_types(step: &Step) -> Vec<String> {
     found
 }
 
-fn workflow(mut fields: Object, repo: &DefinitionRepo) -> Result<WorkflowDefinition> {
+fn script(fields: Object, repo: &DefinitionRepo) -> Result<ScriptDefinition> {
+    item_id(&fields)?;
+    if !repo.trusted {
+        return invalid("scripts need a trusted repository");
+    }
+    let script: ScriptDefinition = typed(fields)?;
+    if script.name.trim().is_empty() || script.code.trim().is_empty() {
+        return invalid("a script needs `name` and `code`");
+    }
+    Ok(script)
+}
+
+fn workflow(mut fields: Object, repo: &DefinitionRepo, origin: &Origin) -> Result<WorkflowDefinition> {
     item_id(&fields)?;
     // Off unless the file says so: the triggers of a shared workflow must not
     // fire just because a repository was connected.
@@ -193,7 +222,7 @@ fn workflow(mut fields: Object, repo: &DefinitionRepo) -> Result<WorkflowDefinit
     fields.insert("enabled".into(), json!(on));
     let workflow: WorkflowDefinition = typed(fields)?;
     let types: BTreeSet<String> = workflow.steps.iter().chain(&workflow.on_finish).flat_map(step_types).collect();
-    if types.iter().any(|kind| gbrain::STEP_TYPES.contains(&kind.as_str())) {
+    if !origin.backup && types.iter().any(|kind| gbrain::STEP_TYPES.contains(&kind.as_str())) {
         return invalid("integration steps (gbrain) come from the integration packs, not from repositories");
     }
     if !repo.trusted {
@@ -274,12 +303,13 @@ fn collect<T>(
 ) -> Vec<Parsed<T>> {
     let mut found: Vec<Parsed<T>> = Vec::new();
     for (file, fields) in files {
+        let whole = fields.clone();
         let item = parse(fields).and_then(|item| match found.iter().find(|other| id(&other.item) == id(&item)) {
             Some(other) => invalid(format!("{kind} '{}' is already defined in {}", id(&item), other.path)),
             None => Ok(item),
         });
         match item {
-            Ok(item) => found.push(Parsed { path: file.path.clone(), blob: file.blob.clone(), item }),
+            Ok(item) => found.push(Parsed { path: file.path.clone(), blob: file.blob.clone(), item, file: whole }),
             Err(error) => problems.push(RepoProblem { path: file.path.clone(), error: error.to_string() }),
         }
     }
@@ -287,20 +317,26 @@ fn collect<T>(
 }
 
 /// Every item of a commit.
-pub(super) fn parse(repo: &DefinitionRepo, files: &[File]) -> Definitions {
+pub(super) fn parse(repo: &DefinitionRepo, files: &[File], origin: &Origin) -> Definitions {
     let mut problems = Vec::new();
-    let (mut agents, mut workflows, mut pools, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut agents, mut workflows, mut scripts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut pools, mut runners) = (Vec::new(), Vec::new());
     let mut files: Vec<&File> = files.iter().collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     for file in files {
-        let list = match folder(&file.path, repo.path.trim_matches('/')) {
+        let folder = folder(&file.path, repo.path.trim_matches('/'));
+        let is_scripts = folder == Some("scripts");
+        let list = match folder {
             Some("agents") => &mut agents,
             Some("workflows") => &mut workflows,
+            Some("scripts") => &mut scripts,
             Some("pools") => &mut pools,
             Some("runners") => &mut runners,
             _ => continue,
         };
         match load(&file.path, &file.content) {
+            // The folder may have been there before carrier read it.
+            Ok(fields) if is_scripts && !fields.contains_key("code") => {}
             Ok(fields) => list.push((file, fields)),
             Err(error) => problems.push(RepoProblem { path: file.path.clone(), error: error.to_string() }),
         }
@@ -310,9 +346,11 @@ pub(super) fn parse(repo: &DefinitionRepo, files: &[File]) -> Definitions {
         runners: runners.iter().map(|r| (r.item.name.clone(), runner_id(&repo.id, &r.item.name))).collect(),
         pools: pools.iter().filter_map(|(_, fields)| item_id(fields).ok()).collect(),
     };
-    let agents = collect("agent", agents, &mut problems, |a: &AgentDefinition| &a.id, |f| agent(f, repo, &machines));
+    let agents =
+        collect("agent", agents, &mut problems, |a: &AgentDefinition| &a.id, |f| agent(f, repo, &machines, origin));
+    let scripts = collect("script", scripts, &mut problems, |s: &ScriptDefinition| &s.id, |f| script(f, repo));
     let workflows =
-        collect("workflow", workflows, &mut problems, |w: &WorkflowDefinition| &w.id, |f| workflow(f, repo));
+        collect("workflow", workflows, &mut problems, |w: &WorkflowDefinition| &w.id, |f| workflow(f, repo, origin));
     let on_runners: BTreeSet<&str> =
         agents.iter().filter(|a| a.item.default_runtime == RuntimeKind::Runner).map(|a| a.item.id.as_str()).collect();
     let checked = |fields: Object| {
@@ -323,5 +361,5 @@ pub(super) fn parse(repo: &DefinitionRepo, files: &[File]) -> Definitions {
         }
     };
     let pools = collect("pool", pools, &mut problems, |p: &PoolSpec| &p.id, checked);
-    Definitions { agents, workflows, pools, runners, problems }
+    Definitions { agents, scripts, workflows, pools, runners, problems }
 }
