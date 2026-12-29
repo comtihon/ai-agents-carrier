@@ -106,6 +106,11 @@ pub trait McpTools: Send + Sync {
     async fn list(&self) -> Result<Vec<ToolSpec>>;
     /// The tool's raw result (`content`, `structuredContent`, `isError`).
     async fn call(&self, tool: &str, arguments: Object) -> Result<Value>;
+    /// The server that offers `tool`, as far as it is known.
+    fn server_of(&self, tool: &str) -> Option<String> {
+        let _ = tool;
+        None
+    }
 }
 
 /// A chat provider (`slack`).
