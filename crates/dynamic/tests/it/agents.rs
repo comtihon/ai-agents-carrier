@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_agents::acp::granted::MachineAccess;
 use carrier_agents::acp::Restart;
 use carrier_agents::concurrency::Slots;
 use carrier_agents::inbox::Inbox;
@@ -147,6 +148,7 @@ async fn world(ends: Vec<Result<Launched>>) -> (World, Arc<Runtime>) {
         publisher: TopicPublisher::new(None, TopicPolicy::default()),
         inbox: Inbox::default(),
         limits: LimitPolicy::default(),
+        machine_access: MachineAccess::default(),
         judge: Judge { llm: Arc::new(Models(Arc::default())), provider: None, model: None },
         values: store.key_values(),
         usage: Arc::new(carrier_core::ports::NoUsageLog),

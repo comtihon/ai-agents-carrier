@@ -29,6 +29,10 @@ impl PermissionPolicy {
         }
     }
 
+    pub fn blocked_commands(&self) -> &[String] {
+        &self.blocked_commands
+    }
+
     fn rejects(&self, call: &Value) -> bool {
         let kind = call["kind"].as_str().unwrap_or_default().to_lowercase();
         if self.reject_kinds.contains(&kind) {

@@ -3,6 +3,7 @@
 
 pub mod connection;
 mod files;
+pub mod granted;
 mod link;
 mod mcp;
 pub mod permission;

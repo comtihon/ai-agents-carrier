@@ -34,8 +34,9 @@ meta-LLM gate, output mapping) is the same as for any agent: see
       task id). pi-carrier-agent reads it; other adapters ignore it.
     - `_meta.systemPrompt` — the system prompt, appended to Claude Code's
       preset (claude-agent-acp's slot; others ignore it).
-    - `_meta.claudeCode.options` — `agent_input.claude_code_options`, passed
-      through untouched (Claude Agent SDK options such as `disallowedTools`).
+    - `_meta.claudeCode.options` — `agent_input.claude_code_options`, Claude
+      Agent SDK options such as `disallowedTools`, held to the agent's grants
+      ([below](#what-a-claude-code-session-may-use)).
 4. It sets `acp_session_mode` and `acp_config_options` if configured, then
    sends the task as one `session/prompt`: the main ask (`request`, `task` or
    `prompt` from the input) first, then every other input key as a `##`
@@ -72,6 +73,29 @@ granted plus `agent_input.blocked_commands`. Rejected kinds come from
 `agent_input.reject_tool_kinds` (`edit`, `delete`, `move`, `execute`,
 `fetch`, …).
 
+### What a Claude Code session may use
+
+What an agent is granted in carrier decides: its `mcp`, `tools` and
+`datasource` add-ons, or what a dynamic step grants the job. Claude Code would
+also load what it finds on its machine, so carrier sets these in
+`_meta.claudeCode.options`, over whatever the definition says:
+
+| Option | Value | Effect |
+|---|---|---|
+| `strictMcpConfig` | `true` | Only the MCP servers of `session/new`: none from the machine's or a repository's configuration, no plugins, no claude.ai connectors. `mcpServers` in `claude_code_options` is dropped |
+| `settingSources` | `["project"]` (`[]` if the definition names sources without `project`) | The machine's own settings, with their allow rules and hooks, are not loaded. A repository's `CLAUDE.md` and settings in the session's directory are |
+| `disallowedTools` | the definition's, plus `Bash(<command>:*)` for each blocked command | An ungranted command is refused also where Claude Code does not ask for permission |
+
+An agent that needs such a command (`jq`, `python3`, `kubectl`, …) gets the tool
+in its `tools` add-on. `AGENT_MACHINE_ACCESS` names agents (`*` = all) that keep
+the options of their definition, to switch over in steps.
+
+This limits the session, not the machine. A deny rule matches the text of a
+command, so a shell can still start a program in another way (`bash -c`, a
+script), and it can read the files and use the logins of its OS user. A tool
+without a `command` in `AGENT_TOOLS` is never blocked. Other adapters (Codex,
+Gemini CLI) ignore these options. See [Isolation](#isolation).
+
 ### Questions
 
 An agent can ask a human with the `_carrier/ask` extension request
@@ -90,7 +114,7 @@ Keys of `agent_input` that ACP steps read. All are optional.
 | `acp_session_mode` | Mode set with `session/set_mode` on every new or loaded session. The step fails if the adapter refuses it. |
 | `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"reasoning_effort": "low"}` for codex-acp. The model belongs in `model`. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
-| `claude_code_options` | Passed as `_meta.claudeCode.options`. |
+| `claude_code_options` | Passed as `_meta.claudeCode.options`, held to [the grants](#what-a-claude-code-session-may-use). |
 | `model` | The model, such as `claude-opus-5-6`. Claude Code gets it as `_meta.claudeCode.options.model`; for other adapters it is set as the session's `model` option. An agent that refuses it fails the step, except in a pool and where it does not say what it is: logged there. Empty: the default of the machine's login. |
 | `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
@@ -370,10 +394,12 @@ credential it may receive.
 
 Grants are scoped per agent definition inside carrier — a step gets only its
 own agent's MCP servers and data source operations — but every agent on one
-machine runs as the same OS user, with a shell and with that user's own local
-MCP configuration. Treat a machine as one trust domain: what is granted to one
-agent on it (data source grants, MCP bearer tokens) and what the user
-configured locally is reachable by every agent that runs there. Put agents
+machine runs as the same OS user, with a shell. Claude Code sessions do not load
+that user's own MCP servers and settings
+([details](#what-a-claude-code-session-may-use)); other agents do. Treat a
+machine as one trust domain: what is granted to one agent on it (data source
+grants, MCP bearer tokens) and the user's files and logins are reachable by
+every agent that runs there. Put agents
 that must not share access on different machines. Details:
 [acp-web-proxy docs/runners.md](https://github.com/comtihon/acp-web-proxy/blob/main/docs/runners.md#isolation-between-agents-on-one-machine).
 

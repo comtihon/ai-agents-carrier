@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::Volume;
+use crate::acp::granted::MachineAccess;
 use crate::acp::prompt::Checkpoint;
 use crate::concurrency::{Entry, Slot, Slots};
 use crate::images::ImageRef;
@@ -73,6 +74,7 @@ pub struct Desk {
     pub publisher: TopicPublisher,
     pub inbox: Inbox,
     pub limits: LimitPolicy,
+    pub machine_access: MachineAccess,
     pub judge: Judge,
     /// Pictures for agents, and the models agents said they offer.
     pub values: Arc<dyn KeyValueStore>,

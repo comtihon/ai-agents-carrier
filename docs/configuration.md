@@ -104,6 +104,7 @@
 | `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` | `60` | Longest a new process waits for the old one to hand over before it runs startup recovery and its schedulers anyway |
 | `AGENT_CONCURRENCY_TTL_S` | `120` | A [concurrency slot](agents.md#concurrency-limits), or a place in the queue for one, is freed this long after the last sign of its step or run. The same on every replica |
 | `AGENT_CONCURRENCY_POLL_S` | `2` | How often the next in such a queue asks for a slot (0.1 at least) |
+| `AGENT_MACHINE_ACCESS` | empty | Agent ids, with commas between, whose Claude Code sessions also load the MCP servers and settings of the machine they run on, and are not denied ungranted commands up front; `*` = every agent ([ACP agents](acp-agents.md#what-a-claude-code-session-may-use)) |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |
