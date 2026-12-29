@@ -9,6 +9,7 @@ use carrier_net::mask::{mask_text, mask_value};
 
 use crate::model::{DataSourceDefinition, OperationDefinition};
 use crate::text::{sha256_hex, type_name};
+use crate::traffic::Traffic;
 
 /// Largest binary body; it becomes one base64 field of one record.
 pub(crate) const BINARY_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -86,17 +87,19 @@ pub(crate) async fn read(
     response: reqwest::Response,
     source: &DataSourceDefinition,
     op: &OperationDefinition,
+    traffic: &Traffic,
 ) -> Result<Value, RequestError> {
     if let Some(error) = status_error(&response) {
         return Err(error);
     }
     let media_type = media_type(&response);
     if is_binary(&media_type) {
-        return Ok(binary(response, &media_type, source, op).await?);
+        return Ok(binary(response, &media_type, source, op, traffic).await?);
     }
     let body = response.bytes().await.map_err(|_| {
         Error::Unavailable(format!("data source '{}' operation '{}': the response broke off", source.id, op.name))
     })?;
+    traffic.received(body.len());
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
@@ -117,6 +120,7 @@ async fn binary(
     media_type: &str,
     source: &DataSourceDefinition,
     op: &OperationDefinition,
+    traffic: &Traffic,
 ) -> Result<Value> {
     // base64 grows the body by a third.
     let cap = source.byte_limit().map_or(BINARY_MAX_BYTES, |max| BINARY_MAX_BYTES.min(max / 4 * 3));
@@ -137,6 +141,7 @@ async fn binary(
         let chunk = chunk.map_err(|_| {
             Error::Unavailable(format!("data source '{}' operation '{}': the response broke off", source.id, op.name))
         })?;
+        traffic.received(chunk.len());
         data.extend_from_slice(&chunk);
         if data.len() as u64 > cap {
             return Err(too_large(cap, false));

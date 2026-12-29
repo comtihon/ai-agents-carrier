@@ -16,7 +16,7 @@ use futures::future::{try_join_all, BoxFuture};
 use futures::{stream, FutureExt, StreamExt, TryStreamExt};
 
 use carrier_core::model::{DataRef, DataShape};
-use carrier_core::ports::{DataStreams, RecordStream, ScriptRunner, StreamOrigin};
+use carrier_core::ports::{DataStreams, NoUsageLog, RecordStream, ScriptRunner, StreamOrigin, UsageLog};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::HttpClient;
 
@@ -30,6 +30,7 @@ use crate::params;
 use crate::records::{iterate, load};
 use crate::source::{Adapters, Call, Cut, Fetched};
 use crate::template::{references, Reference, Scope, PARAMS};
+use crate::traffic::{self, Purpose, Traffic};
 
 /// Calls in flight when an operation runs once per upstream record.
 const FAN_OUT: usize = 5;
@@ -68,11 +69,12 @@ struct Inner {
     scripts: Arc<dyn ScriptRunner>,
     compute: ComputePolicy,
     cache: Cache,
+    usage: Arc<dyn UsageLog>,
 }
 
 /// Executes operations; cheap to clone.
 #[derive(Clone)]
-pub struct Executor(Arc<Inner>);
+pub struct Executor(Arc<Inner>, Purpose);
 
 /// Inputs and upstream results of one call.
 struct Run<'a> {
@@ -80,6 +82,7 @@ struct Run<'a> {
     scope: Scope,
     /// Upstream lists: an operation that refers to one runs once per record.
     lists: BTreeMap<String, DataRef>,
+    traffic: Arc<Traffic>,
 }
 
 /// The upstream list an operation runs over.
@@ -114,7 +117,8 @@ impl Run<'_> {
         if let Some((head, element)) = element {
             scope.upstream.insert(head.to_owned(), element.clone());
         }
-        Arc::new(Call { source: Arc::clone(self.source), op: op.clone(), scope, limit })
+        let traffic = Arc::clone(&self.traffic);
+        Arc::new(Call { source: Arc::clone(self.source), op: op.clone(), scope, limit, traffic })
     }
 }
 
@@ -128,7 +132,27 @@ impl Executor {
         compute: ComputePolicy,
     ) -> Self {
         let adapters = Adapters::new(client, credentials);
-        Self(Arc::new(Inner { adapters, streams, scripts, compute, cache: Cache::default() }))
+        let usage = Arc::new(NoUsageLog);
+        Self(
+            Arc::new(Inner { adapters, streams, scripts, compute, cache: Cache::default(), usage }),
+            Purpose::default(),
+        )
+    }
+
+    /// Tell `usage` what goes to and comes from the sources. Only before the
+    /// executor is shared; a clone keeps the old one.
+    #[must_use]
+    pub fn counted_by(mut self, usage: Arc<dyn UsageLog>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.usage = usage;
+        }
+        self
+    }
+
+    /// The same, working for a workflow.
+    pub(crate) fn for_workflow(&self, workflow_id: &str) -> Self {
+        let workflow_id = Some(workflow_id.to_owned()).filter(|id| !id.is_empty());
+        Self(Arc::clone(&self.0), Purpose { workflow_id })
     }
 
     /// Talk to another BigQuery endpoint (an emulator). Only before the
@@ -163,21 +187,31 @@ impl Executor {
             if let Some(binding) = source.binding(operation) {
                 return Ok(Output::Value(crate::sheets::run(self, source, binding, params).await?));
             }
-            let plan = Plan::new(source, operation)?;
-            let mut run =
-                Run { source, scope: Scope::new(params::prepare(&plan.operations(), params)?), lists: BTreeMap::new() };
-            let limit = limit.filter(|limit| *limit > 0);
-            self.resolve_upstream(&plan, &mut run).await?;
-            let resolved = self.run(&run, plan::find(source, operation)?, limit, true).await?;
-            match resolved {
-                Resolved::Stream(reference) => Ok(Output::Stream(reference)),
-                Resolved::Document(document) => {
-                    let fetched = Fetched::Document(document);
-                    Ok(Output::Stream(self.store(source, operation, fetched).await?))
-                }
-            }
+            let traffic = Arc::new(Traffic::default());
+            let done = self.fetch(source, operation, params, limit, &traffic).await;
+            traffic::report(&self.0.usage, &traffic, &source.id, &self.1, done.is_err()).await;
+            done.map(Output::Stream)
         }
         .boxed()
+    }
+
+    async fn fetch(
+        &self,
+        source: &Arc<DataSourceDefinition>,
+        operation: &str,
+        params: Object,
+        limit: Option<u64>,
+        traffic: &Arc<Traffic>,
+    ) -> Result<DataRef> {
+        let plan = Plan::new(source, operation)?;
+        let scope = Scope::new(params::prepare(&plan.operations(), params)?);
+        let mut run = Run { source, scope, lists: BTreeMap::new(), traffic: Arc::clone(traffic) };
+        let limit = limit.filter(|limit| *limit > 0);
+        self.resolve_upstream(&plan, &mut run).await?;
+        match self.run(&run, plan::find(source, operation)?, limit, true).await? {
+            Resolved::Stream(reference) => Ok(reference),
+            Resolved::Document(document) => self.store(source, operation, Fetched::Document(document)).await,
+        }
     }
 
     /// Run an operation and load its records, refusing past `max_bytes`.
@@ -234,7 +268,7 @@ impl Executor {
         // store as fast as the requests finish.
         let calls = elements.map_ok({
             let (executor, by, op) = (self.clone(), fan.by.clone(), op.clone());
-            let base = Arc::new((Arc::clone(run.source), run.scope.clone()));
+            let base = Arc::new((Arc::clone(run.source), run.scope.clone(), Arc::clone(&run.traffic)));
             move |element| {
                 let (executor, by, op, base) = (executor.clone(), by.clone(), op.clone(), Arc::clone(&base));
                 async move {
@@ -242,7 +276,8 @@ impl Executor {
                     let name = by.leaf().to_owned();
                     let identity = search(&by.path, &element);
                     scope.upstream.insert(by.head, element);
-                    let call = Call { source: Arc::clone(&base.0), op, scope, limit: None };
+                    let traffic = Arc::clone(&base.2);
+                    let call = Call { source: Arc::clone(&base.0), op, scope, limit: None, traffic };
                     let result = match executor.invoke(Arc::new(call), false).await? {
                         Resolved::Document(document) => document,
                         Resolved::Stream(reference) => reference.to_state(),

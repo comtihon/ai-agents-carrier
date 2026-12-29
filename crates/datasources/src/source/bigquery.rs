@@ -13,6 +13,7 @@ use carrier_net::HttpClient;
 use super::{Call, Cut, Fetched, SourceAdapter};
 use crate::credentials::Credentials;
 use crate::sql;
+use crate::traffic::Traffic;
 
 const DEFAULT_MAX_BYTES_BILLED: u64 = 20 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_ROWS: u64 = 50_000;
@@ -53,6 +54,7 @@ struct Session {
     endpoint: String,
     project: String,
     operation: String,
+    traffic: Arc<Traffic>,
 }
 
 impl Session {
@@ -70,6 +72,8 @@ impl Session {
         if let Some(body) = body {
             request = request.json(&body);
         }
+        // Only queries are run here.
+        self.traffic.sent(0, false);
         let response = self.client.send(request).await.map_err(|e| match e {
             Error::Unavailable(why) => {
                 Error::Unavailable(format!("bigquery operation '{}' failed: {why}", self.operation))
@@ -77,7 +81,9 @@ impl Session {
             other => other,
         })?;
         let status = response.status();
-        let answer: Value = response.json().await.unwrap_or_default();
+        let body = response.bytes().await.unwrap_or_default();
+        self.traffic.received(body.len());
+        let answer: Value = serde_json::from_slice(&body).unwrap_or_default();
         match text(&answer, "/error/message").or_else(|| text(&answer, "/status/errorResult/message")) {
             Some(message) => Err(failed(message.to_owned())),
             None if !status.is_success() => Err(failed(format!("HTTP {status}"))),
@@ -220,6 +226,7 @@ impl SourceAdapter for BigQuery {
             endpoint: self.endpoint.clone(),
             project,
             operation: op.name.clone(),
+            traffic: Arc::clone(&call.traffic),
         };
 
         let mut query = json!({
