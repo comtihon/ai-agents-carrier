@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_core::model::{WorkflowDefinition, WorkflowRef};
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
@@ -68,6 +69,8 @@ pub(in crate::github) struct ForksNode {
     router: Option<Arc<Router>>,
     selection: Selection,
     fields: Fields,
+    /// The one the step is in.
+    workflow: WorkflowRef,
     recorder: Recorder,
 }
 
@@ -100,7 +103,7 @@ impl Batch {
 }
 
 impl ForksNode {
-    pub fn new(step: &Step, router: Option<Arc<Router>>) -> Result<Self> {
+    pub fn new(step: &Step, workflow: &WorkflowDefinition, router: Option<Arc<Router>>) -> Result<Self> {
         let fields: Fields = step.parse()?;
         let invalid = |why: &str| Err(Error::Invalid(format!("sync_forks: {why}")));
         if fields.workflow_id.trim().is_empty() {
@@ -115,7 +118,7 @@ impl ForksNode {
         fields.fallback_app.as_deref().map_or(Ok(()), check_name)?;
         let selection = Selection::of(&step.config)?;
         let recorder = Recorder::new(step, "github sync_forks".into(), fields.ignore_errors);
-        Ok(Self { router, selection, fields, recorder })
+        Ok(Self { router, selection, fields, workflow: workflow.into(), recorder })
     }
 
     async fn begin(&self, router: &Router) -> Result<Batch> {
@@ -139,6 +142,7 @@ impl ForksNode {
             workflow_id: self.fields.workflow_id.trim(),
             check_workflow_id: Some(self.fields.check_workflow_id.trim()).filter(|id| !id.is_empty()),
             fallback_app: self.fields.fallback_app.as_deref(),
+            workflow: &self.workflow,
             brief: &self.fields.brief,
         };
         batch.paused = None;

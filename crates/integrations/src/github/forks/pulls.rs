@@ -162,7 +162,7 @@ impl Updater<'_> {
         let write = async {
             self.take_approval_back(client, repo, pr).await?;
             let message = format!("Merge {} of {} into {branch}", tip.name, tip.repo);
-            let brought = news.bring((client, &self.writers()), repo, &branch, &message).await?;
+            let brought = news.bring((client, &self.writers(&fork.target, &branch)), repo, &branch, &message).await?;
             if let Ok(head) = &brought {
                 let (title, body) = self.describe(lagging, head).await?;
                 let change = json!({"title": title, "body": body});
@@ -203,7 +203,7 @@ impl Updater<'_> {
             self.check_start().await?;
         }
         self.remove_merged(lagging, &branch).await?;
-        let head = news.create((client, &self.writers()), repo, &branch).await?;
+        let head = news.create((client, &self.writers(&fork.target, &branch)), repo, &branch).await?;
         let (title, mut body) = self.describe(lagging, &head).await?;
         if let Some(old) = old {
             body += &format!(
@@ -222,7 +222,7 @@ impl Updater<'_> {
 
     async fn opener(&self, client: &Installation, repo: &Repo) -> ApiResult<Installation> {
         let opener = self.router.github.writer(None, client, repo, &Needs::OPEN).await?;
-        Ok(opener.map_err(Error::Conflict)?)
+        Ok(opener.map_err(Error::from)?)
     }
 
     /// Close pull requests that `new` replaces. Their branches stay: somebody

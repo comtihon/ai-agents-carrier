@@ -6,9 +6,10 @@ use carrier_workflow::packs::setups::{NeedStatus, Proposal, ProposedFile};
 
 use super::files::{Snapshot, WORKFLOWS};
 use super::needs::{Place, Plan};
-use super::{GitHubSetups, WORKFLOWS_APP};
+use super::GitHubSetups;
 use crate::github::api::{Installation, NewPull, Repo};
 use crate::github::apps::Needs;
+use crate::github::limits::{Place as Target, Unusable};
 use crate::shared::json::text;
 
 /// Branches of proposals begin with this.
@@ -61,14 +62,14 @@ impl GitHubSetups {
         if files.is_empty() {
             return Ok(said(None, "There is nothing carrier could propose."));
         }
-        let writer = match self.committer(main, repo, &files).await? {
+        let writer = match self.committer(main, repo, &at, &files).await? {
             Ok(writer) => writer,
-            Err(why) => return Ok(said(None, &why)),
+            Err(why) => return Ok(said(None, &why.to_string())),
         };
         // Before anything is created.
         let opener = match self.github.writer(None, main, repo, &Needs::OPEN).await? {
             Ok(opener) => opener,
-            Err(why) => return Ok(said(None, &why)),
+            Err(why) => return Ok(said(None, &why.to_string())),
         };
         let head = commit(&writer, repo, &at, &files).await?;
         let pull = NewPull { title: TITLE.into(), head, base: at.branch.clone(), body: body(&files), draft: false };
@@ -81,11 +82,15 @@ impl GitHubSetups {
         &self,
         main: &Installation,
         repo: &Repo,
+        at: &Snapshot,
         files: &[ProposedFile],
-    ) -> Result<Result<Installation, String>> {
+    ) -> Result<Result<Installation, Unusable>> {
         let workflows = files.iter().any(|file| file.path.starts_with(WORKFLOWS));
-        let (app, needs) = if workflows { (Some(WORKFLOWS_APP), Needs::WORKFLOWS) } else { (None, Needs::FILES) };
-        Ok(self.github.writer(app, main, repo, &needs).await?)
+        if workflows {
+            let place = Target::Branch { base: &at.branch, written: BRANCH };
+            return self.workflows_writer(main, repo, place).await;
+        }
+        Ok(self.github.writer(None, main, repo, &Needs::FILES).await?)
     }
 }
 

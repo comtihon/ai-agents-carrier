@@ -165,6 +165,57 @@ One saved in the UI is used instead of the deployment's App of the same name, an
 an unusable one is an error, not a silent return to the other. Removing it brings
 the deployment's back.
 
+### Limits of an App
+
+Whoever edits a workflow chooses the App of its steps. Limits say what an App may
+be used for at all. Super admins set them (Administration → GitHub → Additional Apps →
+*Limits*), also for an App of the deployment; without any, everything is allowed.
+There are two lists:
+
+- **deny**: a write that fits one of these entries is refused, whatever the other
+  list says.
+- **allow**: when it has entries, a write has to fit one of them.
+
+An entry names `workflows` (ids), `repos` (`owner/name`) and `branches`, each a list of
+globs as in the routing rules. It is about a write that fits **all** the fields it
+gives; a field left out fits everything. This keeps an App out of `main` of two
+repositories and changes nothing else:
+
+```bash
+curl -X PUT "$CARRIER/api/v1/integrations/github/apps/approvals/limits" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
+    "allow": [],
+    "deny": [{"repos": ["acme/terraform", "acme/infrastructure"], "branches": ["main"]}]
+  }'
+```
+
+The request replaces both lists.
+
+- **Checked at every write, not when a workflow is saved**: comments, labels, reviews,
+  merges, commits, `fallback_app`, an agent's merge with `github_fallback_app`, and an
+  approval that was held back, with the limits of the moment it is given.
+- **The branch is GitHub's**: the base branch the pull request has at that moment. For
+  commits it is also the branch that gets them, so a denied branch gets none as the head of
+  another pull request either.
+- **Not known is refused**: a limit about branches stops a comment on an issue in the same
+  repository, and one about workflows stops whatever comes from none.
+- **A refusal is an error of the step** that names the App and the limit. No other App takes
+  over. Only an agent's merge without workflow files goes on with the agent's own token, as
+  without `github_fallback_app`.
+- **`dismiss_reviews` is never stopped.** It only takes approvals back, and a limit added
+  later must not keep alive an approval that it forbids.
+- **An allowed workflow is that one**, not whichever has its id. After it was deleted and
+  created again, take the id off the list, save, and add it again. Renaming a workflow
+  keeps its id. A glob such as `github-*` fits every workflow somebody gives such an id.
+- To keep workflows away from an App, **allow** the right ones: a denied one can be copied
+  under another id. Whoever may edit an allowed workflow can use the App as it does.
+- **They belong to the name of the App.** Changing or removing the App keeps them, and the
+  next App of the name has them too.
+- When they cannot be read, the App is not used.
+
+The main App has no limits: agents act as it, with the repositories and permissions of
+their step.
+
 ## Connect GitHub (a carrier super admin, three steps)
 
 1. **Administration → GitHub**: *Create GitHub App* (above) fills in the

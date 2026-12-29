@@ -298,7 +298,8 @@ impl Patient<'_> {
     }
 
     async fn writer(&self) -> ApiResult<Result<Installation, String>> {
-        self.github.writer(None, self.client, self.repo, &Needs::ACTIONS).await
+        let writer = self.github.writer(None, self.client, self.repo, &Needs::ACTIONS).await?;
+        Ok(writer.map_err(|why| why.to_string()))
     }
 
     /// Let GitHub run the workflow behind `check` of the base branch again,

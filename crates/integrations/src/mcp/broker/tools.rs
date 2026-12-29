@@ -7,8 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carrier_auth::grants::GrantAuthority;
 use carrier_core::integrations::McpAuth;
+use carrier_core::model::WorkflowRef;
 use carrier_core::ports::{glob_match, KeyValueStore};
 use carrier_core::{json, Error, Object, Result, Value};
+use serde::Deserialize as _;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -191,9 +193,19 @@ impl McpSession {
         self.sender.grant.mcp_opts.get(&self.upstream.server.name)?.get("fallback_app")?.as_str()
     }
 
+    /// The workflow of that author. Grants of an older carrier only know its id.
+    pub(super) fn workflow(&self) -> WorkflowRef {
+        let grant = &self.sender.grant;
+        let named = grant.mcp_opts.get(&self.upstream.server.name).and_then(|options| options.get("fallback_app_for"));
+        let unproven = || WorkflowRef { id: grant.workflow_id.clone(), created_at: None, readonly: false };
+        named.and_then(|named| WorkflowRef::deserialize(named).ok()).unwrap_or_else(unproven)
+    }
+
     /// The answer, and the App that wrote instead of the agent's token.
     async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<(Value, Option<String>)> {
-        let access = AgentAccess { fallback_app: self.fallback_app(), ..own_access(&self.upstream, limits)? };
+        let workflow = self.workflow();
+        let (fallback_app, workflow) = (self.fallback_app(), Some(&workflow));
+        let access = AgentAccess { fallback_app, workflow, ..own_access(&self.upstream, limits)? };
         let answer = match tool {
             UploadTool::NAME => match UploadTool(access).plan(arguments).await {
                 Ok(plan) => self.announce(Announced::Files(plan)).await,
@@ -224,7 +236,7 @@ impl McpSession {
 
 pub(super) fn own_access<'a>(upstream: &'a Upstream, limits: &'a Narrowing) -> Result<AgentAccess<'a>> {
     let Narrowing { repositories, permissions } = limits;
-    Ok(AgentAccess { github: upstream.github()?, repositories, permissions, fallback_app: None })
+    Ok(AgentAccess { github: upstream.github()?, repositories, permissions, fallback_app: None, workflow: None })
 }
 
 #[async_trait]

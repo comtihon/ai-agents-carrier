@@ -1,9 +1,9 @@
 use carrier_core::{json, Value};
-use carrier_graph::NodeOutcome;
+use carrier_graph::{NodeError, NodeOutcome};
 
 use crate::github::fixture::{pull, with, Hub, BRANCH_PATH, REPO, SECOND};
 use crate::github::GitHubStep;
-use crate::testing::{build, context, done};
+use crate::testing::{build, context, done, fatal, MemoryRepo};
 
 mod base_only;
 
@@ -32,8 +32,12 @@ fn node_24() -> Value {
     proposed(json!([edit(CI, "node-version: 22", "node-version: 24")]))
 }
 
-/// One visit of the step, until it has a result.
 async fn step(hub: &Hub, operation: &str, change: &Value, changes: Value) -> Value {
+    done(visit(hub, operation, change, changes).await)["step"]["result"].clone()
+}
+
+/// One visit of the step, until it has a result.
+async fn visit(hub: &Hub, operation: &str, change: &Value, changes: Value) -> Result<NodeOutcome, NodeError> {
     let step = json!({
         "id": "step", "type": "github", "operation": operation, "app": SECOND, "change": "{work.proposed_change}",
         "paths": [".github/workflows/*.yml"],
@@ -43,7 +47,7 @@ async fn step(hub: &Hub, operation: &str, change: &Value, changes: Value) -> Val
     let event = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42"});
     let state =
         json!({"trigger_payload": event, "work": {"proposed_change": change}, "check": {"result": change["checked"]}});
-    done(node.run(context(state)).await)["step"]["result"].clone()
+    node.run(context(state)).await
 }
 
 async fn check(hub: &Hub, change: &Value) -> Value {
@@ -106,6 +110,21 @@ async fn a_checked_change_is_committed_by_the_named_app() {
     let minted = hub.api.bodies("POST /app/installations/43/access_tokens").await;
     let narrow = json!({"repositories": ["api"], "permissions": {"contents": "write", "workflows": "write"}});
     assert_eq!(minted, [narrow]);
+}
+
+/// Both look at the limits: they can change in between.
+#[tokio::test]
+async fn a_limit_of_the_app_stops_the_check_and_the_commit() {
+    let hub = outdated_ci().await;
+    let checked = check(&hub, &node_24()).await;
+    let denied = serde_json::from_value(json!({"allow": [], "deny": [{"branches": ["staging"]}]})).unwrap();
+    hub.github.save_app_limits(SECOND, &denied, &MemoryRepo::default(), None).await.unwrap();
+    let change = with(node_24(), json!({"checked": checked}));
+    for (operation, more) in [("check_change", json!({})), ("commit_change", json!({"checked": "{check.result}"}))] {
+        let why = fatal(visit(&hub, operation, &change, more).await);
+        assert!(why.contains(SECOND) && why.contains("branches: staging"), "{operation}: {why}");
+    }
+    assert!(hub.writes().await.is_empty());
 }
 
 #[tokio::test]

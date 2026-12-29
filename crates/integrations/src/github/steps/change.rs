@@ -6,6 +6,7 @@ use carrier_graph::NodeContext;
 
 use super::{Done, GitHubNode, Operation, Waiting};
 use crate::github::api::{Installation, Repo};
+use crate::github::limits::Place;
 use crate::github::sync;
 
 impl GitHubNode {
@@ -21,7 +22,7 @@ impl GitHubNode {
         let every = self.every(state)?;
         let Some(policy) = &self.options.policy else { return Err(Error::internal("a change without a policy")) };
         let change = render_value(&self.config.change, state);
-        let (github, app, number) = (&*self.github, self.options.app.as_deref(), waiting.number);
+        let (github, app, number) = (&*self.github, self.as_app(Place::Head(waiting.number)), waiting.number);
         let task = sync::Task { github, client, app, repo, number, change: &change, policy };
         let answer = match self.config.operation {
             Operation::CommitChange => task.commit(&render_value(&self.config.checked, state)).await,

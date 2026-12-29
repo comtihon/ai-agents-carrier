@@ -1,6 +1,6 @@
 //! `submit_review` and `dismiss_reviews`.
 
-use carrier_core::{Error, Object, Result};
+use carrier_core::{Object, Result};
 use carrier_graph::NodeContext;
 use carrier_steps::EffectKey;
 
@@ -8,6 +8,7 @@ use super::{Done, GitHubNode, Subject, MAX_COMMENT};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
 use crate::github::followups::Held;
+use crate::github::limits::Place;
 use crate::github::reviews::{self, Pull, Review, Submitted, Verdict, Void};
 use crate::shared::json::{cut, text};
 use crate::shared::steps::render;
@@ -25,8 +26,8 @@ impl GitHubNode {
         let body = cut(&of(&self.config.text), MAX_COMMENT);
         let review =
             Review { verdict: self.config.verdict.unwrap_or(Verdict::Comment), head: &head, base: &base, text: &body };
-        let app = self.options.app.as_deref();
-        let writer = self.github.writer(app, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+        let app = self.as_app(Place::Review { number, base: &base });
+        let writer = self.github.writer(app, main, repo, &Needs::REVIEW).await??;
         let pull = Pull { client: &writer, repo, number };
         let result = match reviews::submit(&pull, &review, (&self.effects, &EffectKey::of(ctx, "review"))).await? {
             Submitted::Over(reason) => return Ok(Done::Cancel(reason)),
@@ -41,6 +42,7 @@ impl GitHubNode {
                     let held = Held {
                         rule,
                         app: self.options.app.clone(),
+                        workflow: Some(self.workflow.clone()),
                         repo: repo.as_str().to_owned(),
                         number,
                         installation: subject.installation.clone(),
@@ -65,7 +67,8 @@ impl GitHubNode {
         number: u64,
     ) -> Result<Done> {
         let app = self.options.app.as_deref();
-        let writer = self.github.writer(app, main, repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+        let writer = self.as_app(Place::TakeBack);
+        let writer = self.github.writer(writer, main, repo, &Needs::REVIEW).await??;
         // Those of the main App, too: it may have approved before the workflow
         // got an App for its reviews.
         let mut slugs = vec![self.github.app_slug().await?];

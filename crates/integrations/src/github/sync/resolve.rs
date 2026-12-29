@@ -22,6 +22,7 @@ use super::{
 };
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::{Needs, MAIN};
+use crate::github::limits::{Place, Use};
 use crate::shared::http::ApiError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +218,7 @@ impl ResolveTool<'_> {
         }
         let commits = Commits { base: compared.merge_base, ours: branches.head_sha.clone(), theirs: base_sha };
         // GitHub would refuse the merge at the end, after all the work.
-        let stronger = self.stronger(&client, &repo, &commits, &tip).await?;
+        let stronger = self.stronger(&client, &repo, (&commits, &tip), arguments.pull_number).await?;
         let mut decided = Resolutions::new();
         if branches.is_fork_update() {
             // As `sync_branch` does; else these conflicts would need a person.
@@ -263,8 +264,8 @@ impl ResolveTool<'_> {
         &self,
         client: &Installation,
         repo: &Repo,
-        commits: &Commits,
-        tip: &str,
+        (commits, tip): (&Commits, &str),
+        number: u64,
     ) -> Result<Option<Stronger<'_>>> {
         if self.0.can_change_workflows() {
             return Ok(None);
@@ -286,13 +287,18 @@ impl ResolveTool<'_> {
                 return Err(Error::Conflict(why.into()));
             }
         }
-        let named = Some(app).filter(|app| *app != MAIN);
+        let wanted = Use { app, workflow: self.0.workflow, place: Place::Head(number) };
+        let named = Some(wanted).filter(|wanted| wanted.app != MAIN);
         match self.0.github.writer(named, client, repo, &Needs::WORKFLOWS).await? {
             Ok(writer) => Ok(Some(Stronger { app, writer, sides })),
             Err(why) if sides.brings_workflows() => {
-                Err(self.refuse_workflows(client, repo, commits, Some(&why)).await?)
+                Err(self.refuse_workflows(client, repo, commits, Some(&why.to_string())).await?)
             }
-            Err(_) => Ok(None),
+            // The agent's own token may do, as if no App had been named.
+            Err(why) => {
+                tracing::info!(repo = repo.as_str(), number, app, %why, "GitHub: a merge goes without the fallback App");
+                Ok(None)
+            }
         }
     }
 

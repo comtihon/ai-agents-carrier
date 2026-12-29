@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_core::model::WorkflowRef;
 use carrier_core::ports::{KeyValueStore, Suspension};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_steps::{EffectKey, Effects};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::api::Repo;
 use super::apps::Needs;
 use super::events::{EventKind, GitHubEvent};
+use super::limits::{Place, Use};
 use super::merge;
 use super::policy::{GitHubPolicy, Rule};
 use super::readiness::{self, Look, Question};
@@ -56,6 +58,9 @@ pub(super) struct Held {
     /// The additional App that approves; `None`: the main one.
     #[serde(default)]
     pub app: Option<String>,
+    /// The workflow that chose it; none in older notes.
+    #[serde(default)]
+    pub workflow: Option<WorkflowRef>,
     pub repo: String,
     pub number: u64,
     pub installation: String,
@@ -235,7 +240,10 @@ async fn approve(router: &Router, policy: &GitHubPolicy, notes: &Followups, key:
         Look::Done(answer) if !answer.is_ready() => return Ok(End::Wait),
         Look::Done(_) => {}
     }
-    let writer = github.writer(held.app.as_deref(), &client, &repo, &Needs::REVIEW).await?.map_err(Error::Conflict)?;
+    // Its limits as they are now, not when the review was written.
+    let place = Place::Review { number: held.number, base: &held.base };
+    let app = held.app.as_deref().map(|app| Use { app, workflow: held.workflow.as_ref(), place });
+    let writer = github.writer(app, &client, &repo, &Needs::REVIEW).await??;
     let pull = Pull { client: &writer, repo: &repo, number: held.number };
     let review = Review { verdict: Verdict::Approve, head: &held.head, base: &held.base, text: &held.text };
     // A pass that died after the approval is not to repeat it.

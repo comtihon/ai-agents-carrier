@@ -104,6 +104,37 @@ pub struct WorkflowDefinition {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Which workflow is meant, for what outlives it: its id can be taken again
+/// once it is deleted, by anybody who creates workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRef {
+    pub id: String,
+    /// Set when it is created and never changed; `None`: not known.
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    /// Belongs to the deployment. People can neither create nor delete these,
+    /// and those read from files have the times of the files.
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+impl WorkflowRef {
+    /// Whether both are the same workflow, not only of the same id.
+    pub fn is_same(&self, other: &Self) -> bool {
+        // Not every store keeps more than milliseconds.
+        let made = |workflow: &Self| workflow.created_at.map(|at| at.timestamp_millis());
+        self.id == other.id
+            && self.readonly == other.readonly
+            && (self.readonly || made(self).is_some() && made(self) == made(other))
+    }
+}
+
+impl From<&WorkflowDefinition> for WorkflowRef {
+    fn from(workflow: &WorkflowDefinition) -> Self {
+        Self { id: workflow.id.clone(), created_at: Some(workflow.created_at), readonly: workflow.readonly }
+    }
+}
+
 impl WorkflowDefinition {
     pub fn step(&self, id: &str) -> Option<&Step> {
         self.steps.iter().find(|s| s.id == id)
