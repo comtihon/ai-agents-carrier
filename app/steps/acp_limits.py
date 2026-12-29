@@ -146,7 +146,8 @@ def classify_limit(
     the agent machine's time zone (Codex prints local times).
     """
     now = now or datetime.now(timezone.utc)
-    text = error_text(message, data)
+    # Codex writes "You’ve hit your usage limit" with a typographic apostrophe.
+    text = error_text(message, data).replace("\u2019", "'").replace("\u2018", "'")
     info = data if isinstance(data, dict) else {}
     short = re.sub(r"^Internal error:?\s*", "", text)[:500]
 
@@ -164,10 +165,24 @@ def classify_limit(
         return LimitInfo("quota_exhausted", None, short)
     meta_rejected = isinstance(rate_limit, dict) and rate_limit.get("status") == "rejected"
     if any(p in text for p in _CLAUDE_RESETTING) or _LEGACY_UNIX.search(text):
-        resets = (_from_meta(rate_limit) if meta_rejected else None) or parse_claude_reset(text, now, tz)
+        resets = (
+            (_from_meta(rate_limit) if meta_rejected else None)
+            or parse_claude_reset(text, now, tz)
+            or parse_codex_reset(text, now, tz)  # Codex without codex_error_info
+        )
         return LimitInfo("usage_limit", resets, short)
     if info.get("errorKind") == "rate_limit":
         return LimitInfo("usage_limit" if meta_rejected else "rate_limited", _from_meta(rate_limit) if meta_rejected else None, short)
     if info.get("errorKind") == "overloaded":
         return LimitInfo("overloaded", None, short)
-    return None
+    # Anything else that reads like a usage or rate limit (the text-level
+    # classifier every runtime shares).
+    from app.infrastructure.orchestration.usage_limits import is_usage_limit, reset_time
+
+    kind = is_usage_limit(text)
+    if kind is None:
+        return None
+    resets, _ = reset_time(text, now=now, tz=tz)
+    if kind == "usage_limit":
+        return LimitInfo("usage_limit", resets, short)
+    return LimitInfo("rate_limited", None, short)

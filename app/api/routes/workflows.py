@@ -37,13 +37,16 @@ from app.domain.models.graph_run import GraphRun, run_outcome
 from app.domain.models.brain_access import BrainAccess
 from app.domain.models.workflow_definition import WorkflowDefinition
 from app.infrastructure.config.graph_loader import build_runner_from_definition
+from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.orchestration.yaml_graph import (
     YamlGraphRunner,
     fail_run_ending_on_failed_step,
     merge_out_of_band_state,
+    park_run,
     soft_failure_of,
 )
 from app.infrastructure.orchestration import step_outputs as _step_outputs
+from app.infrastructure.orchestration.on_finish import run_on_finish
 from app.infrastructure.orchestration.step_outputs import (
     resolve_for_display,
     step_input_snapshot,
@@ -95,8 +98,11 @@ class WorkflowDefinitionRequest(BaseModel):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # Clean-up steps run once when a run ends (docs/workflows.md#on_finish).
+    on_finish: list[dict[str, Any]] = []
     ui: dict[str, Any] = Field(default_factory=dict)
     use_meta_llm: bool = True
+    fail_on_quota: bool = True
     use_storage: bool = False
     # Shared company memory ceiling for this workflow's agent steps.
     brain_access: BrainAccess = "none"
@@ -115,6 +121,8 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # None keeps the stored on_finish steps; [] removes them.
+    on_finish: list[dict[str, Any]] | None = None
     ui: dict[str, Any] = Field(default_factory=dict)
     # None (field omitted) keeps the stored value for every flag below, so a
     # client that predates a flag cannot silently reset it by PUTting a full
@@ -125,6 +133,7 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     # from the editor switched a workflow's storage back off, and the checkbox
     # appeared not to stick.
     use_meta_llm: bool | None = None
+    fail_on_quota: bool | None = None
     use_storage: bool | None = None
     brain_access: BrainAccess | None = None
     brain_write_prefixes: list[str] | None = None
@@ -133,6 +142,16 @@ class WorkflowDefinitionUpdateRequest(BaseModel):
     # With visibility "team": which team. Omitted = the caller's own (a
     # super admin may name any team; anyone else only their own).
     team_id: str | None = None
+
+
+def _guard_on_finish(workflow_id: str, steps: list[dict[str, Any]], on_finish: list[dict[str, Any]]) -> None:
+    """422 on an ``on_finish`` section the runner would refuse to load."""
+    from app.infrastructure.orchestration.on_finish import OnFinishConfigError, validate_on_finish
+
+    try:
+        validate_on_finish(on_finish, workflow_id, {str(s.get("id")) for s in steps if isinstance(s, dict)})
+    except OnFinishConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validated_brain_write_prefixes(prefixes: list[str]) -> list[str]:
@@ -331,6 +350,13 @@ async def _get_interrupt_payload(runner: YamlGraphRunner | None, run: GraphRun) 
     return {}
 
 
+def _pause_of(run: GraphRun) -> dict[str, Any] | None:
+    """The run's usage-limit pause (set while it waits in a runtime's quota queue)."""
+    if run.pause is not None:
+        return run.pause.model_dump(mode="json")
+    return None
+
+
 async def _run_response(
     run: GraphRun,
     runner: YamlGraphRunner | None = None,
@@ -358,6 +384,8 @@ async def _run_response(
         from app.infrastructure.orchestration.dynamic.node import child_summaries
         dynamic_jobs = await child_summaries(run_repository, run.id)
     snapshot = run.workflow_definition or {}
+    # Only a running run can be paused (a stale pause of an ended run is not shown).
+    pause = _pause_of(run) if run.status in ("running", "waiting_quota") else None
     return {
         "id": run.id,
         "workflow_id": run.graph_id,
@@ -389,6 +417,11 @@ async def _run_response(
             if run.waiting_transition is not None
             else None
         ),
+        # A step (or dynamic jobs) waiting out a runtime's usage limit: the run
+        # stays "running"; the UI shows "paused until <resume_at> (usage limit)".
+        "pause": pause,
+        "pending_reason": pause["reason"] if pause is not None else None,
+        "resume_at": pause["resume_at"] if pause is not None else None,
         "error": run.state.get("error") if run.status == "failed" else None,
         "metadata": {},
         "created_at": run.created_at.isoformat(),
@@ -432,7 +465,37 @@ async def _stream_graph(
     input_value: Any,
     base_url: str | None = None,
 ) -> None:
-    """Stream graph execution, updating step statuses in DB after each node."""
+    """Stream graph execution, updating step statuses in DB after each node.
+
+    Executes only while this replica holds the run's lease, as
+    ``stream_graph_to_pause`` does. Without it a run started, resumed, retried
+    or restarted from here had no owner, and once it went a minute without a
+    write the takeover sweeper "recovered" it while it still ran: a second
+    execution, with the first one's agents cut off from their credentials.
+    """
+    from app.application.run_ownership import resolve_ownership
+    from app.domain.exceptions import RunBusyError, RunOwnershipLostError
+
+    ownership = resolve_ownership(runner)
+    if ownership is None:
+        await _stream_graph_unheld(runner, run, container, input_value, base_url)
+        return
+    try:
+        async with ownership.hold(run):
+            await _stream_graph_unheld(runner, run, container, input_value, base_url)
+    except RunBusyError as exc:
+        logger.warning("%s", exc)
+    except RunOwnershipLostError as exc:
+        logger.warning("%s", exc)
+
+
+async def _stream_graph_unheld(
+    runner: YamlGraphRunner,
+    run: GraphRun,
+    container: ApplicationContainer,
+    input_value: Any,
+    base_url: str | None = None,
+) -> None:
     step_ids = [s["id"] for s in runner.steps]
 
     # Bind this run to the runner so node-body helpers
@@ -503,6 +566,10 @@ async def _stream_graph(
                 run.state = _fresh_state
                 run.touch()
                 await container.run_repository.update(run)
+    except QuotaParked as parked:
+        _persist_trace()
+        await park_run(runner, run, container.run_repository, parked)
+        return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
         # Attribute the failure only to a step we can identify with confidence:
@@ -556,6 +623,7 @@ async def _stream_graph(
         _persist_trace(extra_errors=[str(exc)])
         run.touch()
         await container.run_repository.update(run)
+        await run_on_finish(runner, run, container.run_repository)
         return
 
     snap = await runner.graph.aget_state(_config(run.id))
@@ -607,6 +675,7 @@ async def _stream_graph(
     _persist_trace()
     run.touch()
     await container.run_repository.update(run)
+    await run_on_finish(runner, run, container.run_repository)
 
     if run.status == "waiting_approval" and base_url and run.current_step:
         step = next((s for s in runner.steps if s["id"] == run.current_step), None)
@@ -801,7 +870,12 @@ def _guard_dynamic(steps: object) -> None:
 
     from app.infrastructure.orchestration.pubsub_publish import validate_pubsub_publish_steps
 
-    errors = validate_dynamic_steps(steps) + validate_pubsub_publish_steps(steps)
+    from app.domain.models.mcp_access import validate_mcp_access_steps
+
+    errors = (
+        validate_dynamic_steps(steps) + validate_pubsub_publish_steps(steps)
+        + validate_mcp_access_steps(steps)
+    )
     if errors:
         raise HTTPException(status_code=422, detail="; ".join(errors))
 
@@ -815,10 +889,11 @@ async def create_workflow(
     """Create a new workflow definition and store it in the backend."""
     _require_backend(container)
     assert container.workflow_backend is not None
-    _guard_sandbox(request, body.steps)
+    _guard_sandbox(request, body.steps + body.on_finish)
     _guard_dynamic(body.steps)
     await _guard_combined(container, body.steps, body.id)
-    integration = await _guard_integration(container, body.steps, body.visibility, body.team_id)
+    _guard_on_finish(body.id, body.steps, body.on_finish)
+    integration = await _guard_integration(container, body.steps + body.on_finish, body.visibility, body.team_id)
 
     existing = await container.workflow_backend.get(body.id)
     if existing is not None:
@@ -831,8 +906,10 @@ async def create_workflow(
         name=body.name,
         description=body.description,
         steps=normalize_edges(body.steps),
+        on_finish=body.on_finish,
         ui=body.ui,
         use_meta_llm=body.use_meta_llm,
+        fail_on_quota=body.fail_on_quota,
         use_storage=body.use_storage,
         brain_access=body.brain_access,
         brain_write_prefixes=_validated_brain_write_prefixes(body.brain_write_prefixes),
@@ -1132,7 +1209,20 @@ async def delete_run(
         raise HTTPException(status_code=404, detail="Run not found")
     await ensure_run_visible(container.workflow_backend, run)
     from app.services.agent_cleanup import cleanup_run_agents
-    await cleanup_run_agents(run_id, container.settings)
+    from app.application.runner_workspaces import spawn_remove_run_workspaces, _build_workspace_snapshot
+    # Snapshot workspace records BEFORE deleting the run document so the
+    # background removal task does not re-read a document that is about to
+    # be deleted.  Only remove for terminal-status runs; a live run's directory
+    # is still being written to.
+    # _build_workspace_snapshot reads BOTH the new runner_workspaces field AND
+    # legacy _runner_workspace_* state keys so old runs are covered too.
+    _FINAL_STATUSES = ("completed", "failed", "cancelled", "rejected")
+    if run.status in _FINAL_STATUSES:
+        _ws_snapshot = _build_workspace_snapshot(run)
+        spawn_remove_run_workspaces(run_id, container.run_repository, workspace_snapshot=_ws_snapshot)
+    # Agent cleanup (k8s/docker, broker grant revocation) — no workspace arg
+    # since workspace removal is handled separately above.
+    await cleanup_run_agents(run_id, container.settings, run_repository=None)
     # Drop the run's download manifest and unpin the streams it held. Without
     # the unpin those streams would keep their retention exemption for good and
     # the sweep would never reclaim them.
@@ -1286,7 +1376,7 @@ async def update_workflow(
     _require_backend(container)
     assert container.workflow_backend is not None
     if body.steps is not None:
-        _guard_sandbox(request, body.steps)
+        _guard_sandbox(request, body.steps + (body.on_finish or []))
         _guard_dynamic(body.steps)
         await _guard_combined(container, body.steps, workflow_id)
 
@@ -1302,6 +1392,8 @@ async def update_workflow(
         require_active=normalize_edges(body.steps) != normalize_edges(existing.steps or []),
     )
 
+    on_finish = list(existing.on_finish or []) if body.on_finish is None else body.on_finish
+    _guard_on_finish(workflow_id, body.steps, on_finish)
     await capture_inline_scripts(workflow_id, body.steps, container.script_backend)
 
     defn = WorkflowDefinition(
@@ -1309,9 +1401,13 @@ async def update_workflow(
         name=body.name,
         description=body.description,
         steps=normalize_edges(body.steps),
+        on_finish=on_finish,
         ui=body.ui,
         use_meta_llm=(
             existing.use_meta_llm if body.use_meta_llm is None else body.use_meta_llm
+        ),
+        fail_on_quota=(
+            existing.fail_on_quota if body.fail_on_quota is None else body.fail_on_quota
         ),
         use_storage=(
             existing.use_storage if body.use_storage is None else body.use_storage

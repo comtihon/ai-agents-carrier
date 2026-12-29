@@ -7,7 +7,8 @@
   manifest flow: exchange its ``code`` for the new App's credentials.
 * :class:`GitHubClient` — what carrier does *in* one installation, with a
   short-lived installation token: read pull requests, commits and checks;
-  merge, comment, label, create a branch and a pull request.
+  list open pull requests; merge, comment, label, create a branch and a
+  pull request.
 
 Tokens come from :class:`~app.infrastructure.integrations.github_app.GitHubAppTokenProvider`
 (cached until five minutes before expiry, registered with the secret masker)
@@ -58,7 +59,7 @@ class GitHubClient(Protocol):
 
     async def list_check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]: ...
 
-    async def combined_status(self, repo: str, sha: str) -> dict[str, Any]: ...
+    async def combined_status(self, repo: str, sha: str, *, page: int = 1) -> dict[str, Any]: ...
 
     async def merge_pull(self, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]: ...
 
@@ -67,6 +68,10 @@ class GitHubClient(Protocol):
     async def comment(self, repo: str, number: int, body: str) -> dict[str, Any]: ...
 
     async def add_labels(self, repo: str, number: int, labels: list[str]) -> list[dict[str, Any]]: ...
+
+    async def remove_label(self, repo: str, number: int, label: str) -> bool: ...
+
+    async def list_pulls(self, repo: str, *, state: str = "open", base: str | None = None) -> list[dict[str, Any]]: ...
 
     async def branch_sha(self, repo: str, branch: str) -> str: ...
 
@@ -109,13 +114,17 @@ class _Rest:
         self._provider = provider
         self._timeout = timeout_seconds
 
-    async def _send(self, method: str, path: str, token: str, body: Any = None, params: dict | None = None) -> httpx.Response:
+    async def _send(
+        self, method: str, path: str, token: str, what: str, body: Any = None, params: dict | None = None,
+    ) -> httpx.Response:
         client, owned = self._provider.http_client()
         try:
             return await client.request(
                 method, f"{self._provider.api_url}{path}", headers=_headers(token),
                 json=body, params=params, timeout=self._timeout,
             )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise GitHubApiError(f"GitHub {what} failed: {type(exc).__name__}") from exc
         finally:
             if owned:
                 await client.aclose()
@@ -125,7 +134,7 @@ class GitHubAppRestApi(_Rest):
     """:class:`GitHubAppApi` over REST with the App JWT."""
 
     async def _app(self, path: str, what: str, params: dict | None = None) -> Any:
-        resp = await self._send("GET", path, await self._provider.app_jwt(), params=params)
+        resp = await self._send("GET", path, await self._provider.app_jwt(), what, params=params)
         if resp.status_code != 200:
             raise _error(resp, what)
         return resp.json()
@@ -147,11 +156,14 @@ class GitHubAppRestApi(_Rest):
 
     async def list_installation_repositories(self, installation_id: int | str) -> list[str]:
         token = await self._provider.installation_token(installation_id=str(int(installation_id)))
+        what = "listing the installation's repositories"
         names: list[str] = []
         for page in range(1, _MAX_PAGES + 1):
-            resp = await self._send("GET", "/installation/repositories", token, params={"per_page": 100, "page": page})
+            resp = await self._send(
+                "GET", "/installation/repositories", token, what, params={"per_page": 100, "page": page},
+            )
             if resp.status_code != 200:
-                raise _error(resp, "listing the installation's repositories")
+                raise _error(resp, what)
             batch = resp.json().get("repositories") or []
             names.extend(str(r.get("full_name")) for r in batch if r.get("full_name"))
             if len(batch) < 100:
@@ -174,7 +186,7 @@ class GitHubRestClient(_Rest):
         resp = None
         for attempt in range(2):
             token = await self._provider.installation_token(installation_id=self.installation_id)
-            resp = await self._send(method, path, token, body, params)
+            resp = await self._send(method, path, token, what, body, params)
             if resp.status_code != 401 or attempt:
                 break
             self._provider.invalidate(installation_id=self.installation_id)
@@ -202,8 +214,11 @@ class GitHubRestClient(_Rest):
                 break
         return runs
 
-    async def combined_status(self, repo: str, sha: str) -> dict[str, Any]:
-        return await self._call("GET", f"/repos/{_check_repo(repo)}/commits/{sha}/status", "reading the commit status")
+    async def combined_status(self, repo: str, sha: str, *, page: int = 1) -> dict[str, Any]:
+        return await self._call(
+            "GET", f"/repos/{_check_repo(repo)}/commits/{sha}/status", "reading the commit status",
+            params={"per_page": 100, "page": int(page)},
+        )
 
     async def merge_pull(self, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]:
         # ``sha``: GitHub refuses the merge if the head moved since it was checked.
@@ -226,6 +241,35 @@ class GitHubRestClient(_Rest):
             "POST", f"/repos/{_check_repo(repo)}/issues/{int(number)}/labels", "adding labels",
             body={"labels": list(labels)},
         )
+
+    async def remove_label(self, repo: str, number: int, label: str) -> bool:
+        """Remove one label; ``False`` when the issue did not carry it."""
+        from urllib.parse import quote
+
+        try:
+            await self._call(
+                "DELETE", f"/repos/{_check_repo(repo)}/issues/{int(number)}/labels/{quote(label, safe='')}",
+                "removing a label",
+            )
+        except GitHubApiError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        return True
+
+    async def list_pulls(self, repo: str, *, state: str = "open", base: str | None = None) -> list[dict[str, Any]]:
+        pulls: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"state": state, "per_page": 100}
+        if base:
+            params["base"] = base
+        for page in range(1, _MAX_PAGES + 1):
+            batch = await self._call(
+                "GET", f"/repos/{_check_repo(repo)}/pulls", "listing pull requests", params={**params, "page": page},
+            )
+            pulls.extend(batch or [])
+            if len(batch or []) < 100:
+                break
+        return pulls
 
     async def branch_sha(self, repo: str, branch: str) -> str:
         data = await self._call("GET", f"/repos/{_check_repo(repo)}/git/ref/heads/{branch}", "reading the branch")

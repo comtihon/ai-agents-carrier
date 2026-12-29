@@ -447,6 +447,72 @@ async def test_pool_step_error_on_online_machine_is_not_a_failover(world, monkey
                              settings=object(), runner_hub=world.hub, agent_backend=world.agents_raw)
 
 
+@pytest.mark.asyncio
+async def test_run_leaves_its_member_out_of_quota_for_one_in_quota(world):
+    a, b = await _pool_of(world, "ann", "bob")
+    assert (await _assign(world, "run-1"))[0].agent_id == a.id
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await world.hub.backend.set_limit(a.runner_id, "claude", AgentLimit(until=later))
+    assert (await _assign(world, "run-1"))[0].agent_id == b.id
+    # Every member out of quota: the run keeps its own (it waits for the reset there).
+    await world.hub.backend.set_limit(b.runner_id, "claude", AgentLimit(until=later))
+    assert (await _assign(world, "run-1"))[0].agent_id == b.id
+
+
+def _limit_error():
+    from app.infrastructure.orchestration.usage_limits import UsageLimit, UsageLimitError
+
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    return UsageLimitError(UsageLimit(kind="usage_limit", message="You've hit your weekly limit",
+                                      resets_at=later, resume_at=later, source="reset"))
+
+
+@pytest.mark.asyncio
+async def test_pool_step_moves_to_an_in_quota_member_when_its_member_runs_out(world, monkeypatch):
+    """Prod: one member's Claude account hit its weekly limit; the step failed
+    as if the whole pool were out of quota while three members were free."""
+    from app.steps import acp_executor
+    from app.steps.acp_pool_executor import run_pool_agent
+    a, b = await _pool_of(world, "ann", "bob")
+    tasks = Tasks()
+    runners: list[str] = []
+
+    async def fake_run(**kw):
+        runners.append(kw["agent_def"].runner_id)
+        if len(runners) == 1:
+            later = datetime.now(timezone.utc) + timedelta(hours=1)
+            await world.hub.backend.set_limit(a.runner_id, "claude", AgentLimit(until=later))
+            raise _limit_error()
+        return {"result": "done"}
+
+    monkeypatch.setattr(acp_executor, "run_acp_agent", fake_run)
+    out = await run_pool_agent(agent_def=_pool_agent(), run_id="run-1", task_key="t", step={"id": "code"},
+                               settings=object(), runner_hub=world.hub, agent_backend=world.agents_raw,
+                               agent_task_repository=tasks)
+    assert out == {"result": "done"}
+    assert runners == [a.runner_id, b.runner_id]
+    assert (await world.pools_raw.get_assignment("eng", "run-1")).agent_id == b.id
+
+
+@pytest.mark.asyncio
+async def test_pool_step_usage_limit_with_no_member_in_quota_still_raises(world, monkeypatch):
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+    from app.steps import acp_executor
+    from app.steps.acp_pool_executor import run_pool_agent
+    a, b = await _pool_of(world, "ann", "bob")
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await world.hub.backend.set_limit(b.runner_id, "claude", AgentLimit(until=later))
+
+    async def fake_run(**kw):
+        await world.hub.backend.set_limit(kw["agent_def"].runner_id, "claude", AgentLimit(until=later))
+        raise _limit_error()
+
+    monkeypatch.setattr(acp_executor, "run_acp_agent", fake_run)
+    with pytest.raises(UsageLimitError):
+        await run_pool_agent(agent_def=_pool_agent(), run_id="run-1", task_key="t", step={"id": "code"},
+                             settings=object(), runner_hub=world.hub, agent_backend=world.agents_raw)
+
+
 class Runs:
     def __init__(self, parents: dict[str, str | None]) -> None:
         self.parents = parents

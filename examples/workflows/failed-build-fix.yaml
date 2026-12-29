@@ -75,7 +75,8 @@ steps:
       output = (
           "The GitHub Actions workflow '%s' failed on %s, commit %s (%s).\n"
           "Failed jobs:\n%s\n\n"
-          "Read the logs of the failed steps, find the cause, and fix it on a new "
+          "Read the logs of the failed steps with the tool get_check_logs before you "
+          "guess or compile, find the cause, and fix it on a new "
           "branch. Open a pull request against main. Do not disable or skip tests. "
           "If the failure is flaky or infrastructure-related, open no PR and "
           "explain why in root_cause."

@@ -1,0 +1,10 @@
+# LF in every checkout, on Windows too. Rust embeds scripts, workflows and test
+# data with `include_str!`, so a CRLF would end up in the program.
+# The files are LF in the repository already: no rule here renormalises any.
+*.rs        text eol=lf
+*.sh        text eol=lf
+/crates/**  text=auto eol=lf
+/scripts/** text=auto eol=lf
+/Cargo.toml text eol=lf
+/Cargo.lock text eol=lf
+/Dockerfile text eol=lf

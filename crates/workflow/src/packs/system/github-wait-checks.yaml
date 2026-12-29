@@ -1,0 +1,20 @@
+default_key: github-wait-checks
+pack_version: "1"
+name: "GitHub check waits"
+description: >-
+  Starts workflows that wait for a pull request's checks when the webhook was missed.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 60s
+    request_template: "GitHub check waits"
+    next: run
+  - id: run
+    type: maintenance
+    job: github.wait_checks
+    params: {max_gate_evaluations: 50}
+    output_key: result
+    next: END

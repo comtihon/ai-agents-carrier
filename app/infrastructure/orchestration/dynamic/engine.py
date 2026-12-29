@@ -21,7 +21,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -42,10 +42,18 @@ from app.infrastructure.orchestration.dynamic.dispatcher import (
     validate_jobs,
 )
 from app.infrastructure.orchestration.dynamic.meta_agent import MetaAction, MetaAgent, MetaDecision, MetaView
+from app.infrastructure.orchestration.usage_limits import (
+    RESUME_NOTE,
+    QuotaParked,
+    UsageLimit,
+    UsageLimitPolicy,
+    classify_usage_limit,
+    clock,
+)
 
 logger = logging.getLogger(__name__)
 
-StepStatus = Literal["run", "gate", "completed", "failed"]
+StepStatus = Literal["run", "gate", "completed", "failed", "needs_human"]
 
 # Situations about a job that stopped and waits: the decision must settle that job.
 _BLOCKING = ("question", "live_question", "needs_help", "failure")
@@ -63,6 +71,12 @@ class JobOutcome(BaseModel):
     # Messages sent to the running agent that it never took (it cannot take
     # messages mid-run, or finished first): the job runs again with them.
     unread_messages: list[str] = Field(default_factory=list)
+    # A failure on the runtime's usage limit, as the runner classified it
+    # (UsageLimit.to_dict()); None: the engine classifies ``error`` itself.
+    usage_limit: dict[str, Any] | None = None
+    # The agent reported a failure only a person can fix (a missing permission
+    # or credential): retrying it would fail the same way.
+    needs_human: bool = False
 
 
 class AttemptResult(JobOutcome):
@@ -148,12 +162,20 @@ JobRunner = Callable[[Job, JobAttempt, dict[str, Any], Callable[[str], Awaitable
 
 
 # Fields each category's agent is asked to return. execute_agent_step needs at
-# least one of them present; the rest are optional.
+# least one of them present; only REQUIRED_FIELDS must be there and non-empty.
+# The rest are optional: an agent must not fill `delegate` just to return
+# every field, since a non-empty one blocks the job.
+REQUIRED_FIELDS: dict[str, list[str]] = {
+    "planning": [],
+    "execution": [],
+    "validation": ["verdict"],
+    "integration": [],
+}
 OUTPUT_FIELDS: dict[str, list[str]] = {
     "planning": ["summary", "plan", "delegate"],
-    "execution": ["summary", "branch", "artifacts", "delegate"],
+    "execution": ["summary", "branch", "head_sha", "artifacts", "delegate"],
     "validation": ["verdict", "feedback", "handback_to", "summary"],
-    "integration": ["summary", "branch", "conflicts", "delegate"],
+    "integration": ["summary", "branch", "head_sha", "conflicts", "delegate"],
 }
 
 _INSTRUCTIONS: dict[str, str] = {
@@ -166,9 +188,11 @@ _INSTRUCTIONS: dict[str, str] = {
     "execution": (
         "You are an execution job in a multi-agent workflow. Do the work in your brief and only that: "
         "change only what your `owns` list names; other jobs work on the rest in parallel. "
-        "Return `summary` (what you changed and how you checked it), plus `branch` if you pushed code and "
-        "`artifacts` (paths/URLs of files you produced). If you are blocked on missing information, "
-        "return `delegate` with a precise request."
+        "Return `summary` (what you changed and how you checked it), plus `branch` and `head_sha` "
+        "(the commit SHA you pushed) if you pushed code, and `artifacts` (paths/URLs of files you "
+        "produced). If you are blocked on missing information, return `delegate` with a precise request. "
+        "Do not use `delegate` to ask for a review or test of finished work: the jobs that depend on yours "
+        "(validation included) start on their own once you finish."
     ),
     "validation": (
         "You are a validation job in a multi-agent workflow. Check the upstream jobs' results against the "
@@ -220,7 +244,34 @@ def _help_request(output: dict[str, Any] | None) -> str | None:
         return None
     if isinstance(raw, dict):
         return raw.get("request") or json.dumps(raw, ensure_ascii=False)
-    return str(raw)
+    text = str(raw).strip()
+    # Agents told to return every field write a placeholder when they need nothing.
+    if text.lower().strip(".") in _NO_REQUEST:
+        return None
+    return text
+
+
+def _needs_human_reason(result: JobOutcome) -> str:
+    """Why a person is needed, in the agent's own words when it gave any.
+
+    An agent that ends with ``step_status: needs_human`` often explains itself
+    in the job's ``delegate`` request (or its ``summary``) instead of
+    ``step_error``; without this the question would read "no reason given".
+    """
+    error = (result.error or "").strip()
+    explained = error and not error.endswith("no reason given")
+    if explained:
+        return error
+    detail = _help_request(result.output)
+    if not detail and isinstance(result.output, dict):
+        summary = result.output.get("summary")
+        detail = str(summary).strip() if summary else None
+    if detail:
+        return f"the agent needs a person: {_truncate(detail, 4000)}"
+    return error or "the agent needs a person"
+
+
+_NO_REQUEST = frozenset({"", "none", "null", "nil", "n/a", "na", "no", "-", "nothing", "not needed", "false"})
 
 
 class JobDag:
@@ -234,6 +285,10 @@ class JobDag:
         request: str,
         run_id: str,
         workspace: dict[str, Any] | None = None,
+        runtime_keys: dict[str, str] | None = None,
+        limit_policy: UsageLimitPolicy | None = None,
+        fail_on_quota: bool = True,
+        blocked: dict[str, datetime | None] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -242,6 +297,25 @@ class JobDag:
         self.request = request
         self.run_id = run_id
         self.workspace = workspace or {}
+        # agent id → the quota it shares with others (runner agent, pool).
+        self.runtime_keys = runtime_keys or {}
+        self._limit_policy = limit_policy
+        # A job's runtime out of quota fails the run (True) or the job waits
+        # in the runtime's queue (app.application.quota_queue).
+        self.fail_on_quota = fail_on_quota
+        # Runtimes the quota queue does not let this run use now (key → until
+        # when it is locked, None: runs queued ahead of it), read before the pass.
+        self.blocked: dict[str, datetime | None] = dict(blocked or {})
+        # What the pass did with runtimes, for the queue to carry out after it:
+        # limits hit (key, limit), runtimes queued behind (key), runtimes done with (key).
+        self.quota_hits: list[tuple[str, UsageLimit]] = []
+        self.quota_waits: list[str] = []
+        # (key, answered): answered False when the attempt failed for another
+        # reason, which is no proof the runtime has quota again.
+        self.quota_done: list[tuple[str, bool]] = []
+        # The meta-LLM's account is out of quota while attempts still run: its
+        # situations stay open and are asked again on the next pass.
+        self.meta_parked = False
         self._step = Step(status="run")
         # Live questions not yet answered, by job id: (attempt, child run id).
         self._live: dict[str, tuple[int, str | None]] = {}
@@ -265,7 +339,7 @@ class JobDag:
         return self._step
 
     async def _schedule(self, events: list[Event], resolution: dict[str, Any] | None, stopped: bool) -> StepStatus:
-        if self.state.status in ("completed", "failed"):
+        if self.state.status in ("completed", "failed", "needs_human"):
             return self.state.status  # type: ignore[return-value]
         self._load_live()
         for event in events:
@@ -293,9 +367,11 @@ class JobDag:
                 break
             if self.state.situations:
                 await self._consult()
+                if self.meta_parked:
+                    break
                 continue
             launches = self._launch_ready()
-            if launches or self.state.running() or self._phase_over():
+            if launches or self.state.running() or self._phase_over() or self.wake_at() is not None:
                 break
             self._situation("phase_done")
         else:
@@ -308,7 +384,9 @@ class JobDag:
         if self.state.open_decisions():
             self.state.status = "waiting_approval"
             return "gate"
-        if self.state.running():
+        if self.state.running() or self.wake_at() is not None:
+            # Running attempts, or jobs waiting out a usage limit: the graph
+            # waits for events or for the earliest resume time.
             self.state.status = "running"
             return "run"
         if self.state.situations:
@@ -344,6 +422,17 @@ class JobDag:
                 self._live[job.id] = (attempt.n, event.child_run_id)
             return
         if attempt.status != "running":
+            if (
+                not isinstance(event, LostAttempt)
+                and job.status == "running"
+                and job.last is attempt
+                and attempt.status in ("finished", "failed", "needs_input")
+            ):
+                # The result was mirrored onto the attempt (record_attempt)
+                # but the process stopped before the job was settled. Settle
+                # it now; dropping it would leave a running job with no live
+                # task, and wait() would adopt the same result forever.
+                self._record(job, attempt, event)
             return  # already settled (stopped, or reported twice)
         # Cancelled from outside (shutdown, the workflow task stopped): not the
         # agent's failure, so it costs no retry. Stops decided here never get
@@ -365,6 +454,7 @@ class JobDag:
         attempt.output = result.output
         attempt.error = result.error
         attempt.questions = result.questions
+        attempt.needs_human = result.needs_human
         attempt.status = result.status  # type: ignore[assignment]
         self._live.pop(job.id, None)
         self.state.situations = [s for s in self.state.situations if not (s.kind == "live_question" and s.job_id == job.id)]
@@ -372,12 +462,48 @@ class JobDag:
             return  # stopped while it ran: the result is kept, nothing follows from it
 
         if result.status == "needs_input":
+            # The agent answered (with questions): its runtime has quota, and
+            # waiting for the answer must not hold it for anyone.
+            self._quota_done(job)
             job.status = "waiting"
             self._situation("question", job, attempt.n, {"questions": result.questions})
             return
 
         if result.status == "failed":
+            limit = self._usage_limit(job, result)
+            if limit is not None:
+                key = self.quota_key(job.agent_id)
+                self.quota_hits.append((key, limit))
+                if self.fail_on_quota:
+                    attempt.usage_limit = limit.to_dict()
+                    self._fail(
+                        f"job {job.id}: runtime '{key}' of agent '{job.agent_id}' is out of quota "
+                        f"({limit.message or limit.kind}); the workflow has fail_on_quota on, so the run fails "
+                        "instead of waiting"
+                    )
+                    return
+                self._defer(job, attempt, limit)
+                return
+            # A validation job whose output contains a fail verdict is a review
+            # result, not an infrastructure failure.  Route it deterministically
+            # instead of retrying the validator against the same unchanged work.
+            if job.category == "validation" and _verdict_failed(result.output):
+                self._quota_done(job, answered=False)
+                output = result.output or {}
+                feedback = output.get("feedback") or output.get("summary") or result.error or "validation failed"
+                handback = _as_list(output.get("handback_to"))
+                self.state.log("verdict_fail_in_failed_attempt", job.id, str(feedback)[:300])
+                self._handback_or_escalate(job, attempt.n, str(feedback), handback)
+                return
+            self._quota_done(job, answered=False)
             self.state.log("attempt_failed", job.id, result.error or "")
+            job.limit_since, job.limit_waits = None, 0
+            if result.needs_human:
+                # Neither a retry nor a meta-agent rearrangement can grant a
+                # permission or credential; working around it (dropping the
+                # change, pinning an older version) would hide what is needed.
+                self._needs_human(f"job {job.id}: {_needs_human_reason(result)}")
+                return
             if self._retries_left(job):
                 job.status = "pending"
                 job.pending_reason = "retry"
@@ -388,7 +514,42 @@ class JobDag:
             return
 
         job.status = "finished"
+        job.limit_since, job.limit_waits = None, 0
+        self._quota_done(job)
         self.state.log("attempt_finished", job.id, str((result.output or {}).get("summary", ""))[:300])
+        # R7: track head_sha for execution jobs; detect stale reworks (coder pushed nothing new)
+        if job.category == "execution":
+            new_sha = str((result.output or {}).get("head_sha") or "")
+            if not new_sha and attempt.reason == "rewind" and self.state.job_head_sha.get(job.id):
+                # An earlier attempt reported a head_sha, so the repo is git-backed:
+                # a rework that omits it cannot be checked for a new commit.
+                self.state.log("head_sha_missing", job.id, "rework attempt reported no head_sha")
+                self._escalate(
+                    f"Execution job '{job.id}' was asked to rework but did not report `head_sha`, "
+                    f"although an earlier attempt did; cannot verify a new commit was pushed.",
+                    job, attempt.n,
+                )
+                return
+            if new_sha:
+                self.state.job_head_sha[job.id] = new_sha
+                # After a rewind: if a pending validator already reviewed this sha, the coder
+                # made no new commit → no point re-running the validator; escalate instead.
+                for vj in self.state.jobs:
+                    if (vj.category == "validation"
+                            and vj.status == "pending"
+                            and job.id in vj.depends_on
+                            and new_sha == self.state.validator_last_sha.get(vj.id, "")):
+                        self.state.log(
+                            "stale_sha_detected", job.id,
+                            f"sha={new_sha!r} already reviewed by '{vj.id}'; skipping validator re-run",
+                        )
+                        self._escalate(
+                            f"Execution job '{job.id}' was asked to rework but pushed sha "
+                            f"{new_sha!r}, which validator '{vj.id}' already reviewed — "
+                            f"the coder pushed no new commit.",
+                            job, attempt.n,
+                        )
+                        return
         if result.unread_messages:
             # The agent finished before it could take what it was told: run it
             # again with the messages (they are in its notes).
@@ -396,16 +557,304 @@ class JobDag:
             self.state.log("messages_unread", job.id, " / ".join(result.unread_messages)[:500])
             return
         ask = _help_request(result.output)
+        if ask and self._is_handoff(job, result.output or {}, ask):
+            # Not blocked: a finished job's note for the jobs that run after it
+            # anyway (e.g. "QA should rerun the tests"). Pass it on; no meta-agent.
+            for nxt in self._downstream(job):
+                nxt.note(f"handoff:{job.id}", ask)
+            self.state.log("handoff", job.id, ask[:300])
+            ask = None
         if ask:
             job.status = "waiting"
             self._situation("needs_help", job, attempt.n, {"request": ask, "output": _truncate(result.output, 4000)})
             return
         if job.category == "validation" and _verdict_failed(result.output):
             output = result.output or {}
-            self._situation("change_request", job, attempt.n, {
-                "feedback": output.get("feedback") or output.get("summary") or "validation failed",
-                "suggested_targets": _as_list(output.get("handback_to")),
-            })
+            feedback = output.get("feedback") or output.get("summary") or "validation failed"
+            handback = _as_list(output.get("handback_to"))
+            self._handback_or_escalate(job, attempt.n, feedback, handback)
+
+    def _downstream(self, job: Job) -> list[Job]:
+        """Jobs still to run that depend on *job*."""
+        return [j for j in self.state.jobs if job.id in j.depends_on and j.status not in ("finished", "cancelled")]
+
+    def _is_handoff(self, job: Job, output: dict[str, Any], ask: str) -> bool:
+        """*ask* is a finished job's hand-off to its downstream jobs, not a request for help.
+
+        An execution or integration job that pushed its work (``head_sha``) and
+        addresses a job that already waits for it (by job id, or by the id of
+        the agent that runs it) is done: the downstream job runs next
+        regardless, so answering the "request" only reruns this job.
+        """
+        if job.category not in ("execution", "integration") or not output.get("head_sha"):
+            return False
+        return any(j.id in ask or (j.agent_id and j.agent_id in ask) for j in self._downstream(job))
+
+    # ── deterministic coder ⇄ validator loop ────────────────────────────────
+
+    def _handback_or_escalate(
+        self,
+        validator: Job,
+        attempt: int,
+        feedback: str,
+        handback: list[str],
+    ) -> None:
+        """Route a validator's verdict-fail back to the execution job(s) that must redo their work.
+
+        Deterministic (no meta-agent call): the engine rewinds the execution
+        job(s) named in *handback*, or — when empty — the execution jobs the
+        validator depends on. When no targets are found the step escalates to
+        ``needs_human`` immediately (no last-resort fallback).
+
+        Review rounds are counted per execution target (not per validator); when
+        the budget is exhausted the step ends with ``needs_human`` (bypass) or a
+        failure situation for the meta-agent/human (other modes).
+
+        Sibling validators and other dependents of a rewound target are also
+        cascade-reset (``upstream_changed``) so stale PASSes from a previous
+        head are invalidated.
+        """
+        # R10: build the set of jobs that must not become targets
+        # (the validator itself + everything that transitively depends on it).
+        forbidden = {validator.id} | {d.id for d in self._dependents(validator.id)}
+
+        # Find the execution jobs to rewind, excluding forbidden ones.
+        targets: list[Job] = []
+        if handback:
+            for jid in handback:
+                if jid in forbidden:
+                    continue  # R10: skip validator itself and its dependents
+                job = self.state.job(jid)
+                if job is not None and job.active:
+                    targets.append(job)
+        if not targets:
+            # Default: execution jobs this validator directly depends on.
+            for jid in validator.depends_on:
+                if jid in forbidden:
+                    continue
+                job = self.state.job(jid)
+                if job is not None and job.active and job.category == "execution":
+                    targets.append(job)
+        if not targets:
+            # R7 / R11: no targets found → needs_human instead of a last-resort fallback
+            self.state.log(
+                "handback_no_targets", validator.id,
+                f"verdict-fail but no execution targets found; handback_to={handback!r}",
+            )
+            self._escalate(
+                f"Validator '{validator.id}' returned verdict:fail but no execution targets "
+                f"were found (handback_to was empty and the validator has no execution "
+                f"dependencies). Last feedback:\n{feedback}",
+                validator, attempt,
+            )
+            return
+
+        # R14: count review rounds per execution target (not per validator)
+        target_rounds = {t.id: self.state.review_rounds.get(t.id, 0) + 1 for t in targets}
+        budget = self.config.limits.max_review_rounds
+        over_budget = [tid for tid, r in target_rounds.items() if r > budget]
+
+        if over_budget:
+            question = (
+                f"Execution job(s) {over_budget} have exhausted {budget} review round(s) "
+                f"with validator '{validator.id}'. Last feedback:\n{feedback}"
+            )
+            self.state.log(
+                "review_rounds_exhausted", validator.id,
+                f"over_budget={over_budget} budget={budget}: "
+                + ("escalating to needs_human" if self.config.automation == "bypass"
+                   else "raising escalation gate"),
+            )
+            # R8: in bypass → needs_human; in other modes → failure situation (meta-agent/human)
+            if self.config.automation == "bypass":
+                self._needs_human(question)
+            else:
+                validator.status = "waiting"
+                self._situation("failure", validator, attempt, {
+                    "error": f"review budget exhausted after {budget} round(s): {feedback}",
+                    "attempts": len(validator.attempts),
+                })
+            return
+
+        # R14: commit the updated round counts
+        for t in targets:
+            self.state.review_rounds[t.id] = target_rounds[t.id]
+
+        rounds_text = ", ".join(f"{tid}={r}" for tid, r in target_rounds.items())
+        self.state.log(
+            "handback", validator.id,
+            f"rounds [{rounds_text}] budget={budget}: routing feedback to {[t.id for t in targets]}",
+        )
+
+        # R7: record the sha the validator is reviewing now so stale reworks can be detected
+        for target in targets:
+            current_sha = self.state.job_head_sha.get(target.id, "")
+            if current_sha:
+                self.state.validator_last_sha[validator.id] = current_sha
+
+        # Rewind each execution target with the validator's feedback.
+        for target in targets:
+            round_n = target_rounds[target.id]
+            self._reset(target, "rewind")
+            target.note(f"validator:{validator.id}", f"round {round_n}/{budget}: {feedback}")
+            # R6: cascade-reset every active dependent of this target (sibling validators,
+            # integrators) so stale PASSes from the previous head are invalidated.
+            for dep in self._dependents(target.id):
+                if dep.id == validator.id:
+                    continue  # the validator is reset separately below
+                if dep.status in ("finished", "failed", "skipped", "waiting", "running"):
+                    self._reset(dep, "upstream_changed")
+                    dep.note(
+                        "system",
+                        f"Upstream job '{target.id}' is being redone "
+                        f"(round {round_n}/{budget}): {feedback[:200]}",
+                    )
+
+        # Reset the validator itself so it re-runs after the coders finish.
+        self._reset(validator, "upstream_changed")
+        validator.note(
+            "system",
+            f"Rewound to validate again after coder feedback "
+            f"(round {max(target_rounds.values())}/{budget}).",
+        )
+        # Ensure the validator waits for all rewound targets.
+        validator.depends_on = list(dict.fromkeys(
+            [*validator.depends_on, *(t.id for t in targets)]
+        ))
+
+    # ── needs_human (bypass-mode terminal outcome) ────────────────────────────
+
+    def _escalate(self, question: str, job: Job, attempt: int | None) -> None:
+        """Bypass: end the step as needs_human. Other modes: a failure situation for the meta-agent/human."""
+        if self.config.automation == "bypass":
+            self._needs_human(question)
+            return
+        job.status = "waiting"
+        self._situation("failure", job, attempt, {"error": question, "attempts": len(job.attempts)})
+
+    def _needs_human(self, question: str) -> None:
+        """Finish the step as 'needs_human': surface the question without failing.
+
+        The step output includes ``needs_human: true`` and
+        ``needs_human_question`` so a workflow can route to a help step (e.g.
+        post a PR comment and add a ``carrier-needs-human`` label).
+
+        Sets ``state.finished = True`` so that ``_phase_over()`` immediately
+        returns True; ``schedule()`` will call ``_finish_or_fail()`` which
+        checks ``needs_human`` first and ends cleanly.
+        """
+        # An old gate must not relaunch jobs after the step has ended.
+        for d in self.state.open_decisions():
+            d.resolved, d.approved, d.reason = True, False, "superseded by needs_human"
+        self.state.needs_human = True
+        self.state.needs_human_question = question
+        self.state.finished = True
+        self.state.situations.clear()  # prevent another meta-agent call
+        self._stop_all()               # cancel any still-running attempts
+        self.state.log("needs_human", None, question)  # R16: full question (capped by DagEvent at 2000)
+
+    # ── usage limits ────────────────────────────────────────────────────────
+
+    @property
+    def limit_policy(self) -> UsageLimitPolicy:
+        if self._limit_policy is None:
+            self._limit_policy = UsageLimitPolicy.from_settings()
+        return self._limit_policy
+
+    def _usage_limit(self, job: Job, result: AttemptResult) -> UsageLimit | None:
+        """The usage limit (or empty credits) *result* failed on; None for any other failure."""
+        if result.usage_limit:
+            return UsageLimit.from_dict(result.usage_limit)
+        return classify_usage_limit(result.error, now=clock().now(), policy=self.limit_policy)
+
+    def quota_key(self, agent_id: str) -> str:
+        """The runtime whose quota *agent_id* uses: its runner agent or pool, else the agent."""
+        return self.runtime_keys.get(agent_id) or f"agent:{agent_id}"
+
+    def _quota_done(self, job: Job, answered: bool = True) -> None:
+        key = self.quota_key(job.agent_id)
+        if (key, answered) not in self.quota_done:
+            self.quota_done.append((key, answered))
+
+    def _queue_behind(self, job: Job, key: str, until: datetime | None) -> None:
+        """*job*'s runtime is locked, or other runs wait for it: the job waits in its queue."""
+        resume_at = until or clock().now() + timedelta(seconds=self.limit_policy.retry_s)
+        job.pending_reason = "usage_limit"
+        job.resume_at = resume_at
+        job.limit_since = job.limit_since or clock().now()
+        for k in self._limit_keys(job.agent_id):
+            current = self.state.limited.get(k)
+            if current is None or current < resume_at:
+                self.state.limited[k] = resume_at
+        if key not in self.quota_waits:
+            self.quota_waits.append(key)
+            self.state.log("usage_limit", job.id, f"runtime {key} of agent {job.agent_id} is out of quota; queued behind it")
+
+    def limited_keys(self) -> list[str]:
+        """Runtimes the jobs waiting for quota need, the earliest resume first."""
+        waiting = sorted(
+            (j for j in self.state.jobs if j.status == "pending" and j.pending_reason == "usage_limit"),
+            key=lambda j: j.resume_at or clock().now(),
+        )
+        keys: list[str] = []
+        for job in waiting:
+            key = self.quota_key(job.agent_id)
+            if key not in keys:
+                keys.append(key)
+        return keys
+
+    def lift(self, keys: Iterable[str]) -> None:
+        """The quota queue let this run use *keys* again: their waiting jobs may start now."""
+        lifted = set(keys)
+        for job in self.state.jobs:
+            if job.status == "pending" and self.quota_key(job.agent_id) in lifted:
+                job.resume_at = None
+                for k in self._limit_keys(job.agent_id):
+                    self.state.limited.pop(k, None)
+        for key in lifted:
+            self.state.limited.pop(key, None)
+
+    def _defer(self, job: Job, attempt: JobAttempt, limit: UsageLimit) -> None:
+        """Wait out a usage limit: no retry used, no meta-agent; the job runs again at resume_at."""
+        now = clock().now()
+        attempt.usage_limit = limit.to_dict()
+        job.status, job.pending_reason = "pending", "usage_limit"
+        job.resume_at = limit.resume_at
+        job.limit_since = job.limit_since or now
+        if limit.resets_at is None:
+            job.limit_waits += 1
+        for key in self._limit_keys(job.agent_id):
+            current = self.state.limited.get(key)
+            if current is None or current < limit.resume_at:
+                self.state.limited[key] = limit.resume_at
+        self.state.log(
+            "usage_limit", job.id,
+            f"agent {job.agent_id} hit its usage limit; resuming at {limit.resume_at.isoformat()} "
+            f"({'reset ' + limit.resets_at.isoformat() if limit.resets_at else 'reset unknown, retry'}): {limit.message}",
+        )
+        logger.info(
+            "dynamic job %s (agent %s): usage limit, paused until %s",
+            job.id, job.agent_id, limit.resume_at.isoformat(),
+        )
+
+    def _limit_keys(self, agent_id: str) -> list[str]:
+        keys = [f"agent:{agent_id}"]
+        if self.runtime_keys.get(agent_id):
+            keys.append(self.runtime_keys[agent_id])
+        return keys
+
+    def _blocked_until(self, job: Job, now: datetime) -> datetime | None:
+        """When *job* may start at the earliest, if that is still ahead (usage limits)."""
+        times = [job.resume_at] if job.resume_at is not None else []
+        times += [t for k in self._limit_keys(job.agent_id) if (t := self.state.limited.get(k)) is not None]
+        latest = max(times, default=None)
+        return latest if latest is not None and latest > now else None
+
+    def wake_at(self) -> datetime | None:
+        """The earliest time a job waiting out a usage limit may start; None when none waits."""
+        now = clock().now()
+        times = [t for j in self.state.jobs if j.status == "pending" and (t := self._blocked_until(j, now)) is not None]
+        return min(times, default=None)
 
     def _retries_left(self, job: Job) -> bool:
         """Failed attempts since the job last ran for another reason, against the budget."""
@@ -431,10 +880,30 @@ class JobDag:
         if rejection is not None:
             situations.append(Situation(kind="rejected", detail=rejection))
         view = MetaView(request=self.request, config=self.config, roster=self.roster, dag=self.state, situations=situations)
+        self.meta_parked = False
         try:
             decision = await self.meta.decide(view, lambda d: self.validate(d, situations))
         except DispatcherError as exc:
+            if self.config.automation == "bypass":
+                # In bypass mode, an unrecoverable meta-agent answer should not
+                # fail the run and discard finished work.  Surface it as
+                # needs_human so the workflow can post a PR comment.
+                question = (
+                    f"The meta-agent could not produce a valid decision after repair.\n"
+                    f"Error: {exc}\n"
+                    f"Situations: {[s.kind for s in situations]}"
+                )
+                self.state.log("meta_repair_failed", None, str(exc)[:500])
+                self._needs_human(question)
+                return
             self._fail(str(exc))
+            return
+        except QuotaParked:
+            if not self.state.running():
+                raise  # nothing else to do: park the run
+            # Attempts still run: let them finish, ask again on the next pass.
+            self.meta_parked = True
+            self.state.log("meta_quota_wait", None, "meta-LLM out of quota; asking again when attempts finish")
             return
         self.state.situations = []
         kind = self._kind_of(decision, situations)
@@ -555,7 +1024,9 @@ class JobDag:
         if errors:
             return errors
         trial = JobDag(config=self.config, state=self.state.model_copy(deep=True), meta=self.meta,
-                       roster=self.roster, request=self.request, run_id=self.run_id, workspace=self.workspace)
+                       roster=self.roster, request=self.request, run_id=self.run_id, workspace=self.workspace,
+                       runtime_keys=self.runtime_keys, limit_policy=self._limit_policy,
+                       fail_on_quota=self.fail_on_quota, blocked=self.blocked)
         trial._live = dict(self._live)
         try:
             trial._apply(decision, situations, dry_run=True)
@@ -563,7 +1034,11 @@ class JobDag:
             return [str(exc)]
         errors += trial._structure_errors()
         kinds = {a.kind for a in decision.actions}
-        if kinds & {"finish", "fail"}:
+        bypass = self.config.automation == "bypass"
+        # R9: needs_human must be the only action in a decision
+        if "needs_human" in kinds and len(decision.actions) > 1:
+            errors.append("needs_human: must be the only action in a decision")
+        if kinds & {"finish", "fail", "needs_human"}:
             return errors
         settled = {jid for a in decision.actions for jid in ([a.job_id] if a.job_id else []) + list(a.job_ids)}
         for s in situations:
@@ -572,10 +1047,14 @@ class JobDag:
                 if job is not None and job.active:
                     errors.append(
                         f"job {s.job_id!r} waits on its {s.kind.replace('_', ' ')}: "
-                        "answer, rewind, message, remove it or ask a human"
+                        + ("answer, rewind, message, remove it or use needs_human" if bypass
+                           else "answer, rewind, message, remove it or ask a human")
                     )
-        if any(s.kind in _PHASE for s in situations) and not kinds & {"add_jobs", "ask_human", "rewind", "update_job"}:
-            errors.append("plan the next jobs (add_jobs), finish, fail, or ask a human")
+        if any(s.kind in _PHASE for s in situations) and not kinds & {"add_jobs", "ask_human", "needs_human", "rewind", "update_job"}:
+            errors.append(
+                "plan the next jobs (add_jobs), finish, fail, or use needs_human" if bypass
+                else "plan the next jobs (add_jobs), finish, fail, or ask a human"
+            )
         return errors
 
     def _check_action(self, a: MetaAction) -> list[str]:
@@ -586,10 +1065,12 @@ class JobDag:
             return [f"{name}: job_ids is required"]
         if a.kind == "add_jobs" and not a.jobs:
             return ["add_jobs: jobs is empty"]
-        if a.kind in ("answer", "message", "ask_human", "fail") and not a.text.strip():
+        if a.kind in ("answer", "message", "ask_human", "needs_human", "fail") and not a.text.strip():
             return [f"{name}: text is required"]
         if a.kind == "ask_human" and self.config.automation == "bypass":
-            return ["ask_human: nobody answers in bypass mode; decide yourself"]
+            return ["ask_human: nobody answers in bypass mode; use needs_human instead"]
+        if a.kind == "needs_human" and self.config.automation != "bypass":
+            return ["needs_human: only valid in bypass mode"]
         errors = []
         for jid in ([a.job_id] if a.job_id else []) + list(a.job_ids):
             job = self.state.job(jid)
@@ -628,6 +1109,8 @@ class JobDag:
             self.state.rearrangements += 1
         for action in decision.actions:
             getattr(self, f"_do_{action.kind}")(action, created_by)
+            if action.kind == "needs_human":
+                break  # R9: needs_human is terminal; don't apply any subsequent actions
         if self.state.status == "planning" and self.state.jobs:
             self.state.status = "running"
 
@@ -644,6 +1127,11 @@ class JobDag:
         updated = Job.model_validate({**job.model_dump(), **a.changes})  # raises on malformed changes
         for key in a.changes:
             setattr(job, key, getattr(updated, key))
+        if "agent_id" in a.changes and job.resume_at is not None:
+            # Moved off the agent whose usage limit it waited out.
+            job.resume_at = None
+            if job.pending_reason == "usage_limit":
+                job.pending_reason = "rewind"
         if job.status in ("finished", "failed", "skipped", "waiting"):
             job.status, job.pending_reason = "pending", job.pending_reason or "rewind"
         self.state.log("job_updated", job.id, ", ".join(a.changes))
@@ -692,6 +1180,10 @@ class JobDag:
             payload={"question": a.text, "job_id": a.job_id},
         ))
         self.state.log("ask_human", a.job_id, a.text)
+
+    def _do_needs_human(self, a: MetaAction, created_by: str) -> None:
+        """Bypass-only terminal action: surface the question without failing the step."""
+        self._needs_human(a.text)
 
     def _do_finish(self, a: MetaAction, created_by: str) -> None:
         for job in self.state.active_jobs():
@@ -805,14 +1297,34 @@ class JobDag:
         for job in running:
             per_agent[job.agent_id] = per_agent.get(job.agent_id, 0) + 1
         launches: list[Launch] = []
+        now = clock().now()
+        for key, until in list(self.state.limited.items()):
+            if until <= now:
+                del self.state.limited[key]
         for job in self._ready():
             if len(running) + len(launches) >= self.config.limits.max_parallel:
                 break
+            key = self.quota_key(job.agent_id)
+            if key in self.blocked:
+                if self.fail_on_quota:
+                    self._fail(
+                        f"job {job.id}: runtime '{key}' of agent '{job.agent_id}' is out of quota; the workflow "
+                        "has fail_on_quota on, so the run fails instead of waiting"
+                    )
+                    break
+                self._queue_behind(job, key, self.blocked[key])
+                continue
+            if self._blocked_until(job, now) is not None:
+                continue  # its agent is out of quota until then
             entry = self.config.pool_entry(job.agent_id)
             cap = entry.max_instances if entry else 1
             if per_agent.get(job.agent_id, 0) >= cap:
                 continue
             per_agent[job.agent_id] = per_agent.get(job.agent_id, 0) + 1
+            if job.pending_reason == "usage_limit":
+                job.note("system", RESUME_NOTE)
+                job.pending_reason = "resume"
+            job.resume_at = None
             fresh = job.new_notes()
             attempt = JobAttempt(
                 n=len(job.attempts) + 1,
@@ -839,11 +1351,20 @@ class JobDag:
             dep = self.state.job(dep_id)
             if dep is not None and dep.output is not None:
                 upstream[dep_id] = {"agent": dep.agent_id, "category": dep.category, "title": dep.title, "output": _truncate(dep.output)}
+        instructions = _INSTRUCTIONS[job.category]
+        # R13: when re-doing work after validator feedback, remind the coder to push and report head_sha
+        if job.category == "execution" and attempt.reason == "rewind":
+            instructions = instructions + (
+                "\n\nYou are reworking a previous submission. "
+                "Continue from the branch's current state, address the findings in your feedback, "
+                "push your changes, and report the new commit SHA as `head_sha` in your output "
+                "(required: a rework without a new `head_sha` is escalated to a human)."
+            )
         payload: dict[str, Any] = {
             "request": self.request,
             "task": job.prompt,
             "job": {"id": job.id, "category": job.category, "title": job.title, "attempt": attempt.n, "owns": job.owns},
-            "instructions": _INSTRUCTIONS[job.category],
+            "instructions": instructions,
         }
         if upstream:
             payload["upstream"] = upstream
@@ -889,6 +1410,11 @@ class JobDag:
     # ── the end ─────────────────────────────────────────────────────────────
 
     def _finish_or_fail(self) -> StepStatus:
+        # R5: needs_human is a distinct terminal status, not "completed".
+        if self.state.needs_human:
+            self.state.status = "needs_human"
+            self.state.log("completed", None, "needs_human")
+            return "needs_human"
         for job in self.state.jobs:
             if job.status != "pending":
                 continue
@@ -914,7 +1440,7 @@ class JobDag:
 
 def result_of(dag: DynamicRunState) -> dict[str, Any]:
     """What the dynamic step writes into workflow state."""
-    return {
+    out: dict[str, Any] = {
         "status": dag.status,
         "summary": dag.summary,
         "error": dag.error,
@@ -923,6 +1449,11 @@ def result_of(dag: DynamicRunState) -> dict[str, Any]:
             for j in dag.jobs if j.status != "removed"
         },
     }
+    if dag.needs_human:
+        out["needs_human"] = True
+        out["needs_human_question"] = dag.needs_human_question or ""
+        out["approved"] = False  # R5: needs_human must not look like success
+    return out
 
 
 def reset_for_retry(raw: dict[str, Any]) -> dict[str, Any]:
@@ -942,11 +1473,15 @@ def reset_for_retry(raw: dict[str, Any]) -> dict[str, Any]:
             job.status = "pending"
             job.awaiting = []
             job.pending_reason = "retry"
+            job.resume_at, job.limit_since, job.limit_waits = None, None, 0
             state.decisions.append(Decision(
                 id=uuid.uuid4().hex[:10], kind="escalation", summary=f"manual retry of {job.id}",
                 payload={"job_id": job.id}, resolved=True, approved=True, reason="manual retry",
             ))
     state.situations = [s for s in state.situations if s.kind != "live_question"]
+    state.limited = {}
+    state.needs_human, state.needs_human_question = False, None
+    state.review_rounds, state.job_head_sha, state.validator_last_sha = {}, {}, {}
     state.status = "running" if state.jobs else "planning"
     state.finished = False
     state.error = None

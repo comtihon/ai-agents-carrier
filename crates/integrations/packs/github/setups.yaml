@@ -1,0 +1,167 @@
+# What the GitHub integration offers to set up, in the order it is shown.
+# Nothing here works before somebody selects it: when the App comes from the environment,
+# its workflows are there from the start, but switched off.
+#
+# `agents`: the shipped agents its workflows name for the places nobody else
+# takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
+# `at_least`: versions of workflows without which the setup does not work.
+# `rules`: routing rules as in docs/github.md, without the repositories; the
+# selected ones are added when a rule is installed. `origin` tells which stored
+# rule it became, also after people renamed and edited it: never change one.
+- key: review
+  name: Review pull requests
+  description: >-
+    A reviewer reads every pull request, then carrier approves it or comments
+    what has to change. It looks up tickets named in the description when you
+    have an agent with the role "researcher", but not in public repositories.
+    Updates of Dependabot are left to
+    "Keep dependencies up to date" where that is set up.
+  workflows: [review-pull-requests]
+  agents: [github-reviewer]
+  needs: [app, repositories, permissions, tool_server, researcher]
+  rules:
+    - name: "carrier: review pull requests"
+      origin: setup:github:review
+      events: [pull_request]
+      # `edited`: it may have got another base branch.
+      actions: [opened, synchronize, reopened, ready_for_review, edited]
+      action: workflow
+      workflow_id: github-review-pull-requests
+      dedupe: pr_head
+      catch_up: true
+      # That workflow validates them already.
+      yields_to: ["setup:github:autobump"]
+      skip_forks: true
+      skip_drafts: true
+
+- key: autofix
+  name: Fix failed builds and conflicts
+  description: >-
+    When the checks of a pull request fail or it conflicts with its base branch,
+    a coder repairs it on its own branch and a reviewer validates the result.
+    When the base branch itself is broken, carrier opens one pull request that
+    repairs it, and the others wait for that.
+  workflows: [fix-pull-requests]
+  agents: [github-coder, github-reviewer]
+  # Without `reruns` a coder finds out what carrier could have asked GitHub.
+  needs: [app, repositories, permissions, tool_server, workflows_app, reruns]
+  rules:
+    - name: "carrier: failed builds and conflicts"
+      origin: setup:github:autofix
+      events: [check_run]
+      pull_request: true
+      conclusions: [failure, timed_out]
+      exclude_labels: [carrier-fixing, carrier-needs-human]
+      action: workflow
+      workflow_id: github-fix-pull-requests
+      dedupe: pr_head
+      wait_for_all_checks: true
+      on_conflict: true
+      restart_on_conflict: true
+      skip_forks: true
+      skip_drafts: true
+
+- key: autobump
+  name: Keep dependencies up to date
+  description: >-
+    Dependabot opens pull requests for updates. carrier validates every one,
+    repairs what breaks and approves it; a GitHub Actions workflow in the
+    repository merges what was approved. When the base branch itself is broken,
+    carrier opens one pull request that repairs it, and the updates wait for
+    that.
+  includes: [autofix]
+  # Version 1 approves without the commit the merge workflow asks for.
+  at_least: {fix-pull-requests: 2}
+  needs: [dependabot, merge_workflow]
+  options:
+    - &ci_workflow
+      key: ci_workflow
+      name: Workflow that has to succeed
+      description: >-
+        File in .github/workflows that must be green before an approved update
+        is merged, such as test.yml. Asked for when it is not clear.
+      type: text
+    - &after_merge_workflow
+      key: after_merge_workflow
+      name: Workflow to start after a merge
+      description: >-
+        GitHub starts no workflow for a merge that the repository's own workflow
+        makes. Name the file in .github/workflows that builds or deploys on a
+        push, such as deploy.yml; it needs the trigger workflow_dispatch.
+      type: text
+    - key: merge_base_fixes
+      name: Repairs of a broken default branch
+      description: >-
+        Who merges the pull request in which carrier repairs the default branch,
+        once it is approved and its checks are green.
+      type: choice
+      choices:
+        - {value: "no", name: A person merges them}
+        - {value: "yes", name: They are merged like approved updates}
+  rules:
+    # Green ones, too: nobody else looks at them.
+    - name: "carrier: dependency updates"
+      origin: setup:github:autobump
+      events: [check_run]
+      pull_request: true
+      authors: ["dependabot[bot]"]
+      exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+      action: workflow
+      workflow_id: github-fix-pull-requests
+      dedupe: pr_head
+      wait_for_all_checks: true
+      on_conflict: true
+      # Another update was merged first: work on it and approve it again.
+      restart_on_conflict: true
+      restart_ignores_labels: [carrier-approved]
+      skip_forks: true
+
+- key: forks
+  name: Keep forks up to date
+  description: >-
+    Every night carrier merges what is new upstream into your forks. A coder
+    resolves conflicts so that your own changes survive, a reviewer validates
+    the result, and only then the branch of the fork changes. When upstream has
+    nothing new, no agent starts. No repositories have to be selected for it.
+  workflows: [update-forks, fix-pull-requests, check-fork-update]
+  # Version 1 approves without the commit the merge workflow asks for.
+  at_least: {fix-pull-requests: 2}
+  agents: [github-coder, github-reviewer]
+  needs: [app, repositories, permissions, tool_server, forks, fork_merge_workflow, workflows_app, reruns]
+  options:
+    - key: schedule
+      name: When
+      description: Minute, hour, day of the month, month and weekday, as in cron.
+      type: schedule
+      sets: {workflow: update-forks, step: every_night, field: schedule}
+    - key: time_zone
+      name: Time zone
+      type: time_zone
+      sets: {workflow: update-forks, step: every_night, field: timezone}
+    - key: forks_mode
+      name: Which forks
+      type: choice
+      choices:
+        - {value: auto, name: All with changes of their own}
+        - {value: only, name: Only those listed}
+        - {value: except, name: All with changes of their own except those listed}
+      sets: {workflow: update-forks, step: forks, field: mode}
+    - key: forks
+      name: Listed forks
+      description: A listed fork without changes of its own is updated without an agent.
+      type: targets
+      sets: {workflow: update-forks, step: forks, field: repositories}
+    - key: fork_settings
+      name: Branches
+      description: Without them the default branches of the fork and of upstream count.
+      type: target_settings
+      fields:
+        - {key: target, name: Branch of the fork}
+        - {key: upstream, name: Branch of upstream}
+        - key: follow
+          name: Follow
+          choices: [{value: branch, name: The branch}, {value: release, name: The latest release}]
+        - {key: upstream_id, name: Number of upstream (only to confirm a new one)}
+      sets: {workflow: update-forks, step: forks, field: settings}
+    - *ci_workflow
+    - *after_merge_workflow

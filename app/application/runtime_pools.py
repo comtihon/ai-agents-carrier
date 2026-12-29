@@ -20,8 +20,9 @@ Choosing a member
 :func:`assign_member` decides, per workflow run:
 
 * a run that already has a member keeps it while that member is online (or
-  only briefly offline) — every step of the run shares one machine, so they
-  share its workspace;
+  only briefly offline) and in quota — every step of the run shares one
+  machine, so they share its workspace; a member out of quota is left for one
+  that is not, when there is one;
 * a run without one takes the next member in round-robin order that is online
   and not out of quota (an online member out of quota is the fallback: the
   step then waits for its quota as any runner step does);
@@ -270,6 +271,19 @@ async def _pick(
     return fallback
 
 
+async def in_quota_member(
+    pool: RuntimePool, *, agent_backend: Any, hub: Any, exclude: set[str],
+) -> MemberStatus | None:
+    """A member other than *exclude* that is online and not out of quota, if any."""
+    for agent_id in pool.member_ids():
+        if agent_id in exclude:
+            continue
+        s = await member_status(agent_id, agent_backend=agent_backend, hub=hub)
+        if s.usable and s.online and s.limit is None:
+            return s
+    return None
+
+
 async def assign_member(
     pool_id: str,
     run_id: str,
@@ -309,6 +323,17 @@ async def assign_member(
         current = await pool_backend.get_assignment(pool_id, run_id)
         if current is not None and current.agent_id != failed and current.agent_id in pool.member_ids():
             s = await member_status(current.agent_id, agent_backend=agent_backend, hub=hub)
+            if (
+                not waited and s.usable and s.online and s.limit is not None
+                and current.agent_id not in exclude
+                and await in_quota_member(
+                    pool, agent_backend=agent_backend, hub=hub, exclude=exclude | {current.agent_id},
+                ) is not None
+            ):
+                # Its account is out of quota while another member's is not:
+                # the run moves on rather than waiting for the reset.
+                logger.info("pool %s: run %s leaves member %s (out of quota)", pool_id, run_id, current.agent_id)
+                exclude.add(current.agent_id)
             if s.usable and current.agent_id not in exclude:
                 # The grace applies once; while waiting, the run's member is
                 # simply checked on every round, like the others.

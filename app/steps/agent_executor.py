@@ -169,6 +169,45 @@ async def _build_previous_task(
     }
 
 
+async def _quota_resume_checkpoint(
+    state: dict[str, Any], run_repository: Any, run_id: str, step_id: str, task_key: str,
+    agent_task_repository: Any = None,
+) -> dict[str, Any] | None:
+    """The quota checkpoint this attempt of *step_id* goes on from, if any.
+
+    A dynamic job's next attempt is a new child run: its job runner passes the
+    previous attempt's checkpoint in ``state["_resume_checkpoint"]``. A
+    workflow step parked on the quota queue runs again in the same run with
+    the same task key: its own checkpoint is in run.state, used only while
+    that task is still ``limited`` (a finished step's checkpoint can linger in
+    a run.state written back from memory).
+    """
+    passed = state.get("_resume_checkpoint")
+    if isinstance(passed, dict):
+        return passed
+    if run_repository is None:
+        return None
+    from app.steps.acp_executor import quota_checkpoint_key
+
+    try:
+        run = await run_repository.get(run_id)
+    except Exception:  # noqa: BLE001 — without the run there is just nothing to resume
+        logger.debug("run %s: could not read the quota checkpoint of step %s", run_id, step_id, exc_info=True)
+        return None
+    found = ((run.state or {}) if run is not None else {}).get(quota_checkpoint_key(step_id))
+    if not isinstance(found, dict) or found.get("task_key") != task_key:
+        return None
+    if agent_task_repository is not None:
+        try:
+            task = await agent_task_repository.get_task(task_key)
+        except Exception:  # noqa: BLE001 — unknown task state: do not resume blindly
+            logger.debug("task %s: could not read its status", task_key, exc_info=True)
+            return None
+        if (task or {}).get("status") != "limited":
+            return None
+    return found
+
+
 def _build_agent_config(
     agent_def: "AgentDefinition",
     settings: "Settings",
@@ -181,8 +220,13 @@ def _build_agent_config(
     workflow_brain_write_prefixes: list[str] | None = None,
     brain_namespace: str | None = None,
     workflow_team_id: str | None = None,
+    workspace_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``agent_config`` payload to forward in ``POST /start``.
+
+    *workspace_run_id*: the run whose id fills ``{workflow_id}`` in the ``s3``
+    addon's path, when not *run_id* (an attempt resumed after a usage limit
+    keeps the first attempt's archive). Grants always name *run_id*.
 
     The payload is built from ``agent_def.agent_input`` (which is passed
     through wholesale as ``extra`` and also promoted to top-level fields when
@@ -264,7 +308,7 @@ def _build_agent_config(
         from app.steps.acp_runner_workspace import workspace_path
 
         s3_addon = agent_def.s3_addon
-        s3_path = workspace_path(s3_addon.path, run_id or "", state)
+        s3_path = workspace_path(s3_addon.path, workspace_run_id or run_id or "", state)
         extra["s3_bucket"] = s3_addon.bucket
         extra["s3_path"] = s3_path
 
@@ -282,13 +326,24 @@ def _build_agent_config(
     output_mapping = (step or {}).get("output_mapping") or {}
     _protocol_keys = list(output_mapping)
     if _protocol_keys:
-        field_list = "\n".join(f"- {k}" for k in _protocol_keys)
+        from app.steps.agent_outcome import required_output_keys
+
+        # success_criteria.required (when set) names the fields that must be
+        # there; the others are optional and must not be filled for form's sake.
+        _required = [k for k in required_output_keys(step or {}) if k in output_mapping]
+        _optional = [k for k in _protocol_keys if k not in _required]
         protocol = (
             "\n\n## Output Protocol\n\n"
-            "Your output MUST include these fields (YAML or JSON — the orchestrator "
-            "extracts either format):\n\n"
-            f"{field_list}"
+            "Return your output as YAML or JSON (the orchestrator extracts either format)."
         )
+        if _required:
+            protocol += "\n\nIt MUST include these fields:\n\n" + "\n".join(f"- {k}" for k in _required)
+        if _optional:
+            protocol += (
+                "\n\n" + ("Include these only when they apply" if _required else "Include those of these fields that apply")
+                + "; leave the others out (never fill a field with a placeholder):\n\n"
+                + "\n".join(f"- {k}" for k in _optional)
+            )
         system_prompt = f"{system_prompt}{protocol}" if system_prompt else protocol.lstrip()
     if step is not None:
         # How the agent says it could not do the task: carrier decides the
@@ -306,10 +361,22 @@ def _build_agent_config(
         enabled_mcp = agent_def.mcp_addon.enabled_servers()
     mcp_servers: list[dict[str, Any]] = []
     from app.application.agent_broker import broker_active, llm_broker_env, proxy_entry
+    from app.domain.models.mcp_access import effective_access
 
     use_broker = broker_active(settings)
     broker_mcp: dict[str, list[str]] = {}
+    broker_mcp_layers: dict[str, list[list[str]]] = {}
     broker_mcp_opts: dict[str, dict[str, Any]] = {}
+    # Workflow-side narrowing (static step ``mcp_access``; a dynamic job's
+    # step-level and pool-entry limits): can only restrict.
+    use_limits = _use_mcp_limits(step, agent_def.id)
+    for limits in use_limits:
+        for server in limits:
+            if server not in enabled_mcp:
+                logger.info(
+                    "agent '%s': mcp_access names server '%s' the agent does not have — no effect",
+                    agent_def.id, server,
+                )
     for intg in raw_integrations:
         if intg.name in (DATASOURCES_MCP_NAME, BRAIN_MCP_NAME):
             # Granted only by datasource addons / brain_access, below — never
@@ -317,6 +384,16 @@ def _build_agent_config(
             continue
         if intg.name not in enabled_mcp:
             continue
+        # Agent addon level (absent for a plain ``true``), then the workflow's.
+        addon_level = agent_def.mcp_addon.access_for(intg.name) if agent_def.mcp_addon else None
+        access = effective_access(
+            ([addon_level] if addon_level is not None else [])
+            + [limits[intg.name] for limits in use_limits if intg.name in limits]
+        )
+        if not access.granted:
+            logger.info("agent '%s': MCP server '%s' withheld (%s)", agent_def.id, intg.name, access.reason)
+            continue
+        narrows = bool(access.tool_layers) or access.permissions is not None
         if intg.brokered():
             if not use_broker:
                 if intg.auth == "github_app" or intg.broker == "proxy":
@@ -328,12 +405,40 @@ def _build_agent_config(
                     continue
             else:
                 # The agent gets carrier's proxy and a grant, never the credential.
-                mcp_servers.append(proxy_entry(intg))
-                broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
                 repos = (step or {}).get("github_repositories")
-                if intg.auth == "github_app" and isinstance(repos, list) and repos:
-                    broker_mcp_opts[intg.name] = {"repositories": [str(r) for r in repos]}
+                has_repos = intg.auth == "github_app" and isinstance(repos, list) and bool(repos)
+                # Read-only git clone credentials only for the step's listed
+                # repositories: never installation-wide; and only if every
+                # access layer allows them.
+                git_read = intg.git_read_enabled() and has_repos and access.git_read
+                mcp_servers.append(proxy_entry(intg, git_credentials=git_read))
+                broker_mcp[intg.name] = list(intg.allowed_tools or ["*"])
+                if access.tool_layers:
+                    broker_mcp_layers[intg.name] = [list(t) for t in access.tool_layers]
+                opts: dict[str, Any] = {}
+                if has_repos:
+                    opts["repositories"] = [str(r) for r in repos]
+                if intg.auth == "github_app" and access.permissions is not None:
+                    # The installation token is minted with exactly these:
+                    # GitHub itself refuses anything beyond them.
+                    opts["permissions"] = dict(access.permissions)
+                if intg.git_read_enabled() and has_repos and not access.git_read:
+                    opts["git_read"] = False
+                if opts:
+                    broker_mcp_opts[intg.name] = opts
+                if git_read:
+                    git_hint = _git_read_prompt([str(r) for r in repos])
+                    system_prompt = f"{system_prompt}\n\n{git_hint}" if system_prompt else git_hint
                 continue
+        if narrows:
+            # A direct server cannot be narrowed (carrier never sees its
+            # calls): fail closed rather than hand over the full server.
+            logger.warning(
+                "agent '%s': MCP server '%s' has a narrowed access level but is not "
+                "brokered, so it cannot be enforced — withheld",
+                agent_def.id, intg.name,
+            )
+            continue
         entry: dict[str, Any] = {"name": intg.name, "transport": intg.transport, "env": intg.env}
         if intg.transport == "stdio":
             cmd = [intg.command] if intg.command else []
@@ -594,7 +699,49 @@ def _build_agent_config(
         from app.application.agent_broker import BROKER_KEY
 
         result[BROKER_KEY] = {"mcp": broker_mcp, "mcp_opts": broker_mcp_opts, "llm": broker_llm}
+        if broker_mcp_layers:
+            result[BROKER_KEY]["mcp_layers"] = broker_mcp_layers
     return result
+
+
+def _use_mcp_limits(step: dict[str, Any] | None, agent_id: str) -> list[dict[str, Any]]:
+    """The workflow's MCP access limits for this use, outermost first.
+
+    ``mcp_access`` on a static agent step; a dynamic job carries its step's
+    and its pool entry's as ``_mcp_access_layers``. Validated on save; a limit
+    that no longer parses denies every server it names (fail closed).
+    """
+    from pydantic import ValidationError
+
+    from app.domain.models.mcp_access import parse_mcp_access
+
+    raw: list[Any] = []
+    if step:
+        if step.get("mcp_access"):
+            raw.append(step["mcp_access"])
+        raw.extend(m for m in (step.get("_mcp_access_layers") or []) if m)
+    out: list[dict[str, Any]] = []
+    for value in raw:
+        try:
+            out.append(parse_mcp_access(value))
+        except ValidationError:
+            logger.warning("agent '%s': invalid mcp_access on the step — the servers it names are withheld", agent_id)
+            out.append({str(k): None for k in (value if isinstance(value, dict) else {})})
+    return out
+
+
+def _git_read_prompt(repositories: list[str]) -> str:
+    """What an agent with read-only git credentials should know (no secret in it)."""
+    repos = ", ".join(repositories)
+    return (
+        "## Git access\n\n"
+        f"You may clone and fetch these GitHub repositories read-only over HTTPS: {repos} "
+        "(for example `git clone --filter=blob:none https://github.com/<owner>/<name>.git`). "
+        "Credentials come from git's credential helper; never put a token into a URL or a file. "
+        "If cloning fails, read files with the GitHub MCP tools instead. "
+        "Pushing is not possible with git: write branches, commits and pull requests "
+        "with the GitHub MCP tools."
+    )
 
 
 async def _effective_brain_namespace(team_id: str | None = None) -> str | None:
@@ -1049,8 +1196,17 @@ async def execute_agent_step(
         local_agent_dir=settings.local_agent_dir,
         local_agent_command=settings.local_agent_command,
     )
+    # An earlier attempt of this step that stopped on its account's usage limit:
+    # go on where it stopped (acp_executor), in the same workspace archive.
+    resume_checkpoint = (
+        await _quota_resume_checkpoint(state, run_repository, run_id, step_id, task_key, agent_task_repository)
+        if agent_def.protocol == "acp" and agent_def.default_runtime != "pool" else None
+    )
+    if resume_checkpoint is not None and resume_checkpoint.get("agent_id") not in (None, agent_def.id):
+        resume_checkpoint = None  # another agent's: nothing of it applies
     agent_config_payload = _build_agent_config(
         agent_def, settings, step=step, run_id=run_id, state=state, datasource_grants=datasource_grants,
+        workspace_run_id=(resume_checkpoint or {}).get("workspace_run_id"),
         workflow_id=workflow_id, workflow_brain_access=workflow_brain_access,
         workflow_brain_write_prefixes=workflow_brain_write_prefixes,
         brain_namespace=await _effective_brain_namespace(workflow_team_id),
@@ -1094,7 +1250,9 @@ async def execute_agent_step(
         from app.steps.acp_executor import run_acp_agent
         from app.steps.acp_pool_executor import run_pool_agent
         run_acp = run_pool_agent if agent_def.default_runtime == "pool" else run_acp_agent
+        _resume_kw = {"resume_checkpoint": resume_checkpoint} if resume_checkpoint is not None else {}
         raw_output = await run_acp(
+            **_resume_kw,
             step=step,
             agent_def=agent_def,
             input_data=input_data,
@@ -1750,7 +1908,10 @@ async def _finalize_agent_output(
         if _why:
             _failed_mapped = _partial_mapping(step, raw_output)
             _apply_usage_keys(_failed_mapped, step_id, raw_output, None)
-            raise AgentStepFailed(f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped)
+            raise AgentStepFailed(
+                f"[step '{step_id}'] {_why}", reason=_why, mapped_result=_failed_mapped,
+                needs_human=_agent_status in _outcome.NEEDS_HUMAN_STATUSES,
+            )
 
     # --- 5b. Meta-LLM step evaluation ---
     # Run BEFORE output_mapping validation so the quality gate fires even when

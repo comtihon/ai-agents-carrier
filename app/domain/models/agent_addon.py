@@ -4,6 +4,8 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, Field
 
+from app.domain.models.mcp_access import McpServerAccess
+
 
 class AgentAddon(BaseModel):
     type: str
@@ -12,11 +14,21 @@ class AgentAddon(BaseModel):
 
 class MCPAddon(AgentAddon):
     type: Literal["mcp"] = "mcp"
-    # server-name → enabled toggle
-    servers: dict[str, bool] = Field(default_factory=dict)
+    # server-name → ``true`` (on, the integration's full ceiling), ``false``
+    # (off) or an access level that narrows it (app.domain.models.mcp_access).
+    servers: dict[str, bool | McpServerAccess] = Field(default_factory=dict)
 
     def enabled_servers(self) -> set[str]:
-        return {name for name, enabled in self.servers.items() if enabled}
+        return {
+            name for name, value in self.servers.items()
+            if (value.enabled if isinstance(value, McpServerAccess) else bool(value))
+        }
+
+    def access_for(self, name: str) -> McpServerAccess | None:
+        """The narrowing access level for *name*; None when it is a plain
+        ``true`` (full ceiling), ``false`` or absent."""
+        value = self.servers.get(name)
+        return value if isinstance(value, McpServerAccess) else None
 
 
 class S3Addon(AgentAddon):

@@ -1,0 +1,5 @@
+apiVersion: v2
+name: fake-agent
+description: Deploys scripts/ci/fake_agent.py the way carrier deploys an agent. For CI only.
+type: application
+version: 0.1.0

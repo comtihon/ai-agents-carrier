@@ -1,0 +1,19 @@
+default_key: warm-pods
+pack_version: "1"
+name: "Warm pods"
+description: >-
+  Stops idle warm agent containers that are past their lifetime.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 10m
+    request_template: "Warm pods"
+    next: run
+  - id: run
+    type: maintenance
+    job: agents.warm_pods
+    output_key: result
+    next: END

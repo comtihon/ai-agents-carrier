@@ -62,7 +62,7 @@ jobs:
             echo "::error::secret RELEASE_DEPLOY_KEY is not set: the tag and bump pushes would be refused"; exit 1
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           # Empty on a dry run: checkout then uses GITHUB_TOKEN as before.
@@ -128,7 +128,7 @@ jobs:
           git tag "$TAG" "$COMMIT"
           git push origin "refs/tags/$TAG"
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         if: steps.pick.outputs.skip != 'true'
 
       - name: Build Helm package
@@ -141,7 +141,7 @@ jobs:
 
       - name: Upload Helm chart artifact
         if: steps.pick.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: helm-chart-${{ steps.version.outputs.version }}${{ inputs.publish && '' || '-dry-run' }}
           path: dist/*.tgz
@@ -188,7 +188,7 @@ jobs:
     needs: package
     if: needs.package.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: true
       matrix:
@@ -202,7 +202,7 @@ jobs:
     steps:
       # The commit the package job tagged (main's tip when only bump commits
       # followed the tested one).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.package.outputs.commit }}
 
@@ -215,10 +215,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build${{ inputs.publish && ' and push' || ' (dry run, no push)' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: ${{ matrix.target }}
@@ -226,5 +226,8 @@ jobs:
           tags: |
             ghcr.io/comtihon/ai-agents-carrier:latest${{ matrix.suffix }}
             ghcr.io/comtihon/ai-agents-carrier:v${{ needs.package.outputs.version }}${{ matrix.suffix }}
-          cache-from: type=gha,scope=${{ matrix.target }}
+          # Both images share the program, which takes longest to build.
+          cache-from: |
+            type=gha,scope=slim
+            type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}

@@ -18,6 +18,9 @@ class WorkflowDefinition(GrantableResource):
     name: str = ""
     description: str = ""
     steps: list[dict[str, Any]] = []
+    # Steps run once when a run ends in any terminal status
+    # (app.infrastructure.orchestration.on_finish).
+    on_finish: list[dict[str, Any]] = []
     ui: dict[str, Any] = Field(default_factory=dict)
     readonly: bool = False
     # Disabling a workflow stops every trigger and every manual start (see
@@ -25,6 +28,10 @@ class WorkflowDefinition(GrantableResource):
     # documents stored before the field existed keep running as they did.
     enabled: bool = True
     use_meta_llm: bool = True
+    # An agent's (or the meta-LLM's) runtime out of quota or credits: fail the
+    # run (True), or park it in the runtime's queue until the quota is back
+    # (False; app.application.quota_queue).
+    fail_on_quota: bool = True
     # Opt-in per-workflow key/value storage (see
     # app.infrastructure.persistence.workflow_storage). Off by default: a
     # workflow that never asked for state should not silently accumulate any,
@@ -65,9 +72,12 @@ class WorkflowDefinition(GrantableResource):
             "description": self.description,
             "steps": self.steps,
         }
+        if self.on_finish:
+            d["on_finish"] = self.on_finish
         if self.ui:
             d["ui"] = self.ui
         d["use_meta_llm"] = self.use_meta_llm
+        d["fail_on_quota"] = self.fail_on_quota
         d["use_storage"] = self.use_storage
         d["brain_access"] = self.brain_access
         d["brain_write_prefixes"] = list(self.brain_write_prefixes)

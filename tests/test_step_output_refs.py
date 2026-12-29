@@ -430,3 +430,52 @@ async def test_download_route_serves_markdown_and_single_values(store, tmp_path)
     assert client.get("/runs/run-dl/outputs/produce.md", params={"field": "doc"}).json() == {"k": "v" * 1000}
     # Only files the run references are reachable.
     assert client.get("/runs/run-dl/outputs/other.md").status_code == 404
+
+
+class _FakeGitHub:
+    """GitHub integration stand-in: every pull request is open."""
+
+    def __init__(self) -> None:
+        self.pulls: list[tuple[str, int]] = []
+
+    async def client_for(self, installation_id: str | None, repos: list[str]) -> Any:
+        async def _get_pull(repo: str, number: int) -> dict[str, Any]:
+            self.pulls.append((repo, number))
+            return {"number": number, "state": "open", "merged": False}
+
+        client = MagicMock()
+        client.get_pull = _get_pull
+        return client
+
+
+async def test_github_step_defaults_read_a_stored_trigger_event(store):
+    """A ``github`` step without ``repo`` / ``number`` reads them from the
+    trigger's event, a key none of its templates names. A large event is
+    stored as a reference; the step must still see the event, not the stub."""
+    steps = [
+        {"id": "trigger", "type": "github_trigger", "next": "check_open"},
+        {"id": "check_open", "type": "github", "operation": "check_pr_open"},
+    ]
+    runner = _runner(steps, store=store)
+    github = _FakeGitHub()
+    runner._github = github
+    run = _run("run-gh-ref", runner)
+    repo = _Repo()
+    payload = {"event": "check_run", "repo": "acme/api", "pr_number": 7,
+               "installation_id": "42", "pr_title": BIG}
+    await stream_graph_to_pause(runner, run, repo, {"request": "go", "trigger_payload": payload})
+    saved = await repo.get("run-gh-ref")
+    assert is_output_ref(saved.state["github_event"])
+    assert saved.step_statuses["check_open"] == "finished", saved.state.get("error")
+    assert ("acme/api", 7) in github.pulls
+
+
+def test_implicit_keys_of_github_and_sentry_steps():
+    runner = _runner([
+        {"id": "trigger", "type": "github_trigger", "output_key": "gh"},
+        {"id": "s", "type": "sentry_trigger"},
+    ])
+    assert runner._implicit_state_keys({"id": "c", "type": "github"}) == {"gh", "trigger_payload"}
+    assert runner._implicit_state_keys({"id": "e", "type": "sentry"}) == {"sentry_issue"}
+    assert runner._implicit_state_keys({"id": "e", "type": "sentry", "issue_id": "123"}) == set()
+    assert runner._implicit_state_keys({"id": "p", "type": "python"}) == set()

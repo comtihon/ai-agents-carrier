@@ -1,0 +1,19 @@
+default_key: orphan-jobs
+pack_version: "1"
+name: "Orphaned jobs"
+description: >-
+  Stops jobs of dynamic steps whose run is over.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 5m
+    request_template: "Orphaned jobs"
+    next: run
+  - id: run
+    type: maintenance
+    job: runs.orphan_jobs
+    output_key: result
+    next: END

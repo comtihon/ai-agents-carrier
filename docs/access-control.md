@@ -14,9 +14,9 @@ entirely configuration, so no deployment's role names live in this repository:
 | READ | read workflows, runs, definitions, data sources, traces |
 | WRITE | create, edit and run workflows; control runs |
 | DELETE | delete workflows, runs, agents, data sources |
-| ADMIN | `python` steps with `sandbox: false`, which execute inside the backend process (see [`python`](nodes.md#python)). Sandboxed steps, `local` included, need only WRITE |
+| ADMIN | `python` steps with `sandbox: false`, which execute with the backend's environment and rights (see [`python`](nodes.md#python)). Sandboxed steps, `local` included, need only WRITE |
 
-ADMIN is not "WRITE plus a bit": its blast radius is the backend process and
+ADMIN is not "WRITE plus a bit": its blast radius is the backend and
 every credential it holds, not the data.
 
 **How a requirement is derived.** REST routes take theirs from the HTTP method
@@ -138,7 +138,8 @@ kept.
   of this is a no-op. The platform itself — cron, Pub/Sub, webhooks, agent
   callbacks, the data sources MCP — likewise sees everything, so a triggered run
   of a private or team workflow resolves the resources it was saved with.
-- **Integration workflows** (`integration` set: an integration's default
+- **What an integration ships.** Its agents (`managed_by: integration:…`) and
+  **integration workflows** (`integration` set: an integration's default
   workflows, any workflow using its step types such as `gbrain_*`, and every
   copy of them) are visible and editable only by users who may modify that
   integration, i.e. super admins — whatever their visibility or grants. Saving
@@ -195,6 +196,26 @@ Membership can also be set automatically from the token by a
 authorized with — the effective roles, after any login script — recorded with
 `last_seen` (at most once a minute per replica, at once when they change).
 They are for display: every request is authorized from its own token.
+
+## Approvals
+
+A super admin can limit which approvals a user answers: `PUT /api/v1/users/{sub}/approvals` with `{"level": …}`.
+
+| Level | Approvals |
+|---|---|
+| `all` (default) | Of every workflow the user sees |
+| `team` | Of workflows of their team and their own, and those that name them |
+| `personal` | Those that name them |
+| `none` | None |
+
+`approvers`, a list of emails or user ids on a workflow or on one step, names people. Somebody with a level
+other than `all` cannot name themselves in a workflow that exists. The levels hold for data source cases and for
+runs that wait at an approval step, in the UI, the API, the management MCP server and Slack, and lists and
+counts show only what the user can answer.
+
+As long as nobody is limited, nothing changes. Once somebody is, a decision has to come from a known
+person: a click in Slack counts only when the Slack app may read the email of who clicked (scope
+`users:read.email`) and a user of Carrier has it, and links that approve without a login are refused.
 
 ## Login script
 

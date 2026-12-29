@@ -163,6 +163,15 @@ class McpIntegrationConfig(BaseModel):
     # (fnmatch globs). None: every tool the server lists. An agent's mcp
     # addon may narrow this further, never widen it.
     allowed_tools: list[str] | None = None
+    # GitHub App servers only (auth "github_app"): also hand agents read-only
+    # git clone credentials through the broker
+    # (POST /mcp/proxy/<name>/git-credentials, app.api.broker). The token is
+    # contents:read on the step's ``github_repositories`` only; a step that
+    # lists none gets nothing. Off by default.
+    git_read: bool = False
+
+    def git_read_enabled(self) -> bool:
+        return self.git_read and self.auth == "github_app"
 
     def carries_credential(self) -> bool:
         return bool(
@@ -293,6 +302,9 @@ _SYSTEM_ONLY_ALIASES = {
     # every issue of the organisation, the client secret forges webhooks.
     "SENTRY_AUTH_TOKEN",
     "SENTRY_CLIENT_SECRET",
+    # carrier's own error-reporting DSN: lets its holder send fake events
+    # into carrier's Sentry project.
+    "SENTRY_DSN",
     # GitHub integration credentials (app.infrastructure.github). The private
     # key mints tokens for every installation of the App, the webhook secret
     # forges GitHub events, the client secret impersonates the App in OAuth.
@@ -352,6 +364,7 @@ _SECRET_FIELDS: dict[str, str] = {
     "gbrain_wake_secret": "GBRAIN_WAKE_SECRET",
     "sentry_auth_token": "SENTRY_AUTH_TOKEN",
     "sentry_client_secret": "SENTRY_CLIENT_SECRET",
+    "sentry_dsn": "SENTRY_DSN",
     "github_app_private_key": "GITHUB_APP_PRIVATE_KEY",
     "github_app_webhook_secret": "GITHUB_APP_WEBHOOK_SECRET",
     "github_app_client_secret": "GITHUB_APP_CLIENT_SECRET",
@@ -665,6 +678,17 @@ class Settings(BaseSettings):
     # per repository, pull request (or branch) and commit. 0 disables it.
     github_dedup_window_seconds: int = Field(default=3600, alias="GITHUB_DEDUP_WINDOW_SECONDS")
     github_timeout_seconds: float = Field(default=15.0, alias="GITHUB_TIMEOUT_SECONDS")
+    # Interval in seconds between sweeper passes that recover PRs whose last
+    # check_run webhook was lost or lagged for rules with wait_for_all_checks.
+    # Set to 0 to disable the sweeper entirely.
+    github_wait_checks_sweep_interval_s: int = Field(
+        default=900, ge=0, alias="GITHUB_WAIT_CHECKS_SWEEP_INTERVAL_S",
+    )
+    # Maximum number of _check_all_completed gate evaluations (2+ GitHub API
+    # calls each) per sweeper pass. Keeps the sweeper within rate limits.
+    github_wait_checks_sweep_max_evaluations: int = Field(
+        default=50, ge=1, alias="GITHUB_WAIT_CHECKS_SWEEP_MAX_EVALUATIONS",
+    )
 
     # --- Helm agent runtime hardening (app.runtime.k8s) ---
     # Charts (fnmatch globs over the chart reference) an agent definition may
@@ -926,11 +950,20 @@ class Settings(BaseSettings):
     ui_base_url: str | None = Field(default=None, alias="UI_BASE_URL")
 
     # --- Usage limits of subscription agents (ACP) ---
-    # Longest a step stays parked waiting for an agent's quota to reset
-    # (agent_input.quota_max_wait_s overrides it per agent).
-    acp_quota_max_wait_s: int = Field(default=86400, alias="ACP_QUOTA_MAX_WAIT_S")
-    # Retry interval when the agent did not say when its limit resets.
-    acp_quota_retry_s: int = Field(default=1800, alias="ACP_QUOTA_RETRY_S")
+    # --- Usage limits and the runtime quota queue (app.application.quota_queue) ---
+    # A step whose agent (or the meta-LLM) hits its usage limit or runs out of
+    # credits fails the run, or (workflow fail_on_quota: false) parks it in the
+    # runtime's queue until the quota is back.
+    # Time zone of a reset time given without one ("try again at 4:42 PM"),
+    # when the runner does not report its own.
+    usage_limit_default_tz: str = Field(default="UTC", alias="USAGE_LIMIT_DEFAULT_TZ")
+    # Added to the reset time before the queue resumes a run.
+    usage_limit_resume_margin_seconds: int = Field(default=120, alias="USAGE_LIMIT_RESUME_MARGIN_SECONDS")
+    # The runtime did not say when it resets (or is out of credits): try again
+    # after this long, and again after each failed try.
+    quota_retry_seconds: int = Field(default=3600, alias="QUOTA_RETRY_SECONDS")
+    # How often the queue looks for runtimes whose lock is due (min 5).
+    quota_queue_tick_seconds: int = Field(default=30, alias="QUOTA_QUEUE_TICK_SECONDS")
 
     # --- Agent runtime concurrency (AgentDefinition.max_concurrency, Runner.agent_concurrency) ---
     # A slot (or queue place) not heartbeated for this long is freed: a crashed
@@ -1181,6 +1214,21 @@ class Settings(BaseSettings):
     sentry_dedup_window_seconds: int = Field(default=86400, alias="SENTRY_DEDUP_WINDOW_SECONDS")
     sentry_timeout_seconds: float = Field(default=15.0, alias="SENTRY_TIMEOUT_SECONDS")
 
+    # --- Error reporting to Sentry (app.infrastructure.error_reporting) ---
+    # carrier's *own* exceptions and ERROR logs, sent with the Sentry SDK.
+    # Unrelated to the Sentry integration above (which reads issues with an
+    # auth token): a DSN can only send events. Empty DSN (the default) = off.
+    # Events go out without PII, request bodies or local variables, and with
+    # every known secret masked (see app.infrastructure.error_reporting).
+    sentry_dsn: str | None = Field(default=None, alias="SENTRY_DSN")
+    sentry_environment: str = Field(default="production", alias="SENTRY_ENVIRONMENT")
+    # Empty = carrier's own version (the installed package's version).
+    sentry_release: str | None = Field(default=None, alias="SENTRY_RELEASE")
+    # Fraction of requests sent as performance traces; 0 = errors only.
+    sentry_traces_sample_rate: float = Field(
+        default=0.0, ge=0.0, le=1.0, alias="SENTRY_TRACES_SAMPLE_RATE"
+    )
+
     # --- Agent callback grants (app.infrastructure.auth.callback_grant) ---
     # Signs the per-step grants HTTP-protocol agents present on
     # /runs/{run_id}/agent/{output,question,input,progress}. Falls back to the
@@ -1301,6 +1349,7 @@ class Settings(BaseSettings):
         "callback_grant_signing_key",
         "sentry_auth_token",
         "sentry_client_secret",
+        "sentry_dsn",
         "github_app_webhook_secret",
         "github_app_client_secret",
     )

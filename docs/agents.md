@@ -17,6 +17,8 @@ MCP (`create_agent`, `update_agent`, …) and the UI.
 | `id` | Unique id. Steps reference it as `agent_id`. |
 | `name` | Display name. |
 | `description` | What the agent is for. Shown in the UI and given to the dynamic-workflow dispatcher, which picks agents for jobs by it. **Not** sent to the agent. |
+| `roles` | What the agent can work as, such as `[reviewer, tester]`. Workflows that ask for a role find it by them. See [Roles](#roles). |
+| `managed_by` | `integration:<name>` on an agent an integration [ships](integration-packs.md#setups), else `null`. Set by the server only. |
 | `default_runtime` | Where the agent runs: `local`, `docker`, `k8s`, `runner` or `pool`. See [Runtimes](#runtimes). Default `local`. |
 | `protocol` | How carrier talks to the agent process: `http-poll` (the pi-cloud-agent HTTP API, the default) or `acp` ([Agent Client Protocol](acp-agents.md) through acp-web-proxy). `runner` and `pool` agents are always `acp`. |
 | `acp_agent` | ACP only: which agent of the proxy's config to launch (`claude`, `codex`, `pi`, …). Empty: the proxy's default agent. |
@@ -28,8 +30,25 @@ MCP (`create_agent`, `update_agent`, …) and the UI.
 | `helm_chart`, `helm_values` | `k8s` runtime: chart reference (`oci://…` or a path) and `--set` overrides. Setting or changing them needs ADMIN. |
 | `addons` | What the agent may reach: MCP servers, bash tools, data source operations, a persistent workspace. See [Add-ons](add-ons.md#agent-add-ons). |
 | `brain_access` | Shared memory clearance: `none` (default), `read` or `write`. See [gbrain](gbrain.md). |
-| `max_concurrency` | Most runs of this agent's runtime at once, across all workflows and users. `null`: no limit. See [Concurrency limits](#concurrency-limits). |
+| `max_concurrency` | Most steps this agent works on at once, wherever it runs, across all workflows and users. `null`: no limit. See [Concurrency limits](#concurrency-limits). |
 | `visibility`, `team_id` | Sharing, like every owned resource. See [Access control](access-control.md#ownership-and-visibility). |
+
+## Roles
+
+A `dynamic` step can ask for a [role](nodes.md#dynamic-roles) instead of naming an agent.
+An agent has the roles in `roles`; one whose id is the name of a role has that role,
+too. When several fit, carrier takes the first by this order:
+
+1. agents people made before shipped ones;
+2. the role the workflow lists first;
+3. agents that declare the role before those that are only called like it;
+4. agents of the workflow's owner before those of nobody;
+5. by id.
+
+A workflow with an owner does not use agents of other people, nor public agents
+without an owner: everybody who may write could change what those do. To use such
+an agent anyway, name it in the workflow without a role, or let the workflow's owner make
+their own.
 
 ## The built-in default agent
 
@@ -61,7 +80,16 @@ and no model: a general-purpose role that runs wherever it is placed.
 (`MCP_INTEGRATIONS`). A `PUT` that omits `addons`, `brain_access` or
 `max_concurrency` keeps the stored value.
 
+### Roles
+
+`roles` says what an agent is good for. An agent can be given the roles on the list that super admins keep
+(section `agents` of `/api/v1/settings`); it begins with `coder`, `reviewer`, `validator`, `researcher` and those in
+use. An agent keeps a role that is taken off the list.
+
 ### agent_input
+
+A `PUT` replaces `agent_input` as a whole: a key that is left out is gone. A client that shows only some
+keys has to send the others back as it got them.
 
 `agent_input` is passed to the agent whole, as `agent_config.extra`. Some keys
 are also read by carrier:
@@ -69,14 +97,14 @@ are also read by carrier:
 | Key | Used for |
 |---|---|
 | `system_prompt` | The agent's system prompt. Carrier appends to it: a compression instruction, an *Output Protocol* section when the step has an `output_mapping`, and a shared-memory section when the agent has gbrain access. |
-| `model` | Model name, passed through. |
+| `model` | The model, for every kind of agent. A `model` in `acp_config_options` or `claude_code_options` is moved here when the agent is saved. |
 | `llm_provider` | Name of an entry in `LLM_INTEGRATIONS`. Carrier adds its `llm_base_url` and `llm_api_key_env` to `extra`. Default: `LLM_PROVIDER`. |
 | `compression_level` | Output compression instruction; a step's `compression_level` wins. Default `none`. |
 | `workspace_exclude` | Tar patterns kept out of a runner's workspace upload ([s3 add-on](add-ons.md#s3)). |
 
 ACP agents read more keys (`acp_cwd`, `acp_session_mode`,
 `acp_config_options`, `claude_code_options`, `reject_tool_kinds`,
-`blocked_commands`, `runner_wait_s`, `quota_max_wait_s`, `pool_grace_s`, …);
+`blocked_commands`, `runner_wait_s`, `pool_grace_s`, …);
 they are listed in [ACP agents](acp-agents.md#agent-options).
 
 ## Runtimes
@@ -136,8 +164,8 @@ same type; `datasource` add-ons are merged by `source_id`. The older
 3. It builds `agent_config`: system prompt, model, granted tools and MCP
    servers, credentials, `extra` (= `agent_input`), step `env_vars`, and the
    fields the step's `output_mapping` expects.
-4. When the runtime has a [concurrency limit](#concurrency-limits), the step
-   waits for a slot. Then the step's `on_start_publish` hook fires.
+4. When the agent or its machine has a [concurrency limit](#concurrency-limits),
+   the step waits for a slot of each. Then the step's `on_start_publish` hook fires.
 5. **`http-poll`:** carrier spawns the agent, sends `POST /start`, then polls
    `GET /poll` every `AGENT_POLL_INTERVAL_SECONDS` (default 10) until it
    reports `finished` or `failed`. Progress messages go into the run state as
@@ -243,41 +271,89 @@ no backend keys, no tool secrets, no raw MCP tokens.
 
 ## Concurrency limits
 
-An agent runtime can be limited to N runs at once **across every workflow of
-every user** (private ones included) and every carrier replica. Runs over the
-limit queue FIFO; they never fail because of it.
+How much runs at once can be limited in three places. Each limit counts **every
+workflow of every user** (private ones included) on every carrier replica, and
+has a queue of its own: first come, first served. Nothing fails because of a limit.
 
-- `AgentDefinition.max_concurrency` (int ≥ 1, `null` = unlimited) — REST
-  `POST/PUT /api/v1/agents` (PUT: omitted keeps the stored value, `null`
-  clears), MCP `create_agent` / `update_agent` (`0` clears).
-- `Runner.agent_concurrency` (`{"claude": 1}`) — per agent on a machine,
-  `PATCH /api/v1/acp/runners/{id} {"agent_concurrency": {"claude": 1, "codex": null}}`
-  (merged; `null`/`0` removes), MCP `update_runner_concurrency`.
+A run passes the stages in this order:
 
-The runtime key is `runner:<runner_id>:<acp_agent>` for runner agents (the
-definition's `acp_agent`, else the runner's default agent) and
-`agent:<agent_id>` for everything else. The effective limit is the lowest
-configured value: for a runner key, the runner's cap and `max_concurrency` of
-every agent definition using that runner agent. Nothing configured: no gating.
+| Stage | Key | Counts | Set with |
+|---|---|---|---|
+| Workflow | `workflow:<id>` | runs of the workflow | `WorkflowDefinition.max_concurrency` (`POST`/`PUT /api/v1/workflows`) |
+| Agent | `agent:<id>` | steps this definition works on, wherever it runs | `AgentDefinition.max_concurrency` (`POST`/`PUT /api/v1/agents`; MCP `create_agent` / `update_agent`, `0` clears) |
+| Runtime | `runner:<runner_id>:<acp_agent>` | steps on one agent of a connected machine | `Runner.agent_concurrency`: `PATCH /api/v1/acp/runners/{id} {"agent_concurrency": {"claude": 1, "codex": null}}` (merged; `null`/`0` removes), MCP `update_runner_concurrency` |
+
+Limits are integers from 1; without one the stage counts nothing. In a `PUT`,
+leaving `max_concurrency` out keeps the stored value and `null` clears it.
+Lowering a limit stops nobody.
+
+`/api/v1/concurrency/limits` lists, creates, changes and deletes limits of all three
+kinds ([HTTP API](api.md)); MCP `list_concurrency_limits`, `set_concurrency_limit`,
+`delete_concurrency_limit`. Changing one takes the rights to edit the item it is set
+on. Each entry says where the limit comes from (`source`), who holds slots and
+who queues. Runs of workflows the caller cannot see are counted but `hidden`.
+`GET /api/v1/agent-runtimes/concurrency[?key=]` (MCP `list_agent_concurrency`)
+shows the agent and runtime stages only.
+
+A step that waits for a machine keeps the slot of its agent, and its run the slot of
+the workflow. It never holds a machine while it waits for anything else, so a
+scarce machine is not blocked and two runs cannot wait for each other.
+
+**Pools.** The limit of a [pool](agent-pools.md) agent holds for the pool as a whole;
+each member machine has its own.
+
+**Machines from a [definition repository](definition-repos.md)** get their limits from git. For
+them the lowest value counts: the machine's, or `max_concurrency` of any agent
+definition that uses the same agent there.
+
+### Who gives a slot up
+
+- A run that waits for a person or for [quota](workflows.md#usage-limits-and-credits-fail_on_quota)
+  gives the slot of its workflow up and queues again when it goes on. While a
+  detached agent works, the run keeps it.
+- A step whose ACP agent asks a question mid-turn gives the slots of its agent and its
+  machine up while it waits, and queues for them again when the answer comes. Its
+  run goes on executing and keeps the slot of the workflow. The step also tells the
+  quota queue the runtime answered, so runs parked on it are released.
+- A step parked on a usage limit gives its slots up and queues again before it resumes.
+- A run started by a run of the same workflow that is still at work (`parent_run_id`)
+  does not queue for the workflow: the first may be waiting for it.
+
+### While something waits
+
+The run state carries `_queue_wait_<step>`: `{stage, key, limit, position, holders,
+since, agent_id}`, with `stage` `workflow`, `agent` or `runtime` and `position` from 1.
+A run that waits for its workflow has it at the step it will go on with, without
+an `agent_id`. Its status is `running`, but none of its steps has started. It can be
+terminated like any other.
+
+### Restarts
 
 Slots are leases in MongoDB (`agent_runtime_leases`, one document per key,
-single-document atomic updates). A holder heartbeats every
-`AGENT_CONCURRENCY_TTL_S / 4`; a slot not refreshed for
-`AGENT_CONCURRENCY_TTL_S` (default 120) is freed, so a crashed replica releases
-its runs' slots. Waiters poll every `AGENT_CONCURRENCY_POLL_S` (default 2).
-While a step waits, the run state carries `_queue_wait_<step>`
-(`{key, limit, position, holders, since, agent_id}`, position 1-based). A step
-parked on a usage limit gives up its slot and queues again before resuming; a
-step re-attached after a restart takes its slot back even if that briefly
-exceeds the limit. `GET /api/v1/agent-runtimes/concurrency[?key=]` (MCP
-`list_agent_concurrency`) lists holders and queue per key; runs of workflows
-the caller cannot see are counted but shown as `hidden`.
+single-document atomic updates). Holders renew them; one that is not renewed for
+`AGENT_CONCURRENCY_TTL_S` (two minutes) is free, so a crashed replica releases its
+slots. Work that is found going on after a restart takes its slot back, even if that
+briefly exceeds the limit, and whoever queued keeps the place.
+
+### Upgrading from one queue per runtime
+
+Before there were separate queues, a step on a machine had one, under the lowest of the
+machine's limit and `max_concurrency` of every agent definition using the same agent
+there. On its first start this version copies that value to `agent_concurrency` of each
+machine, so nothing runs more in parallel than before. The copies are marked in
+`source.copied_from` until somebody changes them. Raise or delete those that were only
+meant for one agent definition. The limit of a pool agent used to hold on
+every member machine separately and now holds for the pool.
+
+While replicas of the version before are still running, they ignore workflow limits, and
+a workflow saved through one of them loses its limit.
 
 ## Usage limits
 
-Subscription agents (Claude Code, Codex) that run out of quota mid-step park
-the step until the quota resets, instead of failing it. This applies to ACP
-agents: see [ACP agents → Usage limits](acp-agents.md#usage-limits).
+An agent that runs out of quota or credits mid-step fails the run, or parks it
+until the quota is back: the workflow's `fail_on_quota` decides
+([Workflows → Usage limits and credits](workflows.md#usage-limits-and-credits-fail_on_quota)).
+How ACP agents report limits: [ACP agents → Usage limits](acp-agents.md#usage-limits).
 
 ## Runners and runtime pools
 
@@ -296,6 +372,10 @@ The backend ships as two images built from the same `Dockerfile`:
 
 The unsuffixed tags stay slim, so an existing deployment keeps resolving to the
 image it always did; moving to `full` is a deliberate change of tag.
+
+Builds of the `staging` branch, for trying a version before its release, are
+`:staging` and `:vX.Y.Z-staging.N` (`-full` likewise). Neither image contains a
+compiler; the build fails if one gets in.
 
 `full` copies the agent out of the published `ghcr.io/comtihon/pi-cloud-agent`
 image rather than rebuilding it, so the two cannot drift. Pin a different one

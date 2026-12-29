@@ -176,6 +176,25 @@ class Repo:
     async def update(self, run):
         self.runs[run.id] = run
 
+    async def add_runner_workspace(self, run_id: str, rec: Any) -> None:
+        """In-memory add_runner_workspace used by acp_executor workspace recording."""
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        pair = (rec.runner_id, rec.dir)
+        existing = {(w.runner_id, w.dir) for w in (run.runner_workspaces or [])}
+        if pair not in existing:
+            run.runner_workspaces = list(run.runner_workspaces or []) + [rec]
+
+    async def remove_runner_workspaces(self, run_id: str, pairs: list) -> None:
+        """In-memory remove_runner_workspaces."""
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        pairs_set = set(pairs)
+        run.runner_workspaces = [w for w in (run.runner_workspaces or [])
+                                  if (w.runner_id, w.dir) not in pairs_set]
+
 
 class TaskRepo:
     def __init__(self) -> None:

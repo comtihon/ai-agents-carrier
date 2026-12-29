@@ -20,13 +20,13 @@ on:
     - cron: "43 2 * * *" # nightly, 02:43 UTC
   workflow_dispatch:
   pull_request:
-    branches: ["main"]
+    branches: ["main", "staging"]
     paths:
       - "examples/**"
       - "tests/examples/**"
       - ".github/workflows/examples.yml"
   push:
-    branches: ["main"]
+    branches: ["main", "staging"]
     paths:
       - "examples/**"
       - "tests/examples/**"
@@ -48,7 +48,7 @@ jobs:
     runs-on: ${{ vars.EXAMPLES_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true

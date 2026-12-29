@@ -1,0 +1,1619 @@
+{
+ "who am i": {
+  "status": 200,
+  "body": {
+   "auth_enabled": false,
+   "is_admin": false,
+   "is_super_admin": false,
+   "name": null,
+   "sub": null,
+   "team": null
+  }
+ },
+ "health": {
+  "status": 200,
+  "body": {
+   "status": "ok"
+  }
+ },
+ "unknown path": {
+  "status": 404,
+  "body": {
+   "detail": "Not Found"
+  }
+ },
+ "wrong method": {
+  "status": 405,
+  "body": {
+   "detail": "Method Not Allowed"
+  }
+ },
+ "teams, none": {
+  "status": 200,
+  "body": []
+ },
+ "team create": {
+  "status": 201,
+  "body": {
+   "created_at": "<time>",
+   "id": "<team>",
+   "members": [],
+   "name": "Blue"
+  }
+ },
+ "team without name": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": {},
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "team twice": {
+  "status": 409,
+  "body": {
+   "detail": "A team named 'Blue' already exists"
+  }
+ },
+ "team rename": {
+  "status": 200,
+  "body": {
+   "created_at": "<time>",
+   "id": "<team>",
+   "members": [],
+   "name": "Navy"
+  }
+ },
+ "team rename, unknown": {
+  "status": 409,
+  "body": {
+   "detail": "A team named 'Navy' already exists"
+  }
+ },
+ "teams, one": {
+  "status": 200,
+  "body": [
+   {
+    "created_at": "<time>",
+    "id": "<team>",
+    "members": [],
+    "name": "Navy"
+   }
+  ]
+ },
+ "users": {
+  "status": 200,
+  "body": []
+ },
+ "member, unknown user": {
+  "status": 200,
+  "body": {
+   "created_at": "<time>",
+   "id": "<team>",
+   "members": [
+    {
+     "email": null,
+     "name": null,
+     "role": "member",
+     "sub": "nobody"
+    }
+   ],
+   "name": "Navy"
+  }
+ },
+ "agents, none": {
+  "status": 200,
+  "body": [
+   {
+    "acp_agent": null,
+    "addons": [],
+    "agent_input": {
+     "system_prompt": "You are a general-purpose agent. You get one task at a time: do it fully and carefully with the tools you have, check your own work, and report what you did and what you found. If the task cannot be done with what you have, say exactly what is missing instead of guessing. Never invent results, and never write secrets, credentials or personal data anywhere they were not already.\n"
+    },
+    "brain_access": "none",
+    "builtin": true,
+    "can_edit": false,
+    "can_share": false,
+    "created_at": "<time>",
+    "default_runtime": "local",
+    "description": "Built-in general-purpose agent, not tied to a provider or model. Used when no other agent fits a job; runs on the workflow owner's runtime.",
+    "granted_access": null,
+    "health_timeout": 300,
+    "helm_chart": null,
+    "helm_values": {},
+    "id": "carrier-default",
+    "image": null,
+    "max_concurrency": null,
+    "name": "Default agent",
+    "owner_id": null,
+    "owner_name": null,
+    "pool_id": null,
+    "protocol": "http-poll",
+    "runner_id": null,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "updated_at": "<time>",
+    "visibility": "public"
+   }
+  ]
+ },
+ "agent types": {
+  "status": 200,
+  "body": {
+   "runtimes": [
+    "local",
+    "docker",
+    "k8s",
+    "runner",
+    "pool"
+   ]
+  }
+ },
+ "agent create": {
+  "status": 201,
+  "body": {
+   "acp_agent": null,
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "local",
+   "description": "Reads",
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "reviewer",
+   "image": null,
+   "max_concurrency": null,
+   "name": "Reviewer",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "http-poll",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "agent twice": {
+  "status": 409,
+  "body": {
+   "detail": "Agent 'reviewer' already exists"
+  }
+ },
+ "agent get": {
+  "status": 200,
+  "body": {
+   "acp_agent": null,
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "local",
+   "description": "Reads",
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "reviewer",
+   "image": null,
+   "max_concurrency": null,
+   "name": "Reviewer",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "http-poll",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "agent update": {
+  "status": 200,
+  "body": {
+   "acp_agent": null,
+   "addons": [],
+   "agent_input": {},
+   "brain_access": "none",
+   "builtin": false,
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_runtime": "local",
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "health_timeout": 300,
+   "helm_chart": null,
+   "helm_values": {},
+   "id": "reviewer",
+   "image": null,
+   "max_concurrency": null,
+   "name": "Reader",
+   "owner_id": null,
+   "owner_name": null,
+   "pool_id": null,
+   "protocol": "http-poll",
+   "runner_id": null,
+   "source": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "agents, one": {
+  "status": 200,
+  "body": [
+   {
+    "acp_agent": null,
+    "addons": [],
+    "agent_input": {},
+    "brain_access": "none",
+    "builtin": false,
+    "can_edit": true,
+    "can_share": true,
+    "created_at": "<time>",
+    "default_runtime": "local",
+    "description": null,
+    "granted_access": null,
+    "grants": [],
+    "health_timeout": 300,
+    "helm_chart": null,
+    "helm_values": {},
+    "id": "reviewer",
+    "image": null,
+    "max_concurrency": null,
+    "name": "Reader",
+    "owner_id": null,
+    "owner_name": null,
+    "pool_id": null,
+    "protocol": "http-poll",
+    "runner_id": null,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "updated_at": "<time>",
+    "visibility": "public"
+   },
+   {
+    "acp_agent": null,
+    "addons": [],
+    "agent_input": {
+     "system_prompt": "You are a general-purpose agent. You get one task at a time: do it fully and carefully with the tools you have, check your own work, and report what you did and what you found. If the task cannot be done with what you have, say exactly what is missing instead of guessing. Never invent results, and never write secrets, credentials or personal data anywhere they were not already.\n"
+    },
+    "brain_access": "none",
+    "builtin": true,
+    "can_edit": false,
+    "can_share": false,
+    "created_at": "<time>",
+    "default_runtime": "local",
+    "description": "Built-in general-purpose agent, not tied to a provider or model. Used when no other agent fits a job; runs on the workflow owner's runtime.",
+    "granted_access": null,
+    "health_timeout": 300,
+    "helm_chart": null,
+    "helm_values": {},
+    "id": "carrier-default",
+    "image": null,
+    "max_concurrency": null,
+    "name": "Default agent",
+    "owner_id": null,
+    "owner_name": null,
+    "pool_id": null,
+    "protocol": "http-poll",
+    "runner_id": null,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "updated_at": "<time>",
+    "visibility": "public"
+   }
+  ]
+ },
+ "agents, summary": {
+  "status": 200,
+  "body": [
+   {
+    "acp_agent": null,
+    "builtin": false,
+    "can_edit": true,
+    "can_share": true,
+    "default_runtime": "local",
+    "description": null,
+    "granted_access": null,
+    "has_prompt": false,
+    "id": "reviewer",
+    "max_concurrency": null,
+    "name": "Reader",
+    "owner_id": null,
+    "owner_name": null,
+    "pool_id": null,
+    "runner_id": null,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "visibility": "public"
+   },
+   {
+    "acp_agent": null,
+    "builtin": true,
+    "can_edit": false,
+    "can_share": false,
+    "default_runtime": "local",
+    "description": "Built-in general-purpose agent, not tied to a provider or model. Used when no other agent fits a job; runs on the workflow owner's runtime.",
+    "granted_access": null,
+    "has_prompt": true,
+    "id": "carrier-default",
+    "max_concurrency": null,
+    "name": "Default agent",
+    "owner_id": null,
+    "owner_name": null,
+    "pool_id": null,
+    "runner_id": null,
+    "source": null,
+    "team_id": null,
+    "team_name": null,
+    "visibility": "public"
+   }
+  ]
+ },
+ "agents, bad view": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "ctx": {
+      "expected": "'full' or 'summary'"
+     },
+     "input": "tiny",
+     "loc": [
+      "query",
+      "view"
+     ],
+     "msg": "Input should be 'full' or 'summary'",
+     "type": "literal_error"
+    }
+   ]
+  }
+ },
+ "agent, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'nope' not found"
+  }
+ },
+ "agent grants": {
+  "status": 200,
+  "body": []
+ },
+ "agent delete": {
+  "status": 204,
+  "body": null
+ },
+ "agent delete again": {
+  "status": 404,
+  "body": {
+   "detail": "Agent 'reviewer' not found"
+  }
+ },
+ "scripts, none": {
+  "status": 200,
+  "body": []
+ },
+ "script create": {
+  "status": 201,
+  "body": {
+   "can_edit": true,
+   "code": "output['y'] = 2",
+   "created_at": "<time>",
+   "description": null,
+   "id": "double",
+   "name": "Double",
+   "owner_id": null,
+   "owner_name": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "script get": {
+  "status": 200,
+  "body": {
+   "can_edit": true,
+   "code": "output['y'] = 2",
+   "created_at": "<time>",
+   "description": null,
+   "id": "double",
+   "name": "Double",
+   "owner_id": null,
+   "owner_name": null,
+   "team_id": null,
+   "team_name": null,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "scripts, one": {
+  "status": 200,
+  "body": [
+   {
+    "can_edit": true,
+    "code": "output['y'] = 2",
+    "created_at": "<time>",
+    "description": null,
+    "id": "double",
+    "name": "Double",
+    "owner_id": null,
+    "owner_name": null,
+    "team_id": null,
+    "team_name": null,
+    "updated_at": "<time>",
+    "visibility": "public"
+   }
+  ]
+ },
+ "workflows, none": {
+  "status": 200,
+  "body": []
+ },
+ "workflow create": {
+  "status": 201,
+  "body": {
+   "brain_access": "none",
+   "brain_write_prefixes": [],
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_key": null,
+   "description": "Asks first",
+   "enabled": true,
+   "fail_on_quota": true,
+   "granted_access": null,
+   "grants": [],
+   "id": "release-check",
+   "integration": null,
+   "managed_by": null,
+   "name": "Release check",
+   "on_finish": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pack_version": null,
+   "readonly": false,
+   "source": null,
+   "steps": [
+    {
+     "id": "ask",
+     "message": "Release {{ state.request }}?",
+     "name": "Ask",
+     "next": "done",
+     "type": "human_approval"
+    },
+    {
+     "cases": [],
+     "default": "__end__",
+     "id": "done",
+     "next": "END",
+     "type": "switch"
+    }
+   ],
+   "team_id": null,
+   "team_name": null,
+   "ui": {},
+   "updated_at": "<time>",
+   "use_meta_llm": true,
+   "use_storage": false,
+   "visibility": "public"
+  }
+ },
+ "workflow twice": {
+  "status": 409,
+  "body": {
+   "detail": "Workflow 'release-check' already exists"
+  }
+ },
+ "workflow without id": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": {
+      "name": "x"
+     },
+     "loc": [
+      "body",
+      "id"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "workflow, bad prefix": {
+  "status": 422,
+  "body": {
+   "detail": "Invalid brain_write_prefixes entry '../x': needs at least two slug segments (e.g. 'kb/initiatives/'), no '..', '.', empty segments or backslashes."
+  }
+ },
+ "workflow get": {
+  "status": 200,
+  "body": {
+   "brain_access": "none",
+   "brain_write_prefixes": [],
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_key": null,
+   "description": "Asks first",
+   "enabled": true,
+   "fail_on_quota": true,
+   "granted_access": null,
+   "grants": [],
+   "id": "release-check",
+   "integration": null,
+   "managed_by": null,
+   "name": "Release check",
+   "on_finish": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pack_version": null,
+   "readonly": false,
+   "source": null,
+   "steps": [
+    {
+     "id": "ask",
+     "message": "Release {{ state.request }}?",
+     "name": "Ask",
+     "next": "done",
+     "type": "human_approval"
+    },
+    {
+     "cases": [],
+     "default": "__end__",
+     "id": "done",
+     "next": "END",
+     "type": "switch"
+    }
+   ],
+   "team_id": null,
+   "team_name": null,
+   "ui": {},
+   "updated_at": "<time>",
+   "use_meta_llm": true,
+   "use_storage": false,
+   "visibility": "public"
+  }
+ },
+ "workflows, one": {
+  "status": 200,
+  "body": [
+   {
+    "can_edit": true,
+    "can_share": true,
+    "default_key": null,
+    "description": "Asks first",
+    "enabled": true,
+    "granted_access": null,
+    "grants": [],
+    "id": "release-check",
+    "integration": null,
+    "managed_by": null,
+    "name": "Release check",
+    "owner_id": null,
+    "owner_name": null,
+    "readonly": false,
+    "source": null,
+    "steps": [
+     {
+      "description": null,
+      "id": "ask",
+      "name": "Ask",
+      "type": "approval"
+     },
+     {
+      "description": null,
+      "id": "done",
+      "name": "done",
+      "type": "switch"
+     }
+    ],
+    "team_id": null,
+    "team_name": null,
+    "visibility": "public"
+   }
+  ]
+ },
+ "workflow graph": {
+  "status": 200,
+  "body": {
+   "edges": [
+    {
+     "source": "ask",
+     "target": "done"
+    }
+   ],
+   "id": "release-check",
+   "implicit_edges": [],
+   "nodes": [
+    {
+     "id": "ask",
+     "name": "Ask",
+     "type": "human_approval"
+    },
+    {
+     "id": "done",
+     "name": "done",
+     "type": "switch"
+    }
+   ]
+  }
+ },
+ "workflow, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Workflow 'nope' not found"
+  }
+ },
+ "workflow duplicate": {
+  "status": 201,
+  "body": {
+   "brain_access": "none",
+   "brain_write_prefixes": [],
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_key": null,
+   "description": "Asks first",
+   "enabled": false,
+   "fail_on_quota": true,
+   "granted_access": null,
+   "grants": [],
+   "id": "<copy>",
+   "integration": null,
+   "managed_by": null,
+   "name": "Second",
+   "on_finish": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pack_version": null,
+   "readonly": false,
+   "source": null,
+   "steps": [
+    {
+     "id": "ask",
+     "message": "Release {{ state.request }}?",
+     "name": "Ask",
+     "next": "done",
+     "type": "human_approval"
+    },
+    {
+     "cases": [],
+     "default": "__end__",
+     "id": "done",
+     "next": "END",
+     "type": "switch"
+    }
+   ],
+   "team_id": null,
+   "team_name": null,
+   "ui": {},
+   "updated_at": "<time>",
+   "use_meta_llm": true,
+   "use_storage": false,
+   "visibility": "public"
+  }
+ },
+ "workflow duplicate delete": {
+  "status": 204,
+  "body": null
+ },
+ "workflow disable": {
+  "status": 200,
+  "body": {
+   "brain_access": "none",
+   "brain_write_prefixes": [],
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_key": null,
+   "description": "",
+   "enabled": false,
+   "fail_on_quota": true,
+   "granted_access": null,
+   "grants": [],
+   "id": "release-check",
+   "integration": null,
+   "managed_by": null,
+   "name": "Release check",
+   "on_finish": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pack_version": null,
+   "readonly": false,
+   "source": null,
+   "steps": [
+    {
+     "id": "ask",
+     "message": "Release {{ state.request }}?",
+     "name": "Ask",
+     "next": "END",
+     "type": "human_approval"
+    }
+   ],
+   "team_id": null,
+   "team_name": null,
+   "ui": {},
+   "updated_at": "<time>",
+   "use_meta_llm": true,
+   "use_storage": false,
+   "visibility": "public"
+  }
+ },
+ "run of a disabled workflow": {
+  "status": 409,
+  "body": {
+   "detail": "Workflow 'release-check (Release check)' is disabled and cannot be started. Enable it before starting a run."
+  }
+ },
+ "workflow enable": {
+  "status": 200,
+  "body": {
+   "brain_access": "none",
+   "brain_write_prefixes": [],
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_key": null,
+   "description": "",
+   "enabled": true,
+   "fail_on_quota": true,
+   "granted_access": null,
+   "grants": [],
+   "id": "release-check",
+   "integration": null,
+   "managed_by": null,
+   "name": "Release check",
+   "on_finish": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pack_version": null,
+   "readonly": false,
+   "source": null,
+   "steps": [
+    {
+     "id": "ask",
+     "message": "Release it?",
+     "name": "Ask",
+     "next": "END",
+     "type": "human_approval"
+    }
+   ],
+   "team_id": null,
+   "team_name": null,
+   "ui": {},
+   "updated_at": "<time>",
+   "use_meta_llm": true,
+   "use_storage": false,
+   "visibility": "public"
+  }
+ },
+ "workflow grants": {
+  "status": 200,
+  "body": []
+ },
+ "runs, none": {
+  "status": 200,
+  "body": {
+   "runs": [],
+   "total": 0
+  }
+ },
+ "run of an unknown workflow": {
+  "status": 404,
+  "body": {
+   "detail": "Workflow 'nope' not found"
+  }
+ },
+ "run without workflow": {
+  "status": 422,
+  "body": {
+   "detail": [
+    {
+     "input": {
+      "user_request": "1.0"
+     },
+     "loc": [
+      "body",
+      "workflow_id"
+     ],
+     "msg": "Field required",
+     "type": "missing"
+    }
+   ]
+  }
+ },
+ "run start": {
+  "status": 200
+ },
+ "run waits": {
+  "status": 200,
+  "body": {
+   "action_results": [],
+   "approval_gates": [],
+   "approval_status": "pending",
+   "created_at": "<time>",
+   "current_step": "ask",
+   "dynamic": {},
+   "dynamic_jobs": {},
+   "error": null,
+   "execution_results": [],
+   "failed_steps": [],
+   "id": "<run>",
+   "intermediate_outputs": {
+    "request": "1.0"
+   },
+   "interrupt_payload": {
+    "plan": ""
+   },
+   "kind": "workflow",
+   "llm_agent_results": [],
+   "metadata": {},
+   "outcome": null,
+   "parent_run_id": null,
+   "partial": false,
+   "pause": null,
+   "pending_question": null,
+   "pending_reason": null,
+   "plan": null,
+   "resume_at": null,
+   "status": "waiting_approval",
+   "steps": [
+    {
+     "error": null,
+     "id": "ask",
+     "input": null,
+     "name": "Ask",
+     "output": null,
+     "status": "running",
+     "status_reason": null,
+     "summary": null,
+     "type": "approval"
+    }
+   ],
+   "tool_call_results": [],
+   "updated_at": "<time>",
+   "user_request": "1.0",
+   "waiting_transition": null,
+   "workflow_id": "release-check",
+   "workflow_integration": null,
+   "workflow_managed_by": null,
+   "workflow_name": "Release check"
+  }
+ },
+ "runs, one": {
+  "status": 200,
+  "body": {
+   "runs": [
+    {
+     "action_results": [],
+     "approval_gates": [],
+     "approval_status": "pending",
+     "created_at": "<time>",
+     "current_step": "ask",
+     "dynamic": {},
+     "dynamic_jobs": {},
+     "error": null,
+     "execution_results": [],
+     "failed_steps": [],
+     "id": "<run>",
+     "intermediate_outputs": {
+      "request": "1.0"
+     },
+     "interrupt_payload": {
+      "plan": ""
+     },
+     "kind": "workflow",
+     "llm_agent_results": [],
+     "metadata": {},
+     "outcome": null,
+     "parent_run_id": null,
+     "partial": false,
+     "pause": null,
+     "pending_question": null,
+     "pending_reason": null,
+     "plan": null,
+     "resume_at": null,
+     "status": "waiting_approval",
+     "steps": [
+      {
+       "error": null,
+       "id": "ask",
+       "input": null,
+       "name": "Ask",
+       "output": null,
+       "status": "running",
+       "status_reason": null,
+       "summary": null,
+       "type": "approval"
+      }
+     ],
+     "tool_call_results": [],
+     "updated_at": "<time>",
+     "user_request": "1.0",
+     "waiting_transition": null,
+     "workflow_id": "release-check",
+     "workflow_integration": null,
+     "workflow_managed_by": null,
+     "workflow_name": "Release check"
+    }
+   ],
+   "total": 1
+  }
+ },
+ "runs by status": {
+  "status": 200,
+  "body": {
+   "runs": [],
+   "total": 0
+  }
+ },
+ "run groups": {
+  "status": 200,
+  "body": {
+   "groups": [
+    {
+     "counts": {
+      "completed": 0,
+      "failed": 0,
+      "running": 1
+     },
+     "latest": {
+      "action_results": [],
+      "approval_gates": [],
+      "approval_status": "pending",
+      "created_at": "<time>",
+      "current_step": "ask",
+      "dynamic": {},
+      "dynamic_jobs": {},
+      "error": null,
+      "execution_results": [],
+      "failed_steps": [],
+      "id": "<run>",
+      "intermediate_outputs": {},
+      "interrupt_payload": {
+       "plan": ""
+      },
+      "kind": "workflow",
+      "llm_agent_results": [],
+      "metadata": {},
+      "outcome": null,
+      "parent_run_id": null,
+      "partial": true,
+      "pause": null,
+      "pending_question": null,
+      "pending_reason": null,
+      "plan": null,
+      "resume_at": null,
+      "status": "waiting_approval",
+      "steps": [
+       {
+        "error": null,
+        "id": "ask",
+        "input": null,
+        "name": "Ask",
+        "output": null,
+        "status": "running",
+        "status_reason": null,
+        "summary": null,
+        "type": "approval"
+       }
+      ],
+      "tool_call_results": [],
+      "updated_at": "<time>",
+      "user_request": "1.0",
+      "waiting_transition": null,
+      "workflow_id": "release-check",
+      "workflow_integration": null,
+      "workflow_managed_by": null,
+      "workflow_name": "Release check"
+     },
+     "total": 1,
+     "workflow_id": "release-check",
+     "workflow_integration": null,
+     "workflow_name": "Release check"
+    }
+   ],
+   "total": 1
+  }
+ },
+ "run trace": {
+  "status": 200,
+  "body": {
+   "agent_progress": [],
+   "langsmith_run_id": null,
+   "langsmith_url": null,
+   "run_id": "<run>",
+   "status": "waiting_approval",
+   "trace_data": {
+    "errors": [],
+    "latency_ms": "<ms>",
+    "llm_calls": [],
+    "state_transitions": [
+     {
+      "node": "ask",
+      "timestamp": "<time>"
+     }
+    ],
+    "token_usage": {
+     "input_tokens": 0,
+     "output_tokens": 0,
+     "total_tokens": 0
+    },
+    "tool_calls": []
+   }
+  }
+ },
+ "run approve": {
+  "status": 200
+ },
+ "run completed": {
+  "status": 200,
+  "body": {
+   "action_results": [],
+   "approval_gates": [],
+   "approval_status": "not_required",
+   "created_at": "<time>",
+   "current_step": null,
+   "dynamic": {},
+   "dynamic_jobs": {},
+   "error": null,
+   "execution_results": [],
+   "failed_steps": [],
+   "id": "<run>",
+   "intermediate_outputs": {
+    "approval_history": [
+     {
+      "approved": true,
+      "approver_id": null,
+      "approver_name": null,
+      "approver_source": "ui",
+      "corrections": null,
+      "decided_at": "<time>",
+      "reason": null,
+      "step_id": "ask"
+     }
+    ],
+    "approved": true,
+    "reject_reason": null,
+    "request": "1.0"
+   },
+   "interrupt_payload": {},
+   "kind": "workflow",
+   "llm_agent_results": [],
+   "metadata": {},
+   "outcome": "succeeded",
+   "parent_run_id": null,
+   "partial": false,
+   "pause": null,
+   "pending_question": null,
+   "pending_reason": null,
+   "plan": null,
+   "resume_at": null,
+   "status": "completed",
+   "steps": [
+    {
+     "error": null,
+     "id": "ask",
+     "input": {},
+     "name": "Ask",
+     "output": {
+      "approval_history": [
+       {
+        "approved": true,
+        "approver_id": null,
+        "approver_name": null,
+        "approver_source": "ui",
+        "corrections": null,
+        "decided_at": "<time>",
+        "reason": null,
+        "step_id": "ask"
+       }
+      ],
+      "approved": true,
+      "reject_reason": null
+     },
+     "status": "finished",
+     "status_reason": null,
+     "summary": null,
+     "type": "approval"
+    }
+   ],
+   "tool_call_results": [],
+   "updated_at": "<time>",
+   "user_request": "1.0",
+   "waiting_transition": null,
+   "workflow_id": "release-check",
+   "workflow_integration": null,
+   "workflow_managed_by": null,
+   "workflow_name": "Release check"
+  }
+ },
+ "run approve again": {
+  "status": 409,
+  "body": {
+   "detail": "Run is not awaiting approval (status: completed)"
+  }
+ },
+ "run retry, not failed": {
+  "status": 409,
+  "body": {
+   "detail": "Run is not in failed state (status=completed)"
+  }
+ },
+ "run data": {
+  "status": 200,
+  "body": {
+   "artifacts": [],
+   "run_id": "<run>"
+  }
+ },
+ "run outputs": {
+  "status": 200,
+  "body": {
+   "outputs": [],
+   "run_id": "<run>"
+  }
+ },
+ "run data, unknown artifact": {
+  "status": 404,
+  "body": {
+   "detail": "No data artifact 'nope' for run '<run>'"
+  }
+ },
+ "second run": {
+  "status": 200
+ },
+ "second run waits": {
+  "status": 200
+ },
+ "run reject": {
+  "status": 200
+ },
+ "run rejected": {
+  "status": 200,
+  "body": {
+   "action_results": [],
+   "approval_gates": [],
+   "approval_status": "not_required",
+   "created_at": "<time>",
+   "current_step": null,
+   "dynamic": {},
+   "dynamic_jobs": {},
+   "error": null,
+   "execution_results": [],
+   "failed_steps": [],
+   "id": "<run2>",
+   "intermediate_outputs": {
+    "approval_history": [
+     {
+      "approved": false,
+      "approver_id": null,
+      "approver_name": null,
+      "approver_source": "ui",
+      "corrections": null,
+      "decided_at": "<time>",
+      "reason": "not today",
+      "step_id": "ask"
+     }
+    ],
+    "approved": false,
+    "reject_reason": "not today",
+    "request": "2.0"
+   },
+   "interrupt_payload": {},
+   "kind": "workflow",
+   "llm_agent_results": [],
+   "metadata": {},
+   "outcome": "rejected",
+   "parent_run_id": null,
+   "partial": false,
+   "pause": null,
+   "pending_question": null,
+   "pending_reason": null,
+   "plan": null,
+   "resume_at": null,
+   "status": "rejected",
+   "steps": [
+    {
+     "error": null,
+     "id": "ask",
+     "input": {},
+     "name": "Ask",
+     "output": {
+      "approval_history": [
+       {
+        "approved": false,
+        "approver_id": null,
+        "approver_name": null,
+        "approver_source": "ui",
+        "corrections": null,
+        "decided_at": "<time>",
+        "reason": "not today",
+        "step_id": "ask"
+       }
+      ],
+      "approved": false,
+      "reject_reason": "not today"
+     },
+     "status": "finished",
+     "status_reason": null,
+     "summary": null,
+     "type": "approval"
+    }
+   ],
+   "tool_call_results": [],
+   "updated_at": "<time>",
+   "user_request": "2.0",
+   "waiting_transition": null,
+   "workflow_id": "release-check",
+   "workflow_integration": null,
+   "workflow_managed_by": null,
+   "workflow_name": "Release check"
+  }
+ },
+ "run delete": {
+  "status": 204,
+  "body": null
+ },
+ "run, deleted": {
+  "status": 404,
+  "body": {
+   "detail": "Run not found"
+  }
+ },
+ "run terminate, ended": {
+  "status": 409,
+  "body": {
+   "detail": "Run is not active (status: completed)"
+  }
+ },
+ "sources, none": {
+  "status": 200,
+  "body": []
+ },
+ "source create": {
+  "status": 201,
+  "body": {
+   "auth": {
+    "type": "none"
+   },
+   "base_url": "https://shop.example.com",
+   "bigquery": null,
+   "bindings": [],
+   "cache": {
+    "key_template": null,
+    "ttl_seconds": 0
+   },
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_headers": {},
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "id": "shop",
+   "kind": "http",
+   "max_result_bytes": 536870912,
+   "name": "Shop",
+   "operations": [
+    {
+     "description": "All orders",
+     "destructive": null,
+     "mapping": null,
+     "method": "GET",
+     "name": "orders",
+     "paginate": null,
+     "params": [],
+     "path": "/orders",
+     "query": null,
+     "query_params": null,
+     "response_schema": null,
+     "retries": null,
+     "sql": null,
+     "variables": null
+    }
+   ],
+   "owner_id": null,
+   "owner_name": null,
+   "pubsub": null,
+   "retries": {
+    "attempts": 1,
+    "backoff": 0.5
+   },
+   "team_id": null,
+   "team_name": null,
+   "timeout_seconds": 30.0,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "source twice": {
+  "status": 409,
+  "body": {
+   "detail": "Data source 'shop' already exists"
+  }
+ },
+ "source without url": {
+  "status": 201,
+  "body": {
+   "auth": {
+    "type": "none"
+   },
+   "base_url": "",
+   "bigquery": null,
+   "bindings": [],
+   "cache": {
+    "key_template": null,
+    "ttl_seconds": 0
+   },
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_headers": {},
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "id": "shop2",
+   "kind": "http",
+   "max_result_bytes": 536870912,
+   "name": "Shop",
+   "operations": [],
+   "owner_id": null,
+   "owner_name": null,
+   "pubsub": null,
+   "retries": {
+    "attempts": 1,
+    "backoff": 0.5
+   },
+   "team_id": null,
+   "team_name": null,
+   "timeout_seconds": 30.0,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "source get": {
+  "status": 200,
+  "body": {
+   "auth": {
+    "type": "none"
+   },
+   "base_url": "https://shop.example.com",
+   "bigquery": null,
+   "bindings": [],
+   "cache": {
+    "key_template": null,
+    "ttl_seconds": 0
+   },
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_headers": {},
+   "description": null,
+   "granted_access": null,
+   "grants": [],
+   "id": "shop",
+   "kind": "http",
+   "max_result_bytes": 536870912,
+   "name": "Shop",
+   "operations": [
+    {
+     "description": "All orders",
+     "destructive": null,
+     "mapping": null,
+     "method": "GET",
+     "name": "orders",
+     "paginate": null,
+     "params": [],
+     "path": "/orders",
+     "query": null,
+     "query_params": null,
+     "response_schema": null,
+     "retries": null,
+     "sql": null,
+     "variables": null
+    }
+   ],
+   "owner_id": null,
+   "owner_name": null,
+   "pubsub": null,
+   "retries": {
+    "attempts": 1,
+    "backoff": 0.5
+   },
+   "team_id": null,
+   "team_name": null,
+   "timeout_seconds": 30.0,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "sources, summary": {
+  "status": 200,
+  "body": [
+   {
+    "base_url": "https://shop.example.com",
+    "can_edit": true,
+    "can_share": true,
+    "description": null,
+    "granted_access": null,
+    "id": "shop",
+    "kind": "http",
+    "name": "Shop",
+    "operations": [
+     {
+      "method": "GET",
+      "name": "orders"
+     }
+    ],
+    "owner_id": null,
+    "owner_name": null,
+    "team_id": null,
+    "team_name": null,
+    "visibility": "public"
+   },
+   {
+    "base_url": "",
+    "can_edit": true,
+    "can_share": true,
+    "description": null,
+    "granted_access": null,
+    "id": "shop2",
+    "kind": "http",
+    "name": "Shop",
+    "operations": [],
+    "owner_id": null,
+    "owner_name": null,
+    "team_id": null,
+    "team_name": null,
+    "visibility": "public"
+   }
+  ]
+ },
+ "source update": {
+  "status": 200,
+  "body": {
+   "auth": {
+    "type": "none"
+   },
+   "base_url": "https://shop.example.com",
+   "bigquery": null,
+   "bindings": [],
+   "cache": {
+    "key_template": null,
+    "ttl_seconds": 0
+   },
+   "can_edit": true,
+   "can_share": true,
+   "created_at": "<time>",
+   "default_headers": {},
+   "description": "Orders",
+   "granted_access": null,
+   "grants": [],
+   "id": "shop",
+   "kind": "http",
+   "max_result_bytes": 536870912,
+   "name": "Shop",
+   "operations": [
+    {
+     "description": "All orders",
+     "destructive": null,
+     "mapping": null,
+     "method": "GET",
+     "name": "orders",
+     "paginate": null,
+     "params": [],
+     "path": "/orders",
+     "query": null,
+     "query_params": null,
+     "response_schema": null,
+     "retries": null,
+     "sql": null,
+     "variables": null
+    }
+   ],
+   "owner_id": null,
+   "owner_name": null,
+   "pubsub": null,
+   "retries": {
+    "attempts": 1,
+    "backoff": 0.5
+   },
+   "team_id": null,
+   "team_name": null,
+   "timeout_seconds": 30.0,
+   "updated_at": "<time>",
+   "visibility": "public"
+  }
+ },
+ "source bindings": {
+  "status": 200,
+  "body": []
+ },
+ "source, unknown": {
+  "status": 404,
+  "body": {
+   "detail": "Data source 'nope' not found"
+  }
+ },
+ "source delete": {
+  "status": 204,
+  "body": null
+ },
+ "approvals, none": {
+  "status": 200,
+  "body": {
+   "items": [],
+   "limit": 50,
+   "offset": 0,
+   "total": 0
+  }
+ },
+ "approvals count": {
+  "status": 200,
+  "body": {
+   "count": 0
+  }
+ },
+ "webhook, unknown workflow": {
+  "status": 404,
+  "body": {
+   "detail": "Workflow 'nope' not found"
+  }
+ },
+ "webhook without secret": {
+  "status": 503,
+  "body": {
+   "detail": "Webhook secret not configured (set WEBHOOK_SECRET or per-workflow webhook_secret)"
+  }
+ },
+ "workflow delete": {
+  "status": 204,
+  "body": null
+ },
+ "workflow delete again": {
+  "status": 404,
+  "body": {
+   "detail": "Workflow 'release-check' not found"
+  }
+ },
+ "team delete": {
+  "status": 204,
+  "body": null
+ }
+}

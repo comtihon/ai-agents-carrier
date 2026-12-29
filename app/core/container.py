@@ -26,7 +26,8 @@ from app.infrastructure.config.graph_loader import (
 from app.infrastructure.integrations.openhands import OpenHandsAdapter
 from app.infrastructure.orchestration.checkpointer import MongoDBCheckpointSaver
 from app.infrastructure.orchestration.yaml_graph import YamlGraphRunner, stream_graph_to_pause
-from app.infrastructure.persistence.mongo import DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
+from app.infrastructure.persistence.quota_lock_backend import MongoQuotaLockStore
+from app.infrastructure.persistence.mongo import DuplicatePrHeadError, DuplicateTriggerError, MongoClientProvider, MongoGraphRunRepository, MongoPvcLeaseRepository, MongoAgentTaskRepository, MongoWarmPodRepository
 from app.application.visibility import ReferenceGuard, RunnerLookup, VisibilityScopedBackend, unwrap
 from app.infrastructure.persistence.login_script_store import (
     LoginScriptStore,
@@ -213,6 +214,11 @@ class ApplicationContainer:
     # installations, routing policy and the delivery / rule claims. Always
     # present in production; None in legacy test setups (routes answer 503).
     github: Any = None
+    # Runtimes out of quota and the runs parked for them
+    # (app.application.quota_queue, app.infrastructure.persistence.quota_lock_backend).
+    # None: kept in memory (one process, tests).
+    quota_lock_store: Any = None
+    quota_queue: Any = None
     # Instance takeover (app.application.instance_takeover): built in
     # startup() when settings.instance_takeover_active(). The backend may be
     # injected (tests); otherwise MongoDB.
@@ -261,6 +267,8 @@ class ApplicationContainer:
         # Agent steps take runtime slots from here.
         from app.application.concurrency import set_concurrency_backend
         set_concurrency_backend(self.concurrency_backend)
+        # Agent steps out of quota fail or park through this queue.
+        self._build_quota_queue()
         # Fail fast on an enabled-but-incomplete outbound auth configuration.
         if self.service_token_provider is not None:
             self.service_token_provider.validate_configuration()
@@ -369,6 +377,8 @@ class ApplicationContainer:
         self.schedules.register_handler(CRON_HANDLER, self._fire_cron)
         self._register_gbrain_events()
         self.schedules.register_handler("sys.waiting_agent_watcher", self._sys_tick(self._watch_waiting_agents))
+        if self.quota_queue is not None:
+            self.schedules.register_handler("sys.quota_queue", self._sys_tick(self.quota_queue.tick))
         if self.pvc_lease_repository is not None:
             from app.infrastructure.pvc_cleanup import cleanup_expired_pvcs
 
@@ -392,6 +402,15 @@ class ApplicationContainer:
                 await proxy_releases.tick(self.runner_backend, self.settings)
 
             self.schedules.register_handler("sys.proxy_release_watch", self._sys_tick(_proxy_release))
+        if self.github is not None and s.github_wait_checks_sweep_interval_s > 0:
+            async def _github_wait_sweep() -> None:
+                max_evals = int(self.settings.github_wait_checks_sweep_max_evaluations)
+                summary = await self.github_router().sweep_wait_for_all_checks(
+                    max_gate_evaluations=max_evals,
+                )
+                logger.info("github wait-checks sweeper: %s", summary)
+
+            self.schedules.register_handler("sys.github_wait_checks_sweep", self._sys_tick(_github_wait_sweep))
 
     def definition_repo_service(self) -> Any:
         """The definition repository service, or None when the feature is off."""
@@ -447,6 +466,8 @@ class ApplicationContainer:
             "sys.warm_pod_ttl_cleanup": 600.0,
             "sys.proxy_release_watch": float(self.settings.proxy_release_check_interval_s),
             "sys.definition_repo_sync": 60.0,
+            "sys.quota_queue": float(max(5, self.settings.quota_queue_tick_seconds)),
+            "sys.github_wait_checks_sweep": float(max(60, self.settings.github_wait_checks_sweep_interval_s)),
         }
         for handler in self.schedules.handlers():
             interval = intervals.get(handler)
@@ -496,7 +517,10 @@ class ApplicationContainer:
         from app.services.agent_cleanup import cleanup_run_agents
 
         try:
-            await cleanup_run_agents(candidate.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+            await cleanup_run_agents(
+                candidate.id, self.settings, warm_pod_repository=self.warm_pod_repository,
+                run_repository=self.run_repository,
+            )
         except Exception:
             logger.debug("job run %s: agent cleanup failed", candidate.id, exc_info=True)
         await self.run_repository.close_job_run(candidate.id, reason)
@@ -508,6 +532,120 @@ class ApplicationContainer:
             if task is not None and not task.done():
                 task.cancel()
         self._takeover_sweeper_task = None
+
+    def _build_quota_queue(self) -> None:
+        """The runtime quota queue, resuming parked runs on this container."""
+        from app.application.quota_queue import QuotaQueue, set_quota_queue
+
+        if self.quota_queue is None:
+            self.quota_queue = QuotaQueue(self.quota_lock_store)
+        self.quota_queue.bind(
+            resume=self._resume_quota_run, run_status=self._run_status, capacity=self._pool_has_capacity,
+        )
+        set_quota_queue(self.quota_queue)
+
+    async def _pool_has_capacity(self, key: str) -> bool:
+        """Whether runtime pool *key* (``pool:<id>``) has a member online and in quota."""
+        from app.application.runners import get_runner_hub
+        from app.application.runtime_pools import in_quota_member
+
+        hub = get_runner_hub()
+        if hub.pool_backend is None:
+            return False
+        pool = await hub.pool_backend.get(key.removeprefix("pool:"))
+        if pool is None:
+            return False
+        member = await in_quota_member(pool, agent_backend=self.agent_backend, hub=hub, exclude=set())
+        return member is not None
+
+    async def _run_status(self, run_id: str) -> str | None:
+        run = await self.run_repository.get(run_id)
+        return run.status if run is not None else None
+
+    async def _resume_quota_run(self, run_id: str) -> bool:
+        """Resume a run parked in a quota queue (waiting_quota → running), in the background.
+
+        False when the run is not waiting any more (terminated, resumed elsewhere)
+        or its workflow is gone (then the run fails, saying why).
+
+        Before resuming, checks whether the run's trigger PR is still open.
+        If the PR was merged or closed while the run waited, the run is
+        cancelled cleanly (on_finish steps still run to release claim labels).
+        """
+        claim = getattr(self.run_repository, "claim_quota_resume", None)
+        run = await claim(run_id) if claim is not None else None
+        if run is None:
+            return False
+
+        # PR-state guard: a run can wait hours; the PR may have been merged.
+        # The GitHub check fails open; a persist failure below propagates so the
+        # run is not reported as "resumed" when it was actually cancelled.
+        reason = await self._pr_closed_reason(run)
+        if reason is not None:
+            logger.info(
+                "run %s: PR closed/merged while parked in quota queue, cancelling (PR closed): %s",
+                run_id, reason,
+            )
+            run.status = "cancelled"
+            run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
+            run.touch()
+            # Persist BEFORE teardown, synchronously.  claim_quota_resume
+            # already flipped the run to "running"; if this write fails
+            # put it back to waiting_quota (best effort) so the queue
+            # retries instead of leaving a "running" run nobody executes.
+            try:
+                await self.run_repository.update(run)
+            except Exception:
+                logger.warning(
+                    "run %s: could not persist PR-closed cancel on quota resume; "
+                    "reverting to waiting_quota", run_id, exc_info=True,
+                )
+                run.status = "waiting_quota"
+                run.state = {k: v for k, v in (run.state or {}).items() if k != "_pr_closed_cancel"}
+                try:
+                    run.touch()
+                    await self.run_repository.update(run)
+                except Exception:
+                    logger.warning("run %s: revert to waiting_quota failed too", run_id, exc_info=True)
+                raise
+            cancel_runner = self.runner_for_run(run)
+
+            async def _teardown() -> None:
+                try:
+                    if cancel_runner is not None:
+                        from app.infrastructure.orchestration.yaml_graph import _pr_closed_teardown
+                        await _pr_closed_teardown(cancel_runner, run, self.run_repository)
+                    else:
+                        await self._teardown_without_runner(run)
+                except Exception:
+                    logger.warning("run %s: PR-closed teardown after quota cancel failed", run.id, exc_info=True)
+                finally:
+                    self.live_runners.pop(run.id, None)
+
+            # Not awaited inline: teardown may take a while and the
+            # quota resume loop is sequential.
+            self._spawn_background(_teardown())
+            return True  # claimed; now cancelled (PR closed), do not re-queue
+
+        runner = self.runner_for_run(run)
+        if runner is None:
+            logger.warning("run %s: cannot resume after its quota wait, workflow '%s' not available", run.id, run.graph_id)
+            run.status = "failed"
+            run.state = {**(run.state or {}), "error": "Workflow definition not available to resume the run after its quota wait"}
+            run.touch()
+            await self.run_repository.update(run)
+            return False
+        if run.current_step:
+            run.step_statuses[run.current_step] = "running"
+        from app.infrastructure.orchestration.yaml_graph import stream_graph_to_pause
+
+        async def _go() -> None:
+            await stream_graph_to_pause(runner, run, self.run_repository, None, self.settings.base_url or None)
+            if run.status in ("completed", "failed", "cancelled", "rejected"):
+                self.live_runners.pop(run.id, None)
+
+        self._spawn_background(_go())
+        return True
 
     def runner_for_run(self, run: GraphRun) -> YamlGraphRunner | None:
         """The runner to resume *run* with, on whichever replica got the call.
@@ -1213,6 +1351,10 @@ class ApplicationContainer:
             return None
 
         now = datetime.datetime.now(datetime.timezone.utc)
+        # ``_pr_head_dedup_key`` is a private internal key passed by the GitHub
+        # event router for rules with ``dedupe: pr_head``; extract it here so it
+        # is not stored in the trigger_info seen by the workflow.
+        pr_head_dedup_key: str | None = trigger_info.pop("_pr_head_dedup_key", None)  # type: ignore[arg-type]
         trigger_info = {**trigger_info, "triggered_at": now.isoformat()}
         thread_id = str(uuid4())
         run = GraphRun(
@@ -1224,11 +1366,17 @@ class ApplicationContainer:
             state={"trigger_payload": payload, "trigger_info": trigger_info},
             step_statuses={s["id"]: "pending" for s in runner.steps},
             trigger_message_id=trigger_message_id,
+            pr_head_dedup_key=pr_head_dedup_key,
         )
         try:
             await self.run_repository.create(run)
         except DuplicateTriggerError:
             logger.warning("%s delivery %s already started workflow '%s'", source, trigger_message_id, workflow_id)
+            return None
+        except DuplicatePrHeadError:
+            logger.info(
+                "%s pr_head dedup: workflow '%s' already has a run for %s", source, workflow_id, pr_head_dedup_key
+            )
             return None
         self.live_runners[thread_id] = runner
         self._start_background_run(
@@ -1237,6 +1385,30 @@ class ApplicationContainer:
         return thread_id
 
     # ── GitHub events ────────────────────────────────────────────────────────
+
+    async def _has_pr_head_run(self, graph_id: str, pr_head_key: str) -> bool:
+        """True when a run exists in the DB for *(graph_id, pr_head_key)*.
+
+        Used by the GitHub event router to short-circuit before the expensive
+        enrich + list_check_runs calls when the same (repo, PR, SHA) has
+        already been handled.  The key is permanent: it stays set on terminal runs
+        (``failed`` / ``cancelled`` / ``rejected`` too), so this stays True and
+        only a new head SHA gets a new run. Also True while another run of the
+        workflow for the same pull request (any head) has not finished.
+        """
+        if self.run_repository is None:
+            return False
+        run = await self.run_repository.find_by_pr_head_key(graph_id, pr_head_key)
+        if run is not None:
+            return True
+        # One run per pull request at a time: a run that pushes to its PR (an
+        # autodev coder) must not start a second run on the head it created.
+        # The new head gets its own run once this one has ended.
+        repo, _, rest = pr_head_key.rpartition(":")[0].rpartition(":")
+        find_active = getattr(self.run_repository, "find_active_for_pr", None)
+        if not repo or find_active is None:
+            return False
+        return await find_active(graph_id, repo, rest) is not None
 
     def github_router(self):
         """The GitHub event use case, bound to this container's run starter."""
@@ -1250,6 +1422,7 @@ class ApplicationContainer:
                 spawn=self._spawn_background,
                 delivery_window_seconds=int(getattr(self.settings, "github_delivery_dedup_seconds", 259200)),
                 default_dedup_seconds=int(getattr(self.settings, "github_dedup_window_seconds", 3600)),
+                find_pr_head_run=self._has_pr_head_run,
             )
             object.__setattr__(self, "_github_router", router)
         return router
@@ -1454,7 +1627,7 @@ class ApplicationContainer:
                 if run is None:
                     continue  # finished or failed since the candidate list was read
                 await self._recover_run(run)
-                if run.status in ("waiting_approval", "waiting_agent"):
+                if run.status in ("waiting_approval", "waiting_agent", "waiting_quota"):
                     # Re-parked without executing anything: the recovery itself
                     # survived, so this is not a crash loop.
                     run.recovery_attempts = 0
@@ -1499,13 +1672,179 @@ class ApplicationContainer:
         except Exception:
             logger.exception("Failed to persist disable of workflow '%s' (%s)", workflow_id, reason)
 
+    async def _cancel_if_pr_closed(self, run: GraphRun, runner: Any) -> bool:
+        """Check if the PR associated with *run* is still open.
+
+        Returns True (and runs the full PR-closed teardown) when the PR has been
+        closed or merged.  Returns False and does nothing when the PR is still
+        open, the run has no PR context, or the GitHub integration is absent.
+        Only the GitHub API call is wrapped in a try/except; persistence and
+        teardown errors propagate so the caller is not misled into thinking the
+        run was left in a valid state.
+        """
+        reason = await self._pr_closed_reason(run)
+        if reason is None:
+            return False
+        logger.info("run %s: PR closed/merged during wait, cancelling: %s", run.id, reason)
+        run.status = "cancelled"
+        run.state = {**(run.state or {}), "error": reason, "_pr_closed_cancel": True}
+        run.touch()
+        await self.run_repository.update(run)
+        if runner is not None:
+            from app.infrastructure.orchestration.yaml_graph import _pr_closed_teardown
+            await _pr_closed_teardown(runner, run, self.run_repository)
+        else:
+            await self._teardown_without_runner(run)
+        return True
+
+    async def _pr_closed_reason(self, run: GraphRun) -> str | None:
+        """Reason text when the run's trigger PR is closed/merged, else None.
+
+        Skipped when the workflow's github trigger step opts out
+        (``skip_if_pr_closed: false``) or the run was triggered by a "closed"
+        event.  Fails open: no PR context, no GitHub integration or an API error all
+        read as "not closed".
+        """
+        state = run.state or {}
+        trigger = state.get("trigger_payload") or {}
+        if self._pr_guard_opted_out(run) or str(trigger.get("action") or "").lower() == "closed":
+            # The trigger skipped the guard (post-merge workflow); so do we.
+            return None
+        pr_ref = self._trigger_pr(run)
+        if pr_ref is None or self.github is None:
+            return None
+        repo, pr_number, installation = pr_ref
+        try:
+            client = await self.github.client_for(installation or None, [repo])
+            pr = await client.get_pull(repo, pr_number)
+        except Exception as exc:
+            logger.warning("run %s: could not check PR state (%s); treating as open", run.id, exc)
+            return None
+        merged = bool(pr.get("merged"))
+        if str(pr.get("state") or "open").lower() != "closed" and not merged:
+            return None
+        return f"PR #{pr_number} in {repo} is {'merged' if merged else 'closed'} — nothing to do"
+
+    def _pr_guard_opted_out(self, run: GraphRun) -> bool:
+        """True when the run's github trigger step sets ``skip_if_pr_closed: false``.
+
+        Read from the run's definition snapshot, else the registry's workflow.
+        """
+        steps: Any = None
+        definition = run.workflow_definition
+        if isinstance(definition, dict):
+            steps = definition.get("steps")
+        else:
+            try:
+                steps = self.yaml_graph_registry.get(run.graph_id).steps
+            except Exception:
+                steps = None
+        return any(
+            isinstance(s, dict) and s.get("type") == "github_trigger" and s.get("skip_if_pr_closed", True) is False
+            for s in (steps if isinstance(steps, list) else [])
+        )
+
+    @staticmethod
+    def _trigger_pr(run: GraphRun) -> tuple[str, int, str] | None:
+        """(repo, pr_number, installation_id) of the run's trigger PR, or None."""
+        trigger = (run.state or {}).get("trigger_payload") or {}
+        repo = str(trigger.get("repo") or "").strip()
+        raw = str(trigger.get("pr_number") or "").strip()
+        if not (repo and raw):
+            return None
+        try:
+            return repo, int(raw), str(trigger.get("installation_id") or "").strip()
+        except ValueError:
+            return None
+
+    async def _teardown_without_runner(self, run: GraphRun) -> None:
+        """Runner-independent teardown for a run that ends without its workflow.
+
+        Cancels child job runs (fenced), terminates agents, releases PVCs and
+        gives the claim label back.  ``on_finish`` steps cannot run without a
+        runner, hence the direct label release.  Every part is best effort.
+        """
+        from app.infrastructure.orchestration.yaml_graph import _cancel_child_runs, _cleanup_pvc
+        from app.services.agent_cleanup import cleanup_run_agents
+        try:
+            await _cancel_child_runs(run, self.run_repository)
+        except Exception:
+            logger.warning("run %s: child cancel failed during runner-less teardown", run.id, exc_info=True)
+        try:
+            await cleanup_run_agents(
+                run.id, self.settings, warm_pod_repository=self.warm_pod_repository,
+                run_repository=self.run_repository,
+            )
+        except Exception:
+            logger.warning("run %s: agent cleanup failed during runner-less teardown", run.id, exc_info=True)
+        if self.pvc_lease_repository is not None:
+            await _cleanup_pvc(run, self.pvc_lease_repository, self.settings.agent_namespace)
+        await self._try_release_carrier_label(run)
+
+    _DEFAULT_CLAIM_LABEL = "carrier-fixing"
+
+    @classmethod
+    def _claim_labels(cls, run: GraphRun, runner: Any = None) -> list[str]:
+        """Labels the run's workflow releases on finish.
+
+        Taken from the ``on_finish`` ``github remove_labels`` steps: of the
+        runner when given, else of the run's stored definition snapshot (which
+        survives even when no runner can be built).  Templated labels are
+        skipped.  Falls back to ``carrier-fixing`` only when nothing is known.
+        """
+        steps = getattr(runner, "on_finish_steps", None) if runner is not None else None
+        if not isinstance(steps, list):
+            definition = run.workflow_definition
+            steps = definition.get("on_finish") if isinstance(definition, dict) else None
+        labels: list[str] = []
+        for step in steps if isinstance(steps, list) else []:
+            if not (isinstance(step, dict) and step.get("type") == "github" and step.get("operation") == "remove_labels"):
+                continue
+            raw = step.get("labels") or []
+            for item in raw if isinstance(raw, list) else str(raw).split(","):
+                text = str(item).strip()
+                if text and "{" not in text and text not in labels:
+                    labels.append(text)
+        return labels or [cls._DEFAULT_CLAIM_LABEL]
+
+    async def _try_release_carrier_label(self, run: GraphRun, runner: Any = None) -> None:
+        """Best-effort: remove the claim label(s) directly, without ``on_finish``.
+
+        Used when no runner is available (or the run is failed without one),
+        so a full ``run_on_finish`` cannot run.  Labels come from
+        :meth:`_claim_labels`; repo and PR number from the trigger payload.
+        """
+        if self.github is None:
+            return
+        pr_ref = self._trigger_pr(run)
+        if pr_ref is None:
+            return
+        repo, pr_number, installation = pr_ref
+        try:
+            client = await self.github.client_for(installation or None, [repo])
+        except Exception as exc:
+            logger.warning("run %s: could not release claim label directly: %s", run.id, exc)
+            return
+        for label in self._claim_labels(run, runner):
+            try:
+                await client.remove_label(repo, pr_number, label)
+                logger.info("run %s: released '%s' label directly (no runner available)", run.id, label)
+            except Exception as exc:
+                logger.warning("run %s: could not release '%s' label directly: %s", run.id, label, exc)
+
     async def _recover_run(self, run: GraphRun) -> None:
+        if run.status == "waiting_quota":
+            # Parked in a runtime's quota queue: nothing runs it, the queue
+            # resumes it (app.application.quota_queue).
+            return
         if run.kind == "job":
             # A dynamic job attempt has no graph of its own: the parent's dynamic
             # step re-dispatches lost attempts when the parent recovers. Close
             # this one and free whatever agent it was holding.
             from app.services.agent_cleanup import cleanup_run_agents
-            await cleanup_run_agents(run.id, self.settings, warm_pod_repository=self.warm_pod_repository)
+            await cleanup_run_agents(
+                run.id, self.settings, warm_pod_repository=self.warm_pod_repository, run_repository=self.run_repository,
+            )
             run.status = "cancelled"
             run.state = {**(run.state or {}), "error": "Backend restarted; the parent run retries this job"}
             run.touch()
@@ -1514,10 +1853,19 @@ class ApplicationContainer:
         runner = self._build_runner_for_recovery(run)
         if runner is None:
             logger.warning("run %s: cannot recover — workflow '%s' not available", run.id, run.graph_id)
-            run.status = "failed"
-            run.state = {"error": "Workflow definition not available after server restart"}
+            closed_reason = await self._pr_closed_reason(run)
+            if closed_reason is not None:
+                run.status = "cancelled"
+                run.state = {**(run.state or {}), "error": closed_reason, "_pr_closed_cancel": True}
+            else:
+                run.status = "failed"
+                # Keep trigger_payload etc.: the reconciler / claim release need it.
+                run.state = {**(run.state or {}), "error": "Workflow definition not available after server restart"}
             run.touch()
             await self.run_repository.update(run)
+            # The run ends here whatever the PR state, and nobody else will
+            # release its claim label or stop its children/agents.
+            await self._teardown_without_runner(run)
             return
 
         # Reconstruct accumulated state from persisted step outputs (in step order)
@@ -1549,6 +1897,10 @@ class ApplicationContainer:
         config = {"configurable": {"thread_id": run.id}}
 
         if run.status == "waiting_agent":
+            # PR-state guard: if the trigger PR was closed/merged while the agent
+            # was running, cancel now instead of reconnecting or failing.
+            if await self._cancel_if_pr_closed(run, runner):
+                return
             # If the agent URL is known, probe it — the pod may still be running.
             agent_url = run.agent_url
             agent_alive = False
@@ -1601,6 +1953,10 @@ class ApplicationContainer:
             return
 
         if run.status == "waiting_approval":
+            # PR-state guard: if the trigger PR was closed/merged while waiting
+            # for approval, cancel now instead of restoring the checkpoint.
+            if await self._cancel_if_pr_closed(run, runner):
+                return
             # With MongoDB checkpointer the interrupt state is already persisted.
             # Check for a valid checkpoint before falling back to re-execution.
             try:
@@ -2090,6 +2446,7 @@ def build_container(settings: Settings) -> ApplicationContainer:
             settings, MongoSentrySettingsStore(settings.resolved_mongodb_uri(), settings.mongodb_database)
         ),
         sentry_dedup=MongoSentryDedupStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
+        quota_lock_store=MongoQuotaLockStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
         gbrain_wake_nonces=MongoClaimStore(settings.resolved_mongodb_uri(), settings.mongodb_database, "gbrain_wake_nonces"),
         integration_pack_markers=MongoIntegrationPackMarkerStore(settings.resolved_mongodb_uri(), settings.mongodb_database),
         github=GitHubIntegration(

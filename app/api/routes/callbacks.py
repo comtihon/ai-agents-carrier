@@ -149,21 +149,25 @@ async def _do_reject(
         run.step_statuses[run.current_step] = "finished"
         run.touch()
         await container.run_repository.update(run)
-    await stream_graph_to_pause(
-        runner, run, container.run_repository,
-        Command(resume={
-            "approved": False,
-            "reason": reason,
-            "approver_name": approver_name or None,
-            "approver_id": approver_id or None,
-            "approver_source": approver_source or None,
-            "decided_at": datetime.now(timezone.utc).isoformat(),
-        }),
-    )
+    from app.infrastructure.orchestration import on_finish
+    # on_finish runs below, once the final status (rejected) is known.
+    with on_finish.deferred():
+        await stream_graph_to_pause(
+            runner, run, container.run_repository,
+            Command(resume={
+                "approved": False,
+                "reason": reason,
+                "approver_name": approver_name or None,
+                "approver_id": approver_id or None,
+                "approver_source": approver_source or None,
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }),
+        )
     if run.status == "completed":
         run.status = "rejected"
         run.touch()
         await container.run_repository.update(run)
+    await on_finish.run_on_finish(runner, run, container.run_repository)
     if run.status in ("completed", "failed", "cancelled", "rejected"):
         container.live_runners.pop(run_id, None)
     logger.info("run %s: rejected via callback (reason=%s)", run_id, reason)

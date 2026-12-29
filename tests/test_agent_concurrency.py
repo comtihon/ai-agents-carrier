@@ -478,3 +478,20 @@ async def test_queue_reporter_tolerates_a_sink_without_reset():
     on_wait, on_acquired = queue_reporter(sink, "s", "agent:x", 1, "a")
     await on_wait(1, 1)
     await on_acquired(True)
+
+
+async def test_two_acquires_of_one_slot_leave_no_orphan_heartbeat():
+    """A step and a question handler acquiring together: after release nothing takes the lease back."""
+    backend = InMemoryConcurrencyBackend()
+    slot = ConcurrencySlot("agent:x", 1, {"id": "e1", "run_id": "r1"}, backend=backend, ttl_s=1, poll_s=0.01)
+    real = backend.try_acquire
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.01)  # both calls are in flight at once
+        return await real(*args, **kwargs)
+
+    backend.try_acquire = slow  # type: ignore[method-assign]
+    await asyncio.gather(slot.acquire(), slot.acquire())
+    await slot.release()
+    await asyncio.sleep(0.6)  # two heartbeat intervals: an orphan would force the lease back
+    assert backend.docs["agent:x"]["holders"] == []

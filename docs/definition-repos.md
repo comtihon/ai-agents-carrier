@@ -1,7 +1,7 @@
 # Definition repositories
 
 A **definition repository** is a git repository (or a folder inside one) that
-holds agent, workflow, runtime pool and runner definitions as YAML files.
+holds agent, workflow, script, runtime pool and runner definitions as YAML files.
 Super admins connect any number of them; carrier keeps its definitions in step
 with each repository, the way Argo CD keeps a cluster in step with git. Use it
 to share agents and workflows between teams or carrier instances, or as a
@@ -16,7 +16,8 @@ marketplace of ready-made ones.
 | `url` | `https://host/path.git`, `ssh://git@host/path.git` or `git@host:path.git`. No other scheme (`file://`, `git://`, `ext::` …) is accepted. |
 | `ref` | Branch to follow (default `main`). Tags and SHAs are accepted for read-only repositories. |
 | `path` | Folder inside the repository that holds the definitions (default: the root). Relative, no `..`. |
-| `mode` | `read_only` (default): items from the repository cannot be changed in carrier (duplicate one to customise it). `read_write`: an edit or delete of an agent or workflow in carrier is committed and pushed to the repository first; carrier is only changed once the push succeeds. |
+| `mode` | `read_only` (default): items from the repository cannot be changed in carrier (duplicate one to customise it). `read_write`: an edit or delete of an agent or workflow in carrier is committed and pushed to the repository first; carrier is only changed once the push succeeds. `backup` and `both`: see [Backup and two-way repositories](#backup-and-two-way-repositories). |
+| `source_of_truth` | The same choice in other words, instead of `mode`: `git` (`read_only`), `carrier` (`backup`) or `both`. |
 | `visibility` | `public`, `team` or `private`: what every item from this repository becomes. `team` needs `team_id`; `private` belongs to `owner_id` (default: the admin who adds the repository). Whatever a file says about visibility is ignored. |
 | `trusted` | Off by default. See [Trust](#trust). |
 | `prune` | On by default: an item whose file disappears from the repository is deleted from carrier (a runner is revoked). Off: it is detached instead and stays as an ordinary item. |
@@ -24,9 +25,9 @@ marketplace of ready-made ones.
 | `poll_interval_s` | How often carrier fetches the repository (60 – 86400, default 300). A webhook makes it fetch at once. |
 | `auth` | `{"kind": "none"}`, `{"kind": "token", "username", "token": <secret>}` (HTTPS; `username` defaults to `x-access-token`, which GitHub accepts; GitLab wants `oauth2`) or `{"kind": "ssh", "private_key": <secret>, "known_hosts": "<line(s)>"}`. |
 
-A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted with
-Cloud KMS before it is stored, needs `INTEGRATION_SECRET_KMS_KEY` or
-`DATASOURCE_SECRET_KMS_KEY`), `{"secret_ref": "…"}` (a Secret Manager
+A secret (`token`, `private_key`) is given as `{"value": "…"}` (encrypted
+before it is stored, needs `INTEGRATION_SECRET_KMS_KEY`,
+`DATASOURCE_SECRET_KMS_KEY` or `INTEGRATION_SECRET_LOCAL_KEY`), `{"secret_ref": "…"}` (a Secret Manager
 reference) or `{"from_config": "ENV_NAME"}` (a backend config value). A
 reference must be bound to the repository's host in `SECRET_HOST_BINDINGS`. A
 secret is never returned by the API, written to logs, put on a command line or
@@ -42,6 +43,7 @@ never trusts a key on first use.
 <path>/
   agents/*.yaml      # one agent per file
   workflows/*.yaml   # one workflow per file
+  scripts/*.yaml     # one library script per file
   pools/*.yaml       # runtime pools
   runners/*.yaml     # machines allowed to join as runners
 ```
@@ -54,6 +56,7 @@ never trusts a key on first use.
   `integration`, `managed_by`, …) in a file are ignored. An agent with
   `default_runtime: runner` may name a runner of the same repository with
   `runner: <runner name>` instead of `runner_id`.
+* **Scripts**: `{id, name, description, code}`. They need a trusted repository.
 * **Pools**: `{id, name, description, members: [agent ids]}`. Members must be
   runner agents of the same repository.
 * **Runners**: `{name, device_key: <public P-256 JWK>, labels, agent_concurrency}`
@@ -76,7 +79,7 @@ submodules, no hooks), parses every file and then, per item:
   is gone.
 
 Carrier-local state is kept across syncs and never written back: whether a
-workflow is on, an agent's `max_concurrency`, grants, and a workflow's canvas
+workflow is on, `max_concurrency` of agents and workflows, grants, and a workflow's canvas
 layout (`ui`) unless another change is written with it.
 
 A file that does not parse or validate is skipped and reported; the rest of
@@ -117,6 +120,38 @@ A refused push (protected branch, no write access) leaves carrier unchanged and
 reports the git host's error (**502**). Creating new items in a repository from
 carrier is not supported; add the file in git. Pools and runners from a
 repository are read-only in both modes.
+
+## Backup and two-way repositories
+
+A `backup` repository takes every change from carrier; a `both` repository
+also brings changes made in git back. Both need a branch as `ref` and the
+visibility `public` (the items of everybody and of every team) or `team` (the
+items of that team).
+
+* **What is exported**: agents, workflows and library scripts, also ones that
+  were made in carrier. Not private items, not what comes with carrier or an
+  integration, and not what belongs to another repository.
+* **When**: after each change, whether it came over the REST API, MCP or a
+  chat, as a commit with the display name of its author. Deletions too.
+* **A save never waits for git.** While the repository cannot be reached the
+  change is pending; carrier tries again with each poll, also after a restart.
+* **Credentials are never exported.** Definitions name their secrets. An item
+  that seems to hold a credential itself is not exported and is listed in
+  `status.blocked`.
+* **More than 10 deletions** in one sync, in either direction, wait in
+  `status.held_deletions` until an admin confirms them.
+* **`backup`: a change made in git is replaced** by carrier's version, with a
+  warning in `status.warnings`.
+* **`both`: an item changed on both sides is a conflict.** Neither side is
+  overwritten until an admin chooses one.
+
+**Restoring** from a `backup` repository is done by hand: a preview shows what
+each file would create or replace, and only the chosen items are restored.
+Workflows are restored switched off unless asked otherwise.
+
+Every user can see how their items are backed up, with `GET
+/api/v1/backup-state`: `backed_up`, `pending`, `carrier_only`, `failed` or
+`conflict`.
 
 ## Trust
 
@@ -164,6 +199,11 @@ agents and pools in the repository can name it before the machine enrolls.
 | DELETE | `/api/v1/definition-repos/{id}?keep_items=false` | remove; its items are deleted (or detached with `keep_items=true`) |
 | POST | `/api/v1/definition-repos/{id}/sync` | sync now → the status |
 | POST | `/api/v1/definition-repos/{id}/webhook-secret` | rotate → the new secret, once |
+| POST | `/api/v1/definition-repos/{id}/confirm-deletions` | `{items: ["script:a", …]}`: let these held deletions happen |
+| GET | `/api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}` | both versions of an item in conflict |
+| POST | `/api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}` | `{keep: "carrier"\|"git"}` |
+| GET | `/api/v1/definition-repos/{id}/restore` | what a restore from a backup would do |
+| POST | `/api/v1/definition-repos/{id}/restore` | `{commit, items, enable_workflows}`: restore these; 409 when git has moved on |
 
 A repository response: `{id, name, url, ref, path, mode, visibility, team_id,
 owner_id, trusted, prune, enabled, poll_interval_s, auth: {kind, username,
@@ -185,6 +225,8 @@ Management MCP tools (super admins): `list_definition_repos`,
   environment (no user or system git config, no prompts, no askpass), only the
   `https` and `ssh` protocols, no redirects, no hooks, no submodules, no
   symlinks, a timeout, and its own temporary directory.
+* git must be 2.37 or newer for `https` (2.31 for `ssh`): older versions ignore
+  the pinning to the checked address, so carrier refuses to sync with them.
 * HTTPS credentials go to git through the environment (`GIT_CONFIG_*`), never
   the command line or the URL; an SSH key is written to a `0600` file in a
   private temporary directory and removed afterwards. Host keys are pinned.

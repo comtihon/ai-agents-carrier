@@ -62,6 +62,17 @@ async def test_merge_fresh_out_of_band_wins():
 
 
 @pytest.mark.asyncio
+async def test_merge_keeps_the_runner_workspace_record_for_the_end_of_run_cleanup():
+    # Written by the ACP executor, read by app.application.runner_workspaces once
+    # the run ended: the final state rebuilt from the graph must not drop it.
+    repo = _InMemoryRepo()
+    record = {"runner_id": "rnr-1", "dir": "/home/val/carrier-workspaces/r1"}
+    repo.docs["r1"] = GraphRun(id="r1", graph_id="g", status="running", state={"_runner_workspace_code": record})
+    merged = await merge_out_of_band_state(repo, "r1", {"answer": "x"})
+    assert merged["_runner_workspace_code"] == record
+
+
+@pytest.mark.asyncio
 async def test_merge_ignores_non_prefixed_and_falsy():
     repo = _InMemoryRepo()
     repo.docs["r1"] = GraphRun(

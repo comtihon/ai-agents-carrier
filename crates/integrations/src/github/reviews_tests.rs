@@ -1,0 +1,182 @@
+use super::*;
+use crate::github::fixture::{pull, with, Hub, REPO};
+use crate::github::GitHubStep;
+use crate::testing::{build, context, done, fatal, run};
+
+async fn hub() -> Hub {
+    let hub = Hub::start().await;
+    hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5})).on(
+        &format!("PUT {REPO}/pulls/7/reviews/5/dismissals"),
+        200,
+        json!({}),
+    );
+    hub
+}
+
+fn node(hub: &Hub, step: Value) -> Result<std::sync::Arc<dyn carrier_graph::Node>> {
+    let step = with(json!({"id": "step", "type": "github"}), step);
+    build(&GitHubStep::new(hub.github.clone(), hub.effects.clone()), step, json!([]))
+}
+
+fn state() -> Value {
+    json!({"trigger_payload": {"repo": "acme/api", "pr_number": 7, "installation_id": "42"}, "seen": "abc123",
+           "onto": "staging"})
+}
+
+fn approval() -> Value {
+    json!({"operation": "submit_review", "verdict": "approve", "expected_head_sha": "{seen}",
+           "expected_base_branch": "{onto}", "text": "Fine."})
+}
+
+/// Pull request 7 with another head.
+fn moved() -> Value {
+    let mut pr = pull();
+    pr["head"]["sha"] = json!("newer");
+    pr
+}
+
+/// Pull request 7 into another branch.
+fn retargeted() -> Value {
+    with(pull(), json!({"base": {"ref": "main", "repo": {"full_name": "acme/api"}}}))
+}
+
+async fn result(hub: &Hub, step: Value) -> Value {
+    done(run(&node(hub, step).unwrap(), state()).await)["step"]["result"].clone()
+}
+
+#[tokio::test]
+async fn a_review_names_the_commit_it_is_about() {
+    let hub = hub().await;
+    let approved = result(&hub, approval()).await;
+    assert_eq!((&approved["status"], &approved["approved"]), (&json!("posted"), &json!(true)), "{approved}");
+    let commented =
+        result(&hub, with(approval(), json!({"id": "other", "output_key": "step", "verdict": "comment"}))).await;
+    assert_eq!(commented["approved"], false);
+    let posted = hub.api.bodies(&format!("POST {REPO}/pulls/7/reviews")).await;
+    assert_eq!(posted[0], json!({"commit_id": "abc123", "event": "APPROVE", "body": "Fine."}));
+    assert_eq!(posted[1]["event"], "COMMENT");
+}
+
+#[tokio::test]
+async fn a_commit_nobody_reviewed_is_not_approved() {
+    let hub = hub().await;
+    hub.pulls(&[moved()]);
+    let refused = result(&hub, approval()).await;
+    assert_eq!((&refused["status"], &refused["approved"]), (&json!("outdated"), &json!(false)), "{refused}");
+    // Nor when the workflow does not know what was reviewed.
+    for field in ["expected_head_sha", "expected_base_branch"] {
+        hub.pulls(&[pull()]);
+        let unknown = result(&hub, with(approval(), json!({field: "{nothing.here}"}))).await;
+        assert!(unknown["reason"].as_str().unwrap().contains(field), "{unknown}");
+    }
+    // Nor for another branch than it was reviewed for.
+    hub.pulls(&[retargeted()]);
+    let elsewhere = result(&hub, approval()).await;
+    assert_eq!(elsewhere["status"], "outdated");
+    assert!(elsewhere["reason"].as_str().unwrap().contains("main now, not staging"), "{elsewhere}");
+    assert!(hub.writes().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_approval_that_a_change_overtook_is_taken_back() {
+    for change in [moved(), retargeted()] {
+        let hub = hub().await;
+        hub.api.when(&format!("POST {REPO}/pulls/7/reviews"), &format!("GET {REPO}/pulls/7"), 200, change);
+        let outcome = result(&hub, approval()).await;
+        assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("outdated"), &json!(false)), "{outcome}");
+        assert_eq!(hub.api.calls(&format!("PUT {REPO}/pulls/7/reviews/5/dismissals")).await.len(), 1);
+    }
+}
+
+/// A process that died after the approval still notices the push.
+#[tokio::test]
+async fn a_replay_posts_no_second_review_and_checks_the_head_again() {
+    let hub = hub().await;
+    let node = node(&hub, approval()).unwrap();
+    done(run(&node, state()).await);
+    hub.pulls(&[moved()]);
+    let replay = carrier_graph::NodeContext { recovered: true, ..context(state()) };
+    let outcome = done(node.run(replay).await)["step"]["result"].clone();
+    assert_eq!(outcome["status"], "outdated");
+    assert_eq!(hub.api.calls(&format!("POST {REPO}/pulls/7/reviews")).await.len(), 1);
+    assert_eq!(hub.api.calls(&format!("PUT {REPO}/pulls/7/reviews/5/dismissals")).await.len(), 1);
+}
+
+#[tokio::test]
+async fn carriers_own_pull_request_gets_a_comment_instead() {
+    let hub = hub().await;
+    hub.api
+        .on(&format!("POST {REPO}/pulls/7/reviews"), 422, json!({"message": "Can not approve your own pull request"}))
+        .then(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 6}));
+    let outcome = result(&hub, approval()).await;
+    assert_eq!((&outcome["status"], &outcome["approved"]), (&json!("posted"), &json!(false)));
+}
+
+fn given(login: &str) -> Value {
+    let review = |id: u64, login: &str, state: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": state, "commit_id": commit});
+    json!([
+        review(5, login, "APPROVED", "old"),
+        review(6, login, "APPROVED", "abc123"),
+        review(7, login, "COMMENTED", "old"),
+        review(8, "ada", "APPROVED", "old"),
+    ])
+}
+
+#[tokio::test]
+async fn only_carriers_outdated_approvals_are_taken_back() {
+    let hub = hub().await;
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given("carrier-test[bot]"));
+    hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/6/dismissals"), 200, json!({}));
+    for (step, dismissed) in [
+        (json!({}), json!([5])),
+        (json!({"expected_base_branch": "{onto}"}), json!([5])),
+        // What was approved for another branch says nothing about this one.
+        (json!({"expected_base_branch": "scratch"}), json!([5, 6])),
+        (json!({"all": true}), json!([5, 6])),
+    ] {
+        let outcome = result(&hub, with(step.clone(), json!({"operation": "dismiss_reviews"}))).await;
+        assert_eq!(outcome["dismissed"], dismissed, "{step}");
+    }
+    assert_eq!(hub.writes().await.len(), 6);
+}
+
+/// `GITHUB_APP_SLUG` is optional, and a typing error in it must not make
+/// carrier overlook its own approvals.
+#[tokio::test]
+async fn carriers_reviews_are_found_by_the_name_github_knows() {
+    for configured in ["", "carier-tset"] {
+        let hub = hub().await;
+        let app = crate::github::GitHubSettingsRequest { app_slug: Some(configured.into()), ..hub.app() };
+        hub.github.save(&app, None).await.unwrap();
+        hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given("carrier-test[bot]"));
+        let outcome = result(&hub, json!({"operation": "dismiss_reviews"})).await;
+        assert_eq!(outcome["dismissed"], json!([5]), "{configured}");
+    }
+    // GitHub does not answer, and nobody configured a name.
+    let hub = hub().await;
+    let app = crate::github::GitHubSettingsRequest { app_slug: Some(String::new()), ..hub.app() };
+    hub.github.save(&app, None).await.unwrap();
+    hub.api.on("GET /app", 500, json!({}));
+    let step = node(&hub, json!({"operation": "dismiss_reviews"})).unwrap();
+    assert!(matches!(run(&step, state()).await, Err(carrier_graph::NodeError::Transient(_))));
+}
+
+#[tokio::test]
+async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
+    let hub = hub().await;
+    let nothing = node(&hub, with(approval(), json!({"text": "{nothing}"}))).unwrap();
+    assert!(fatal(run(&nothing, state()).await).contains("non-empty text"));
+    for bad in [
+        with(approval(), json!({"verdict": "{verdict}"})),
+        with(approval(), json!({"verdict": null})),
+        with(approval(), json!({"expected_head_sha": null})),
+        with(approval(), json!({"expected_base_branch": null})),
+        with(approval(), json!({"approve_when_ready": "Fine."})),
+        with(approval(), json!({"all": true})),
+        with(approval(), json!({"app": "workflows"})),
+        json!({"operation": "comment", "text": "x", "verdict": "approve"}),
+    ] {
+        assert!(node(&hub, bad.clone()).is_err(), "{bad}");
+    }
+    assert!(hub.writes().await.is_empty());
+}

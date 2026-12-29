@@ -22,9 +22,9 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 
 ## How an ACP step runs
 
-1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot if the
-   runtime has a limit. On a runner whose agent is known to be out of quota,
-   it first waits for the quota (see [Usage limits](#usage-limits)).
+1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot of the agent
+   and then one of the machine, if they have limits. A runtime out of quota is handled before that, by the
+   workflow's quota queue (see [Usage limits](#usage-limits)).
 2. It opens a connection and sends `_proxy/launch` (with `agent` = the
    definition's `acp_agent`, and the workspace for a runner), then
    `initialize`, and `authenticate` when `agent_input.acp_auth_method` is set.
@@ -40,8 +40,17 @@ meta-LLM gate, output mapping) is the same as for any agent: see
    sends the task as one `session/prompt`: the main ask (`request`, `task` or
    `prompt` from the input) first, then every other input key as a `##`
    section.
-5. `session/update` notifications stream into the run's progress. Permission
-   requests and questions are answered as below.
+5. `session/update` notifications stream into the run's progress
+   (`_agent_progress_<step>`, flushed every 2 s; the UI's Live view). The
+   agent's text between tool calls, its plan, and one line per tool call:
+   `🔧 <title>: <input>` where the input is the command (or its description)
+   for a terminal tool, the path for a file tool, and the first few
+   `key=value` arguments otherwise. Input that arrives after the call starts
+   (Claude Code streams it) adds a second `🔧` line once. A failed call adds
+   `⚠️ tool failed: <title> — <first line of the error>`. Inputs and errors
+   are redacted (credential shapes, `*TOKEN*=`/`--password`-style values,
+   auth headers, URL passwords) and cut to one line of at most 160/200
+   characters. Permission requests and questions are answered as below.
 6. When the turn ends, messages that the orchestrator queued for the agent
    meanwhile are sent as follow-up turns in the same session (at most 10).
    If the step has an `output_mapping` and the answer contains none of its
@@ -79,14 +88,14 @@ Keys of `agent_input` that ACP steps read. All are optional.
 |---|---|
 | `acp_cwd` | Session working directory. Default: `/workspace` in a pod; on a runner `<runner workspace>/<run_id>`. |
 | `acp_session_mode` | Mode set with `session/set_mode` on every new or loaded session. The step fails if the adapter refuses it. |
-| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"model": "gpt-5", "reasoning_effort": "low"}` for codex-acp. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
+| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"reasoning_effort": "low"}` for codex-acp. The model belongs in `model`. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
 | `claude_code_options` | Passed as `_meta.claudeCode.options`. |
+| `model` | The model, such as `claude-opus-5-6`. Claude Code gets it as `_meta.claudeCode.options.model`; for other adapters it is set as the session's `model` option. An agent that refuses it fails the step, except in a pool and where it does not say what it is: logged there. Empty: the default of the machine's login. |
 | `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
 | `runner_wait_s` | How long to wait for an offline runner. Default `ACP_RUNNER_WAIT_S` (600). |
-| `quota_max_wait_s` | Longest a step stays parked on a usage limit. Default `ACP_QUOTA_MAX_WAIT_S` (86400). |
 | `pool_grace_s`, `pool_wait_s` | [Runtime pool](agent-pools.md#timing) timing. |
 | `workspace_exclude` | Tar patterns kept out of a runner's workspace upload. |
 
@@ -141,6 +150,162 @@ runners to the new instance: the old one closes their sockets with 4000
 (acp-web-proxy reconnects) and exits, and the new one re-attaches its runner
 steps (see [Deployment: one serving instance](deployment.md#one-serving-instance-instance-takeover)).
 
+When a run's agents are cleaned up while a step still drives an agent on a
+runner (the run is terminated, a dynamic job attempt is closed because its
+parent was taken over or stopped), carrier sends `_proxy/close
+{connection_id}` on the control socket: the proxy shuts the connection down
+and stops the agent. Revoking the run's credentials alone would leave the
+agent working on without them.
+
+#### When a runner restarts while an agent works
+
+The agent is gone with the old process, so the step fails. Its error says that the
+runner restarted, that a frequent cause is running out of memory, and not to repeat
+the same heavy command. In a [dynamic step](nodes.md#dynamic) the next attempt gets
+that text, and so does a new job that the meta-agent plans instead.
+
+Carrier concludes it when the runner no longer knows the connection and has
+connected anew since the connection was last open. Carrier does not know the cause:
+look at the machine, for example for `OOMKilled` in `docker inspect`. After more than
+8 minutes without the runner, its proxy may as well have ended the idle agent by
+itself; the error then says "probably" and nothing is counted.
+
+A runner has two more fields once this has happened. They survive carrier restarts:
+
+| Field | Meaning |
+|---|---|
+| `restarts_while_working` | restarts that interrupted an agent's turn, each counted once, however many agents it stopped |
+| `last_restart_while_working` | when carrier noticed the last one |
+
+Each is also logged as a warning with the runner's name. A connection that is
+resumed after a network failure or a carrier restart does not count. Neither does a
+runner that shuts down in order: it ends its connections first.
+
+### Agent logins
+
+A machine that is online can still have an agent nobody signed in to. The proxy
+checks that without using tokens and reports it per agent, on connecting, every
+10 minutes, and as soon as the agent itself says otherwise. Carrier shows it as
+`agent_auth` of the runner, and as `signed_in` and `auth_checked_at` of a pool
+member:
+
+```json
+"agent_auth": {
+  "claude": {"signed_in": "no", "checked_at": "2026-12-28T15:00:00Z"},
+  "gemini": {"signed_in": "unknown", "checked_at": null}
+}
+```
+
+- `unknown` means the machine cannot tell, or runs an acp-web-proxy that does not
+  report logins yet. Such an agent is used like one that is signed in.
+- An agent that is signed out is passed over when carrier chooses the machine:
+  for the default agent and other agents without a runtime of their own, and in a
+  [runtime pool](agent-pools.md#how-a-step-picks-a-member). It is chosen only
+  when there is nothing else.
+- A step whose agent names the machine itself (`default_runtime: "runner"`)
+  always runs there, whatever its login. The agent decides, so a login made a
+  moment ago works at once.
+- A step that finds its agent signed out fails with where and how to sign in:
+  ``Claude is not signed in on machine 'airteam-box'. Run `claude auth login` there
+  as the user that runs acp-web-proxy.``
+
+The state of a machine that is offline is the last one it reported. Only the
+state and its time are sent and stored, nothing about the account.
+
+### Availability and quota
+
+`availability` says per agent whether it can start work now, or the first thing in
+the way. A pool member has the same field for its own agent.
+
+| `state` | Meaning |
+|---|---|
+| `available` | online, signed in, in quota, and a slot is free |
+| `unchecked` | nothing is known to be in the way, but the login is `unknown` |
+| `busy` | all slots of its [concurrency limit](agents.md#concurrency-limits) are taken |
+| `out_of_quota` | it hit its usage limit; `limits` says until when |
+| `signed_out` | nobody is signed in |
+| `offline` | the machine is not connected |
+
+`slots`, `slots_used` and `waiting` count the runs under the machine's concurrency limit; they
+are `null` without one.
+
+`quota` is what the agent last said about its account, for example
+`{"label": "5-hour limit", "used_percent": 62, "resets_at": "…", "seen_at": "…"}`.
+Carrier does not ask for it: adapters report it while a step runs, so `seen_at` is
+the time of the last step. A window that was reset since is left out, and signing
+out clears it. Balances, amounts of money and account names are not stored. What
+there is depends on the adapter:
+
+| Adapter | Reports |
+|---|---|
+| `claude-agent-acp` with ACP's `quota/status_update` (0.120.1) | every window with its usage |
+| older `claude-agent-acp` (`_claude/rateLimit`) | the window that limits the account now, with its reset time; its usage near the limit, or for every window with a recent Claude Code |
+| `@agentclientprotocol/codex-acp` (2.18.0) | every window with its usage |
+| `@zed-industries/codex-acp` (deprecated) | nothing |
+| any, with an API key | nothing |
+
+### Run directories on the machine
+
+A step on a runner works in `<runner workspace>/<run_id>` (unless the agent
+sets `agent_input.acp_cwd`). Carrier records that directory in the run document
+(`runner_workspaces` field: `{step_id, runner_id, dir, recorded_at}`) and asks
+the machine to delete it via `_proxy/remove_workspace {dir}` on the control
+socket in these cases:
+
+| Trigger | Workspace removed? |
+|---|---|
+| Run completed | Yes |
+| Run cancelled or rejected | Yes |
+| Run deleted (API) when already in a final status | Yes |
+| Dynamic job attempt finished successfully | Yes |
+| Dynamic job attempt cancelled (terminate/cancel-by-terminate) | Yes — attempt ids are fresh UUIDs, never resumed |
+| Run failed (to allow retry / restart-from-step) | **No** |
+| `terminate` API call on a parent run (marks run as failed) | **No** |
+| Run waiting (`waiting_approval`, `waiting_agent`, etc.) | **No** |
+| Dynamic job attempt failed | **No** — may be retried by parent re-dispatch |
+| Dynamic job attempt waiting for approval (`needs_input`) | **No** — still active |
+
+A directory set with `agent_input.acp_cwd` is never removed by carrier.
+
+**Failed and terminated runs:** carrier does **not** remove the workspace
+so a retry or restart-from-step can resume in the same directory. The proxy's
+own periodic sweep is the backstop: it deletes directories whose session ended
+more than `workspace_autoclean_days` ago.
+
+**Runs that wait:** the proxy cannot see that a run waits, and its sweep goes by
+the last use. Carrier therefore sends each machine the directories that
+unfinished runs have on it (`_proxy/keep_workspaces {dirs}`): when the machine
+connects, and every hour. The sweep leaves those alone, however long the run
+waits. An older proxy does not know the method (carrier logs that once per
+connection); there, a run that waits longer than `workspace_autoclean_days` loses
+its directory.
+
+**Restart from a completed run:** when `restart-from-step` is called on a
+completed run, the workspace has already been removed on completion. The step
+starts from a fresh workspace on the machine. If the s3 add-on is configured,
+the archived copy is restored before the step starts.
+
+The machine decides, with `workspace_autoclean_days` in its `config.yaml`: `-1`
+keeps everything and refuses carrier's request (carrier logs `workspace kept`
+with the reason), any other number allows it. Newer versions of an installed
+acp-web-proxy use `7` when nothing is set, older ones `-1`. A directory a
+connection still uses is never deleted, and an older proxy answers "unknown
+method". A machine that is offline when the run ends, or a carrier restart in
+between, leaves the directory to the proxy's own sweep.
+
+> **Warning — `workspace_autoclean_days: 0`:** Setting this to `0` tells
+> acp-web-proxy to delete a run directory the moment its ACP connection
+> closes. Because carrier multi-step and paused (waiting_approval, waiting_agent)
+> runs close and re-open their connection between steps, `0` can remove the
+> directory mid-run, before carrier's next list names it. Use a value of `1` or more for machines that run carrier
+> workflows.
+
+Retrying a failed run whose directory was already removed (for example by the
+sweep) starts the retried steps in an empty directory (or from the workspace
+archive, with an `s3` addon).
+Files agents write outside the workspace (for example under `/tmp`) are not
+covered.
+
 ### Claude Code and Codex in a container
 
 acp-web-proxy ships two agent images, documented in
@@ -166,8 +331,8 @@ Logins are passed as environment at run time, never baked in: for Claude Code
 `CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription, from `claude setup-token`,
 valid about a year) or `ANTHROPIC_API_KEY`; for Codex `CODEX_API_KEY` /
 `OPENAI_API_KEY`, or a ChatGPT login kept in a persistent `CODEX_HOME`. A
-subscription that runs out of quota parks the step (`waiting_for_quota`) until
-the reset. A container loses its files on restart, so give such an agent the
+subscription that runs out of quota fails the run or parks it until the quota
+is back, as the workflow's [`fail_on_quota`](workflows.md#usage-limits-and-credits-fail_on_quota) says. A container loses its files on restart, so give such an agent the
 **s3** [add-on](add-ons.md) to keep the step workspace between turns.
 
 ### Add-ons on a runner
@@ -224,7 +389,7 @@ sources) is usable wherever `BASE_URL` is — keep it secret accordingly.
 | `POST /enrollments`, `GET /enrollments/{id}/poll` | the machine | enroll, then fetch the credential |
 | `POST /enrollments/lookup {code}` | signed-in user | find the waiting machine |
 | `POST /enrollments/{id}/approve`, `/deny` | WRITE (+ enroll roles) | decide |
-| `GET /`, `GET /{id}` | who can see it | runners with status, agents, version, limits |
+| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits, [restarts](#when-a-runner-restarts-while-an-agent-works) |
 | `PATCH /{id}` | who may edit it; the owner for visibility and auto-update | `name`, `visibility`, `team_id`, `agent_concurrency`, `proxy_auto_update` |
 | `DELETE /{id}` | the owner | revoke |
 | `POST /{id}/agents` | who can see it | create an agent definition for one of its agents |
@@ -246,7 +411,7 @@ explicitly.
 
 | | REST (`/api/v1/acp/runners`) | Management MCP |
 |---|---|---|
-| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner) | `list_runner_versions` |
+| See versions, targets and update states | `GET /proxy-version` (also `proxy` on every runner; with the [logins](#agent-logins)) | `list_runner_versions` |
 | Set the default (admin) | `PUT /proxy-version {"ref": "v0.5.0"}` | `set_runner_proxy_version(ref="v0.5.0")` |
 | Set one runner (owner or admin) | `PUT /proxy-version {"ref", "runner_ids": [...]}` | `set_runner_proxy_version(ref=..., runner_id=...)` |
 | Clear a target | `PUT /proxy-version {"ref": null, ...}` | `set_runner_proxy_version(clear=true, ...)` |
@@ -287,22 +452,43 @@ stops the watcher.
 
 ## Usage limits
 
-When a subscription agent runs out of quota mid-step, carrier parks the step
-instead of failing it: the run state carries `_quota_wait_<step>` (`resume_at`,
-`kind`, `message`), and at the reset time carrier continues the same session
-with a "continue where you stopped" prompt — over the same connection, or with
-`session/load` on a new one when the old one is gone (also after a carrier
-restart). A parked step gives up its concurrency slot.
+When a subscription agent runs out of quota mid-step, the step ends with the
+limit, classified from the adapter's structured signal: the session is closed,
+the concurrency slot freed, and the runner remembers the limit (shown on the
+runner and its pool). The workflow's `fail_on_quota` decides what happens next:
+the run fails, or it is parked in the runtime's queue and the step runs again
+when the quota is back
+([usage limits](workflows.md#usage-limits-and-credits-fail_on_quota)).
+
+The stopped step leaves a checkpoint in the run's state
+(`_quota_checkpoint_<step id>`): its ACP session, its working directory, the
+run that names its workspace archive, the agent's last plan and its last
+progress lines. The next attempt (the same step of a parked run, or a dynamic
+job's next attempt, which is a new child run) goes on from it:
+
+- **Files.** On a runner it works in the same directory on the machine, where
+  the files still are. With an `s3` addon it restores and uploads the same
+  archive as the first attempt (`{workflow_id}` in the path stays the first
+  attempt's run); the proxy uploaded it when the stopped turn ended.
+- **Conversation.** It reloads the stopped session with `session/load` (with
+  this attempt's grants) and tells the agent to continue. An agent without
+  `loadSession`, one that refuses the load (e.g. a pod whose session store is
+  gone) or another machine gets a new session whose first prompt has the task
+  plus the earlier attempt's plan and last steps.
+
+A checkpoint from another agent is ignored; one from another machine or ACP
+agent keeps only the plan, the progress and the archive. It is removed when
+the step finishes.
 
 | Kind | Detected from | What carrier does |
 |---|---|---|
-| `usage_limit` | Claude's `_claude/rateLimit` updates or its "resets 3pm (Europe/Berlin)" message; Codex's "Try again at 3:42 PM" (in the runner's time zone) | wait until the reset (+1 min); no reset time: retry every `ACP_QUOTA_RETRY_S` (default 1800) |
-| `rate_limited`, `overloaded` | a 429 / overload the adapter did not absorb | retry after 1, 2, 4 … minutes, at most 15 |
-| `quota_exhausted` | out of credits, spend cap, plan does not include it | fail the step |
+| `usage_limit` | Claude's `_claude/rateLimit` updates or its "resets 3pm (Europe/Berlin)" message; Codex's "Try again at 3:42 PM" (in the runner's time zone) | end the step with the limit; the lock lasts until the reset (+`USAGE_LIMIT_RESUME_MARGIN_SECONDS`), without a reset time `QUOTA_RETRY_SECONDS` |
+| `quota_exhausted` | out of credits, spend cap, plan does not include it | end the step with the limit (out of credits); the lock lasts `QUOTA_RETRY_SECONDS` |
+| `rate_limited`, `overloaded` | a 429 / overload the adapter did not absorb | retry in the same session after 1, 2, 4 … minutes (at most 15); after 5 tries, treated like `usage_limit` |
 
-A runner remembers an agent's limit, so later steps wait before launching it.
-Nothing waits longer than `ACP_QUOTA_MAX_WAIT_S` (default one day) or
-`agent_input.quota_max_wait_s`.
+Messages without the adapter's structured signal (Codex's "You’ve hit your
+usage limit … try again at 4:42 PM." without `codex_error_info`, a plain 429)
+are recognised from their text one level up, by the same rules.
 
 ## Settings
 
@@ -318,8 +504,6 @@ Nothing waits longer than `ACP_QUOTA_MAX_WAIT_S` (default one day) or
 | `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often it checks |
 | `PROXY_RELEASE_SOAK_S` | `3600` | Minimum release age |
 | `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (default `github-actions[bot]`) |
-| `ACP_QUOTA_MAX_WAIT_S` | `86400` | Longest wait on a usage limit |
-| `ACP_QUOTA_RETRY_S` | `1800` | Retry interval when the reset time is unknown |
 | `ACP_POOL_GRACE_S`, `ACP_POOL_WAIT_S` | `120`, `0` | [Runtime pool](agent-pools.md#timing) timing |
 | `UI_BASE_URL` | unset | carrier-bridge URL, for the approval link a runner prints |
 

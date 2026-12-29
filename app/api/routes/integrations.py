@@ -7,6 +7,7 @@
 ``GET|PUT|DELETE /api/v1/integrations/gbrain/teams/{team_id}``  one team's brain, like the global one (super admin)
 ``POST   /api/v1/sentry/webhook``                Sentry internal integration webhook (HMAC-verified, no user auth)
 ``GET    /api/v1/step-types``                    the workflow step types the caller may use (any user)
+``GET    /api/v1/integrations/mcp/access-presets``  MCP servers, their tool ceilings and access-level presets (any user)
 ``GET    /api/v1/integrations/{integration}/default-workflows``           the integration's default workflows and their state (integration admin)
 ``POST   /api/v1/integrations/{integration}/default-workflows/recreate``  reset them to the pack, keeping on/off (integration admin)
 ``POST   /api/v1/integrations/gbrain/wake``      gbrain's signed wake push: poll its outbox now (HMAC-verified, no user auth)
@@ -128,7 +129,22 @@ async def put_sentry_settings(
         await sentry.save(update, actor=actor)
     except IntegrationConfigError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await _seed_sentry_pack(container)
     return await sentry.describe(webhook_url=_webhook_url(container))
+
+
+async def _seed_sentry_pack(container: ApplicationContainer) -> None:
+    """Sentry just became (or stayed) configured: create its default
+    workflows, once (disabled). Never fails the settings save."""
+    if getattr(container, "integration_pack_markers", None) is None:
+        return
+    from app.application.integration_workflows import IntegrationPacks, INTEGRATIONS
+
+    try:
+        if await INTEGRATIONS["sentry"].configured_scope(container, None) is not None:
+            await IntegrationPacks(container).seed("sentry", "global")
+    except Exception:  # noqa: BLE001 - seeding is best effort; recreate repairs it
+        logger.exception("seeding Sentry default workflows failed")
 
 
 @router.delete("/integrations/sentry", status_code=204, response_class=Response)
@@ -269,6 +285,20 @@ async def list_step_types(container: ApplicationContainer = Depends(get_containe
     from app.application.integration_workflows import step_catalogue
 
     return {"step_types": await step_catalogue(container)}
+
+
+@router.get("/integrations/mcp/access-presets")
+async def list_mcp_access_presets() -> dict[str, Any]:
+    """The access levels an agent's MCP servers can be narrowed to.
+
+    Per MCP integration: auth, the operator's ``allowed_tools`` ceiling and
+    the presets (GitHub App servers: full, read_write, read_only, issues);
+    plus the GitHub App permission names a custom level may use. No secrets.
+    """
+    from app.application.mcp_access_catalogue import access_catalogue
+    from app.core.config import get_settings
+
+    return await access_catalogue(get_settings())
 
 
 @router.get("/integrations/{integration}/default-workflows")

@@ -9,7 +9,6 @@ description: >-
   result object gbrain asked for.
 default_runtime: local
 brain_access: write
-visibility: public
 agent_input:
   system_prompt: |
     You maintain the company's shared memory (gbrain). Each task is one

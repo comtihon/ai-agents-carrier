@@ -27,6 +27,8 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
+from app.domain.models.mcp_access import McpAccessLimit
+
 JobCategory = Literal["planning", "execution", "validation", "integration"]
 JOB_CATEGORIES: tuple[JobCategory, ...] = ("planning", "execution", "validation", "integration")
 
@@ -63,6 +65,9 @@ class PoolAgent(BaseModel):
     # here (app.domain.models.agent_usage): omitted = the agent's own.
     runtime: dict[str, Any] | None = None
     addons: list[dict[str, Any]] = Field(default_factory=list)
+    # Narrows this agent's MCP servers for its jobs here, on top of the step's
+    # ``mcp_access`` (app.domain.models.mcp_access). ``null`` denies a server.
+    mcp_access: dict[str, McpAccessLimit | None] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _usage(self) -> "PoolAgent":
@@ -110,6 +115,9 @@ class DynamicLimits(BaseModel):
     # How many times a human may reject the meta-agent's decision before the run fails.
     max_replans: int = Field(default=2, ge=0, le=10)
     max_parallel: int = Field(default=4, ge=1, le=32)
+    # Maximum deterministic coder ⇄ validator review cycles per validator job.
+    # When exhausted the step finishes with needs_human instead of failing.
+    max_review_rounds: int = Field(default=3, ge=1, le=20)
 
 
 class SharedVolume(BaseModel):
@@ -164,6 +172,13 @@ class DynamicConfig(BaseModel):
     dispatcher_instructions: str = ""
     shared_volume: SharedVolume | None = None
     repo: RepoConfig | None = None
+    # GitHub repositories (``owner/name``) every job of this step may work on,
+    # as a regular step's ``github_repositories``: they scope the jobs' GitHub
+    # App tokens (brokered GitHub MCP) and their read-only git credentials.
+    github_repositories: list[str] = Field(default_factory=list)
+    # Narrows every job's MCP servers (app.domain.models.mcp_access): can only
+    # restrict what the agent's own addon grants. ``null`` denies a server.
+    mcp_access: dict[str, McpAccessLimit | None] = Field(default_factory=dict)
     # Where the final summary lands in workflow state.
     output_key: str | None = None
 
@@ -230,6 +245,11 @@ class JobAttempt(BaseModel):
     error: str | None = None
     # What the agent asked when the attempt ended in needs_input.
     questions: list[str] = Field(default_factory=list)
+    # The attempt stopped on its runtime's usage limit (UsageLimit.to_dict());
+    # such an attempt is not counted against the job's retries.
+    usage_limit: dict[str, Any] | None = None
+    # The agent said only a person can fix the failure: it was not retried.
+    needs_human: bool = False
 
 
 class JobNote(BaseModel):
@@ -264,6 +284,18 @@ class Job(BaseModel):
     pending_reason: str | None = None
     # Answers the next attempt receives as clarification_context.
     pending_answers: dict[str, Any] | None = None
+    # Usage limit (pending_reason "usage_limit"): the next attempt starts at
+    # resume_at, not before. limit_since is when the limit was first hit and
+    # limit_waits the waits without a known reset (backoff), both kept until
+    # an attempt gets past the limit.
+    resume_at: datetime | None = None
+    limit_since: datetime | None = None
+    limit_waits: int = 0
+
+    @field_validator("resume_at", "limit_since")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
     created_by: Literal["dispatcher", "planner", "delegation", "human", "author", "meta"] = "meta"
     # Legacy records (before meta-agent rewinds) — read, never written.
     delegated_by: str | None = None
@@ -347,7 +379,7 @@ class DynamicRunState(BaseModel):
     """Everything a dynamic step knows about its run. Persisted on GraphRun.dynamic[step_id]."""
 
     step_id: str
-    status: Literal["planning", "running", "waiting_approval", "completed", "failed"] = "planning"
+    status: Literal["planning", "running", "waiting_approval", "completed", "failed", "needs_human"] = "planning"
     jobs: list[Job] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
     events: list[DagEvent] = Field(default_factory=list)
@@ -360,6 +392,29 @@ class DynamicRunState(BaseModel):
     summary: str | None = None
     error: str | None = None
     usage: dict[str, int] = Field(default_factory=dict)
+    # Agents (and runtimes: "runner:<id>:<agent>", "pool:<id>") out of quota,
+    # until when: no job starts on them before that.
+    limited: dict[str, datetime] = Field(default_factory=dict)
+
+    @field_validator("limited")
+    @classmethod
+    def _limited_utc(cls, value: dict[str, datetime]) -> dict[str, datetime]:
+        return {k: v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v for k, v in value.items()}
+    # Deterministic coder ⇄ validator review rounds per validator job id.
+    # Incremented each time the engine routes a verdict-fail back to the coder
+    # without consulting the meta-agent.
+    review_rounds: dict[str, int] = Field(default_factory=dict)
+    # Set by the engine when no further progress can be made autonomously
+    # (bypass mode loop exhausted, or invalid meta-agent answer after repair).
+    # The step output includes this so workflows can route to a "help" step.
+    needs_human: bool = False
+    needs_human_question: str | None = None
+    # Head SHA each execution job last pushed (job_id → sha).
+    # Used by _handback_or_escalate to detect when a rework produced no new commit.
+    job_head_sha: dict[str, str] = Field(default_factory=dict)
+    # Last head SHA each validator reviewed (validator_id → sha).
+    # Set at handback time; compared to job_head_sha after the coder reruns.
+    validator_last_sha: dict[str, str] = Field(default_factory=dict)
     # Legacy counters (before meta-agent rewinds).
     delegations: int = 0
     expanded: bool = False

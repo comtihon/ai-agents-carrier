@@ -195,7 +195,7 @@ async def terminate_run(
     if run is None:
         raise RunControlError(404, "Run not found")
     await _require_run_visible(container, run)
-    if run.status not in ("running", "waiting_agent"):
+    if run.status not in ("running", "waiting_agent", "waiting_quota"):
         raise RunControlError(409, f"Run is not active (status: {run.status})")
     # Take the run from whichever replica executes it, first: that fences its
     # executor out (its next heartbeat or write fails and its task stops; a
@@ -209,18 +209,20 @@ async def terminate_run(
             current = await container.run_repository.get(run_id)
             raise RunControlError(409, f"Run is not active (status: {current.status if current else 'gone'})")
         run = await container.run_repository.get(run_id) or run
-    from app.services.agent_cleanup import cleanup_run_agents
-    await cleanup_run_agents(run_id, container.settings)
-    # Dynamic job attempts run in the background of their step: stop them.
+    # Dynamic job attempts run in the background of their step: stop them first.
     from app.infrastructure.orchestration.dynamic.hub import close_hubs
     close_hubs(run_id)
+    from app.services.agent_cleanup import cleanup_run_agents
+    # Terminate marks the run as failed: do NOT remove the workspace so the user
+    # can retry the run; the proxy's autoclean is the backstop for failed runs.
+    await cleanup_run_agents(run_id, container.settings, run_repository=None)
     # Dynamic job attempts run under child run ids with agents of their own.
     list_children = getattr(container.run_repository, "list_children", None)
     if list_children is not None:
         try:
             for child in await list_children(run_id):
-                if child.status in ("running", "waiting_agent", "waiting_approval"):
-                    await cleanup_run_agents(child.id, container.settings)
+                if child.status in ("running", "waiting_agent", "waiting_approval", "waiting_quota"):
+                    await cleanup_run_agents(child.id, container.settings, run_repository=container.run_repository)
                     full = await container.run_repository.get(child.id)
                     if full is not None:
                         full.status = "cancelled"
@@ -232,6 +234,15 @@ async def terminate_run(
     run.state = {**(run.state or {}), "error": "Terminated by user"}
     run.touch()
     await container.run_repository.update(run)
+    runner = container.live_runners.get(run_id) if hasattr(container, "live_runners") else None
+    if runner is None and hasattr(container, "runner_for_run"):
+        try:
+            runner = container.runner_for_run(run)
+        except Exception:  # noqa: BLE001 - no on_finish without a runner; the run is stopped anyway
+            logger.warning("run %s: no runner to run on_finish with", run_id, exc_info=True)
+    if runner is not None:
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, container.run_repository)
     if ownership is not None and token is not None:
         await ownership.release(run_id, token.epoch)
     container.live_runners.pop(run_id, None)
@@ -365,24 +376,28 @@ async def _resume_rejected(
     # completed, not been rejected.
     paused_at = next((s for s in runner.steps if s.get("id") == run.current_step), None)
     rejection_continues = bool(paused_at and paused_at.get("type") == "dynamic")
-    await _stream_graph(
-        runner, run, container,
-        Command(resume={
-            "approved": False,
-            "reason": reason,
-            "approver_name": approver_name,
-            "approver_id": approver_id,
-            "approver_source": approver_source,
-            "decided_at": datetime.now(timezone.utc).isoformat(),
-        }),
-    )
+    from app.infrastructure.orchestration import on_finish
+    # on_finish runs below, once the final status (rejected) is known.
+    with on_finish.deferred():
+        await _stream_graph(
+            runner, run, container,
+            Command(resume={
+                "approved": False,
+                "reason": reason,
+                "approver_name": approver_name,
+                "approver_id": approver_id,
+                "approver_source": approver_source,
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }),
+        )
     if run.status == "completed" and not rejection_continues:
         run.status = "rejected"
         run.touch()
         await container.run_repository.update(run)
+    await on_finish.run_on_finish(runner, run, container.run_repository)
     if run.status in ("cancelled", "rejected"):
         from app.services.agent_cleanup import cleanup_run_agents
-        await cleanup_run_agents(run.id, container.settings)
+        await cleanup_run_agents(run.id, container.settings, run_repository=container.run_repository)
     if run.status in ("completed", "failed", "cancelled", "rejected"):
         container.live_runners.pop(run.id, None)
 
@@ -449,7 +464,9 @@ async def retry_run(
     # Seed the LangGraph checkpoint at the last completed step
     config = _config(run.id)
     if last_done is not None:
-        await runner.graph.aupdate_state(config, accumulated, as_node=last_done)
+        # The checkpoint may still carry the failure that ended the run; the
+        # steps re-run now, so it must not abort the step after them.
+        await runner.graph.aupdate_state(config, {**accumulated, "__failed_step__": None}, as_node=last_done)
         resume_input: Any = None  # resume from checkpoint
     else:
         resume_input = accumulated  # no completed steps — start fresh
@@ -547,7 +564,9 @@ async def restart_from_step(
     # Re-seed LangGraph checkpoint
     config = {"configurable": {"thread_id": run_id}}
     if last_done is not None:
-        await runner.graph.aupdate_state(config, accumulated, as_node=last_done)
+        # The checkpoint may still carry the failure that ended the run; the
+        # steps re-run now, so it must not abort the step after them.
+        await runner.graph.aupdate_state(config, {**accumulated, "__failed_step__": None}, as_node=last_done)
         resume_input: Any = None
     else:
         resume_input = accumulated

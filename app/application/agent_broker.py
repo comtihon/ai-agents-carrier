@@ -30,8 +30,8 @@ def broker_active(settings: Any) -> bool:
     )
 
 
-def proxy_entry(intg: Any) -> dict[str, Any]:
-    return {
+def proxy_entry(intg: Any, *, git_credentials: bool = False) -> dict[str, Any]:
+    entry: dict[str, Any] = {
         "name": intg.name,
         "transport": "streamable_http",
         "env": {},
@@ -39,6 +39,11 @@ def proxy_entry(intg: Any) -> dict[str, Any]:
         "api_key": GRANT_PLACEHOLDER,
         "brokered": True,
     }
+    if git_credentials:
+        # For the runtime (acp-web-proxy): this grant also fetches read-only
+        # git credentials at <url>/git-credentials, for a git credential helper.
+        entry["git_credentials"] = {"host": "github.com"}
+    return entry
 
 
 def llm_broker_env(llm_intg: Any) -> dict[str, str]:
@@ -106,7 +111,8 @@ async def materialize_grant(
 
     grant = AgentGrant(
         run_id=run_id or "", scope=scope or "", agent_id=agent_id, workflow_id=workflow_id or "",
-        mcp=spec.get("mcp") or {}, mcp_opts=spec.get("mcp_opts") or {}, llm=spec.get("llm") or {},
+        mcp=spec.get("mcp") or {}, mcp_layers=spec.get("mcp_layers") or {},
+        mcp_opts=spec.get("mcp_opts") or {}, llm=spec.get("llm") or {},
         cnf=cnf or {},
     )
     try:

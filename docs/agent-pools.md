@@ -34,8 +34,11 @@ decides which machine (and which ACP agent on it) runs the step.
 Per workflow run:
 
 1. A run without a member takes the next member in round-robin order that is
-   online and not out of quota. An online member that is out of quota is the
-   fallback: the step then waits for its quota like any runner step.
+   online, not out of quota and not known to be
+   [signed out](acp-agents.md#agent-logins). An online member that is out of
+   quota is the fallback: the step then waits for its quota like any runner
+   step. With only signed-out members online the step gets one of those, and
+   fails with where to sign in.
 2. Every later step of the run keeps that member while it is online, so all
    steps share one machine and its workspace. Jobs of a dynamic workflow and
    sub-workflow runs use the member of the run they belong to.
@@ -44,7 +47,9 @@ Per workflow run:
    `previous`). A step that was running there starts again on the new member,
    in a fresh session, with the workspace the [s3 add-on](add-ons.md#s3) kept
    (if the agent has one), else an empty one.
-4. When no member is online, the step waits — for `pool_wait_s`, or until one
+4. If the member turns out to be out of quota or signed out while another one
+   can work, the step and the run move on to that one in the same way.
+5. When no member is online, the step waits — for `pool_wait_s`, or until one
    comes online. While waiting, every member is eligible again, the run's own
    member first.
 
@@ -53,7 +58,8 @@ so parallel steps of one run agree on a member, and a carrier restart
 re-attaches to it. While a step waits for a member, the run state carries
 `_pool_wait_<step>` (`pool_id`, `pool_name`, `since`, `wait_s`).
 
-Concurrency limits still apply: a pool step on a member counts against that
+Concurrency limits apply twice: `max_concurrency` of the pool agent holds for all
+its steps on whatever member, and a step on a member counts against that
 machine's agent (`runner:<runner_id>:<acp_agent>`), see
 [Concurrency limits](agents.md#concurrency-limits).
 
@@ -80,9 +86,11 @@ agents and workflows ([Access control](access-control.md#ownership-and-visibilit
 | `DELETE /{id}/members/{agent_id}` | `leave_runtime_pool` | remove a member |
 
 A pool as returned lists its `members` (name, owner, machine, platform,
-`acp_agent`, `online`, `usable`, `limited_until`, the runs holding it) and
-sums: `member_count`, `online_count`, `available_count` (online and in
-quota), `platforms` (`{"linux": 2, "win32": 1}`), `agents`
+`acp_agent`, `online`, `usable`, `signed_in` (`yes`, `no`, `unknown`),
+`auth_checked_at`, [`availability` and `quota`](acp-agents.md#availability-and-quota),
+`last_seen`, `limited_until`, the runs holding it) and
+sums: `member_count`, `online_count`, `available_count` (online, in quota and
+not signed out), `platforms` (`{"linux": 2, "win32": 1}`), `agents`
 (`{"claude": 3, "codex": 1}`) and `agents_online`.
 
 ## Example

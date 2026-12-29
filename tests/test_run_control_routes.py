@@ -182,8 +182,9 @@ async def test_retry_seeds_the_checkpoint_and_schedules_the_continuation(
     # but never _visit_counts (a retry starts with a fresh loop counter).
     assert run.state == {"request": "hello", "answer": "a1", "_conv_id": "c1"}
     # Checkpoint seeded at the last completed step, so the graph resumes there.
+    # The old failure sentinel is cleared in the checkpoint (not in run.state).
     runner.graph.aupdate_state.assert_awaited_once_with(
-        {"configurable": {"thread_id": "tid1"}}, run.state, as_node="step1"
+        {"configurable": {"thread_id": "tid1"}}, {**run.state, "__failed_step__": None}, as_node="step1"
     )
     assert container.live_runners["tid1"] is runner
     # Continuation scheduled with resume_input=None → resume from the checkpoint.
@@ -244,8 +245,9 @@ async def test_restart_from_step_discards_that_step_onwards(
     # ask-context keys are dropped.
     assert run.state == {"request": "hello", "answer": "a1", "_conv_id": "c1"}
     assert run.current_step is None
+    # The old failure sentinel is cleared in the checkpoint (not in run.state).
     runner.graph.aupdate_state.assert_awaited_once_with(
-        {"configurable": {"thread_id": "tid1"}}, run.state, as_node="step1"
+        {"configurable": {"thread_id": "tid1"}}, {**run.state, "__failed_step__": None}, as_node="step1"
     )
     assert container.live_runners["tid1"] is runner
     assert len(scheduled) == 1

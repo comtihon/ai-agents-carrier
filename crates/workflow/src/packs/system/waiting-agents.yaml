@@ -1,0 +1,19 @@
+default_key: waiting-agents
+pack_version: "1"
+name: "Lost agents"
+description: >-
+  Fails runs whose agent container is gone, so that they can be retried.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 60s
+    request_template: "Lost agents"
+    next: run
+  - id: run
+    type: maintenance
+    job: runs.waiting_agents
+    output_key: result
+    next: END

@@ -520,6 +520,9 @@ async def get_run(deps: ManagementDeps, run_id: str) -> str:
     outcome = run_outcome(run)
     if outcome and outcome != run.status:
         parts.append(f"Outcome: {outcome}")
+    pause = getattr(run, "pause", None)
+    if pause is not None:
+        parts.append(f"Paused until {pause.resume_at.isoformat()} ({pause.reason}, step {pause.step_id})")
     if run.step_statuses:
         parts.append("Steps:")
         for step_id, status in run.step_statuses.items():
@@ -1080,6 +1083,7 @@ async def get_workflow(
         f"Enabled: {defn.enabled}",
         f"Use storage: {defn.use_storage}",
         f"Use meta LLM: {defn.use_meta_llm}",
+        f"Fail on quota: {defn.fail_on_quota}",
         f"Brain access: {defn.brain_access}",
         f"Brain write prefixes: {', '.join(defn.brain_write_prefixes) or '(none)'}",
         f"Read-only: {defn.readonly}",
@@ -1093,6 +1097,9 @@ async def get_workflow(
         # truncated -- pass include_steps=False when only the flags are wanted.
         lines.append("steps_json:")
         lines.append(json.dumps(steps, ensure_ascii=False))
+    if defn.on_finish:
+        lines.append("on_finish_json:")
+        lines.append(json.dumps(defn.on_finish, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -1138,12 +1145,30 @@ def _parse_brain_write_prefixes(value: Any) -> tuple[list[str] | None, str | Non
     return out, None
 
 
+def _parse_on_finish(on_finish_json: str, workflow_id: str, steps: list[Any]) -> tuple[list[dict[str, Any]] | None, str]:
+    """The ``on_finish`` steps from a tool argument, checked like the REST API does."""
+    from app.infrastructure.orchestration.on_finish import OnFinishConfigError, validate_on_finish
+    try:
+        raw = json.loads(on_finish_json)
+    except json.JSONDecodeError as exc:
+        return None, f"Invalid on_finish_json: {exc}"
+    try:
+        checked = validate_on_finish(
+            raw, workflow_id, {str(s.get("id")) for s in steps if isinstance(s, dict)},
+        )
+    except OnFinishConfigError as exc:
+        return None, f"Invalid on_finish: {exc}"
+    return checked, ""
+
+
 @requires(Permission.WRITE)
 async def create_workflow(
     deps: ManagementDeps, workflow_id: str, name: str, description: str, steps_json: str,
     use_storage: bool = False, enabled: bool = True, use_meta_llm: bool = True,
     brain_access: str = "none",
     brain_write_prefixes: list[str] | str | None = None,
+    fail_on_quota: bool = True,
+    on_finish_json: str | None = None,
 ) -> str:
     if deps.workflow_backend is None:
         return "Workflow creation unavailable: no persistent backend configured."
@@ -1170,9 +1195,20 @@ async def create_workflow(
     publish_errors = validate_pubsub_publish_steps(steps)
     if publish_errors:
         return "Invalid pubsub_publish step: " + "; ".join(publish_errors)
+    from app.domain.models.mcp_access import validate_mcp_access_steps
+    access_errors = validate_mcp_access_steps(steps)
+    if access_errors:
+        return "Invalid mcp_access: " + "; ".join(access_errors)
     combined_errors = await _combined_errors(deps, steps, workflow_id)
     if combined_errors:
         return "Invalid combined_datasource step: " + "; ".join(combined_errors)
+
+    on_finish: list[dict[str, Any]] = []
+    if on_finish_json:
+        parsed, on_finish_err = _parse_on_finish(on_finish_json, workflow_id, steps)
+        if on_finish_err:
+            return on_finish_err
+        on_finish = parsed or []
 
     existing = await deps.workflow_backend.get(workflow_id)
     if existing is not None:
@@ -1190,9 +1226,10 @@ async def create_workflow(
     # places them here, once, at the point the definition is written.
     defn = WorkflowDefinition(
         id=workflow_id, name=name, description=description, steps=steps,
-        use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm,
+        use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm, fail_on_quota=fail_on_quota,
         brain_access=brain_access,
         brain_write_prefixes=write_prefixes or [],
+        on_finish=on_finish,
         ui=apply_layout(None, steps),
     )
     await deps.workflow_backend.create(defn)
@@ -1222,6 +1259,8 @@ async def update_workflow(
     relayout: bool = False,
     brain_access: str | None = None,
     brain_write_prefixes: list[str] | str | None = None,
+    fail_on_quota: bool | None = None,
+    on_finish_json: str | None = None,
 ) -> str:
     if deps.workflow_backend is None:
         return "Workflow updates unavailable: no persistent backend configured."
@@ -1256,6 +1295,8 @@ async def update_workflow(
         defn.use_storage = use_storage
     if use_meta_llm is not None:
         defn.use_meta_llm = use_meta_llm
+    if fail_on_quota is not None:
+        defn.fail_on_quota = fail_on_quota
     if brain_access is not None:
         defn.brain_access = brain_access  # type: ignore[assignment]
     if write_prefixes is not None:
@@ -1278,6 +1319,10 @@ async def update_workflow(
         publish_errors = validate_pubsub_publish_steps(steps)
         if publish_errors:
             return "Invalid pubsub_publish step: " + "; ".join(publish_errors)
+        from app.domain.models.mcp_access import validate_mcp_access_steps
+        access_errors = validate_mcp_access_steps(steps)
+        if access_errors:
+            return "Invalid mcp_access: " + "; ".join(access_errors)
         combined_errors = await _combined_errors(deps, steps, workflow_id)
         if combined_errors:
             return "Invalid combined_datasource step: " + "; ".join(combined_errors)
@@ -1293,6 +1338,11 @@ async def update_workflow(
     elif relayout:
         from app.application.graph_layout import apply_layout
         defn.ui = apply_layout(defn.ui, defn.steps, relayout=True)
+    if on_finish_json is not None:
+        parsed, on_finish_err = _parse_on_finish(on_finish_json, workflow_id, defn.steps or [])
+        if on_finish_err:
+            return on_finish_err
+        defn.on_finish = parsed or []
 
     repo_refusal = await _repo_guard(repo_items.before_save(deps, "workflow", original, defn))
     if repo_refusal:

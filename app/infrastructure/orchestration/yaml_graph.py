@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
+import builtins
 import json
 import logging
 import contextlib
@@ -34,10 +36,21 @@ from app.infrastructure.orchestration import step_outputs as _step_outputs
 from app.application.step_normalization import normalize_edges
 from app.domain.exceptions import RunBusyError, RunOwnershipLostError
 from app.domain.models.graph_run import GraphRun
+from app.infrastructure.orchestration.usage_limits import QuotaParked
 from app.infrastructure.tools.mcp_client import McpToolsProvider
+
 
 if TYPE_CHECKING:
     from app.infrastructure.integrations.openhands import OpenHandsAdapter
+
+
+class PrClosedError(Exception):
+    """Raised when a workflow's PR is found closed or merged.
+
+    Caught by the graph runner to end the run cleanly (status: cancelled)
+    without failing it.  ``on_finish`` steps still run so claim labels are
+    released.
+    """
 
 
 def _merge_dicts(a: Any, b: Any) -> Any:
@@ -50,6 +63,18 @@ def _merge_dicts(a: Any, b: Any) -> Any:
 def _last_wins(a: Any, b: Any) -> Any:
     """Reducer that keeps the last non-None write; safe for scalar fields."""
     return b if b is not None else a
+
+
+def _last_write(a: Any, b: Any) -> Any:
+    """Reducer that keeps the last write, ``None`` included.
+
+    For the failure sentinel: the fail guard clears a stale ``__failed_step__``
+    by writing ``None`` once the step it names succeeds. ``_last_wins`` dropped
+    that write, so the old failure survived and the next step aborted on it.
+    Only the step the sentinel names gets past the guard, so a clear cannot
+    race a sibling's fresh failure in the same superstep.
+    """
+    return b
 
 
 def _coerce_usage_num(value: Any) -> int | float:
@@ -118,7 +143,7 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
         # to record the failure in state instead of raising. Read by the chunk
         # handlers to mark step_statuses["that_step"] = "failed" rather than
         # the default "finished" inferred from a non-empty output dict.
-        "__failed_step__":            Annotated[Any, _last_wins],    # type: ignore[assignment]
+        "__failed_step__":            Annotated[Any, _last_write],    # type: ignore[assignment]
         # {"step": id, "error": msg} of the most recent step that failed but
         # was told to carry on (ignore_errors). Marks that step "failed" in
         # step_statuses without the fail-fast guard stopping the run.
@@ -258,7 +283,11 @@ def _build_state_schema(steps: list[dict[str, Any]]) -> type:
 # State keys that are written to Mongo directly (POST /agent/progress and
 # poll-forwarding) and never flow through the LangGraph checkpoint. A run.state
 # rebuild from a graph snapshot would clobber them, so they are re-overlaid.
-_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_",)
+# _runner_workspace_: where a step ran on a machine, removed when the run ends
+# (app.application.runner_workspaces); written by the ACP executor, not the graph.
+# _quota_checkpoint_: where a step that ran out of quota stopped (acp_executor),
+# read when the parked run resumes.
+_OUT_OF_BAND_STATE_PREFIXES: tuple[str, ...] = ("_agent_progress_", "_runner_workspace_", "_quota_checkpoint_")
 
 
 async def merge_out_of_band_state(run_repository, run_id: str, merged: dict) -> dict:
@@ -291,6 +320,91 @@ async def _cleanup_pvc(run, lease_repo, namespace: str) -> None:
             await mgr.delete_pvc(lease["pvc_name"])
     except Exception as exc:
         logger.warning("_cleanup_pvc: run %s: %s", run.id, exc)
+
+
+async def _cancel_child_runs(run: Any, run_repository: Any) -> None:
+    """Cancel open job-kind child runs spawned by dynamic steps of *run*.
+
+    Uses ``close_job_run`` (atomic owner fence) + ``cleanup_run_agents`` when
+    available, so any agent container is terminated and no replica continues
+    writing to the child after this call.  Best effort: errors are logged and
+    swallowed so the caller's teardown path is not interrupted.
+    """
+    from app.core.config import get_settings as _get_settings
+    from app.services.agent_cleanup import cleanup_run_agents
+
+    _close_fn = getattr(run_repository, "close_job_run", None)
+    reason = "Parent run cancelled (PR closed/merged)"
+    try:
+        children = await run_repository.list_open_job_runs(parent_run_id=run.id)
+    except Exception:
+        logger.warning("run %s: _cancel_child_runs: could not list children", run.id, exc_info=True)
+        return
+    settings = _get_settings()
+    for child in children:
+        try:
+            # Fence first (atomic cancel; the owner sees an incremented epoch
+            # and discards its writes), then stop the agent container, so the
+            # owner cannot restart an agent after it was cleaned up.
+            if _close_fn is not None:
+                await _close_fn(child.id, reason)
+                logger.info("run %s: cancelled child run %s via close_job_run (PR closed)", run.id, child.id)
+            else:
+                # Fallback for non-Mongo repositories.
+                child_run = await run_repository.get(child.id)
+                if child_run is not None and child_run.status in (
+                    "running", "waiting_agent", "waiting_approval", "waiting_quota"
+                ):
+                    child_run.status = "cancelled"
+                    child_run.state = {**(child_run.state or {}), "error": reason}
+                    child_run.touch()
+                    await run_repository.update(child_run)
+                    logger.info("run %s: cancelled child run %s (PR closed)", run.id, child.id)
+            try:
+                await cleanup_run_agents(child.id, settings, run_repository=run_repository)
+            except Exception:
+                logger.debug("run %s: child %s agent cleanup failed", run.id, child.id, exc_info=True)
+        except Exception:
+            logger.warning("run %s: could not cancel child run %s", run.id, child.id, exc_info=True)
+
+
+async def _pr_closed_teardown(
+    runner: Any,
+    run: Any,
+    run_repository: Any,
+    state: dict | None = None,
+) -> None:
+    """Full teardown for a run cancelled because its PR was closed/merged.
+
+    Shared by :func:`_stream_graph_to_pause` (``PrClosedError`` branch),
+    :meth:`~app.core.container.ApplicationContainer._cancel_if_pr_closed`
+    (recovery paths), and ``_resume_quota_run`` (quota-resume path).
+
+    *state* is the live LangGraph state dict when available; falls back to
+    ``run.state`` for the recovery paths where the graph never re-entered.
+    """
+    effective_state = state if state is not None else (
+        run.state if isinstance(run.state, dict) else {}
+    )
+    # Cancel dynamic-step child job runs (best effort — orphan cleanup also handles this).
+    await _cancel_child_runs(run, run_repository)
+    # Run on_finish steps (label release etc.); comment steps are suppressed
+    # automatically by run_on_finish when _pr_closed_cancel is set.
+    from app.infrastructure.orchestration.on_finish import run_on_finish
+    await run_on_finish(runner, run, run_repository)
+    # Close any open OpenHands conversations (best effort).
+    await _close_openhands_conversations(runner, effective_state)
+    # Release PVC leases.
+    from app.core.config import get_settings as _get_settings
+    settings = _get_settings()
+    if getattr(runner, "_pvc_lease_repository", None) is not None:
+        await _cleanup_pvc(run, runner._pvc_lease_repository, settings.agent_namespace)
+    # Terminate agent containers / return warm pods.
+    from app.services.agent_cleanup import cleanup_run_agents
+    await cleanup_run_agents(
+        run.id, settings, warm_pod_repository=getattr(runner, "_warm_pod_repository", None),
+        run_repository=run_repository,
+    )
 
 
 async def _close_openhands_conversations(runner: YamlGraphRunner, state: dict) -> None:
@@ -371,6 +485,74 @@ def soft_failure_of(output: Any, node_name: str) -> str | None:
     if isinstance(marker, dict) and marker.get("step") == node_name:
         return str(marker.get("error") or "failed")
     return None
+
+
+# AST node types that are never safe to execute in a route condition.
+_UNSAFE_AST = (
+    ast.Import, ast.ImportFrom,
+    ast.FunctionDef, ast.AsyncFunctionDef,
+    ast.ClassDef, ast.Lambda,
+    ast.Global, ast.Nonlocal,
+    ast.Await, ast.Yield, ast.YieldFrom,
+    ast.Delete,
+)
+
+
+class _NoneForMissing(dict):
+    """Condition namespace where a state key that is not set reads as None."""
+
+    def __missing__(self, key: str) -> Any:
+        if hasattr(builtins, key):
+            raise KeyError(key)
+        return None
+
+
+def eval_condition(
+    when: str, state: dict, *, graph_id: str = "", source_id: str = "", missing_as_none: bool = False,
+) -> bool:
+    """Parse and evaluate a route (or ``on_finish`` step) condition against *state*.
+
+    Accepts:
+    - Simple state key:  ``approved``
+    - Negation:          ``!approved``
+    - Any Python expression using state vars and stdlib builtins:
+      ``len(hello_out) <= len(world_out)``
+      ``score > 4 and status != "skip"``
+    JS-style ``&&`` / ``||`` / ``===`` / ``!==`` are rewritten to Python.
+    With *missing_as_none* a state key that is not set reads as ``None``
+    instead of making the expression fall back to a key lookup.
+    """
+    expr = (
+        str(when)
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("!==", " != ")
+        .replace("===", " == ")
+    )
+    try:
+        tree = ast.parse(expr, mode="eval")
+        for node in ast.walk(tree):
+            if isinstance(node, _UNSAFE_AST):
+                raise ValueError(f"unsafe AST node: {type(node).__name__}")
+        code = compile(tree, "<route-condition>", "eval")
+        names = _NoneForMissing(state) if missing_as_none else dict(state)
+        result = bool(eval(code, vars(builtins), names))  # noqa: S307
+        logger.debug(
+            "[%s] router '%s': condition %r → %s",
+            graph_id, source_id, when, result,
+        )
+        return result
+    except Exception:
+        # Fallback: simple state-key lookup with optional ! negation
+        negate = expr.strip().startswith("!")
+        key = expr.strip()[1:].strip() if negate else expr.strip()
+        val = bool(state.get(key))
+        result = not val if negate else val
+        logger.debug(
+            "[%s] router '%s': condition %r → %s (fallback key-lookup, key=%r, raw=%r)",
+            graph_id, source_id, when, result, key, state.get(key),
+        )
+        return result
 
 
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
@@ -461,6 +643,32 @@ async def _probe_state_divergence(runner: Any, run_id: str, node_name: str,
                 run_id, node_name, key,
                 _probe_repr(current_state[key]), _probe_repr(checkpoint[key]),
             )
+
+
+async def park_run(runner: YamlGraphRunner, run: GraphRun, run_repository: Any, parked: QuotaParked) -> None:
+    """The run waits in a runtime's quota queue: set it ``waiting_quota`` and let go of it.
+
+    Not a failure. Nothing keeps executing the run; the queue resumes it from
+    the last checkpoint (app.application.quota_queue), which runs the parked
+    step again.
+    """
+    logger.info("run %s: step '%s' parked: %s", run.id, parked.step_id, parked)
+    run.status = "waiting_quota"
+    run.current_step = parked.step_id
+    if parked.step_id in run.step_statuses or runner.step_by_id(parked.step_id) is not None:
+        run.step_statuses[parked.step_id] = "waiting_quota"
+    # The stopped step wrote its quota checkpoint (and progress) straight to the
+    # store: keep them, the resumed step reads the checkpoint.
+    run.state = await merge_out_of_band_state(run_repository, run.id, dict(run.state or {}))
+    run.touch()
+    try:
+        await run_repository.update(run)
+    except RunOwnershipLostError:
+        raise
+    except Exception:
+        # The run stays "running" in the store; its queue place is kept, and
+        # the takeover sweeper resumes it once its lease runs out.
+        logger.exception("run %s: recording the quota park failed", run.id)
 
 
 async def stream_graph_to_pause(
@@ -612,6 +820,26 @@ async def _stream_graph_to_pause(
         # Another replica owns the run now (or it was terminated): nothing
         # of what this replica holds may be written any more.
         raise
+    except QuotaParked as parked:
+        await park_run(runner, run, run_repository, parked)
+        return
+    except PrClosedError as exc:
+        # The PR was closed or merged before (or while) the run did any work.
+        # End cleanly via the shared teardown helper (children cancelled,
+        # on_finish runs label release but NOT the explain comment, PVC / agent
+        # resources cleaned up).
+        reason = str(exc)
+        logger.info("run %s: %s", run.id, reason)
+        run.status = "cancelled"
+        run.state = await merge_out_of_band_state(
+            run_repository, run.id,
+            {**(run.state or {}), "error": reason, "_pr_closed_cancel": True},
+        )
+        run.current_step = None
+        run.touch()
+        await run_repository.update(run)
+        await _pr_closed_teardown(runner, run, run_repository, state=current_state)
+        return
     except Exception as exc:
         logger.exception("run %s: graph execution failed", run.id)
         # Attribute the failure to a specific step only when we can identify
@@ -662,6 +890,8 @@ async def _stream_graph_to_pause(
         run.current_step = None
         run.touch()
         await run_repository.update(run)
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, run_repository)
         await _close_openhands_conversations(runner, current_state)
         if runner._pvc_lease_repository is not None:
             from app.core.config import get_settings as _get_settings
@@ -669,7 +899,12 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
-        await cleanup_run_agents(run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository)
+        # Failed runs: do NOT remove the workspace so retry/restart-from-step can
+        # resume in the same directory. The proxy's autoclean is the backstop.
+        await cleanup_run_agents(
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository,
+            run_repository=None,
+        )
         return
 
     snap = await runner.graph.aget_state(config)
@@ -755,6 +990,8 @@ async def _stream_graph_to_pause(
     run.touch()
     await run_repository.update(run)
     if run.status in ("completed", "failed"):
+        from app.infrastructure.orchestration.on_finish import run_on_finish
+        await run_on_finish(runner, run, run_repository)
         await _close_openhands_conversations(runner, snap.values)
         if runner._pvc_lease_repository is not None:
             from app.core.config import get_settings as _get_settings
@@ -762,7 +999,13 @@ async def _stream_graph_to_pause(
             await _cleanup_pvc(run, runner._pvc_lease_repository, _ns)
         from app.services.agent_cleanup import cleanup_run_agents
         from app.core.config import get_settings as _get_settings
-        await cleanup_run_agents(run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository)
+        # Do not remove runner workspaces for failed runs: retry_run / restart_from_step
+        # reuse the same run_id and need the directory to still exist. The proxy's
+        # workspace_autoclean_days sweep is the backstop for failed runs.
+        await cleanup_run_agents(
+            run.id, _get_settings(), warm_pod_repository=runner._warm_pod_repository,
+            run_repository=run_repository if run.status == "completed" else None,
+        )
 
     if run.status == "waiting_agent" and run.current_step:
         # Extract agent_url from the interrupt payload and persist it on the run
@@ -1376,6 +1619,9 @@ class YamlGraphRunner:
         self.description: str = definition.get("description", "")
         self._max_iterations: int = definition.get("max_iterations", 10)
         self._use_meta_llm: bool = definition.get("use_meta_llm", True)
+        # A step's runtime out of quota: fail the run (True), or park it in the
+        # runtime's queue until the quota is back (app.application.quota_queue).
+        self.fail_on_quota: bool = bool(definition.get("fail_on_quota", True))
         # Ceiling on agent steps' shared memory access; unknown/missing = none.
         from app.domain.models.brain_access import normalize_brain_access
         self._brain_access: str = normalize_brain_access(definition.get("brain_access"))
@@ -1481,6 +1727,14 @@ class YamlGraphRunner:
         self._current_run_repository: Any = None
         self._state_schema = _build_state_schema(self._steps)
         self.graph = self._build()
+        # Steps run once when a run ends, whatever its outcome
+        # (app.infrastructure.orchestration.on_finish).
+        from app.infrastructure.orchestration.on_finish import validate_on_finish
+        self.on_finish_steps: list[dict[str, Any]] = validate_on_finish(
+            definition.get("on_finish"), self.id, {s["id"] for s in self._steps},
+        )
+        for _step in self.on_finish_steps:
+            self._node_fn(_step)  # unknown operations etc. fail at load, not at the end of a run
 
     @property
     def steps(self) -> list[dict[str, Any]]:
@@ -1538,6 +1792,30 @@ class YamlGraphRunner:
                 return starts
         return int(((state or {}).get("_visit_counts") or {}).get(step_id, 0)) + 1
 
+    def _implicit_state_keys(self, step: dict[str, Any]) -> set[str]:
+        """State keys *step* reads without naming them in its config.
+
+        A ``github`` step defaults ``repo`` / ``number`` / ``installation_id``
+        to the event its workflow's ``github_trigger`` published, a ``sentry``
+        step its ``issue_id`` to the ``sentry_trigger``'s issue. Those keys
+        appear in no template of the step, so :func:`referenced_keys` misses
+        them; once the event is large enough to be stored as a reference, the
+        step would read the reference stub instead of the event.
+        """
+        step_type = step.get("type")
+        if step_type == "github":
+            trigger_key = next(
+                (s.get("output_key") or "github_event" for s in self._steps if s.get("type") == "github_trigger"),
+                "github_event",
+            )
+            return {trigger_key, "trigger_payload"}
+        if step_type == "sentry" and not step.get("issue_id"):
+            return {next(
+                (s.get("output_key") or "sentry_issue" for s in self._steps if s.get("type") == "sentry_trigger"),
+                "sentry_issue",
+            )}
+        return set()
+
     def _wrap_with_step_io(self, step: dict[str, Any], fn: Callable) -> Callable:
         """Resolve the stored outputs a step reads; store the outputs it writes.
 
@@ -1548,6 +1826,8 @@ class YamlGraphRunner:
         step_id = step["id"]
         step_type = str(step.get("type") or "")
         needed = _step_outputs.referenced_keys(step)
+        if needed is not None:
+            needed = needed | self._implicit_state_keys(step)
         is_async = asyncio.iscoroutinefunction(fn)
 
         async def _io(state: dict, config=None) -> dict:
@@ -1597,7 +1877,7 @@ class YamlGraphRunner:
         sg.add_edge(START, step_ids[0])
 
         _MULTI_OUTPUT_TYPES = frozenset(
-            {"switch", "langgraph-agent", "claude-agent", "human_approval"}
+            {"switch", "langgraph-agent", "claude-agent", "human_approval", "dynamic"}
         )
 
         for i, step in enumerate(self._steps):
@@ -1640,8 +1920,8 @@ class YamlGraphRunner:
                 if step_type not in _MULTI_OUTPUT_TYPES and len(routes) > 1:
                     raise ValueError(
                         f"Step '{sid}' (type={step_type}) cannot have more than "
-                        f"1 route; only switch, langgraph-agent, and "
-                        f"claude-agent support multiple routes."
+                        f"1 route; only switch, langgraph-agent, "
+                        f"claude-agent, human_approval and dynamic support multiple routes."
                     )
                 # A direct edge skips the router, so any route carrying
                 # wait_seconds must go through add_conditional_edges to honor it.
@@ -1682,6 +1962,22 @@ class YamlGraphRunner:
         return self._llm
 
     def _make_node(self, step: dict[str, Any]):
+        fn = self._node_fn(step)
+        wrapped = self._wrap_with_status_running(self._wrap_with_loop_guard(step, fn), step)
+        wrapped = self._wrap_with_when(step, wrapped)
+        return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
+
+    def on_finish_node(self, step: dict[str, Any]):
+        """The node of one ``on_finish`` step (app.infrastructure.orchestration.on_finish).
+
+        Outside the graph: no status/loop/fail guards (the run is over, a
+        failed step must not stop the clean-up) and ``when`` is the caller's
+        condition, not a state key. Stored outputs are still resolved.
+        """
+        bare = {k: v for k, v in step.items() if k != "when"}
+        return self._wrap_with_step_io(bare, self._node_fn(bare))
+
+    def _node_fn(self, step: dict[str, Any]):
         t = step["type"]
         if t == "llm_structured":
             raise ValueError(
@@ -1752,9 +2048,7 @@ class YamlGraphRunner:
             fn = make_dynamic_node(self, step)
         else:
             raise ValueError(f"Unknown step type '{t}' in graph '{self.id}'")
-        wrapped = self._wrap_with_status_running(self._wrap_with_loop_guard(step, fn), step)
-        wrapped = self._wrap_with_when(step, wrapped)
-        return self._wrap_with_step_io(step, self._wrap_with_fail_guard(step, wrapped))
+        return fn
 
     _NO_LOOP_GUARD_TYPES: frozenset = frozenset({"ask_context", "human_approval", "cron", "http", "pubsub", "sentry_trigger", "github_trigger", "gbrain_events", "parallel", "join", "proceed_or", "switch", "langgraph-agent", "claude-agent", "dynamic"})
     # join handles __failed_step__ itself via failure_policy; all others must abort when
@@ -1905,62 +2199,10 @@ class YamlGraphRunner:
         visualise the pause; it's cleared in a ``finally`` block so a
         cancellation or exception doesn't leave a stale waiting indicator.
         """
-        import ast as _ast
-        import builtins as _builtins
-
         graph_id = self.id
 
-        # AST node types that are never safe to execute in a route condition.
-        _UNSAFE_AST = (
-            _ast.Import, _ast.ImportFrom,
-            _ast.FunctionDef, _ast.AsyncFunctionDef,
-            _ast.ClassDef, _ast.Lambda,
-            _ast.Global, _ast.Nonlocal,
-            _ast.Await, _ast.Yield, _ast.YieldFrom,
-            _ast.Delete,
-        )
-
         def _eval_condition(when: str, state: dict) -> bool:
-            """Parse and evaluate a route condition against the current state.
-
-            Accepts:
-            - Simple state key:  ``approved``
-            - Negation:          ``!approved``
-            - Any Python expression using state vars and stdlib builtins:
-              ``len(hello_out) <= len(world_out)``
-              ``score > 4 and status != "skip"``
-            JS-style ``&&`` / ``||`` / ``===`` / ``!==`` are rewritten to Python.
-            """
-            expr = (
-                str(when)
-                .replace("&&", " and ")
-                .replace("||", " or ")
-                .replace("!==", " != ")
-                .replace("===", " == ")
-            )
-            try:
-                tree = _ast.parse(expr, mode="eval")
-                for node in _ast.walk(tree):
-                    if isinstance(node, _UNSAFE_AST):
-                        raise ValueError(f"unsafe AST node: {type(node).__name__}")
-                code = compile(tree, "<route-condition>", "eval")
-                result = bool(eval(code, vars(_builtins), dict(state)))  # noqa: S307
-                logger.debug(
-                    "[%s] router '%s': condition %r → %s",
-                    graph_id, source_id, when, result,
-                )
-                return result
-            except Exception:
-                # Fallback: simple state-key lookup with optional ! negation
-                negate = expr.strip().startswith("!")
-                key = expr.strip()[1:].strip() if negate else expr.strip()
-                val = bool(state.get(key))
-                result = not val if negate else val
-                logger.debug(
-                    "[%s] router '%s': condition %r → %s (fallback key-lookup, key=%r, raw=%r)",
-                    graph_id, source_id, when, result, key, state.get(key),
-                )
-                return result
+            return eval_condition(when, state, graph_id=graph_id, source_id=source_id)
 
         def _select(state: dict) -> dict[str, Any]:
             for route in routes:
@@ -2171,9 +2413,10 @@ class YamlGraphRunner:
             step_prefixes = brain_write_prefixes
             if step.get("brain_write_prefixes") is not None:
                 step_prefixes = self._step_brain_write_prefixes(step, state)
-            try:
+            async def _execute(run_step: dict[str, Any], run_state: dict, run_task: str | None) -> dict:
                 return await execute_agent_step(
-                    self._render_session_options(step, state), state, agent_backend, run_id, callback_base_url,
+                    self._render_session_options(run_step, run_state), run_state, agent_backend, run_id,
+                    callback_base_url,
                     settings=get_settings(),
                     run_repository=self._current_run_repository,
                     pvc_lease_repository=self._pvc_lease_repository,
@@ -2184,8 +2427,14 @@ class YamlGraphRunner:
                     workflow_brain_access=brain_access,
                     workflow_brain_write_prefixes=step_prefixes,
                     workflow_team_id=self.team_id,
-                    task_text=task_text,
+                    task_text=run_task,
                 )
+
+            try:
+                return await self._agent_with_usage_limits(step, state, task_text, agent_backend, _execute)
+            except QuotaParked:
+                # Not a failure: the run waits in its runtime's quota queue.
+                raise
             except Exception as _step_exc:
                 from app.steps.agent_executor import MetaLLMRejectionError
                 from app.steps.agent_outcome import AgentStepFailed
@@ -2239,6 +2488,114 @@ class YamlGraphRunner:
                     agent_on_start.reset(on_start_token)
 
         return node
+
+    async def _agent_with_usage_limits(
+        self,
+        step: dict[str, Any],
+        state: dict,
+        task_text: str | None,
+        agent_backend: Any,
+        execute: Callable[[dict[str, Any], dict, str | None], Awaitable[dict]],
+    ) -> dict:
+        """Run an agent step through its runtime's quota queue (app.application.quota_queue).
+
+        Before the agent starts, the queue admits the step, or (its runtime is
+        out of quota, or other runs wait for it) fails the run
+        (``fail_on_quota``) or parks it. An attempt that fails on the
+        runtime's usage limit or credits locks the runtime and does the same.
+        Parking raises ``QuotaParked``: the run stops here, holding nothing, and
+        this node runs again when the queue resumes it, with a note that it
+        was resumed. Once the agent answered (or failed for another reason) the
+        runtime goes to the next queued run.
+        """
+        from app.application.quota_queue import get_quota_queue
+        from app.core.config import get_settings
+        from app.domain.models.graph_run import RunPause
+        from app.infrastructure.orchestration import usage_limits as ul
+
+        graph_id, step_id = self.id, step["id"]
+        run = self._current_run
+        repo = self._current_run_repository
+        run_id = run.id if run is not None else None
+        queue = get_quota_queue()
+        fail = self.fail_on_quota
+        policy = ul.UsageLimitPolicy.from_settings(get_settings())
+        agent_id = step.get("agent_id")
+        info: ul.RuntimeInfo | None = None
+        try:
+            from app.domain.models.agent_usage import apply_usage
+
+            agent_def = await agent_backend.get(agent_id) if agent_id else None
+            if agent_def is not None:
+                info = await ul.runtime_info(apply_usage(agent_def, step.get("runtime"), None, step.get("runtime_override")))
+        except Exception:
+            logger.debug("[%s] step '%s': resolving the agent's runtime failed", graph_id, step_id, exc_info=True)
+        key = (info.key if info is not None else None) or f"agent:{agent_id or 'unknown'}"
+
+        pause = getattr(run, "pause", None) if run is not None else None
+        if pause is not None and (pause.step_id != step_id or pause.job_ids):
+            pause = None
+
+        async def park(parked_key: str, message: str, resets_at: Any, resume_at: Any) -> None:
+            now = ul.clock().now()
+            await ul.save_pause(run, repo, RunPause(
+                step_id=step_id, key=parked_key, agent_id=agent_id, message=message, resets_at=resets_at,
+                resume_at=resume_at or now, since=pause.since if pause is not None else now,
+                waits=(pause.waits if pause is not None else 0) + 1,
+            ))
+
+        since = pause.since if pause is not None else None
+        try:
+            await queue.admit(run_id=run_id, key=key, step_id=step_id, fail_on_quota=fail, since=since)
+        except ul.QuotaParked as parked:
+            lock = await queue.store.get(key)
+            await park(key, parked.message, lock.resets_at if lock else None, lock.locked_until if lock else None)
+            raise
+
+        run_step, run_state, run_task = step, state, task_text
+        if pause is not None:
+            logger.info("[%s] step '%s' resuming after its runtime's quota came back", graph_id, step_id)
+            run_state = {**state, "usage_limit_resume_note": ul.RESUME_NOTE}
+            if step.get("input_mapping"):
+                run_step = {**step, "input_mapping": {**step["input_mapping"], "usage_limit_resume_note": "resume_note"}}
+            if task_text is not None:
+                run_task = f"{task_text}\n\n{ul.RESUME_NOTE}"
+        from app.application.concurrency import queue_since
+
+        # Released by the quota queue: the runtime's concurrency queue orders it
+        # by when it first waited, not by when it got here.
+        since_token = queue_since.set(since)
+        answered_token = ul.runtime_answered.set(ul.once(lambda: queue.done(run_id=run_id, key=key)))
+        try:
+            result = await execute(run_step, run_state, run_task)
+        except Exception as exc:
+            limit = ul.classify_error(exc, tz=info.tz if info else None, policy=policy)
+            if limit is None:
+                # Failed for another reason: not proof the quota is back.
+                await queue.done(run_id=run_id, key=key, answered=False)
+                raise
+            # The meta-LLM's account (llm:<provider>) may be the one out of quota.
+            hit_key = ul.limit_error_key(exc) or key
+            if info is not None and hit_key == key:
+                await ul.mark_runner_limited(info, limit)
+            if hit_key != key:
+                await queue.done(run_id=run_id, key=key, answered=False)
+            if not fail and run is not None:
+                await park(hit_key, limit.message, limit.resets_at, limit.resume_at)
+            logger.info(
+                "[%s] step '%s': runtime '%s' out of quota (%s): %s",
+                graph_id, step_id, hit_key, limit.kind, limit.message,
+            )
+            await queue.hit(
+                run_id=run_id, key=hit_key, step_id=step_id, limit=limit, fail_on_quota=fail,
+                since=since or ul.clock().now(),
+            )
+        finally:
+            queue_since.reset(since_token)
+            ul.runtime_answered.reset(answered_token)
+        await ul.save_pause(run, repo, None)
+        await queue.done(run_id=run_id, key=key)
+        return result
 
     def _arm_on_start_publish(self, step: dict[str, Any], state: dict):
         """Set the agent step's start hook (``on_start_publish``) for this node's executor call.
@@ -2714,8 +3071,60 @@ class YamlGraphRunner:
         with the event subject (app.infrastructure.github.events) and
         ``trigger_info`` with the delivery and rule; this node republishes the
         subject under ``output_key`` (default ``github_event``).
+
+        When the event subject is for a pull request, a fresh GitHub API call
+        checks the PR state.  If the PR is already closed or merged, the run
+        ends cleanly (``PrClosedError`` → status ``cancelled``) without
+        launching any agent jobs or labelling the PR.
         """
-        return self._event_trigger_node(step, "github_event", "github", "repo")
+        graph_id = self.id
+        output_key = step.get("output_key") or "github_event"
+        # By default the guard is active (True).  Workflows that intentionally
+        # react to a PR being closed (e.g. a "post-merge cleanup" rule) must
+        # opt out by setting ``skip_if_pr_closed: false`` on the trigger step.
+        guard_enabled: bool = step.get("skip_if_pr_closed", True) is not False
+
+        async def node(state: dict) -> dict:
+            payload = state.get("trigger_payload") or {}
+            logger.info(
+                "[%s] step '%s' running (github trigger, repo %s)",
+                graph_id, step["id"], (payload or {}).get("repo", "-"),
+            )
+            updates: dict[str, Any] = {output_key: payload}
+            if payload and not state.get("request"):
+                updates["request"] = json.dumps(payload)
+
+            # Fresh PR-state guard: a webhook payload can be minutes old by
+            # the time the run starts; a PR merged in the meantime wastes work.
+            # Skip when the step opted out, or when the event itself reports
+            # action="closed" — a rule may intentionally react to a close event.
+            pr_number_raw = str(payload.get("pr_number") or "").strip()
+            repo = str(payload.get("repo") or "").strip()
+            installation = str(payload.get("installation_id") or "").strip()
+            event_action = str(payload.get("action") or "").lower()
+            if guard_enabled and pr_number_raw and repo and self._github is not None and event_action != "closed":
+                try:
+                    pr_number = int(pr_number_raw)
+                    client = await self._github.client_for(installation or None, [repo])
+                    pr = await client.get_pull(repo, pr_number)
+                    pr_state = str(pr.get("state") or "open").lower()
+                    merged = bool(pr.get("merged"))
+                    if pr_state == "closed" or merged:
+                        label = "merged" if merged else "closed"
+                        raise PrClosedError(
+                            f"PR #{pr_number} in {repo} is {label} — nothing to do"
+                        )
+                except PrClosedError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] step '%s': could not verify PR state for %s#%s (%s); continuing",
+                        graph_id, step["id"], repo, pr_number_raw, exc,
+                    )
+
+            return updates
+
+        return node
 
     def _event_trigger_node(self, step: dict[str, Any], default_key: str, source: str, ident: str):
         graph_id = self.id
@@ -2739,8 +3148,13 @@ class YamlGraphRunner:
         App integration's installation token.
 
         ``operation``: ``get_issue`` | ``comment`` (``text``) | ``add_labels``
-        (``labels``: a list or a comma-separated string). Pull requests are
-        issues to GitHub, so all three work on them too.
+        / ``remove_labels`` (``labels``: a list or a comma-separated string;
+        removing a label the issue does not carry is not an error) | ``merge`` (pull
+        requests only: waits up to ``wait_seconds``, default 1800, max 7200,
+        polling every ``poll_seconds`` for the head commit's checks, then
+        merges with that SHA pinned under the auto-merge policy's guards
+        except the update type; ``merge_method`` overrides the policy's).
+        Pull requests are issues to GitHub, so the others work on them too.
 
         ``repo`` defaults to ``{<trigger output_key>.repo}`` (the workflow's
         ``github_trigger``, ``github_event`` by default) and ``number`` to that
@@ -2758,7 +3172,7 @@ class YamlGraphRunner:
 
         graph_id = self.id
         operation = str(step.get("operation") or "get_issue")
-        known = ("get_issue", "comment", "add_labels")
+        known = ("get_issue", "comment", "add_labels", "remove_labels", "merge", "check_pr_open")
         if operation not in known:
             raise ValueError(
                 f"Step '{step['id']}' in graph '{graph_id}': unknown github operation "
@@ -2799,20 +3213,55 @@ class YamlGraphRunner:
                 except ValueError:
                     raise GitHubApiError(f"not an issue number: {number_text[:40]!r}") from None
                 client = await self._github.client_for(installation or None, [repo])
-                if operation == "get_issue":
+                if operation == "check_pr_open":
+                    # Verify the pull request is still open.  Raises
+                    # PrClosedError when it is closed or merged so the run
+                    # ends cleanly without further work or labelling.
+                    # An API error fails OPEN (warning, step passes), like the
+                    # github_trigger guard: a GitHub blip must not stop work.
+                    try:
+                        pr = await client.get_pull(repo, number)
+                    except Exception as exc:  # noqa: BLE001 - fail open
+                        logger.warning(
+                            "[%s] step '%s': could not verify PR state for %s#%s (%s); continuing",
+                            graph_id, step_id, repo, number, exc,
+                        )
+                        pr = None
+                    if pr is None:
+                        result = {"state": "unknown", "merged": False, "checked": False}
+                    else:
+                        pr_state = str(pr.get("state") or "open").lower()
+                        merged = bool(pr.get("merged"))
+                        if pr_state == "closed" or merged:
+                            label = "merged" if merged else "closed"
+                            raise PrClosedError(
+                                f"PR #{number} in {repo} is {label} — nothing to do"
+                            )
+                        result = {"state": pr_state, "merged": merged}
+                elif operation == "get_issue":
                     result = await client.get_issue(repo, number)
                 elif operation == "comment":
                     text = self._render(str(step.get("text") or ""), state).strip()
                     if not text:
                         raise GitHubApiError("comment needs a non-empty text")
                     result = await client.comment(repo, number, text)
-                else:  # add_labels
+                elif operation == "merge":
+                    result = await self._github_merge(step, state, client, repo, number)
+                else:  # add_labels / remove_labels
                     raw = step.get("labels") or []
                     items = raw if isinstance(raw, list) else str(raw).split(",")
                     labels = [x for x in (self._render(str(i), state).strip() for i in items) if x]
                     if not labels:
-                        raise GitHubApiError("add_labels needs at least one label")
-                    result = await client.add_labels(repo, number, labels)
+                        raise GitHubApiError(f"{operation} needs at least one label")
+                    if operation == "add_labels":
+                        result = await client.add_labels(repo, number, labels)
+                    else:
+                        # A label that is not there is fine: the goal is "not there".
+                        result = {"removed": [lbl for lbl in labels if await client.remove_label(repo, number, lbl)]}
+            except PrClosedError:
+                # PrClosedError must always propagate — ignore_errors must NOT
+                # suppress it, because the run is to be cancelled cleanly.
+                raise
             except (GitHubApiError, ValueError) as exc:
                 if step.get("ignore_errors"):
                     return {
@@ -2824,6 +3273,30 @@ class YamlGraphRunner:
             return {output_key: {"ok": True, "operation": operation, "repo": repo, "number": number, "result": result}}
 
         return node
+
+    async def _github_merge(self, step: dict[str, Any], state: dict, client: Any, repo: str, number: int) -> dict:
+        """``operation: merge`` of a ``github`` step (see :meth:`_github_node`)."""
+        from app.application.github_events import merge_when_green
+        from app.infrastructure.github.client import GitHubApiError
+
+        def seconds(field: str, default: float) -> float:
+            raw = self._render(str(step[field]), state).strip() if step.get(field) not in (None, "") else ""
+            try:
+                return float(raw) if raw else default
+            except ValueError:
+                raise GitHubApiError(f"{field} is not a number: {raw[:40]!r}") from None
+
+        method = self._render(str(step.get("merge_method") or ""), state).strip() or None
+        if method not in (None, "merge", "squash", "rebase"):
+            raise GitHubApiError(f"merge_method must be merge, squash or rebase, not {method!r}")
+        policy = await self._github.policy()
+        outcome = await merge_when_green(
+            client, repo, number, policy,
+            wait_seconds=seconds("wait_seconds", 1800), poll_seconds=seconds("poll_seconds", 30), method=method,
+        )
+        if not outcome.get("merged"):
+            raise GitHubApiError(f"not merged: {outcome.get('reason')}")
+        return outcome
 
     def _sentry_node(self, step: dict[str, Any]):
         """One Sentry operation on one issue, with the integration's credentials.

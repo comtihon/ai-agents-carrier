@@ -271,6 +271,8 @@ def register_management_tools(
         use_storage: bool = False, enabled: bool = True, use_meta_llm: bool = True,
         brain_access: str = "none",
         brain_write_prefixes: list[str] | str | None = None,
+        fail_on_quota: bool = True,
+        on_finish_json: str = "",
     ) -> str:
         """Create a new workflow definition and register it immediately.
 
@@ -302,7 +304,7 @@ def register_management_tools(
                 repo, pr_*, issue_number, issue_title, issue_body, comment_body, ...),
                 github (one GitHub App operation on an issue or PR, repo/number
                 default from github_event: operation get_issue | comment (text)
-                | add_labels (labels)),
+                | add_labels (labels) | remove_labels (labels) | merge (wait_seconds; PRs only, waits for green checks)),
                 langgraph-agent, claude-agent (optional `runtime` = where this
                 use runs: {kind: default|local|docker|k8s|runner|pool,
                 runner_id, acp_agent, pool_id}; optional `addons` = addons for
@@ -348,7 +350,7 @@ def register_management_tools(
                 prompt, depends_on, owns, datasources}], automation
                 ask|plan|auto|bypass, limits {max_total_jobs, max_retries,
                 max_rearrangements, max_replans, max_parallel}, repo {url,
-                base_branch, verify}, shared_volume, dispatcher_instructions,
+                base_branch, verify}, shared_volume, github_repositories, dispatcher_instructions,
                 output_key).
                 Example: [{"id": "trigger", "type": "http"}, {"id": "classify", "type": "llm", "system_prompt": "...", "user_template": "...", "output_key": "verdict"}]
                 Also available: storage (this workflow's own key/value state),
@@ -364,6 +366,12 @@ def register_management_tools(
                 default. Turn it off for a workflow that must stay fully
                 deterministic -- a scheduled watchdog whose verdict is computed
                 in `python` steps has no use for it.
+            fail_on_quota: What a run does when an agent's runtime (or the
+                meta-LLM's account) hits its usage limit or runs out of credits.
+                True (default): the run fails at once. False: the run waits in
+                that runtime's queue (status waiting_quota, nothing held in
+                memory) and is resumed first come first served when the quota
+                is back; without a known reset time it is tried every hour.
             brain_access: Shared company memory (gbrain) ceiling for this
                 workflow's agent steps: "none" (default), "read" or "write".
                 Each agent step gets the lower of this and the agent's own
@@ -377,6 +385,13 @@ def register_management_tools(
                 workflow carrying a `cron` or `pubsub` trigger is eligible to fire
                 as soon as it is registered, so one that is not ready yet must be
                 created disabled rather than disabled in a second call.
+            on_finish_json: JSON array of clean-up steps that run once when a
+                run ends (completed, failed, cancelled or rejected), also when the
+                graph halted because a step failed. Types: github, sentry, slack,
+                http_call, pubsub_publish, python, storage. Each may carry `when`
+                (a condition over the final state plus run_status, run_error,
+                failed_step, run_id). Ids must differ from the step ids. Omit for none.
+
 
         Canvas positions are computed from the graph -- a layered left-to-right
         layout where a `parallel` sits centred against its branches and a `join`
@@ -391,6 +406,7 @@ def register_management_tools(
             deps(), workflow_id, name, description, steps_json,
             use_storage=use_storage, enabled=enabled, use_meta_llm=use_meta_llm,
             brain_access=brain_access, brain_write_prefixes=brain_write_prefixes,
+            fail_on_quota=fail_on_quota, on_finish_json=on_finish_json or None,
         )
 
     async def update_workflow(
@@ -404,6 +420,8 @@ def register_management_tools(
         relayout: bool = False,
         brain_access: str | None = None,
         brain_write_prefixes: list[str] | str | None = None,
+        fail_on_quota: bool | None = None,
+        on_finish_json: str = "",
     ) -> str:
         """Update an existing workflow definition (name, description, steps, enabled).
 
@@ -423,6 +441,9 @@ def register_management_tools(
                 Omit to keep current. A `storage` step in a workflow that has it
                 off fails loudly rather than quietly not persisting.
             use_meta_llm: Turn the meta-LLM on or off. Omit to keep current.
+            fail_on_quota: True: a runtime out of quota fails the run. False:
+                the run waits in the runtime's queue until the quota is back.
+                Omit to keep current.
             brain_access: Shared company memory ceiling ("none" | "read" |
                 "write") for the agent steps. Omit to keep current.
             brain_write_prefixes: Extra gbrain slug prefixes this workflow's
@@ -436,6 +457,14 @@ def register_management_tools(
                 improvement -- new steps are placed automatically either way.
                 Pass True when the rewiring was large enough that the old
                 arrangement no longer describes the graph.
+            on_finish_json: JSON array of clean-up steps that run once when a
+                run ends (completed, failed, cancelled or rejected), also when the
+                graph halted because a step failed. Types: github, sentry, slack,
+                http_call, pubsub_publish, python, storage. Each may carry `when`
+                (a condition over the final state plus run_status, run_error,
+                failed_step, run_id). Ids must differ from the step ids. Replaces the stored
+                ones; omit to keep them, "[]" removes them.
+
         """
         # NOTE: JSON-carrying params are annotated `str`, never `str | None`.
         # FastMCP pre-parses a string argument whenever the annotation is not
@@ -447,7 +476,8 @@ def register_management_tools(
         return await core.update_workflow(
             deps(), workflow_id, name, description, steps_json or None, enabled,
             use_storage, use_meta_llm, relayout=relayout, brain_access=brain_access,
-            brain_write_prefixes=brain_write_prefixes,
+            brain_write_prefixes=brain_write_prefixes, fail_on_quota=fail_on_quota,
+            on_finish_json=on_finish_json or None,
         )
 
     async def delete_workflow(workflow_id: str) -> str:
@@ -525,8 +555,10 @@ def register_management_tools(
         addons_json: the agent's full addon list (replaces it; "[]" clears),
         read the current one with get_agent first. Types: s3 {bucket, path --
         "{workflow_id}" is the run id; the run's workspace archive lives at
-        <path>/workspace.tar.gz}, mcp {servers: {name: bool}}, tools {tools:
-        {name: bool}}, datasource {source_id, allowed_operations}.
+        <path>/workspace.tar.gz}, mcp {servers: {name: bool | access level
+        {preset, tools: [globs], permissions: {github_permission: read|write},
+        git_read}}}, tools {tools: {name: bool}}, datasource {source_id,
+        allowed_operations}.
         brain_access: shared company memory clearance ("none" | "read" |
         "write"); omit to keep current.
         max_concurrency: most runs of this agent's runtime executing at once,

@@ -96,6 +96,7 @@ class FakeClient:
         self.merged: list[tuple] = []
         self.comments: list[tuple] = []
         self.labelled: list[tuple] = []
+        self.unlabelled: list[tuple] = []
 
     async def get_pull(self, repo, number):
         try:
@@ -109,8 +110,10 @@ class FakeClient:
     async def list_check_runs(self, repo, sha):
         return list(self.check_runs.get(sha, []))
 
-    async def combined_status(self, repo, sha):
-        return dict(self.statuses.get(sha, NO_STATUS))
+    async def combined_status(self, repo, sha, *, page=1):
+        full = dict(self.statuses.get(sha, NO_STATUS))
+        full["statuses"] = list(full.get("statuses") or [])[(page - 1) * 100: page * 100]
+        return full
 
     async def merge_pull(self, repo, number, *, sha, method="squash"):
         self.merged.append((repo, number, sha, method))
@@ -127,6 +130,14 @@ class FakeClient:
     async def add_labels(self, repo, number, labels):
         self.labelled.append((repo, number, list(labels)))
         return [{"name": n} for n in labels]
+
+    async def remove_label(self, repo, number, label):
+        self.unlabelled.append((repo, number, label))
+        return True
+
+    async def list_pulls(self, repo, *, state="open", base=None):
+        return [dict(p) for (r, _), p in sorted(self.prs.items()) if r == repo and p.get("state", "open") == state
+                and (base is None or (p.get("base") or {}).get("ref") == base)]
 
     async def branch_sha(self, repo, branch):
         return "base-sha"

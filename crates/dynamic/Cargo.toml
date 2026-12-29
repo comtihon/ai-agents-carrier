@@ -1,0 +1,37 @@
+[package]
+name = "carrier-dynamic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "The dynamic step: a model plans a graph of agent jobs and supervises it"
+
+[dependencies]
+async-trait.workspace = true
+carrier-agents.workspace = true
+carrier-core.workspace = true
+carrier-expr.workspace = true
+carrier-graph.workspace = true
+carrier-net.workspace = true
+chrono.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+carrier-steps.workspace = true
+carrier-store.workspace = true
+carrier-workflow.workspace = true
+futures.workspace = true
+mongodb.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -8,6 +8,11 @@ next to the data source they share,
 Every file starts with a comment block: what it does, what to configure, and
 which systems it touches.
 
+The workflows for pull requests (review, repair, Dependabot) are not examples:
+carrier ships them with its GitHub integration and
+[sets them up for you](github-setup.md#set-up-default-workflows). Their files are in
+[`crates/integrations/packs/github/`](https://github.com/comtihon/ai-agents-carrier/tree/main/crates/integrations/packs/github).
+
 | Example | Trigger | Nodes it shows |
 |---|---|---|
 | [Sentry issue to fix PR](#sentry-issue-to-fix-pr) | `sentry_trigger` | `sentry`, `python`, `llm`, agent, `human_approval` with Slack |

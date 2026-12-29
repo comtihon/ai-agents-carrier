@@ -71,20 +71,21 @@ webhook, publish a Pub/Sub message or run on a schedule can start an agent.
 - **Any LLM**: Anthropic, OpenAI, Google, or any OpenAI-compatible endpoint
   such as Ollama.
 - **Production-ready deployment**: Helm chart, zero-secret setup on GKE with
-  Workload Identity and Cloud KMS, step outputs in Google Cloud Storage, LangSmith
-  tracing.
+  Workload Identity and Cloud KMS, step outputs in Google Cloud Storage.
 
 ## Get started
 
 ```bash
-docker-compose up -d             # MongoDB
-pip install -e ".[dev]"
+docker compose up -d mongodb     # MongoDB
 cat > .env <<'ENV'
 LLM_PROVIDER=anthropic
 ANTHROPIC_API_KEY=<your key>
 ENV
-uvicorn app.main:app --reload    # http://localhost:8000
+cargo run -p carrier-server -- serve    # http://localhost:8000
 ```
+
+Coming from the Python version? See
+[Moving to the Rust version](docs/migration-to-rust.md).
 
 Then point [carrier-bridge](https://github.com/comtihon/carrier-bridge) at it.
 Configuration, workflow reference, deployment and the API are in the

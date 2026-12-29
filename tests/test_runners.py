@@ -20,6 +20,7 @@ from langchain_core.messages import AIMessage
 import app.steps.acp_executor as acp_executor
 import app.steps.acp_runner_workspace as acp_runner_workspace
 from app.api.app import create_app
+from app.application.runner_workspaces import recorded_workspaces, remove_run_workspaces
 from app.application.runners import get_runner_hub, sha256
 from app.core.config import Settings
 from app.core.container import ApplicationContainer
@@ -32,7 +33,7 @@ from app.infrastructure.persistence.agent_backend import AgentDefinitionBackend
 from app.infrastructure.persistence.mongo import MongoGraphRunRepository
 from app.infrastructure.persistence.runner_backend import InMemoryRunnerBackend
 from app.infrastructure.tools.mcp_client import McpToolsProvider
-from app.steps.acp_executor import CONTINUE_PROMPT, run_acp_agent
+from app.steps.acp_executor import CONTINUE_PROMPT, quota_checkpoint_key, run_acp_agent, usable_checkpoint
 
 
 class MemoryAgents(AgentDefinitionBackend):
@@ -257,8 +258,15 @@ class FakeRunner:
         self.control = None
         self.task: asyncio.Task | None = None
         self.forget_after_limit = False
+        self.responses: dict[str, asyncio.Future] = {}  # our own requests to carrier (_carrier/ask)
         self.refuse_config_on_load = False
+        self.load_session = True  # the agent's loadSession capability
+        self.refuse_load = False  # session/load answers an error
         self.upload_result: dict = {"event": "uploaded", "bytes": 10}
+        # Answer to _proxy/remove_workspace; None: an older proxy without the method.
+        self.remove_result: dict | None = {"removed": True}
+        self.removed: list[str] = []
+        self.closed: list[str] = []  # connections carrier closed (_proxy/close)
 
     async def start(self) -> None:
         self.control = await websockets.connect(self.s.ws, additional_headers={"Authorization": f"Bearer {self.token}"})
@@ -290,7 +298,20 @@ class FakeRunner:
                 await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"connection_id": cid}}))
                 asyncio.create_task(self._data(cid, int(p.get("last_seq") or 0)))
             elif msg.get("method") == "_proxy/close":
+                # acp-web-proxy shuts the connection down and kills its agent.
+                cid = msg["params"]["connection_id"]
+                self.closed.append(cid)
+                conn = self.conns.pop(cid, None)
+                if conn is not None and conn.get("ws") is not None:
+                    await conn["ws"].close()
                 await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}))
+            elif msg.get("method") == "_proxy/remove_workspace":
+                if self.remove_result is None:
+                    await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                        "code": -32601, "message": "unknown method _proxy/remove_workspace"}}))
+                    continue
+                self.removed.append(msg["params"]["dir"])
+                await self.control.send(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": self.remove_result}))
 
     async def _data(self, cid: str, last_seq: int) -> None:
         conn = self.conns[cid]
@@ -318,6 +339,9 @@ class FakeRunner:
     async def _on_frame(self, cid: str, msg: dict) -> None:
         m, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
         if m is None:
+            fut = self.responses.get(str(rid))
+            if fut is not None and not fut.done():
+                fut.set_result(msg.get("result"))
             return
         self.calls.append((m, p))
         reply = lambda result: self.emit(cid, {"jsonrpc": "2.0", "id": rid, "result": result})  # noqa: E731
@@ -327,10 +351,13 @@ class FakeRunner:
             await reply({"connection_id": cid, "agent": p.get("agent"),
                          **({"workspace": {"dir": ws["dir"], "restore": "restored"}} if ws else {})})
         elif m == "initialize":
-            await reply({"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True}}})
+            await reply({"protocolVersion": 1, "agentCapabilities": {"loadSession": self.load_session, "mcpCapabilities": {"http": True}}})
         elif m == "session/new":
             await reply({"sessionId": "s1"})
         elif m == "session/load":
+            if self.refuse_load:
+                await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "Resource not found"}})
+                return
             await self.emit(cid, _chunk("HISTORY "))
             await reply({})
         elif m == "session/set_config_option":
@@ -341,7 +368,25 @@ class FakeRunner:
         elif m == "session/prompt":
             self.prompts.append(p)
             step = self.script.pop(0) if self.script else "ok"
+            if step == "hang":
+                return  # the agent works on, and on
+            if step == "ask":
+                # Ask carrier a question mid-turn, then finish once it answers
+                # (in a task: this frame loop must keep reading the answer).
+                async def ask_then_finish() -> None:
+                    fut = asyncio.get_running_loop().create_future()
+                    self.responses["ask-1"] = fut
+                    await self.emit(cid, {"jsonrpc": "2.0", "id": "ask-1", "method": "_carrier/ask",
+                                          "params": {"question": "which branch?"}})
+                    self.answer = await fut
+                    await self.emit(cid, _chunk('{"summary": "done"}'))
+                    await reply({"stopReason": "end_turn"})
+
+                asyncio.get_running_loop().create_task(ask_then_finish())
+                return
             if step == "limit":
+                await self.emit(cid, {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "plan", "entries": [{"content": "port the shaders", "status": "in_progress"}]}}})
                 await self.emit(cid, _chunk("half done. "))
                 await self.emit(cid, {"jsonrpc": "2.0", "id": rid, "error": self.LIMIT_ERROR})
                 if self.forget_after_limit:
@@ -359,7 +404,7 @@ class FakeRunner:
 
 class Runs:
     def __init__(self) -> None:
-        self.run = SimpleNamespace(id="run-1", state={}, touch=lambda: None)
+        self.run = SimpleNamespace(id="run-1", state={}, touch=lambda: None, runner_workspaces=[])
         self.history: list[dict] = []
 
     async def get(self, run_id):
@@ -367,6 +412,13 @@ class Runs:
 
     async def update(self, run):
         self.history.append(dict(run.state))
+
+    async def add_runner_workspace(self, run_id, rec):
+        self.run.runner_workspaces.append(rec)
+
+    async def remove_runner_workspaces(self, run_id, pairs):
+        keep = {(w.runner_id, w.dir) for w in self.run.runner_workspaces} - set(pairs)
+        self.run.runner_workspaces = [w for w in self.run.runner_workspaces if (w.runner_id, w.dir) in keep]
 
 
 class Tasks:
@@ -389,16 +441,18 @@ SETTINGS = SimpleNamespace(acp_runner_wait_s=5, acp_quota_max_wait_s=86400, acp_
 async def _step(
     runs: Runs | None = None, tasks: Tasks | None = None, acp_agent: str | None = "codex",
     agent_config: dict | None = None, settings: Any = SETTINGS, agent_input: dict | None = None,
+    run_id: str = "run-1", resume_checkpoint: dict | None = None,
 ) -> dict:
     return await run_acp_agent(
+        resume_checkpoint=resume_checkpoint,
         step={"id": "code"},
         agent_def=AgentDefinition(id="laptop-codex", default_runtime="runner", runner_id="rnr-1", protocol="acp", acp_agent=acp_agent,
                                   agent_input=agent_input or {}),
         input_data={"task": "fix it"},
         agent_config=agent_config or {"env_vars": {"SECRET": "x"}, "system_prompt": "be good"},
         runtime=None,
-        run_id="run-1",
-        task_key="run-1_code_0",
+        run_id=run_id,
+        task_key=f"{run_id}_code_0",
         callback_base_url="http://carrier",
         settings=settings,  # type: ignore[arg-type]
         run_repository=runs or Runs(),
@@ -423,6 +477,104 @@ async def test_runner_step_runs_on_the_machine(server):
         new = dict(fake.calls)["session/new"]
         assert new["cwd"] == "/home/val/carrier-workspaces/run-1"
         assert "env_vars" not in new["_meta"]["carrier"]
+    finally:
+        await fake.stop()
+
+
+async def test_a_finished_run_removes_its_directory_on_the_machine(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs)
+        # New path: workspace recorded via add_runner_workspace in runner_workspaces field.
+        assert recorded_workspaces(runs.run) == [("rnr-1", "/home/val/carrier-workspaces/run-1")]
+        # Legacy state path is no longer used when add_runner_workspace is present.
+        assert recorded_workspaces(runs.run.state) == []
+        assert await remove_run_workspaces("run-1", runs) == 1
+        assert fake.removed == ["/home/val/carrier-workspaces/run-1"]
+    finally:
+        await fake.stop()
+
+
+async def test_a_machine_that_keeps_the_directory_or_runs_an_older_proxy_does_not_fail_the_cleanup(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs)
+        fake.remove_result = {"removed": False, "reason": "disabled"}
+        assert await remove_run_workspaces("run-1", runs) == 0
+        fake.remove_result = None
+        assert await remove_run_workspaces("run-1", runs) == 0
+    finally:
+        await fake.stop()
+    # Offline machine: kept for its own clean-up, no error either.
+    assert await remove_run_workspaces("run-1", runs) == 0
+
+
+async def test_a_configured_acp_cwd_is_never_removed(server):
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    try:
+        runs = Runs()
+        await _step(runs=runs, agent_input={"acp_cwd": "/home/val/src/my-repo"})
+        assert dict(fake.calls)["session/new"]["cwd"] == "/home/val/src/my-repo"
+        assert recorded_workspaces(runs.run.state) == []
+        assert await remove_run_workspaces("run-1", runs) == 0
+        assert fake.removed == []
+    finally:
+        await fake.stop()
+
+
+async def test_run_cleanup_removes_the_runner_workspaces(monkeypatch):
+    import asyncio
+    import app.application.runner_workspaces as runner_workspaces
+    from app.services.agent_cleanup import cleanup_run_agents
+
+    remove = AsyncMock(return_value=1)
+    monkeypatch.setattr(runner_workspaces, "remove_run_workspaces", remove)
+    monkeypatch.setattr("app.runtime.k8s.K8sRuntime.terminate_by_run_id", AsyncMock())
+    monkeypatch.setattr("app.runtime.docker.DockerRuntime.terminate_by_run_id", AsyncMock())
+    repo = Runs()
+    await cleanup_run_agents("run-1", Settings(), run_repository=repo)
+    # Workspace removal is fire-and-forget: drain the background task before asserting.
+    await asyncio.gather(*list(runner_workspaces._background_tasks))
+    # spawn_remove_run_workspaces passes workspace_snapshot and hub as keyword args.
+    remove.assert_awaited_once_with("run-1", repo, workspace_snapshot=None, hub=None)
+
+
+async def test_cleaning_up_a_run_stops_its_agent_on_the_machine(server, monkeypatch):
+    """A run cleaned up from outside its step (taken over, terminated, a job
+    attempt closed) must stop the agent on the runner, not only revoke its
+    credentials: left alone it worked on blind and its result arrived later."""
+    from app.infrastructure.acp.client import AcpConnectionLost
+    from app.services.agent_cleanup import cleanup_run_agents
+
+    monkeypatch.setattr("app.runtime.k8s.K8sRuntime.terminate_by_run_id", AsyncMock())
+    monkeypatch.setattr("app.runtime.docker.DockerRuntime.terminate_by_run_id", AsyncMock())
+    _, token = await _runner(server)
+    fake = FakeRunner(server, token, ["hang"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step())
+
+        async def prompted() -> bool:
+            return bool(fake.prompts)
+
+        await _until(prompted)
+        (cid,) = fake.conns
+        await cleanup_run_agents("run-1", Settings())
+        assert fake.closed == [cid]
+        # The step learns its agent is gone instead of waiting for its result.
+        with pytest.raises(AcpConnectionLost):
+            await asyncio.wait_for(step, 10)
+        # Nothing of the run is left to stop.
+        await cleanup_run_agents("run-1", Settings())
+        assert fake.closed == [cid]
     finally:
         await fake.stop()
 
@@ -578,7 +730,38 @@ async def test_revoking_closes_the_control_socket(server):
     assert exc.value.response.status_code == 403
 
 
-async def test_usage_limit_parks_and_continues_in_the_same_session(server, monkeypatch):
+OVERLOADED = {"code": -32603, "message": "Internal error", "data": {
+    "message": "The server is overloaded, try again later.", "codex_error_info": "server_overloaded"}}
+
+
+async def test_usage_limit_ends_the_step_and_marks_the_runner(server):
+    """Out of quota: the step ends with a classified limit; the workflow's quota queue decides the rest."""
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    try:
+        tasks = Tasks()
+        with pytest.raises(UsageLimitError) as exc:
+            await _step(tasks=tasks)
+        assert exc.value.limit.kind == "usage_limit" and exc.value.limit.resets_at is not None
+        assert exc.value.limit.resume_at > exc.value.limit.resets_at
+        assert (await server.runners.get_runner("rnr-1")).limits["codex"].kind == "usage_limit"
+        # Not re-attachable, and the runtime slot is free.
+        assert tasks.tasks["run-1_code_0"]["status"] == "limited" and tasks.tasks["run-1_code_0"]["acp"] is None
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_a_transient_overload_waits_and_continues_in_the_same_session(server, monkeypatch):
     _, token = await _runner(server)
     waits: list[float] = []
 
@@ -587,23 +770,20 @@ async def test_usage_limit_parks_and_continues_in_the_same_session(server, monke
 
     monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     await fake.start()
     try:
-        runs = Runs()
-        out = await _step(runs)
+        out = await _step(Runs())
         assert out["result"] == '{"summary": "done"}'
-        assert len(waits) == 1 and waits[0] > 0
+        assert waits == [60]
         assert [p["prompt"][0]["text"] for p in fake.prompts][1] == CONTINUE_PROMPT
         assert [m for m, _ in fake.calls].count("session/new") == 1
-        parked = [h["_quota_wait_code"] for h in runs.history if "_quota_wait_code" in h]
-        assert parked and parked[0]["kind"] == "usage_limit" and parked[0]["resume_at"]
-        assert "_quota_wait_code" not in runs.run.state
         assert (await server.runners.get_runner("rnr-1")).limits == {}
     finally:
         await fake.stop()
 
 
-async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
+async def test_a_step_waiting_out_an_overload_gives_up_its_runtime_slot(server, monkeypatch):
     from app.application.concurrency import set_concurrency_backend
     from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
 
@@ -619,11 +799,12 @@ async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
 
     monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     await fake.start()
     try:
         out = await _step()
         assert out["result"] == '{"summary": "done"}'
-        # Parked: the slot of runner:rnr-1:codex was free for others.
+        # Waiting: the slot of runner:rnr-1:codex was free for others.
         assert holders_while_parked == [0]
         assert leases.docs["runner:rnr-1:codex"]["holders"] == []
     finally:
@@ -631,7 +812,7 @@ async def test_parked_step_gives_up_its_runtime_slot(server, monkeypatch):
         await fake.stop()
 
 
-async def test_usage_limit_reloads_the_session_when_the_connection_is_gone(server, monkeypatch):
+async def test_an_overload_wait_reloads_the_session_when_the_connection_is_gone(server, monkeypatch):
     _, token = await _runner(server)
 
     async def slow_sleep(seconds: float) -> None:
@@ -639,6 +820,7 @@ async def test_usage_limit_reloads_the_session_when_the_connection_is_gone(serve
 
     monkeypatch.setattr(acp_executor, "_sleep", slow_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     fake.forget_after_limit = True
     await fake.start()
     try:
@@ -664,6 +846,7 @@ async def test_config_options_are_reapplied_on_reload_and_a_refusal_does_not_end
 
     monkeypatch.setattr(acp_executor, "_sleep", slow_sleep)
     fake = FakeRunner(server, token, ["limit", "ok"])
+    fake.LIMIT_ERROR = OVERLOADED
     fake.forget_after_limit = True
     fake.refuse_config_on_load = True
     await fake.start()
@@ -711,41 +894,23 @@ async def test_start_hook_fires_once_after_the_slot_is_acquired(server):
         await fake.stop()
 
 
-async def test_parked_step_resumes_after_a_carrier_restart(server, monkeypatch):
+async def test_a_step_stopped_by_a_limit_starts_a_new_session_when_resumed(server, monkeypatch):
+    """A task left by a usage limit is not re-attached: the resumed step starts over, told why."""
     _, token = await _runner(server)
-
-    async def fake_sleep(seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr(acp_executor, "_sleep", fake_sleep)
     fake = FakeRunner(server, token, ["ok"])
     await fake.start()
     try:
-        # The connection the step had before the restart, with one frame read.
-        fake.conns["c-old"] = {"frames": [json.dumps(_chunk("before "))]}
         tasks = Tasks()
         tasks.tasks["run-1_code_0"] = {"_id": "run-1_code_0", "status": "waiting_for_quota", "acp": {
             "agent_url": None, "token": None, "runner_id": "rnr-1", "connection_id": "c-old", "session_id": "s1",
             "prompt_id": 5, "next_id": 6, "received": 1,
             "quota": {"kind": "usage_limit", "message": "limit", "resets_at": None, "resume_at": None},
-            "quota_started": datetime.now(timezone.utc).timestamp(),
         }}
-        from app.steps.agent_start import agent_on_start
-
-        fired: list[bool] = []
-
-        async def hook() -> None:
-            fired.append(True)
-
-        reset = agent_on_start.set(hook)
-        try:
-            out = await _step(tasks=tasks)
-        finally:
-            agent_on_start.reset(reset)
-        assert fired == []  # resuming a step that already started is not a start
+        out = await _step(tasks=tasks)
         assert out["result"] == '{"summary": "done"}'
-        assert [m for m, _ in fake.calls] == ["session/prompt", "_proxy/shutdown"]
-        assert fake.prompts[0]["prompt"][0]["text"] == CONTINUE_PROMPT
+        methods = [m for m, _ in fake.calls]
+        assert "session/new" in methods and "session/load" not in methods
+        assert fake.prompts[0]["prompt"][0]["text"] != CONTINUE_PROMPT
         assert tasks.tasks["run-1_code_0"]["status"] == "finished"
     finally:
         await fake.stop()
@@ -759,8 +924,11 @@ async def test_quota_exhausted_fails_and_marks_the_agent(server):
         "codex_error_info": "usage_limit_exceeded"}}
     await fake.start()
     try:
-        with pytest.raises(RuntimeError, match="no quota left"):
+        from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+        with pytest.raises(UsageLimitError) as exc:
             await _step()
+        assert exc.value.limit.kind == "credits_exhausted" and "spend cap" in exc.value.limit.message
         limits = (await server.runners.get_runner("rnr-1")).limits
         assert limits["codex"].kind == "quota_exhausted"
     finally:
@@ -1008,3 +1176,341 @@ async def test_only_the_owner_turns_auto_update_off(server):
     await server.runners.update_runner("rnr-1", {"visibility": "public"})
     async with server.client("bob") as bob:
         assert (await bob.patch("/rnr-1", json={"proxy_auto_update": False})).status_code == 403
+
+
+async def test_an_agent_waiting_for_a_human_frees_its_runtime(server):
+    """Waiting for an answer: the concurrency slot is free for others and the quota counts as answered."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.orchestration import usage_limits as ul
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    answered: list[bool] = []
+
+    async def on_answered() -> None:
+        answered.append(True)
+
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    token_ctx = ul.runtime_answered.set(on_answered)
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert runs.run.state["_pending_question"]["question"] == "which branch?"
+        assert answered == [True]
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # free while it waits
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # released at the end again
+    finally:
+        ul.runtime_answered.reset(token_ctx)
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_an_answer_after_the_step_ended_does_not_take_the_slot_back(server):
+    """The question handler outlives the step: a late answer must leave the slot free."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)  # an earlier test's event belongs to its event loop
+    cb._answers.pop("run-1", None)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        for _ in range(200):
+            if "_pending_question" in runs.run.state:
+                break
+            await asyncio.sleep(0.02)
+        assert "_pending_question" in runs.run.state
+        step.cancel()  # the run is cancelled while the question waits
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        cb._answers["run-1"] = "main"  # the human answers anyway
+        cb._get_or_create_event("run-1").set()
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []  # nobody holds it forever
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def _wait_question(runs) -> None:
+    for _ in range(200):
+        if "_pending_question" in runs.run.state:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the agent never asked")
+
+
+async def test_asking_that_fails_still_takes_the_slot_back(server, monkeypatch):
+    """The turn goes on after a failed question, so it must hold its slot again."""
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.steps import acp_executor
+
+    async def broken_ask(*args, **kwargs):
+        raise RuntimeError("the run store is down")
+
+    monkeypatch.setattr(acp_executor, "_ask_human", broken_ask)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    taken: list[int] = []
+    real = leases.try_acquire
+
+    async def counting(key, entry, *args, **kwargs):
+        res = await real(key, entry, *args, **kwargs)
+        if res.acquired:
+            taken.append(len(leases.docs[key]["holders"]))
+        return res
+
+    leases.try_acquire = counting  # type: ignore[method-assign]
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        out = await asyncio.wait_for(_step(), 10)
+        assert out["result"] == '{"summary": "done"}'
+        assert len(taken) == 2  # at the start, and again after the failed question
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_a_handler_queued_for_the_slot_leaves_the_queue_when_the_step_ends(server):
+    """Answered while the runtime is busy, then the run is cancelled: no waiter is left behind."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    key = "runner:rnr-1:codex"
+    try:
+        fast = SimpleNamespace(**vars(SETTINGS), agent_concurrency_poll_s=0.05)
+        step = asyncio.create_task(_step(runs, settings=fast))
+        await _wait_question(runs)
+        # Someone else takes the free slot while the question waits.
+        other = {"id": "other-run", "run_id": "other-run"}
+        assert (await leases.try_acquire(key, other, 1, datetime.now(timezone.utc), 60)).acquired
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        for _ in range(100):
+            if leases.docs[key]["queue"]:
+                break
+            await asyncio.sleep(0.02)
+        assert len(leases.docs[key]["queue"]) == 1  # the handler waits for the slot
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await step
+        await asyncio.sleep(0.5)  # many polls: a waiter left behind would be back in the queue
+        assert leases.docs[key]["queue"] == []
+        assert [h["id"] for h in leases.docs[key]["holders"]] == ["other-run"]
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def test_taking_the_slot_back_retries_while_the_lease_store_fails(server, monkeypatch):
+    """The answer came but the lease store is down for a moment: retry, never go on unleased."""
+    from app.api.routes import agent_callbacks as cb
+    from app.application.concurrency import set_concurrency_backend
+    from app.infrastructure.persistence.concurrency_backend import InMemoryConcurrencyBackend
+    from app.services import agent_inbox
+
+    agent_inbox.answer_events.pop("run-1", None)
+    cb._answers.pop("run-1", None)
+    real_wait = asyncio.wait
+
+    async def quick_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        return await real_wait(fs, timeout=min(timeout, 0.05) if timeout else timeout, return_when=return_when)
+
+    monkeypatch.setattr("app.steps.acp_executor.asyncio.wait", quick_wait)  # no 5 s pause in the test
+    _, token = await _runner(server)
+    await server.runners.update_runner("rnr-1", {"agent_concurrency": {"codex": 1}})
+    leases = InMemoryConcurrencyBackend()
+    set_concurrency_backend(leases)
+    calls = {"n": 0, "failed": 0}
+    real = leases.try_acquire
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2 and not calls["failed"]:  # the first take-back attempt
+            calls["failed"] += 1
+            raise ConnectionError("mongo is down")
+        return await real(*args, **kwargs)
+
+    leases.try_acquire = flaky  # type: ignore[method-assign]
+    runs = Runs()
+    runs.run.kind, runs.run.parent_run_id = "workflow", None
+    fake = FakeRunner(server, token, ["ask"])
+    await fake.start()
+    try:
+        step = asyncio.create_task(_step(runs))
+        await _wait_question(runs)
+        cb._answers["run-1"] = "main"
+        cb._get_or_create_event("run-1").set()
+        out = await asyncio.wait_for(step, 10)
+        assert out["result"] == '{"summary": "done"}' and fake.answer == {"answer": "main"}
+        assert calls["failed"] == 1 and calls["n"] >= 3  # failed once, then took it
+        assert leases.docs["runner:rnr-1:codex"]["holders"] == []
+    finally:
+        set_concurrency_backend(None)
+        await fake.stop()
+
+
+async def _limited_attempt(server, token) -> tuple[Runs, dict]:
+    """A first attempt that stops on the usage limit; its run and checkpoint."""
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    runs = Runs()
+    try:
+        with pytest.raises(UsageLimitError):
+            await _step(runs=runs)
+    finally:
+        await fake.stop()
+    return runs, runs.run.state[quota_checkpoint_key("code")]
+
+
+async def test_a_usage_limit_leaves_a_checkpoint_of_the_session_directory_and_plan(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    assert cp["session_id"] == "s1" and cp["runner_id"] == "rnr-1" and cp["acp_agent"] == "codex"
+    assert cp["cwd"] == "/home/val/carrier-workspaces/run-1"
+    assert cp["workspace_run_id"] == "run-1" and cp["task_key"] == "run-1_code_0"
+    assert "port the shaders" in cp["plan"]
+    assert any("half done" in line for line in cp["recent"])
+
+
+async def test_the_next_attempt_reloads_the_session_in_the_same_directory(server):
+    """A new attempt (a new run) goes on in the stopped session, with fresh grants, where its files are."""
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    await fake.start()
+    runs = Runs()
+    runs.run.id = "run-2"
+    runs.run.state[quota_checkpoint_key("code")] = {"stale": True}
+    try:
+        out = await _step(runs=runs, run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert "session/load" in methods and "session/new" not in methods
+        load = dict(fake.calls)["session/load"]
+        assert load["sessionId"] == "s1"
+        assert load["cwd"] == "/home/val/carrier-workspaces/run-1"
+        assert "carrier" in load["_meta"]
+        assert [p["prompt"][0]["text"] for p in fake.prompts] == [CONTINUE_PROMPT]
+        assert "HISTORY" not in out["result"]
+        # Done: the checkpoint is gone, so a later visit starts normally.
+        assert quota_checkpoint_key("code") not in runs.run.state
+        # The reused directory stays recorded under the first attempt's run only:
+        # cleaning up this one (e.g. after a restart) must not delete it.
+        assert runs.run.runner_workspaces == []
+    finally:
+        await fake.stop()
+
+
+async def test_an_agent_that_cannot_reload_starts_a_new_session_told_what_happened(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    fake.load_session = False
+    await fake.start()
+    try:
+        out = await _step(run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert "session/load" not in methods
+        new = dict(fake.calls)["session/new"]
+        assert new["cwd"] == "/home/val/carrier-workspaces/run-1"
+        first = fake.prompts[0]["prompt"][0]["text"]
+        assert "fix it" in first and "Resumed after a usage limit" in first
+        assert "port the shaders" in first and "half done" in first
+    finally:
+        await fake.stop()
+
+
+async def test_a_refused_reload_falls_back_to_a_new_session(server):
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["ok"])
+    fake.refuse_load = True
+    await fake.start()
+    try:
+        out = await _step(run_id="run-2", resume_checkpoint=cp)
+        assert out["result"] == '{"summary": "done"}'
+        methods = [m for m, _ in fake.calls]
+        assert methods.index("session/load") < methods.index("session/new")
+        assert "Resumed after a usage limit" in fake.prompts[0]["prompt"][0]["text"]
+    finally:
+        await fake.stop()
+
+
+async def test_a_checkpoint_of_another_machine_keeps_only_the_plan_and_the_archive():
+    cp = {"agent_id": "a", "runner_id": "r", "acp_agent": "codex", "session_id": "s", "cwd": "/w/run-1",
+          "workspace_run_id": "run-1", "plan": "p"}
+    assert usable_checkpoint(cp, "a", "r", "codex") == cp
+    assert usable_checkpoint(cp, "other-agent", "r", "codex") is None
+    moved = usable_checkpoint(cp, "a", "another-machine", "codex")
+    assert moved is not None and "session_id" not in moved and "cwd" not in moved
+    assert moved["workspace_run_id"] == "run-1" and moved["plan"] == "p"
+    assert usable_checkpoint(None, "a", "r", "codex") is None
+
+
+async def test_a_second_limit_keeps_the_first_attempts_directory_session_and_archive(server):
+    from app.infrastructure.orchestration.usage_limits import UsageLimitError
+
+    _, token = await _runner(server)
+    _, cp = await _limited_attempt(server, token)
+    fake = FakeRunner(server, token, ["limit"])
+    await fake.start()
+    runs = Runs()
+    runs.run.id = "run-2"
+    try:
+        with pytest.raises(UsageLimitError):
+            await _step(runs=runs, run_id="run-2", resume_checkpoint=cp)
+        again = runs.run.state[quota_checkpoint_key("code")]
+        assert again["session_id"] == "s1" and again["cwd"] == "/home/val/carrier-workspaces/run-1"
+        assert again["workspace_run_id"] == "run-1" and again["task_key"] == "run-2_code_0"
+    finally:
+        await fake.stop()

@@ -1,0 +1,603 @@
+{
+ "docker": [
+  {
+   "cleanup": [
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/json",
+     "query": {
+      "filters": {
+       "label": [
+        "langgraph_run_id=0123456789abcdef"
+       ]
+      }
+     }
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/stop",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "DELETE",
+     "path": "/containers/c1",
+     "query": {}
+    }
+   ],
+   "env": {},
+   "image": "ghcr.io/acme/agent:v1",
+   "name": "plain",
+   "start": [
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/images/create",
+     "query": {
+      "fromImage": "ghcr.io/acme/agent:v1"
+     }
+    },
+    {
+     "body": {
+      "Env": [
+       "AGENT_PORT=8000",
+       "BACKEND_CALLBACK_URL=http://host.docker.internal:8000",
+       "RUN_ID=0123456789abcdef"
+      ],
+      "ExposedPorts": {
+       "8000/tcp": {}
+      },
+      "HostConfig": {
+       "ExtraHosts": [
+        "host.docker.internal:host-gateway"
+       ],
+       "PortBindings": {
+        "8000/tcp": [
+         {
+          "HostPort": "0"
+         }
+        ]
+       }
+      },
+      "Image": "ghcr.io/acme/agent:v1",
+      "Labels": {
+       "langgraph_run_id": "0123456789abcdef"
+      }
+     },
+     "method": "POST",
+     "path": "/containers/create",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/start",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/c1/json",
+     "query": {}
+    }
+   ]
+  },
+  {
+   "cleanup": [
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/json",
+     "query": {
+      "filters": {
+       "label": [
+        "langgraph_run_id=0123456789abcdef"
+       ]
+      }
+     }
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/stop",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "DELETE",
+     "path": "/containers/c1",
+     "query": {}
+    }
+   ],
+   "env": {
+    "A": "x=1,y",
+    "RUN_ID": "forged"
+   },
+   "image": "ghcr.io/acme/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "name": "environment",
+   "start": [
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/images/create",
+     "query": {
+      "fromImage": "ghcr.io/acme/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    {
+     "body": {
+      "Env": [
+       "A=x=1,y",
+       "RUN_ID=0123456789abcdef",
+       "AGENT_PORT=8000",
+       "BACKEND_CALLBACK_URL=http://host.docker.internal:8000"
+      ],
+      "ExposedPorts": {
+       "8000/tcp": {}
+      },
+      "HostConfig": {
+       "ExtraHosts": [
+        "host.docker.internal:host-gateway"
+       ],
+       "PortBindings": {
+        "8000/tcp": [
+         {
+          "HostPort": "0"
+         }
+        ]
+       }
+      },
+      "Image": "ghcr.io/acme/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "Labels": {
+       "langgraph_run_id": "0123456789abcdef"
+      }
+     },
+     "method": "POST",
+     "path": "/containers/create",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/start",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/c1/json",
+     "query": {}
+    }
+   ]
+  },
+  {
+   "cleanup": [
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/json",
+     "query": {
+      "filters": {
+       "label": [
+        "langgraph_run_id=0123456789abcdef"
+       ]
+      }
+     }
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/stop",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "DELETE",
+     "path": "/containers/c1",
+     "query": {}
+    }
+   ],
+   "env": {},
+   "image": "localhost:5000/agent",
+   "name": "no tag",
+   "start": [
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/images/create",
+     "query": {
+      "fromImage": "localhost:5000/agent",
+      "tag": "latest"
+     }
+    },
+    {
+     "body": {
+      "Env": [
+       "AGENT_PORT=8000",
+       "BACKEND_CALLBACK_URL=http://host.docker.internal:8000",
+       "RUN_ID=0123456789abcdef"
+      ],
+      "ExposedPorts": {
+       "8000/tcp": {}
+      },
+      "HostConfig": {
+       "ExtraHosts": [
+        "host.docker.internal:host-gateway"
+       ],
+       "PortBindings": {
+        "8000/tcp": [
+         {
+          "HostPort": "0"
+         }
+        ]
+       }
+      },
+      "Image": "localhost:5000/agent",
+      "Labels": {
+       "langgraph_run_id": "0123456789abcdef"
+      }
+     },
+     "method": "POST",
+     "path": "/containers/create",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "POST",
+     "path": "/containers/c1/start",
+     "query": {}
+    },
+    {
+     "body": null,
+     "method": "GET",
+     "path": "/containers/c1/json",
+     "query": {}
+    }
+   ]
+  }
+ ],
+ "kubernetes": {
+  "delete_claim": [
+   {
+    "body": null,
+    "method": "DELETE",
+    "path": "/api/v1/namespaces/agents/persistentvolumeclaims/cache",
+    "query": {}
+   }
+  ],
+  "pod_status": [
+   {
+    "body": null,
+    "method": "GET",
+    "path": "/api/v1/namespaces/agents/pods",
+    "query": {
+     "labelSelector": "app.kubernetes.io/instance=rel"
+    }
+   }
+  ],
+  "starts": [
+   {
+    "env": {},
+    "helm": [
+     [
+      "upgrade",
+      "--install",
+      "agent-coder-01234567",
+      "oci://ghcr.io/acme/charts/agent",
+      "--namespace",
+      "agents",
+      "--wait",
+      "--timeout",
+      "300s",
+      "--set",
+      "env.AGENT_PORT=8000",
+      "--set",
+      "env.BACKEND_CALLBACK_URL=http://127.0.0.1:8000",
+      "--set",
+      "env.RUN_ID=0123456789abcdef"
+     ],
+     [
+      "get",
+      "manifest",
+      "agent-coder-01234567",
+      "--namespace",
+      "agents"
+     ]
+    ],
+    "helm_chart": "oci://ghcr.io/acme/charts/agent",
+    "helm_values": {},
+    "identity": false,
+    "kubernetes": [],
+    "name": "plain",
+    "service_account": null,
+    "uninstall": [
+     "uninstall",
+     "rel",
+     "-n",
+     "agents"
+    ],
+    "volume": null
+   },
+   {
+    "env": {
+     "TOKEN": "abc"
+    },
+    "helm": [
+     [
+      "upgrade",
+      "--install",
+      "agent-coder-01234567",
+      "oci://ghcr.io/acme/charts/agent",
+      "--namespace",
+      "agents",
+      "--wait",
+      "--timeout",
+      "300s",
+      "--set",
+      "image.tag=v1.2",
+      "--set",
+      "replicaCount=2",
+      "--set",
+      "debug=True",
+      "--set",
+      "resources.limits.memory=1Gi",
+      "--set",
+      "serviceAccount.create=false",
+      "--set",
+      "serviceAccount.name=runner",
+      "--set",
+      "agentIdentity.enabled=true",
+      "--set-string",
+      "agentIdentity.audience=carrier",
+      "--set",
+      "env.AGENT_PORT=8000",
+      "--set",
+      "env.BACKEND_CALLBACK_URL=http://127.0.0.1:8000",
+      "--set",
+      "env.RUN_ID=0123456789abcdef",
+      "--set-string",
+      "env.TOKEN=abc"
+     ],
+     [
+      "get",
+      "manifest",
+      "agent-coder-01234567",
+      "--namespace",
+      "agents"
+     ]
+    ],
+    "helm_chart": "oci://ghcr.io/acme/charts/agent",
+    "helm_values": {
+     "debug": true,
+     "image.tag": "v1.2",
+     "nested": {
+      "a": 1
+     },
+     "replicaCount": 2,
+     "resources.limits.memory": "1Gi",
+     "serviceAccount.name": "admin"
+    },
+    "identity": true,
+    "kubernetes": [],
+    "name": "values",
+    "service_account": "runner",
+    "uninstall": [
+     "uninstall",
+     "rel",
+     "-n",
+     "agents"
+    ],
+    "volume": null
+   },
+   {
+    "env": {},
+    "helm": [
+     [
+      "upgrade",
+      "--install",
+      "agent-coder-01234567",
+      "oci://ghcr.io/acme/charts/agent",
+      "--namespace",
+      "agents",
+      "--wait",
+      "--timeout",
+      "300s",
+      "--set",
+      "env.AGENT_PORT=8000",
+      "--set",
+      "env.BACKEND_CALLBACK_URL=http://127.0.0.1:8000",
+      "--set",
+      "env.RUN_ID=0123456789abcdef",
+      "--set-json",
+      "volumes=[{\"name\": \"pvc-vol\", \"persistentVolumeClaim\": {\"claimName\": \"cache\"}}]",
+      "--set-json",
+      "volumeMounts=[{\"name\": \"pvc-vol\", \"mountPath\": \"/data\"}]"
+     ],
+     [
+      "get",
+      "manifest",
+      "agent-coder-01234567",
+      "--namespace",
+      "agents"
+     ]
+    ],
+    "helm_chart": "oci://ghcr.io/acme/charts/agent",
+    "helm_values": {},
+    "identity": false,
+    "kubernetes": [
+     {
+      "body": {
+       "metadata": {
+        "name": "cache"
+       },
+       "spec": {
+        "accessModes": [
+         "ReadWriteOnce"
+        ],
+        "resources": {
+         "requests": {
+          "storage": "1Gi"
+         }
+        }
+       }
+      },
+      "method": "POST",
+      "path": "/api/v1/namespaces/agents/persistentvolumeclaims",
+      "query": {}
+     }
+    ],
+    "name": "volume",
+    "service_account": null,
+    "uninstall": [
+     "uninstall",
+     "rel",
+     "-n",
+     "agents"
+    ],
+    "volume": {
+     "pvc_mount_point": "/data",
+     "pvc_name": "cache"
+    }
+   },
+   {
+    "env": {
+     "X": "a,serviceAccount.name=admin"
+    },
+    "helm": [
+     [
+      "upgrade",
+      "--install",
+      "agent-coder-01234567",
+      "oci://ghcr.io/acme/charts/agent",
+      "--namespace",
+      "agents",
+      "--wait",
+      "--timeout",
+      "300s",
+      "--set",
+      "env.AGENT_PORT=8000",
+      "--set",
+      "env.BACKEND_CALLBACK_URL=http://127.0.0.1:8000",
+      "--set",
+      "env.RUN_ID=0123456789abcdef",
+      "--set-string",
+      "env.X=a,serviceAccount.name=admin"
+     ],
+     [
+      "get",
+      "manifest",
+      "agent-coder-01234567",
+      "--namespace",
+      "agents"
+     ]
+    ],
+    "helm_chart": "oci://ghcr.io/acme/charts/agent",
+    "helm_values": {},
+    "identity": false,
+    "kubernetes": [],
+    "name": "comma in a variable",
+    "service_account": null,
+    "uninstall": [
+     "uninstall",
+     "rel",
+     "-n",
+     "agents"
+    ],
+    "volume": null
+   },
+   {
+    "env": {},
+    "helm": [
+     [
+      "upgrade",
+      "--install",
+      "agent-coder-01234567",
+      "oci://ghcr.io/acme/charts/agent",
+      "--namespace",
+      "agents",
+      "--wait",
+      "--timeout",
+      "300s",
+      "--set",
+      "image.tag=v1,serviceAccount.name=admin",
+      "--set",
+      "env.AGENT_PORT=8000",
+      "--set",
+      "env.BACKEND_CALLBACK_URL=http://127.0.0.1:8000",
+      "--set",
+      "env.RUN_ID=0123456789abcdef"
+     ],
+     [
+      "get",
+      "manifest",
+      "agent-coder-01234567",
+      "--namespace",
+      "agents"
+     ]
+    ],
+    "helm_chart": "oci://ghcr.io/acme/charts/agent",
+    "helm_values": {
+     "image.tag": "v1,serviceAccount.name=admin"
+    },
+    "identity": false,
+    "kubernetes": [],
+    "name": "comma in a value",
+    "service_account": null,
+    "uninstall": [
+     "uninstall",
+     "rel",
+     "-n",
+     "agents"
+    ],
+    "volume": null
+   }
+  ],
+  "unlock": [
+   {
+    "body": null,
+    "method": "GET",
+    "path": "/api/v1/namespaces/agents/secrets",
+    "query": {
+     "labelSelector": "name=rel,status=pending-upgrade"
+    }
+   },
+   {
+    "body": null,
+    "method": "DELETE",
+    "path": "/api/v1/namespaces/agents/secrets/lock",
+    "query": {}
+   },
+   {
+    "body": null,
+    "method": "GET",
+    "path": "/api/v1/namespaces/agents/secrets",
+    "query": {
+     "labelSelector": "name=rel,status=pending-install"
+    }
+   },
+   {
+    "body": null,
+    "method": "DELETE",
+    "path": "/api/v1/namespaces/agents/secrets/lock",
+    "query": {}
+   },
+   {
+    "body": null,
+    "method": "GET",
+    "path": "/api/v1/namespaces/agents/secrets",
+    "query": {
+     "labelSelector": "name=rel,status=pending-rollback"
+    }
+   },
+   {
+    "body": null,
+    "method": "DELETE",
+    "path": "/api/v1/namespaces/agents/secrets/lock",
+    "query": {}
+   }
+  ]
+ },
+ "run_id": "0123456789abcdef"
+}
