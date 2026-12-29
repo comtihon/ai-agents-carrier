@@ -19,7 +19,21 @@ const DIFFERENT: &[(&str, &str, &str)] = &[
     ("run waits", "/steps/0/status", WAITS),
     ("runs, one", "/runs/0/steps/0/status", WAITS),
     ("run groups", "/groups/0/latest/steps/0/status", WAITS),
+    ("who am i", "/approvals", NEW),
+    ("agent create", "/system", NEW),
+    ("agent get", "/system", NEW),
+    ("agent update", "/system", NEW),
+    ("agents, one", "/0/system", NEW),
+    ("agents, summary", "/0/system", NEW),
+    ("workflows, one", "/0/system", NEW),
+    ("workflows, one", "/0/starred", NEW),
+    ("run waits", "/can_approve", NEW),
+    ("runs, one", "/runs/0/can_approve", NEW),
+    ("run groups", "/groups/0/latest/can_approve", NEW),
+    ("approvals count", "/runs", NEW),
 ];
+
+pub const NEW: &str = "a field the Python app never had";
 
 const WAITS: &str = "a step that waits says so; clients know the status";
 

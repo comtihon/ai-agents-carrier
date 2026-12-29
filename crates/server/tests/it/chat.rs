@@ -22,7 +22,7 @@ use crate::support::{Api, Reply};
 
 /// Answers in order, and keeps what it was asked.
 #[derive(Clone, Default)]
-struct Script {
+pub struct Script {
     answers: Arc<Mutex<VecDeque<ChatMessage>>>,
     asked: Arc<Mutex<Vec<ChatRequest>>>,
     /// The pieces of the next answer, and whether it breaks off after them.
@@ -51,11 +51,11 @@ impl Drop for OnDrop {
 }
 
 impl Script {
-    fn next(&self, answers: Vec<ChatMessage>) {
+    pub fn next(&self, answers: Vec<ChatMessage>) {
         self.answers.lock().unwrap().extend(answers);
     }
 
-    fn last(&self) -> ChatRequest {
+    pub fn last(&self) -> ChatRequest {
         self.asked.lock().unwrap().last().unwrap().clone()
     }
 
@@ -125,7 +125,7 @@ impl McpTools for Server {
     }
 }
 
-struct Outside(Script);
+pub struct Outside(pub Script);
 
 #[async_trait]
 impl Plugin for Outside {

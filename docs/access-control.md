@@ -197,6 +197,26 @@ authorized with — the effective roles, after any login script — recorded wit
 `last_seen` (at most once a minute per replica, at once when they change).
 They are for display: every request is authorized from its own token.
 
+## Approvals
+
+A super admin can limit which approvals a user answers: `PUT /api/v1/users/{sub}/approvals` with `{"level": …}`.
+
+| Level | Approvals |
+|---|---|
+| `all` (default) | Of every workflow the user sees |
+| `team` | Of workflows of their team and their own, and those that name them |
+| `personal` | Those that name them |
+| `none` | None |
+
+`approvers`, a list of emails or user ids on a workflow or on one step, names people. Somebody with a level
+other than `all` cannot name themselves in a workflow that exists. The levels hold for data source cases and for
+runs that wait at an approval step, in the UI, the API, the management MCP server and Slack, and lists and
+counts show only what the user can answer.
+
+As long as nobody is limited, nothing changes. Once somebody is, a decision has to come from a known
+person: a click in Slack counts only when the Slack app may read the email of who clicked (scope
+`users:read.email`) and a user of Carrier has it, and links that approve without a login are refused.
+
 ## Login script
 
 A deployment can supply a JavaScript function that the backend runs when a user

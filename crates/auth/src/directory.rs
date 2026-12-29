@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::{Document, Subject, TeamRole};
+use carrier_core::model::{ApprovalLevel, Document, Subject, TeamRole};
 use carrier_core::ports::Repository;
 use carrier_core::{json, Error, Object, Result};
 use chrono::{DateTime, Utc};
@@ -36,6 +36,9 @@ pub struct User {
     pub roles: Option<Vec<String>>,
     #[serde(default)]
     pub is_super_admin: Option<bool>,
+    /// Which approvals they may answer; not stored until somebody chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<ApprovalLevel>,
     /// Changes with every write, so that two writers cannot undo each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -190,6 +193,33 @@ impl Directory {
         .await
     }
 
+    pub async fn set_approvals(&self, sub: &str, level: ApprovalLevel) -> Result<User> {
+        self.change(sub, |user| user.approvals = Some(level)).await
+    }
+
+    /// Whether somebody may not answer every approval they see. While nobody
+    /// is limited, it does not matter who answers one.
+    pub async fn limits_approvals(&self) -> Result<bool> {
+        let limited = |user: &User| user.approvals.is_some_and(|level| level != ApprovalLevel::All);
+        Ok(self.users.list().await?.iter().any(limited))
+    }
+
+    /// The one user with this email, as they were last seen.
+    pub async fn by_email(&self, email: &str) -> Result<Option<Subject>> {
+        let is_theirs = |user: &User| user.email.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(email.trim()));
+        let mut found = self.users.list().await?.into_iter().filter(is_theirs);
+        let (Some(user), None) = (found.next(), found.next()) else { return Ok(None) };
+        Ok(Some(Subject {
+            team: user.membership().map(|(team, role)| (team.to_owned(), role)),
+            approvals: user.approvals.unwrap_or_default(),
+            is_super_admin: user.is_super_admin.unwrap_or_default(),
+            roles: user.roles.unwrap_or_default().into_iter().collect(),
+            id: user.sub,
+            name: user.name,
+            email: user.email,
+        }))
+    }
+
     /// Forget a user, membership included; whether they were known.
     pub async fn delete_user(&self, sub: &str) -> Result<bool> {
         self.touched.remove(&sub.to_owned());
@@ -287,10 +317,12 @@ impl Directory {
         match user.await {
             Ok(user) => {
                 subject.team = user.as_ref().and_then(User::membership).map(|(t, r)| (t.to_owned(), r));
+                subject.approvals = user.and_then(|user| user.approvals).unwrap_or_default();
             }
             Err(error) => {
                 tracing::error!(%error, user = %subject.id, "team lookup failed; treating the caller as in no team");
                 subject.team = None;
+                subject.approvals = ApprovalLevel::None;
             }
         }
         subject

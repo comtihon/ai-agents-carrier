@@ -1158,6 +1158,7 @@ UI, in Slack, through the REST API or through the callback URLs.
 | `interrupt_payload` | no | `{plan: "{plan}"}` | Key/value pairs shown to the approver. Values templated. |
 | `notify` | no | — | HTTP notification when the run pauses: `url` (required), `method` (default `POST`), `headers`, `auth` (`bearer` with `token`, or `basic` with `username` / `password`), `payload`. Templated, with `{run_id}`, `{approve_url}` and `{reject_url}` added. |
 | `output_key` | no | `approved` | Where the boolean decision goes. Use distinct keys for several approvals. |
+| `approvers` | no | — | Emails or user ids of people who may answer although their [level](access-control.md#approvals) leaves this approval out. |
 | `routes` | no | — | May have several routes. |
 
 **Writes:** `output_key` (true or false), `reject_reason`, and a record appended

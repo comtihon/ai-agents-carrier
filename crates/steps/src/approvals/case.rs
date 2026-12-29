@@ -166,6 +166,9 @@ pub struct ApprovalCase {
     pub vetoed_by: String,
     /// The run is suspended until `veto_deadline`.
     pub held: bool,
+    /// Users, by id or email, the step and its workflow name as approvers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
     pub slack_channel: String,
     pub slack_ts: String,
     #[serde(default = "Utc::now")]

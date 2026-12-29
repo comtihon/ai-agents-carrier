@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use carrier_auth::directory::User;
+use carrier_core::model::ApprovalLevel;
 use carrier_core::{json, Value};
 use carrier_server::app::Foundation;
 use carrier_server::plugins::integrations::Endpoints;
@@ -60,6 +62,40 @@ async fn a_button_approves_the_run_and_says_so_in_its_thread() {
     let stored = api.app.services.run_store.get(&run).await.unwrap().unwrap();
     let stored = serde_json::to_value(stored).unwrap().to_string();
     assert!(stored.contains("\"U1\"") && stored.contains("slack"), "{stored}");
+}
+
+/// Once somebody is limited, a click counts for the user of carrier behind it.
+#[tokio::test]
+async fn a_button_decides_only_what_its_user_may() {
+    let (api, chat) = with_chat().await;
+    let users = api.app.services.store.repository::<User>();
+    let (run, path) = asking(&api, "release").await;
+    let limited = |level: ApprovalLevel, email: &str| User {
+        sub: "ada".into(),
+        email: Some(email.into()),
+        approvals: Some(level),
+        ..User::default()
+    };
+    for user in [limited(ApprovalLevel::None, "ada@example.com"), limited(ApprovalLevel::Team, "else@example.com")] {
+        users.put(&user).await.unwrap();
+        let before = chat.0.lock().unwrap().len();
+        send(&api, "interactive", &click("approve", &run)).await.expect(200);
+        for _ in 0..500 {
+            if chat.0.lock().unwrap().len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let said = chat.0.lock().unwrap().last().unwrap().2["text"].as_str().unwrap().to_owned();
+        assert!(said.starts_with("<@U1> ") && !said.contains("pproved by"), "{said}");
+        assert_eq!(api.get(&path).await.expect(200)["status"], "waiting_approval");
+        api.get(&format!("/api/v1/callbacks/{run}/approve")).await.expect(403);
+    }
+    let other = User { sub: "bob".into(), approvals: Some(ApprovalLevel::None), ..User::default() };
+    users.put(&other).await.unwrap();
+    users.put(&limited(ApprovalLevel::All, "ada@example.com")).await.unwrap();
+    send(&api, "interactive", &click("approve", &run)).await.expect(200);
+    api.until(&path, "/status", "completed").await;
 }
 
 #[tokio::test]

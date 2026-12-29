@@ -125,6 +125,15 @@ impl Messaging for Slack {
         Ok(channel.to_owned())
     }
 
+    /// Needs the scope `users:read.email`; without it Slack leaves the email out
+    /// or refuses.
+    async fn email_of(&self, user_id: &str) -> Result<Option<String>> {
+        need("user id", user_id)?;
+        let answer = self.call("users.info", Body::Form(vec![("user", user_id.into())]), TIMEOUT).await?;
+        let email = &answer["user"]["profile"]["email"];
+        Ok(email.as_str().filter(|email| !email.is_empty()).map(str::to_owned))
+    }
+
     async fn history(
         &self,
         channel: &str,

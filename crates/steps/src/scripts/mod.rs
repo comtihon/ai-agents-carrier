@@ -3,6 +3,7 @@
 
 mod library;
 mod run;
+pub mod search;
 
 pub use library::{slugify, ScriptDefinition, ScriptLibrary};
 pub use run::PythonRunner;

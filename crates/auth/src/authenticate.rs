@@ -114,6 +114,7 @@ fn subject_of(claims: &Object, decision: Option<&LoginDecision>) -> Result<Subje
         name: decision.and_then(|d| d.name.clone()).or_else(name),
         email: decision.and_then(|d| d.email.clone()).or_else(|| text("email")),
         is_super_admin: false,
+        approvals: Default::default(),
         team: None,
         roles: Default::default(),
     })

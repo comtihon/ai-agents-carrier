@@ -7,10 +7,12 @@
 //!   to a machine or pod by [`identity`].
 //! * Definitions: [`visibility`] holds the rules, [`access`] applies them to
 //!   storage.
+//! * [`settings`] is what super admins change for everybody at run time.
 //! * Carrier towards others: [`service_identity`]; [`sealing`] keeps secrets
 //!   encrypted in the database.
 
 pub mod access;
+pub mod approvals;
 mod authenticate;
 mod cache;
 pub mod directory;
@@ -22,6 +24,7 @@ pub mod policy;
 pub mod public_paths;
 pub mod sealing;
 pub mod service_identity;
+pub mod settings;
 pub mod teams;
 pub mod visibility;
 
