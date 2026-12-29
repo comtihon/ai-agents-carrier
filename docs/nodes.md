@@ -465,6 +465,12 @@ could have made another agent of that name.
 validate in those dynamic steps of the run, so that nobody checks their own work. When
 nobody else is left for a place, the step ends with `needs_human` and `approved: false`.
 
+`github_repositories` of an entry replaces the step's for the jobs of that agent, so that
+one of them can read other repositories than the rest. An entry that is exactly one
+placeholder may name a list: `["{opened.result.research_repositories}"]`. The step's
+`github_fallback_app` does not apply to it. An empty list is refused, since it would mean
+all repositories.
+
 `when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
 unless it holds, also when it cannot be evaluated, and an agent that has the role then
 takes no other place of the pool either.

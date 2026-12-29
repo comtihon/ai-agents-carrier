@@ -82,7 +82,11 @@ impl JobTask {
             "output_mapping": same(&mut output_fields(job)),
             "success_criteria": { "required": required_fields(job.category) },
         });
-        if !config.github_repositories.is_empty() {
+        let own = config.agent(&job.agent_id).and_then(|agent| agent.github_repositories.as_ref());
+        if let Some(own) = own {
+            // Without the App that writes: it is for the step's repositories.
+            step["github_repositories"] = json!(own);
+        } else if !config.github_repositories.is_empty() {
             step["github_repositories"] = json!(config.github_repositories);
             step["github_fallback_app"] = json!(config.github_fallback_app);
         }
