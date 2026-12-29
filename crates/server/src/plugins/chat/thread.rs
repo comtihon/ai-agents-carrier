@@ -7,6 +7,9 @@ use carrier_core::ports::{ChatMessage, ChatRole, Repository};
 use carrier_core::{json, Error, Result, Value};
 use serde::{Deserialize, Serialize};
 
+use super::heads::{title_of, Head, Status};
+use crate::drafts::owner_key as owner;
+
 /// Questions the assistant waits on, of one call of `ask_user`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asked {
@@ -44,14 +47,6 @@ const MAX_CHARS: usize = 600_000;
 
 const INTERRUPTED: &str =
     "This call was interrupted and its result is not known. Check what it did before you repeat it.";
-
-fn owner(caller: &Caller) -> String {
-    match caller {
-        Caller::System => "system".into(),
-        Caller::ApiKey { .. } => "api-key".into(),
-        Caller::User { subject, .. } => format!("user:{}", subject.id),
-    }
-}
 
 fn size(message: &ChatMessage) -> usize {
     message.content.len() + message.tool_calls.iter().map(|call| call.arguments.to_string().len()).sum::<usize>()
@@ -93,6 +88,18 @@ impl Thread {
             self.answer(&asked.call_id, lines.join("\n"));
         }
         self.close_open_calls();
+    }
+
+    /// Its entry in the list, for one from before there was a list.
+    pub fn head(&self) -> Head {
+        let first = self.messages.iter().find(|message| message.role == ChatRole::User);
+        let status = match self.messages.last() {
+            None => Status::NotStarted,
+            Some(_) if !self.asked.is_empty() => Status::WaitingForInput,
+            Some(_) => Status::Finished,
+        };
+        let title = first.map(|message| title_of(&message.content)).unwrap_or_default();
+        Head::of_old(&self.id, &self.owner, title, status)
     }
 
     /// The open questions, in the order of their numbers.

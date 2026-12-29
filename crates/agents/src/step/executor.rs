@@ -140,6 +140,11 @@ impl AgentExecutor {
                  using it in a workflow."
             ))
         })?;
+        self.used(call, agent).await
+    }
+
+    async fn used(&self, call: &AgentCall<'_>, agent: AgentDefinition) -> Result<AgentDefinition> {
+        let (step, id) = (call.step_id, &call.config.agent_id);
         let used = call.config.rendered_use(call.state).apply(agent);
         let mut agent = used.map_err(|e| Error::Invalid(format!("[step '{step}'] {e}")))?;
         let connected = matches!(agent.default_runtime, RuntimeKind::Runner | RuntimeKind::Pool);
@@ -166,6 +171,18 @@ impl AgentExecutor {
     /// [`AgentError::Limited`] when an account it uses is out of quota.
     pub async fn execute(&self, call: &AgentCall<'_>, cancel: &CancellationToken) -> Result<Answer, AgentError> {
         let agent = self.agent(call).await?;
+        self.execute_as(call, agent, cancel).await
+    }
+
+    /// Like [`Self::execute`] with an agent that is not stored as it is, or
+    /// not at all.
+    pub async fn execute_with(
+        &self,
+        call: &AgentCall<'_>,
+        agent: AgentDefinition,
+        cancel: &CancellationToken,
+    ) -> Result<Answer, AgentError> {
+        let agent = self.used(call, agent).await?;
         self.execute_as(call, agent, cancel).await
     }
 

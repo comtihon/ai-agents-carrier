@@ -36,6 +36,7 @@ use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::IntegrationWorkflows;
 use carrier_workflow::{Definitions, RunService, Scheduler};
 
+use crate::drafts::Drafts;
 use crate::stars::Stars;
 
 pub(crate) use absent::NoLlms;
@@ -62,6 +63,7 @@ pub struct Services {
     /// Shown to and changed by super admins.
     pub settings_desk: SettingsDesk,
     pub stars: Stars,
+    pub drafts: Drafts,
     pub catalog: Arc<carrier_auth::access::Catalog>,
     /// Counts what is used, and adds it up.
     pub usage: Arc<carrier_usage::Ledger>,

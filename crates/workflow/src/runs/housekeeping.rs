@@ -7,11 +7,14 @@ use carrier_core::interrupt::{Resume, Waiting};
 use carrier_core::model::{Run, RunKind, RunStatus};
 use carrier_core::ports::{MaintenanceJob, RunFilter, RunResumer};
 use carrier_core::{json, Error, Object, Result, Value};
+use chrono::{TimeDelta, Utc};
 
 use super::RunService;
 
 /// Most runs looked at in one pass.
 const LIMIT: u32 = 500;
+/// More than an agent that answers in the chat gets.
+const LONGEST_ANSWER: TimeDelta = TimeDelta::hours(2);
 
 /// Finds runs whose detached agent died without calling back.
 pub struct WaitingAgents(pub RunService);
@@ -99,11 +102,12 @@ impl MaintenanceJob for OrphanJobs {
         let (open, _) = self.0.deps().runs.list(&filter).await?;
         let mut closed = Vec::new();
         for job in open.iter().filter(|run| run.kind == RunKind::Job) {
-            let parent = match &job.parent_run_id {
-                Some(parent) => self.0.status(parent).await?,
-                None => None,
+            let left_behind = match &job.parent_run_id {
+                Some(parent) => self.0.status(parent).await?.is_none_or(RunStatus::is_terminal),
+                // An answer in the chat, which removes its run itself.
+                None => job.created_at < Utc::now() - LONGEST_ANSWER,
             };
-            if parent.is_none_or(RunStatus::is_terminal) {
+            if left_behind {
                 self.0.close_job(&job.id, "Parent run is no longer active").await?;
                 closed.push(&job.id);
             }

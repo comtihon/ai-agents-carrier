@@ -127,4 +127,8 @@ impl McpTools for McpRegistry {
             .ok_or_else(|| Error::NotFound(format!("MCP tool '{tool}' is not offered by any configured server")))?;
         upstream.call_tool(tool, &arguments, &Narrowing::default()).await
     }
+
+    fn server_of(&self, tool: &str) -> Option<String> {
+        Self::server_of(self, tool)
+    }
 }

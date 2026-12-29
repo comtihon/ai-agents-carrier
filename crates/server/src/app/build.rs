@@ -53,8 +53,9 @@ use super::extensions::{Base, Extensions, Plugin};
 use super::foundation::{retention, Foundation};
 use super::run_jobs::{run_jobs, RunSlot};
 use super::{App, Services};
+use crate::drafts::Drafts;
 use crate::http::{serve_routes, Routes};
-use crate::sections::{AgentSettings, LibraryCheck, LibrarySettings};
+use crate::sections::{AgentSettings, ChatCheck, ChatSettings, LibraryCheck, LibrarySettings};
 use crate::stars::Stars;
 
 /// Memory for stored step outputs that were read back.
@@ -487,7 +488,11 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         login: access.login,
         admin_settings: base.admin_settings,
         stars: Stars::new(store.repository()),
-        settings_desk: SettingsDesk::new(store.repository(), sections(&llms).into_iter().chain(extensions.sections))?,
+        drafts: Drafts::new(store.repository()),
+        settings_desk: SettingsDesk::new(
+            store.repository(),
+            sections(&llms, store, &base.agents).into_iter().chain(extensions.sections),
+        )?,
         workflows: Scoped::new(Arc::clone(&base.workflows), Arc::clone(&base.catalog)),
         stored_workflows: base.workflows,
         agents: Scoped::new(base.agents, Arc::clone(&base.catalog)),
@@ -526,9 +531,19 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
 }
 
 /// The settings of what is built in.
-fn sections(llms: &Arc<dyn LlmProvider>) -> Vec<SectionEntry> {
+fn sections(
+    llms: &Arc<dyn LlmProvider>,
+    store: &carrier_store::Store,
+    agents: &Arc<dyn Repository<AgentDefinition>>,
+) -> Vec<SectionEntry> {
     let library = SectionEntry::of::<LibrarySettings>().checked(Arc::new(LibraryCheck(Arc::clone(llms))));
-    vec![SectionEntry::of::<AgentSettings>(), library]
+    let chat = SectionEntry::of::<ChatSettings>().checked(Arc::new(ChatCheck {
+        llms: Arc::clone(llms),
+        agents: Arc::clone(agents),
+        runners: store.repository(),
+        pools: store.repository(),
+    }));
+    vec![SectionEntry::of::<AgentSettings>(), library, chat]
 }
 
 /// What the deployment sets for housekeeping people can change afterwards.

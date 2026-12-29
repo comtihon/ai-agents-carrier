@@ -27,6 +27,7 @@ mod setups;
 mod sharing;
 mod sources;
 mod tool;
+mod workflow_draft;
 mod workflow_edit;
 mod workflows;
 
@@ -34,7 +35,7 @@ mod workflows;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use axum::extract::Request;
@@ -55,32 +56,47 @@ pub use tool::{Ctx, Surface};
 /// Every tool, by name.
 pub struct Toolbox(HashMap<&'static str, Tool>);
 
+/// The tools by what they are about. The names are for the settings of the
+/// chat: a stored one must not lose its meaning.
+fn areas() -> Vec<(&'static str, Vec<Tool>)> {
+    vec![
+        ("workflows", workflows::tools()),
+        ("workflows", workflow_edit::tools()),
+        ("runs", runs::tools()),
+        ("runs", run_control::tools()),
+        ("run_data", run_data::tools()),
+        ("approvals", approvals::tools()),
+        ("agents", agents::tools()),
+        ("runtimes", runners::tools()),
+        ("runtimes", pools::tools()),
+        ("concurrency", concurrency::tools()),
+        ("datasources", sources::tools()),
+        ("sheet_bindings", bindings::tools()),
+        ("sheet_bindings", compute::tools()),
+        ("scripts", scripts::tools()),
+        ("integrations", setups::tools()),
+        ("events", events::tools()),
+        ("messages", messages::tools()),
+        ("teams", people::tools()),
+        ("sharing", sharing::tools()),
+        ("grants", grants::tools()),
+        ("repositories", repos::tools()),
+    ]
+}
+
+static GROUPS: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    let areas = areas().into_iter();
+    areas.flat_map(|(group, tools)| tools.into_iter().map(move |tool| (tool.name, group))).collect()
+});
+
+/// What the tool `name` is about.
+pub(super) fn group_of(name: &str) -> Option<&'static str> {
+    GROUPS.get(name).copied()
+}
+
 impl Default for Toolbox {
     fn default() -> Self {
-        let areas = [
-            workflows::tools(),
-            workflow_edit::tools(),
-            runs::tools(),
-            run_control::tools(),
-            run_data::tools(),
-            approvals::tools(),
-            agents::tools(),
-            runners::tools(),
-            concurrency::tools(),
-            pools::tools(),
-            sources::tools(),
-            bindings::tools(),
-            compute::tools(),
-            scripts::tools(),
-            setups::tools(),
-            events::tools(),
-            messages::tools(),
-            people::tools(),
-            sharing::tools(),
-            grants::tools(),
-            repos::tools(),
-        ];
-        Self(areas.into_iter().flatten().map(|tool| (tool.name, tool)).collect())
+        Self(areas().into_iter().flat_map(|(_, tools)| tools).map(|tool| (tool.name, tool)).collect())
     }
 }
 

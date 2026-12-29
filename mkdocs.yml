@@ -36,6 +36,7 @@ nav:
       - Runtime pools: agent-pools.md
       - Data sources: data-sources.md
       - Events: events.md
+      - Chat: chat.md
   - Integrations:
       - MCP integrations: mcp-integrations.md
       - Sentry: sentry.md

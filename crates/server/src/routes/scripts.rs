@@ -4,8 +4,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use carrier_auth::access::ScopeRequest;
-use carrier_core::model::{Caller, Visibility};
-use carrier_core::ports::{Llm, Usage, UsageCount, UsageKey, UsageKind, UsageLog, UsageRecord};
+use carrier_core::model::Visibility;
+use carrier_core::ports::{Llm, UsageKind, UsageLog};
 use carrier_core::{json, Error, Object, Value};
 use carrier_net::mask::masker;
 use carrier_steps::scripts::{search, slugify, ScriptDefinition};
@@ -16,6 +16,7 @@ use super::{answer, wants_summary};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User};
 use crate::sections::LibrarySettings;
+use crate::spending::answered;
 
 pub fn routes() -> Routes {
     Routes::default()
@@ -103,30 +104,11 @@ struct Question {
     messages: Vec<search::Turn>,
 }
 
-/// What a search cost the caller. It belongs to no workflow.
-fn searched(caller: &Caller, used: &Usage) -> UsageRecord {
-    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-    let subject = caller.subject();
-    let key = UsageKey {
-        kind: UsageKind::Llm,
-        user_id: subject.map(|s| s.id.clone()).filter(|id| !id.is_empty()),
-        team_id: subject.and_then(|s| Some(s.team.as_ref()?.0.clone())),
-        ..UsageKey::default()
-    };
-    let tokens = UsageCount {
-        input_tokens: count(used.input_tokens + used.cache_read_tokens + used.cache_write_tokens),
-        cached_input_tokens: count(used.cache_read_tokens),
-        output_tokens: count(used.output_tokens),
-        ..UsageCount::once()
-    };
-    UsageRecord::now(key, tokens)
-}
-
 async fn ai_search(State(app): App, User(caller): User, Json(body): Json<Question>) -> ApiResult {
     let (llm, model) = search_llm(&app).await?;
     let scripts = app.scripts.list(&caller).await?;
     let found = search::ask(&*llm, model, scripts, &body.messages).await?;
-    app.usage.record(searched(&caller, &found.usage)).await;
+    app.usage.record(answered(&caller, UsageKind::Llm, &found.usage)).await;
     let present = Presenter::new(&app, &caller).await?;
     let mut rows = Vec::with_capacity(found.scripts.len());
     for (script, why) in &found.scripts {
