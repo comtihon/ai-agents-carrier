@@ -115,8 +115,9 @@ impl DynamicNode {
         if carrier_core::step::is_replay(ctx) {
             return Ok((record, Vec::new()));
         }
-        if record.status == DynamicStatus::Completed {
-            // A loop leads here again: new work.
+        if matches!(record.status, DynamicStatus::Completed | DynamicStatus::NeedsHuman) {
+            // The step had ended and the run went on: a loop leads here again,
+            // and what the jobs said then is not about the work of now.
             return Ok(new());
         }
         let leftover = reset_for_retry(&mut record);

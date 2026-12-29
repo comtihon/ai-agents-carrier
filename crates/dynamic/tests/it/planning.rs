@@ -370,6 +370,24 @@ async fn a_loop_back_to_the_step_is_new_work() {
     assert_eq!(world.workers.order(), ["a", "x", "a"]);
 }
 
+/// The step ended, so what a validator said then is about the work of then.
+#[tokio::test]
+async fn a_loop_back_after_a_person_was_needed_is_new_work() {
+    let world = World::new().await;
+    let plan = json!([check("qa", &[]), check("bugs", &[])]);
+    world.workers.will("qa", finished(json!({"verdict": "fail", "feedback": "broken", "handback_to": []})));
+    world.workers.will("qa", finished(json!({"verdict": "fail", "feedback": "still broken", "handback_to": []})));
+    let first = step(json!({"automation": "bypass", "plan": plan,
+                            "routes": [{"when": "again", "next": "END"}, {"next": "again"}]}));
+    let again = step(json!({"id": "again", "plan": [code("x", &[])], "next": STEP, "automation": "auto"}));
+    let id = world.start_all(json!([first, again]), json!({})).await;
+    let run = world.settled(&id).await;
+    assert_eq!((run.status, &result(&run)["status"]), (RunStatus::Completed, &json!("needs_human")));
+    assert_eq!((world.workers.ran("qa"), world.workers.ran("bugs")), (2, 2));
+    assert_eq!(result(&run)["jobs"]["qa"]["output"]["feedback"], "still broken");
+    assert_eq!(result(&run)["approved"], false);
+}
+
 #[tokio::test]
 async fn a_malformed_change_of_a_job_is_sent_back_to_the_model() {
     let update = |changes: Value| with(act("update_job", "b", ""), json!({ "changes": changes }));
