@@ -109,7 +109,7 @@ impl Pass<'_> {
     }
 
     async fn talk(&self, client: &Installation, repo: &Repo) -> Result<Installation> {
-        self.router.github.writer(None, client, repo, &Needs::TALK).await?.map_err(Error::Conflict)
+        self.router.github.writer(None, client, repo, &Needs::TALK).await?.map_err(Error::from)
     }
 
     /// Look after a repair; whether a run was started for it.
@@ -141,7 +141,7 @@ impl Pass<'_> {
                 let why = format!("{} passes these checks again, so carrier needs no repair.", fix.base);
                 self.talk(&client, repo).await?.comment(repo, fix.number, &why).await?;
                 let closer = self.router.github.writer(None, &client, repo, &Needs::REVIEW).await?;
-                closer.map_err(Error::Conflict)?.edit_pull(repo, fix.number, json!({"state": "closed"})).await?;
+                closer.map_err(Error::from)?.edit_pull(repo, fix.number, json!({"state": "closed"})).await?;
             }
             fix.end = Some(End { how: How::NotNeeded, at: Utc::now() });
         }

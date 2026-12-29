@@ -6,8 +6,10 @@ use carrier_workflow::packs::setups::{Need, NeedStatus, ProposedFile};
 
 use super::files::{self, Merging, OldMerge, Snapshot, Waits, WORKFLOWS};
 use super::needs::{need, Place, Plan, FORK_MERGE};
+use super::proposal::BRANCH;
 use super::GitHubSetups;
 use crate::github::api::{Installation, Repo};
+use crate::github::limits::Place as Target;
 use crate::github::readiness::failing;
 use crate::shared::json::text;
 
@@ -100,7 +102,7 @@ impl GitHubSetups {
                     "GitHub takes this file from {branch} for a pull request into it; without it only the schedule \
                      merges."
                 );
-                let need = self.proposable(main, repo, FORK_MERGE, vec![file], &why).await?;
+                let need = self.proposable(main, repo, &at, FORK_MERGE, vec![file], &why).await?;
                 plans.push(Plan { at, needs: vec![need] });
             }
         }
@@ -112,11 +114,13 @@ impl GitHubSetups {
         &self,
         main: &Installation,
         repo: &Repo,
+        at: &Snapshot,
         key: &str,
         files: Vec<ProposedFile>,
         what: &str,
     ) -> Result<Need> {
-        let (status, detail) = match self.workflows_writer(main, repo).await? {
+        let place = Target::Branch { base: &at.branch, written: BRANCH };
+        let (status, detail) = match self.workflows_writer(main, repo, place).await? {
             Ok(_) => (NeedStatus::Carrier, format!("carrier can propose the workflow files. {what}")),
             Err(why) => (NeedStatus::User, format!("Add these files by hand: {why}. {what}")),
         };
@@ -219,7 +223,7 @@ impl GitHubSetups {
             );
         }
         let files = files::merge_files(at, merging, &format!("{slug}[bot]"), &Waits { ci, after }, old.as_ref());
-        self.proposable(main, repo, key, files, &what).await
+        self.proposable(main, repo, at, key, files, &what).await
     }
 
     /// Says which checks fail on `base` already: an update never gets them green.

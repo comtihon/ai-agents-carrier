@@ -76,6 +76,7 @@ impl Bench {
             repositories: &repositories,
             permissions: &permissions,
             fallback_app: None,
+            workflow: None,
         };
         CheckLogsTool(access).call(object(with(json!({"owner": "acme", "repo": "api"}), changes))).await
     }

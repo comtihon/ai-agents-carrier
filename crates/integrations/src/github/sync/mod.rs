@@ -26,12 +26,14 @@ mod uv_lock;
 
 use std::future::Future;
 
-use carrier_core::Value;
+use carrier_core::model::WorkflowRef;
+use carrier_core::{Error, Value};
 use serde::{Deserialize, Serialize};
 
 use super::api::{Installation, Repo};
 use super::apps::Needs;
 use super::forks::BRANCH;
+use super::limits::{is_limit, Place, Unusable, Use};
 use super::pull_guard::{state_of, PullState};
 use super::settings::GitHub;
 use crate::shared::http::{ApiError, ApiResult};
@@ -180,6 +182,9 @@ pub(super) struct Writers<'a> {
     /// Writes when that is refused because of workflow files, which the base
     /// branch or the pull request has already.
     pub fallback: Option<&'a str>,
+    /// For the limits of both: the workflow that names them, and what they write.
+    pub workflow: Option<&'a WorkflowRef>,
+    pub place: Place<'a>,
 }
 
 impl Writers<'_> {
@@ -227,6 +232,7 @@ impl Writers<'_> {
         match self.named(self.fallback, main, repo, &Needs::WORKFLOWS).await {
             Ok(writer) => write(writer).await,
             Err(why) if why.is(403) => Err(ApiError::refused(403, format!("{error}; {why}"))),
+            Err(why) if is_limit(&why) => Err(Error::Forbidden(format!("{error}; {why}")).into()),
             Err(other) => Err(other),
         }
     }
@@ -238,7 +244,15 @@ impl Writers<'_> {
         repo: &Repo,
         needs: &Needs,
     ) -> ApiResult<Installation> {
-        self.github.writer(app, main, repo, needs).await?.map_err(|why| ApiError::refused(403, why))
+        self.github.writer(self.wanted(app), main, repo, needs).await?.map_err(|why| match why {
+            Unusable::Lacking(why) => ApiError::refused(403, why),
+            // No branch in conflict, which the workflow would go on with.
+            limited @ Unusable::Limited(_) => Error::from(limited).into(),
+        })
+    }
+
+    fn wanted<'a>(&'a self, app: Option<&'a str>) -> Option<Use<'a>> {
+        app.map(|app| Use { app, workflow: self.workflow, place: self.place })
     }
 }
 
@@ -379,9 +393,10 @@ pub(super) async fn look(
     let tried = match (writers.app, &update) {
         (None, Update::Theirs) => client.update_branch(repo, number, &head_sha).await,
         (None, _) => update.write((client, client), repo, &branches, &commits).await,
-        (app, _) => match writers.github.writer(app, client, repo, &Needs::COMMIT).await? {
+        (app, _) => match writers.github.writer(writers.wanted(app), client, repo, &Needs::COMMIT).await? {
             Ok(writer) => update.write((client, &writer), repo, &branches, &commits).await,
-            Err(reason) => return Ok(conflict(head_sha, Vec::new(), reason)),
+            Err(Unusable::Lacking(reason)) => return Ok(conflict(head_sha, Vec::new(), reason)),
+            Err(limited) => return Err(Error::from(limited).into()),
         },
     };
     let tried = match tried {

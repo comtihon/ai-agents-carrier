@@ -103,6 +103,7 @@ impl Agents {
             repositories: &repositories,
             permissions: &permissions,
             fallback_app: self.config.github_fallback_app.as_deref(),
+            workflow: None,
         };
         ResolveTool(access).call(object(call)).await.map(crate::github::fixture::answered)
     }

@@ -1,5 +1,6 @@
 //! What an agent's grant lets carrier write to GitHub for it.
 
+use carrier_core::model::WorkflowRef;
 use carrier_core::{Error, Result};
 
 use super::Branches;
@@ -17,6 +18,8 @@ pub(crate) struct AgentAccess<'a> {
     /// The App the workflow's author named for merges that bring workflow
     /// files along. The agent neither chooses it nor gets a token of it.
     pub fallback_app: Option<&'a str>,
+    /// The workflow that author wrote, for the limits of that App.
+    pub workflow: Option<&'a WorkflowRef>,
 }
 
 impl AgentAccess<'_> {

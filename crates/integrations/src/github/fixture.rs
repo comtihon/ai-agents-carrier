@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use carrier_core::model::WorkflowRef;
 use carrier_core::{json, Value};
 use carrier_net::gcp::GcpClient;
 use carrier_steps::Effects;
@@ -372,10 +373,26 @@ pub async fn resolve_as(
     permissions: Value,
     more: Value,
 ) -> carrier_core::Result<Value> {
+    resolve_in(hub, None, fallback_app, permissions, more).await
+}
+
+/// The same from an agent of `workflow`.
+pub async fn resolve_in(
+    hub: &Hub,
+    workflow: Option<&WorkflowRef>,
+    fallback_app: Option<&str>,
+    permissions: Value,
+    more: Value,
+) -> carrier_core::Result<Value> {
     let repositories = ["acme/api".to_owned()];
     let permissions = serde_json::from_value(permissions).unwrap();
-    let access =
-        AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions, fallback_app };
+    let access = AgentAccess {
+        github: &hub.github,
+        repositories: &repositories,
+        permissions: &permissions,
+        fallback_app,
+        workflow,
+    };
     let arguments = with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more);
     ResolveTool(access).call(object(arguments)).await.map(answered)
 }

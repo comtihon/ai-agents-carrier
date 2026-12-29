@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use carrier_core::integrations::McpTransport;
-use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess};
+use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess, WorkflowRef};
 use carrier_core::ports::SecretSource;
 use carrier_core::{Object, Result, Value};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub struct SetupContext {
     /// GitHub App that carrier commits an agent's merges with when they bring
     /// workflow files along. Only the broker learns of it, through the grant.
     pub github_fallback_app: Option<String>,
+    /// The workflow that names it: the App may be limited to some.
+    pub workflow: Option<WorkflowRef>,
     /// Source id → operations a dynamic step grants on top of the add-ons.
     pub data_sources: BTreeMap<String, Vec<String>>,
     pub brain_access: BrainAccess,

@@ -126,6 +126,9 @@ impl AgentSetup {
             options.insert("repositories".into(), json!(repositories));
             if let Some(app) = &ctx.github_fallback_app {
                 options.insert("fallback_app".into(), json!(app));
+                if let Some(workflow) = &ctx.workflow {
+                    options.insert("fallback_app_for".into(), json!(workflow));
+                }
             }
         }
         if let Some(permissions) = access.permissions.filter(|_| github) {

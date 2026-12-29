@@ -1,11 +1,12 @@
 //! One look at one fork, up to the start of a run, and what became of it.
 
-use carrier_core::model::RunStatus;
+use carrier_core::model::{RunStatus, WorkflowRef};
 use carrier_core::Value;
 use serde::{Deserialize, Serialize};
 
 use super::{Chosen, Fork, Lag, Selection, Tip};
 use crate::github::api::{Installation, Repo};
+use crate::github::limits::Place;
 use crate::github::router::Router;
 use crate::github::sync::{Commits, Writers};
 use crate::shared::http::ApiResult;
@@ -83,6 +84,8 @@ pub(super) struct Updater<'a> {
     /// Looks at files Actions run before they are pushed.
     pub check_workflow_id: Option<&'a str>,
     pub fallback_app: Option<&'a str>,
+    /// The workflow that names it.
+    pub workflow: &'a WorkflowRef,
     pub brief: &'a str,
 }
 
@@ -152,7 +155,8 @@ impl Updater<'_> {
         }
         // Nothing of its own can be lost or broken.
         let message = format!("Merge {} of {}", tip.name, tip.repo);
-        let brought = news.bring((client, &self.writers()), &fork.repo, &fork.target, &message).await?;
+        let brought =
+            news.bring((client, &self.writers(&fork.target, &fork.target)), &fork.repo, &fork.target, &message).await?;
         Ok(match brought {
             Ok(_) => lagging.done(State::Updated, None),
             Err(why) => lagging.done(State::Failed, Some(why)),
@@ -181,7 +185,10 @@ impl Updater<'_> {
         Ok(Outcome { run_id: Some(working.run_id.clone()), ..outcome })
     }
 
-    pub fn writers(&self) -> Writers<'_> {
-        Writers { github: &self.router.github, app: None, fallback: self.fallback_app }
+    /// Who brings the branch `written` something for `base`.
+    pub fn writers<'a>(&'a self, base: &'a str, written: &'a str) -> Writers<'a> {
+        let place = Place::Branch { base, written };
+        let (fallback, workflow) = (self.fallback_app, Some(self.workflow));
+        Writers { github: &self.router.github, app: None, fallback, workflow, place }
     }
 }

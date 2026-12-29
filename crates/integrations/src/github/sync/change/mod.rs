@@ -15,7 +15,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use carrier_core::{json, Value};
+use carrier_core::{json, Error, Value};
 use carrier_net::jws::sha256;
 use serde::Serialize;
 
@@ -24,6 +24,7 @@ use super::tree::Merged;
 use super::{may_lack_workflows, Branches};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
+use crate::github::limits::{Unusable, Use};
 use crate::github::GitHub;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
@@ -71,7 +72,7 @@ pub(in crate::github) struct Task<'a> {
     /// The main App's.
     pub client: &'a Installation,
     /// The App that commits; `None` = the main one.
-    pub app: Option<&'a str>,
+    pub app: Option<Use<'a>>,
     pub repo: &'a Repo,
     pub number: u64,
     pub change: &'a Value,
@@ -157,7 +158,7 @@ impl Task<'_> {
                 // Updating the branch is of no use when nobody could commit afterwards.
                 if status == Status::Outdated {
                     if let Err(why) = self.writer().await? {
-                        (status, reason) = (Status::Unavailable, why);
+                        (status, reason) = (Status::Unavailable, lacking(why)?);
                     }
                 }
                 return Ok(Answer::Done(json!({
@@ -171,7 +172,7 @@ impl Task<'_> {
         let (status, reason) = match self.verdict(&ready, &diff).await? {
             Err(reason) => (Status::Refused, Some(reason)),
             Ok(()) => match self.writer().await? {
-                Err(reason) => (Status::Unavailable, Some(reason)),
+                Err(why) => (Status::Unavailable, Some(lacking(why)?)),
                 Ok(_) => (Status::Allowed, None),
             },
         };
@@ -226,7 +227,7 @@ impl Task<'_> {
         }
         let writer = match self.writer().await? {
             Ok(writer) => writer,
-            Err(reason) => return answer(Status::Unavailable, Some(reason), now),
+            Err(why) => return answer(Status::Unavailable, Some(lacking(why)?), now),
         };
         match self.write(&writer, &ready, &digest).await {
             Ok(Some(commit)) => answer(Status::Committed, None, &commit),
@@ -243,7 +244,7 @@ impl Task<'_> {
         }
     }
 
-    async fn writer(&self) -> ApiResult<Result<Installation, String>> {
+    async fn writer(&self) -> ApiResult<Result<Installation, Unusable>> {
         self.github.writer(self.app, self.client, self.repo, &Needs::WORKFLOWS).await
     }
 
@@ -269,7 +270,7 @@ impl Task<'_> {
         }
         writer.move_branch(self.repo, &ready.branches.head, &commit).await?;
         tracing::info!(
-            repo = self.repo.as_str(), number = self.number, app = self.app.unwrap_or("main"), commit, digest,
+            repo = self.repo.as_str(), number = self.number, app = self.app.map_or("main", |wanted| wanted.app), commit, digest,
             files = ?ready.files.keys().collect::<Vec<_>>(), "GitHub: committed a checked change"
         );
         Ok(Some(commit))
@@ -297,6 +298,15 @@ impl Task<'_> {
         }
         let violations = violations(&ready.files, &self.policy.allow, &known, diff);
         Ok(if violations.is_empty() { Ok(()) } else { Err(violations.join("\n")) })
+    }
+}
+
+/// What the answer says when the App cannot be used. A limit is an error
+/// instead: nothing the workflow goes on with would help.
+fn lacking(why: Unusable) -> ApiResult<String> {
+    match why {
+        Unusable::Lacking(why) => Ok(why),
+        limited @ Unusable::Limited(_) => Err(Error::from(limited).into()),
     }
 }
 

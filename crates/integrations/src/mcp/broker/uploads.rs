@@ -185,8 +185,9 @@ impl Upload {
     async fn push(&self, parts: BTreeMap<String, Vec<u8>>) -> Result<Value> {
         let limits = self.session.own_limits(self.plan.tool());
         let limits = limits.ok_or_else(|| Error::Forbidden("this agent may not upload files".into()))?;
-        let access =
-            AgentAccess { fallback_app: self.session.fallback_app(), ..own_access(&self.session.upstream, &limits)? };
+        let workflow = self.session.workflow();
+        let (fallback_app, workflow) = (self.session.fallback_app(), Some(&workflow));
+        let access = AgentAccess { fallback_app, workflow, ..own_access(&self.session.upstream, &limits)? };
         match &self.plan {
             Announced::Files(plan) => {
                 let ready = UploadTool(access).commit(plan, parts).await?;
