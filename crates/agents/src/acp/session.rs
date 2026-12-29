@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use super::connection::{AcpError, Reply};
 use super::files::{self, FileLog};
+use super::granted;
 use super::link::{Link, View};
 use super::mcp::session_servers;
 use super::permission::PermissionPolicy;

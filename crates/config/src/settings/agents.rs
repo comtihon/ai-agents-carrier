@@ -60,6 +60,9 @@ settings! {
         identity_pod_tokens: bool = flag("AGENT_IDENTITY_POD_TOKENS", false),
         /// Image digests agent pods may run. Empty: not checked.
         image_digest_allowlist: Vec<String> = list("AGENT_IMAGE_DIGEST_ALLOWLIST", &[]),
+        /// Agents whose Claude Code sessions also load the MCP servers and
+        /// settings of the machine they run on. `*`: all of them.
+        machine_access: Vec<String> = list("AGENT_MACHINE_ACCESS", &[]),
         runner_proof_max_age: Duration = seconds("RUNNER_PROOF_MAX_AGE_SECONDS", 300.0, 0.0),
     }
 }

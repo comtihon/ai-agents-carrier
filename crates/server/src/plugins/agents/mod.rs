@@ -12,6 +12,7 @@ mod targets;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use carrier_agents::acp::granted::MachineAccess;
 use carrier_agents::callbacks::AgentCallbacks;
 use carrier_agents::cleanup::AgentCleanup;
 use carrier_agents::concurrency::{CopiedLimits, SeparateLimits, Slots};
@@ -127,7 +128,7 @@ fn desk(
     archives: Arc<dyn WorkspaceArchives>,
     authority: &Arc<GrantAuthority>,
 ) -> Desk {
-    let Settings { llm, quota, .. } = &*base.settings;
+    let Settings { llm, quota, agent_grants, .. } = &*base.settings;
     Desk {
         runs: base.store.runs(),
         tasks: base.store.repository::<AgentTaskRecord>(),
@@ -141,6 +142,7 @@ fn desk(
             margin_s: quota.resume_margin.as_secs(),
             retry_s: quota.retry.as_secs(),
         },
+        machine_access: MachineAccess::new(agent_grants.machine_access.iter().cloned()),
         judge: Judge { llm: llms(support), provider: llm.meta_provider.clone(), model: Some(llm.meta_model.clone()) },
         values: base.store.key_values(),
         usage: Arc::clone(&base.usage) as _,

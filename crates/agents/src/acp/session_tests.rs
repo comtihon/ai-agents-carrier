@@ -5,6 +5,7 @@ use carrier_core::ports::AgentTask;
 use futures::{SinkExt, StreamExt};
 
 use super::*;
+use crate::acp::granted::MachineAccess;
 use crate::acp::transport::{pipe, Dial, DialError, Frame, Opened, Resumption};
 use crate::model::AgentTaskRecord;
 use crate::ports::Binding;
@@ -203,12 +204,26 @@ async fn the_model_of_the_agent() {
     ];
     for (agent_input, expected) in cases {
         let fake = fake([vec![says("ok"), ended()]]);
-        let trial = trial_with(json!({ "agent_input": agent_input }), &[], None).await;
+        let mut trial = trial_with(json!({ "agent_input": agent_input }), &[], None).await;
+        trial.bench.desk.machine_access = MachineAccess::new(["a".to_owned()]);
         trial.output(&fake).await;
         let heard = fake.heard.lock().unwrap().clone();
         let new = heard.iter().find(|m| m["method"] == "session/new").unwrap();
         assert_eq!(new["params"]["_meta"]["claudeCode"], expected, "{agent_input}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_is_held_to_the_grants_of_the_agent() {
+    let input = json!({"claude_code_options": {"settingSources": ["user"], "disallowedTools": ["Write"]}});
+    let mut trial = trial_with(json!({ "agent_input": input }), &[], None).await;
+    trial.job.options.setup.blocked_commands = vec!["gh".into()];
+    let fake = fake([vec![says("ok"), ended()]]);
+    trial.output(&fake).await;
+    let heard = fake.heard.lock().unwrap().clone();
+    let new = heard.iter().find(|m| m["method"] == "session/new").unwrap();
+    let expected = json!({"strictMcpConfig": true, "settingSources": [], "disallowedTools": ["Write", "Bash(gh:*)"]});
+    assert_eq!(new["params"]["_meta"]["claudeCode"]["options"], expected);
 }
 
 /// An agent that calls itself `name`, offers `models` and refuses any other.
