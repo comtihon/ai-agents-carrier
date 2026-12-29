@@ -12,6 +12,7 @@ mod agents_uploads;
 mod agents_world;
 mod approvers;
 mod apps;
+mod autoclean;
 mod binary;
 mod chat;
 mod dynamic;

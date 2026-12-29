@@ -59,6 +59,16 @@ const NEW: &[(&str, Permission)] = &[
     ("POST /api/v1/definition-repos/{}/restore", Permission::Write),
     ("GET /api/v1/backup-state", Permission::Read),
     ("GET /api/v1/integrations/{}/dependents", Permission::Read),
+    ("GET /api/v1/autoclean", Permission::Read),
+    ("GET /api/v1/autoclean/settings", Permission::Read),
+    ("PUT /api/v1/autoclean/settings", Permission::Write),
+    ("POST /api/v1/autoclean/preview", Permission::Write),
+    ("GET /api/v1/autoclean/log", Permission::Read),
+    ("GET /api/v1/autoclean/trash", Permission::Read),
+    ("POST /api/v1/autoclean/trash/{}/restore", Permission::Write),
+    ("GET /api/v1/autoclean/pins", Permission::Read),
+    ("PUT /api/v1/autoclean/pins/{}/{}", Permission::Write),
+    ("DELETE /api/v1/autoclean/pins/{}/{}", Permission::Delete),
     ("PUT /api/v1/integrations/{}/enabled", Permission::Write),
 ];
 
@@ -157,7 +167,7 @@ async fn open_routes_are_the_public_paths() {
 async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
-    assert_eq!(jobs.len(), 13);
+    assert_eq!(jobs.len(), 14);
 }
 
 /// The compiler's tests use stand-ins for the types of other crates; these

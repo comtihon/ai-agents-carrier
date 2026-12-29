@@ -1,0 +1,392 @@
+//! Autoclean through the HTTP API and its system workflow. It deletes what
+//! people made, so most of this is about what it must leave alone.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use carrier_core::model::{AgentDefinition, Caller, Document, Run, RunStatus, WorkflowDefinition};
+use carrier_core::ports::{Repository, StartRun};
+use carrier_core::{json, Result, Value};
+use carrier_server::app::{Foundation, Plugin};
+use carrier_server::plugins::autoclean::{AutocleanPlugin, CleanedKind, LastUse, Unrecorded};
+use carrier_steps::approvals::ApprovalCase;
+use carrier_steps::scripts::ScriptDefinition;
+use carrier_store::Store;
+use chrono::{DateTime, TimeDelta, Utc};
+
+use crate::access::{Guarded, ADMINS_WRITE};
+use crate::support::Api;
+
+const AUTOCLEAN: &str = "/api/v1/autoclean";
+
+/// Scripts and agents by the days since they were last used.
+struct Used(BTreeMap<String, i64>);
+
+#[async_trait]
+impl LastUse for Used {
+    async fn last_used(&self, _: CleanedKind) -> Result<BTreeMap<String, DateTime<Utc>>> {
+        Ok(self.0.iter().map(|(id, days)| (id.clone(), ago(*days))).collect())
+    }
+    async fn is_recorded(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+fn ago(days: i64) -> DateTime<Utc> {
+    // Whole seconds: stores keep no finer ones than milliseconds.
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    now - TimeDelta::days(days)
+}
+
+struct World {
+    api: Api,
+    store: Store,
+    agents: Arc<dyn Repository<AgentDefinition>>,
+    workflows: Arc<dyn Repository<WorkflowDefinition>>,
+}
+
+impl World {
+    async fn new(used: &[(&str, i64)]) -> Self {
+        let used = used.iter().map(|(id, days)| ((*id).to_owned(), *days)).collect();
+        Self::with(Arc::new(Used(used))).await
+    }
+
+    async fn with(usage: Arc<dyn LastUse>) -> Self {
+        Self::at(usage, Utc::now).await
+    }
+
+    /// Stores say themselves when a run last changed, so runs only get old by
+    /// a clock that is ahead.
+    async fn later() -> Self {
+        Self::at(Arc::new(Unrecorded), || Utc::now() + TimeDelta::days(100)).await
+    }
+
+    async fn at(usage: Arc<dyn LastUse>, clock: fn() -> DateTime<Utc>) -> Self {
+        let foundation = Foundation::memory(&[]).unwrap();
+        let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(AutocleanPlugin::new(usage).with_clock(clock))];
+        let (store, workflows) = (foundation.store.clone(), Arc::clone(&foundation.workflows));
+        let api = Api::from(foundation, plugins).await;
+        api.app.services.integrations.seed().await;
+        Self { api, agents: store.repository(), workflows, store }
+    }
+
+    async fn put<T: Document>(&self, item: Value) {
+        let stored: Arc<dyn Repository<T>> = self.store.repository();
+        stored.put(&serde_json::from_value(item).unwrap()).await.unwrap();
+    }
+
+    async fn script(&self, id: &str, more: Value) {
+        let old = ago(400);
+        let mut script = json!({ "id": id, "name": id, "code": "x = 1", "visibility": "public",
+                                 "created_at": old, "updated_at": old });
+        script.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.put::<ScriptDefinition>(script).await;
+    }
+
+    async fn agent(&self, id: &str, more: Value) {
+        let old = ago(400);
+        let mut agent = json!({ "id": id, "name": format!("Agent {id}"), "visibility": "public",
+                                "created_at": old, "updated_at": old });
+        agent.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.agents.put(&serde_json::from_value(agent).unwrap()).await.unwrap();
+    }
+
+    async fn run(&self, id: &str, status: RunStatus, days: i64) {
+        self.store_run(Run { status, created_at: ago(days), updated_at: ago(days), ..Run::new(id, "w", "") }).await;
+    }
+
+    async fn store_run(&self, run: Run) {
+        self.store.runs().create(&run).await.unwrap();
+    }
+
+    async fn pin(&self, kind: &str, id: &str) {
+        let done = self.api.call("PUT", &format!("{AUTOCLEAN}/pins/{kind}/{id}"), None).await;
+        assert_eq!(done.status.as_u16(), 204);
+    }
+
+    async fn exists(&self, id: &str) -> bool {
+        self.store.runs().get(id).await.unwrap().is_some()
+    }
+
+    async fn rules(&self, settings: Value) {
+        self.api.call("PUT", &format!("{AUTOCLEAN}/settings"), Some(&settings)).await.expect(200);
+    }
+
+    async fn preview(&self, settings: Value) -> Value {
+        self.api.post(&format!("{AUTOCLEAN}/preview"), settings).await.expect(200)
+    }
+
+    /// Run the system workflow; what the job said.
+    async fn sweep(&self) -> Value {
+        let services = &self.api.app.services;
+        let workflows = services.workflows.list(&Caller::System).await.unwrap();
+        let shipped = |workflow: &&WorkflowDefinition| workflow.default_key.as_deref() == Some("autoclean");
+        let workflow_id = workflows.iter().find(shipped).expect("no autoclean workflow").id.clone();
+        let request = StartRun { workflow_id, ..StartRun::default() };
+        let run = services.runs.start_as(&Caller::System, request).await.unwrap();
+        services.runs.idle().await;
+        let run = services.runs.get(&Caller::System, &run.id).await.unwrap();
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
+        run.state["result"].clone()
+    }
+
+    async fn script_ids(&self) -> Vec<String> {
+        let stored: Arc<dyn Repository<ScriptDefinition>> = self.store.repository();
+        let mut ids: Vec<_> = stored.list().await.unwrap().into_iter().map(|script| script.id).collect();
+        ids.sort();
+        ids
+    }
+
+    async fn agent_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.agents.list().await.unwrap().into_iter().map(|agent| agent.id).collect();
+        ids.sort();
+        ids
+    }
+}
+
+fn everything() -> Value {
+    json!({ "runs": { "enabled": true, "combine": "or", "successful": true, "failed": true,
+                      "older_than": { "value": 1, "unit": "hours" } } })
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_until_somebody_says_so() {
+    let world = World::new(&[("old", 400)]).await;
+    world.script("old", json!({})).await;
+    world.agent("old", json!({})).await;
+    world.run("old", RunStatus::Completed, 400).await;
+    let done = world.sweep().await;
+    assert_eq!((&done["scripts"], &done["agents"], &done["runs"]), (&json!(0), &json!(0), &json!(0)));
+    assert_eq!((world.script_ids().await, world.exists("old").await), (vec!["old".to_owned()], true));
+    assert!(world.agent_ids().await.contains(&"old".to_owned()));
+    let log = world.api.get(&format!("{AUTOCLEAN}/log")).await.expect(200);
+    assert_eq!(log["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn runs_that_are_needed_stay_under_the_widest_rule() {
+    let world = World::later().await;
+    world.rules(everything()).await;
+    for status in RunStatus::INCOMPLETE {
+        world.run(&format!("{status:?}"), status, 400).await;
+    }
+    let child = |id: &str, parent: &str, status| Run {
+        parent_run_id: Some(parent.into()),
+        status,
+        created_at: ago(400),
+        updated_at: ago(400),
+        ..Run::new(id, "w", "")
+    };
+    // Started by one that goes on, also two levels up, and one that started one.
+    world.store_run(child("child", "WaitingAgent", RunStatus::Completed)).await;
+    world.store_run(child("grandchild", "child", RunStatus::Completed)).await;
+    world.run("parent", RunStatus::Completed, 400).await;
+    world.store_run(child("open-child", "parent", RunStatus::WaitingApproval)).await;
+    // Its approval is not decided.
+    world.run("undecided", RunStatus::Failed, 400).await;
+    world.put::<ApprovalCase>(json!({ "id": "c1", "status": "pending", "run_id": "undecided" })).await;
+    world.run("decided", RunStatus::Failed, 400).await;
+    world.put::<ApprovalCase>(json!({ "id": "c2", "status": "approved", "run_id": "decided" })).await;
+    // In somebody's hands.
+    let lease = Some(Utc::now() + TimeDelta::days(101));
+    world.store_run(Run { lease_expires_at: lease, ..child("held", "", RunStatus::Failed) }).await;
+    world.run("pinned", RunStatus::Completed, 400).await;
+    world.pin("run", "pinned").await;
+    world.run("free", RunStatus::Completed, 400).await;
+
+    let preview = world.preview(everything()).await;
+    assert_eq!(preview["runs"]["count"], 2, "{preview}");
+    let done = world.sweep().await;
+    assert_eq!((&done["runs"], &done["errors"]), (&json!(2), &json!([])));
+    assert!(!world.exists("free").await && !world.exists("decided").await);
+    for id in [
+        "Running",
+        "WaitingApproval",
+        "WaitingAgent",
+        "WaitingQuota",
+        "child",
+        "grandchild",
+        "parent",
+        "open-child",
+        "undecided",
+        "held",
+        "pinned",
+    ] {
+        assert!(world.exists(id).await, "{id} was deleted");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_just_ended_stays() {
+    let world = World::new(&[]).await;
+    world.rules(everything()).await;
+    world.run("now", RunStatus::Completed, 400).await;
+    assert_eq!(world.sweep().await["runs"], 0);
+    assert!(world.exists("now").await);
+}
+
+#[tokio::test]
+async fn the_latest_runs_of_each_workflow_stay_under_or() {
+    let world = World::later().await;
+    let mut rule = everything();
+    rule["runs"]["keep_latest"] = json!(3);
+    world.rules(rule).await;
+    for days in 1..=6 {
+        world.run(&format!("w{days}"), RunStatus::Completed, days).await;
+    }
+    let other = |id: &str| Run {
+        created_at: ago(300),
+        updated_at: ago(300),
+        status: RunStatus::Failed,
+        ..Run::new(id, "x", "")
+    };
+    world.store_run(other("x1")).await;
+    // Unfinished ones do not count as the latest.
+    world.run("open", RunStatus::WaitingApproval, 0).await;
+    assert_eq!(world.sweep().await["runs"], 3);
+    for (id, stays) in [("w1", true), ("w3", true), ("w4", false), ("w6", false), ("x1", true), ("open", true)] {
+        assert_eq!(world.exists(id).await, stays, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn an_item_without_usage_data_is_never_unused() {
+    let settings = json!({ "scripts": { "mode": "unused", "days": 30 }, "agents": { "mode": "both", "days": 30 } });
+    let world = World::with(Arc::new(Unrecorded)).await;
+    world.script("a", json!({})).await;
+    world.agent("a", json!({})).await;
+    world.rules(settings.clone()).await;
+    let preview = world.preview(settings).await;
+    assert_eq!((&preview["scripts"]["count"], &preview["scripts"]["unknown"]), (&json!(0), &json!(1)));
+    assert_eq!(preview["agents"]["count"], 0);
+    world.sweep().await;
+    assert_eq!(world.script_ids().await, ["a"]);
+    assert!(world.agent_ids().await.contains(&"a".to_owned()));
+    assert_eq!(world.api.get(AUTOCLEAN).await.expect(200)["usage_known"], false);
+}
+
+#[tokio::test]
+async fn unused_scripts_go_and_protected_ones_stay() {
+    let unused = ["gone", "synced", "pinned", "running", "edited"].map(|id| (id, 60));
+    let world = World::new(&[&unused[..], &[("used", 3)]].concat()).await;
+    world.script("gone", json!({})).await;
+    world.script("used", json!({})).await;
+    world.script("unknown", json!({})).await;
+    world.script("synced", json!({ "source": { "repo_id": "market", "path": "scripts/synced.yaml" } })).await;
+    world.script("edited", json!({ "updated_at": ago(2) })).await;
+    world.script("pinned", json!({})).await;
+    world.pin("script", "pinned").await;
+    // A run that waits still needs it, although no workflow has it any more.
+    world.script("running", json!({})).await;
+    let step = json!({ "id": "p", "type": "python", "script_id": "running" });
+    let definition = Some(json!({ "id": "w", "name": "W", "steps": [step] }));
+    world
+        .store_run(Run {
+            status: RunStatus::WaitingApproval,
+            workflow_definition: definition,
+            ..Run::new("r", "w", "")
+        })
+        .await;
+
+    world.rules(json!({ "scripts": { "mode": "unused", "days": 30 } })).await;
+    assert_eq!(world.sweep().await["scripts"], 1);
+    assert_eq!(world.script_ids().await, ["edited", "pinned", "running", "synced", "unknown", "used"]);
+}
+
+#[tokio::test]
+async fn unreferenced_agents_go_and_named_ones_stay() {
+    let world = World::new(&[]).await;
+    for id in ["gone", "by-id", "by-role", "in-list", "at-the-end"] {
+        world.agent(id, json!({})).await;
+    }
+    world.agent("by-role", json!({ "roles": ["surveyor"] })).await;
+    world.agent("shipped", json!({ "managed_by": "integration:github" })).await;
+    world.agent("builtin", json!({ "builtin": true })).await;
+    world.agent("new", json!({ "updated_at": ago(1) })).await;
+    let workflow = json!({
+        "id": "w", "name": "W", "visibility": "private", "owner_id": "somebody", "enabled": false,
+        "steps": [
+            { "id": "a", "type": "agent", "agent_id": "by-id" },
+            { "id": "b", "type": "agent", "role": "surveyor" },
+            { "id": "c", "type": "dynamic", "options": { "agents": ["in-list"] } },
+        ],
+        "on_finish": [{ "id": "d", "type": "agent", "agent_id": "at-the-end" }],
+    });
+    world.workflows.put(&serde_json::from_value(workflow).unwrap()).await.unwrap();
+    let before = world.agent_ids().await;
+    world.rules(json!({ "agents": { "mode": "unreferenced" } })).await;
+    assert_eq!(world.sweep().await["agents"], 1);
+    let after = world.agent_ids().await;
+    assert_eq!(after, before.into_iter().filter(|id| id != "gone").collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_cleaned_item_comes_back_as_it_was_and_stays() {
+    let world = World::new(&[]).await;
+    world.script("tidy", json!({ "visibility": "private", "owner_id": "ann", "description": "Tidies" })).await;
+    let stored: Arc<dyn Repository<ScriptDefinition>> = world.store.repository();
+    let before = stored.get("tidy").await.unwrap();
+    world.rules(json!({ "scripts": { "mode": "unreferenced" } })).await;
+    world.sweep().await;
+    assert!(world.script_ids().await.is_empty());
+
+    let log = world.api.get(&format!("{AUTOCLEAN}/log")).await.expect(200);
+    assert_eq!((&log["entries"][0]["scripts"], &log["entries"][0]["items"][0]["id"]), (&json!(1), &json!("tidy")));
+    let trash = world.api.get(&format!("{AUTOCLEAN}/trash")).await.expect(200);
+    let entry = &trash["items"][0];
+    assert_eq!((&entry["kind"], &entry["item_id"]), (&json!("script"), &json!("tidy")));
+    let path = format!("{AUTOCLEAN}/trash/{}/restore", entry["id"].as_str().unwrap());
+
+    // Somebody made a new one meanwhile: that one stays.
+    world.script("tidy", json!({ "code": "new" })).await;
+    world.api.post(&path, json!({})).await.expect(409);
+    assert_eq!(world.api.get(&format!("{AUTOCLEAN}/pins")).await.expect(200)["pins"], json!([]));
+    stored.delete("tidy").await.unwrap();
+
+    world.api.post(&path, json!({})).await.expect(200);
+    assert_eq!(stored.get("tidy").await.unwrap(), before);
+    world.api.post(&path, json!({})).await.expect(404);
+    world.sweep().await;
+    assert_eq!(world.script_ids().await, ["tidy"]);
+}
+
+#[tokio::test]
+async fn settings_that_make_no_sense_are_refused_and_change_nothing() {
+    let world = World::new(&[]).await;
+    let path = format!("{AUTOCLEAN}/settings");
+    let good = json!({ "runs": { "enabled": true, "keep_latest": 5 } });
+    let stored = world.api.call("PUT", &path, Some(&good)).await.expect(200);
+    for wrong in [
+        json!({ "runs": { "enabled": true } }),
+        json!({ "runs": { "enabled": true, "successful": true, "failed": true, "combine": "and" } }),
+        json!({ "scripts": { "mode": "unused", "days": 0 } }),
+        json!({ "unknown": true }),
+    ] {
+        world.api.call("PUT", &path, Some(&wrong)).await.expect(422);
+        world.api.post(&format!("{AUTOCLEAN}/preview"), wrong).await.expect(422);
+    }
+    assert_eq!(world.api.get(&path).await.expect(200), stored);
+}
+
+#[tokio::test]
+async fn only_super_admins_have_a_say() {
+    let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(AutocleanPlugin::new(Arc::new(Unrecorded)))];
+    let guarded = Guarded::with(&ADMINS_WRITE, plugins).await;
+    let (ann, root) = (guarded.token("ann", "WRITER"), guarded.token("root", "ADMIN"));
+    for (method, path) in [
+        ("GET", ""),
+        ("GET", "/settings"),
+        ("PUT", "/settings"),
+        ("POST", "/preview"),
+        ("GET", "/log"),
+        ("GET", "/trash"),
+        ("POST", "/trash/x/restore"),
+        ("GET", "/pins"),
+        ("PUT", "/pins/script/x"),
+        ("DELETE", "/pins/script/x"),
+    ] {
+        guarded.call(Some(&ann), method, &format!("{AUTOCLEAN}{path}"), json!({})).await.expect(403);
+    }
+    guarded.call(Some(&root), "GET", AUTOCLEAN, json!({})).await.expect(200);
+}

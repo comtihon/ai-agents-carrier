@@ -129,6 +129,18 @@ POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or
 GET    /api/v1/integrations/{integration}/dependents    github, sentry or gbrain: the workflows and agents that need it, whether it is on and can be deleted (super admin)
 PUT    /api/v1/integrations/{integration}/enabled       body {enabled}: turn it off or on; its settings stay (super admin)
 
+# Autoclean (super admin; see autoclean.md)
+GET    /api/v1/autoclean                      the last pass, the size of the trash, whether usage is recorded
+GET    /api/v1/autoclean/settings             the rules
+PUT    /api/v1/autoclean/settings             store them
+POST   /api/v1/autoclean/preview              body: rules, not stored → what they would delete now; deletes nothing
+GET    /api/v1/autoclean/log[?limit=]         what was deleted and why, newest first
+GET    /api/v1/autoclean/trash                deleted scripts and agents
+POST   /api/v1/autoclean/trash/{id}/restore   bring one back, pinned; 409 when its id is taken
+GET    /api/v1/autoclean/pins                 what is never cleaned
+PUT    /api/v1/autoclean/pins/{kind}/{id}     never clean this script, agent or run
+DELETE /api/v1/autoclean/pins/{kind}/{id}     let the rules apply to it again
+
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)
 POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
