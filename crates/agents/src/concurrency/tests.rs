@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use carrier_core::model::{Caller, Run, WorkflowDefinition};
 use carrier_core::ports::{AccessPolicy, RunStore};
 use carrier_core::Value;
@@ -30,30 +32,114 @@ fn entry(id: &str) -> Entry {
     Entry { id: id.into(), run_id: "r".into(), step_id: id.into(), agent_id: "a".into(), workflow_id: "w".into() }
 }
 
-#[test]
-fn keys_round_trip() {
-    for key in ["agent:x", "runner:rnr-1:claude", "runner:rnr-1:"] {
-        assert_eq!(RuntimeKey::parse(key).unwrap().to_string(), key);
+const KEY: &str = "runner:m:claude";
+
+/// An agent on the machine `m`.
+fn on_machine(id: &str, acp_agent: Value, limit: Value) -> Value {
+    json!({"id": id, "default_runtime": "runner", "runner_id": "m", "acp_agent": acp_agent, "max_concurrency": limit})
+}
+
+fn machine(limits: Value) -> Value {
+    json!({"id": "m", "default_agent": "claude", "agent_concurrency": limits})
+}
+
+impl World {
+    /// A claim of agent `agent` on its machine, waiting since `since` seconds.
+    async fn claim(&self, agent: &str, id: &str, since: i64) -> Slot {
+        let agent = self.store.repository::<AgentDefinition>().get(agent).await.unwrap().unwrap();
+        let runner = self.store.repository::<Runner>().get("m").await.unwrap();
+        let since = DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(since);
+        self.slots.slot(&agent, runner.as_ref(), entry(id), since).await.unwrap()
     }
-    assert_eq!(RuntimeKey::parse("other"), None);
+
+    async fn held(&self, key: &str) -> Vec<String> {
+        self.store.leases().inspect(key).await.unwrap().0.into_iter().map(|lease| lease.holder).collect()
+    }
+
+    async fn limits(&self) -> Vec<(String, u32)> {
+        self.slots.limits().await.unwrap().iter().map(|(k, l)| (k.to_string(), *l)).collect()
+    }
+}
+
+fn place(slot: Option<Queued>) -> Option<(&'static str, usize)> {
+    slot.map(|queued| (queued.stage, queued.position))
 }
 
 #[tokio::test]
-async fn the_lowest_limit_counts() {
-    let on_runner = |id: &str, acp: Value, limit: Value| json!({"id": id, "default_runtime": "runner", "runner_id": "m", "acp_agent": acp, "max_concurrency": limit});
+async fn agents_and_machines_have_limits_of_their_own() {
+    let agents = [
+        on_machine("one", json!("claude"), json!(3)),
+        on_machine("two", Value::Null, json!(2)),
+        on_machine("three", json!("codex"), Value::Null),
+        json!({"id": "pod", "default_runtime": "k8s", "max_concurrency": 1}),
+    ];
+    let mut runner = machine(json!({"claude": 4, "codex": 5}));
+    let limits = |runner: &Value| {
+        let (agents, runner) = (agents.clone(), runner.clone());
+        async move { world(&agents, &[runner]).await.limits().await }
+    };
+    let named = |claude| {
+        [("agent:one", 3), ("agent:pod", 1), ("agent:two", 2), (KEY, claude), ("runner:m:codex", 5)]
+            .map(|(key, limit): (&str, u32)| (key.to_owned(), limit))
+    };
+    assert_eq!(limits(&runner).await, named(4));
+    // Its limits are not carrier's to write, so the lowest counts as ever.
+    runner["source"] = json!({"repo_id": "x", "repo_name": "x", "path": "", "commit": "", "mode": "", "blob": ""});
+    assert_eq!(limits(&runner).await, named(2));
+}
+
+#[tokio::test]
+async fn a_machine_is_not_held_for_a_step_that_waits_for_its_agent() {
     let world = world(
-        &[
-            on_runner("one", json!("claude"), json!(3)),
-            on_runner("two", Value::Null, json!(2)),
-            on_runner("three", json!("codex"), Value::Null),
-            json!({"id": "pod", "default_runtime": "k8s", "max_concurrency": 1}),
-        ],
-        &[json!({"id": "m", "default_agent": "claude", "agent_concurrency": {"claude": 4, "codex": 5}})],
+        &[on_machine("a", json!("claude"), json!(1)), on_machine("b", json!("claude"), Value::Null)],
+        &[machine(json!({"claude": 2}))],
     )
     .await;
-    let limits: Vec<(String, u32)> =
-        world.slots.limits().await.unwrap().iter().map(|(k, l)| (k.to_string(), *l)).collect();
-    assert_eq!(limits, [("agent:pod".into(), 1), ("runner:m:claude".into(), 2), ("runner:m:codex".into(), 5)]);
+    let mut first = world.claim("a", "first", 1).await;
+    assert_eq!(first.keys(), ["agent:a", KEY]);
+    assert_eq!(place(first.try_acquire().await.unwrap()), None);
+    let mut second = world.claim("a", "second", 2).await;
+    assert_eq!(place(second.try_acquire().await.unwrap()), Some(("agent", 1)));
+    // It is not in the way of an agent that came later.
+    let mut other = world.claim("b", "other", 3).await;
+    assert_eq!(other.keys(), [KEY]);
+    assert_eq!(place(other.try_acquire().await.unwrap()), None);
+
+    // Its agent is free now, the machine is not.
+    let mut late = world.claim("b", "late", 4).await;
+    assert_eq!(place(late.try_acquire().await.unwrap()), Some(("runtime", 1)));
+    first.release().await;
+    assert_eq!(place(late.try_acquire().await.unwrap()), None);
+    assert_eq!(place(second.try_acquire().await.unwrap()), Some(("runtime", 1)));
+    assert_eq!((world.held("agent:a").await, world.held(KEY).await.len()), (vec!["second".to_owned()], 2));
+    // While it queues there, it keeps its turn with the agent.
+    let mut third = world.claim("a", "third", 0).await;
+    assert_eq!(place(third.try_acquire().await.unwrap()), Some(("agent", 1)));
+    other.release().await;
+    assert_eq!(place(second.try_acquire().await.unwrap()), None);
+    second.release().await;
+    assert_eq!(place(third.try_acquire().await.unwrap()), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_slots_are_kept_alive_and_given_back() {
+    let world = world(&[on_machine("a", json!("claude"), json!(1))], &[machine(json!({"claude": 1}))]).await;
+    let mut slot = world.claim("a", "one", 0).await;
+    slot.acquire().await.unwrap();
+    // The other process still has them, and this agent goes on.
+    let mut again = world.claim("a", "again", 0).await;
+    again.retake().await.unwrap();
+    assert_eq!([world.held("agent:a").await.len(), world.held(KEY).await.len()], [2, 2]);
+    again.release().await;
+    for key in ["agent:a", KEY] {
+        world.store.leases().release(key, "one").await.unwrap();
+    }
+    // Lost leases come back with the next beat.
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    assert_eq!([world.held("agent:a").await, world.held(KEY).await], [["one"], ["one"]]);
+    slot.release().await;
+    assert!(world.store.leases().keys("").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -70,7 +156,8 @@ async fn slots_are_given_in_order_and_once() {
         }
     };
     assert_eq!(ask("one", 0).await, None);
-    assert_eq!(ask("three", 3).await, Some(Queued { limit: 1, position: 1, holders: 1 }));
+    let queued = Queued { stage: "agent", key: "agent:a".into(), limit: 1, position: 1, holders: 1 };
+    assert_eq!(ask("three", 3).await, Some(queued));
     // It waits longer, although it asks later.
     assert_eq!(ask("two", 2).await.unwrap().position, 1);
     assert_eq!(ask("three", 3).await.unwrap().position, 2);
@@ -80,24 +167,10 @@ async fn slots_are_given_in_order_and_once() {
     assert_eq!(ask("two", 2).await, None);
 }
 
-#[tokio::test]
-async fn who_is_next_asks_most_often() {
-    let slots = world(&[], &[]).await.slots;
-    let looks = |slots: &Slots| {
-        [1, 3, 500].map(|position| slots.look_again(Queued { limit: 1, position, holders: 1 }).as_millis())
-    };
-    assert_eq!(looks(&slots), [2000, 6000, 20_000]);
-    let with = |ttl, poll| slots.clone().with_timing(Duration::from_secs(ttl), Duration::from_secs(poll));
-    assert_eq!(looks(&with(120, 5)), [5000, 15_000, 20_000]);
-    // A place must survive a late look.
-    assert_eq!(looks(&with(3, 5)), [1000, 1000, 1000]);
-    assert_eq!(looks(&with(120, 0)), [100, 300, 20_000]);
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_lease_lives_as_long_as_the_deployment_says() {
     let world = world(&[], &[]).await;
-    let slots = world.slots.clone().with_timing(Duration::from_secs(8), Duration::from_secs(1));
+    let slots = world.slots.clone().with_timing(SlotTiming::new(Duration::from_secs(8), Duration::from_secs(1)));
     let mut slot =
         slots.slot(&agent_with("a", json!({"max_concurrency": 1})), None, entry("one"), Utc::now()).await.unwrap();
     slot.acquire().await.unwrap();
@@ -122,7 +195,7 @@ async fn without_a_limit_nothing_is_counted() {
     let world = world(&[], &[]).await;
     let mut slot = world.slots.slot(&agent_with("a", json!({})), None, entry("one"), Utc::now()).await.unwrap();
     slot.acquire().await.unwrap();
-    assert_eq!(slot.key(), None);
+    assert!(slot.keys().is_empty());
     assert_eq!(world.store.leases().inspect("agent:a").await.unwrap(), (vec![], vec![]));
 }
 
@@ -133,6 +206,8 @@ fn limits_merge() {
     let merged = merge_limits(&current, &change(&[("claude", None), ("codex", Some(0)), (" new ", Some(4))])).unwrap();
     assert_eq!(merged, BTreeMap::from([("new".to_owned(), 4)]));
     assert!(merge_limits(&current, &change(&[(" ", Some(1))])).is_err());
+    let unnamed = BTreeMap::from([(String::new(), 2)]);
+    assert!(merge_limits(&unnamed, &change(&[("", None)])).unwrap().is_empty());
 }
 
 struct Everybody;
@@ -159,8 +234,8 @@ async fn the_view_names_who_holds_and_who_waits() {
         let entry = Entry { workflow_id: workflow_id.into(), ..entry(id) };
         let mut slot =
             world.slots.slot(&agent, None, entry, Utc::now() + chrono::TimeDelta::seconds(since)).await.unwrap();
-        if slot.try_acquire().await.unwrap().is_some() {
-            slot.describe().await;
+        if let Some(queued) = slot.try_acquire().await.unwrap() {
+            slot.describe(&queued.key).await;
         }
         claims.push(slot);
     }

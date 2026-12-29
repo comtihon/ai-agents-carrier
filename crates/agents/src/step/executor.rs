@@ -294,11 +294,12 @@ impl AgentExecutor {
         Ok(last.is_some_and(|r| r.status != TaskStatus::Working || r.acp.is_some() || r.agent_url.is_some()))
     }
 
-    /// Give up the place the task of `call` has in the queue of its runtime.
+    /// Give up the places the task of `call` has in the queues of its agent and
+    /// its runtime.
     pub(super) async fn leave_queue(&self, call: &AgentCall<'_>) -> Result<()> {
         let attempts = task::attempts(&*self.desk.tasks, call).await?;
         let Some(last) = task::latest(call, &attempts).filter(|last| task::is_open(last)) else { return Ok(()) };
-        if let Some(key) = &last.slot {
+        for key in last.slot_keys() {
             self.desk.slots.release(key, &last.id).await?;
         }
         self.desk.forget_wait(last).await

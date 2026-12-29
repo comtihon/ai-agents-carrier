@@ -8,7 +8,7 @@ use carrier_core::{json, live, Result, Value};
 use chrono::{DateTime, Utc};
 
 use super::{Assignment, Desk};
-use crate::concurrency::Slot;
+use crate::concurrency::{Queued, Slot};
 use crate::model::{edit, AgentTaskRecord, TaskStatus, TaskWait, WaitKind};
 use crate::progress::Notes;
 
@@ -80,15 +80,12 @@ impl Desk {
         Ok(())
     }
 
-    /// Get the task a slot of its runtime; when to ask again if there is none.
+    /// Get the task the slots of its agent and its runtime; when to ask again
+    /// if one is not free.
     pub(crate) async fn admit(&self, job: &Assignment, slot: &mut Slot) -> Result<Option<Duration>> {
         let queued = slot.try_acquire().await?;
-        let key = slot.key().map(str::to_owned);
         let record = self.record(job).await?;
-        if record.slot != key {
-            // Also while it queues: the end of the run frees its place.
-            self.update(job, |record| record.slot.clone_from(&key)).await?;
-        }
+        self.note_slots(job, &record, slot.keys()).await?;
         let Some(place) = queued else {
             if record.wait.is_some_and(|wait| wait.kind == WaitKind::Slot) {
                 self.waited(job).await?;
@@ -96,17 +93,39 @@ impl Desk {
             }
             return Ok(None);
         };
-        let key = key.unwrap_or_default();
-        if record.wait.is_none_or(|wait| wait.kind != WaitKind::Slot) {
-            slot.describe().await;
+        let Queued { stage, key, limit, position, holders } = place;
+        let before = record.wait.filter(|wait| wait.kind == WaitKind::Slot);
+        let same_queue = before.as_ref().is_some_and(|wait| wait.shown["key"] == json!(key));
+        if !same_queue {
+            slot.describe(&key).await;
         }
-        let line = format!("⏳ queued for {key} (position {}, limit {})", place.position, place.limit);
+        let line = format!("⏳ queued for {key} (position {position}, limit {limit})");
+        if before.is_some() && !same_queue {
+            job.notes.add(&line).await;
+        }
         let shown = json!({
-            "key": key, "limit": place.limit, "position": place.position, "holders": place.holders,
+            "stage": stage, "key": key, "limit": limit, "position": position, "holders": holders,
             "agent_id": job.task.agent.id,
         });
         self.wait(job, WaitKind::Slot, &line, shown).await?;
-        Ok(Some(self.slots.look_again(place)))
+        Ok(Some(self.slots.timing().look_again(position)))
+    }
+
+    /// Record which slots the task holds or queues for, also while it queues:
+    /// the end of the run frees them. Those it has no use for any more are
+    /// freed now; its pool moved it to another machine, say.
+    async fn note_slots(&self, job: &Assignment, record: &AgentTaskRecord, keys: Vec<String>) -> Result<()> {
+        if record.slots == keys && record.slot.as_ref() == keys.last() {
+            return Ok(());
+        }
+        for old in record.slot_keys().filter(|old| !keys.contains(old)) {
+            self.slots.release(old, &record.id).await?;
+        }
+        self.update(job, |record| {
+            record.slot = keys.last().cloned();
+            record.slots.clone_from(&keys);
+        })
+        .await
     }
 }
 

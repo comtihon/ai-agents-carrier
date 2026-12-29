@@ -136,6 +136,15 @@ pub trait Background: Send + Sync {
     async fn run(&self, stop: CancellationToken);
 }
 
+/// A change of stored data that this version needs.
+#[async_trait]
+pub trait Upgrade: Send + Sync {
+    /// Called on every start before anything runs, by several replicas at once
+    /// and beside ones of the version before. The process does not start
+    /// without it.
+    async fn upgrade(&self) -> Result<()>;
+}
+
 /// Work that goes on beside the runs and has to outlive them when the process
 /// stops or hands over to its successor.
 #[async_trait]
@@ -166,6 +175,7 @@ pub struct Extensions {
     /// Served beside the built-in ones; a path taken twice fails the build.
     pub routes: Routes,
     pub background: Vec<Arc<dyn Background>>,
+    pub upgrades: Vec<Arc<dyn Upgrade>>,
     pub closing: Vec<Arc<dyn Closing>>,
 }
 
@@ -180,6 +190,7 @@ impl Extensions {
         self.integrations.extend(other.integrations);
         self.probes.extend(other.probes);
         self.background.extend(other.background);
+        self.upgrades.extend(other.upgrades);
         self.closing.extend(other.closing);
         Self {
             llms: self.llms.or(other.llms),
