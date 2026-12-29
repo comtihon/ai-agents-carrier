@@ -51,25 +51,46 @@ impl Bench {
     }
 
     async fn call(&self, changes: Value) -> Value {
+        let arguments = json!({
+            "owner": "acme", "repo": "api", "pullNumber": 7, "head_sha": "abc123", "message": "fix: lock",
+            "files": [{"path": "lock.json"}],
+        });
+        self.call_tool("upload_files", with(arguments, changes)).await
+    }
+
+    async fn call_tool(&self, tool: &str, arguments: Value) -> Value {
         let options = json!({"repositories": ["acme/api"], "permissions": {"contents": "write"}});
         let grant = AgentGrant {
             run_id: "r".into(),
-            mcp: [("github".to_owned(), vec!["upload_files".to_owned()])].into(),
+            mcp: [("github".to_owned(), vec![tool.to_owned()])].into(),
             mcp_opts: [("github".to_owned(), object(options))].into(),
             ..AgentGrant::default()
         };
         let bearer = format!("Bearer {}", self.grants.mint(grant, None).await.unwrap());
         let sender = Sender { url: "https://carrier.example/mcp/proxy/github", ..sender(&bearer) };
         let session = self.broker().admit("github", &sender).await.unwrap();
-        let arguments = json!({
-            "owner": "acme", "repo": "api", "pullNumber": 7, "head_sha": "abc123", "message": "fix: lock",
-            "files": [{"path": "lock.json"}],
-        });
-        session.call_tool("upload_files", object(with(arguments, changes))).await.unwrap()
+        session.call_tool(tool, object(arguments)).await.unwrap()
     }
 
     async fn announce(&self, files: Value) -> Handed {
-        let called = self.call(json!({ "files": files })).await;
+        Self::handed(self.call(json!({ "files": files })).await)
+    }
+
+    /// Pull request 7 conflicts in `lock.json` and `a.py`.
+    async fn in_conflict() -> Self {
+        let bench = Self::new().await;
+        let files = |lock, code| [("lock.json", "100755", lock), ("a.py", FILE, code)];
+        bench.hub.diverged(&files("1", "1\n"), &files("2", "2\n"), &files("3", "3\n"));
+        bench
+    }
+
+    async fn merge(&self, files: Value) -> Value {
+        let arguments = json!({"owner": "acme", "repo": "api", "pullNumber": 7, "head_sha": "abc123",
+                               "base_sha": "tip", "files": files});
+        self.call_tool("merge_base_branch", arguments).await
+    }
+
+    fn handed(called: Value) -> Handed {
         assert_eq!(called["isError"], false, "{called}");
         let answer: Value = serde_json::from_str(called["content"][0]["text"].as_str().unwrap()).unwrap();
         let id = answer["upload_url"].as_str().unwrap().rsplit('/').next().unwrap().to_owned();
@@ -269,5 +290,76 @@ async fn a_run_that_is_over_pushes_nothing() {
         let error = refused.unwrap_err();
         assert!(matches!(&error, Error::Forbidden(why) if why.contains("is over")), "{error}");
     }
+    assert!(bench.moves().await.is_empty());
+}
+
+/// `lock.json` is uploaded, `a.py` is an argument.
+fn resolved() -> Value {
+    json!([{"path": "lock.json", "upload": true}, {"path": "a.py", "content": "23\n"}])
+}
+
+#[tokio::test]
+async fn a_merge_takes_large_files_from_the_shell() {
+    let bench = Bench::in_conflict().await;
+    let handed = Bench::handed(bench.merge(resolved()).await);
+    assert_eq!(handed.answer["status"], "waiting_for_files");
+    let command = handed.answer["command"].as_str().unwrap();
+    assert!(command.contains(" -F 'file0=@\"lock.json\"' ") && !command.contains("a.py"), "{command}");
+    assert!(bench.hub.writes().await.is_empty());
+
+    let done = bench.send(&handed, &[("file0", BINARY)]).await.unwrap();
+    assert_eq!(done, json!({"status": "merged", "head_sha": "merged"}));
+    let bodies = async |what: &str| bench.hub.api.bodies(&format!("POST {REPO}/git/{what}")).await;
+    assert_eq!(bodies("blobs").await, [json!({"encoding": "base64", "content": STANDARD.encode(BINARY)})]);
+    let tree = json!([
+        {"path": "a.py", "mode": FILE, "type": "blob", "content": "23\n"},
+        {"path": "lock.json", "mode": "100755", "type": "blob", "sha": "blob-0"},
+    ]);
+    assert_eq!(bodies("trees").await, [json!({"base_tree": "tiptree", "tree": tree})]);
+    assert_eq!(bodies("commits").await[0]["parents"], json!(["abc123", "tip"]));
+    assert_eq!(bench.moves().await, [json!({"sha": "merged", "force": false})]);
+    assert!(matches!(bench.send(&handed, &[("file0", BINARY)]).await, Err(Error::Unauthorized(_))));
+}
+
+#[tokio::test]
+async fn a_merge_with_open_questions_asks_for_no_upload() {
+    let bench = Bench::in_conflict().await;
+    let upload = |path: &str| json!([{"path": path, "upload": true}]);
+    for (files, why) in [
+        (upload("lock.json"), "both sides changed the same lines"),
+        (upload("b.py"), "it is not in conflict"),
+        (upload("../x"), "not a plain path"),
+        (upload(".github/workflows/ci.yml"), "may not change workflow files"),
+    ] {
+        let called = bench.merge(files).await.to_string();
+        assert!(called.contains(why) && !called.contains("waiting_for_files"), "{why}: {called}");
+    }
+    assert!(bench.tickets.keys("agent_uploads").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_upload_that_does_not_fit_the_merge_commits_nothing() {
+    let bench = Bench::in_conflict().await;
+    let marked = b"<<<<<<< a\n1\n=======\n2\n>>>>>>> b\n";
+    for (parts, why) in [
+        (&[][..], "lacks lock.json"),
+        (&[("file0", &b"x"[..]), ("file1", b"y")], "not named"),
+        (&[("file0", &marked[..])], "conflict markers"),
+    ] {
+        let handed = Bench::handed(bench.merge(resolved()).await);
+        let error = bench.send(&handed, parts).await.unwrap_err();
+        assert!(matches!(&error, Error::Invalid(said) if said.contains(why)), "{why}: {error}");
+    }
+    let (late, over) = (Bench::handed(bench.merge(resolved()).await), Bench::handed(bench.merge(resolved()).await));
+    let over = bench.broker().upload("github", &over.id, Some(&over.bearer)).await.unwrap();
+    bench.hub.head("newer", json!(false));
+    let error = bench.send(&late, &[("file0", b"x")]).await.unwrap_err();
+    assert!(matches!(&error, Error::Conflict(why) if why.contains("at newer now")), "{error}");
+    assert!(bench.hub.writes().await.is_empty());
+
+    bench.hub.head("abc123", json!(false));
+    bench.grants.revoke_run("r").await.unwrap();
+    let error = over.commit(form(&[("file0", b"x")])).await.unwrap_err();
+    assert!(matches!(&error, Error::Forbidden(why) if why.contains("is over")), "{error}");
     assert!(bench.moves().await.is_empty());
 }

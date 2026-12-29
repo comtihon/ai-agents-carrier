@@ -59,7 +59,7 @@ pub use setup::{CreatedApp, SetupQuery, SetupStatus};
 pub use stale::ReleaseClaimsJob;
 pub use steps::{GitHubStep, GitHubTrigger};
 pub use sweep::WaitChecksJob;
-pub(crate) use sync::{AgentAccess, Plan, ResolveTool, UploadTool};
+pub(crate) use sync::{AgentAccess, Called, MergePlan, Plan, ResolveTool, UploadTool};
 pub use tokens::Permissions;
 
 /// Key-value namespace of deliveries, rule claims, install states and cursors.

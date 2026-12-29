@@ -39,6 +39,8 @@ impl Conflict {
 pub(super) enum Resolution {
     /// Only for a file in conflict.
     Content(String),
+    /// The same, by the id of a blob GitHub has already.
+    Stored(String),
     /// The same.
     Delete,
     /// As it is on that side, also when it is not there or only the other side
@@ -151,7 +153,7 @@ pub(super) async fn merge(
     }
     let both = |path| Conflict { path, reason: "it is a file on one side and a directory on the other".into() };
     conflicts.extend(files_that_are_directories(&present).into_iter().map(both));
-    let is_content = |resolution: &Resolution| matches!(resolution, Resolution::Content(_) | Resolution::Delete);
+    let is_content = |resolution: &Resolution| !matches!(resolution, Resolution::Ours | Resolution::Theirs);
     let given = resolutions.iter().filter(|(_, resolution)| is_content(resolution)).map(|(path, _)| path);
     let unknown = given.filter(|path| !both_changed(path, &base, &ours, &theirs));
     conflicts.extend(unknown.map(|path| Conflict { path: path.clone(), reason: "it is not in conflict".into() }));
@@ -208,6 +210,10 @@ async fn decide(
         Some(Resolution::Content(content)) => {
             let mode = ours.or(theirs).map_or(FILE, |entry| &entry.mode).to_owned();
             return Ok(Ok(File::Text { mode, content: content.clone() }));
+        }
+        Some(Resolution::Stored(sha)) => {
+            let mode = ours.or(theirs).map_or(FILE, |entry| &entry.mode).to_owned();
+            return Ok(Ok(File::Same(Some(Entry { mode, kind: "blob".into(), sha: sha.clone() }))));
         }
         _ => {}
     }

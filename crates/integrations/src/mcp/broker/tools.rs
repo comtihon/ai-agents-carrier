@@ -12,8 +12,9 @@ use carrier_core::{json, Error, Object, Result, Value};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use super::uploads::Announced;
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::{is_known, refusal, AgentAccess, CheckLogsTool, Permissions, ResolveTool, UploadTool};
+use crate::github::{is_known, refusal, AgentAccess, Called, CheckLogsTool, Permissions, ResolveTool, UploadTool};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -186,7 +187,7 @@ impl McpSession {
     }
 
     /// The App the step's author named for merges with workflow files.
-    fn fallback_app(&self) -> Option<&str> {
+    pub(super) fn fallback_app(&self) -> Option<&str> {
         self.sender.grant.mcp_opts.get(&self.upstream.server.name)?.get("fallback_app")?.as_str()
     }
 
@@ -194,9 +195,16 @@ impl McpSession {
     async fn call_own(&self, tool: &str, limits: &Narrowing, arguments: Object) -> Result<(Value, Option<String>)> {
         let access = AgentAccess { fallback_app: self.fallback_app(), ..own_access(&self.upstream, limits)? };
         let answer = match tool {
-            UploadTool::NAME => self.announce(access, arguments).await,
+            UploadTool::NAME => match UploadTool(access).plan(arguments).await {
+                Ok(plan) => self.announce(Announced::Files(plan)).await,
+                Err(error) => Err(error),
+            },
             CheckLogsTool::NAME => CheckLogsTool(access).call(arguments).await,
-            _ => ResolveTool(access).call(arguments).await,
+            _ => match ResolveTool(access).call(arguments).await {
+                Ok(Called::Answer(answer)) => Ok(answer),
+                Ok(Called::Waits(plan)) => self.announce(Announced::Merge(plan)).await,
+                Err(error) => Err(error),
+            },
         };
         match answer {
             Ok(answer) => {
