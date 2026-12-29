@@ -26,7 +26,15 @@ const WEEK: Question = Question { period: Period::Week, include_system: true };
 
 fn person(id: &str, team: Option<(&str, TeamRole)>, is_super_admin: bool) -> Caller {
     let team = team.map(|(team, role)| (team.to_owned(), role));
-    let subject = Subject { id: id.into(), name: None, email: None, is_super_admin, team, roles: Default::default() };
+    let subject = Subject {
+        id: id.into(),
+        name: None,
+        email: None,
+        is_super_admin,
+        team,
+        roles: Default::default(),
+        approvals: Default::default(),
+    };
     Caller::User { subject, permissions: [Permission::Read].into() }
 }
 
@@ -154,6 +162,9 @@ async fn a_run_counts_once_with_its_last_outcome() {
     counts.ended(&run("2", "secret", RunStatus::Completed, 50)).await.unwrap();
     let job = Run { kind: RunKind::Job, ..run("3", "ours", RunStatus::Completed, 1) };
     counts.ended(&job).await.unwrap();
+    // A call outside any run is not one of the runs'.
+    let aside = UsageKey { kind: UsageKind::Llm, user_id: some("bert"), ..UsageKey::default() };
+    world.ledger.record(UsageRecord::now(aside, tokens(500))).await;
     let seen = |answer: &Object| (answer["totals"]["succeeded"].clone(), answer["totals"]["failed"].clone());
     let answer = world.statistics.runs(&anna(), WEEK, 10, &["ours".into(), "secret".into()]).await.unwrap();
     assert_eq!((seen(&answer), &answer["active_now"]), ((json!(0), json!(1)), &json!(1)));

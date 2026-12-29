@@ -1,7 +1,8 @@
 //! `check_change` and `commit_change`.
 
-use carrier_core::{Error, Object, Result};
+use carrier_core::{json, Error, Result};
 use carrier_expr::render_value;
+use carrier_graph::NodeContext;
 
 use super::{Done, GitHubNode, Operation, Waiting};
 use crate::github::api::{Installation, Repo};
@@ -11,11 +12,12 @@ impl GitHubNode {
     /// Check or commit a proposed change.
     pub(super) async fn change(
         &self,
-        state: &Object,
+        ctx: &NodeContext,
         client: &Installation,
         repo: &Repo,
         waiting: Waiting,
     ) -> Result<Done> {
+        let state = &ctx.state;
         let every = self.every(state)?;
         let Some(policy) = &self.options.policy else { return Err(Error::internal("a change without a policy")) };
         let change = render_value(&self.config.change, state);
@@ -26,7 +28,13 @@ impl GitHubNode {
             _ => task.check().await,
         };
         match answer {
-            Ok(sync::Answer::Done(result)) => Ok(Done::Result(result)),
+            Ok(sync::Answer::Done(mut result)) => {
+                if self.config.operation == Operation::CheckChange {
+                    // How often the proposer may still try, for routes.
+                    result["rounds_left"] = json!(self.max_loops.map(|max| max.saturating_sub(ctx.visit)));
+                }
+                Ok(Done::Result(result))
+            }
             Ok(sync::Answer::Over(reason)) => Ok(Done::Cancel(reason)),
             // The next try finds out how far this one came.
             Err(error) if error.error.is_transient() => waiting.later(every).ok_or(error.error),

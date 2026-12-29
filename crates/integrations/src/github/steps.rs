@@ -27,7 +27,7 @@ use super::apps::Needs;
 use super::forks::ForksNode;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
-use super::pull_guard::{pull_state, PullState};
+use super::pull_guard::{state_of, PullState};
 use super::router::Router;
 use super::settings::GitHub;
 use super::{readiness, reviews, sync};
@@ -61,6 +61,7 @@ enum Operation {
     CheckChange,
     CommitChange,
     CheckBase,
+    RetryChecks,
     FixBase,
     SubmitReview,
     DismissReviews,
@@ -84,6 +85,7 @@ impl Operation {
             Self::CheckChange => "check_change",
             Self::CommitChange => "commit_change",
             Self::CheckBase => "check_base",
+            Self::RetryChecks => "retry_checks",
             Self::FixBase => "fix_base",
             Self::SubmitReview => "submit_review",
             Self::DismissReviews => "dismiss_reviews",
@@ -100,6 +102,7 @@ impl Operation {
             Self::CheckMergeable => (300.0, 15.0),
             Self::CheckChange | Self::CommitChange | Self::FixBase => (300.0, 10.0),
             Self::CheckBase => (3600.0, 30.0),
+            Self::RetryChecks => (MAX_WAIT.as_secs_f64(), 60.0),
             _ => (1800.0, 30.0),
         }
     }
@@ -191,6 +194,7 @@ struct GitHubNode {
     /// Where the workflow's trigger publishes its event.
     event_key: String,
     recorder: Recorder,
+    max_loops: Option<u32>,
 }
 
 impl StepType for GitHubStep {
@@ -221,6 +225,7 @@ impl StepType for GitHubStep {
             event_key: trigger_key(ctx.workflow, TRIGGER_TYPE, EVENT_KEY),
             options: Options::of(&config)?,
             recorder: Recorder::new(step, what, config.ignore_errors),
+            max_loops: step.max_loops,
             config,
         }))
     }
@@ -243,9 +248,13 @@ enum Done {
 }
 
 impl GitHubNode {
-    fn subject(&self, state: &Object) -> Subject {
+    fn event<'a>(&self, state: &'a Object) -> &'a Value {
         let is_event = |key: &str| state.get(key).filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
-        let event = is_event(&self.event_key).or_else(|| is_event(TRIGGER_PAYLOAD)).unwrap_or(&Value::Null);
+        is_event(&self.event_key).or_else(|| is_event(TRIGGER_PAYLOAD)).unwrap_or(&Value::Null)
+    }
+
+    fn subject(&self, state: &Object) -> Subject {
+        let event = self.event(state);
         let field = |template: &Option<String>, keys: &[&str]| match template {
             Some(template) => render(Some(template), state),
             None => keys.iter().map(|k| text(&event[*k]).trim().to_owned()).find(|t| !t.is_empty()).unwrap_or_default(),
@@ -258,6 +267,9 @@ impl GitHubNode {
     }
 
     async fn act(&self, ctx: &NodeContext, subject: &Subject) -> Result<Done> {
+        if self.config.operation == Operation::FixBase && !subject.repo.is_empty() && subject.number.is_empty() {
+            return self.fix_branch(ctx, subject).await;
+        }
         if subject.repo.is_empty() || subject.number.is_empty() {
             return Err(Error::Invalid(
                 "no repository or issue number: the run was not started by a GitHub routing rule (a run started by \
@@ -311,9 +323,9 @@ impl GitHubNode {
             }
             Operation::CheckChange | Operation::CommitChange => {
                 let waiting = self.waiting(ctx, subject, number)?;
-                return self.change(state, &client, &repo, waiting).await;
+                return self.change(ctx, &client, &repo, waiting).await;
             }
-            Operation::CheckBase | Operation::FixBase => {
+            Operation::CheckBase | Operation::RetryChecks | Operation::FixBase => {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.base(ctx, &client, &repo, waiting).await;
             }
@@ -323,9 +335,15 @@ impl GitHubNode {
             Operation::Approve => return self.approve(state, &client, &repo, number).await,
             Operation::SyncForks => return Err(Error::internal("sync_forks is about no pull request")),
             // Fails open: a GitHub blip must not stop work.
-            Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
-                Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),
-                Ok(PullState::Open(state)) => json!({"state": state, "merged": false}),
+            Operation::CheckPrOpen => match client.pull(&repo, number).await {
+                Ok(pr) => match state_of(&pr, &repo, number) {
+                    PullState::Over(reason) => return Ok(Done::Cancel(reason)),
+                    PullState::Open(state) => {
+                        let policy = self.github.policy().await?;
+                        let research = readiness::research_repositories(&pr, &repo, &policy.research_repositories);
+                        json!({"state": state, "merged": false, "research_repositories": research})
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(run = ctx.run_id, step = ctx.node, %error, "could not check the pull request");
                     json!({"state": "unknown", "merged": false, "checked": false})

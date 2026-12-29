@@ -88,10 +88,10 @@ Keys of `agent_input` that ACP steps read. All are optional.
 |---|---|
 | `acp_cwd` | Session working directory. Default: `/workspace` in a pod; on a runner `<runner workspace>/<run_id>`. |
 | `acp_session_mode` | Mode set with `session/set_mode` on every new or loaded session. The step fails if the adapter refuses it. |
-| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"model": "gpt-5", "reasoning_effort": "low"}` for codex-acp. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
+| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"reasoning_effort": "low"}` for codex-acp. The model belongs in `model`. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
 | `claude_code_options` | Passed as `_meta.claudeCode.options`. |
-| `model` | The model of Claude Code, such as `claude-opus-5-6`: passed as `_meta.claudeCode.options.model`, unless `claude_code_options` or `acp_config_options` name a `model`. Empty: the default of the machine's login. Other adapters ignore it. |
+| `model` | The model, such as `claude-opus-5-6`. Claude Code gets it as `_meta.claudeCode.options.model`; for other adapters it is set as the session's `model` option. An agent that refuses it fails the step, except in a pool and where it does not say what it is: logged there. Empty: the default of the machine's login. |
 | `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
@@ -156,6 +156,30 @@ parent was taken over or stopped), carrier sends `_proxy/close
 {connection_id}` on the control socket: the proxy shuts the connection down
 and stops the agent. Revoking the run's credentials alone would leave the
 agent working on without them.
+
+#### When a runner restarts while an agent works
+
+The agent is gone with the old process, so the step fails. Its error says that the
+runner restarted, that a frequent cause is running out of memory, and not to repeat
+the same heavy command. In a [dynamic step](nodes.md#dynamic) the next attempt gets
+that text, and so does a new job that the meta-agent plans instead.
+
+Carrier concludes it when the runner no longer knows the connection and has
+connected anew since the connection was last open. Carrier does not know the cause:
+look at the machine, for example for `OOMKilled` in `docker inspect`. After more than
+8 minutes without the runner, its proxy may as well have ended the idle agent by
+itself; the error then says "probably" and nothing is counted.
+
+A runner has two more fields once this has happened. They survive carrier restarts:
+
+| Field | Meaning |
+|---|---|
+| `restarts_while_working` | restarts that interrupted an agent's turn, each counted once, however many agents it stopped |
+| `last_restart_while_working` | when carrier noticed the last one |
+
+Each is also logged as a warning with the runner's name. A connection that is
+resumed after a network failure or a carrier restart does not count. Neither does a
+runner that shuts down in order: it ends its connections first.
 
 ### Agent logins
 
@@ -365,7 +389,7 @@ sources) is usable wherever `BASE_URL` is — keep it secret accordingly.
 | `POST /enrollments`, `GET /enrollments/{id}/poll` | the machine | enroll, then fetch the credential |
 | `POST /enrollments/lookup {code}` | signed-in user | find the waiting machine |
 | `POST /enrollments/{id}/approve`, `/deny` | WRITE (+ enroll roles) | decide |
-| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits |
+| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits, [restarts](#when-a-runner-restarts-while-an-agent-works) |
 | `PATCH /{id}` | who may edit it; the owner for visibility and auto-update | `name`, `visibility`, `team_id`, `agent_concurrency`, `proxy_auto_update` |
 | `DELETE /{id}` | the owner | revoke |
 | `POST /{id}/agents` | who can see it | create an agent definition for one of its agents |

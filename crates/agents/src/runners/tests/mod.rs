@@ -15,6 +15,7 @@ use futures::{SinkExt, StreamExt};
 mod enrollment;
 mod logins;
 mod machines;
+mod restarts;
 mod sockets;
 mod updates;
 mod workspaces;

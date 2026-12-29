@@ -112,7 +112,7 @@ async fn a_connection_that_cannot_be_resumed_fails_what_waits() {
         }
         drop(proxy);
         assert_eq!(connection.wait(reply).await, Err(AcpError::Lost(says.into())));
-        assert_eq!(connection.lost().as_deref(), Some(says));
+        assert_eq!(connection.lost(), Some(AcpError::Lost(says.into())));
         let late = connection.request("x", json!({}), Duration::from_secs(1)).await;
         assert_eq!(late, Err(AcpError::Lost(says.into())));
     }

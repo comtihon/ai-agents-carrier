@@ -8,6 +8,7 @@ use carrier_core::{Error, Object, Value};
 use serde::{Deserialize, Deserializer};
 
 use crate::app::Services;
+use crate::sections::AgentSettings;
 
 const RUNTIMES: [(&str, RuntimeKind); 5] = [
     ("local", RuntimeKind::Local),
@@ -44,6 +45,7 @@ pub struct AgentBody {
     /// Left out: `local`.
     #[serde(default)]
     default_runtime: Option<String>,
+    /// Replaced as a whole: a key that is not sent is gone.
     #[serde(default)]
     agent_input: Object,
     /// Left out: cleared.
@@ -100,17 +102,6 @@ pub struct Placement {
     pool_id: Option<String>,
 }
 
-/// Role names are compared exactly, so they are stored in one form.
-fn clean_roles(roles: &[String]) -> Vec<String> {
-    let mut clean: Vec<String> = Vec::new();
-    for role in roles.iter().map(|role| role.trim().to_lowercase()) {
-        if !role.is_empty() && !clean.contains(&role) {
-            clean.push(role);
-        }
-    }
-    clean
-}
-
 fn filled(text: &Option<String>) -> Option<String> {
     text.clone().filter(|text| !text.is_empty())
 }
@@ -150,7 +141,11 @@ impl AgentBody {
             Some(raw) => parse_addons(app, raw).await?,
             None => stored.addons,
         };
-        Ok(AgentDefinition {
+        let roles = match &self.roles {
+            Some(roles) => app.admin_settings.get::<AgentSettings>().await?.allowed(roles, &stored.roles)?,
+            None => stored.roles,
+        };
+        let mut agent = AgentDefinition {
             name: self.name,
             description: self.description,
             default_runtime: place.runtime,
@@ -165,9 +160,12 @@ impl AgentBody {
             addons,
             brain_access: self.brain_access.unwrap_or(stored.brain_access),
             max_concurrency: self.max_concurrency.unwrap_or(stored.max_concurrency),
-            roles: self.roles.map_or(stored.roles, |roles| clean_roles(&roles)),
+            roles,
             ..stored
-        })
+        };
+        // Clients that knew the older places may send it there.
+        agent.unify_model();
+        Ok(agent)
     }
 }
 

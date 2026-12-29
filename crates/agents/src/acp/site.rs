@@ -70,6 +70,8 @@ pub(crate) trait Site: Send + Sync {
     async fn set_quota(&self, meters: Vec<crate::limits::meters::QuotaMeter>) {
         let _ = meters;
     }
+    /// The machine restarted while the agent worked on a turn.
+    async fn restarted(&self) {}
     /// Remove what [`Self::start`] started.
     async fn stop(&self, job: &Assignment) {
         let _ = job;

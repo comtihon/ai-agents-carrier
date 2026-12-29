@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::transport::{BoxSocket, Dial, DialError, Frame, Resumption};
+use super::transport::{BoxSocket, Dial, DialError, Frame, Restart, Resumption};
 
 const CLOSE_REPLAY_GAP: u16 = 4409;
 const CLOSE_CONNECTION_ENDED: u16 = 4001;
@@ -36,6 +36,9 @@ pub enum AcpError {
     /// The connection cannot be resumed: agent gone, replay gap, out of tries.
     #[error("{0}")]
     Lost(String),
+    /// It cannot be resumed because the machine restarted.
+    #[error("{0}")]
+    Restarted(Restart),
     /// The agent (or the proxy) answered with an error.
     #[error("{message}")]
     Method { message: String, code: Option<i64>, data: Value },
@@ -57,7 +60,9 @@ impl AcpError {
 impl From<AcpError> for Error {
     fn from(error: AcpError) -> Self {
         match error {
-            AcpError::Lost(_) | AcpError::Timeout { .. } => Self::Unavailable(error.to_string()),
+            AcpError::Lost(_) | AcpError::Restarted(_) | AcpError::Timeout { .. } => {
+                Self::Unavailable(error.to_string())
+            }
             AcpError::Method { .. } => Self::Upstream(error.to_string()),
         }
     }
@@ -95,16 +100,16 @@ enum Command {
 #[derive(Default)]
 struct Shared {
     connection_id: Mutex<Option<String>>,
-    lost: Mutex<Option<String>>,
+    lost: Mutex<Option<AcpError>>,
     next_id: AtomicI64,
 }
 
 impl Shared {
-    fn get(slot: &Mutex<Option<String>>) -> Option<String> {
+    fn get<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
         slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn set(slot: &Mutex<Option<String>>, value: String) {
+    fn set<T>(slot: &Mutex<Option<T>>, value: T) {
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
     }
 }
@@ -165,7 +170,7 @@ impl Connection {
     }
 
     /// Why the connection is gone for good.
-    pub fn lost(&self) -> Option<String> {
+    pub fn lost(&self) -> Option<AcpError> {
         Shared::get(&self.shared.lost)
     }
 
@@ -198,7 +203,7 @@ impl Connection {
 
     /// The outcome behind `reply`.
     pub async fn wait(&self, reply: Reply) -> Result<Value, AcpError> {
-        reply.await.unwrap_or_else(|_| Err(AcpError::Lost(self.lost().unwrap_or_else(|| "connection closed".into()))))
+        reply.await.unwrap_or_else(|_| Err(self.lost().unwrap_or_else(|| AcpError::Lost("connection closed".into()))))
     }
 
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, AcpError> {
@@ -276,7 +281,7 @@ impl Worker {
             let before = self.received;
             match self.serve(&mut socket).await {
                 SocketEnd::Closed => return,
-                SocketEnd::Lost(why) => return self.lose(why),
+                SocketEnd::Lost(why) => return self.lose(AcpError::Lost(why)),
                 SocketEnd::Broken => {}
             }
             if self.received > before {
@@ -285,11 +290,13 @@ impl Worker {
             socket = loop {
                 attempts += 1;
                 if attempts > MAX_RECONNECTS {
-                    return self.lose(format!("could not reconnect after {MAX_RECONNECTS} attempts"));
+                    let why = format!("could not reconnect after {MAX_RECONNECTS} attempts");
+                    return self.lose(AcpError::Lost(why));
                 }
                 tokio::time::sleep(Duration::from_secs(u64::from(attempts.min(15)))).await;
                 let Some(connection_id) = Shared::get(&self.shared.connection_id) else {
-                    return self.lose("the connection dropped before the proxy named it".into());
+                    let why = "the connection dropped before the proxy named it";
+                    return self.lose(AcpError::Lost(why.into()));
                 };
                 let resume = Resumption { connection_id, last_seq: self.received };
                 match self.dial.dial(Some(&resume)).await {
@@ -301,7 +308,8 @@ impl Worker {
                         );
                         break opened.socket;
                     }
-                    Err(DialError::Lost(why)) => return self.lose(why),
+                    Err(DialError::Lost(why)) => return self.lose(AcpError::Lost(why)),
+                    Err(DialError::Restarted(restart)) => return self.lose(AcpError::Restarted(restart)),
                     Err(DialError::Retry(why)) => {
                         tracing::warn!(connection = resume.connection_id, why, "ACP reconnect failed")
                     }
@@ -310,10 +318,10 @@ impl Worker {
         }
     }
 
-    fn lose(&mut self, why: String) {
+    fn lose(&mut self, why: AcpError) {
         Shared::set(&self.shared.lost, why.clone());
         for (_, reply) in self.pending.drain() {
-            let _ = reply.send(Err(AcpError::Lost(why.clone())));
+            let _ = reply.send(Err(why.clone()));
         }
     }
 

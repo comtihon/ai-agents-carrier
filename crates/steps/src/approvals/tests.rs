@@ -487,7 +487,15 @@ async fn a_tool_call_waits_for_the_answer() {
 async fn a_confirmed_try_run_names_who_confirmed() {
     let f = fixture([]).await;
     let (id, email) = ("u1".to_owned(), Some("ann@example.com".to_owned()));
-    let subject = Subject { id, name: None, email, is_super_admin: false, team: None, roles: Default::default() };
+    let subject = Subject {
+        id,
+        name: None,
+        email,
+        is_super_admin: false,
+        team: None,
+        roles: Default::default(),
+        approvals: Default::default(),
+    };
     let approvals: &dyn Approvals = &*f.service;
     let caller = Caller::User { subject, permissions: Default::default() };
     approvals.record_confirmed(tool_call("run-1"), &caller).await.unwrap();

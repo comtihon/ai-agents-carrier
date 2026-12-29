@@ -226,15 +226,16 @@ async fn what_the_rules_forbid_is_refused_with_every_reason() {
     let forged = with(answer.clone(), json!({"status": "allowed"}));
     assert_eq!(commit(&hub, &evil, &forged).await["status"], "refused");
 
-    for (edits, why) in [
-        (json!([edit("package.json", "2", "3")]), "paths do not cover"),
-        (json!([edit(".github/workflows/new.yml", "a", "b")]), "only a file that"),
-        (json!([edit(CI, "gone", "b")]), "is not in the file"),
-        (json!([edit(CI, "- uses", "- run")]), "2 times"),
-        (json!([]), "1 to 50 edits"),
+    // Only the first is about a rule; who proposed the others can correct them.
+    for (edits, status, why) in [
+        (json!([edit("package.json", "2", "3")]), "refused", "paths do not cover"),
+        (json!([edit(".github/workflows/new.yml", "a", "b")]), "unusable", "only a file that"),
+        (json!([edit(CI, "gone", "b")]), "unusable", "is not in the file"),
+        (json!([edit(CI, "- uses", "- run")]), "unusable", "2 times"),
+        (json!([]), "unusable", "1 to 50 edits"),
     ] {
         let answer = check(&hub, &proposed(edits)).await;
-        assert_eq!(answer["status"], "refused");
+        assert_eq!(answer["status"], status, "{answer}");
         assert!(answer["reason"].as_str().unwrap().contains(why), "{why}: {answer}");
     }
     let package = proposed(json!([edit("package.json", "2", "3")]));

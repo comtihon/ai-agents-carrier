@@ -86,6 +86,7 @@ struct Flow {
     store: Store,
     runs: Arc<RunService>,
     router: Arc<Router>,
+    workflow_id: String,
 }
 
 /// Like a real one that was made from the first version.
@@ -115,6 +116,18 @@ fn recipe() -> (Vec<Value>, Value) {
     (steps.as_array().unwrap().clone(), routes)
 }
 
+/// The same about a branch that is red by itself.
+fn red_branch() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#red-branch-own-workflow}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
+/// The same about what version 4 adds.
+fn recipe_4() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#own-workflow-4}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
 /// The steps that take the place of `approve`.
 fn approval() -> Vec<Value> {
     let [steps] = documented("{#approval-own-workflow}");
@@ -125,6 +138,12 @@ fn approval() -> Vec<Value> {
 fn coder_access() -> Value {
     let [access] = documented("A coder needs no more than this");
     access["mcp_access"].clone()
+}
+
+/// Who tells coder and reviewer how things run.
+fn researcher() -> Value {
+    let [place] = documented("{#researcher-own-workflow}");
+    place
 }
 
 /// A workflow somebody made from the `earlier` version of the shipped one, with
@@ -162,16 +181,46 @@ fn own(earlier: &str) -> &'static str {
         assert_eq!(before - old.len(), replaced, "{id}");
         old.splice(at..at, routes[id].as_array().cloned().unwrap_or_default());
     }
+    let (more, routes) = recipe_4();
+    // How many routes go, and how many stay behind the new one.
+    for (id, replaced, behind) in [("triage", 2, 3), ("repair", 3, 0), ("checked", 0, 1), ("workflow_guard", 0, 1)] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let goes = |route: &Value| {
+            let when = route["when"].as_str().unwrap_or_default();
+            (id == "triage" && when.contains("== 'red'"))
+                || (id == "repair" && (when.contains("blocked_by_repository") || route["next"] == "ask"))
+        };
+        let before = old.len();
+        old.retain(|route| !goes(route));
+        assert_eq!(before - old.len(), replaced, "{id}");
+        let at = old.len() - behind;
+        old.splice(at..at, routes[id].as_array().unwrap().iter().cloned());
+    }
+    let (red, routes) = red_branch();
+    for (id, about, replaced) in [("synced", "base_fix", 1), ("triage", "== 'red'", 0)] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let at = old.iter().position(|route| route["when"].as_str().unwrap_or_default().contains(about)).unwrap();
+        old.splice(at..at + replaced, routes[id].as_array().unwrap().clone());
+    }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
-    steps.splice(triage + 1..triage + 1, added);
+    steps.splice(triage + 1..triage + 1, more.into_iter().chain(added));
     let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
     steps.splice(approve..=approve, approval());
+    steps.extend(red[1..].iter().cloned());
+    steps.insert(1, red[0].clone());
     for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
         step["limits"] = json!({"max_review_rounds": 2, "token_budget": 30_000_000});
         if step["id"] == "repair" {
             step["agent_pool"][0]["mcp_access"] = coder_access();
         }
+        step["agent_pool"].as_array_mut().unwrap().push(researcher());
+        for job in step["plan"].as_array_mut().unwrap() {
+            job["helper"] = researcher()["role"].clone();
+        }
     }
+    steps.iter_mut().find(|step| step["id"] == "check_open").unwrap()["output_key"] = json!("opened");
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
@@ -185,7 +234,7 @@ fn the_recipes_give_the_shipped_workflow() {
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = steps(EXAMPLE);
-    for step in recipe().0.into_iter().chain(approval()) {
+    for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()).chain(red_branch().0) {
         assert_eq!(
             with(step.clone(), json!({"text": null})),
             with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))
@@ -209,6 +258,14 @@ fn the_recipes_give_the_shipped_workflow() {
     }
     let coder = |steps: &HashMap<String, Value>| steps["repair"]["agent_pool"][0].clone();
     assert_eq!(coder(&made), coder(&shipped));
+    for id in ["validate", "repair"] {
+        let place = |steps: &HashMap<String, Value>| steps[id]["agent_pool"].as_array().unwrap().last().cloned();
+        assert_eq!(place(&made), place(&shipped), "{id}");
+        let helpers = |steps: &HashMap<String, Value>| -> Vec<Value> {
+            steps[id]["plan"].as_array().unwrap().iter().map(|job| job["helper"].clone()).collect()
+        };
+        assert_eq!(helpers(&made), helpers(&shipped), "{id}");
+    }
 }
 
 impl Flow {
@@ -226,7 +283,7 @@ impl Flow {
             .collect();
         world.hub.policy(json!({ "rules": rules })).await;
         let router = Router::new(world.hub.github.clone(), store.runs(), runs.clone(), RouterConfig::default());
-        Self { world, store, runs, router: Arc::new(router) }
+        Self { world, store, runs, router: Arc::new(router), workflow_id }
     }
 
     /// The last check of a pull request finished.
@@ -323,6 +380,74 @@ async fn one_repair_unblocks_two_updates(flow: &Flow) {
     }
     assert_eq!(flow.reconcile().await, (json!(0), json!(0)));
     assert_eq!(flow.ended().await, [RunStatus::Completed; 5]);
+}
+
+impl Flow {
+    /// The last check of `staging` failed: a build that no pull request has.
+    async fn red_branch(&self) {
+        let deploy = with(lint(6, "failure", 0), json!({"name": "deploy"}));
+        self.world.hub.checks("tip", json!([deploy]));
+        let rule = json!({"name": "red staging", "events": ["check_run"], "pull_request": false,
+            "branches": ["staging"], "conclusions": ["failure", "timed_out"],
+            "repos": ["acme/api"], "action": "workflow", "workflow_id": self.workflow_id});
+        self.world.hub.policy(json!({ "rules": [rule] })).await;
+        let payload = json!({
+            "action": "completed", "installation": {"id": 42}, "repository": {"full_name": "acme/api"},
+            "check_run": {"name": "deploy", "head_sha": "tip", "status": "completed", "conclusion": "failure",
+                          "check_suite": {"head_branch": "staging"}, "pull_requests": []},
+        });
+        for _ in 0..2 {
+            let decision = self.router.receive("check_run", None, &payload).await.unwrap();
+            let Decision::Route { installation, events } = decision else { panic!("not routed") };
+            self.router.route(installation, events).await.unwrap();
+            self.runs.idle().await;
+        }
+        assert_eq!(self.world.hub.api.calls(OPEN).await.len(), 1);
+        assert!(self.ended().await.iter().all(|status| *status == RunStatus::Completed));
+    }
+
+    /// What the checks of the repair say while it has `files` changed files.
+    fn repair_is(&self, sha: &str, files: u64, conclusion: &str) {
+        let mut nine = with(repair(sha), json!({"changed_files": files}));
+        nine["head"]["ref"] = json!("carrier/fix-base-tip");
+        self.world.hub.pulls(&[nine]);
+        self.world.hub.compared("tip", sha, 0);
+        self.world.hub.checks(sha, json!([lint(9, conclusion, 0)]));
+    }
+}
+
+/// Two merges that do not fit together: nobody is blocked by it yet.
+#[tokio::test]
+async fn a_branch_that_is_red_by_itself_is_repaired() {
+    for workflow in [EXAMPLE, own(EARLIER[1])] {
+        let flow = Flow::of(workflow).await;
+        flow.red_branch().await;
+        flow.repair_is("merged", 0, "failure");
+        flow.world.visit("repair", |hub| {
+            let mut nine = with(repair("fixed"), json!({"changed_files": 1}));
+            nine["head"]["ref"] = json!("carrier/fix-base-tip");
+            hub.pulls(&[nine]);
+            hub.compared("tip", "fixed", 0);
+            hub.checks("fixed", json!([lint(9, "success", 0)]));
+            answer(true, json!({"coder": coder(Some("fixed")), "qa": qa("pass")}))
+        });
+        assert_eq!(flow.reconcile().await, (json!(1), json!(0)));
+        flow.world.assert_visited();
+        assert_eq!(flow.world.labels_of(9).await, ["carrier-fixing", "carrier-approved"]);
+    }
+}
+
+/// A deployment failed. An agent would search the code for nothing.
+#[tokio::test]
+async fn what_no_commit_can_repair_goes_to_a_person_without_an_agent() {
+    let flow = Flow::new().await;
+    flow.red_branch().await;
+    flow.repair_is("merged", 0, "success");
+    // No agent is scripted.
+    assert_eq!(flow.reconcile().await, (json!(1), json!(0)));
+    assert_eq!(flow.world.labels_of(9).await, ["carrier-fixing", "carrier-needs-human"]);
+    let told = &flow.world.hub.api.bodies(&format!("POST {REPO}/issues/9/comments")).await[0]["body"];
+    assert!(told.as_str().unwrap().contains("deploy"), "{told}");
 }
 
 /// `staging` was repaired while a run was at work: it is at `tip2`, which GitHub

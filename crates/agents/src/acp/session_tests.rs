@@ -211,6 +211,59 @@ async fn the_model_of_the_agent() {
     }
 }
 
+/// An agent that calls itself `name`, offers `models` and refuses any other.
+fn choosy(name: &'static str, models: &'static [&'static str]) -> Fake {
+    let mut fake = fake([vec![says("ok"), ended()]]);
+    let others = Arc::clone(&fake.script);
+    fake.script = Arc::new(move |method, params| match method {
+        "initialize" => vec![json!({ "result": { "agentInfo": { "name": name } } })],
+        "session/new" => {
+            let options: Vec<_> = models.iter().map(|m| json!({ "value": m, "name": m })).collect();
+            let option = json!({ "id": "llm", "category": "model", "currentValue": models[0], "options": options });
+            vec![json!({ "result": { "sessionId": "s1", "configOptions": [option] } })]
+        }
+        "session/set_config_option" if !models.iter().any(|m| params["value"] == *m) => {
+            vec![json!({ "error": { "code": -32602, "message": "no such model" } })]
+        }
+        _ => others(method, params),
+    });
+    fake
+}
+
+/// Every kind of agent is told its model, each the way it understands.
+#[tokio::test(start_paused = true)]
+async fn the_model_as_a_session_option() {
+    const MODELS: &[&str] = &["gpt-a", "gpt-b"];
+    let set = |value: &str| vec![json!({ "sessionId": "s1", "configId": "llm", "value": value })];
+    let cases = [
+        ("codex", json!({"model": "gpt-b"}), set("gpt-b")),
+        // It has this one already.
+        ("codex", json!({"model": "gpt-a"}), Vec::new()),
+        ("codex", json!({}), Vec::new()),
+        // Claude Code was told when the session was opened.
+        ("claude-agent-acp", json!({"model": "opus-a"}), Vec::new()),
+        ("claude-agent-acp", json!({"model": "gpt-b"}), set("gpt-b")),
+    ];
+    for (name, agent_input, expected) in cases {
+        let fake = choosy(name, MODELS);
+        trial_with(json!({ "agent_input": agent_input }), &[], None).await.output(&fake).await;
+        let heard = fake.heard.lock().unwrap().clone();
+        let told: Vec<_> =
+            heard.iter().filter(|m| m["method"] == "session/set_config_option").map(|m| m["params"].clone()).collect();
+        assert_eq!(told, expected, "{name} {agent_input}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_without_its_model_does_not_work_unless_it_is_one_of_a_pool() {
+    let wrong = json!({ "agent_input": {"model": "opus-a"} });
+    let error = trial_with(wrong, &[], None).await.run(&choosy("codex", &["gpt-a"])).await.err().unwrap().to_string();
+    assert!(error.contains("refused the model 'opus-a' (agent_input.model)"), "{error}");
+
+    let pooled = json!({ "agent_input": {"model": "opus-a"}, "pool_id": "p" });
+    assert_eq!(trial_with(pooled, &[], None).await.output(&choosy("codex", &["gpt-a"])).await["result"], "ok");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_task_from_launch_to_output() {
     let ask = json!({ "id": 90, "method": "session/request_permission", "params": {

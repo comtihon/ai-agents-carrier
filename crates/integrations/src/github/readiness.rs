@@ -186,10 +186,24 @@ async fn describe(
 fn may_use_internal_sources(pr: &Value, repo: &Repo, allowed: &[String]) -> bool {
     let author = text(&pr["user"]["login"]);
     let person = pr["user"]["type"] == "User" && !author.is_empty() && !author.to_lowercase().ends_with("[bot]");
-    let base = &pr["base"]["repo"];
-    let name = text(&base["full_name"]);
-    let own_branch = !name.is_empty() && text(&pr["head"]["repo"]["full_name"]) == name;
-    person && own_branch && (base["private"] == true || any_glob(allowed, repo.as_str()))
+    person && is_own_branch(pr) && (pr["base"]["repo"]["private"] == true || any_glob(allowed, repo.as_str()))
+}
+
+fn is_own_branch(pr: &Value) -> bool {
+    let name = text(&pr["base"]["repo"]["full_name"]);
+    !name.is_empty() && text(&pr["head"]["repo"]["full_name"]) == name
+}
+
+/// Which of the repositories an administrator `listed` agents that work on the
+/// pull request may read. Bots count, too, since the list says what may be
+/// read; but only where members alone see what comes of it, and only those of
+/// the same owner.
+pub(super) fn research_repositories<'a>(pr: &Value, repo: &Repo, listed: &'a [String]) -> Vec<&'a String> {
+    if !is_own_branch(pr) || pr["base"]["repo"]["private"] != true {
+        return Vec::new();
+    }
+    let owner = |name: &str| name.split('/').next().unwrap_or_default().to_lowercase();
+    listed.iter().filter(|name| owner(name) == owner(repo.as_str())).collect()
 }
 
 /// Look at the pull request once.
@@ -209,7 +223,7 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
     let answer = |mergeable: bool, state: &str, reason: Option<String>| {
         let value = json!({
             "mergeable": mergeable, "state": state, "head_sha": head, "base_branch": base, "reason": reason,
-            "internal_sources": internal_sources, "checks": checks,
+            "internal_sources": internal_sources, "changed_files": pr["changed_files"], "checks": checks,
         });
         Answer { value, base: base.clone() }
     };

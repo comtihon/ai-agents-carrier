@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -9,9 +11,10 @@ use serde::Deserialize;
 
 use super::agent_body::{check_helm, parse_addons, place, place_again, runtime_names, AgentBody};
 use super::grants::{mark_granted, Presenter};
-use super::{answer, managed, wants_summary};
+use super::{answer, hides_system, managed, wants_summary};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User, Violation};
+use crate::sections::AgentSettings;
 
 pub fn routes() -> Routes {
     Routes::default()
@@ -19,6 +22,7 @@ pub fn routes() -> Routes {
         .post("/agents", create)
         .get("/agents/types", types)
         .get("/agents/tools", tools)
+        .get("/agents/roles", roles)
         .get("/agents/mcp-integrations", mcp_integrations)
         .get("/agents/{id}", get)
         .put("/agents/{id}", update)
@@ -30,6 +34,19 @@ pub fn routes() -> Routes {
 
 async fn types() -> ApiResult {
     answer(json!({ "runtimes": runtime_names() }))
+}
+
+/// The roles an agent may be given, and those agents still have. Counts only
+/// agents the caller sees.
+async fn roles(State(app): App, User(caller): User) -> ApiResult {
+    let settings = app.admin_settings.get::<AgentSettings>().await?;
+    let mut counts: BTreeMap<&str, (bool, usize)> = settings.roles.iter().map(|r| (r.as_str(), (true, 0))).collect();
+    let agents = app.agents.list(&caller).await?;
+    for role in agents.iter().flat_map(|agent| &agent.roles) {
+        counts.entry(role).or_default().1 += 1;
+    }
+    let row = |(name, (listed, agents))| json!({ "name": name, "listed": listed, "agents": agents });
+    answer(json!({ "roles": counts.into_iter().map(row).collect::<Vec<_>>() }))
 }
 
 /// The command line tools the deployment declares. Names of variables, and
@@ -92,8 +109,12 @@ async fn granted_agents(
     app.agents.granted_to_workflow(caller, id).await
 }
 
+/// With the model in its one place, also of a definition from a repository.
 fn present(presenter: &Presenter, agent: &AgentDefinition, workflow_id: Option<&str>) -> carrier_core::Result<Value> {
-    let mut entry = presenter.whole(agent)?;
+    let mut shown = agent.clone();
+    shown.unify_model();
+    let mut entry = presenter.whole(&shown)?;
+    entry.insert("system".into(), agent.is_shipped().into());
     mark_granted(&mut entry, agent, workflow_id);
     Ok(entry.into())
 }
@@ -103,6 +124,9 @@ async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult 
     let workflow_id = params.text("workflow_id");
     let presenter = Presenter::new(&app, &caller).await?;
     let mut agents = app.agents.list(&caller).await?;
+    if hides_system(&params, &caller)? {
+        agents.retain(|agent| !agent.is_shipped());
+    }
     let own = agents.len();
     agents.extend(granted_agents(&app, &caller, workflow_id).await?);
     let mut entries = Vec::new();
@@ -129,6 +153,7 @@ fn short(presenter: &Presenter, agent: &AgentDefinition, granted: bool) -> carri
         "has_prompt": agent.agent_input.get("system_prompt").is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty())),
         "max_concurrency": agent.max_concurrency,
         "builtin": agent.builtin,
+        "system": agent.is_shipped(),
         "source": agent.source,
     }))?;
     // As in the whole definition: only when there is something to say.

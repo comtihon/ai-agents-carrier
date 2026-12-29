@@ -4,11 +4,13 @@ use carrier_core::{json, Object, Value};
 
 use super::{Dag, Letter};
 use crate::checks::{self, list};
-use crate::config::JobSpec;
+use crate::config::{JobCategory, JobSpec};
 use crate::meta::{ActionKind, MetaAction, MetaDecision, NOBODY_ANSWERS};
 use crate::record::{
-    AttemptReason, CreatedBy, Decision, DecisionKind, DynamicStatus, Job, JobStatus, Situation, SituationKind,
+    AttemptReason, AttemptStatus, CreatedBy, Decision, DecisionKind, DynamicStatus, Job, JobStatus, Situation,
+    SituationKind,
 };
+use crate::text::shorten;
 
 /// Fields of a job that `update_job` may change.
 pub(crate) const UPDATABLE: [&str; 6] = ["prompt", "title", "agent_id", "depends_on", "owns", "datasources"];
@@ -156,9 +158,27 @@ impl Dag<'_> {
         }
         for spec in jobs {
             self.record.log("job_added", Some(&spec.id), &format!("{} → {}", spec.category, spec.agent_id));
-            self.record.jobs.push(Job::new(spec.clone(), created_by));
+            let mut job = Job::new(spec.clone(), created_by);
+            for failure in self.failures(spec.category) {
+                job.note("system", &failure);
+            }
+            self.record.jobs.push(job);
         }
         Ok(())
+    }
+
+    /// Why jobs of this kind were given up. A new one may be there instead of
+    /// them, and its brief need not say what to avoid.
+    fn failures(&self, category: JobCategory) -> Vec<String> {
+        let given_up = |job: &&Job| {
+            job.category == category
+                && matches!(job.status, JobStatus::Waiting | JobStatus::Failed | JobStatus::Removed)
+        };
+        let failure = |job: &Job| {
+            let last = job.last().filter(|a| a.status == AttemptStatus::Failed && a.usage_limit.is_none())?;
+            Some(format!("Job {}, given up before yours, failed: {}", job.id, shorten(last.error.as_deref()?, 1000)))
+        };
+        self.record.jobs.iter().filter(given_up).filter_map(failure).collect()
     }
 
     fn update_job(&mut self, job_id: &str, changes: &Object) -> Result<(), String> {

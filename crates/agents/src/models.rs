@@ -17,16 +17,21 @@ fn key(runner_id: &str, acp_agent: &str) -> String {
     format!("{runner_id}:{acp_agent}")
 }
 
-/// The models in the answer to `session/new`.
-fn offered(session: &Value) -> Vec<Model> {
-    let options = session["configOptions"].as_array().into_iter().flatten();
+/// The session option that chooses the model, in the answer to `session/new`
+/// or `session/load`.
+pub(crate) fn option(session: &Value) -> Option<&Value> {
     let is_model = |option: &&Value| option["id"] == "model" || option["category"] == "model";
+    session["configOptions"].as_array()?.iter().find(is_model)
+}
+
+/// The models in the answer to `session/new`.
+pub(crate) fn offered(session: &Value) -> Vec<Model> {
     let mut found = Vec::new();
     let mut add = |value: &Value, name: &Value| {
         let Some(value) = value.as_str().filter(|v| !v.is_empty()) else { return };
         found.push(Model { value: value.to_owned(), name: name.as_str().unwrap_or(value).to_owned() });
     };
-    if let Some(option) = options.into_iter().find(is_model) {
+    if let Some(option) = option(session) {
         for entry in option["options"].as_array().into_iter().flatten() {
             match entry["options"].as_array() {
                 Some(group) => group.iter().for_each(|one| add(&one["value"], &one["name"])),

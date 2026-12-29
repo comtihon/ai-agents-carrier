@@ -11,7 +11,8 @@ use chrono::Utc;
 use serde::Serialize;
 
 use super::health::{Case, Patient, Standing};
-use super::notes::{fix_key, key, End, Fix, How, Name, Wait, KEEP};
+use super::notes::{fix_key, key, End, Fix, How, Name, KEEP};
+use super::tip::Tip;
 use super::BRANCH;
 use crate::github::api::{Installation, NewPull, Repo};
 use crate::github::apps::Needs;
@@ -27,7 +28,7 @@ const PER_WEEK: u32 = 3;
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_DIAGNOSIS: usize = 4000;
 
-/// A pull request that needs its base branch repaired.
+/// A pull request, or a branch by itself, that needs the branch repaired.
 pub(in crate::github) struct Blocked<'a> {
     pub patient: Patient<'a>,
     pub installation: &'a str,
@@ -98,6 +99,50 @@ fn quoted(text: &str) -> String {
 }
 
 impl Blocked<'_> {
+    /// Repair `branch`, whose checks are red at the commit `sha`. No pull request
+    /// waits for it. The checks of a merge are often others than those of a pull
+    /// request, so whether a commit can help is for the checks of the repair.
+    pub async fn fix_branch(&self, branch: &str, sha: &str) -> ApiResult<Answer> {
+        let Patient { client, repo, own_slug, .. } = self.patient;
+        if branch.starts_with(BRANCH) {
+            return Ok(person("this branch repairs another one"));
+        }
+        let tip = Tip::of(client, repo, branch, own_slug).await?;
+        if !tip.sha.eq_ignore_ascii_case(sha) {
+            return Ok(outdated(&format!("{branch} has a newer commit, whose checks tell")));
+        }
+        let checks = tip.red();
+        if checks.is_empty() {
+            return Ok(outdated(&format!("no check of {branch} is red any more")));
+        }
+        let default = client.default_branch(repo).await?;
+        let pr = json!({"base": {"ref": branch, "repo": {"default_branch": default}}});
+        let case = Case { pr, head: String::new(), base: branch.to_owned(), tip, checks: Vec::new(), repair: None };
+        Ok(match self.locked(&case, &checks).await? {
+            None => Answer::Busy,
+            Some(Ok(Found::Repair(fix))) => waiting(&fix),
+            Some(Ok(Found::Merged(number))) => outdated(&format!("#{number} just repaired {branch}")),
+            Some(Err(why)) => person(&why),
+        })
+    }
+
+    /// Find or open the repair while nobody else does; `None` when somebody
+    /// does. The inner error says why there is none.
+    async fn locked(&self, case: &Case, checks: &[Name]) -> ApiResult<Option<Result<Found, String>>> {
+        let claims = &self.patient.github.claims;
+        let lock = lock_key(self.patient.repo, &case.base);
+        if !claims.claim(&lock, LOCK).await? {
+            return Ok(None);
+        }
+        let found = self.find_or_open(case, checks).await;
+        claims.release(&lock).await?;
+        match found {
+            Ok(found) => Ok(Some(Ok(found))),
+            Err(Failure::Refused(why)) => Ok(Some(Err(why))),
+            Err(Failure::Error(error)) => Err(error),
+        }
+    }
+
     pub async fn fix(&self) -> ApiResult<Answer> {
         let case = match self.patient.read().await? {
             Ok(case) => case,
@@ -125,39 +170,18 @@ impl Blocked<'_> {
             Standing::Passes => return Ok(person(&format!("{} passes the same checks", case.base))),
             Standing::Broken | Standing::Unsure => {}
         }
-        let claims = &self.patient.github.claims;
-        let lock = lock_key(self.patient.repo, &case.base);
-        if !claims.claim(&lock, LOCK).await? {
-            return Ok(Answer::Busy);
-        }
-        let found = self.find_or_open(&case, &checks).await;
-        claims.release(&lock).await?;
-        let (fix, why) = match found {
-            Ok(Found::Repair(fix)) => (Some(fix), String::new()),
-            Ok(Found::Merged(number)) => return Ok(outdated(&format!("#{number} just repaired {}", case.base))),
-            Err(Failure::Refused(why)) => (None, why),
-            Err(Failure::Error(error)) => return Err(error),
+        let (fix, why) = match self.locked(&case, &checks).await? {
+            None => return Ok(Answer::Busy),
+            Some(Ok(Found::Repair(fix))) => (Some(fix), String::new()),
+            Some(Ok(Found::Merged(number))) => {
+                return Ok(outdated(&format!("#{number} just repaired {}", case.base)));
+            }
+            Some(Err(why)) => (None, why),
         };
-        let wait = Wait {
-            repo: self.patient.repo.as_str().to_owned(),
-            number: self.patient.number,
-            base: case.base,
-            installation: self.installation.to_owned(),
-            head: case.head,
-            run_id: self.patient.run_id.to_owned(),
-            rule: self.rule.clone(),
-            checks,
-            since: Utc::now(),
-            tip: case.tip.sha,
-            moved: None,
-            kept: Utc::now(),
-            asked: fix.is_none(),
-        };
+        let wait = self.patient.wait_for(&case, self.installation, &self.rule, fix.is_none());
         self.patient.notes().save_wait(&wait).await?;
         Ok(match fix {
-            Some(fix) => {
-                Answer::Done(json!({"status": Status::Waiting, "number": fix.number, "url": fix.url, "reason": null}))
-            }
+            Some(fix) => waiting(&fix),
             None => person(&why),
         })
     }
@@ -189,6 +213,7 @@ impl Blocked<'_> {
             last_run: None,
             end: None,
             helped_before: None,
+            from_branch: case.is_branch(),
         };
         if let Some(known) = known.as_mut().filter(|known| known.end.is_none()) {
             let is_it = |pr: &&Value| pr["number"].as_u64() == Some(known.number);
@@ -198,7 +223,7 @@ impl Blocked<'_> {
                 None => End::of(&self.patient.client.pull(repo, known.number).await?),
             };
             match known.end {
-                None => self.join(known, checks),
+                None => self.join(known, checks, case.is_branch()),
                 Some(End { how: How::Merged, .. }) if case.repair.is_some() => {
                     notes.save_fix(known).await?;
                     return Ok(Found::Merged(known.number));
@@ -231,9 +256,11 @@ impl Blocked<'_> {
     }
 
     /// The open repair is for this pull request, too.
-    fn join(&self, fix: &mut Fix, checks: &[Name]) {
+    fn join(&self, fix: &mut Fix, checks: &[Name], is_branch: bool) {
         let more: Vec<Name> = checks.iter().filter(|name| !fix.checks.contains(name)).cloned().collect();
         fix.checks.extend(more);
+        // A pull request waits for it now, which shows that a commit is needed.
+        fix.from_branch &= is_branch;
         if fix.diagnosis.is_empty() {
             fix.diagnosis = quoted(&self.diagnosis);
         }
@@ -357,16 +384,25 @@ impl Blocked<'_> {
             text if text.is_empty() => String::new(),
             text => format!("What an agent found out about it:\n\n```\n{text}\n```\n\n"),
         };
+        let (plan, waiting) = if case.is_branch() {
+            let plan =
+                "The first commit is empty and shows whether the checks of a pull request fail, too. If they do, \
+                        an agent repairs that here and another one validates it. If they do not, no commit helps and a \
+                        person is asked.";
+            (plan, "Pull requests that wait for it".to_owned())
+        } else {
+            let plan = "carrier repairs that here. The first commit is empty; the changes follow within some minutes, \
+                        and another agent validates them.";
+            (plan, format!("The pull requests that wait for it, such as #{}, ", self.patient.number).trim().to_owned())
+        };
         format!(
-            "These checks fail on `{base}` at {tip}, whatever a pull request changes:\n\n{names}\n\n{found}carrier \
-             repairs that here. The first commit is empty; the changes follow within some minutes, and another agent \
-             validates them.\n\nWhen the label `carrier-approved` is there, a person merges this pull request, unless \
-             the merge workflow of this repository has `BASE_FIXES` set. The pull requests that wait for it, such as \
-             #{number}, continue by themselves afterwards. Close this one if you fix `{base}` in another way.",
+            "These checks fail on `{base}` at {tip}, whatever a pull request changes:\n\n{names}\n\n{found}{plan}\n\n\
+             When the label `carrier-approved` is there, a person merges this pull request, unless the merge workflow \
+             of this repository has `BASE_FIXES` set. {waiting} continue by themselves afterwards. Close this one if \
+             you fix `{base}` in another way.",
             base = case.base,
             tip = case.tip.sha,
             names = names.join("\n"),
-            number = self.patient.number,
         )
     }
 }
@@ -379,6 +415,10 @@ fn once_key(repo: &Repo, tip: &str) -> String {
 /// What the branch of a repair of this commit begins with.
 fn branch_at(tip: &str) -> String {
     format!("{BRANCH}{}", tip.get(..8).unwrap_or(tip))
+}
+
+fn waiting(fix: &Fix) -> Answer {
+    Answer::Done(json!({"status": Status::Waiting, "number": fix.number, "url": fix.url, "reason": null}))
 }
 
 fn without_repair(status: Status, reason: &str) -> Answer {

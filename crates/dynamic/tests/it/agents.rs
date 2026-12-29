@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_agents::acp::Restart;
 use carrier_agents::concurrency::Slots;
 use carrier_agents::inbox::Inbox;
 use carrier_agents::limits::LimitPolicy;
@@ -197,6 +198,26 @@ async fn a_job_goes_through_waits_and_questions_to_its_output() {
     // Each attempt is a run of its own, whose servers are removed.
     let cleaned = runtime.cleaned.lock().unwrap();
     assert!([0, 2, 3].iter().all(|n| cleaned.contains(&tasks[*n].run_id)));
+}
+
+/// The coordinator's own words do not mention it.
+#[tokio::test]
+async fn why_an_attempt_failed_is_in_the_prompt_of_the_next_and_of_a_new_job() {
+    let advice = "do not repeat the same heavy command";
+    let detail = "runner rnr-1: unknown connection c1".to_owned();
+    let error = format!("[step 'a'] agent 'coder': {}", Restart { certain: true, detail });
+    let lost = || Err(Error::Unavailable(error.clone()));
+    let built = || done(json!({"summary": "built"}));
+    let (world, runtime) = world(vec![lost(), lost(), built(), built()]).await;
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(json!([add(&[code("b", &[]), research("c", &["b"])]), act("remove", "a", "b does it")]));
+    world.model.will(finish());
+    completed(&world.run(json!({"limits": {"max_retries": 1}})).await);
+
+    assert!(world.model.prompt(1).contains(advice), "{}", world.model.prompt(1));
+    let tasks = runtime.tasks.lock().unwrap();
+    let told: Vec<_> = tasks.iter().map(|t| (t.step_id.as_str(), t.prompt.contains(advice))).collect();
+    assert_eq!(told, [("a", false), ("a", true), ("b", true), ("c", false)]);
 }
 
 #[tokio::test]
