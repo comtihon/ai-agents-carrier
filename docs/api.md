@@ -57,6 +57,15 @@ ALL    /mcp/management                        MCP tools that manage carrier itse
 # Chat (see "Chat" below)
 POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
 POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
+GET    /api/v1/chat/threads                   the caller's conversations: title, status, latest first
+POST   /api/v1/chat/threads                   begin one without a message
+GET    /api/v1/chat/threads/{id}              one with its messages; PUT {title} renames, DELETE deletes it
+GET    /api/v1/chat/usage                     what the caller and their team used, and their caps
+GET    /api/v1/chat/usage/all                 everybody's (super admin)
+GET    /api/v1/chat/tools                     what the settings can allow (super admin)
+GET    /api/v1/drafts/workflows               the caller's drafts of workflows
+GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and problems; PUT {definition, revision?} changes, DELETE discards it
+POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Data-source deletion approvals
@@ -205,11 +214,16 @@ sources the caller sees. Every tool runs with the permissions of the caller. The
 | `token` | `content`: text of the assistant |
 | `workflow_started` | `run_id`, `workflow_id`, `workflow_name` |
 | `ask_context` | `questions`, `thread_id`: the assistant waits; answer with `/chat/resume` |
+| `workflow_draft` | `workflow_id`, `is_new`, `revision`, `message`, `changes`, `definition`: the assistant changed a draft |
+| `usage_warning` | `usage`: caps that are nearly used up |
 | `done` | `thread_id`: send it with the next message |
-| `error` | `message` |
+| `error` | `message`; with `code: chat_limit` also `resets_at` and `usage`: a cap is used up |
 
 A conversation is stored after every message, belongs to the user who began it and survives a
-restart. Closing the connection ends the turn.
+restart. Closing the connection ends the turn. Lines that begin with `:` keep the connection open and
+carry nothing.
+
+[Chat](chat.md) describes the settings, caps and drafts.
 
 ## Settings
 
