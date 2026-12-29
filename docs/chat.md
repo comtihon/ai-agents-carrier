@@ -23,6 +23,10 @@ chat, because they would not be limited to what the user may see. An agent on a 
 has what that machine gives every agent there, such as its files and its shell: choose a machine on
 which that is harmless for everybody who chats.
 
+An agent that answers takes a place among the tasks the agent and its machine may do at once, like a step of
+a run. When none is free within a minute, or the machine is not connected, the user is told to
+try again later.
+
 ## Allowed tools
 
 `tools` of a team or a user lists what the chat may use for them: groups or single tools, as
@@ -47,8 +51,10 @@ Cost is what the API of the model reports, else an estimate from `prices` (US do
 tokens). A model in neither counts no cost, which `GET /api/v1/chat/usage/all` marks as `cost_incomplete`. For
 subscriptions the estimate is what the same tokens would cost over the API.
 
-An answer whose connection was closed before its end does not count its tokens, since the model reports
-them last; its message counts.
+An answer of a model whose connection was closed before its end does not count its tokens, since the
+model reports them last; its message counts.
+
+Tokens are counted with the rest of the [statistics](statistics.md), but only for the person and their team.
 
 ## Drafts
 

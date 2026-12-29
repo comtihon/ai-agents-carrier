@@ -127,6 +127,8 @@ async fn an_agent_answers_in_the_chat() {
         assert!(answer.contains(ANSWER), "{said}\n{}", carrier.logged());
         assert_eq!(events.last().unwrap()["type"], "done");
         assert_eq!(carrier.get("/chat/threads/t").await["status"], "finished");
+        let shown = carrier.get("/statistics/agents").await["agents"].clone();
+        assert!(shown.as_array().unwrap().iter().all(|agent| agent["steps"] == 0), "{shown}");
         all_gone(&agents).await;
         carrier.stop().await;
     })

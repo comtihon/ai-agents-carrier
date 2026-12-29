@@ -6,7 +6,7 @@
 //! process, stopped.
 
 use carrier_core::model::Caller;
-use carrier_core::ports::{ChatEvent, ChatMessage, ChatRequest, ChatRole, ToolCall};
+use carrier_core::ports::{ChatEvent, ChatMessage, ChatRequest, ChatRole, ToolCall, UsageKind, UsageLog};
 use carrier_core::{json, Error, Result, Value};
 use carrier_net::mask::masker;
 use futures::channel::mpsc::UnboundedSender;
@@ -19,6 +19,7 @@ use super::thread::{Asked, Thread, Threads};
 use super::tools::{questions, Tools, ASK_USER};
 use crate::plugins::management::STARTED;
 use crate::sections::ChatSettings;
+use crate::spending::answered;
 
 const PROMPT: &str = include_str!("prompt.md");
 
@@ -232,9 +233,13 @@ impl Turn {
         };
         self.show(masked.finish());
         let answer = answer?;
+        if !llm.is_counted {
+            let used = answered(self.caller(), UsageKind::Chat, &answer.usage);
+            self.tools.ctx.app.usage.record(used).await;
+        }
         // An answer that is there is shown, also when it cannot be counted.
         if let Err(error) = self.meter.answer(self.caller().subject(), &self.settings.prices, &answer).await {
-            tracing::error!(%error, "an answer in the chat was not counted");
+            tracing::error!(%error, "an answer in the chat has no cost counted");
         }
         let mut message = answer.message;
         message.content = masker().mask_text(&message.content);

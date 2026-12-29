@@ -1,8 +1,13 @@
 //! What super admins set for the chat, the list of conversations, and the
 //! drafts it makes.
 
-use carrier_core::ports::Usage;
+use std::time::Duration;
+
+use carrier_core::model::AgentDefinition;
+use carrier_core::ports::{Usage, UsageKind};
 use carrier_core::{json, Value};
+use carrier_usage::Window;
+use chrono::Utc;
 
 use crate::access::{Guarded, ADMINS_WRITE};
 use crate::chat::{calls, events, plugins, text, Script};
@@ -126,6 +131,44 @@ async fn a_cap_warns_and_then_blocks_new_messages() {
         (&json!(1.0), &json!("blocked"), &json!("month"))
     );
     world.call("ann", "GET", "/api/v1/chat/usage/all", json!({}), 403).await;
+}
+
+#[tokio::test]
+async fn what_people_chat_is_in_no_statistic_of_others() {
+    let world = World::new().await;
+    world.script.next(vec![text("Hi")]);
+    world.say("ann", "t", "hello").await;
+    let window = Window { from: Utc::now() - chrono::TimeDelta::hours(1), to: Utc::now(), hourly: true };
+    let counted = world.guarded.api.app.services.usage.read(&UsageKind::ALL, &window).await.unwrap();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    let (key, count) = (&counted[0].key, &counted[0].count);
+    assert_eq!((key.kind, key.user_id.as_deref(), &key.workflow_id), (UsageKind::Chat, Some("ann"), &None));
+    assert_eq!((count.input_tokens, count.cached_input_tokens, count.output_tokens), (10, 3, 2));
+}
+
+/// Runs wait in the queue of an agent for hours; people who chat are told.
+#[tokio::test]
+async fn whoever_chats_is_told_that_the_agent_is_busy() {
+    let guarded = Guarded::on(Guarded::foundation(&ADMINS_WRITE), carrier_server::plugins::all()).await;
+    let world = World { script: Script::default(), guarded };
+    let store = &world.guarded.api.app.services.store;
+    let agent =
+        json!({ "id": "helper", "name": "Helper", "visibility": "private", "owner_id": "ada", "max_concurrency": 1 });
+    store.repository::<AgentDefinition>().put(&serde_json::from_value(agent).unwrap()).await.unwrap();
+    let (leases, day) = (store.leases(), Duration::from_secs(24 * 3600));
+    assert!(leases.acquire("agent:helper", "a-run", 1, day, Utc::now()).await.unwrap());
+    world.set(json!({ "engine": { "kind": "agent", "agent_id": "helper" } })).await;
+    // Whoever signs the tokens is known now, so nothing is left to wait for
+    // but timers.
+    tokio::time::pause();
+    let said = world.say("ann", "t", "hello").await;
+    let told = said.last().unwrap()["message"].as_str().unwrap();
+    assert!(told.contains("is busy") && !told.contains("helper"), "{said:?}");
+    let (held, queued) = leases.inspect("agent:helper").await.unwrap();
+    assert_eq!((held.len(), held[0].holder.as_str(), queued.len()), (1, "a-run", 0));
+    let left = store.repository::<carrier_agents::model::AgentTaskRecord>().list().await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(world.get("ann", "/api/v1/chat/threads/t").await["status"], "failed");
 }
 
 #[tokio::test]
@@ -257,4 +300,13 @@ async fn nobody_becomes_an_approver_through_a_draft() {
     assert_eq!(world.call("ann", "PUT", path, limit, 200).await["definition"]["max_concurrency"], 2);
     let published = world.call("ann", "POST", &publish, json!({}), 200).await;
     assert_eq!((&published["name"], &published["approvers"]), (&json!("Two"), &json!(["bob"])));
+    assert_eq!(published["max_concurrency"], 2);
+
+    // A draft keeps the limit of the live one, until it says there is none.
+    for (change, limit) in [(json!({ "name": "Three" }), json!(2)), (json!({ "max_concurrency": null }), Value::Null)] {
+        let draft = world.call("ann", "PUT", path, json!({ "definition": change }), 200).await;
+        assert_eq!(draft["definition"]["max_concurrency"], limit);
+        assert_eq!(world.call("ann", "POST", &publish, json!({}), 200).await["max_concurrency"], limit);
+        assert_eq!(world.get("ann", "/api/v1/workflows/wf").await["max_concurrency"], limit);
+    }
 }

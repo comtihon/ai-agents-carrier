@@ -75,7 +75,7 @@ impl Plugin for ChatPlugin {
             links: Arc::clone(&self.links),
             threads: Threads(base.store.repository()),
             heads: Heads(base.store.repository()),
-            meter: Meter::new(base.store.repository()),
+            meter: Meter::new(base.store.repository(), Arc::clone(&base.usage)),
         };
         let routes = Routes::default()
             .post("/chat", say)

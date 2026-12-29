@@ -38,7 +38,7 @@ impl From<UsageCount> for Tokens {
 }
 
 /// Whose usage to add up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Spender {
     /// By their id: what they asked in the chat and the runs they started.
     User(String),
@@ -172,15 +172,19 @@ impl Ledger {
         Ok(try_join_all(found).await?.into_iter().flatten().collect())
     }
 
-    /// The tokens somebody used since the start of the hour of `since`.
-    pub async fn spent(&self, by: &Spender, on: SpentOn, since: DateTime<Utc>) -> Result<Tokens> {
+    async fn spending(&self, on: SpentOn, since: DateTime<Utc>) -> Result<Vec<UsageBucket>> {
         let kinds: &[UsageKind] = match on {
             SpentOn::Chat => &[UsageKind::Chat],
             SpentOn::Everything => &[UsageKind::Chat, UsageKind::Agent, UsageKind::Llm],
         };
         let window = Window { from: full_hour(since), to: Utc::now(), hourly: false };
+        self.read(kinds, &window).await
+    }
+
+    /// The tokens somebody used since the start of the hour of `since`.
+    pub async fn spent(&self, by: &Spender, on: SpentOn, since: DateTime<Utc>) -> Result<Tokens> {
         let mut sum = UsageCount::default();
-        for bucket in self.read(kinds, &window).await? {
+        for bucket in self.spending(on, since).await? {
             let theirs = match by {
                 Spender::User(id) => bucket.key.user_id.as_ref() == Some(id),
                 Spender::Team(id) => bucket.key.team_id.as_ref() == Some(id),
@@ -190,6 +194,18 @@ impl Ledger {
             }
         }
         Ok(sum.into())
+    }
+
+    /// [`Self::spent`] of everybody who used something.
+    pub async fn spent_by_all(&self, on: SpentOn, since: DateTime<Utc>) -> Result<BTreeMap<Spender, Tokens>> {
+        let mut sums: BTreeMap<Spender, UsageCount> = BTreeMap::new();
+        for bucket in self.spending(on, since).await? {
+            let (user, team) = (bucket.key.user_id.map(Spender::User), bucket.key.team_id.map(Spender::Team));
+            for spender in user.into_iter().chain(team) {
+                *sums.entry(spender).or_default() += bucket.count;
+            }
+        }
+        Ok(sums.into_iter().map(|(spender, sum)| (spender, sum.into())).collect())
     }
 }
 

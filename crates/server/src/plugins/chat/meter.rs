@@ -1,14 +1,18 @@
 //! What people use of the chat, against the caps a super admin set.
 //!
-//! Counted per user and per team, for the day and for the month (UTC), so
-//! that a cap can change its period at any time.
+//! The tokens are those of the usage ledger, which the statistics show as
+//! well. What it does not know, messages and cost, is counted here: per user
+//! and per team, for the day and for the month (UTC), so that a cap can change
+//! its period at any time.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use carrier_core::model::{Document, Subject};
 use carrier_core::ports::{ChatResponse, Repository, Usage};
 use carrier_core::{json, Error, Object, Result, Value};
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc};
+use carrier_usage::{day_start, month_start, Ledger, Spender, SpentOn};
+use chrono::{DateTime, Days, Months, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::sections::{Caps, ChatSettings, Period, Price};
@@ -26,7 +30,7 @@ pub enum Kind {
     Team,
 }
 
-/// What one user or team used in one period.
+/// What one user or team used in one period, besides tokens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Used {
     pub id: String,
@@ -35,8 +39,6 @@ pub struct Used {
     pub period: Period,
     /// The first day of the period.
     pub start: NaiveDate,
-    #[serde(default)]
-    pub tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
     #[serde(default)]
@@ -58,18 +60,20 @@ impl Document for Used {
 /// An addition to what somebody used.
 #[derive(Debug, Clone, Copy, Default)]
 struct More {
-    tokens: u64,
     cost_usd: f64,
     messages: u64,
     unpriced: bool,
 }
 
-fn start(period: Period, now: DateTime<Utc>) -> NaiveDate {
-    let today = now.date_naive();
+fn begin(period: Period, now: DateTime<Utc>) -> DateTime<Utc> {
     match period {
-        Period::Day => today,
-        Period::Month => today.with_day(1).unwrap_or(today),
+        Period::Day => day_start(now),
+        Period::Month => month_start(now),
     }
+}
+
+fn start(period: Period, now: DateTime<Utc>) -> NaiveDate {
+    begin(period, now).date_naive()
 }
 
 /// When the period that began on `start` is over.
@@ -85,6 +89,14 @@ fn spender(kind: Kind, id: &str) -> String {
     match kind {
         Kind::User => format!("user:{id}"),
         Kind::Team => format!("team:{id}"),
+    }
+}
+
+/// As the ledger knows them.
+fn in_ledger(kind: Kind, id: &str) -> Spender {
+    match kind {
+        Kind::User => Spender::User(id.to_owned()),
+        Kind::Team => Spender::Team(id.to_owned()),
     }
 }
 
@@ -130,19 +142,22 @@ impl Standing {
 }
 
 #[derive(Clone)]
-pub struct Meter(Arc<dyn Repository<Used>>);
+pub struct Meter {
+    used: Arc<dyn Repository<Used>>,
+    ledger: Arc<Ledger>,
+}
 
 impl Meter {
-    pub fn new(used: Arc<dyn Repository<Used>>) -> Self {
-        Self(used)
+    pub fn new(used: Arc<dyn Repository<Used>>, ledger: Arc<Ledger>) -> Self {
+        Self { used, ledger }
     }
 
     pub async fn message(&self, person: Option<&Subject>) -> Result<()> {
         self.add(person, More { messages: 1, ..More::default() }).await
     }
 
-    /// Count an answer of a model. What it cost is an estimate where its API
-    /// does not say; a subscription costs nothing extra.
+    /// Count what an answer cost: an estimate where the API of the model does
+    /// not say. Its tokens are the ledger's to count.
     pub async fn answer(&self, person: Option<&Subject>, prices: &[Price], answer: &ChatResponse) -> Result<()> {
         let Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd } = answer.usage;
         let tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
@@ -155,9 +170,11 @@ impl Meter {
                 / 1_000_000.0
         });
         let known = Some(cost_usd).filter(|cost| *cost > 0.0).or(estimate);
-        let more =
-            More { tokens, cost_usd: known.unwrap_or_default(), messages: 0, unpriced: known.is_none() && tokens > 0 };
-        self.add(person, more).await
+        let more = More { cost_usd: known.unwrap_or_default(), messages: 0, unpriced: known.is_none() && tokens > 0 };
+        if more.cost_usd > 0.0 || more.unpriced {
+            self.add(person, more).await?;
+        }
+        Ok(())
     }
 
     async fn add(&self, person: Option<&Subject>, more: More) -> Result<()> {
@@ -174,17 +191,16 @@ impl Meter {
     async fn add_to(&self, spender: &str, period: Period, start: NaiveDate, more: More) -> Result<()> {
         let id = document_id(spender, period, start);
         for _ in 0..MAX_RACES {
-            let (mut used, version) = match self.0.get_versioned(&id).await? {
+            let (mut used, version) = match self.used.get_versioned(&id).await? {
                 Some(found) => (found.item, Some(found.version)),
                 None => (nothing(spender, period, start), None),
             };
-            used.tokens += more.tokens;
             used.cost_usd += more.cost_usd;
             used.messages += more.messages;
             used.unpriced |= more.unpriced;
             let written = match version {
-                Some(version) => self.0.replace_version(&used, &version).await?,
-                None => match self.0.insert(&used).await {
+                Some(version) => self.used.replace_version(&used, &version).await?,
+                None => match self.used.insert(&used).await {
                     Err(Error::Conflict(_)) => false,
                     result => {
                         result?;
@@ -202,22 +218,23 @@ impl Meter {
 
     async fn forget_old(&self, spender: &str, today: NaiveDate) -> Result<()> {
         let of_spender = Object::from_iter([("spender".to_owned(), json!(spender))]);
-        for old in self.0.find(of_spender).await? {
+        for old in self.used.find(of_spender).await? {
             if old.start.checked_add_days(Days::new(KEPT_DAYS)).is_some_and(|kept| kept < today) {
-                self.0.delete(&old.id).await?;
+                self.used.delete(&old.id).await?;
             }
         }
         Ok(())
     }
 
-    async fn standing(&self, scope: Kind, id: &str, caps: Option<Caps>) -> Result<Standing> {
+    /// `tokens`: used in the period of `caps`.
+    async fn standing(&self, scope: Kind, id: &str, caps: Option<Caps>, tokens: u64) -> Result<Standing> {
         let period = caps.map(|caps| caps.period).unwrap_or_default();
         let (start, spender) = (start(period, Utc::now()), spender(scope, id));
-        let used = self.0.get(&document_id(&spender, period, start)).await?;
+        let used = self.used.get(&document_id(&spender, period, start)).await?;
         let used = used.unwrap_or_else(|| nothing(&spender, period, start));
         let limits = caps.unwrap_or_default();
         let parts = [
-            part(number(used.tokens), limits.tokens.map(number)),
+            part(number(tokens), limits.tokens.map(number)),
             part(used.cost_usd, limits.cost_usd),
             part(number(used.messages), limits.messages.map(number)),
         ];
@@ -234,7 +251,7 @@ impl Meter {
             resets_at: end(period, start),
             caps,
             used: json!({
-                "tokens": used.tokens,
+                "tokens": tokens,
                 "cost_usd": used.cost_usd,
                 "messages": used.messages,
                 // What it cost is more than it says.
@@ -251,7 +268,9 @@ impl Meter {
         let mut found = Vec::new();
         for (kind, id) in spenders(subject) {
             let caps = if kind == Kind::User { settings.user_caps(person) } else { settings.team_caps(person) };
-            found.push(self.standing(kind, id, caps).await?);
+            let since = begin(caps.map(|caps| caps.period).unwrap_or_default(), Utc::now());
+            let tokens = self.ledger.spent(&in_ledger(kind, id), SpentOn::Chat, since).await?.total;
+            found.push(self.standing(kind, id, caps, tokens).await?);
         }
         Ok(found)
     }
@@ -260,7 +279,16 @@ impl Meter {
     pub async fn all(&self, settings: &ChatSettings) -> Result<Vec<Standing>> {
         let month = Object::from_iter([("start".to_owned(), json!(start(Period::Month, Utc::now())))]);
         let mut spenders: std::collections::BTreeSet<(Kind, String)> = Default::default();
-        for used in self.0.find(month).await? {
+        let mut tokens = BTreeMap::new();
+        for period in [Period::Day, Period::Month] {
+            let spent = self.ledger.spent_by_all(SpentOn::Chat, begin(period, Utc::now())).await?;
+            spenders.extend(spent.keys().map(|spender| match spender {
+                Spender::User(id) => (Kind::User, id.clone()),
+                Spender::Team(id) => (Kind::Team, id.clone()),
+            }));
+            tokens.insert(period, spent);
+        }
+        for used in self.used.find(month).await? {
             match used.spender.split_once(':') {
                 Some(("user", id)) => drop(spenders.insert((Kind::User, id.to_owned()))),
                 Some((_, id)) => drop(spenders.insert((Kind::Team, id.to_owned()))),
@@ -274,7 +302,9 @@ impl Meter {
         let mut found = Vec::with_capacity(spenders.len());
         for (kind, id) in spenders {
             let caps = if kind == Kind::User { user_caps(&id) } else { team_caps(&id) };
-            found.push(self.standing(kind, &id, caps).await?);
+            let period = caps.map(|caps| caps.period).unwrap_or_default();
+            let tokens = tokens.get(&period).and_then(|spent| spent.get(&in_ledger(kind, &id)));
+            found.push(self.standing(kind, &id, caps, tokens.map_or(0, |tokens| tokens.total)).await?);
         }
         Ok(found)
     }
@@ -291,7 +321,6 @@ fn nothing(spender: &str, period: Period, start: NaiveDate) -> Used {
         spender: spender.to_owned(),
         period,
         start,
-        tokens: 0,
         cost_usd: 0.0,
         messages: 0,
         unpriced: false,

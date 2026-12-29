@@ -11,4 +11,5 @@ pub mod http;
 pub mod plugins;
 mod routes;
 pub mod sections;
+mod spending;
 pub mod stars;
