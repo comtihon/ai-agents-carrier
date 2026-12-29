@@ -1,15 +1,21 @@
 //! A process goes away and another one, on the same database, continues.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::interrupt::Decision;
-use carrier_core::model::{Caller, RunStatus, StepStatus};
+use carrier_core::interrupt::{Decision, Resume};
+use carrier_core::model::{Caller, Run, RunStatus, StepStatus};
 use carrier_core::{json, Value};
 
+use crate::chaos::faults::{Journal, Life};
 use crate::database::{on_each_database, Database};
-use crate::world::{Ground, World};
+use crate::world::{Ground, Process, World};
 
-on_each_database!(a_paused_run_is_approved_in_the_next_process, a_killed_process_loses_only_the_step_it_was_in);
+on_each_database!(
+    a_paused_run_is_approved_in_the_next_process,
+    a_killed_process_loses_only_the_step_it_was_in,
+    a_run_that_paused_while_a_peer_looked_for_it_is_not_executed_as_paused,
+);
 
 fn definition() -> Value {
     json!({"steps": [
@@ -97,4 +103,32 @@ async fn a_killed_process_loses_only_the_step_it_was_in(database: Database) {
     assert_eq!((run.status, &run.state["ship"]), (RunStatus::Completed, &json!([1000, 1000, "r"])));
     let times = ["plan", "left", "right", "ship"].map(|step| ground.outside.times(step));
     assert_eq!(times, [1, 1, 2, 1]);
+}
+
+/// Shown as paused while it executes, a run is lost with its next process:
+/// nobody looks for a paused run that has been let go.
+async fn a_run_that_paused_while_a_peer_looked_for_it_is_not_executed_as_paused(database: Database) {
+    let ground = ground(database);
+    let first = World::on(ground.clone(), "first").await;
+    let id = first.begin(definition(), json!({})).await;
+    let paused = first.settled(&id).await;
+    assert_eq!(paused.status, RunStatus::WaitingApproval);
+    // The process is gone. Somebody left an answer, but did not wake the run.
+    first.store.runs().claim(&id, "first", Duration::ZERO, true).await.unwrap().unwrap();
+    let yes = Resume::Decision(Decision { approved: true, ..Decision::default() }).into_value();
+    first.store.key_values().set(&format!("run_mail:{id}"), "ok", yes, None).await.unwrap();
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+
+    let journal = Arc::new(Journal::default());
+    let life = Life::new("next", 0, Arc::clone(&journal));
+    // The peer saw the run before it paused.
+    *life.read_before.lock().unwrap() = Some(vec![Run { status: RunStatus::Running, ..paused }]);
+    let process = Process { storage: Box::new(move |ports| life.between(ports)), ..Process::new("next") };
+    let next = World::start_process(ground, process).await;
+    assert_eq!(next.runs.take_over_abandoned().await.unwrap(), std::slice::from_ref(&id));
+    assert_eq!(next.settled(&id).await.status, RunStatus::Completed);
+    let shown = journal.statuses.lock().unwrap().clone();
+    let went = [(RunStatus::WaitingApproval, RunStatus::Running), (RunStatus::Running, RunStatus::Completed)];
+    assert_eq!(shown, went.map(|(from, to)| (id.clone(), from, to)));
 }

@@ -37,6 +37,9 @@ pub struct Life {
     operations: Arc<AtomicU64>,
     /// The operation it dies at, and whether the storage still executes it.
     end: Arc<Mutex<Option<(u64, bool)>>>,
+    /// What it finds when it looks for abandoned runs next: a list it read
+    /// before others changed them.
+    pub read_before: Arc<Mutex<Option<Vec<RunSummary>>>>,
     random: Arc<Mutex<Random>>,
     journal: Arc<Journal>,
 }
@@ -48,6 +51,7 @@ impl Life {
             dead: CancellationToken::new(),
             operations: Arc::default(),
             end: Arc::default(),
+            read_before: Arc::default(),
             random: Arc::new(Mutex::new(Random(seed))),
             journal,
         }
@@ -160,7 +164,6 @@ through! {
         find_by_dedup_key(workflow_id [&str], key [&str]) -> Result<Option<RunSummary>>;
         find_active_by_dedup_prefix(workflow_id [&str], prefix [&str]) -> Result<Option<RunSummary>>;
         renew(id [&str], owner [&str], epoch [u64], ttl [Duration]) -> Result<bool>;
-        abandoned(now [DateTime<Utc>], limit [u32]) -> Result<Vec<RunSummary>>;
         count_recovery(id [&str]) -> Result<u32>;
         add_workspace(id [&str], workspace [&RunnerWorkspace]) -> Result<()>;
         remove_workspaces(id [&str], dirs [&[(String, String)]]) -> Result<()>;
@@ -169,6 +172,14 @@ through! {
         find_waiting_by_state(key [&str], value [&Value]) -> Result<Option<Run>>;
         count_active_triggered(workflow_id [&str], prefix [&str]) -> Result<u64>;
         finish(id [&str], status [RunStatus], error [Option<&str>]) -> Result<Option<Run>>;
+    }
+
+    async fn abandoned(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<RunSummary>> {
+        let before = self.1.read_before.lock().unwrap().take();
+        match before {
+            Some(runs) => Ok(runs),
+            None => self.1.operation(self.0.abandoned(now, limit)).await,
+        }
     }
 
     async fn update_changed(&self, read: &Run, run: &Run) -> Result<()> {
