@@ -46,7 +46,7 @@ pub(super) use forward::forward;
 #[cfg(test)]
 pub(super) use git::Entry;
 pub(super) use git::Tree;
-pub(crate) use resolve::ResolveTool;
+pub(crate) use resolve::{Called, MergePlan, ResolveTool};
 pub(super) use tree::Commits;
 pub(crate) use upload::{Plan, UploadTool};
 pub(super) use upstream::{left_out, LeftOut, News};

@@ -291,7 +291,13 @@ async fn what_an_agent_may_not_resolve() {
         (write(), at("old", file()), "the branch is at abc123 now"),
         (write(), json!({"files": file()}), "the branch is at abc123 now"),
         (write(), at("abc123", marked), "conflict markers"),
-        (write(), at("abc123", json!([{"path": "a.py"}])), "either content or delete"),
+        (write(), at("abc123", json!([{"path": "a.py"}])), "either content, delete: true or upload: true"),
+        (write(), at("abc123", json!([{"path": "a.py", "content": "x", "upload": true}])), "either content"),
+        (
+            write(),
+            at("abc123", json!([{"path": "a.py", "delete": true}, {"path": "a.py", "upload": true}])),
+            "named twice",
+        ),
         (write(), json!({"head_sha": "abc123", "base_sha": "elsewhere", "files": file()}), "not a commit of 'staging'"),
         (write(), json!({"branch": "main"}), "unknown field"),
     ];
