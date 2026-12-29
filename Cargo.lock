@@ -746,6 +746,7 @@ dependencies = [
  "carrier-net",
  "carrier-steps",
  "carrier-store",
+ "carrier-usage",
  "carrier-workflow",
  "chrono",
  "futures",
@@ -826,6 +827,22 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "carrier-usage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "carrier-auth",
+ "carrier-core",
+ "carrier-store",
+ "chrono",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
