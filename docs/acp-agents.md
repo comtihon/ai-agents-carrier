@@ -91,6 +91,7 @@ Keys of `agent_input` that ACP steps read. All are optional.
 | `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"model": "gpt-5", "reasoning_effort": "low"}` for codex-acp. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
 | `claude_code_options` | Passed as `_meta.claudeCode.options`. |
+| `model` | The model of Claude Code, such as `claude-opus-5-6`: passed as `_meta.claudeCode.options.model`, unless `claude_code_options` or `acp_config_options` name a `model`. Empty: the default of the machine's login. Other adapters ignore it. |
 | `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
