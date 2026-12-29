@@ -6,6 +6,7 @@
 //! workflows and agents act with carrier's own credentials and are seen only by
 //! those who may configure the integration, whatever their visibility says.
 
+use crate::approvals::can_approve;
 use carrier_core::model::Owned;
 use carrier_core::model::{
     Caller, GrantAccess, GranteeType, Ownership, Standing, Subject, TeamRole, Visibility, WorkflowDefinition,
@@ -56,12 +57,12 @@ fn is_unrestricted(caller: &Caller) -> bool {
     }
 }
 
-fn owns(subject: &Subject, ownership: &Ownership) -> bool {
+pub(crate) fn owns(subject: &Subject, ownership: &Ownership) -> bool {
     !subject.id.is_empty() && ownership.owner_id.as_deref() == Some(&subject.id)
 }
 
 /// The role `subject` has in the team the definition is shared with.
-fn team_role(subject: &Subject, ownership: &Ownership) -> Option<TeamRole> {
+pub(crate) fn team_role(subject: &Subject, ownership: &Ownership) -> Option<TeamRole> {
     let shared_with = team_of(ownership)?;
     subject.team.as_ref().filter(|(team, _)| team == shared_with).map(|(_, role)| *role)
 }
@@ -138,6 +139,10 @@ pub struct VisibilityRules;
 impl AccessPolicy for VisibilityRules {
     fn can_see(&self, caller: &Caller, workflow: &WorkflowDefinition) -> bool {
         can_see(caller, workflow.standing())
+    }
+
+    fn can_approve(&self, caller: &Caller, workflow: Option<&WorkflowDefinition>, approvers: &[String]) -> bool {
+        can_approve(caller, workflow.map(|workflow| &workflow.ownership), approvers)
     }
 
     fn can_manage_integration(&self, caller: &Caller, _integration: &str) -> bool {

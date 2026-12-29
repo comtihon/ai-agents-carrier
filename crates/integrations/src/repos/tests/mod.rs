@@ -240,6 +240,7 @@ fn user(id: &str, name: &str, is_super_admin: bool) -> Caller {
         is_super_admin,
         team: None,
         roles: Default::default(),
+        approvals: Default::default(),
     };
     Caller::User { subject, permissions: [Permission::Access, Permission::Admin].into() }
 }

@@ -37,12 +37,33 @@ impl RunService {
         self.decide(caller, run_id, Decision { approved: false, ..decision }).await
     }
 
+    /// Whether the decision `run` waits for, if any, is `caller`'s to make.
+    /// Questions may be answered by everybody who sees the run.
+    pub async fn may_decide(&self, caller: &Caller, run: &Run) -> Result<bool> {
+        let waiting = self.waiting(run).await?;
+        match waiting.into_iter().find(|(_, waiting)| is_for_people(waiting)) {
+            Some((step, Waiting::Approval { .. })) => self.is_approver(caller, run, &step).await,
+            _ => Ok(true),
+        }
+    }
+
+    async fn is_approver(&self, caller: &Caller, run: &Run, step: &str) -> Result<bool> {
+        let current = self.deps().workflows.get(&run.graph_id).await?;
+        // The step as it was started; who answers for the workflow, as it is.
+        let mut approvers = self.definition_of(run).await?.map(|w| w.approvers_of(step)).unwrap_or_default();
+        approvers.extend(current.iter().flat_map(|workflow| workflow.approvers.iter().cloned()));
+        Ok(self.deps().access.can_approve(caller, current.as_ref(), &approvers))
+    }
+
     async fn decide(&self, caller: &Caller, run_id: &str, mut decision: Decision) -> Result<Run> {
         require_control(caller)?;
         let run = self.get(caller, run_id).await?;
         let waiting = self.waiting(&run).await?;
         let found = waiting.into_iter().find(|(_, waiting)| is_for_people(waiting));
         let (step, waiting) = found.ok_or_else(|| not_awaiting_approval(run.status))?;
+        if matches!(waiting, Waiting::Approval { .. }) && !self.is_approver(caller, &run, &step).await? {
+            return Err(Error::Forbidden("You may not decide this approval".into()));
+        }
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
         let approved = decision.approved;
         let (resume, continues) = match waiting {

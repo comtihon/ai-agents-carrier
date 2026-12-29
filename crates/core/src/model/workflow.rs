@@ -71,6 +71,10 @@ pub struct WorkflowDefinition {
     pub brain_access: BrainAccess,
     #[serde(default)]
     pub brain_write_prefixes: Vec<String>,
+    /// Users, by id or email, who may answer every approval of the workflow
+    /// although their level leaves it out. A step can name more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
     /// Keep only this many finished runs; for workflows that tick often.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_runs: Option<u32>,
@@ -99,6 +103,18 @@ pub struct WorkflowDefinition {
 impl WorkflowDefinition {
     pub fn step(&self, id: &str) -> Option<&Step> {
         self.steps.iter().find(|s| s.id == id)
+    }
+
+    /// Everybody named as an approver of `step`.
+    pub fn approvers_of(&self, step: &str) -> Vec<String> {
+        let step = self.steps.iter().chain(&self.on_finish).find(|s| s.id == step);
+        self.approvers.iter().cloned().chain(step.into_iter().flat_map(Step::approvers)).collect()
+    }
+
+    /// Everybody named as an approver anywhere in it.
+    pub fn all_approvers(&self) -> Vec<String> {
+        let steps = self.steps.iter().chain(&self.on_finish);
+        self.approvers.iter().cloned().chain(steps.flat_map(Step::approvers)).collect()
     }
 }
 

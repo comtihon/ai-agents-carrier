@@ -169,6 +169,7 @@ fn user(id: &str, permissions: &[Permission]) -> Caller {
         name: Some(id.to_uppercase()),
         email: None,
         is_super_admin: false,
+        approvals: Default::default(),
         team: None,
         roles: Default::default(),
     };

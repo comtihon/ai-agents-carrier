@@ -78,6 +78,20 @@ pub enum TeamRole {
     Admin,
 }
 
+/// Which approvals a user may answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalLevel {
+    /// Every one they see.
+    #[default]
+    All,
+    /// Those of their team's and their own workflows, and those that name them.
+    Team,
+    /// Those that name them.
+    Personal,
+    None,
+}
+
 /// An authenticated user.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subject {
@@ -87,6 +101,16 @@ pub struct Subject {
     pub is_super_admin: bool,
     pub team: Option<(String, TeamRole)>,
     pub roles: BTreeSet<String>,
+    pub approvals: ApprovalLevel,
+}
+
+impl Subject {
+    /// Whether one of `names` is their id or email.
+    pub fn is_named(&self, names: &[String]) -> bool {
+        let is_them =
+            |name: &str| name == self.id || self.email.as_ref().is_some_and(|email| email.eq_ignore_ascii_case(name));
+        names.iter().map(|name| name.trim()).any(|name| !name.is_empty() && is_them(name))
+    }
 }
 
 /// Who performs an operation. Passed explicitly to every use case, so code

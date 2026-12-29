@@ -15,4 +15,6 @@ pub use case::{
     history_key, Advice, ApprovalCase, CaseStatus, ChangeKind, ChangePlan, DecisionSource, MetaLlmVerdict, Surface,
 };
 pub use desk::ApprovalDesk;
-pub use service::{new_case_id, ApprovalConfig, ApprovalService, CaseFilter, History, NewCase, Reviewer};
+pub use service::{
+    new_case_id, ApprovalConfig, ApprovalService, ApproverScope, CaseFilter, History, NewCase, Reviewer,
+};
