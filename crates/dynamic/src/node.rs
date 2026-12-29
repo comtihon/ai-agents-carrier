@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
-use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting};
+use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting, APPROVAL_HISTORY};
 use carrier_core::model::{Run, RunPause};
 use carrier_core::ports::{ChatAddon, Suspension};
 use carrier_core::{json, Error, Object, Result, Value};
@@ -29,8 +29,6 @@ use crate::pass::{Next, Pass, Resolution};
 use crate::quota::{Entry, StepQuota};
 use crate::record::{AttemptStatus, DynamicRecord, DynamicStatus};
 use crate::step::{approval_entry, DynamicDeps};
-
-const HISTORY: &str = "approval_history";
 
 pub(crate) struct DynamicNode {
     pub deps: DynamicDeps,
@@ -247,11 +245,9 @@ impl<'a> Execution<'a> {
         }
     }
 
-    /// The approvals of the state with this one.
+    /// What the approvals of the run are extended by.
     fn remembered(&self, verdict: &Verdict) -> Object {
-        let mut history = self.ctx.state.get(HISTORY).and_then(Value::as_array).cloned().unwrap_or_default();
-        history.push(approval_entry(&self.ctx.node, verdict));
-        Object::from_iter([(HISTORY.to_owned(), history.into())])
+        Object::from_iter([(APPROVAL_HISTORY.to_owned(), json!([approval_entry(&self.ctx.node, verdict)]))])
     }
 
     /// Go on with what an earlier execution left.
