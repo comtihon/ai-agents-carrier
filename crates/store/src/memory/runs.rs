@@ -300,6 +300,20 @@ impl RunStore for MemoryRunStore {
         Ok(deleted)
     }
 
+    async fn delete_ended(&self, id: &str) -> Result<Vec<String>> {
+        let mut runs = lock(&self.runs);
+        let now = Utc::now();
+        let ended = |run: &Run| run.status.is_terminal() && run.lease_expires_at.is_none_or(|expires| expires <= now);
+        if !runs.get(id).is_some_and(ended) {
+            return Ok(Vec::new());
+        }
+        let is_job = |run: &Run| run.kind == RunKind::Job && run.parent_run_id.as_deref() == Some(id);
+        let mut deleted = vec![id.to_owned()];
+        deleted.extend(select(&runs, is_job).into_iter().map(|run| run.id));
+        runs.retain(|id, _| !deleted.contains(id));
+        Ok(deleted)
+    }
+
     async fn unset_state(&self, id: &str, keys: &[String]) -> Result<()> {
         let keys: Vec<_> = keys.iter().map(|key| document::stored_key(key)).collect();
         let changed = self.change(id, |_| true, |run| run.state.retain(|key, _| !keys.contains(key)));

@@ -143,6 +143,13 @@ pub trait RunStore: Send + Sync {
     async fn remove_workspaces(&self, id: &str, dirs: &[(String, String)]) -> Result<()>;
     /// Delete finished runs of a workflow beyond the newest `keep`; their ids.
     async fn prune(&self, workflow_id: &str, keep: u32) -> Result<Vec<String>>;
+    /// Delete one run and its jobs, in one step only if it has ended and nobody
+    /// holds it: a run that is retried at the same moment stays. What was
+    /// deleted, the run first.
+    async fn delete_ended(&self, id: &str) -> Result<Vec<String>> {
+        let _ = id;
+        unsupported("deleting an ended run")
+    }
 
     /// Remove top-level entries of the state in one step. A key is taken
     /// literally: `a.b` names the entry `a.b`, never `b` inside `a`. Absent

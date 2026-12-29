@@ -35,6 +35,32 @@ impl RunService {
         stream::iter(&runs).for_each_concurrent(AT_ONCE, |run| self.dispose(run)).await;
     }
 
+    /// Delete one run for good if it has ended and nobody holds it, with its
+    /// jobs and everything stored for them. Whether it was; a run somebody
+    /// retries at the same moment stays whole.
+    pub async fn discard(&self, run_id: &str) -> Result<bool> {
+        // Read first: what a run holds is written in its document.
+        let Some(run) = self.deps().runs.get(run_id).await? else { return Ok(false) };
+        let of_run = RunFilter {
+            parent_run_id: Some(run_id.to_owned()),
+            include_jobs: true,
+            limit: LOOKED_UP,
+            ..RunFilter::default()
+        };
+        let mut known = vec![run];
+        known.extend(self.deps().runs.list(&of_run).await?.0);
+        let deleted = self.deps().runs.delete_ended(run_id).await?;
+        if deleted.is_empty() {
+            return Ok(false);
+        }
+        self.stop_agents(run_id).await;
+        let mut known: HashMap<String, Run> = known.into_iter().map(|run| (run.id.clone(), run)).collect();
+        let runs = deleted.into_iter().map(|id| known.remove(&id).unwrap_or_else(|| Run::new(id, "", "")));
+        let runs: Vec<Run> = runs.collect();
+        stream::iter(&runs).for_each_concurrent(AT_ONCE, |run| self.dispose(run)).await;
+        Ok(true)
+    }
+
     async fn old_runs(&self, workflow_id: &str, keep: u32) -> Result<HashMap<String, Run>> {
         use RunStatus::{Cancelled, Completed, Failed, Rejected};
         let finished = RunFilter {
