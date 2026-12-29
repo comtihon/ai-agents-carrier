@@ -127,6 +127,12 @@ fn coder_access() -> Value {
     access["mcp_access"].clone()
 }
 
+/// Who tells coder and reviewer how things run.
+fn researcher() -> Value {
+    let [place] = documented("{#researcher-own-workflow}");
+    place
+}
+
 /// A workflow somebody made from the `earlier` version of the shipped one, with
 /// what docs/github.md says to add.
 fn own(earlier: &str) -> &'static str {
@@ -171,7 +177,12 @@ fn own(earlier: &str) -> &'static str {
         if step["id"] == "repair" {
             step["agent_pool"][0]["mcp_access"] = coder_access();
         }
+        step["agent_pool"].as_array_mut().unwrap().push(researcher());
+        for job in step["plan"].as_array_mut().unwrap() {
+            job["helper"] = researcher()["role"].clone();
+        }
     }
+    steps.iter_mut().find(|step| step["id"] == "check_open").unwrap()["output_key"] = json!("opened");
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
@@ -209,6 +220,14 @@ fn the_recipes_give_the_shipped_workflow() {
     }
     let coder = |steps: &HashMap<String, Value>| steps["repair"]["agent_pool"][0].clone();
     assert_eq!(coder(&made), coder(&shipped));
+    for id in ["validate", "repair"] {
+        let place = |steps: &HashMap<String, Value>| steps[id]["agent_pool"].as_array().unwrap().last().cloned();
+        assert_eq!(place(&made), place(&shipped), "{id}");
+        let helpers = |steps: &HashMap<String, Value>| -> Vec<Value> {
+            steps[id]["plan"].as_array().unwrap().iter().map(|job| job["helper"].clone()).collect()
+        };
+        assert_eq!(helpers(&made), helpers(&shipped), "{id}");
+    }
 }
 
 impl Flow {

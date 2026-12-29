@@ -285,6 +285,10 @@ dependabot_groups: {minor-and-patch: minor}
 # Public repositories whose reviews may use tickets and internal documents.
 # Default: none. Everybody can read what a review says there.
 research_in_public_repos: []
+# Where agents may look up how things run, such as the repository with your
+# infrastructure (owner/name, no patterns). Default: none. See "repository-researcher"
+# in the setup guide.
+research_repositories: []
 ```
 
 The rules of carrier's own workflows (`carrier: …`) are added at the end by
@@ -580,6 +584,9 @@ Steps 2 and 3 do not depend on each other, and carrier refuses to save what does
 together. The result works like version 2, except for [updates of forks](github-setup.md#forks):
 these need the shipped workflow.
 
+Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
+things run. It is optional.
+
 #### The repair in a workflow of your own {#broken-base-own-workflow}
 
 `check_base` and `fix_base` work in every workflow that a routing rule starts for a pull
@@ -711,6 +718,31 @@ these three:
 `ready` is the result of the last `check_mergeable`, whose head the reviewer passed. Change the
 workflow first and the file in the repository afterwards: the old file accepts both kinds of
 approval, the new one only this.
+
+#### The researcher in a workflow of your own {#researcher-own-workflow}
+
+What the [setup guide](github-setup.md) says about the role `repository-researcher` takes
+three changes: `output_key: opened` on the step `check_open`; this entry in the `agent_pool`
+of `validate` and `repair`; and `helper: repository-researcher` on every job of their plans.
+
+```yaml
+role: repository-researcher
+optional: true
+categories: [planning]
+when: "opened['result'].get('research_repositories')"
+github_repositories: ["{opened.result.research_repositories}"]
+mcp_access:
+  github:
+    tools: ["get_*", "list_*", "search_*", "*_read", actions_get, actions_list]
+    permissions:
+      contents: read
+      pull_requests: read
+      issues: read
+      checks: read
+      statuses: read
+      actions: read
+      metadata: read
+```
 
 ### Stale claims
 
@@ -911,6 +943,10 @@ operations so carrier does not do work on a PR that is already gone:
   type: github
   operation: check_pr_open   # repo / number default to the event's PR
 ```
+
+Its result lists in `research_repositories` which repositories of the policy's
+`research_repositories` agents that work on this pull request may read: those of the same
+owner, when it comes from a branch of a private repository, else none.
 
 If the PR is closed or merged the run ends with `status: cancelled`.
 On-finish `comment` steps are skipped automatically (the `_pr_closed_cancel`

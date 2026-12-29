@@ -162,6 +162,13 @@ pub(super) fn contains(list: &[String], value: &str) -> bool {
     list.iter().any(|item| item.to_lowercase() == value.to_lowercase())
 }
 
+fn is_repository(name: &str) -> bool {
+    let part = |part: &str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    name.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo))
+}
+
 pub(super) fn any_glob(patterns: &[String], value: &str) -> bool {
     patterns.iter().any(|p| glob_match(&p.to_lowercase(), &value.to_lowercase()))
 }
@@ -294,6 +301,11 @@ pub struct GitHubPolicy {
     /// documents, although everybody can read its comments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub research_in_public_repos: Vec<String>,
+    /// Repositories (`owner/name`) where agents may look up how things run, for
+    /// pull requests in private repositories of the same owner, those of bots
+    /// included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub research_repositories: Vec<String>,
 }
 
 impl GitHubPolicy {
@@ -309,6 +321,13 @@ impl GitHubPolicy {
             allowed.into_iter().map(|repo| repo.trim().to_owned()).filter(|repo| !repo.is_empty()).collect();
         if let Some(bad) = policy.research_in_public_repos.iter().find(|repo| !repo.contains('/')) {
             return Err(Error::Invalid(format!("research_in_public_repos: '{bad}' is not owner/name")));
+        }
+        let listed = std::mem::take(&mut policy.research_repositories);
+        policy.research_repositories =
+            listed.into_iter().map(|repo| repo.trim().to_owned()).filter(|repo| !repo.is_empty()).collect();
+        // Named one by one: a pattern could take in what nobody thought of.
+        if let Some(bad) = policy.research_repositories.iter().find(|repo| !is_repository(repo)) {
+            return Err(Error::Invalid(format!("research_repositories: '{bad}' is not owner/name")));
         }
         let mut names = BTreeSet::new();
         if let Some(twice) = policy.rules.iter().find(|r| !names.insert(r.name.as_str())) {

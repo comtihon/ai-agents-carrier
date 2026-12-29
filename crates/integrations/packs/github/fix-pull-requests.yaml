@@ -52,6 +52,10 @@
 #     or `reviewer`, `validator` or `tester`. Without one the shipped agents
 #     `github-coder` and `github-reviewer` do the work. The access of a reviewer
 #     to `github` is read-only here, whatever the agent has.
+#   - Optional: an agent with the role `repository-researcher`, and in the GitHub
+#     policy `research_repositories`, such as the one with your infrastructure.
+#     Coder and reviewer can then each ask it one question. It reads only those
+#     repositories, and only for pull requests in private ones of the same owner.
 #   - Routing rules that start it, one for each kind of pull request:
 #       events: [check_run], pull_request: true, authors: ["dependabot[bot]"],
 #       exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved],
@@ -70,7 +74,7 @@
 # number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "2"
+pack_version: "3"
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -80,7 +84,7 @@ fail_on_quota: false
 use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
-  - {id: check_open, type: github, operation: check_pr_open}
+  - {id: check_open, type: github, operation: check_pr_open, output_key: opened}
   # An approval of an earlier run is void from here on, and must be gone for
   # GitHub to report the new one: a label that is already there causes no event.
   # First, so that a run that ends in between leaves nothing that looks approved.
@@ -170,17 +174,29 @@ steps:
               statuses: read
               actions: read
               metadata: read
+      # Looks up how things run, such as the version of a database, in the
+      # repositories of the policy's `research_repositories` and nowhere else.
+      - role: repository-researcher
+        optional: true
+        categories: [planning]
+        when: "opened['result'].get('research_repositories')"
+        github_repositories: ["{opened.result.research_repositories}"]
+        mcp_access: *read_only
     plan:
       - id: qa
         category: validation
         agent_id: github-reviewer
+        helper: repository-researcher
         title: Validate the change
         prompt: >-
           Check that the pull request in the request is safe for this repository and look at its checks.
           Read the log of a failed check with the tool get_check_logs before you guess or compile.
           For a dependency update read the changelog for breaking changes and find where the dependency
           is used; for any other change check that it does what the pull request says and breaks nothing
-          else. Change nothing. Verdict pass, or fail with what has to change.
+          else. If the verdict depends on how things run, such as
+          the version of a database or a cluster, and this repository does not say it, ask for it with
+          delegate instead of guessing or leaving it to a person: say what you want to know and of which
+          service and environment. Change nothing. Verdict pass, or fail with what has to change.
     request_template: &request |
       Pull request {github_event.pr_url} by {github_event.pr_author} in {github_event.repo},
       branch {github_event.head_branch} into {github_event.base_branch}.
@@ -239,10 +255,19 @@ steps:
               actions: read
               metadata: read
       - {agent_id: github-reviewer, role: *reviewer, categories: [validation], mcp_access: *read_only}
+      # Looks up how things run, such as the version of a database, in the
+      # repositories of the policy's `research_repositories` and nowhere else.
+      - role: repository-researcher
+        optional: true
+        categories: [planning]
+        when: "opened['result'].get('research_repositories')"
+        github_repositories: ["{opened.result.research_repositories}"]
+        mcp_access: *read_only
     plan:
       - id: coder
         category: execution
         agent_id: github-coder
+        helper: repository-researcher
         title: Fix the pull request
         prompt: >-
           Make the pull request in the request work on its own branch. If files are in conflict, finish
@@ -253,6 +278,8 @@ steps:
           files, such as lock files, with the tool upload_files. Never push to another
           branch. Report head_sha: the full id of the last commit of the branch. If no commit to this
           pull request can help, change nothing and say why in outside_change.
+          If you need to know how things run, such as the version of a database, and this repository does
+          not say it, ask for it with delegate before you push.
           You cannot push files in .github/workflows. What only the base branch changed there is no
           reason to stop: merge_base_branch brings it along, so leave these files out. If one has to
           change for this update, or is in conflict, push the rest and report the exact edits in proposed_change; never leave the update
@@ -262,12 +289,16 @@ steps:
       - id: qa
         category: validation
         agent_id: github-reviewer
+        helper: repository-researcher
         depends_on: [coder]
         title: Validate the fix
         prompt: >-
           Check the head commit the coder reported: is the change complete and is nothing worked around,
           skipped or disabled? Wait for the checks of that commit. Read the log of a failed check with the
-          tool get_check_logs before you guess or compile. Change nothing. Verdict pass, or
+          tool get_check_logs before you guess or compile. If the verdict depends on how things run, such as
+          the version of a database or a cluster, and this repository does not say it, ask for it with
+          delegate instead of guessing or leaving it to a person: say what you want to know and of which
+          service and environment. Change nothing. Verdict pass, or
           fail with what has to change.
     limits: *limits
     request_template: *request

@@ -474,6 +474,23 @@ the [GitHub policy](github.md#routing-rules):
 own that can read tickets by itself is not held back, so do not give such an agent the
 role `reviewer` when you have public repositories.
 
+**How things run.** Whether an update is safe can depend on something the repository does
+not say, such as the version of the database. In *Fix failed builds and conflicts* and
+*Keep dependencies up to date* the coder and the reviewer can each ask one question about
+that. It needs two things:
+
+1. an agent with the role `repository-researcher`. Give it the MCP server `github` and
+   nothing else;
+2. `research_repositories` in the [GitHub policy](github.md#routing-rules), such as
+   `["acme/terraform", "acme/helm-charts"]`. The App must be installed there.
+
+It reads only these repositories, and gets the question, not the pull request. It is asked
+for updates of Dependabot, too, but only for branches of private repositories with the same
+owner: the answer can end up in a comment, and release notes of strangers can influence
+what is asked. So list no repository with secrets in it. This is a role of its own, because
+an agent with the role `researcher` may read tickets. Without it, or when it finds nothing,
+the work goes on and says what could not be checked.
+
 **Doing it again** only adds what is missing, such as another repository. What
 you changed stays as it is, and a workflow you switched off stays off. An option you
 change there is changed in the workflow; the others keep the value the workflow has. What
