@@ -1618,7 +1618,10 @@ looks at every call of an agent to a `github_app` server before it passes it on,
 refuses these whatever the agent's level says:
 
 - writing files to `main`, `master`, the default branch or a protected branch, or without
-  naming the branch, and merging into the branch of a pull request that is one of these;
+  naming the branch, and merging into the branch of a pull request that is one of these.
+  A ruleset that only forbids force pushes does not make a branch protected here, so one for
+  all branches does not lock agents out: carrier and its agents never force. Any other rule
+  does, and so does classic branch protection;
 - merging a pull request, or switching its auto-merge on;
 - adding or removing `carrier-approved`, `carrier-fixing`, `carrier-needs-human` and
   `carrier-waiting`, also by replacing all labels or by renaming one. Other labels are fine;
