@@ -55,6 +55,52 @@ pub(crate) fn to_new_version<T: Model>(item: &T) -> Result<Document> {
     Ok(document)
 }
 
+/// What adding to the counters of a stored definition writes.
+pub(crate) struct Addition {
+    pub counters: Document,
+    /// The other fields, for when there is no such document yet.
+    pub others: Document,
+    pub revision: Document,
+}
+
+impl Addition {
+    pub fn of<T: Model>(item: &T, counters: &[&str]) -> Result<Self> {
+        let mut others = to_new_version(item)?;
+        others.remove("_id");
+        let mut revision = Document::new();
+        revision.extend(others.remove(REVISION).map(|value| (REVISION.to_owned(), value)));
+        let mut added = Document::new();
+        for name in counters {
+            let whole = others.remove(name).and_then(|value| whole_number(&value));
+            let whole = whole.ok_or_else(|| Error::Internal(format!("'{name}' of a {} is no counter", T::KIND)))?;
+            added.insert(*name, whole);
+        }
+        Ok(Self { counters: added, others, revision })
+    }
+
+    /// Do to `stored` what the database would.
+    pub fn apply(self, stored: &mut Document) -> Result<()> {
+        for (name, added) in self.counters {
+            let before = match stored.get(&name) {
+                None => 0,
+                Some(value) => whole_number(value)
+                    .ok_or_else(|| Error::Internal(format!("the stored '{name}' is no whole number")))?,
+            };
+            stored.insert(name, before.saturating_add(whole_number(&added).unwrap_or_default()));
+        }
+        stored.extend(self.revision);
+        Ok(())
+    }
+}
+
+fn whole_number(value: &Bson) -> Option<i64> {
+    match value {
+        Bson::Int32(value) => Some((*value).into()),
+        Bson::Int64(value) => Some(*value),
+        _ => None,
+    }
+}
+
 /// Read a stored definition together with the mark of its version.
 pub(crate) fn to_versioned<T: Model>(document: Document) -> Result<Versioned<T>> {
     let version = document.get(REVISION).cloned().map_or(Value::Null, to_json);

@@ -11,7 +11,7 @@ use mongodb::Collection;
 
 use super::error::{duplicate_key, fault};
 use super::row::Row;
-use crate::codec::{is_version, to_models, to_new_version, to_versioned};
+use crate::codec::{is_version, to_models, to_new_version, to_versioned, Addition};
 use crate::query::{to_filter, Condition};
 use crate::{already_exists, not_unique};
 
@@ -94,5 +94,18 @@ impl<T: Model> Repository<T> for MongoRepository<T> {
 
     async fn replace_version(&self, item: &T, version: &Value) -> Result<bool> {
         self.replace_where(item, is_version(version)?).await
+    }
+
+    async fn add(&self, item: &T, counters: &[&str]) -> Result<()> {
+        let Addition { counters, others, revision } = Addition::of(item, counters)?;
+        let update = doc! {"$inc": counters, "$setOnInsert": others, "$set": revision};
+        let add = || self.collection.update_one(doc! {"_id": item.id()}, update.clone()).upsert(true);
+        let result = match add().await {
+            // Two first writes raced on the insert; the document exists now.
+            Err(e) if duplicate_key(&e).is_some_and(|m| m.contains(" _id_ ")) => add().await,
+            result => result,
+        };
+        result.map_err(Self::write_error(item))?;
+        Ok(())
     }
 }
