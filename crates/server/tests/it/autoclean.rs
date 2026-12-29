@@ -339,6 +339,8 @@ macro_rules! broken {
             steps: u32,
             kind: u32,
             status: u32,
+            roles: u32,
+            members: u32,
         }
         impl Document for $name {
             const COLLECTION: &'static str = $collection;
@@ -352,6 +354,9 @@ macro_rules! broken {
 broken!(BrokenWorkflow, "workflow_definitions");
 broken!(BrokenPin, "autoclean_pins");
 broken!(BrokenCase, "approvals");
+broken!(BrokenAgent, "agent_definitions");
+broken!(BrokenPool, "acp_runtime_pools");
+broken!(BrokenApp, "connected_apps");
 
 async fn spoilt<T: Document>() {
     let world = World::later().await;
@@ -360,7 +365,7 @@ async fn spoilt<T: Document>() {
     let mut rules = everything();
     rules["scripts"] = json!({ "mode": "unreferenced" });
     world.rules(rules.clone()).await;
-    world.put::<T>(json!({ "id": "b", "steps": 1, "kind": 1, "status": 1 })).await;
+    world.put::<T>(json!({ "id": "b", "steps": 1, "kind": 1, "status": 1, "roles": 1, "members": 1 })).await;
     let preview = world.api.post(&format!("{AUTOCLEAN}/preview"), rules).await;
     assert!(!preview.status.is_success(), "{}: {}", T::COLLECTION, preview.json());
     world.refuses_to_sweep().await;
@@ -374,6 +379,9 @@ async fn what_cannot_be_read_ends_the_pass_before_it_deletes() {
     spoilt::<BrokenWorkflow>().await;
     spoilt::<BrokenPin>().await;
     spoilt::<BrokenCase>().await;
+    spoilt::<BrokenAgent>().await;
+    spoilt::<BrokenPool>().await;
+    spoilt::<BrokenApp>().await;
 }
 
 #[tokio::test]
@@ -399,13 +407,16 @@ async fn unused_scripts_go_and_protected_ones_stay() {
         })
         .await;
 
-    world.rules(json!({ "scripts": { "mode": "unused", "days": 30 } })).await;
+    let rules = json!({ "scripts": { "mode": "unused", "days": 30 } });
+    assert_eq!(world.preview(rules.clone()).await["scripts"]["count"], 1);
+    world.rules(rules).await;
     assert_eq!(world.sweep().await["scripts"], 1);
     assert_eq!(world.script_ids().await, ["edited", "pinned", "running", "synced", "unknown", "used"]);
 }
 
 broken!(AnySource, "data_source_definitions", any);
 broken!(AnyIntegration, "integrations", any);
+broken!(AnyApp, "connected_apps", any);
 
 /// Not only workflows need scripts and agents, and nobody may record that.
 #[tokio::test]
@@ -465,7 +476,7 @@ async fn agents_an_unfinished_run_needs_stay() {
             { "id": "c", "type": "workflow", "workflow_id": "child" },
         ]);
         let mut run = Run { status, ..Run::new("r", "live", "") };
-        run.workflow_definition = Some(json!({ "id": "live", "name": "Live", "steps": steps }));
+        run.workflow_definition = Some(json!({ "name": "As it was", "steps": steps }));
         run.dynamic.insert("b".into(), json!({ "cast": { "tester": "cast" } }));
         world.store_run(run).await;
 
@@ -534,7 +545,7 @@ async fn unused_goes_by_the_usage_statistics() {
 #[tokio::test]
 async fn unreferenced_agents_go_and_named_ones_stay() {
     let world = World::new(&[]).await;
-    for id in ["gone", "by-id", "by-role", "in-list", "at-the-end"] {
+    for id in ["gone", "by-id", "by-role", "in-list", "at-the-end", "in-pool", "in-app"] {
         world.agent(id, json!({})).await;
     }
     world.agent("by-role", json!({ "roles": ["surveyor"] })).await;
@@ -551,6 +562,8 @@ async fn unreferenced_agents_go_and_named_ones_stay() {
         "on_finish": [{ "id": "d", "type": "agent", "agent_id": "at-the-end" }],
     });
     world.workflows.put(&serde_json::from_value(workflow).unwrap()).await.unwrap();
+    world.put::<RuntimePool>(json!({ "id": "p", "members": [{ "agent_id": "in-pool" }] })).await;
+    world.put::<AnyApp>(json!({ "id": "app", "kind": "immich", "agents": ["in-app"], "created_at": ago(9) })).await;
     let before = world.agent_ids().await;
     world.rules(json!({ "agents": { "mode": "unreferenced" } })).await;
     assert_eq!(world.sweep().await["agents"], 1);
