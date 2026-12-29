@@ -157,7 +157,7 @@ impl<'a> Session<'a> {
         let message = format!("[step '{step}'] agent '{id}': {error}");
         match error {
             AcpError::Method { .. } => Error::Upstream(message),
-            AcpError::Lost(_) | AcpError::Timeout { .. } => Error::Unavailable(message),
+            AcpError::Lost(_) | AcpError::Restarted(_) | AcpError::Timeout { .. } => Error::Unavailable(message),
         }
     }
 
@@ -224,6 +224,9 @@ impl<'a> Session<'a> {
             () = self.quota.follow(self.site) => return Err(AcpError::Lost("not followed any more".into())),
         };
         self.quota.catch_up(self.site).await;
+        if matches!(&result, Err(AcpError::Restarted(restart)) if restart.certain) {
+            self.site.restarted().await;
+        }
         match &result {
             Ok(result) => self.spend(result).await,
             Err(AcpError::Method { data, .. }) => self.spend(data).await,

@@ -157,6 +157,30 @@ parent was taken over or stopped), carrier sends `_proxy/close
 and stops the agent. Revoking the run's credentials alone would leave the
 agent working on without them.
 
+#### When a runner restarts while an agent works
+
+The agent is gone with the old process, so the step fails. Its error says that the
+runner restarted, that a frequent cause is running out of memory, and not to repeat
+the same heavy command. In a [dynamic step](nodes.md#dynamic) the next attempt gets
+that text, and so does a new job that the meta-agent plans instead.
+
+Carrier concludes it when the runner no longer knows the connection and has
+connected anew since the connection was last open. Carrier does not know the cause:
+look at the machine, for example for `OOMKilled` in `docker inspect`. After more than
+8 minutes without the runner, its proxy may as well have ended the idle agent by
+itself; the error then says "probably" and nothing is counted.
+
+A runner has two more fields once this has happened. They survive carrier restarts:
+
+| Field | Meaning |
+|---|---|
+| `restarts_while_working` | restarts that interrupted an agent's turn, each counted once, however many agents it stopped |
+| `last_restart_while_working` | when carrier noticed the last one |
+
+Each is also logged as a warning with the runner's name. A connection that is
+resumed after a network failure or a carrier restart does not count. Neither does a
+runner that shuts down in order: it ends its connections first.
+
 ### Agent logins
 
 A machine that is online can still have an agent nobody signed in to. The proxy
@@ -365,7 +389,7 @@ sources) is usable wherever `BASE_URL` is — keep it secret accordingly.
 | `POST /enrollments`, `GET /enrollments/{id}/poll` | the machine | enroll, then fetch the credential |
 | `POST /enrollments/lookup {code}` | signed-in user | find the waiting machine |
 | `POST /enrollments/{id}/approve`, `/deny` | WRITE (+ enroll roles) | decide |
-| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits |
+| `GET /`, `GET /{id}` | who can see it | runners with status, agents, [logins](#agent-logins), version, limits, [restarts](#when-a-runner-restarts-while-an-agent-works) |
 | `PATCH /{id}` | who may edit it; the owner for visibility and auto-update | `name`, `visibility`, `team_id`, `agent_concurrency`, `proxy_auto_update` |
 | `DELETE /{id}` | the owner | revoke |
 | `POST /{id}/agents` | who can see it | create an agent definition for one of its agents |

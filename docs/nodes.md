@@ -516,6 +516,8 @@ Rejecting a decision is an instruction to the meta-agent, not the end of the
 run.
 
 **Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+The next attempt of a failed job is told why the last one failed. So is a job added
+later, about jobs of its category that were given up.
 An answer of the meta-agent that cannot be used is sent back twice with what is
 wrong; after that it is asked again later (30 seconds, 2 and 8 minutes, also
 across restarts) while running jobs go on. Then the step fails.
