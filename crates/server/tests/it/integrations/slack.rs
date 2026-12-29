@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_auth::directory::User;
-use carrier_core::model::ApprovalLevel;
+use carrier_core::interrupt::Decision;
+use carrier_core::model::{ApprovalLevel, Caller};
 use carrier_core::{json, Value};
 use carrier_server::app::Foundation;
 use carrier_server::plugins::integrations::Endpoints;
 
 use super::{deliver, gated, hex_hmac, plugins, save, Chat};
+use crate::approvers::{asks_twice, occupy};
 use crate::support::{Api, Reply};
 
 const SECRET: &str = "sk-unit-test-slack";
@@ -96,6 +98,77 @@ async fn a_button_decides_only_what_its_user_may() {
     users.put(&limited(ApprovalLevel::All, "ada@example.com")).await.unwrap();
     send(&api, "interactive", &click("approve", &run)).await.expect(200);
     api.until(&path, "/status", "completed").await;
+}
+
+/// A run that waits for two approvals at once, of which `ada`, who clicks,
+/// may answer the first. Nobody lets it go on when one is given.
+async fn asking_twice(api: &Api) -> (String, String) {
+    let ada = User {
+        sub: "ada".into(),
+        email: Some("ada@example.com".into()),
+        approvals: Some(ApprovalLevel::Personal),
+        ..User::default()
+    };
+    api.app.services.store.repository::<User>().put(&ada).await.unwrap();
+    save(api, asks_twice("two", "ada")).await;
+    let started = api.post("/api/v1/workflows/runs", json!({ "workflow_id": "two", "user_request": "x" })).await;
+    let run = started.expect(200)["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/workflows/runs/{run}");
+    api.until(&path, "/status", "waiting_approval").await;
+    occupy(&*api.app.services.store.leases(), "two").await;
+    (run, path)
+}
+
+/// The next `count` messages after those `before`.
+async fn said(chat: &Chat, before: usize, count: usize) -> Vec<String> {
+    for _ in 0..500 {
+        let posted = chat.0.lock().unwrap().clone();
+        if posted.len() >= before + count {
+            return posted[before..].iter().map(|(_, _, body)| body["text"].as_str().unwrap().to_owned()).collect();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{:?}", chat.0.lock().unwrap());
+}
+
+/// `b` still waits for somebody, whose answer ends the run.
+async fn second_is_open(api: &Api, run: &str, path: &str) {
+    api.post(&format!("{path}/approve"), json!({})).await.expect(200);
+    api.app.services.store.leases().release("workflow:two", "other").await.unwrap();
+    let done = api.until(path, "/status", "completed").await;
+    let history = done["intermediate_outputs"]["approval_history"].to_string();
+    assert!(!history.contains("slack"), "{run}: {history}");
+}
+
+#[tokio::test]
+async fn a_button_does_not_decide_what_is_next_when_the_first_is_answered() {
+    let (api, chat) = with_chat().await;
+    let (run, path) = asking_twice(&api).await;
+    api.post(&format!("{path}/approve"), json!({})).await.expect(200);
+    for action in ["approve", "reject"] {
+        let before = chat.0.lock().unwrap().len();
+        send(&api, "interactive", &click(action, &run)).await.expect(200);
+        assert_eq!(said(&chat, before, 1).await, ["<@U1> You may not decide this approval"]);
+    }
+    second_is_open(&api, &run, &path).await;
+}
+
+/// Somebody answers the first approval between the check of a click and its
+/// decision, which is made in the name of carrier.
+#[tokio::test]
+async fn a_button_decides_the_approval_that_was_checked() {
+    for action in ["approve", "reject"] {
+        let (api, chat) = with_chat().await;
+        let (run, path) = asking_twice(&api).await;
+        let (runs, id) = (Arc::clone(&api.app.services.runs), run.clone());
+        *chat.1.lock().unwrap() = Some(Box::pin(async move {
+            runs.approve(&Caller::System, &id, Decision::default()).await.unwrap();
+        }));
+        let before = chat.0.lock().unwrap().len();
+        send(&api, "interactive", &click(action, &run)).await.expect(200);
+        assert_eq!(said(&chat, before, 2).await[1], "<@U1> Step 'a' was already answered");
+        second_is_open(&api, &run, &path).await;
+    }
 }
 
 #[tokio::test]

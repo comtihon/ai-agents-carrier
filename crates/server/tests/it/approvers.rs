@@ -1,5 +1,6 @@
 //! Which approvals a user may answer.
 
+use carrier_core::ports::LeaseStore;
 use carrier_core::{json, Value};
 use carrier_steps::approvals::NewCase;
 
@@ -37,25 +38,28 @@ impl Office {
     /// A workflow of Ann's, with a run that waits; the id of the run.
     async fn waiting(&self, id: &str, approvers: Value) -> String {
         let ask = json!({ "id": "ask", "type": "human_approval", "message": "Go?", "approvers": approvers });
-        self.call(
-            &self.ann,
-            "POST",
-            "/workflows",
-            json!({ "id": id, "name": id, "steps": [ask], "visibility": "public" }),
-        )
-        .await
-        .expect(201);
-        let run = json!({ "workflow_id": id, "user_request": "go" });
+        self.run(json!({ "id": id, "name": id, "steps": [ask], "visibility": "public" })).await
+    }
+
+    /// Save it as Ann's; the id of a run of it that waits.
+    async fn run(&self, workflow: Value) -> String {
+        let run = json!({ "workflow_id": workflow["id"], "user_request": "go" });
+        self.call(&self.ann, "POST", "/workflows", workflow).await.expect(201);
         let run = self.call(&self.ann, "POST", "/workflows/runs", run).await.expect(200);
         let run = run["id"].as_str().unwrap().to_owned();
+        self.until(&run, "waiting_approval").await;
+        run
+    }
+
+    async fn until(&self, run: &str, status: &str) {
         for _ in 0..500 {
             let shown = self.call(&self.ann, "GET", &format!("/workflows/runs/{run}"), json!({})).await.expect(200);
-            if shown["status"] == "waiting_approval" {
-                return run;
+            if shown["status"] == status {
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("{run} never waited");
+        panic!("{run} never became {status}");
     }
 
     async fn count(&self, token: &str) -> (u64, u64) {
@@ -104,6 +108,41 @@ async fn a_waiting_run_is_decided_by_its_approvers() {
     // A link says nothing about who opened it.
     office.call(&office.ann, "GET", &format!("/callbacks/{open}/approve"), json!({})).await.expect(403);
     office.call(&office.ann, "POST", &approve(&open), json!({})).await.expect(200);
+}
+
+/// Two approvals at once, `a` of `first` and `b` of nobody in particular, in a
+/// workflow of which one run executes at a time.
+pub fn asks_twice(id: &str, first: &str) -> Value {
+    let ask = |id: &str, approvers: Value| json!({ "id": id, "type": "human_approval", "message": "Go?", "approvers": approvers, "next": "both" });
+    json!({ "id": id, "name": id, "visibility": "public", "max_concurrency": 1, "steps": [
+        { "id": "fan", "type": "parallel", "targets": ["a", "b"] },
+        ask("a", json!([first])), ask("b", json!([])), { "id": "both", "type": "join" },
+    ]})
+}
+
+/// Another run takes the only slot of `workflow`.
+pub async fn occupy(leases: &dyn LeaseStore, workflow: &str) {
+    let ttl = std::time::Duration::from_secs(60);
+    leases.acquire(&format!("workflow:{workflow}"), "other", 1, ttl, chrono::Utc::now()).await.unwrap();
+}
+
+/// The first answer is in and the run queues to go on: what is asked now is
+/// the second, which is not Bob's.
+#[tokio::test]
+async fn an_approver_of_the_first_step_does_not_decide_the_second() {
+    let office = Office::new().await;
+    office.limit("bob", "personal").await;
+    let run = office.run(asks_twice("two", "bob")).await;
+    let leases = office.guarded.api.app.services.store.leases();
+    occupy(&*leases, "two").await;
+    let of = |what: &str| format!("/workflows/runs/{run}/{what}");
+    office.call(&office.bob, "POST", &of("approve"), json!({})).await.expect(200);
+    for path in [of("approve"), of("reject"), format!("/callbacks/{run}/approve"), format!("/callbacks/{run}/reject")] {
+        office.call(&office.bob, "POST", &path, json!({})).await.expect(403);
+    }
+    office.call(&office.ann, "POST", &of("approve"), json!({})).await.expect(200);
+    leases.release("workflow:two", "other").await.unwrap();
+    office.until(&run, "completed").await;
 }
 
 #[tokio::test]

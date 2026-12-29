@@ -27,7 +27,11 @@ POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
 DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
-GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agents and machines
+GET    /api/v1/concurrency/limits             all concurrency limits you can see (see "Concurrency limits" below); kind=workflow|agent|runtime, key
+POST   /api/v1/concurrency/limits             add one: {kind, limit, workflow_id | agent_id | runner_id + acp_agent} (409 if there is one)
+PUT    /api/v1/concurrency/limits/{key}       change it: {limit}
+DELETE /api/v1/concurrency/limits/{key}       remove it
 GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
 POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
@@ -190,6 +194,40 @@ DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
 ```
 
 There is no generated description of the API: `/docs`, `/redoc` and `/openapi.json` do not exist.
+
+## Concurrency limits
+
+`GET /api/v1/concurrency/limits` answers `{workflows: [], agents: [], runtimes: []}`. What the
+limits mean: [Agents → Concurrency limits](agents.md#concurrency-limits). One entry:
+
+```json
+{
+  "key": "runner:r1:codex", "kind": "runtime", "name": "build-box",
+  "workflow_id": null, "agent_id": null,
+  "runner_id": "r1", "runner_name": "build-box", "acp_agent": "codex",
+  "limit": 1, "used": 1,
+  "holders": [{"id": "…", "run_id": "…", "step_id": "write", "agent_id": "a", "workflow_id": "w",
+               "workflow_name": "W", "hidden": false, "acquired_at": "…", "heartbeat_at": "…", "expires_at": "…"}],
+  "queue": [{"position": 1, "enqueued_at": "…", "hidden": true, "run_id": null}],
+  "source": {"type": "runner", "id": "r1", "name": "build-box", "field": "agent_concurrency.codex",
+             "repo": null, "copied_from": null},
+  "can_edit": true
+}
+```
+
+* `queue` entries have the fields of `holders`, with `position` and `enqueued_at` instead of
+  `acquired_at`. In entries of a workflow's limit `step_id` and `agent_id` are `null`.
+* `hidden: true` is a run the caller may not see: all its ids and names are `null`.
+* `used` can be more than `limit` for a while: after the limit was lowered, or a restart.
+* `source.repo` names the definition repository the item comes from. `source.copied_from`
+  (`{agents: [{id, name}], hidden, at}`) names the agent definitions the limit was copied
+  from by [the upgrade](agents.md#upgrading-from-one-queue-per-runtime); `hidden` counts those the
+  caller may not see. `source.type` is `agent` for a machine from a repository whose
+  limit is that of an agent definition.
+
+Errors: 422 for a `limit` below 1, 404 for an item the caller cannot see and a `key` without
+limit, 403 without the right to edit the item (a built-in agent, a read-only workflow, a
+machine managed by a repository).
 
 ## Refused bodies
 

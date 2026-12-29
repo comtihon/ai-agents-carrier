@@ -246,13 +246,16 @@ async fn a_pack_is_seeded_once_and_recreate_resets_it() {
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Default, false));
 
     stored.enabled = true;
+    stored.max_concurrency = Some(2);
+    stored.approvers = vec!["ann".into()];
     stored.description = "Mine".into();
     setup.put(&stored).await;
     assert_eq!(state(setup.service.defaults(&admin(), "brain", None).await.unwrap()), (DefaultState::Modified, true));
     let result = setup.service.recreate(&admin(), "brain", None).await.unwrap();
     assert_eq!(json!(result), json!({"recreated": ["brain-nightly"], "created": []}));
     let reset = setup.stored("brain-nightly").await.unwrap();
-    assert_eq!((reset.description.as_str(), reset.enabled), ("Dreams", true));
+    assert_eq!((reset.description.as_str(), reset.enabled, reset.max_concurrency), ("Dreams", true, Some(2)));
+    assert_eq!(reset.approvers, ["ann"]);
 
     setup.world.store.repository::<WorkflowDefinition>().delete("brain-nightly").await.unwrap();
     assert!(setup.service.seed().await.is_empty());
@@ -413,9 +416,14 @@ async fn a_duplicate_is_the_callers_own_and_off() {
     setup.service.recreate(&admin(), "brain", None).await.unwrap();
     assert!(setup.stored(&copy.id).await.is_some());
 
-    setup.world.save(json!({"id": "plain", "name": "Plain", "steps": [{"id": "a", "type": "work"}]})).await;
+    setup
+        .world
+        .save(json!({"id": "plain", "name": "Plain", "steps": [{"id": "a", "type": "work"}],
+                               "max_concurrency": 2, "approvers": ["ann"]}))
+        .await;
     let copy = setup.service.duplicate(&writer(), "plain", Some(" Better ")).await.unwrap();
     assert_eq!((copy.name.as_str(), copy.integration), ("Better", None));
+    assert_eq!((copy.max_concurrency, copy.approvers), (Some(2), vec!["ann".to_owned()]));
 }
 
 #[tokio::test]

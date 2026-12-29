@@ -10,6 +10,7 @@ mod audit;
 mod bindings;
 mod catalogue;
 mod compute;
+mod concurrency;
 mod events;
 mod grants;
 mod messages;
@@ -68,6 +69,7 @@ fn areas() -> Vec<(&'static str, Vec<Tool>)> {
         ("agents", agents::tools()),
         ("runtimes", runners::tools()),
         ("runtimes", pools::tools()),
+        ("concurrency", concurrency::tools()),
         ("datasources", sources::tools()),
         ("sheet_bindings", bindings::tools()),
         ("sheet_bindings", compute::tools()),

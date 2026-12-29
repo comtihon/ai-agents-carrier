@@ -283,7 +283,8 @@ fn check_path(path: &str) -> Result<()> {
     if is_workflow(path) {
         let merge = super::ResolveTool::NAME;
         return Err(Error::Forbidden(format!(
-            "{path}: {PROPOSE}. What only the base branch changed is not yours to report: {merge} brings it along"
+            "{path}: {PROPOSE}. What else only the base branch changed is not yours to report: {merge} brings it \
+             along"
         )));
     }
     Ok(())

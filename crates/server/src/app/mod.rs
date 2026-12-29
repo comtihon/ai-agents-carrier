@@ -43,7 +43,7 @@ pub(crate) use absent::NoLlms;
 pub use approvals::reviewer;
 pub use execution::{shutdown_signal, Running};
 pub use extensions::{
-    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, RunnerTarget,
+    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, RunnerTarget, Upgrade,
 };
 pub use foundation::{Foundation, Google};
 
@@ -107,6 +107,7 @@ pub struct App {
     routes: Vec<crate::http::RouteInfo>,
     execution: Arc<execution::Execution>,
     background: Vec<Arc<dyn Background>>,
+    upgrades: Vec<Arc<dyn Upgrade>>,
 }
 
 impl App {

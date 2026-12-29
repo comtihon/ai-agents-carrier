@@ -67,10 +67,11 @@ impl RepoItem for AgentDefinition {
 }
 
 impl RepoItem for WorkflowDefinition {
-    const LOCAL: &'static [&'static str] = &["ui"];
+    const LOCAL: &'static [&'static str] = &["ui", "max_concurrency"];
 
     fn keep_local(&mut self, stored: &Self) {
         self.enabled = stored.enabled;
+        self.max_concurrency = stored.max_concurrency;
     }
 }
 

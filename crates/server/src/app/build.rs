@@ -12,6 +12,7 @@ use carrier_auth::teams::Teams;
 use carrier_auth::visibility::VisibilityRules;
 use carrier_auth::Authenticator;
 use carrier_config::Settings;
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::model::{AgentDefinition, WorkflowDefinition};
 use carrier_core::ports::{
     LlmProvider, MaintenanceJob, McpTools, Messaging, Publisher, Repository, RunListener, ScriptRunner, SecretSource,
@@ -286,6 +287,12 @@ fn stream_limits(settings: &Settings) -> StreamLimits {
 
 /// Built the same way for the steps of every plugin.
 impl Base {
+    /// The same for the slots of every kind of concurrency limit.
+    pub fn slot_timing(&self) -> SlotTiming {
+        let agents = &self.settings.agents;
+        SlotTiming::new(agents.concurrency_ttl, agents.concurrency_poll)
+    }
+
     /// Tells people that a run waits for them. What was sent is remembered in
     /// the database, so any number of these send nothing twice.
     pub fn notifier(&self, chat: Option<Arc<dyn Messaging>>, meta_llm: MetaLlm) -> SuspensionNotifier {
@@ -392,6 +399,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
             workflows: Arc::clone(&base.workflows),
             checkpoints: store.checkpointer(),
             values: store.key_values(),
+            leases: store.leases(),
             compiler: compiler.clone(),
             outputs: stored_outputs,
             access: Arc::clone(&base.access),
@@ -403,6 +411,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
             heartbeat: ownership.heartbeat,
             takeover_interval: ownership.takeover_interval,
             max_recoveries: ownership.recovery_max_attempts,
+            slots: base.slot_timing(),
             ..RunConfig::new(&base.instance_id)
         },
     ));
@@ -513,7 +522,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     let routes =
         Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
     let (router, routes) = serve_routes(routes, Arc::clone(&services))?;
-    Ok(App { services, router, routes, execution, background: extensions.background })
+    Ok(App { services, router, routes, execution, background: extensions.background, upgrades: extensions.upgrades })
 }
 
 /// The settings of what is built in.

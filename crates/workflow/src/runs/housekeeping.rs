@@ -60,6 +60,7 @@ impl MaintenanceJob for WaitingAgents {
         let (waiting, _) = service.deps().runs.list(&filter).await?;
         let mut failed = Vec::new();
         for run in &waiting {
+            service.renew_detached(run).await;
             for (step, waiting) in service.waiting(run).await? {
                 let Waiting::Agent { agent_url } = waiting else { continue };
                 if !self.is_gone(run, &agent_url).await? {

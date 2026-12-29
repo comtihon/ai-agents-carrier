@@ -63,7 +63,7 @@ fn known() -> BTreeSet<String> {
 }
 
 fn violations_of(before: &str, after: &str, allow: &[Kind]) -> Vec<Violation> {
-    let file = Versions { path: CI, before, after };
+    let file = Versions { path: CI, before, after, only: None };
     RuleSet::of(CI).unwrap().check(&file, &allow.iter().copied().collect(), &known())
 }
 
@@ -291,4 +291,28 @@ fn pins_are_the_values_that_are_used() {
     // Neither text in a script or a comment.
     assert!(!super::pins(&format!("jobs:\n  a:\n    steps:\n      - run: a/b@{OTHER} # a/b@{OTHER}\n")).contains(OTHER));
     assert_eq!(super::pins("jobs: [").len(), 0);
+}
+
+#[test]
+fn what_a_pull_request_updates_is_named_with_its_owner() {
+    let found = |edits: &[(&str, &str)]| -> Vec<String> {
+        updates(WORKFLOW, &edited(edits)).into_iter().map(|(name, value)| format!("{name}: {value}")).collect()
+    };
+    for (edit, update) in [
+        (("setup-node@v4.1.0 #", "setup-node@v5 #"), "actions/setup-node: actions/setup-node@v5"),
+        (("node-version: 22 #", "node-version: 24 #"), "actions/setup-node node-version: 24"),
+        (("[20, 22]", "[22, 24]"), "node: 24"),
+        (("GO_VERSION: 1.21", "GO_VERSION: 1.22"), "GO_VERSION: 1.22"),
+        (("postgres:16.3", "postgres:17"), "postgres: postgres:17"),
+        (
+            ("python_version: \"3.9\"", "python_version: \"3.13\""),
+            "acme/shared/.github/workflows/build.yml python_version: 3.13",
+        ),
+    ] {
+        assert_eq!(found(&[edit]), [update], "{edit:?}");
+    }
+    // Scripts, other actions and what cannot be read are no update.
+    for edit in [("npm ci", "npm install"), ("checkout@v4", "other@v5"), ("cache: npm", "cache: [")] {
+        assert!(found(&[edit]).is_empty(), "{edit:?}");
+    }
 }

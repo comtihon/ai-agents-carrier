@@ -87,6 +87,9 @@ impl App {
     pub async fn start(&self) -> Result<Running> {
         let services = Arc::clone(&self.services);
         services.store.ensure_indexes().await?;
+        for upgrade in &self.upgrades {
+            upgrade.upgrade().await?;
+        }
         let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
         match &services.takeover {
             Some(takeover) => {

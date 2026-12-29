@@ -94,6 +94,26 @@ async fn reviews_that_lead_nowhere_are_escalated() {
     }
 }
 
+/// Its agent ended with "a person has to decide", so the attempt failed. What it
+/// says about the work is still what the step returns, for routes and comments.
+#[tokio::test]
+async fn the_reason_of_a_validator_that_asks_for_a_person_is_kept() {
+    let output = |verdict| json!({"verdict": verdict, "feedback": "the release was hijacked", "handback_to": []});
+    let ended = |verdict| {
+        let output = finished(output(verdict)).output;
+        JobOutcome { output, needs_human: true, ..failed("a person has to decide") }
+    };
+    for (verdict, kept) in [("fail", output("fail")), ("pass", Value::Null)] {
+        let world = World::new().await;
+        world.workers.will("guard", ended(verdict));
+        let run = world.run(json!({"automation": "bypass", "plan": [check("guard", &[])]})).await;
+        assert_eq!((run.status, &result(&run)["status"]), (RunStatus::Completed, &json!("needs_human")));
+        let (result, guard) = (result(&run), &result(&run)["jobs"]["guard"]);
+        assert_eq!((&guard["output"], &guard["status"]), (&kept, &json!("cancelled")), "{verdict}");
+        assert_eq!((&result["needs_human"], &result["approved"]), (&json!(true), &json!(false)), "{verdict}");
+    }
+}
+
 /// The validator may have been wrong, or a check that failed passes now: no
 /// reason to call a person.
 #[tokio::test]

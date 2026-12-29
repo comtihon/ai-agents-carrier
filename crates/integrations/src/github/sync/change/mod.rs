@@ -8,29 +8,28 @@
 mod diff;
 mod edits;
 mod incoming;
+mod look;
 mod rules;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use carrier_core::ports::glob_match;
 use carrier_core::{json, Value};
 use carrier_net::jws::sha256;
 use serde::Serialize;
 
 use super::git::{Entry, Tree};
-use super::tree::{self, Commits, Merge, Merged, Resolution, Resolutions};
+use super::tree::Merged;
 use super::{may_lack_workflows, Branches};
 use crate::github::api::{Installation, Repo};
 use crate::github::apps::Needs;
-use crate::github::pull_guard::{state_of, PullState};
 use crate::github::GitHub;
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 use crate::shared::signature::hex;
 use edits::Change;
-use rules::{RuleSet, Versions};
+use rules::{Dependency, RuleSet, Versions};
 
 pub(super) use incoming::RunFiles;
 pub(in crate::github) use incoming::{Incoming, Review};
@@ -114,6 +113,9 @@ struct File {
     mode: String,
     before: String,
     after: String,
+    /// Of a file that only the base branch has: the versions the pull request
+    /// brings elsewhere, which are all that may come here.
+    only: Option<BTreeSet<Dependency>>,
 }
 
 /// Why there is nothing to commit.
@@ -121,6 +123,8 @@ struct Refusal {
     status: Status,
     reason: String,
     head_sha: String,
+    /// Empty when it was not asked for.
+    base_sha: String,
 }
 
 enum Look {
@@ -131,12 +135,16 @@ enum Look {
 
 impl Prepared {
     /// Identifies what a commit would do. A base branch that moved without
-    /// touching these files makes no difference.
+    /// touching these files makes no difference, unless one of them is only
+    /// there: whoever reviewed that looked at what else the branch has.
     fn digest(&self, task: &Task<'_>) -> String {
         let files: Vec<_> = self.files.iter().map(|(path, f)| json!([path, f.mode, f.before, f.after])).collect();
-        let is_merge = self.parents.len() > 1;
+        let merge = match self.files.values().any(|file| file.only.is_some()) {
+            true => json!(self.base_sha),
+            false => json!(self.parents.len() > 1),
+        };
         let (repo, head) = (task.repo.as_str().to_lowercase(), &self.branches.head_sha);
-        hex(&sha256(json!([repo, task.number, head, is_merge, task.policy, files]).to_string()))
+        hex(&sha256(json!([repo, task.number, head, merge, task.policy, files]).to_string()))
     }
 }
 
@@ -145,7 +153,7 @@ impl Task<'_> {
     pub async fn check(&self) -> ApiResult<Answer> {
         let ready = match self.look().await? {
             Look::Over(reason) => return Ok(Answer::Over(reason)),
-            Look::Refused(Refusal { mut status, mut reason, head_sha }) => {
+            Look::Refused(Refusal { mut status, mut reason, head_sha, .. }) => {
                 // Updating the branch is of no use when nobody could commit afterwards.
                 if status == Status::Outdated {
                     if let Err(why) = self.writer().await? {
@@ -185,13 +193,20 @@ impl Task<'_> {
         if checked["status"] != json!(Status::Allowed) || head.is_empty() || digest.is_empty() {
             return answer(Status::Refused, Some("`checked` is not a check that allowed the change".into()), &head);
         }
+        // What no longer fits because of a newer base branch can fit it again.
+        let refused = |status, reason, base: &str, head: &str| match text(&checked["base_sha"]) {
+            before if base.is_empty() || base == before => answer(status, Some(reason), head),
+            _ => answer(Status::Outdated, Some(format!("the base branch is at {base} now. {reason}")), head),
+        };
         let ready = match self.look().await? {
             Look::Over(reason) => return Ok(Answer::Over(reason)),
             // After the commit the edits are made already, so that is asked first.
             Look::Refused(refusal) if self.is_done(&refusal.head_sha, &head, &digest).await? => {
                 return answer(Status::Committed, None, &refusal.head_sha);
             }
-            Look::Refused(Refusal { status, reason, head_sha }) => return answer(status, Some(reason), &head_sha),
+            Look::Refused(Refusal { status, reason, head_sha, base_sha }) => {
+                return refused(status, reason, &base_sha, &head_sha);
+            }
             Look::Ready(ready) => ready,
         };
         let now = &ready.branches.head_sha;
@@ -202,10 +217,11 @@ impl Task<'_> {
             return answer(Status::Outdated, Some(format!("the branch is at {now} now")), now);
         }
         if let Err(reason) = self.verdict(&ready, &diff_of(&ready.files)).await? {
-            return answer(Status::Refused, Some(reason), now);
+            return refused(Status::Refused, reason, &ready.base_sha, now);
         }
         if ready.digest(self) != digest {
-            let reason = "the change is not the one that was checked: the files, the edits or the rules differ";
+            let reason = "the change is not the one that was checked: the files, the edits, the rules or the base \
+                          branch differ";
             return answer(Status::Outdated, Some(reason.into()), now);
         }
         let writer = match self.writer().await? {
@@ -282,129 +298,6 @@ impl Task<'_> {
         let violations = violations(&ready.files, &self.policy.allow, &known, diff);
         Ok(if violations.is_empty() { Ok(()) } else { Err(violations.join("\n")) })
     }
-
-    /// Make the new files of the change, in memory.
-    async fn look(&self) -> ApiResult<Look> {
-        let (client, repo) = (self.client, self.repo);
-        let pr = client.pull(repo, self.number).await?;
-        if let PullState::Over(reason) = state_of(&pr, repo, self.number) {
-            return Ok(Look::Over(reason));
-        }
-        let head_sha = text(&pr["head"]["sha"]);
-        let with = |status, reason: String| Ok(Look::Refused(Refusal { status, reason, head_sha: head_sha.clone() }));
-        let refused = |reason: String| with(Status::Refused, reason);
-        let unusable = |reason: String| with(Status::Unusable, reason);
-        let change = match Change::of(self.change) {
-            Ok(change) => change,
-            Err(reason) => return unusable(reason),
-        };
-        let outside: Vec<_> = change
-            .by_path()
-            .into_keys()
-            .filter(|path| !self.policy.paths.iter().any(|glob| glob_match(glob, path)))
-            .map(|path| format!("{path}: this step's paths do not cover the file"))
-            .collect();
-        if !outside.is_empty() {
-            return refused(outside.join("\n"));
-        }
-        let branches = match Branches::of(client, repo, &pr).await? {
-            Ok(branches) => branches,
-            Err(reason) => return refused(reason),
-        };
-        let base_sha = client.branch_sha(repo, &branches.base).await?;
-        let merge_base = client.compare(repo, &base_sha, &head_sha).await?.merge_base;
-        let commits = Commits { base: merge_base, ours: head_sha.clone(), theirs: base_sha.clone() };
-        let trees = tokio::try_join!(
-            client.tree(repo, &commits.base),
-            client.tree(repo, &commits.ours),
-            client.tree(repo, &commits.theirs)
-        )?;
-        let (Some((_, last)), Some((head_tree, head)), Some((_, base))) = trees else {
-            return refused("the repository has more files than GitHub lists in one answer".into());
-        };
-
-        let mut files = Files::new();
-        let (mut merged, parents, mut current) = if workflows_differ(&last, &base) {
-            let conflicts = match tree::merge(client, repo, &commits, &Resolutions::new()).await? {
-                Merge::Clean(_) => {
-                    let reason = "the base branch changed workflow files: update the branch first";
-                    return with(Status::Outdated, reason.into());
-                }
-                Merge::Conflicts(conflicts) => conflicts,
-            };
-            let others: Vec<_> = conflicts.iter().filter(|c| !is_workflow(&c.path)).collect();
-            if !others.is_empty() {
-                let found = others.iter().map(|c| format!("{}: {}", c.path, c.reason)).collect::<Vec<_>>();
-                return refused(format!("other files are in conflict with the base branch:\n{}", found.join("\n")));
-            }
-            let by_path = change.by_path();
-            let mut resolutions = Resolutions::new();
-            for conflict in &conflicts {
-                let path = &conflict.path;
-                let Some(edits) = by_path.get(path.as_str()) else {
-                    return unusable(format!(
-                        "{path}: it is in conflict with the base branch, and no edit says what it becomes"
-                    ));
-                };
-                // The edits are about the base branch's version.
-                let file = match self.edited(path, edits, base.get(path), [&head, &base]).await? {
-                    Ok(file) => file,
-                    Err(reason) => return unusable(reason),
-                };
-                resolutions.insert(path.clone(), Resolution::Content(file.after.clone()));
-                files.insert(path.clone(), file);
-            }
-            let merged = match tree::merge(client, repo, &commits, &resolutions).await? {
-                Merge::Clean(merged) => merged,
-                Merge::Conflicts(conflicts) => return refused(super::explain(&conflicts)),
-            };
-            // Without a conflict only one side changed a file.
-            let one_side = |path: &str| if head.get(path) == last.get(path) { base.get(path) } else { head.get(path) };
-            let current: Tree = base.keys().filter_map(|path| Some((path.clone(), one_side(path)?.clone()))).collect();
-            (merged, vec![head_sha.clone(), base_sha.clone()], current)
-        } else {
-            (Merged::unchanged(head_tree), vec![head_sha.clone()], head.clone())
-        };
-        current.retain(|path, _| !files.contains_key(path));
-        for (path, edits) in change.by_path() {
-            if files.contains_key(path) {
-                continue;
-            }
-            let file = match self.edited(path, &edits, current.get(path), [&head, &base]).await? {
-                Ok(file) => file,
-                Err(reason) => return unusable(reason),
-            };
-            merged.set(path, &file.mode, &file.after);
-            files.insert(path.to_owned(), file);
-        }
-        Ok(Look::Ready(Box::new(Prepared { branches, base_sha, files, merged, parents })))
-    }
-
-    /// A file after its edits, which are about the version `current`. Both
-    /// sides must have it as a regular file of the same mode.
-    async fn edited(
-        &self,
-        path: &str,
-        edits: &[&edits::Edit],
-        current: Option<&Entry>,
-        [head, base]: [&Tree; 2],
-    ) -> ApiResult<Result<File, String>> {
-        let (Some(current), Some(ours), Some(theirs)) = (current, head.get(path), base.get(path)) else {
-            return Ok(Err(format!("{path}: only a file that the pull request and the base branch have may change")));
-        };
-        if !ours.is_file() || !theirs.is_file() || ours.mode != theirs.mode {
-            return Ok(Err(format!("{path}: it is not a regular file, or its mode changed")));
-        }
-        let (now, before) = tokio::try_join!(
-            self.client.file_text(self.repo, &current.sha),
-            self.client.file_text(self.repo, &theirs.sha)
-        )?;
-        let (Some(now), Some(before)) = (now, before) else {
-            return Ok(Err(format!("{path}: it is not a text file")));
-        };
-        let after = edits::apply(&now, edits);
-        Ok(after.map(|after| File { mode: ours.mode.clone(), before, after }))
-    }
 }
 
 type Files = BTreeMap<String, File>;
@@ -418,7 +311,7 @@ fn violations(files: &Files, allow: &BTreeSet<Kind>, known: &BTreeSet<String>, d
 fn rules_broken(path: &str, file: &File, allow: &BTreeSet<Kind>, known: &BTreeSet<String>) -> Vec<String> {
     match RuleSet::of(path) {
         Ok(rules) => {
-            let versions = Versions { path, before: &file.before, after: &file.after };
+            let versions = Versions { path, before: &file.before, after: &file.after, only: file.only.as_ref() };
             rules.check(&versions, allow, known).iter().map(ToString::to_string).collect()
         }
         Err(why) => vec![format!("{path}: {why}")],

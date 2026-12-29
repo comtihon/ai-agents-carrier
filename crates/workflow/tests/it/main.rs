@@ -9,6 +9,7 @@ mod layout;
 mod on_finish;
 mod outputs;
 mod packs;
+mod queueing;
 mod recovery;
 mod routing;
 mod scheduler;

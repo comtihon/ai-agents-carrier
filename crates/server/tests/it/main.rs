@@ -15,6 +15,7 @@ mod apps;
 mod binary;
 mod chat;
 mod chat_rules;
+mod concurrency;
 mod dynamic;
 mod golden;
 mod integrations;
