@@ -67,13 +67,15 @@ pub(in crate::github) struct Patient<'a> {
     pub github: &'a GitHub,
     pub client: &'a Installation,
     pub repo: &'a Repo,
+    /// 0 when it is about a branch by itself.
     pub number: u64,
     /// Carrier's App, whose own checks do not count.
     pub own_slug: &'a str,
     pub run_id: &'a str,
 }
 
-/// A pull request's checks and those of its base branch.
+/// A pull request's checks and those of its base branch; or only the branch,
+/// when it is about no pull request.
 pub(super) struct Case {
     pub pr: Value,
     pub head: String,
@@ -132,6 +134,11 @@ impl Case {
             (check, self.tip.says(&name))
         };
         self.red().map(answer).collect()
+    }
+
+    /// Whether it is about a branch by itself.
+    pub fn is_branch(&self) -> bool {
+        self.pr["number"].is_null()
     }
 
     pub fn is_base_fix(&self) -> bool {

@@ -2,12 +2,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use carrier_core::interrupt::Decision;
 use carrier_core::model::{Caller, ResourceKind, Run, RunStatus};
-use carrier_core::ports::{RunFilter, SecretSource, StartRun};
-use carrier_core::{json, Error, Object};
+use carrier_core::ports::{RunFilter, RunStore, RunSummary, SecretSource, StartRun};
+use carrier_core::{json, Error, Object, Value};
 use serde::Deserialize;
 
-use super::answer;
+use super::approvals::may_decide;
 use super::run_view::{full_view, run_view};
+use super::workflows::is_system;
+use super::{answer, hides_system};
 use crate::app::{reviewer, Services};
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User};
 
@@ -46,6 +48,10 @@ fn is_waiting(status: RunStatus) -> bool {
 async fn visible(app: &Services, caller: &Caller, params: &Params) -> ApiResult<RunFilter> {
     let mut exclude_workflow_ids = params.repeated("exclude_workflow_ids");
     exclude_workflow_ids.extend(app.catalog.hidden_ids(caller, ResourceKind::Workflow).await?);
+    if hides_system(params, caller)? {
+        let system = app.workflows.list(caller).await?.into_iter().filter(is_system).map(|workflow| workflow.id);
+        exclude_workflow_ids.extend(system);
+    }
     let search = params.text("search").filter(|text| !text.is_empty()).map(str::to_owned);
     let offset = params.number("offset", 0, 0..=u64::from(u32::MAX))?;
     let offset = u32::try_from(offset).unwrap_or(u32::MAX);
@@ -54,6 +60,37 @@ async fn visible(app: &Services, caller: &Caller, params: &Params) -> ApiResult<
 
 fn limit(params: &Params, default: u64, most: u64) -> ApiResult<u32> {
     Ok(u32::try_from(params.number("limit", default, 1..=most)?).unwrap_or(u32::MAX))
+}
+
+/// One page of the runs `filter` selects: those of `first` before the others,
+/// each part newest first.
+async fn first_of(
+    runs: &dyn RunStore,
+    filter: RunFilter,
+    first: Vec<String>,
+) -> carrier_core::Result<(Vec<RunSummary>, u64)> {
+    // Of one workflow there is only one part.
+    if first.is_empty() || filter.workflow_ids.is_some() {
+        return runs.list(&filter).await;
+    }
+    let mut others = filter.clone();
+    others.exclude_workflow_ids.extend(first.iter().cloned());
+    let (mut page, before) = runs.list(&RunFilter { workflow_ids: Some(first), ..filter }).await?;
+    let missing = others.limit.saturating_sub(u32::try_from(page.len()).unwrap_or(u32::MAX));
+    others.offset = others.offset.saturating_sub(u32::try_from(before).unwrap_or(u32::MAX));
+    // A limit of 0 is none.
+    others.limit = missing.max(1);
+    let (rest, after) = runs.list(&others).await?;
+    page.extend(rest.into_iter().take(missing as usize));
+    Ok((page, before + after))
+}
+
+/// Whether a client should offer the caller to approve a run that waits.
+async fn mark_decidable(app: &Services, caller: &Caller, run: &Run, view: &mut Value) -> carrier_core::Result<()> {
+    if run.status == RunStatus::WaitingApproval {
+        view["can_approve"] = may_decide(app, caller, run).await?.into();
+    }
+    Ok(())
 }
 
 async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult {
@@ -71,16 +108,23 @@ async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult 
         };
         filter.statuses = vec![*status];
     }
-    let (runs, total) = app.run_store.list(&filter).await?;
+    let first = if params.choice("starred_first", &[("true", true), ("false", false)])?.unwrap_or_default() {
+        app.stars.of(&caller).await?.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let (runs, total) = first_of(&*app.run_store, filter, first).await?;
     let mut rows = Vec::with_capacity(runs.len());
     for run in runs {
         // People act on a waiting run from the list, so its question has to
         // be there. There are never many.
         let whole = if is_waiting(run.status) { app.run_store.get(&run.id).await? } else { None };
-        rows.push(match whole {
-            Some(whole) => run_view(&whole, !is_waiting(whole.status)),
+        let mut row = match &whole {
+            Some(whole) => run_view(whole, !is_waiting(whole.status)),
             None => run_view(&run, true),
-        });
+        };
+        mark_decidable(&app, &caller, whole.as_ref().unwrap_or(&run), &mut row).await?;
+        rows.push(row);
     }
     answer(json!({ "runs": rows, "total": total }))
 }
@@ -96,6 +140,7 @@ async fn groups(State(app): App, User(caller): User, params: Params) -> ApiResul
         if is_waiting(group.latest.status) {
             if let Some(whole) = app.run_store.get(&group.latest.id).await? {
                 latest["interrupt_payload"] = run_view(&whole, true)["interrupt_payload"].take();
+                mark_decidable(&app, &caller, &whole, &mut latest).await?;
             }
         }
         rows.push(json!({
@@ -127,7 +172,9 @@ async fn start(State(app): App, User(caller): User, Json(body): Json<StartReques
 
 async fn get(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult {
     let run = app.runs.get(&caller, &id).await?;
-    answer(full_view(&app, &run).await?)
+    let mut view = full_view(&app, &run).await?;
+    mark_decidable(&app, &caller, &run, &mut view).await?;
+    answer(view)
 }
 
 async fn delete(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {

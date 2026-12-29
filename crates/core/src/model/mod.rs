@@ -2,13 +2,17 @@
 
 mod access;
 mod agent;
+mod agent_model;
 mod data_ref;
 mod owned;
 mod run;
 mod workflow;
 
-pub use access::{Caller, Grant, GrantAccess, GranteeType, Ownership, Permission, Subject, TeamRole, Visibility};
+pub use access::{
+    ApprovalLevel, Caller, Grant, GrantAccess, GranteeType, Ownership, Permission, Subject, TeamRole, Visibility,
+};
 pub use agent::{AgentAddon, AgentDefinition, AgentProtocol, RuntimeKind, ServerSetting};
+pub use agent_model::is_claude_code;
 pub use data_ref::{DataRef, DataShape};
 pub use owned::{step_references, Owned, Reference, ResourceKind, Standing};
 pub use run::{Run, RunKind, RunOutcome, RunPause, RunStatus, RunnerWorkspace, StepStatus, WaitingTransition};

@@ -115,6 +115,11 @@ pub trait Messaging: Send + Sync {
     /// Post to a channel, or into a thread; the message id.
     async fn post(&self, channel: &str, thread: Option<&str>, body: Value) -> Result<String>;
     async fn open_dm(&self, user_id: &str) -> Result<String>;
+    /// The email of a person there, `None` when it is not known.
+    async fn email_of(&self, user_id: &str) -> Result<Option<String>> {
+        let _ = user_id;
+        Ok(None)
+    }
     async fn history(
         &self,
         channel: &str,

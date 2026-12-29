@@ -7,6 +7,7 @@ use carrier_auth::identity::SenderCheck;
 use carrier_auth::login::{LoginConfig, LoginScriptStore, LoginService};
 use carrier_auth::policy::{AuthorizationPolicy, PolicyConfig};
 use carrier_auth::service_identity::{IdentityConfig, ServiceIdentities};
+use carrier_auth::settings::{AdminSettings, SectionEntry, SettingsDesk};
 use carrier_auth::teams::Teams;
 use carrier_auth::visibility::VisibilityRules;
 use carrier_auth::Authenticator;
@@ -52,6 +53,8 @@ use super::foundation::{retention, Foundation};
 use super::run_jobs::{run_jobs, RunSlot};
 use super::{App, Services};
 use crate::http::{serve_routes, Routes};
+use crate::sections::{AgentSettings, LibraryCheck, LibrarySettings};
+use crate::stars::Stars;
 
 /// Memory for stored step outputs that were read back.
 const OUTPUT_CACHE_BYTES: usize = 32 << 20;
@@ -125,6 +128,7 @@ async fn base(foundation: &Foundation, plugins: &[Box<dyn Plugin>]) -> Result<Ba
         directory,
         catalog: Arc::new(catalog),
         access: Arc::new(VisibilityRules),
+        admin_settings: AdminSettings::new(store.repository()),
         runs: DeferredRuns::new(),
         sender: Arc::new(sender),
         instance_id: instance_id(&host()),
@@ -477,6 +481,9 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         teams: Teams::new(Arc::clone(&base.directory), Arc::clone(&base.catalog)),
         directory: base.directory,
         login: access.login,
+        admin_settings: base.admin_settings,
+        stars: Stars::new(store.repository()),
+        settings_desk: SettingsDesk::new(store.repository(), sections(&llms).into_iter().chain(extensions.sections))?,
         workflows: Scoped::new(Arc::clone(&base.workflows), Arc::clone(&base.catalog)),
         stored_workflows: base.workflows,
         agents: Scoped::new(base.agents, Arc::clone(&base.catalog)),
@@ -511,6 +518,12 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
     let (router, routes) = serve_routes(routes, Arc::clone(&services))?;
     Ok(App { services, router, routes, execution, background: extensions.background, upgrades: extensions.upgrades })
+}
+
+/// The settings of what is built in.
+fn sections(llms: &Arc<dyn LlmProvider>) -> Vec<SectionEntry> {
+    let library = SectionEntry::of::<LibrarySettings>().checked(Arc::new(LibraryCheck(Arc::clone(llms))));
+    vec![SectionEntry::of::<AgentSettings>(), library]
 }
 
 /// What the deployment sets for housekeeping people can change afterwards.

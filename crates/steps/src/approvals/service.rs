@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::interrupt::Decision;
-use carrier_core::model::{Run, WorkflowDefinition};
+use carrier_core::model::{Run, Subject, WorkflowDefinition};
 use carrier_core::ports::{Messaging, OperationInfo, Repository, RunListener};
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{TimeDelta, Utc};
@@ -107,6 +108,22 @@ pub struct Reviewer {
     pub source: DecisionSource,
 }
 
+/// The approvals somebody may answer, who may not answer all.
+#[derive(Debug, Clone, Default)]
+pub struct ApproverScope {
+    /// Every one of these workflows.
+    pub workflows: BTreeSet<String>,
+    /// And those that name them.
+    pub person: Option<Subject>,
+}
+
+impl ApproverScope {
+    pub fn covers(&self, case: &ApprovalCase) -> bool {
+        self.workflows.contains(&case.workflow_id)
+            || self.person.as_ref().is_some_and(|person| person.is_named(&case.approvers))
+    }
+}
+
 /// Which cases a listing shows.
 #[derive(Debug, Clone, Default)]
 pub struct CaseFilter {
@@ -117,6 +134,8 @@ pub struct CaseFilter {
     /// Workflows and data sources the caller may not see.
     pub hidden_workflows: Vec<String>,
     pub hidden_datasources: Vec<String>,
+    /// `None`: whoever asks may answer them all.
+    pub scope: Option<ApproverScope>,
 }
 
 /// Past decisions of one bucket, newest first.
@@ -171,6 +190,7 @@ impl ApprovalService {
             filter.status.is_none_or(|status| case.status == status)
                 && !filter.hidden_workflows.contains(&case.workflow_id)
                 && !filter.hidden_datasources.contains(&case.datasource_id)
+                && filter.scope.as_ref().is_none_or(|scope| scope.covers(case))
         });
         cases.sort_by_key(|case| std::cmp::Reverse(case.created_at));
         let total = cases.len();
@@ -209,6 +229,8 @@ impl ApprovalService {
         }
         let workflow = if case.workflow_id.is_empty() { None } else { self.workflows.get(&case.workflow_id).await? };
         case.workflow_name = workflow.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+        let approvers = workflow.as_ref().map(|w| w.approvers_of(case.step_id.as_deref().unwrap_or_default()));
+        case.approvers = approvers.unwrap_or_default();
         if workflow.is_some_and(|w| w.use_meta_llm) {
             case.meta_llm = self.consult(&case).await?;
         }

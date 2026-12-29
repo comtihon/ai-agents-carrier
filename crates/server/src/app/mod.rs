@@ -9,6 +9,7 @@ pub mod extensions;
 mod foundation;
 pub(crate) mod reporting;
 mod run_jobs;
+mod upgrades;
 mod vault;
 
 use std::collections::BTreeMap;
@@ -19,6 +20,7 @@ use carrier_auth::directory::Directory;
 use carrier_auth::identity::SenderCheck;
 use carrier_auth::login::LoginService;
 use carrier_auth::service_identity::ServiceIdentities;
+use carrier_auth::settings::{AdminSettings, SettingsDesk};
 use carrier_auth::teams::Teams;
 use carrier_auth::Authenticator;
 use carrier_config::{Secrets, Settings};
@@ -33,6 +35,8 @@ use carrier_workflow::instance::InstanceTakeover;
 use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::IntegrationWorkflows;
 use carrier_workflow::{Definitions, RunService, Scheduler};
+
+use crate::stars::Stars;
 
 pub(crate) use absent::NoLlms;
 pub use approvals::reviewer;
@@ -53,6 +57,11 @@ pub struct Services {
     pub directory: Arc<Directory>,
     pub teams: Teams,
     pub login: Arc<LoginService>,
+    /// Read by whatever they apply to.
+    pub admin_settings: AdminSettings,
+    /// Shown to and changed by super admins.
+    pub settings_desk: SettingsDesk,
+    pub stars: Stars,
     pub catalog: Arc<carrier_auth::access::Catalog>,
     /// The definitions as stored, for reads that answer to no caller
     /// (webhooks). Everything else goes through [`Scoped`].

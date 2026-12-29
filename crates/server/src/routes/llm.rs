@@ -28,7 +28,7 @@ async fn providers(State(app): App) -> ApiResult {
             "auth": if google { "google_adc" } else { "api_key" },
         }));
     }
-    answer(json!({ "providers": providers, "default_provider": llm.default_provider }))
+    answer(json!({ "providers": providers, "default_provider": llm.default_provider, "names": app.llms.names() }))
 }
 
 /// Keys that may be forwarded to agents and data sources.

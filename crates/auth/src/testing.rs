@@ -16,6 +16,7 @@ pub fn subject(id: &str) -> Subject {
         name: Some(id.to_uppercase()),
         email: Some(format!("{id}@example.com")),
         is_super_admin: false,
+        approvals: Default::default(),
         team: None,
         roles: Default::default(),
     }

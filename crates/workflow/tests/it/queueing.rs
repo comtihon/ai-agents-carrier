@@ -5,7 +5,7 @@ use std::time::Duration;
 use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::model::{Caller, Run, RunStatus, StepStatus, WorkflowDefinition};
 use carrier_core::ports::{LeaseStore, MaintenanceJob, Repository, RunResumer, RunStore, StartRun};
-use carrier_core::{json, Object, Value};
+use carrier_core::{json, Error, Object, Value};
 use carrier_workflow::WaitingAgents;
 
 use crate::support::{eventually, World};
@@ -219,6 +219,35 @@ async fn several_answers_are_taken_while_the_run_queues() {
     world.store.leases().release(KEY, "other").await.unwrap();
     let run = world.settled(&id).await;
     assert_eq!((run.status, &run.state["a"], &run.state["b"]), (RunStatus::Completed, &json!(true), &json!(true)));
+}
+
+#[tokio::test]
+async fn a_decision_for_a_step_counts_for_no_other() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "fan", "type": "parallel", "targets": ["a", "b"]},
+        {"id": "a", "type": "human_approval", "output_key": "a", "next": "both"},
+        {"id": "b", "type": "human_approval", "output_key": "b", "next": "both"},
+        {"id": "both", "type": "join"},
+    ]);
+    world.limited(1, steps).await;
+    let id = world.go("1").await;
+    world.status_is(&id, RunStatus::WaitingApproval).await;
+    world.store.leases().acquire(KEY, "other", 1, PATIENCE * 100, chrono::Utc::now()).await.unwrap();
+    let next = async || world.runs.open_decision(&Caller::System, &world.get(&id).await).await.unwrap().unwrap().step;
+    let decide = async |step: &str| {
+        let yes = Decision { approved: true, ..Decision::default() };
+        world.runs.decide_at(&Caller::System, &id, step, yes).await.map(drop)
+    };
+    let checked = next().await;
+    assert_eq!(checked, "a");
+    decide("a").await.unwrap();
+    let again = Err(Error::Conflict("Step 'a' was already answered".into()));
+    assert_eq!((decide(&checked).await, next().await.as_str()), (again.clone(), "b"));
+    decide("b").await.unwrap();
+    world.store.leases().release(KEY, "other").await.unwrap();
+    assert_eq!(world.settled(&id).await.status, RunStatus::Completed);
+    assert_eq!(decide("a").await, again);
 }
 
 #[tokio::test]

@@ -200,6 +200,7 @@ fn build(pack: &Pack, workflow: &PackWorkflow, scope: &str, stored: Option<&Work
         brain_write_prefixes: definition.brain_write_prefixes,
         keep_runs: definition.keep_runs,
         max_concurrency: stored.and_then(|s| s.max_concurrency),
+        approvers: stored.map(|s| s.approvers.clone()).unwrap_or_default(),
         integration: Some(pack.integration.clone()),
         managed_by: Some(pack.managed_by()),
         default_key: Some(workflow.default_key.clone()),

@@ -23,32 +23,85 @@ fn is_for_people(waiting: &Waiting) -> bool {
     matches!(waiting, Waiting::Approval { .. } | Waiting::Questions(_))
 }
 
+/// See [`RunService::open_decision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDecision {
+    pub step: String,
+    /// Whether it is the caller's to make.
+    pub theirs: bool,
+}
+
 impl RunService {
     // ── people ──────────────────────────────────────────────────────────
 
     /// Approve what the run waits for. `corrections` are state keys the
     /// approver changed or, for questions, the answers by index.
     pub async fn approve(&self, caller: &Caller, run_id: &str, decision: Decision) -> Result<Run> {
-        self.decide(caller, run_id, Decision { approved: true, ..decision }).await
+        self.decide(caller, run_id, None, Decision { approved: true, ..decision }).await
     }
 
     /// Reject it. The run goes on by its `rejected` route, and ends as
     /// `rejected` unless the step takes a rejection as an instruction.
     pub async fn reject(&self, caller: &Caller, run_id: &str, decision: Decision) -> Result<Run> {
-        self.decide(caller, run_id, Decision { approved: false, ..decision }).await
+        self.decide(caller, run_id, None, Decision { approved: false, ..decision }).await
     }
 
-    async fn decide(&self, caller: &Caller, run_id: &str, mut decision: Decision) -> Result<Run> {
-        require_control(caller)?;
-        let run = self.get(caller, run_id).await?;
-        let waiting = self.waiting(&run).await?;
+    /// Whether the decision `run` waits for, if any, is `caller`'s to make.
+    /// Questions may be answered by everybody who sees the run.
+    pub async fn may_decide(&self, caller: &Caller, run: &Run) -> Result<bool> {
+        Ok(self.open_decision(caller, run).await?.is_none_or(|open| open.theirs))
+    }
+
+    /// The decision `run` waits for. For those who decide as somebody else
+    /// than they check: hand the step to [`Self::decide_at`], since another
+    /// one may be next by then.
+    pub async fn open_decision(&self, caller: &Caller, run: &Run) -> Result<Option<OpenDecision>> {
+        let Some((step, waiting)) = self.asked(run, None).await? else { return Ok(None) };
+        let theirs = match waiting {
+            Waiting::Approval { .. } => self.is_approver(caller, run, &step).await?,
+            _ => true,
+        };
+        Ok(Some(OpenDecision { step, theirs }))
+    }
+
+    /// Approve or reject what `step` waits for, and nothing else.
+    pub async fn decide_at(&self, caller: &Caller, run_id: &str, step: &str, decision: Decision) -> Result<Run> {
+        self.decide(caller, run_id, Some(step), decision).await
+    }
+
+    /// What people are asked next, or what `at` asks them. While a run queues
+    /// to go on, some of it may be answered already: that comes last.
+    async fn asked(&self, run: &Run, at: Option<&str>) -> Result<Option<(String, Waiting)>> {
+        let waiting = self.waiting(run).await?;
         let mut open: Vec<_> = waiting.into_iter().filter(|(_, waiting)| is_for_people(waiting)).collect();
+        if let Some(at) = at {
+            open.retain(|(step, _)| step == at);
+        }
         if open.len() > 1 {
-            // Some may be answered already, while the run queues to go on.
-            let mail = self.0.mailbox.all(run_id).await?;
+            let mail = self.0.mailbox.all(&run.id).await?;
             open.sort_by_key(|(step, _)| mail.iter().any(|(answered, _)| answered == step));
         }
-        let (step, waiting) = open.into_iter().next().ok_or_else(|| not_awaiting_approval(run.status))?;
+        Ok(open.into_iter().next())
+    }
+
+    async fn is_approver(&self, caller: &Caller, run: &Run, step: &str) -> Result<bool> {
+        let current = self.deps().workflows.get(&run.graph_id).await?;
+        // The step as it was started; who answers for the workflow, as it is.
+        let mut approvers = self.definition_of(run).await?.map(|w| w.approvers_of(step)).unwrap_or_default();
+        approvers.extend(current.iter().flat_map(|workflow| workflow.approvers.iter().cloned()));
+        Ok(self.deps().access.can_approve(caller, current.as_ref(), &approvers))
+    }
+
+    async fn decide(&self, caller: &Caller, run_id: &str, at: Option<&str>, mut decision: Decision) -> Result<Run> {
+        require_control(caller)?;
+        let run = self.get(caller, run_id).await?;
+        let (step, waiting) = self.asked(&run, at).await?.ok_or_else(|| match at {
+            Some(step) => already_answered(step),
+            None => not_awaiting_approval(run.status),
+        })?;
+        if matches!(waiting, Waiting::Approval { .. }) && !self.is_approver(caller, &run, &step).await? {
+            return Err(Error::Forbidden("You may not decide this approval".into()));
+        }
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
         let approved = decision.approved;
         let (resume, continues) = match waiting {

@@ -31,6 +31,7 @@ use crate::setup::Issued;
 mod gate;
 mod login;
 mod meters;
+mod model;
 mod open;
 mod pictures;
 
@@ -94,6 +95,8 @@ struct Session<'a> {
     view: View,
     quota: meters::Keeper,
     capabilities: Value,
+    /// What the agent calls itself.
+    agent_name: Option<String>,
     session_id: String,
     cwd: Option<String>,
     checkpoint: Option<Checkpoint>,
@@ -132,6 +135,7 @@ impl<'a> Session<'a> {
             address: Address::default(),
             link: None,
             capabilities: Value::Null,
+            agent_name: None,
             session_id: String::new(),
             cwd: None,
             checkpoint,
@@ -286,17 +290,6 @@ impl<'a> Session<'a> {
         meta
     }
 
-    /// `agent_input.claude_code_options`, with `agent_input.model` as the model
-    /// unless they, or a session option, name one. Only claude-agent-acp reads them.
-    fn claude_code_options(&self) -> Object {
-        let mut options = self.job.input("claude_code_options").and_then(Value::as_object).cloned().unwrap_or_default();
-        let session_option = self.job.input("acp_config_options").and_then(|o| o.get("model"));
-        if let Some(model) = self.job.input("model").filter(|m| m.is_string() && session_option.is_none()) {
-            options.entry("model").or_insert_with(|| model.clone());
-        }
-        options
-    }
-
     async fn session_params(&mut self) -> Result<Object> {
         let cwd = self.directory().await.map_err(|e| self.job.error(e))?;
         let (servers, dropped) = session_servers(&self.issued.servers, &self.capabilities);
@@ -317,7 +310,8 @@ impl<'a> Session<'a> {
             models::remember(&*self.desk.values, &machine.id, agent, &session).await;
         }
         self.set_mode().await?;
-        self.set_options(true).await
+        self.set_options(true).await?;
+        self.set_model(&session, true).await
     }
 
     fn can_load(&self) -> bool {
@@ -340,20 +334,24 @@ impl<'a> Session<'a> {
             self.note("the agent cannot reload its earlier session (no loadSession); starting a new one").await;
             return Ok(false);
         }
-        if let Err(error) = self.load(session_id).await? {
-            self.note(format!("earlier session could not be reloaded ({error}); starting a new one")).await;
-            if !matches!(error, AcpError::Method { .. }) {
-                // The connection may be out of step.
-                if let Some(link) = self.link.take() {
-                    link.shut_down().await;
+        let session = match self.load(session_id).await? {
+            Ok(session) => session,
+            Err(error) => {
+                self.note(format!("earlier session could not be reloaded ({error}); starting a new one")).await;
+                if !matches!(error, AcpError::Method { .. }) {
+                    // The connection may be out of step.
+                    if let Some(link) = self.link.take() {
+                        link.shut_down().await;
+                    }
+                    self.connect().await?;
                 }
-                self.connect().await?;
+                return Ok(false);
             }
-            return Ok(false);
-        }
+        };
         self.session_id = session_id.to_owned();
         self.set_mode().await?;
         self.set_options(false).await?;
+        self.set_model(&session, false).await?;
         self.note(format!("▶ resumed the session of the earlier attempt ({session_id})")).await;
         Ok(true)
     }
@@ -374,9 +372,10 @@ impl<'a> Session<'a> {
                 .error("the agent's connection was lost and it cannot reload its session (no loadSession)"));
         }
         let session_id = self.session_id.clone();
-        self.load(&session_id).await?.map_err(|e| self.failed(e))?;
+        let session = self.load(&session_id).await?.map_err(|e| self.failed(e))?;
         self.set_mode().await?;
-        self.set_options(false).await
+        self.set_options(false).await?;
+        self.set_model(&session, false).await
     }
 
     /// `agent_input.acp_session_mode`. An agent that is not in the mode its

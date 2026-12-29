@@ -2,7 +2,7 @@
 
 ```
 # Workflows
-GET    /api/v1/workflows                      list workflows
+GET    /api/v1/workflows                      list workflows; `include_system=false` hides those of integrations (super admins, also for runs, groups, agents)
 POST   /api/v1/workflows                      create workflow
 GET    /api/v1/workflows/{id}                 get workflow
 PUT    /api/v1/workflows/{id}                 update workflow
@@ -11,6 +11,8 @@ POST   /api/v1/workflows/{id}/duplicate       copy it: body {name?} or {}; new i
 GET    /api/v1/step-types                     step types the caller may use: {step_types: [{type, label, integration, trigger, ...}]}
 
 # Runs
+PUT    /api/v1/workflows/{id}/star            star it for the caller; DELETE removes the star
+GET    /api/v1/workflows/runs                 list runs, newest first; `starred_first=true`: those of starred workflows before the rest
 POST   /api/v1/workflows/runs                 start a run
 GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
 GET    /api/v1/workflows/runs/{id}            get run status
@@ -20,6 +22,7 @@ POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
 
 # Agents
 GET    /api/v1/agents                         list registered agents
+GET    /api/v1/agents/roles                   roles an agent can have: {roles: [{name, listed, agents}]}
 POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
@@ -33,7 +36,9 @@ GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{k
 POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
 # Scripts (Python script library)
-GET    /api/v1/scripts                        list scripts
+GET    /api/v1/scripts                        list scripts; `search`: words in name, description and code, best match first
+GET    /api/v1/scripts/ai-search              whether a model can look for scripts: {available, reason}
+POST   /api/v1/scripts/ai-search              body {messages: [{role, content}]}; {answer, scripts} (503 when no model is set)
 POST   /api/v1/scripts                        create script (409 on name clash; `overwrite: true` to replace)
 GET    /api/v1/scripts/{id}                   get script
 PUT    /api/v1/scripts/{id}                   update script
@@ -60,7 +65,7 @@ ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info a
 
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
-GET    /api/v1/approvals/pending/count        badge count for the dock rail
+GET    /api/v1/approvals/pending/count        what the caller can answer: {count, runs}, cases and waiting runs
 GET    /api/v1/approvals/history              past decisions on one workflow+source+operation, plus the streak
 GET    /api/v1/approvals/{id}                 one case
 POST   /api/v1/approvals/{id}/decide          approve or reject; resumes the run waiting on it
@@ -159,7 +164,8 @@ POST   /api/v1/callbacks/{run-id}/reject
 
 # Caller
 GET    /api/v1/me                             {sub, name, is_admin, is_super_admin, auth_enabled,
-                                               team: {id, name, role} | null}
+                                               team: {id, name, role} | null,
+                                               approvals: all | team | personal | none}
 
 # Teams and users (see "Teams" below for who may call what)
 GET    /api/v1/teams                          super admin: all; others: own team or []
@@ -169,6 +175,7 @@ DELETE /api/v1/teams/{id}                     409 while resources are shared wit
 PUT    /api/v1/teams/{id}/members/{sub}       optional {role: member|admin}
 DELETE /api/v1/teams/{id}/members/{sub}
 GET    /api/v1/users                          super admin: all; team admin: own team + users in no team
+PUT    /api/v1/users/{sub}/approvals          {level: all | team | personal | none}   super admin
 
 # Grants on datasources, agents, workflows (owner, team admin of its team, or super admin)
 GET    /api/v1/{datasources|agents|workflows}/{id}/grants
@@ -241,6 +248,12 @@ sources the caller sees. Every tool runs with the permissions of the caller. The
 
 A conversation is stored after every message, belongs to the user who began it and survives a
 restart. Closing the connection ends the turn.
+
+## Settings
+
+What super admins set at run time, in sections: `GET /api/v1/settings` lists them,
+`PUT /api/v1/settings/{name}` takes `{value, version?}`; a field left out of `value` keeps its value, and
+`null` resets it.
 
 ## Trace
 

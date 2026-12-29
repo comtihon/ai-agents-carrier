@@ -383,6 +383,7 @@ pub fn user(id: &str, permissions: &[Permission]) -> Caller {
         name: Some(id.to_uppercase()),
         email: None,
         is_super_admin: permissions.contains(&Permission::SuperAdmin),
+        approvals: Default::default(),
         team: None,
         roles: BTreeSet::new(),
     };

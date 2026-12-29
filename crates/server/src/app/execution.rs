@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::{App, Closing, Services};
+use super::{upgrades, App, Closing, Services};
 
 /// For running steps to finish or be handed to a peer.
 const RUN_PATIENCE: Duration = Duration::from_secs(20);
@@ -107,6 +107,8 @@ impl App {
                 seeded.scheduler.workflows_changed();
             }
         });
+        let upgraded = Arc::clone(&services);
+        tasks.spawn(async move { upgrades::run(&upgraded).await });
         for background in &self.background {
             let (background, stopped) = (Arc::clone(background), stop.clone());
             tasks.spawn(async move { background.run(stopped).await });

@@ -80,7 +80,16 @@ and no model: a general-purpose role that runs wherever it is placed.
 (`MCP_INTEGRATIONS`). A `PUT` that omits `addons`, `brain_access` or
 `max_concurrency` keeps the stored value.
 
+### Roles
+
+`roles` says what an agent is good for. An agent can be given the roles on the list that super admins keep
+(section `agents` of `/api/v1/settings`); it begins with `coder`, `reviewer`, `validator`, `researcher` and those in
+use. An agent keeps a role that is taken off the list.
+
 ### agent_input
+
+A `PUT` replaces `agent_input` as a whole: a key that is left out is gone. A client that shows only some
+keys has to send the others back as it got them.
 
 `agent_input` is passed to the agent whole, as `agent_config.extra`. Some keys
 are also read by carrier:
@@ -88,7 +97,7 @@ are also read by carrier:
 | Key | Used for |
 |---|---|
 | `system_prompt` | The agent's system prompt. Carrier appends to it: a compression instruction, an *Output Protocol* section when the step has an `output_mapping`, and a shared-memory section when the agent has gbrain access. |
-| `model` | Model name, passed through. [ACP agents](acp-agents.md#agent-options): the model of Claude Code; other adapters need `acp_config_options`. |
+| `model` | The model, for every kind of agent. A `model` in `acp_config_options` or `claude_code_options` is moved here when the agent is saved. |
 | `llm_provider` | Name of an entry in `LLM_INTEGRATIONS`. Carrier adds its `llm_base_url` and `llm_api_key_env` to `extra`. Default: `LLM_PROVIDER`. |
 | `compression_level` | Output compression instruction; a step's `compression_level` wins. Default `none`. |
 | `workspace_exclude` | Tar patterns kept out of a runner's workspace upload ([s3 add-on](add-ons.md#s3)). |

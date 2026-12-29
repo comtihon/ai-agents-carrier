@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use carrier_auth::access::ScopeRequest;
+use carrier_auth::approvals;
 use carrier_config::settings::normalize_write_prefix;
-use carrier_core::model::{BrainAccess, Caller, Visibility, WorkflowDefinition};
+use carrier_core::model::{BrainAccess, Caller, Owned, Permission, Visibility, WorkflowDefinition};
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Value};
 use carrier_workflow::definition::graph_view;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 
 use super::agent_body::limit;
 use super::grants::{mark_granted, Presenter};
-use super::{answer, managed, step_label};
+use super::{answer, hides_system, managed, step_label};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User, Violation};
 
@@ -26,10 +27,30 @@ pub fn routes() -> Routes {
         .delete("/workflows/{id}", delete)
         .get("/workflows/{id}/graph", graph)
         .post("/workflows/{id}/duplicate", duplicate)
+        // Their own mark, not a change of the workflow.
+        .user(Method::PUT, "/workflows/{id}/star", Permission::Read, star)
+        .user(Method::DELETE, "/workflows/{id}/star", Permission::Read, unstar)
         .get("/step-types", step_types)
         .get("/integrations/{integration}/default-workflows", defaults)
         .post("/integrations/{integration}/default-workflows/recreate", recreate_defaults)
         .merge(super::grants::routes("/workflows", |app| &app.workflows))
+}
+
+/// Whether carrier or an integration brought it along.
+pub(crate) fn is_system(workflow: &WorkflowDefinition) -> bool {
+    workflow.standing().integration.is_some()
+}
+
+async fn star(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
+    app.workflows.get(&caller, &id).await?;
+    app.stars.set(&caller, &id, true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Also from one that is gone.
+async fn unstar(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
+    app.stars.set(&caller, &id, false).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn steps_in_short(steps: &[Step]) -> Vec<Value> {
@@ -50,6 +71,10 @@ fn steps_in_short(steps: &[Step]) -> Vec<Value> {
 async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult {
     let editing = params.text("workflow_id").filter(|id| !id.is_empty());
     let mut workflows = app.workflows.list(&caller).await?;
+    if hides_system(&params, &caller)? {
+        workflows.retain(|workflow| !is_system(workflow));
+    }
+    let stars = app.stars.of(&caller).await?;
     if let Some(id) = editing.filter(|id| workflows.iter().any(|workflow| workflow.id == **id)) {
         let granted = app.workflows.granted_to_workflow(&caller, id).await?;
         workflows.extend(granted.into_iter().filter(|workflow| workflow.integration.is_none()));
@@ -68,6 +93,8 @@ async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult 
             "default_key": workflow.default_key,
             "source": workflow.source,
             "steps": steps_in_short(&workflow.steps),
+            "system": is_system(workflow),
+            "starred": stars.contains(&workflow.id),
         }))?;
         entry.extend(presenter.ownership(workflow)?);
         if entry.get("can_share") == Some(&Value::Bool(true)) {
@@ -113,6 +140,8 @@ struct WorkflowBody {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    approvers: Option<Vec<String>>,
+    #[serde(default)]
     visibility: Option<Visibility>,
     #[serde(default)]
     team_id: Option<String>,
@@ -132,6 +161,16 @@ fn write_prefixes(raw: Vec<String>) -> Result<Vec<String>, Error> {
         }
     }
     Ok(prefixes)
+}
+
+fn clean_names(names: Vec<String>) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+        if !clean.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+            clean.push(name.to_owned());
+        }
+    }
+    clean
 }
 
 impl WorkflowBody {
@@ -157,6 +196,7 @@ impl WorkflowBody {
             brain_write_prefixes: prefixes,
             max_concurrency: self.max_concurrency.unwrap_or(stored.max_concurrency),
             enabled: self.enabled.unwrap_or(stored.enabled),
+            approvers: self.approvers.map_or(stored.approvers, clean_names),
             ..stored
         })
     }
@@ -181,6 +221,11 @@ async fn prepare(
     scope: &ScopeRequest,
     stored: Option<&WorkflowDefinition>,
 ) -> Result<(), Error> {
+    let before = stored.map(WorkflowDefinition::all_approvers).unwrap_or_default();
+    // In a workflow they make themselves it gives them nothing.
+    if stored.is_some() {
+        approvals::check_naming(caller, &before, &workflow.all_approvers())?;
+    }
     app.definitions.prepare(caller, workflow).await?;
     asked_scope(workflow, scope);
     app.integrations.stamp(caller, workflow, stored).await

@@ -38,6 +38,7 @@ use admission::Turn;
 pub use deferred::DeferredRuns;
 pub use housekeeping::{OrphanJobs, WaitingAgents};
 use mailbox::Mailbox;
+pub use resume::OpenDecision;
 
 use crate::compile::Compiler;
 use crate::outputs::StepOutputs;
