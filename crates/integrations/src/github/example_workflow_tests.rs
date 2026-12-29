@@ -44,6 +44,16 @@ impl World {
         });
     }
 
+    /// The guard turns the change down and names who can correct it.
+    fn guard_wants(&self, feedback: &'static str, handback_to: Value) {
+        self.visit("workflow_guard", move |_| {
+            let mut guard = qa("fail");
+            guard["output"]["feedback"] = json!(feedback);
+            guard["output"]["handback_to"] = handback_to;
+            Ok(object(json!({"guard": {"jobs": {"guard": guard}}, "guard_approved": false, "guard_question": "?"})))
+        });
+    }
+
     pub(super) fn guard(&self, verdict: &'static str, meanwhile: impl FnOnce(&Hub) + Send + 'static) {
         self.visit("workflow_guard", move |hub| {
             meanwhile(hub);
@@ -154,6 +164,81 @@ async fn nothing_is_committed_against_the_guard() {
         assert!(world.comments().await[0].contains("+          node-version: 24"));
         assert!(world.commits().await.is_empty());
     }
+}
+
+/// Pull request 95 of carrier: one more file on the base branch used the action.
+#[tokio::test]
+async fn edits_the_guard_finds_incomplete_are_proposed_again() {
+    for workflow in super::broken_base::all_workflows() {
+        for named in [json!(["coder"]), json!("coder")] {
+            let world = World { workflow, ..World::needing_node_24().await };
+            world.proposes("node-version: 22", "node-version: 23");
+            world.guard_wants("graphify.yml has it, too", named);
+            world.proposes("node-version: 22", "node-version: 24");
+            world.guard("pass", |_| ());
+            world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+            world.run().await;
+            assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
+            // Only what the guard passed.
+            assert_eq!(world.commits().await.len(), 1);
+            let trees = world.hub.api.bodies(&format!("POST {REPO}/git/trees")).await;
+            assert!(trees[0].to_string().contains("node-version: 24"), "{trees:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guard_that_is_never_content_ends_with_a_person() {
+    let world = World::needing_node_24().await;
+    for _ in 0..3 {
+        world.proposes("node-version: 22", "node-version: 24");
+        world.guard_wants("still not complete", json!(["coder"]));
+    }
+    let run = world.run().await;
+    assert_eq!(run.status, RunStatus::Completed);
+    world.asked("still not complete").await;
+    assert!(world.commits().await.is_empty());
+}
+
+#[tokio::test]
+async fn what_the_guard_finds_unsafe_is_not_proposed_again() {
+    for nobody in [json!([]), json!(null), json!(""), json!(["guard"])] {
+        let world = World::needing_node_24().await;
+        world.proposes("node-version: 22", "node-version: 24");
+        world.guard_wants("this release was hijacked", nobody);
+        world.run().await;
+        world.asked("this release was hijacked").await;
+        assert!(world.commits().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn edits_that_do_not_fit_the_file_are_corrected_before_the_guard() {
+    let world = World::needing_node_24().await;
+    world.proposes("node-version: 21", "node-version: 24");
+    world.proposes("node-version: 22", "node-version: 24");
+    world.guard("pass", |_| ());
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    world.run().await;
+    assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
+
+    let world = World::needing_node_24().await;
+    (0..3).for_each(|_| world.proposes("node-version: 21", "node-version: 24"));
+    world.run().await;
+    world.asked("is not in the file").await;
+    assert!(world.commits().await.is_empty());
+}
+
+/// The coder has to know what to correct.
+#[test]
+fn the_coder_is_told_what_was_wrong_with_its_edits() {
+    let workflow: Value = serde_norway::from_str(EXAMPLE).unwrap();
+    let repair = workflow["steps"].as_array().unwrap().iter().find(|step| step["id"] == "repair").unwrap();
+    let template = repair["request_template"].as_str().unwrap();
+    let guard = with(qa("fail"), json!({"output": {"feedback": "graphify.yml has it, too"}}));
+    let state = json!({"guard": {"jobs": {"guard": guard}}, "work": {"proposed_change": {"reason": "setup-uv 7"}}});
+    let request = carrier_expr::render(template, &object(state));
+    assert!(request.contains("graphify.yml has it, too") && request.contains("setup-uv 7"), "{request}");
 }
 
 #[tokio::test]

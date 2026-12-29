@@ -564,6 +564,28 @@ A check that was red on the base branch and turns green when it runs again fails
 by chance. Then the failed jobs of the pull request run again, once per head
 commit, and no agent starts for it.
 
+#### Checks that fail before the project's own steps {#infrastructure}
+
+A runner without `git-lfs`, or one that is lost, fails the checks of every branch, and
+neither a commit nor a repair of the base branch helps. So before `check_base` and
+before a person is asked, **`retry_checks`** looks at the jobs of the red checks. When
+every one of them failed in *Set up job*, in *Initialize containers* or in the checkout
+(`actions/checkout`, or a step called *Checkout* or *Checkout code*), or without any
+failed step, which is how a lost runner looks, the failed jobs run again: 2, 10 and 30 minutes
+after the failure, at most three times for each head commit in a run. If the base
+branch moved on and is not known to be broken, the pull request is brought up to date
+instead, which starts the checks, too. One failure in any other step, and it is the
+project's: the coder gets it as before. Jobs that were cancelled next to such a failure do not count.
+
+If it still fails, a person is asked with the check and the step that failed.
+`github.reconcile` continues the pull request, and removes `carrier-needs-human`, when these
+checks pass on the base branch.
+
+A pull request that changes `.github/`, `.gitattributes` or `.gitmodules` can be the
+cause itself, for example with a version of an action that does not exist. Its jobs run
+again once, then it goes to the coder. This needs **Actions: write**, too; without it
+the person is asked at once.
+
 #### A workflow of your own, made from version 1 {#own-workflow-2}
 
 Version 1 of `fix-pull-requests` came with carriers before 2.0.0. If you changed it or made
@@ -578,10 +600,12 @@ your own workflow from it, bring it to version 2 in this order:
    have a second App. In `validate` and `repair`, set
    `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
    request need a person.
-5. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
+5. [What version 4 adds](#own-workflow-4): checks that run again after a failure of a
+   runner, and edits of workflow files that are corrected instead of left to a person.
+6. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
 
 Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
-together. The result works like version 2, except for [updates of forks](github-setup.md#forks):
+together. The result works like version 4, except for [updates of forks](github-setup.md#forks):
 these need the shipped workflow.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
@@ -686,6 +710,77 @@ other workflow files than the default branch. Without a second App leave the lin
 workflow with them cannot be loaded there. Before you go back, reset the shipped workflow or take
 these steps out of your own, and remove the label `carrier-waiting` by hand: nothing else
 continues those pull requests.
+
+#### From version 2 or 3 to 4 in a workflow of your own {#own-workflow-4}
+
+This is for a workflow that has the steps of version 2 or 3, or got them as described above. It
+needs a carrier that knows `retry_checks`. **Add these steps** after `triage`:
+
+```yaml
+- {id: retry_checks, type: github, operation: retry_checks, max_loops: 4, output_key: retry}
+- id: retried
+  type: switch
+  routes:
+    - {when: "retry['result']['status'] == 'rerun'", next: before}
+    - {when: "retry['result']['status'] == 'outdated' and sync['result']['status'] == 'conflict'", next: tell_branch}
+    - {when: "retry['result']['status'] == 'outdated'", next: sync_first}
+    - {when: "retry['result']['status'] == 'infrastructure'", next: tell_infrastructure}
+    - {when: "github_event.get('base_fix')", next: repair}
+    - {next: check_base}
+- {id: retry_again, type: github, operation: retry_checks, max_loops: 4, output_key: retry}
+- id: unsolved
+  type: switch
+  routes:
+    - {when: "retry['result']['status'] == 'rerun'", next: sync_first}
+    - {when: "retry['result']['status'] == 'outdated' and sync['result']['status'] != 'conflict'", next: sync_first}
+    - {when: "retry['result']['status'] == 'infrastructure'", next: tell_infrastructure}
+    - when: "work.get('blocked_by_repository') and (github_event.get('base_fix') or github_event.get('upstream'))"
+      next: tell_repository
+    - {when: "work.get('blocked_by_repository')", next: fix_base}
+    - {next: ask}
+- id: tell_infrastructure
+  type: github
+  operation: comment
+  text: >-
+    The checks fail before a step of the project runs. That is a problem of the runner or of GitHub, not of
+    this pull request, and it did not go away: {retry.result.reason}
+  next: needs_human
+```
+
+**Change the routes** of steps that are there. In `triage` this one takes the place of the two
+about `red`. In `repair` it takes the place of the two about `blocked_by_repository` and of the last
+one, `next: ask`. In `checked` and `workflow_guard` it comes before the last one:
+
+```yaml
+triage:
+  - {when: "ready['result']['checks']['state'] == 'red'", next: retry_checks}
+repair:
+  - {next: retry_again}
+checked:
+  - {when: "check['result']['status'] == 'unusable' and check['result']['rounds_left'] > 0", next: repair}
+workflow_guard:
+  - when: >-
+      check['result']['rounds_left'] > 0 and
+      any('coder' in ((j.get('output') or {}).get('handback_to') or []) for j in guard['jobs'].values())
+    next: repair
+```
+
+`check_workflow` needs `max_loops: 3`: that is how often edits are checked in one run, so the coder can
+correct them twice.
+
+**Change three texts:**
+
+- The `request_template` of `repair` gets the lines
+  `Edits of workflow files proposed before: {work.proposed_change}` and
+  `What was wrong with them: {check.result.reason} {guard.jobs.guard.output.feedback}`. `guard` in the
+  middle is the id of the job in the `plan` of `workflow_guard`.
+- The coder is told: *If the request says what was wrong with edits proposed before, propose them
+  again, all of them, with that corrected. If a check failed before a step of the project ran, say so
+  in outside_change.*
+- The guard is told: *When you fail it only because the edits are incomplete or wrong and you can
+  say exactly which edits would pass, write them in feedback and return handback_to: ["coder"]. When
+  it is not safe, when you are in doubt or when a person has to decide, return handback_to: [] and
+  say why.* `coder` is the id of the job in the `plan` of `repair`.
 
 #### The approval in a workflow of your own {#approval-own-workflow}
 
@@ -1186,6 +1281,18 @@ default 3600; `poll_seconds`, default 30) and answers
 | `rerun` | They failed by chance and run again, or are not red any more: wait for them with `check_mergeable`. |
 | `unknown` | It could not be found out; `reason` says why. |
 
+**`operation: retry_checks`** runs the red checks of a pull request again if all of them failed
+before a step of the project ran ([when, and how often](#infrastructure)). It waits for them
+(`wait_seconds`, default 7200; `poll_seconds`, default 60) and gives the same answer with another
+`status`:
+
+| `status` | Meaning |
+|---|---|
+| `own` | A step of the project failed, or it cannot be told, or no check is red: go on as without this step. |
+| `rerun` | They are not red any more, or the time is over before all attempts are: look again with `check_mergeable`. |
+| `outdated` | As for `check_base`: bring the branch up to date. |
+| `infrastructure` | They still fail there, or carrier may not run them again. `reason` names each check and the step it failed in, for the person who gets the label `carrier-needs-human`. |
+
 **`operation: fix_base`** opens the pull request that repairs the base branch, or
 finds the open one, and remembers that this one waits for it. `diagnosis`
 (optional) is what an agent found out; it is passed on as data. The answer is
@@ -1236,12 +1343,14 @@ templates in them are refused when it is saved.
 |---|---|
 | `allowed` | Of `check_change`: no rule objects and the App can commit. |
 | `committed` | Of `commit_change`; `head_sha` is the commit. |
-| `refused` | `reason` lists every rule that is broken, with file and line. |
+| `refused` | `reason` lists every rule that is broken, with file and line, or says why the pull request cannot take the change. |
+| `unusable` | The edits do not fit the files, for example because the text to find is not there. Whoever proposed them can correct that; `reason` says what is wrong. |
 | `outdated` | The head moved, or the base branch changed workflow files: `sync_branch`, then check again. |
 | `unavailable` | The App is missing, not installed on the repository or lacks a permission. `reason` says which. |
 
 `check_change` also returns `head_sha`, `base_sha`, `files`, `diff` (complete,
-against the base branch) and `digest`. `commit_change` makes the files and
+against the base branch), `digest`, and `rounds_left`: how often this step may still run
+before its `max_loops`, if it has one, for a route that lets the proposer try again. `commit_change` makes the files and
 applies the rules again and commits only if head and digest are what was checked.
 It never uses force, never writes to a protected branch or a fork, and repeated
 after a restart it recognises its commit. In between is the place for a reviewer:

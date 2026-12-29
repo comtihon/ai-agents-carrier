@@ -10,6 +10,7 @@ use crate::github::fixture::{check, installation, pull, running, with, Hub, REPO
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, object};
 
+mod early;
 mod known;
 mod waiting;
 
