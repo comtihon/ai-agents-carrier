@@ -1,7 +1,7 @@
 //! Finding scripts of the library: by words, and by asking a model. Both get
 //! the scripts the caller may see and never name another.
 
-use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole, Llm};
+use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole, Llm, Usage};
 use carrier_core::{json, Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,7 @@ pub enum TurnRole {
 pub struct Found {
     pub answer: String,
     pub scripts: Vec<(ScriptDefinition, String)>,
+    pub usage: Usage,
 }
 
 #[derive(Deserialize)]
@@ -169,7 +170,8 @@ pub async fn ask(
         ChatMessage::new(role, cut(&turn.content, TURN_CHARS))
     }));
     let request = ChatRequest { model, messages, max_tokens: Some(ANSWER_TOKENS), ..ChatRequest::default() };
-    let text = llm.chat(request).await?.message.content;
+    let response = llm.chat(request).await?;
+    let text = response.message.content;
     // Prose instead of JSON is still an answer.
     let answer = parse(&text).unwrap_or(Answer { answer: text, scripts: Vec::new() });
     let mut found: Vec<(ScriptDefinition, String)> = Vec::new();
@@ -180,7 +182,7 @@ pub async fn ask(
             found.push((script.clone(), pick.why));
         }
     }
-    Ok(Found { answer: answer.answer, scripts: found })
+    Ok(Found { answer: answer.answer, scripts: found, usage: response.usage })
 }
 
 #[cfg(test)]

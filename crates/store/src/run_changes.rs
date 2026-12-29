@@ -69,6 +69,7 @@ impl Changes {
             user_request,
             status,
             parent_run_id,
+            started_by,
             kind,
             agent_url,
             workflow_definition,
@@ -99,6 +100,7 @@ impl Changes {
         changes.field("graph_id", &before.graph_id, graph_id)?;
         changes.field("status", &before.status, status)?;
         changes.field("parent_run_id", &before.parent_run_id, parent_run_id)?;
+        changes.field("started_by", &before.started_by, started_by)?;
         changes.field("kind", &before.kind, kind)?;
         changes.field("agent_url", &before.agent_url, agent_url)?;
         changes.field("workflow_definition", &before.workflow_definition, workflow_definition)?;

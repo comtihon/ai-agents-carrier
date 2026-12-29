@@ -18,6 +18,8 @@ pub struct StartRun {
     pub parent_run_id: Option<String>,
     pub trigger_message_id: Option<String>,
     pub pr_head_dedup_key: Option<String>,
+    /// The id of the person who started it by hand.
+    pub started_by: Option<String>,
     /// Who does the work of the workflow's agent steps, for this run only.
     pub agent: Option<AgentChoice>,
 }

@@ -1,0 +1,20 @@
+default_key: usage-statistics
+pack_version: "1"
+name: "Usage statistics retention"
+description: >-
+  Deletes usage counters per hour after five weeks and counters per day after
+  about a year. The first run also counts the runs of the last 30 days.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 6h
+    request_template: "Usage statistics retention"
+    next: run
+  - id: run
+    type: maintenance
+    job: usage.sweep
+    output_key: result
+    next: END

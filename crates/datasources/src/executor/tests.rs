@@ -5,6 +5,7 @@ use std::time::Duration;
 use wiremock::ResponseTemplate;
 
 use carrier_core::model::DataShape;
+use carrier_core::ports::{UsageLog, UsageRecord};
 use carrier_core::{json, Error, Value};
 
 use super::Output;
@@ -491,4 +492,48 @@ async fn a_preview_resolves_the_targets_without_the_call() {
     let many = bench.executor.preview(&source, "drop", object(json!({"id": "9", "ids": [1, 2, 3]}))).await.unwrap();
     assert_eq!((many.affected_rows, many.rows_label.as_str()), (3, "3 from `ids`"));
     assert!(seen(&server).await.iter().all(|r| r.method == "GET"));
+}
+
+#[derive(Default)]
+struct Recorded(std::sync::Mutex<Vec<UsageRecord>>);
+
+#[async_trait::async_trait]
+impl UsageLog for Recorded {
+    async fn record(&self, usage: UsageRecord) {
+        self.0.lock().unwrap().push(usage);
+    }
+}
+
+#[tokio::test]
+async fn the_traffic_of_an_operation_is_reported_once_however_it_ends() {
+    let server = api(|r| match r.path.as_str() {
+        "/list" => ok(json!([{"id": 1}, {"id": 2}])),
+        "/broken" => ResponseTemplate::new(500),
+        _ => ok(json!({"ok": true})),
+    })
+    .await;
+    let source = source(
+        &server.uri(),
+        json!({"cache": {"ttl_seconds": 60}, "operations": [
+            {"name": "list", "path": "/list"},
+            {"name": "save", "path": "/save/{list.id}", "method": "POST",
+                "params": [{"name": "n", "required": false, "default": "12345"}]},
+            {"name": "broken", "path": "/broken"},
+        ]}),
+    );
+    let log = Arc::new(Recorded::default());
+    let executor = bench().executor.counted_by(log.clone()).for_workflow("wf");
+    for operation in ["save", "list", "broken"] {
+        let _ = executor.execute(&source, operation, object(json!({})), None).await;
+    }
+    let records = std::mem::take(&mut *log.0.lock().unwrap());
+    let (list, one, sent) = (r#"[{"id":1},{"id":2}]"#.len(), r#"{"ok":true}"#.len(), r#"{"n":"12345"}"#.len());
+    let seen: Vec<_> = records
+        .iter()
+        .map(|r| (r.key.outcome.as_deref().unwrap(), r.count.bytes_in as usize, r.count.bytes_out as usize))
+        .collect();
+    // The second one came from the cache.
+    assert_eq!(seen, [("succeeded", list + 2 * one, 2 * sent), ("failed", 0, 0)]);
+    let key = &records[0].key;
+    assert_eq!((key.source_id.as_deref(), key.workflow_id.as_deref()), (Some("crm"), Some("wf")));
 }

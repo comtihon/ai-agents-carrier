@@ -21,7 +21,7 @@ use crate::access::Guarded;
 use crate::support::{Api, Reply};
 
 /// Answers in order, and keeps what it was asked.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Script {
     answers: Arc<Mutex<VecDeque<ChatMessage>>>,
     asked: Arc<Mutex<Vec<ChatRequest>>>,
@@ -32,6 +32,19 @@ pub struct Script {
     cancelled: Arc<AtomicBool>,
     /// Of every answer.
     pub usage: Arc<Mutex<Usage>>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        let usage = Usage { input_tokens: 7, cache_read_tokens: 3, output_tokens: 2, ..Usage::default() };
+        Self {
+            answers: Arc::default(),
+            asked: Arc::default(),
+            pieces: Arc::default(),
+            cancelled: Arc::default(),
+            usage: Arc::new(Mutex::new(usage)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,7 +180,8 @@ pub fn events(reply: Reply) -> Vec<Value> {
     assert_eq!(reply.status.as_u16(), 200);
     let body = String::from_utf8(reply.bytes).unwrap();
     let event = |part: &str| serde_json::from_str(part.strip_prefix("data: ").unwrap()).unwrap();
-    body.split_terminator("\n\n").map(event).collect()
+    // A comment only keeps the connection open.
+    body.split_terminator("\n\n").filter(|part| !part.starts_with(':')).map(event).collect()
 }
 
 async fn say(api: &Api, thread: Value, message: &str) -> Vec<Value> {

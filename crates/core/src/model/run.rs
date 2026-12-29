@@ -110,6 +110,9 @@ pub struct Run {
     pub status: RunStatus,
     #[serde(default)]
     pub parent_run_id: Option<String>,
+    /// The id of the person who started it by hand, for statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
     #[serde(default)]
     pub kind: RunKind,
     #[serde(default)]
@@ -178,6 +181,7 @@ impl Run {
             user_request: user_request.into(),
             status: RunStatus::Running,
             parent_run_id: None,
+            started_by: None,
             kind: RunKind::Workflow,
             agent_url: None,
             workflow_definition: None,

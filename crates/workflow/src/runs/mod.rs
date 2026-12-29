@@ -149,12 +149,13 @@ impl RunService {
     // ── starting ────────────────────────────────────────────────────────
 
     /// Start a run for a user, who must see the workflow.
-    pub async fn start_as(&self, caller: &Caller, request: StartRun) -> Result<Run> {
+    pub async fn start_as(&self, caller: &Caller, mut request: StartRun) -> Result<Run> {
         caller.require(Permission::Write)?;
         let workflow = self.workflow(&request.workflow_id).await?;
         if !self.deps().access.can_see(caller, &workflow) {
             return Err(unknown_workflow(&request.workflow_id));
         }
+        request.started_by = caller.subject().map(|subject| subject.id.clone()).filter(|id| !id.is_empty());
         self.start_run(workflow, request).await
     }
 
@@ -184,6 +185,7 @@ impl RunService {
         run.step_statuses = document::pending(&workflow.steps);
         run.workflow_definition = Some(json!(workflow));
         run.parent_run_id = request.parent_run_id;
+        run.started_by = request.started_by;
         run.trigger_message_id = request.trigger_message_id;
         run.pr_head_dedup_key = request.pr_head_dedup_key;
         self.deps().runs.create(&run).await?;

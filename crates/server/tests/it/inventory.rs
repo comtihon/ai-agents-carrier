@@ -69,6 +69,15 @@ const NEW: &[(&str, Permission)] = &[
     ("POST /api/v1/apps/connections/lookup", Permission::Write),
     ("POST /api/v1/apps/connections/{}/approve", Permission::Write),
     ("POST /api/v1/apps/connections/{}/deny", Permission::Write),
+    ("GET /api/v1/statistics/agents", Permission::Read),
+    ("GET /api/v1/statistics/runs", Permission::Read),
+    ("GET /api/v1/statistics/datasources", Permission::Read),
+    ("GET /api/v1/statistics/events", Permission::Read),
+    ("GET /api/v1/statistics/runtimes", Permission::Read),
+    ("GET /api/v1/statistics/runtimes/{}/usage", Permission::Read),
+    ("GET /api/v1/statistics/teams/{}", Permission::Read),
+    ("GET /api/v1/statistics/scripts", Permission::Read),
+    ("GET /api/v1/statistics/scripts/{}", Permission::Read),
 ];
 
 /// The same, for routes that authenticate their requests themselves.
@@ -166,7 +175,7 @@ async fn open_routes_are_the_public_paths() {
 async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
-    assert_eq!(jobs.len(), 13);
+    assert_eq!(jobs.len(), 14);
 }
 
 /// The compiler's tests use stand-ins for the types of other crates; these

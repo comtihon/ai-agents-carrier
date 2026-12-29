@@ -44,6 +44,9 @@ pub struct CreateSource {
     pub retries: Option<RetryPolicy>,
     #[serde(default)]
     pub max_result_bytes: Option<i64>,
+    /// The system it belongs to, instead of the one found out.
+    #[serde(default)]
+    pub cluster: Option<String>,
     #[serde(default)]
     pub visibility: Option<Visibility>,
     #[serde(default)]
@@ -70,6 +73,8 @@ pub struct UpdateSource {
     pub timeout_seconds: Option<f64>,
     pub retries: Option<RetryPolicy>,
     pub max_result_bytes: Option<i64>,
+    /// Empty: find it out again.
+    pub cluster: Option<String>,
     pub visibility: Option<Visibility>,
     pub team_id: Option<String>,
 }
@@ -78,6 +83,17 @@ fn set<T>(field: &mut T, given: Option<T>) {
     if let Some(value) = given {
         *field = value;
     }
+}
+
+const CLUSTER_MAX_CHARS: usize = 80;
+
+/// The name of a cluster as it is stored; an empty one is none.
+fn cluster(named: Option<String>) -> Result<Option<String>> {
+    let named = named.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+    if named.as_ref().is_some_and(|name| name.chars().count() > CLUSTER_MAX_CHARS) {
+        return Err(Error::Invalid(format!("`cluster` may have at most {CLUSTER_MAX_CHARS} characters")));
+    }
+    Ok(named)
 }
 
 impl DataSourceService {
@@ -115,6 +131,7 @@ impl DataSourceService {
         set(&mut source.timeout_seconds, body.timeout_seconds);
         set(&mut source.retries, body.retries);
         set(&mut source.max_result_bytes, body.max_result_bytes);
+        source.cluster_override = cluster(body.cluster)?;
         self.check(&source).await?;
         credentials.protect(&mut source.auth, &source.base_url).await?;
         let scope = ScopeRequest { visibility: body.visibility, team_id: body.team_id };
@@ -161,6 +178,9 @@ impl DataSourceService {
         set(&mut next.timeout_seconds, body.timeout_seconds);
         set(&mut next.retries, body.retries);
         set(&mut next.max_result_bytes, body.max_result_bytes);
+        if body.cluster.is_some() {
+            next.cluster_override = cluster(body.cluster)?;
+        }
         next.description = body.description.or(next.description);
         next.pubsub = body.pubsub.or(next.pubsub);
         next.bigquery = body.bigquery.or(next.bigquery);

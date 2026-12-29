@@ -23,6 +23,7 @@ mod template;
 #[cfg(test)]
 mod testing;
 mod text;
+mod traffic;
 
 pub use blob_streams::{BlobStreams, StreamSweep};
 pub use compute::{ComputePolicy, Question};
@@ -32,7 +33,7 @@ pub use credentials::{
 };
 pub use discovery::{AuthStatus, Probe, UrlStatus, MAX_SPEC_BYTES};
 pub use executor::{Executor, Output};
-pub use risk::{is_destructive, operation_writes, ChangeKind, DestructivePlan};
+pub use risk::{is_destructive, operation_writes, risk_of, ChangeKind, DestructivePlan};
 pub use sheets::{
     google_sheets_operations, google_sheets_template, header_fingerprint, library, Action, Cell, FileStatus,
     GoogleFiles, LibraryScript, NamedRange, PlanStatus, ResolvedFile, SheetProbe, SheetTab,

@@ -74,6 +74,21 @@ pub fn operation_writes(source: &DataSourceDefinition, op: &OperationDefinition)
     judge(source, op, |verb| !matches!(verb, "GET" | "HEAD" | "OPTIONS"))
 }
 
+/// The worst any operation of the source can do: `read`, `write` or `delete`;
+/// `unknown` without operations. An operation stated to be destructive counts
+/// as `delete`.
+pub fn risk_of(source: &DataSourceDefinition) -> &'static str {
+    let level = |op: &OperationDefinition| match (source.kind, op.destructive) {
+        (_, Some(true)) => 3,
+        (_, Some(false)) => 1,
+        (SourceKind::Http | SourceKind::Pubsub, None) if is_destructive(source, op) => 3,
+        _ if operation_writes(source, op) => 2,
+        _ => 1,
+    };
+    let worst = source.operations.iter().map(level).max().unwrap_or_default();
+    ["unknown", "read", "write", "delete"][worst]
+}
+
 /// Decides the words an approver reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

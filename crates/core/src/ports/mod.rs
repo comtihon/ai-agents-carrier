@@ -11,6 +11,7 @@ mod execution;
 mod identity;
 mod lifecycle;
 mod llm;
+mod metering;
 mod notify;
 mod publish;
 mod scripts;
@@ -30,6 +31,7 @@ pub use llm::{
     ChatEvent, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStream, Llm, LlmProvider, ToolCall, ToolSpec,
     Usage,
 };
+pub use metering::{team_of_run, NoUsageLog, UsageCount, UsageKey, UsageKind, UsageLog, UsageRecord};
 pub use notify::{ChatAddon, Notifier, Suspension};
 pub use publish::{full_topic, glob_match, PublishRequest, PublishSpec, Publisher, TopicPolicy};
 pub use scripts::{InlineScript, ScriptCapture};

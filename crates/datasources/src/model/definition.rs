@@ -104,6 +104,9 @@ pub struct DataSourceDefinition {
     /// Encoded bytes after which a result is cut and marked truncated; 0 = no limit.
     #[serde(default = "max_result_bytes")]
     pub max_result_bytes: i64,
+    /// The system it belongs to, where people say so; see [`Self::cluster`].
+    #[serde(default, rename = "cluster", skip_serializing_if = "Option::is_none")]
+    pub cluster_override: Option<String>,
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -165,9 +168,25 @@ impl DataSourceDefinition {
             timeout_seconds: timeout(),
             retries: RetryPolicy::default(),
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+            cluster_override: None,
             created_at: None,
             updated_at: None,
             ownership: Ownership::default(),
+        }
+    }
+
+    /// The system behind the source, to show sources of one system together.
+    pub fn cluster(&self) -> String {
+        if let Some(named) = &self.cluster_override {
+            return named.clone();
+        }
+        let url = url::Url::parse(&self.base_url).ok();
+        let host = url.as_ref().and_then(url::Url::host_str).unwrap_or_default();
+        match (self.kind, host) {
+            (SourceKind::Bigquery, _) => "BigQuery".into(),
+            (_, "sheets.googleapis.com") => "Google Sheets".into(),
+            (_, "") => "Other".into(),
+            (_, host) => ["api.", "www."].iter().find_map(|p| host.strip_prefix(p)).unwrap_or(host).to_owned(),
         }
     }
 
