@@ -27,7 +27,7 @@ use super::apps::Needs;
 use super::forks::ForksNode;
 use super::merge::{self, Merge};
 use super::policy::MergeMethod;
-use super::pull_guard::{pull_state, PullState};
+use super::pull_guard::{state_of, PullState};
 use super::router::Router;
 use super::settings::GitHub;
 use super::{readiness, reviews, sync};
@@ -323,9 +323,15 @@ impl GitHubNode {
             Operation::Approve => return self.approve(state, &client, &repo, number).await,
             Operation::SyncForks => return Err(Error::internal("sync_forks is about no pull request")),
             // Fails open: a GitHub blip must not stop work.
-            Operation::CheckPrOpen => match pull_state(&client, &repo, number).await {
-                Ok(PullState::Over(reason)) => return Ok(Done::Cancel(reason)),
-                Ok(PullState::Open(state)) => json!({"state": state, "merged": false}),
+            Operation::CheckPrOpen => match client.pull(&repo, number).await {
+                Ok(pr) => match state_of(&pr, &repo, number) {
+                    PullState::Over(reason) => return Ok(Done::Cancel(reason)),
+                    PullState::Open(state) => {
+                        let policy = self.github.policy().await?;
+                        let research = readiness::research_repositories(&pr, &repo, &policy.research_repositories);
+                        json!({"state": state, "merged": false, "research_repositories": research})
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(run = ctx.run_id, step = ctx.node, %error, "could not check the pull request");
                     json!({"state": "unknown", "merged": false, "checked": false})

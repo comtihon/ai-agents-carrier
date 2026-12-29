@@ -9,7 +9,7 @@ use carrier_agents::usage::{AgentUse, RuntimeSelection};
 use carrier_core::model::AgentAddon;
 use carrier_core::selection::role_names;
 use carrier_core::step::Step;
-use carrier_core::{Error, Object, Result, Value};
+use carrier_core::{json, Error, Object, Result, Value};
 use carrier_expr::{Condition, Missing};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -110,6 +110,9 @@ pub struct PoolAgent {
     pub addons: Vec<AgentAddon>,
     /// Narrows the agent's MCP servers on top of the step's `mcp_access`.
     pub mcp_access: Object,
+    /// Repositories (`owner/name`) this place works with instead of the step's.
+    /// `None` = the step's. An entry may be one template that names a list.
+    pub github_repositories: Option<Vec<String>>,
 }
 
 impl PoolAgent {
@@ -370,6 +373,19 @@ fn count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     number(d).map(Some)
 }
 
+/// `name`, which `template` became, if it is `owner/name`.
+fn repository(template: &str, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let part = |part: &str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if name.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo)) {
+        Ok(name.to_owned())
+    } else {
+        Err(format!("github_repositories: '{template}' names no repository (owner/name)"))
+    }
+}
+
 /// Read `fields` as `T`; the message starts with the field it is about.
 pub(crate) fn read<T: DeserializeOwned>(fields: Object) -> Result<T, String> {
     serde_path_to_error::deserialize(Value::Object(fields)).map_err(|e| match e.path().to_string() {
@@ -477,6 +493,9 @@ impl DynamicConfig {
             if let Err(error) = access(&agent.mcp_access) {
                 found.push(format!("agent_pool[{at}]: {error}"));
             }
+            if agent.github_repositories.as_ref().is_some_and(Vec::is_empty) {
+                found.push(format!("agent_pool[{at}]: github_repositories is empty, which would mean all of them"));
+            }
         }
         found.extend(access(&self.mcp_access).err().map(|e| e.to_string()));
         let fallback = check_fallback_app(self.github_fallback_app.as_deref(), &self.github_repositories);
@@ -496,18 +515,30 @@ impl DynamicConfig {
         found
     }
 
-    /// Fill in the templates of `github_repositories`. One that names no
-    /// repository is an error: an empty list means all of them.
+    /// Fill in the templates of `github_repositories`, also of the places in
+    /// the pool that are open. One that names no repository is an error: an
+    /// empty list means all of them.
     pub(crate) fn render_repositories(&mut self, state: &Object) -> Result<(), String> {
-        for repository in self.github_repositories.iter_mut().filter(|name| name.contains('{')) {
-            let name = carrier_expr::render(repository, state).trim().to_owned();
-            let part = |part: &str| {
-                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            };
-            if !name.split_once('/').is_some_and(|(owner, repo)| part(owner) && part(repo)) {
-                return Err(format!("github_repositories: '{repository}' names no repository (owner/name)"));
+        for name in self.github_repositories.iter_mut().filter(|name| name.contains('{')) {
+            *name = repository(name, &carrier_expr::render(name, state))?;
+        }
+        for entry in self.agent_pool.iter_mut().filter(|entry| !entry.is_closed(state)) {
+            let Some(listed) = &mut entry.github_repositories else { continue };
+            let mut names = Vec::new();
+            for template in listed.iter() {
+                match carrier_expr::render_value(&json!(template), state) {
+                    Value::Array(all) => {
+                        for name in &all {
+                            names.push(repository(template, name.as_str().unwrap_or_default())?);
+                        }
+                    }
+                    name => names.push(repository(template, name.as_str().unwrap_or_default())?),
+                }
             }
-            *repository = name;
+            if names.is_empty() {
+                return Err(format!("agent_pool: github_repositories of '{}' name no repository", entry.agent_id));
+            }
+            *listed = names;
         }
         Ok(())
     }

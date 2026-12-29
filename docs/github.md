@@ -285,6 +285,10 @@ dependabot_groups: {minor-and-patch: minor}
 # Public repositories whose reviews may use tickets and internal documents.
 # Default: none. Everybody can read what a review says there.
 research_in_public_repos: []
+# Where agents may look up how things run, such as the repository with your
+# infrastructure (owner/name, no patterns). Default: none. See "repository-researcher"
+# in the setup guide.
+research_repositories: []
 ```
 
 The rules of carrier's own workflows (`carrier: …`) are added at the end by
@@ -911,6 +915,10 @@ operations so carrier does not do work on a PR that is already gone:
   type: github
   operation: check_pr_open   # repo / number default to the event's PR
 ```
+
+Its result lists in `research_repositories` which repositories of the policy's
+`research_repositories` agents that work on this pull request may read: those of the same
+owner, when it comes from a branch of a private repository, else none.
 
 If the PR is closed or merged the run ends with `status: cancelled`.
 On-finish `comment` steps are skipped automatically (the `_pr_closed_cancel`

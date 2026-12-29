@@ -205,3 +205,13 @@ fn only_named_repositories_are_an_exception_for_internal_sources() {
     // "Everywhere" is no answer to give by accident.
     assert!(parse(json!(["*"])).is_err());
 }
+
+#[test]
+fn repositories_to_look_things_up_in_are_named_one_by_one() {
+    let parse = |repos: Value| GitHubPolicy::parse(json!({"research_repositories": repos}));
+    assert_eq!(parse(json!([" acme/terraform ", ""])).unwrap().research_repositories, ["acme/terraform"]);
+    assert!(json!(GitHubPolicy::default()).get("research_repositories").is_none());
+    for bad in ["acme/*", "terraform", "acme/", "acme/a/b", "{x}/y"] {
+        assert!(parse(json!([bad])).is_err(), "{bad}");
+    }
+}
