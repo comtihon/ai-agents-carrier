@@ -11,6 +11,7 @@ description = "Templates and route conditions of carrier workflows"
 carrier-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+unicode-properties.workspace = true
 
 [lints]
 workspace = true

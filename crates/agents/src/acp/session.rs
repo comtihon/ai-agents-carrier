@@ -279,10 +279,22 @@ impl<'a> Session<'a> {
             // Read by claude-agent-acp; others ignore it.
             meta["systemPrompt"] = json!({ "type": "preset", "preset": "claude_code", "append": system });
         }
-        if let Some(options) = self.job.input("claude_code_options").filter(|o| o.is_object()) {
+        let options = self.claude_code_options();
+        if !options.is_empty() {
             meta["claudeCode"] = json!({ "options": options });
         }
         meta
+    }
+
+    /// `agent_input.claude_code_options`, with `agent_input.model` as the model
+    /// unless they, or a session option, name one. Only claude-agent-acp reads them.
+    fn claude_code_options(&self) -> Object {
+        let mut options = self.job.input("claude_code_options").and_then(Value::as_object).cloned().unwrap_or_default();
+        let session_option = self.job.input("acp_config_options").and_then(|o| o.get("model"));
+        if let Some(model) = self.job.input("model").filter(|m| m.is_string() && session_option.is_none()) {
+            options.entry("model").or_insert_with(|| model.clone());
+        }
+        options
     }
 
     async fn session_params(&mut self) -> Result<Object> {

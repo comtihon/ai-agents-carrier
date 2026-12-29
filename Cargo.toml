@@ -20,17 +20,19 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tokio-util = "0.7"
 tracing = "0.1"
 url = "2"
+# Which characters Python prints as they are.
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["v4"] }
 graphql-parser = "0.4"
 jmespath = "0.5"
 rustpython-parser = "0.4"
 serde_norway = "0.9"
-granit-parser = { version = "2", default-features = false, features = ["comments"] }
+granit-parser = { version = "3", default-features = false, features = ["comments"] }
 mongodb = { version = "3", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 serde_path_to_error = "0.1"
 wiremock = "0.6"
 aho-corasick = "1"
-base64 = "0.22"
+base64 = "0.23"
 # The newest version that builds with our rust-version.
 boa_engine = "0.20"
 crc32c = "0.6"
@@ -59,8 +61,7 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "multipart", "query", "tokio"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.7", default-features = false, features = ["cors"] }
-# The newest version that builds with our rust-version.
-sentry = { version = "0.46", default-features = false, features = ["reqwest", "rustls"] }
+sentry = { version = "0.49", default-features = false, features = ["reqwest", "rustls"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 carrier-agents = { path = "crates/agents" }

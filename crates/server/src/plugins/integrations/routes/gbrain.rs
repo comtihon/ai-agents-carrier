@@ -9,7 +9,7 @@ use axum::Json as Body;
 use carrier_core::json;
 use carrier_core::model::Caller;
 use carrier_core::Error;
-use carrier_integrations::gbrain::{Brain, BrainSettingsRequest, WakeAccepted, WakeHeaders};
+use carrier_integrations::gbrain::{Brain, BrainSettingsRequest, ServerJobRequest, WakeAccepted, WakeHeaders};
 
 use super::{seed, super_admin, Delivery, Integrations, Parts};
 use crate::app::Services;
@@ -22,6 +22,8 @@ pub(super) fn routes() -> Routes {
         .put("/integrations/gbrain", save)
         .delete("/integrations/gbrain", delete)
         .get("/integrations/gbrain/brains", list)
+        .get("/integrations/gbrain/server-jobs", server_jobs)
+        .put("/integrations/gbrain/server-jobs/{job}", enable_server_job)
         .get("/integrations/gbrain/teams/{id}", get_team)
         .put("/integrations/gbrain/teams/{id}", save_team)
         .delete("/integrations/gbrain/teams/{id}", delete_team)
@@ -62,6 +64,23 @@ async fn list(User(caller): User, Extension(parts): Integrations) -> ApiResult {
         caller.subject().and_then(|s| s.team.as_ref()).map(|(id, _)| id.clone()).into_iter().collect();
     let brains = parts.brains.list((!everything).then_some(own.as_slice())).await?;
     answer(json!({ "brains": brains, "can_configure": everything }))
+}
+
+/// Which brains the server-wide jobs are enabled for.
+async fn server_jobs(User(caller): User, Extension(parts): Integrations) -> ApiResult {
+    super_admin(&caller)?;
+    answer(parts.server_jobs.describe().await?)
+}
+
+async fn enable_server_job(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(job): Param<String>,
+    Json(update): Json<ServerJobRequest>,
+) -> ApiResult {
+    let actor = super_admin(&caller)?;
+    parts.server_jobs.enable(&job, &update, actor.as_deref()).await?;
+    answer(parts.server_jobs.describe().await?)
 }
 
 /// The brain of a team that exists, for a super admin.

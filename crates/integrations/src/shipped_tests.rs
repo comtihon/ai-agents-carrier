@@ -11,15 +11,17 @@ use carrier_core::{json, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::EgressPolicy;
 use carrier_steps::triggers::CRON;
+use carrier_store::memory::MemoryLeaseStore;
 use carrier_workflow::{Compiler, Definitions, StepRegistry};
 
 use crate::gbrain::{
-    BrainCallStep, BrainDeps, BrainMaintenanceStep, BrainNextItemStep, Brains, BrainsConfig, GBRAIN_TRIGGER,
+    BrainCallStep, BrainDeps, BrainMaintenanceStep, BrainNextItemStep, Brains, BrainsConfig, ServerJobs,
+    ServerJobsDeps, GBRAIN_TRIGGER,
 };
 use crate::github::fixture::Hub;
 use crate::github::{GitHubStep, GitHubTrigger};
 use crate::sentry::{Sentry, SentryDeployment, SentryDeps, SentryStep, SENTRY_TRIGGER};
-use crate::testing::{clients, vault, MemoryRepo};
+use crate::testing::{clients, vault, MemoryKv, MemoryRepo, Runs};
 
 /// Step types of other crates in those workflows, and whether they may have
 /// several routes.
@@ -75,13 +77,20 @@ fn definitions(hub: &Hub) -> Definitions {
         egress: EgressPolicy::default(),
     };
     let brains = Arc::new(Brains::new(BrainsConfig::default(), deps).unwrap());
+    let jobs = Arc::new(ServerJobs::new(ServerJobsDeps {
+        brains,
+        values: Arc::new(MemoryKv::default()),
+        leases: Arc::new(MemoryLeaseStore::default()),
+        runs: Arc::new(Runs::default()),
+        workflows: Arc::new(MemoryRepo::default()),
+    }));
     let deps = SentryDeps { settings: None, vault: vault(&[]), clients: clients() };
     let sentry = Arc::new(Sentry::new(SentryDeployment::default(), deps));
     let mut types: Vec<Arc<dyn StepType>> = vec![
         Arc::new(CRON),
         Arc::new(GBRAIN_TRIGGER),
-        Arc::new(BrainMaintenanceStep::new(brains.clone())),
-        Arc::new(BrainCallStep::new(brains)),
+        Arc::new(BrainMaintenanceStep::new(jobs.clone())),
+        Arc::new(BrainCallStep::new(jobs)),
         Arc::new(BrainNextItemStep),
         Arc::new(SENTRY_TRIGGER),
         Arc::new(SentryStep::new(sentry, hub.effects.clone())),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_auth::directory::Directory;
 use carrier_core::{json, Object, Result, Value};
-use carrier_integrations::gbrain::{Brain, Brains, STEP_TYPES};
+use carrier_integrations::gbrain::{Brain, Brains, ServerJobs, STEP_TYPES};
 use carrier_integrations::sentry::Sentry;
 use carrier_workflow::packs::{IntegrationScopes, GLOBAL};
 
@@ -43,8 +43,14 @@ impl IntegrationScopes for SentryScopes {
 
 /// A global brain, and one for each team that has its own.
 pub(super) struct BrainScopes {
-    pub brains: Arc<Brains>,
+    pub jobs: Arc<ServerJobs>,
     pub directory: Arc<Directory>,
+}
+
+impl BrainScopes {
+    fn brains(&self) -> &Brains {
+        self.jobs.brains()
+    }
 }
 
 async fn usable(brain: &Brain) -> Option<String> {
@@ -70,26 +76,37 @@ impl IntegrationScopes for BrainScopes {
     }
 
     async fn active_scope(&self, team_id: Option<&str>) -> Result<Option<String>> {
-        Ok(usable(&*self.brains.resolve(team_id).await).await)
+        Ok(usable(&*self.brains().resolve(team_id).await).await)
     }
 
     async fn configured_scope(&self, team_id: Option<&str>) -> Result<Option<String>> {
         match team_id {
-            Some(team) => Ok(usable(&*self.brains.team(team).await).await),
-            None => Ok(usable(self.brains.global()).await),
+            Some(team) => Ok(usable(&*self.brains().team(team).await).await),
+            None => Ok(usable(self.brains().global()).await),
         }
     }
 
     async fn all_scopes(&self) -> Result<Vec<String>> {
-        let mut scopes: Vec<String> = usable(self.brains.global()).await.into_iter().collect();
+        let mut scopes: Vec<String> = usable(self.brains().global()).await.into_iter().collect();
         for team in self.directory.teams().await? {
             // A team without a brain resolves to the global one.
-            let brain = self.brains.resolve(Some(&team.id)).await;
+            let brain = self.brains().resolve(Some(&team.id)).await;
             if brain.id() == team.id {
                 scopes.extend(usable(&brain).await);
             }
         }
         Ok(scopes)
+    }
+
+    async fn server_of(&self, scope: &str) -> Result<Option<String>> {
+        Ok(match scope {
+            GLOBAL => self.brains().global().server().await,
+            team => self.brains().team(team).await.server().await,
+        })
+    }
+
+    async fn prepare(&self) -> Result<()> {
+        self.jobs.settle().await
     }
 
     fn team_hint(&self) -> String {
@@ -108,8 +125,9 @@ fn details(step_type: &str) -> Value {
     };
     let brain = with(
         field("brain", "string", false),
-        json!({ "description": "'team' (default: the workflow's team brain, else the global one), 'global', or the \
-                                workflow's team id" }),
+        json!({ "description": "'team' (default: the workflow's team brain, else the global one), 'global', the \
+                                workflow's team id, or 'server' for a server-wide phase: a brain on the same gbrain \
+                                server that its job is enabled for" }),
     );
     let output_key = with(
         field("output_key", "string", false),

@@ -12,7 +12,7 @@ use super::installations::Details;
 use super::router::{Decision, Outcome, Router, RouterConfig};
 use super::settings::{GitHub, GitHubDeployment, GitHubDeps, GitHubSettingsRequest};
 use super::sweep::WaitChecksJob;
-use super::{AgentAccess, ExtraApp, GitHubInstallation, ReconcileJob, ResolveTool};
+use super::{AgentAccess, Called, ExtraApp, GitHubInstallation, ReconcileJob, ResolveTool};
 use crate::shared::secrets::SecretInput;
 use crate::shared::settings::IntegrationDoc;
 use crate::testing::{clients, object, vault, Api, FixedToken, MemoryKv, MemoryRepo, Starter};
@@ -377,7 +377,14 @@ pub async fn resolve_as(
     let access =
         AgentAccess { github: &hub.github, repositories: &repositories, permissions: &permissions, fallback_app };
     let arguments = with(json!({"owner": "acme", "repo": "api", "pullNumber": 7}), more);
-    ResolveTool(access).call(object(arguments)).await
+    ResolveTool(access).call(object(arguments)).await.map(answered)
+}
+
+pub fn answered(called: Called) -> Value {
+    match called {
+        Called::Answer(answer) => answer,
+        Called::Waits(plan) => panic!("waits for files: {plan:?}"),
+    }
 }
 
 pub fn installation() -> Value {
