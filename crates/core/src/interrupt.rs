@@ -140,6 +140,10 @@ impl Waiting {
     }
 }
 
+/// State key with every decision of the run, in order. A step writes only the
+/// entries it adds; they are appended.
+pub const APPROVAL_HISTORY: &str = "approval_history";
+
 /// A person's verdict on an approval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

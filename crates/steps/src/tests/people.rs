@@ -56,7 +56,9 @@ async fn an_approval_waits_and_records_the_decision() {
         (&update["ok"], &update["reject_reason"], &update["plan"]),
         (&json!(false), &json!("no"), &json!("better"))
     );
-    let record = &update["approval_history"][1];
+    // Only its own: another branch may be approved at the same time.
+    assert_eq!(update["approval_history"].as_array().unwrap().len(), 1);
+    let record = &update["approval_history"][0];
     assert_eq!((&record["approver_name"], &record["corrections"]), (&json!("Ann"), &json!({"plan": "better"})));
 
     let ctx = NodeContext { resume: Some(Resume::QuotaAvailable.into_value()), ..context(json!({})) };
