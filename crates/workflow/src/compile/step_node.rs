@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_core::interrupt::Resume;
+use carrier_core::interrupt::{Resume, APPROVAL_HISTORY};
 use carrier_core::step::Step;
 use carrier_core::{Object, Value};
 use carrier_expr::truthy;
@@ -94,6 +94,19 @@ impl StepNode {
         })
     }
 
+    /// Earlier versions stored the approvals of a run like any output. Nothing
+    /// can be appended to a reference: the first new entry brings them back.
+    async fn with_stored_approvals(&self, stored: Option<&OutputRef>, update: &mut Object) -> Result<(), NodeError> {
+        let (Some(outputs), Some(stored)) = (&self.outputs, stored) else { return Ok(()) };
+        if let Some(Value::Array(added)) = update.get_mut(APPROVAL_HISTORY) {
+            if let Value::Array(mut all) = outputs.value(stored).await? {
+                all.append(added);
+                *added = all;
+            }
+        }
+        Ok(())
+    }
+
     async fn store(&self, ctx: &NodeContext, update: Object) -> Result<Object, NodeError> {
         let update = match masker().mask_known(Value::Object(update)) {
             Value::Object(masked) => masked,
@@ -152,14 +165,16 @@ impl StepNode {
         if let Some(Resume::AgentFailed { error }) = resume {
             return Err(NodeError::Fatal(error));
         }
+        let approvals = ctx.state.get(APPROVAL_HISTORY).and_then(OutputRef::of);
         if let Some(outputs) = &self.outputs {
             ctx.state = Arc::new(outputs.resolve(&self.step_id, &ctx.state, &self.reads).await?);
         }
         let outcome = self.tracer.scope(&ctx.run_id, self.inner.run(ctx.clone())).await?;
         let suspends = matches!(outcome, NodeOutcome::Suspend { .. });
-        let finish = |mut update: Object| {
+        let finish = async |mut update: Object| {
             note_decision(&ctx, resume.as_ref(), suspends, &mut update);
-            self.store(&ctx, update)
+            self.with_stored_approvals(approvals.as_ref(), &mut update).await?;
+            self.store(&ctx, update).await
         };
         Ok(match outcome {
             NodeOutcome::Done(update) => NodeOutcome::Done(finish(update).await?),

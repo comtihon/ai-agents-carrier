@@ -462,9 +462,14 @@ fn comparable(state: &Object, id: &str) -> Value {
             _ => {}
         }
     }
-    let shown = state.iter().filter(|(key, _)| !matches!(key.as_str(), "_on_finish" | "error"));
+    // Parallel branches are approved in any order, and a step that a person
+    // made run again is approved again: which steps were is what stays.
+    let approved = state.get("approval_history").and_then(Value::as_array).into_iter().flatten();
+    let approved: BTreeSet<String> = approved.map(|e| format!("{} {}", e["step_id"], e["approved"])).collect();
+    let shown = state.iter().filter(|(key, _)| !matches!(key.as_str(), "_on_finish" | "error" | "approval_history"));
     let mut shown = Value::Object(shown.map(|(key, value)| (key.clone(), value.clone())).collect());
     strip(&mut shown);
+    shown["approved"] = json!(approved);
     // Objects are equal whatever the order of their keys.
     serde_json::from_str(&shown.to_string().replace(id, "RUN")).unwrap()
 }

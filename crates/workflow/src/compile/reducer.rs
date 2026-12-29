@@ -1,9 +1,10 @@
+use carrier_core::interrupt::APPROVAL_HISTORY;
 use carrier_core::{json, Object, Value};
 use carrier_graph::{Reducer, State};
 
 /// How a step's update enters the state: token counts add up, conversation
 /// ids of parallel branches are merged, marker keys are not erased by a
-/// `null`, everything else is overwritten.
+/// `null`, approvals are appended, everything else is overwritten.
 pub struct StateReducer;
 
 enum Merge {
@@ -11,6 +12,7 @@ enum Merge {
     KeepLast,
     Fields,
     SumFields,
+    Append,
 }
 
 fn merge_of(key: &str) -> Merge {
@@ -22,6 +24,8 @@ fn merge_of(key: &str) -> Merge {
         Merge::Fields
     } else if matches!(key, "_approval_case_id" | "error") || KEPT.iter().any(|p| key.starts_with(p)) {
         Merge::KeepLast
+    } else if key == APPROVAL_HISTORY {
+        Merge::Append
     } else {
         Merge::Overwrite
     }
@@ -41,6 +45,11 @@ impl Reducer for StateReducer {
                 (Merge::SumFields, Some(Value::Object(old))) if new.is_object() => {
                     if let Value::Object(new) = new {
                         add_fields(old, new);
+                    }
+                }
+                (Merge::Append, Some(Value::Array(old))) if new.is_array() => {
+                    if let Value::Array(new) = new {
+                        old.extend(new);
                     }
                 }
                 _ => {

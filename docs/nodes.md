@@ -1162,7 +1162,8 @@ UI, in Slack, through the REST API or through the callback URLs.
 | `routes` | no | — | May have several routes. |
 
 **Writes:** `output_key` (true or false), `reject_reason`, and a record appended
-to `approval_history` (who, when, source, reason). Corrections sent with the
+to `approval_history` (who, when, source, reason). The history keeps
+every decision of the run, also those of branches approved at the same time. Corrections sent with the
 approval (`POST .../approve` with `{"corrections": {...}}`) are merged into
 state, so a reviewer can edit a value before the run goes on.
 

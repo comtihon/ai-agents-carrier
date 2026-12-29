@@ -2,6 +2,7 @@
 //!
 //! Both formats are shared with existing runs and with clients that show them.
 
+use carrier_core::interrupt::APPROVAL_HISTORY;
 use carrier_core::model::DataRef;
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -94,10 +95,10 @@ pub(super) fn kind_of(value: &Value) -> &'static str {
 
 /// Whether a key of a step's update is an output to store. Bookkeeping keys,
 /// the run's own `error` and `request`, and values that already are references
-/// stay as they are.
+/// stay as they are, and so do approvals, which are appended to in state.
 pub(super) fn offloadable(key: &str, value: &Value) -> bool {
     !key.starts_with('_')
-        && !matches!(key, "error" | "request")
+        && !matches!(key, "error" | "request" | APPROVAL_HISTORY)
         && OutputRef::of(value).is_none()
         && DataRef::of(value).is_none()
 }
