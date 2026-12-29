@@ -312,12 +312,16 @@ impl Pass<'_> {
         event.installation_id.clone_from(&wait.installation);
         event.set_pull_request(&pr);
         event.branch.clone_from(&event.head_branch);
-        let head = head_key(repo.as_str(), wait.number, &event.sha);
-        let is_new = !event.sha.eq_ignore_ascii_case(&wait.head);
-        let had_run = match &earlier {
-            Some(earlier) => is_new && self.router.free_key(&earlier.graph_id, &head).await?.is_none(),
-            None => false,
-        };
+        let mut head = head_key(repo.as_str(), wait.number, &event.sha);
+        let mut had_run = false;
+        if let Some(earlier) = &earlier {
+            let current = self.router.current(&earlier.graph_id, &head).await?;
+            // Another commit, or a person let the workflow begin again since.
+            let is_of_current = earlier.pr_head_dedup_key.as_ref().is_some_and(|key| key.starts_with(&current));
+            let is_new = !event.sha.eq_ignore_ascii_case(&wait.head) || (current != head && !is_of_current);
+            had_run = is_new && self.router.free_key(&earlier.graph_id, &current).await?.is_none();
+            head = current;
+        }
         if event.pr_state != "open" || had_run {
             return self.notes.forget(key).await.map(|()| false);
         }

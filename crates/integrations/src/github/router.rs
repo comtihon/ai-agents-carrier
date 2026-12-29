@@ -114,17 +114,6 @@ pub(super) fn is_conflict_key(key: &str) -> bool {
     key.contains(CONFLICT)
 }
 
-/// Names what `event` gives a `dedupe: pr_head` rule to do; `None`: it is not
-/// about the head of a pull request. A new base branch is new work on the same
-/// head.
-pub(super) fn work_key(event: &GitHubEvent) -> Option<String> {
-    let head = head_key(&event.repo, event.pr_number.filter(|_| !event.sha.is_empty())?, &event.sha);
-    Some(match &event.retargeted {
-        Some(base) => format!("{head}:onto-{base}"),
-        None => head,
-    })
-}
-
 /// How far the work an event is about is, for a `dedupe: pr_head` rule.
 pub(super) enum Standing {
     Open,
@@ -242,6 +231,7 @@ impl Router {
                 merge::enrich(&client, &repo, &mut event, &policy).await;
             }
             outcomes.push(self.apply(&client, &repo, &policy, &event).await?);
+            outcomes.extend(self.resume(&client, &repo, &policy, &event).await?);
         }
         Ok(outcomes)
     }
@@ -277,26 +267,41 @@ impl Router {
                     return Ok(refused("duplicate"));
                 }
             }
-            if !rule.wait_for_all_checks {
-                return self.start(rule, event).await;
-            }
-            if event.sha.is_empty() {
-                return Ok(refused("no sha for wait_for_all_checks"));
-            }
-            match gate::check(client, rule, &self.own_slug().await, repo, &event.sha).await {
-                Gate::Open(runs) => {
-                    let event = GitHubEvent { all_check_runs: Some(runs), ..event.clone() };
-                    return self.start(rule, &event).await;
-                }
-                closed => {
-                    last = refused(closed.reason().unwrap_or_default());
-                    if closed != Gate::OtherConclusion {
-                        break;
-                    }
-                }
+            let (outcome, is_decided) =
+                self.start_if_ready(client, repo, rule, event, rule.wait_for_all_checks).await?;
+            last = outcome;
+            if is_decided {
+                break;
             }
         }
         Ok(last)
+    }
+
+    /// Start the rule's workflow, with `asks_checks` only when all checks are
+    /// done and one has a conclusion the rule is about. `false`: none has, and
+    /// the next rule decides.
+    pub(super) async fn start_if_ready(
+        &self,
+        client: &Installation,
+        repo: &Repo,
+        rule: &Rule,
+        event: &GitHubEvent,
+        asks_checks: bool,
+    ) -> Result<(Outcome, bool)> {
+        if !asks_checks {
+            return Ok((self.start(rule, event).await?, true));
+        }
+        let refused = |why: &str| Outcome::Workflow { rule: rule.name.clone(), run: Err(why.to_owned()) };
+        if event.sha.is_empty() {
+            return Ok((refused("no sha for wait_for_all_checks"), true));
+        }
+        match gate::check(client, rule, &self.own_slug().await, repo, &event.sha).await {
+            Gate::Open(runs) => {
+                let event = GitHubEvent { all_check_runs: Some(runs), ..event.clone() };
+                Ok((self.start(rule, &event).await?, true))
+            }
+            closed => Ok((refused(closed.reason().unwrap_or_default()), closed != Gate::OtherConclusion)),
+        }
     }
 
     pub(super) async fn own_slug(&self) -> String {
@@ -311,15 +316,26 @@ impl Router {
     }
 
     pub(super) async fn standing(&self, rule: &Rule, event: &GitHubEvent) -> Result<Standing> {
-        let (Dedupe::PrHead, Some(number), Some(key)) = (rule.dedupe, event.pr_number, work_key(event)) else {
-            return Ok(Standing::Open);
-        };
+        let Some(key) = self.work_key(rule, event).await? else { return Ok(Standing::Open) };
         if self.free_key(&rule.workflow_id, &key).await?.is_none() {
             return Ok(Standing::Decided);
         }
-        let prefix = head_key(&event.repo, number, "");
+        let prefix = head_key(&event.repo, event.pr_number.unwrap_or_default(), "");
         let active = self.runs.find_active_by_dedup_prefix(&rule.workflow_id, &prefix).await?;
         Ok(active.map_or(Standing::Open, |run| Standing::Busy(run.id)))
+    }
+
+    /// Names what `event` gives a `dedupe: pr_head` rule to do; `None`: it is no
+    /// such rule, or not about the head of a pull request. A new base branch is
+    /// new work on the same head.
+    async fn work_key(&self, rule: &Rule, event: &GitHubEvent) -> Result<Option<String>> {
+        let number = event.pr_number.filter(|_| rule.dedupe == Dedupe::PrHead && !event.sha.is_empty());
+        let Some(number) = number else { return Ok(None) };
+        let head = self.current(&rule.workflow_id, &head_key(&event.repo, number, &event.sha)).await?;
+        Ok(Some(match &event.retargeted {
+            Some(base) => format!("{head}:onto-{base}"),
+            None => head,
+        }))
     }
 
     /// The dedup key for a new run for the head `key` names; `None` when the
@@ -345,7 +361,7 @@ impl Router {
         let target = numbers.into_iter().flatten().next().map(|n| n.to_string());
         let target = target.or_else(|| Some(event.branch.clone()).filter(|b| !b.is_empty()));
         let target = target.or_else(|| event.alert_number.map(|n| n.to_string())).unwrap_or_else(|| "-".into());
-        let head = match work_key(event).filter(|_| rule.dedupe == Dedupe::PrHead) {
+        let head = match self.work_key(rule, event).await? {
             Some(key) => match self.free_key(&rule.workflow_id, &key).await? {
                 Some(key) => Some(key),
                 None => return outcome(Err("duplicate".into())),
@@ -368,7 +384,7 @@ impl Router {
             return outcome(Err("duplicate".into()));
         }
         let delivery = Some(&event.delivery_id).filter(|d| !d.is_empty());
-        let info = json!({
+        let mut info = json!({
             "source": "github",
             "event": event.event,
             "action": event.action,
@@ -376,6 +392,9 @@ impl Router {
             "rule": rule.name,
             "triggered_at": Utc::now().to_rfc3339(),
         });
+        if let Some(removed) = &event.unlabeled {
+            info["label_removed"] = json!(removed.label);
+        }
         let request = StartRun {
             workflow_id: rule.workflow_id.clone(),
             user_request: event.request_text(),

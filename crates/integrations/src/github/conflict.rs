@@ -74,7 +74,8 @@ fn claim_key(rule: &Rule, head: &str, restart: u64) -> String {
 /// `head` names. Then the head is its business, and nobody starts another run
 /// for the same conflict.
 pub(super) async fn was_started(router: &Router, rule: &Rule, head: &str) -> Result<bool> {
-    router.github.claims.is_held(&claim_key(rule, head, 1)).await
+    let head = router.current(&rule.workflow_id, head).await?;
+    router.github.claims.is_held(&claim_key(rule, &head, 1)).await
 }
 
 /// Start the workflow again if GitHub says that the pull request conflicts.
@@ -109,7 +110,7 @@ async fn restart_one(
     if router.runs.find_active_by_dedup_prefix(&rule.workflow_id, &prefix).await?.is_some() {
         return Ok(false);
     }
-    let head = head_key(repo.as_str(), number, &event.sha);
+    let head = router.current(&rule.workflow_id, &head_key(repo.as_str(), number, &event.sha)).await?;
     let Some(key) = router.free_key(&rule.workflow_id, &conflict_key(&head, &base)).await? else { return Ok(false) };
     for restart in 1..=restarts {
         // Counts also when the run is deleted or the base branch moves on.

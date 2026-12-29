@@ -243,10 +243,15 @@ impl Rule {
         // Of a waiting rule, `conclusions` applies to all checks of the commit,
         // which only the gate knows: the last one to finish may be `skipped`.
         let conclusions = self.wait_for_all_checks || self.allows_conclusion(&event.conclusion);
+        conclusions && self.matches_but_for_checks(event)
+    }
+
+    /// [`Self::matches`], whatever `conclusions` says.
+    pub(super) fn matches_but_for_checks(&self, event: &GitHubEvent) -> bool {
         let update_type = event.update_type.unwrap_or(UpdateType::Major);
         let update_types =
             self.update_types.is_empty() || (event.pr_number.is_some() && self.update_types.contains(&update_type));
-        conclusions && update_types && self.could_match(event)
+        update_types && self.could_match(event)
     }
 
     /// [`Self::matches`] without the filters a listed pull request cannot

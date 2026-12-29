@@ -43,6 +43,7 @@ mod steps;
 mod sweep;
 mod sync;
 mod tokens;
+mod unlabeled;
 pub mod update_type;
 
 pub(crate) use agent_writes::{forges_approval, is_known, refusal};
