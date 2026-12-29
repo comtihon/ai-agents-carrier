@@ -32,6 +32,7 @@ use carrier_steps::notify::{NotifyConfig, SuspensionNotifier};
 use carrier_steps::sandbox::{HostScripts, Sandbox, SandboxConfig};
 use carrier_steps::scripts::{PythonRunner, ScriptDefinition, ScriptLibrary};
 use carrier_steps::{ConversationCleanup, MetaLlm, StepDeps, StreamLimits, TopicPublisher};
+use carrier_usage::Ledger;
 use carrier_workflow::instance::{InstanceConfig, InstanceIdentity, InstanceTakeover};
 use carrier_workflow::maintenance::{MaintenanceJobs, MaintenanceStep};
 use carrier_workflow::outputs::{OutputLimits, StepOutputs};
@@ -124,6 +125,7 @@ async fn base(foundation: &Foundation, plugins: &[Box<dyn Plugin>]) -> Result<Ba
         directory,
         catalog: Arc::new(catalog),
         access: Arc::new(VisibilityRules),
+        usage: Arc::new(Ledger::new(store.repository(), store.repository(), store.key_values())),
         runs: DeferredRuns::new(),
         sender: Arc::new(sender),
         instance_id: instance_id(&host()),
@@ -238,7 +240,8 @@ fn sources(base: &Base, foundation: &Foundation, sandbox: &Arc<dyn ScriptRunner>
         model: sheets_compute.model.clone().unwrap_or_else(|| llm.meta_model.clone()),
     };
     let (http, streams) = (base.http.clone(), Arc::clone(&base.streams));
-    let executor = Executor::new(http, Arc::clone(&credentials), streams, Arc::clone(sandbox), compute);
+    let executor = Executor::new(http, Arc::clone(&credentials), streams, Arc::clone(sandbox), compute)
+        .counted_by(Arc::clone(&base.usage) as _);
     Sources { executor, credentials }
 }
 
@@ -330,7 +333,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         Arc::clone(&base.streams),
         extensions.workspaces.clone(),
         sandbox_timeout,
-    );
+    )
+    .counted_by(Arc::clone(&base.usage) as _);
 
     // Step types, then the jobs one of them runs.
     let mut registry = StepRegistry::new();
@@ -473,6 +477,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         agents: Scoped::new(base.agents, Arc::clone(&base.catalog)),
         scripts: Scoped::new(store.repository(), Arc::clone(&base.catalog)),
         catalog: base.catalog,
+        usage: base.usage,
         targets: extensions.targets.unwrap_or_else(|| Arc::new(NoTargets)),
         managed: extensions.managed.unwrap_or_else(|| Arc::new(NothingManaged)),
         definitions: Definitions::new(compiler, Some(Arc::new(library))),

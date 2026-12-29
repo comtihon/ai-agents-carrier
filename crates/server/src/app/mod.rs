@@ -54,6 +54,8 @@ pub struct Services {
     pub teams: Teams,
     pub login: Arc<LoginService>,
     pub catalog: Arc<carrier_auth::access::Catalog>,
+    /// Counts what is used, and adds it up.
+    pub usage: Arc<carrier_usage::Ledger>,
     /// The definitions as stored, for reads that answer to no caller
     /// (webhooks). Everything else goes through [`Scoped`].
     pub stored_workflows: Arc<dyn Repository<WorkflowDefinition>>,

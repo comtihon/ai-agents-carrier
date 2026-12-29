@@ -23,6 +23,7 @@ use carrier_core::step::StepType;
 use carrier_core::Result;
 use carrier_net::HttpClient;
 use carrier_store::Store;
+use carrier_usage::Ledger;
 use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::Integration;
 use carrier_workflow::DeferredRuns;
@@ -56,6 +57,8 @@ pub struct Base {
     pub directory: Arc<Directory>,
     pub catalog: Arc<Catalog>,
     pub access: Arc<dyn AccessPolicy>,
+    /// Counts what is used, and adds it up.
+    pub usage: Arc<Ledger>,
     /// Starts and resumes runs. Usable once the process is built.
     pub runs: Arc<DeferredRuns>,
     /// Enforces the sender binding of every grant.

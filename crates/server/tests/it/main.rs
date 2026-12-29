@@ -23,4 +23,5 @@ mod mcp;
 mod push_order;
 mod release;
 mod requests;
+mod statistics;
 mod support;

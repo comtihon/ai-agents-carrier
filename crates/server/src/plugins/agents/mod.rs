@@ -133,6 +133,7 @@ fn desk(
         },
         judge: Judge { llm: llms(support), provider: llm.meta_provider.clone(), model: Some(llm.meta_model.clone()) },
         values: base.store.key_values(),
+        usage: Arc::clone(&base.usage) as _,
     }
 }
 
