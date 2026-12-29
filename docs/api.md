@@ -129,10 +129,8 @@ POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or
 GET    /api/v1/integrations/{integration}/dependents    github, sentry or gbrain: the workflows and agents that need it, whether it is on and can be deleted (super admin)
 PUT    /api/v1/integrations/{integration}/enabled       body {enabled}: turn it off or on; its settings stay (super admin)
 
-# Autoclean (super admin; see autoclean.md)
+# Autoclean (super admin; see autoclean.md; the rules are the settings `autoclean`)
 GET    /api/v1/autoclean                      the last pass, the size of the trash, whether usage is recorded
-GET    /api/v1/autoclean/settings             the rules
-PUT    /api/v1/autoclean/settings             store them
 POST   /api/v1/autoclean/preview              body: rules, not stored → what they would delete now; deletes nothing
 GET    /api/v1/autoclean/log[?limit=]         what was deleted and why, newest first
 GET    /api/v1/autoclean/trash                deleted scripts and agents

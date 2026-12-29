@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use carrier_core::model::{Run, RunOutcome, RunStatus};
 use carrier_core::ports::{Repository, RunFilter};
-use carrier_core::{json, Object, Result};
+use carrier_core::{json, Error, Object, Result};
 use carrier_steps::approvals::{ApprovalCase, CaseStatus};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -120,39 +120,49 @@ pub(super) fn by_workflow(runs: &[FoundRun], names: &BTreeMap<String, String>) -
 }
 
 impl Autoclean {
-    /// Every run that fits `filter`, without its heavy fields, newest first.
-    async fn all_runs(&self, filter: RunFilter) -> Result<Vec<Run>> {
+    /// Every run that fits `filter`, without its heavy fields, newest first,
+    /// and how many there are: a store leaves out what it cannot read.
+    async fn all_runs(&self, filter: RunFilter) -> Result<(Vec<Run>, u64)> {
         let mut all: Vec<Run> = Vec::new();
+        let mut seen = HashSet::new();
         let mut offset = 0;
         loop {
-            let page = self.run_store.list(&RunFilter { offset, limit: PAGE, ..filter.clone() }).await?.0;
-            let read = page.len();
-            all.extend(page);
-            if read < PAGE as usize {
-                return Ok(all);
-            }
+            let (page, total) = self.run_store.list(&RunFilter { offset, limit: PAGE, ..filter.clone() }).await?;
+            // One that ended between two pages may be in both.
+            all.extend(page.into_iter().filter(|run| seen.insert(run.id.clone())));
             offset += PAGE;
+            if u64::from(offset) >= total {
+                return Ok((all, total));
+            }
         }
     }
 
-    /// Runs that have not ended, jobs included.
+    /// Runs that have not ended, jobs included. All of them, or an error.
     pub(super) async fn unfinished(&self) -> Result<Vec<Run>> {
         let statuses = RunStatus::INCOMPLETE.to_vec();
-        self.all_runs(RunFilter { statuses, include_jobs: true, ..RunFilter::default() }).await
+        let (runs, total) = self.all_runs(RunFilter { statuses, include_jobs: true, ..RunFilter::default() }).await?;
+        if (runs.len() as u64) < total {
+            let missing = "not every unfinished run could be read, so nothing is cleaned; the next pass tries again";
+            return Err(Error::Unavailable(missing.into()));
+        }
+        Ok(runs)
     }
 
     async fn undecided(&self, run_id: Option<&str>) -> Result<HashSet<String>> {
         let cases: Arc<dyn Repository<ApprovalCase>> = self.store.repository();
-        let mut filter = Object::from_iter([("status".to_owned(), json!(CaseStatus::Pending))]);
-        filter.extend(run_id.map(|id| ("run_id".to_owned(), json!(id))));
-        Ok(cases.find(filter).await?.into_iter().map(|case| case.run_id).collect())
+        let found = match run_id {
+            Some(id) => cases.find(Object::from_iter([("run_id".to_owned(), json!(id))])).await?,
+            None => cases.list_all().await?,
+        };
+        let pending = found.into_iter().filter(|case| case.status == CaseStatus::Pending);
+        Ok(pending.map(|case| case.run_id).collect())
     }
 
     pub(super) async fn runs(&self, rule: &RunRule, unfinished: &[Run], now: DateTime<Utc>) -> Result<Vec<FoundRun>> {
         if !rule.enabled {
             return Ok(Vec::new());
         }
-        let ended = self.all_runs(RunFilter { statuses: ENDED.to_vec(), ..RunFilter::default() }).await?;
+        let ended = self.all_runs(RunFilter { statuses: ENDED.to_vec(), ..RunFilter::default() }).await?.0;
         let needed = Needed {
             unfinished: unfinished.iter().map(|run| run.id.clone()).collect(),
             parents: unfinished.iter().filter_map(|run| run.parent_run_id.clone()).collect(),
@@ -164,9 +174,7 @@ impl Autoclean {
         let parent_of: HashMap<String, String> = parents.collect();
         let mut counted: HashMap<&str, usize> = HashMap::new();
         let mut found = Vec::new();
-        // A run that ended between two pages may be in both.
-        let mut seen = HashSet::new();
-        for run in ended.iter().filter(|run| seen.insert(run.id.as_str())) {
+        for run in &ended {
             let newer = counted.entry(&run.graph_id).or_default();
             if is_wanted_gone(rule, run, *newer, now) && !needed.keeps(run, &parent_of) {
                 let (id, workflow_id) = (run.id.clone(), run.graph_id.clone());

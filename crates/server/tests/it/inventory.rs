@@ -60,8 +60,6 @@ const NEW: &[(&str, Permission)] = &[
     ("GET /api/v1/backup-state", Permission::Read),
     ("GET /api/v1/integrations/{}/dependents", Permission::Read),
     ("GET /api/v1/autoclean", Permission::Read),
-    ("GET /api/v1/autoclean/settings", Permission::Read),
-    ("PUT /api/v1/autoclean/settings", Permission::Write),
     ("POST /api/v1/autoclean/preview", Permission::Write),
     ("GET /api/v1/autoclean/log", Permission::Read),
     ("GET /api/v1/autoclean/trash", Permission::Read),

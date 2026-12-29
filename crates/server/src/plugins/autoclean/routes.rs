@@ -16,8 +16,6 @@ type State = Extension<Arc<Autoclean>>;
 pub(super) fn all(autoclean: &Arc<Autoclean>, api: &str) -> Routes {
     Routes::default()
         .get("/autoclean", overview)
-        .get("/autoclean/settings", settings)
-        .put("/autoclean/settings", save_settings)
         .post("/autoclean/preview", preview)
         .get("/autoclean/log", log)
         .get("/autoclean/trash", trash)
@@ -31,19 +29,6 @@ pub(super) fn all(autoclean: &Arc<Autoclean>, api: &str) -> Routes {
 
 async fn overview(User(caller): User, Extension(autoclean): State) -> ApiResult {
     answer(autoclean.overview(&caller).await?)
-}
-
-async fn settings(User(caller): User, Extension(autoclean): State) -> ApiResult {
-    answer(autoclean.settings(&caller).await?)
-}
-
-async fn save_settings(
-    User(caller): User,
-    Extension(autoclean): State,
-    Json(body): Json<AutocleanSettings>,
-) -> ApiResult {
-    autoclean.save_settings(&caller, &body).await?;
-    answer(body)
 }
 
 /// Deletes nothing.

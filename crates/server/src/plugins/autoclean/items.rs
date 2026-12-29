@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use carrier_agents::model::RuntimePool;
-use carrier_core::model::{AgentDefinition, Owned, Run};
+use carrier_core::model::{AgentDefinition, Document, Owned, Run};
 use carrier_core::ports::Repository;
-use carrier_core::{json, Result, Value};
+use carrier_core::{json, Object, Result, Value};
 use carrier_steps::scripts::ScriptDefinition;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
+use super::raw::{RawDataSource, RawDraft, RawIntegration, RawSettings};
 use super::records::Kind;
 use super::settings::{ItemMode, ItemRule};
 use super::Autoclean;
@@ -140,29 +141,43 @@ fn texts(value: &Value, into: &mut BTreeSet<String>) {
 pub(super) struct References {
     /// By workflows, pools and connected apps.
     stored: BTreeSet<String>,
-    /// By the definitions unfinished runs still work with.
-    running: BTreeSet<String>,
+    /// By what uses items without a workflow, or will. The use of these may
+    /// not be recorded, so "unused" does not apply either; nor to those of the
+    /// definitions unfinished runs still work with.
+    needed: BTreeSet<String>,
 }
 
 impl Autoclean {
+    async fn raw<T: Document + Into<Object>>(&self, into: &mut BTreeSet<String>) -> Result<()> {
+        let stored: Arc<dyn Repository<T>> = self.store.repository();
+        for document in stored.list_all().await? {
+            texts(&Value::Object(document.into()), into);
+        }
+        Ok(())
+    }
+
     pub(super) async fn references(&self, unfinished: &[Run]) -> Result<References> {
-        let (mut stored, mut running) = (BTreeSet::new(), BTreeSet::new());
-        for workflow in self.workflows.list().await? {
+        let (mut stored, mut needed) = (BTreeSet::new(), BTreeSet::new());
+        for workflow in self.workflows.list_all().await? {
             texts(&json!([workflow.steps, workflow.on_finish]), &mut stored);
         }
         let pools: Arc<dyn Repository<RuntimePool>> = self.store.repository();
-        for pool in pools.list().await? {
+        for pool in pools.list_all().await? {
             stored.extend(pool.members.into_iter().map(|member| member.agent_id));
         }
         let apps: Arc<dyn Repository<ConnectedApp>> = self.store.repository();
-        texts(&json!(apps.list().await?), &mut stored);
+        texts(&json!(apps.list_all().await?), &mut stored);
+        self.raw::<RawDataSource>(&mut needed).await?;
+        self.raw::<RawSettings>(&mut needed).await?;
+        self.raw::<RawIntegration>(&mut needed).await?;
+        self.raw::<RawDraft>(&mut needed).await?;
         for run in unfinished {
             // Lists leave the definition out.
             if let Some(run) = self.run_store.get(&run.id).await? {
-                texts(&json!([run.workflow_definition, run.dynamic]), &mut running);
+                texts(&json!([run.workflow_definition, run.dynamic]), &mut needed);
             }
         }
-        Ok(References { stored, running })
+        Ok(References { stored, needed })
     }
 
     pub(super) async fn items<T: Item>(
@@ -180,7 +195,7 @@ impl Autoclean {
         let last_used: BTreeMap<String, DateTime<Utc>> = self.usage.last_used(T::SORT).await?;
         for item in stored.list().await? {
             let is_named = |names: &BTreeSet<String>| item.called().into_iter().any(|name| names.contains(name));
-            if item.is_foreign() || pins.contains(item.id()) || is_named(&references.running) {
+            if item.is_foreign() || pins.contains(item.id()) || is_named(&references.needed) {
                 continue;
             }
             let last_used = last_used.get(item.id()).copied();

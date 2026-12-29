@@ -4,8 +4,13 @@
 //! Scripts and agents stay in a trash for [`TRASH_DAYS`]; runs are gone at
 //! once. What a rule finds is protected again right before it is deleted
 //! ([`runs`], [`items`]), since minutes may have passed.
+//!
+//! Everything that protects something is read without leaving anything out: a
+//! workflow, pin or approval that cannot be read ends the pass before it
+//! deletes anything.
 
 mod items;
+mod raw;
 mod records;
 mod routes;
 mod runs;
@@ -18,6 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_auth::access::Scoped;
+use carrier_auth::settings::{AdminSettings, SectionEntry, SettingsSection};
 use carrier_auth::visibility::require_super_admin;
 use carrier_core::model::{AgentDefinition, Caller, Document, WorkflowDefinition};
 use carrier_core::ports::{LeaseStore, MaintenanceJob, Repository, RunStore};
@@ -31,7 +37,6 @@ use uuid::Uuid;
 use self::items::{Found, Item, Items};
 use self::records::{Cleaned, Kind, LogEntry, Pin, Trashed};
 use self::runs::{by_workflow, FoundRun};
-use self::settings::SettingsStore;
 use crate::app::{AgentTargets, Base, Extensions, Plugin, Services};
 
 pub use self::records::Kind as CleanedKind;
@@ -53,7 +58,7 @@ const LEASE_TTL: Duration = Duration::from_secs(2 * 60);
 /// See the module.
 pub(crate) struct Autoclean {
     store: Store,
-    settings: SettingsStore,
+    settings: AdminSettings,
     usage: Arc<dyn LastUse>,
     scripts: Arc<dyn Repository<ScriptDefinition>>,
     agents: Arc<dyn Repository<AgentDefinition>>,
@@ -104,7 +109,7 @@ impl Autoclean {
         let store = &base.store;
         let scripts: Arc<dyn Repository<ScriptDefinition>> = store.repository();
         Self {
-            settings: SettingsStore(store.key_values()),
+            settings: base.admin_settings.clone(),
             usage,
             scoped_scripts: Scoped::new(Arc::clone(&scripts), Arc::clone(&base.catalog)),
             scoped_agents: Scoped::new(Arc::clone(&base.agents), Arc::clone(&base.catalog)),
@@ -123,8 +128,8 @@ impl Autoclean {
     }
 
     async fn pinned(&self, kind: Kind) -> Result<BTreeSet<String>> {
-        let pins = self.pins.find(Object::from_iter([("kind".to_owned(), json!(kind))])).await?;
-        Ok(pins.into_iter().map(|pin| pin.item_id).collect())
+        let pins = self.pins.list_all().await?;
+        Ok(pins.into_iter().filter(|pin| pin.kind == kind).map(|pin| pin.item_id).collect())
     }
 
     async fn plan(&self, settings: &AutocleanSettings, now: DateTime<Utc>) -> Result<Plan> {
@@ -149,18 +154,6 @@ impl Autoclean {
             "agents": part(&plan.agents),
             "runs": { "count": plan.runs.len(), "workflows": by_workflow(&plan.runs, &names) },
         }))
-    }
-
-    pub async fn settings(&self, caller: &Caller) -> Result<AutocleanSettings> {
-        allowed(caller)?;
-        self.settings.get().await
-    }
-
-    pub async fn save_settings(&self, caller: &Caller, settings: &AutocleanSettings) -> Result<()> {
-        allowed(caller)?;
-        self.settings.put(settings).await?;
-        tracing::info!(by = who(caller), settings = %json!(settings), "autoclean settings stored");
-        Ok(())
     }
 
     pub async fn overview(&self, caller: &Caller) -> Result<Value> {
@@ -257,7 +250,7 @@ impl Autoclean {
 
     async fn sweep_locked(&self, holder: &str, now: DateTime<Utc>) -> Result<LogEntry> {
         self.forget_old(now).await?;
-        let settings = self.settings.get().await?;
+        let settings: AutocleanSettings = self.settings.get().await?;
         settings.check()?;
         let mut entry = LogEntry {
             id: Uuid::new_v4().to_string(),
@@ -440,7 +433,12 @@ impl Plugin for AutocleanPlugin {
         let autoclean = Arc::new(Autoclean::new(base, Arc::clone(&self.usage), self.clock));
         let _ = self.built.set(Arc::clone(&autoclean));
         let routes = routes::all(&autoclean, &base.settings.app.api_prefix);
-        Ok(Extensions { routes, jobs: vec![Arc::new(SweepJob(autoclean))], ..Extensions::default() })
+        Ok(Extensions {
+            routes,
+            jobs: vec![Arc::new(SweepJob(autoclean))],
+            sections: vec![SectionEntry::of::<AutocleanSettings>()],
+            ..Extensions::default()
+        })
     }
 
     fn connect(&self, services: &Services) -> Result<()> {

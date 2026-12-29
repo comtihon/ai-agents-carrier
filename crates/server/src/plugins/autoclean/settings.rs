@@ -1,9 +1,7 @@
 //! What is cleaned, as administrators choose it. Everything is off at first.
 
-use std::sync::Arc;
-
-use carrier_core::ports::KeyValueStore;
-use carrier_core::{json, Error, Result};
+use carrier_auth::settings::SettingsSection;
+use carrier_core::{Error, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -92,9 +90,10 @@ pub struct AutocleanSettings {
     pub runs: RunRule,
 }
 
-impl AutocleanSettings {
-    /// Refuse what cannot be meant.
-    pub fn check(&self) -> Result<()> {
+impl SettingsSection for AutocleanSettings {
+    const NAME: &'static str = "autoclean";
+
+    fn check(&self) -> Result<()> {
         let invalid = |why: &str| Err(Error::Invalid(why.into()));
         for (what, rule) in [("scripts", &self.scripts), ("agents", &self.agents)] {
             if !(1..=MAX_DAYS).contains(&rule.days) {
@@ -122,30 +121,10 @@ impl AutocleanSettings {
     }
 }
 
-/// Where the settings are kept.
-pub(super) struct SettingsStore(pub Arc<dyn KeyValueStore>);
-
-const NAMESPACE: &str = "autoclean";
-const KEY: &str = "settings";
-
-impl SettingsStore {
-    /// Settings that cannot be read are an error: nothing is deleted then.
-    pub async fn get(&self) -> Result<AutocleanSettings> {
-        match self.0.get(NAMESPACE, KEY).await? {
-            None => Ok(AutocleanSettings::default()),
-            Some(stored) => serde_json::from_value(stored)
-                .map_err(|error| Error::Internal(format!("the autoclean settings cannot be read: {error}"))),
-        }
-    }
-
-    pub async fn put(&self, settings: &AutocleanSettings) -> Result<()> {
-        settings.check()?;
-        self.0.set(NAMESPACE, KEY, json!(settings), None).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use carrier_core::json;
+
     use super::*;
 
     fn runs(rule: carrier_core::Value) -> Result<()> {

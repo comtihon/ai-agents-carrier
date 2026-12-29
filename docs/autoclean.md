@@ -6,7 +6,7 @@ rules every six hours.
 
 ## Rules
 
-`GET` and `PUT /api/v1/autoclean/settings`:
+The value of `GET` and `PUT /api/v1/settings/autoclean`:
 
 ```json
 {
@@ -47,12 +47,15 @@ would delete now, without storing or deleting anything.
 * anything pinned (`PUT /api/v1/autoclean/pins/{kind}/{id}`, where the kind is
   `script`, `agent` or `run`);
 * scripts and agents that come with carrier, an integration or a
-  [definition repository](definition-repos.md), and ones an unfinished run
-  works with;
+  [definition repository](definition-repos.md), and ones an unfinished run, a
+  data source, an unpublished draft of a workflow, or a setting names;
 * runs that are running or waiting, have an undecided approval, ended within
   the last hour, or were started by, or started, a run that has not ended.
 
-This is checked again right before each deletion.
+Right before each deletion a run is checked again, and a script or agent must be
+unchanged and not pinned. When a workflow, pin, approval,
+unfinished run or the recorded usage cannot be read, the pass ends before it
+deletes anything.
 
 ## Trash and log
 

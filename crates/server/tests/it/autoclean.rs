@@ -19,6 +19,7 @@ use crate::access::{Guarded, ADMINS_WRITE};
 use crate::support::Api;
 
 const AUTOCLEAN: &str = "/api/v1/autoclean";
+const SETTINGS: &str = "/api/v1/settings/autoclean";
 
 /// Scripts and agents by the days since they were last used.
 struct Used(BTreeMap<String, i64>);
@@ -110,15 +111,16 @@ impl World {
     }
 
     async fn rules(&self, settings: Value) {
-        self.api.call("PUT", &format!("{AUTOCLEAN}/settings"), Some(&settings)).await.expect(200);
+        let body = json!({ "value": settings });
+        self.api.call("PUT", SETTINGS, Some(&body)).await.expect(200);
     }
 
     async fn preview(&self, settings: Value) -> Value {
         self.api.post(&format!("{AUTOCLEAN}/preview"), settings).await.expect(200)
     }
 
-    /// Run the system workflow; what the job said.
-    async fn sweep(&self) -> Value {
+    /// Run the system workflow.
+    async fn pass(&self) -> Run {
         let services = &self.api.app.services;
         let workflows = services.workflows.list(&Caller::System).await.unwrap();
         let shipped = |workflow: &&WorkflowDefinition| workflow.default_key.as_deref() == Some("autoclean");
@@ -126,9 +128,19 @@ impl World {
         let request = StartRun { workflow_id, ..StartRun::default() };
         let run = services.runs.start_as(&Caller::System, request).await.unwrap();
         services.runs.idle().await;
-        let run = services.runs.get(&Caller::System, &run.id).await.unwrap();
+        services.runs.get(&Caller::System, &run.id).await.unwrap()
+    }
+
+    /// What the job said.
+    async fn sweep(&self) -> Value {
+        let run = self.pass().await;
         assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
         run.state["result"].clone()
+    }
+
+    async fn refuses_to_sweep(&self) {
+        let run = self.pass().await;
+        assert_eq!(run.status, RunStatus::Failed, "{:?}", run.state);
     }
 
     async fn script_ids(&self) -> Vec<String> {
@@ -266,6 +278,96 @@ async fn an_item_without_usage_data_is_never_unused() {
     assert_eq!(world.api.get(AUTOCLEAN).await.expect(200)["usage_known"], false);
 }
 
+/// Whoever records it cannot say.
+struct Unreadable;
+
+#[async_trait]
+impl LastUse for Unreadable {
+    async fn last_used(&self, _: CleanedKind) -> Result<BTreeMap<String, DateTime<Utc>>> {
+        Err(carrier_core::Error::Unavailable("no statistics".into()))
+    }
+    async fn is_recorded(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn usage_that_cannot_be_read_ends_the_pass_before_it_deletes() {
+    let world = World::at(Arc::new(Unreadable), || Utc::now() + TimeDelta::days(100)).await;
+    world.script("a", json!({})).await;
+    world.agent("gone", json!({})).await;
+    world.run("old", RunStatus::Completed, 0).await;
+    let mut rules = everything();
+    rules["scripts"] = json!({ "mode": "unused", "days": 30 });
+    rules["agents"] = json!({ "mode": "unreferenced" });
+    world.rules(rules).await;
+    world.refuses_to_sweep().await;
+    assert_eq!(world.script_ids().await, ["a"]);
+    assert!(world.agent_ids().await.contains(&"gone".to_owned()) && world.exists("old").await);
+}
+
+/// Stored among the documents of another type, which cannot read it, or with
+/// any fields.
+macro_rules! broken {
+    ($name:ident, $collection:literal, any) => {
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct $name {
+            id: String,
+            #[serde(flatten)]
+            fields: carrier_core::Object,
+        }
+        impl Document for $name {
+            const COLLECTION: &'static str = $collection;
+            const KIND: &'static str = "any";
+            fn id(&self) -> &str {
+                &self.id
+            }
+        }
+    };
+    ($name:ident, $collection:literal) => {
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct $name {
+            id: String,
+            steps: u32,
+            kind: u32,
+            status: u32,
+        }
+        impl Document for $name {
+            const COLLECTION: &'static str = $collection;
+            const KIND: &'static str = "broken";
+            fn id(&self) -> &str {
+                &self.id
+            }
+        }
+    };
+}
+broken!(BrokenWorkflow, "workflow_definitions");
+broken!(BrokenPin, "autoclean_pins");
+broken!(BrokenCase, "approvals");
+
+async fn spoilt<T: Document>() {
+    let world = World::later().await;
+    world.script("a", json!({})).await;
+    world.run("old", RunStatus::Completed, 0).await;
+    let mut rules = everything();
+    rules["scripts"] = json!({ "mode": "unreferenced" });
+    world.rules(rules.clone()).await;
+    world.put::<T>(json!({ "id": "b", "steps": 1, "kind": 1, "status": 1 })).await;
+    let preview = world.api.post(&format!("{AUTOCLEAN}/preview"), rules).await;
+    assert!(!preview.status.is_success(), "{}: {}", T::COLLECTION, preview.json());
+    world.refuses_to_sweep().await;
+    assert_eq!(world.script_ids().await, ["a"], "{}", T::COLLECTION);
+    assert!(world.exists("old").await, "{}", T::COLLECTION);
+}
+
+/// It might be what names or protects the item.
+#[tokio::test]
+async fn what_cannot_be_read_ends_the_pass_before_it_deletes() {
+    spoilt::<BrokenWorkflow>().await;
+    spoilt::<BrokenPin>().await;
+    spoilt::<BrokenCase>().await;
+}
+
 #[tokio::test]
 async fn unused_scripts_go_and_protected_ones_stay() {
     let unused = ["gone", "synced", "pinned", "running", "edited"].map(|id| (id, 60));
@@ -292,6 +394,42 @@ async fn unused_scripts_go_and_protected_ones_stay() {
     world.rules(json!({ "scripts": { "mode": "unused", "days": 30 } })).await;
     assert_eq!(world.sweep().await["scripts"], 1);
     assert_eq!(world.script_ids().await, ["edited", "pinned", "running", "synced", "unknown", "used"]);
+}
+
+broken!(AnySource, "data_source_definitions", any);
+broken!(AnySettings, "admin_settings", any);
+broken!(AnyIntegration, "integrations", any);
+broken!(AnyDraft, "workflow_drafts", any);
+
+/// Not only workflows need scripts and agents, and nobody may record that.
+#[tokio::test]
+async fn what_is_needed_outside_of_workflows_stays_in_every_mode() {
+    let names = ["source", "chat", "team-chat", "integration", "draft"];
+    let used: Vec<(&str, i64)> = names.iter().chain(&["gone"]).map(|id| (*id, 400)).collect();
+    for mode in ["unused", "unreferenced", "both"] {
+        let world = World::new(&used).await;
+        for id in names.iter().chain(&["gone"]) {
+            world.script(id, json!({})).await;
+            world.agent(id, json!({})).await;
+        }
+        let operation = json!({ "name": "read", "binding": { "script_id": "source" } });
+        world.put::<AnySource>(json!({ "id": "crm", "kind": "python", "operations": [operation] })).await;
+        let engine = |id: &str| json!({ "kind": "agent", "id": id });
+        let chat = json!({ "engine": engine("chat"), "teams": [{ "team_id": "t", "engine": engine("team-chat") }] });
+        world.put::<AnySettings>(json!({ "id": "chat", "value": chat })).await;
+        world.put::<AnyIntegration>(json!({ "id": "x", "agent_id": "integration" })).await;
+        let steps =
+            json!([{ "id": "s", "type": "python", "script_id": "draft" }, { "type": "agent", "agent_id": "draft" }]);
+        world.put::<AnyDraft>(json!({ "id": "w", "definition": { "steps": steps } })).await;
+
+        world.rules(json!({ "scripts": { "mode": mode, "days": 30 }, "agents": { "mode": mode, "days": 30 } })).await;
+        let done = world.sweep().await;
+        assert_eq!((&done["scripts"], &done["agents"]), (&json!(1), &json!(1)), "{mode}");
+        let agents = world.agent_ids().await;
+        assert!(names.iter().all(|id| agents.iter().any(|agent| agent == id)), "{mode}: {agents:?}");
+        assert!(!agents.contains(&"gone".to_owned()));
+        assert_eq!(world.script_ids().await, ["chat", "draft", "integration", "source", "team-chat"], "{mode}");
+    }
 }
 
 #[tokio::test]
@@ -354,19 +492,19 @@ async fn a_cleaned_item_comes_back_as_it_was_and_stays() {
 #[tokio::test]
 async fn settings_that_make_no_sense_are_refused_and_change_nothing() {
     let world = World::new(&[]).await;
-    let path = format!("{AUTOCLEAN}/settings");
     let good = json!({ "runs": { "enabled": true, "keep_latest": 5 } });
-    let stored = world.api.call("PUT", &path, Some(&good)).await.expect(200);
+    let stored = world.api.call("PUT", SETTINGS, Some(&json!({ "value": good }))).await.expect(200);
     for wrong in [
         json!({ "runs": { "enabled": true } }),
         json!({ "runs": { "enabled": true, "successful": true, "failed": true, "combine": "and" } }),
         json!({ "scripts": { "mode": "unused", "days": 0 } }),
         json!({ "unknown": true }),
     ] {
-        world.api.call("PUT", &path, Some(&wrong)).await.expect(422);
+        world.api.call("PUT", SETTINGS, Some(&json!({ "value": wrong }))).await.expect(422);
         world.api.post(&format!("{AUTOCLEAN}/preview"), wrong).await.expect(422);
     }
-    assert_eq!(world.api.get(&path).await.expect(200), stored);
+    let now = world.api.get(SETTINGS).await.expect(200);
+    assert_eq!((&now["value"], &now["version"]), (&stored["value"], &stored["version"]));
 }
 
 #[tokio::test]
@@ -376,8 +514,6 @@ async fn only_super_admins_have_a_say() {
     let (ann, root) = (guarded.token("ann", "WRITER"), guarded.token("root", "ADMIN"));
     for (method, path) in [
         ("GET", ""),
-        ("GET", "/settings"),
-        ("PUT", "/settings"),
         ("POST", "/preview"),
         ("GET", "/log"),
         ("GET", "/trash"),
