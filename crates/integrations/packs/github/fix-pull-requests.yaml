@@ -89,7 +89,7 @@
 # number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "4"
+pack_version: "5"
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -334,7 +334,10 @@ steps:
           change for this update, or is in conflict, push the rest and report the exact edits in proposed_change; never leave the update
           half done without saying so. Only versions of actions, tools and images can change there. The
           edits are about the file as it is on the branch; for a file in conflict, as it is on the base
-          branch, and they must then contain what this pull request changes in it.
+          branch, and they must then contain what this pull request changes in it. While a workflow file is
+          in conflict, the edits come with a merge of the base branch. Then look there for workflow files
+          this branch does not have, and propose edits of those, too, if they use what this pull request
+          updates in workflow files: the same version, and nothing else.
           If the request says what was wrong with edits proposed before, propose them again, all of them,
           with that corrected; what it says is about these edits and nothing else.
           If a check failed before a step of the project ran, in the checkout or because the runner was
@@ -420,7 +423,8 @@ steps:
           versions. Verdict pass only if every single change is needed for this update, is the smallest
           that does it, belongs to what the pull request changes, agrees with it (the same version
           everywhere) and is safe: a release that exists, from the same publisher, not older than the
-          one before. Fail when one of these is missing or you are in doubt. In summary say what you
+          one before. A file that only the base branch has can be among them when others are in conflict,
+          for the versions this pull request brings. Fail when one of these is missing or you are in doubt. In summary say what you
           checked for each change. Change nothing. When you fail it only because the edits are incomplete
           or wrong and you can say exactly which edits would pass, write them in feedback and return
           handback_to: ["coder"]; they are then proposed again and you see them again. When it is not safe,
