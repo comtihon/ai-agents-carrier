@@ -1,11 +1,11 @@
-//! `check_base` and `fix_base`.
+//! `check_base`, `retry_checks` and `fix_base`.
 
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result};
 use carrier_graph::NodeContext;
 
-use super::{Done, GitHubNode, Operation, Waiting};
+use super::{Done, GitHubNode, Operation, Subject, Waiting};
 use crate::github::api::{Installation, Repo};
 use crate::github::base::{Answer, Blocked, Look, Patient};
 use crate::shared::json::text;
@@ -32,6 +32,11 @@ pub(super) fn check_workflow(step: &Step, workflow: &WorkflowDefinition) -> Resu
     )))
 }
 
+/// The routing rule that started the run; empty when somebody did by hand.
+fn rule_of(state: &Object) -> String {
+    state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default()
+}
+
 impl GitHubNode {
     pub(super) async fn base(
         &self,
@@ -46,14 +51,19 @@ impl GitHubNode {
             Patient { github: &self.github, client, repo, number: waiting.number, own_slug, run_id: &ctx.run_id };
         match self.config.operation {
             Operation::FixBase => self.fix_base(ctx, patient, waiting).await,
-            _ => self.check_base(&ctx.state, patient, waiting).await,
+            _ => self.look_at_checks(&ctx.state, patient, waiting).await,
         }
     }
 
-    /// Say whether the base branch is what makes the checks red.
-    async fn check_base(&self, state: &Object, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
+    /// Say whether the base branch is what makes the checks red, or run those
+    /// again that failed before a step of the project ran.
+    async fn look_at_checks(&self, state: &Object, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
         let every = self.every(state)?;
-        let so_far = match patient.look().await {
+        let looked = match self.config.operation {
+            Operation::RetryChecks => patient.retry_early(&waiting.subject.installation, &rule_of(state)).await,
+            _ => patient.look().await,
+        };
+        let so_far = match looked {
             Ok(Look::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(Look::Done(health)) => return Ok(Done::Result(json!(health))),
             Ok(Look::Wait(health)) => Ok(health),
@@ -66,17 +76,43 @@ impl GitHubNode {
         }
     }
 
+    /// Open the repair of the branch the event is about, which is about no pull
+    /// request.
+    pub(super) async fn fix_branch(&self, ctx: &NodeContext, subject: &Subject) -> Result<Done> {
+        let event = self.event(&ctx.state);
+        let (branch, sha) = (text(&event["branch"]), text(&event["sha"]));
+        if branch.is_empty() || sha.is_empty() {
+            return Err(Error::Invalid("the event is about no pull request, and names no branch and commit".into()));
+        }
+        let repo = Repo::parse(&subject.repo)?;
+        let client = self.github.client_for(&subject.installation, repo.as_str()).await?;
+        let config = self.github.config().await?;
+        let own_slug = config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default();
+        let patient =
+            Patient { github: &self.github, client: &client, repo: &repo, number: 0, own_slug, run_id: &ctx.run_id };
+        Ok(match self.blocked(&ctx.state, patient, &subject.installation).fix_branch(&branch, &sha).await? {
+            Answer::Over(reason) => Done::Cancel(reason),
+            Answer::Done(result) => Done::Result(result),
+            Answer::Busy => Done::Result(json!({
+                "status": "waiting", "number": null, "url": null, "reason": "another run opens the repair right now",
+            })),
+        })
+    }
+
+    fn blocked<'a>(&'a self, state: &Object, patient: Patient<'a>, installation: &'a str) -> Blocked<'a> {
+        Blocked {
+            patient,
+            installation,
+            rule: rule_of(state),
+            diagnosis: render(self.config.diagnosis.as_ref(), state),
+            fallback_app: self.options.fallback_app.as_deref(),
+        }
+    }
+
     /// Let the pull request wait for a repair of its base branch.
     async fn fix_base(&self, ctx: &NodeContext, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
         let every = self.every(&ctx.state)?;
-        let blocked = Blocked {
-            patient,
-            installation: &waiting.subject.installation,
-            rule: ctx.state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default(),
-            diagnosis: render(self.config.diagnosis.as_ref(), &ctx.state),
-            fallback_app: self.options.fallback_app.as_deref(),
-        };
-        let failed = match blocked.fix().await {
+        let failed = match self.blocked(&ctx.state, patient, &waiting.subject.installation).fix().await {
             Ok(Answer::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(Answer::Done(result)) => return Ok(Done::Result(result)),
             Ok(Answer::Busy) => None,

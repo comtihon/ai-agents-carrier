@@ -22,6 +22,7 @@ impl Operation {
                 | Self::CheckPrOpen
                 | Self::CheckMergeable
                 | Self::CheckBase
+                | Self::RetryChecks
                 | Self::FixBase
                 | Self::Approve
                 | Self::SubmitReview

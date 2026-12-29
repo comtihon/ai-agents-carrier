@@ -223,7 +223,7 @@ pub(super) async fn look(client: &Installation, repo: &Repo, number: u64, questi
     let answer = |mergeable: bool, state: &str, reason: Option<String>| {
         let value = json!({
             "mergeable": mergeable, "state": state, "head_sha": head, "base_branch": base, "reason": reason,
-            "internal_sources": internal_sources, "checks": checks,
+            "internal_sources": internal_sources, "changed_files": pr["changed_files"], "checks": checks,
         });
         Answer { value, base: base.clone() }
     };

@@ -197,7 +197,8 @@ impl Pass<'_> {
         let mut trigger = event.to_object();
         trigger.insert(
             "base_fix".into(),
-            json!({"checks": names, "diagnosis": fix.diagnosis, "start": fix.start, "base_branch": fix.base}),
+            json!({"checks": names, "diagnosis": fix.diagnosis, "start": fix.start, "base_branch": fix.base,
+                   "from_branch": fix.from_branch}),
         );
         let known = if fix.diagnosis.is_empty() { "nothing yet" } else { &fix.diagnosis };
         let brief = format!(

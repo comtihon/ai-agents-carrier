@@ -10,6 +10,7 @@ use crate::github::fixture::{check, installation, pull, running, with, Hub, REPO
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done, object};
 
+mod early;
 mod known;
 mod waiting;
 
@@ -350,6 +351,59 @@ async fn a_workflow_that_does_not_know_repairs_cannot_ask_for_one() {
     for when in ["github_event.get('base_fix')", "github_event[\"base_fix\"]", "github_event.base_fix"] {
         assert!(built(route(when)).is_ok(), "{when}");
     }
+}
+
+/// The event of a check of `staging` itself.
+async fn fix_branch(hub: &Hub, sha: &str) -> Value {
+    let config = json!({"id": "step", "type": "github", "operation": "fix_base"});
+    let knows =
+        json!([{"id": "s", "type": "switch", "routes": [{"when": "github_event.get('base_fix')", "next": "END"}]}]);
+    let step = build(&GitHubStep::new(hub.github.clone(), hub.effects.clone()), config, knows).unwrap();
+    let mut ctx = context(json!({
+        "trigger_payload": {"repo": "acme/api", "pr_number": null, "branch": "staging", "sha": sha,
+                            "installation_id": "42"},
+        "trigger_info": {"rule": RULE},
+    }));
+    ctx.run_id = "run-7".into();
+    result(step.run(ctx).await)
+}
+
+#[tokio::test]
+async fn a_red_branch_gets_its_repair_before_anybody_waits() {
+    let hub = broken().await;
+    assert_eq!(fix_branch(&hub, "older").await["status"], "outdated");
+    hub.checks("tip", json!([job(6, "lint", "success", 1)]));
+    assert_eq!(fix_branch(&hub, "tip").await["status"], "outdated");
+    assert!(hub.writes().await.is_empty());
+
+    hub.checks("tip", json!([job(6, "lint", "failure", 1)]));
+    let first = fix_branch(&hub, "tip").await;
+    assert_eq!((&first["status"], &first["number"]), (&json!("waiting"), &json!(9)));
+    let body = hub.api.bodies(OPEN).await[0]["body"].as_str().unwrap().to_owned();
+    assert!(body.contains("- lint") && body.contains("no commit helps") && !body.contains('#'), "{body}");
+    opened(&hub, repair(json!({})), &[]);
+    assert_eq!(fix_branch(&hub, "tip").await, first);
+    reconcile(&hub).await;
+    let event = hub.starter.requests().pop().unwrap().state["trigger_payload"].clone();
+    assert_eq!((&event["pr_number"], &event["base_fix"]["from_branch"]), (&json!(9), &json!(true)));
+    // Nobody waits for it, and it is closed once the branch works.
+    hub.checks("tip", json!([job(6, "lint", "success", -1)]));
+    assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+    assert_eq!(hub.api.bodies(CLOSE).await, [json!({"state": "closed"})]);
+}
+
+#[tokio::test]
+async fn a_pull_request_that_waits_shows_that_a_commit_is_needed() {
+    let hub = broken().await;
+    fix_branch(&hub, "tip").await;
+    opened(&hub, repair(json!({})), &[]);
+    assert_eq!(fix(&hub, 7, "lib.rs:3").await["number"], 9);
+    // The branch is red once more: that takes nothing back.
+    fix_branch(&hub, "tip").await;
+    reconcile(&hub).await;
+    let event = hub.starter.requests().pop().unwrap().state["trigger_payload"].clone();
+    assert_eq!(event["base_fix"]["from_branch"], false);
+    assert_eq!(hub.api.calls(OPEN).await.len(), 1);
 }
 
 #[tokio::test]

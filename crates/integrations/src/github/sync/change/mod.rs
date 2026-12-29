@@ -84,8 +84,10 @@ pub(in crate::github) struct Task<'a> {
 enum Status {
     Allowed,
     Committed,
-    /// A rule forbids it, or it cannot be applied.
+    /// A rule forbids it, or the pull request is not fit for it.
     Refused,
+    /// The edits do not fit the files: whoever proposed them can correct that.
+    Unusable,
     /// Something moved: bring the branch up to date and check again.
     Outdated,
     /// Carrier is not set up for it.
@@ -291,9 +293,10 @@ impl Task<'_> {
         let head_sha = text(&pr["head"]["sha"]);
         let with = |status, reason: String| Ok(Look::Refused(Refusal { status, reason, head_sha: head_sha.clone() }));
         let refused = |reason: String| with(Status::Refused, reason);
+        let unusable = |reason: String| with(Status::Unusable, reason);
         let change = match Change::of(self.change) {
             Ok(change) => change,
-            Err(reason) => return refused(reason),
+            Err(reason) => return unusable(reason),
         };
         let outside: Vec<_> = change
             .by_path()
@@ -339,14 +342,14 @@ impl Task<'_> {
             for conflict in &conflicts {
                 let path = &conflict.path;
                 let Some(edits) = by_path.get(path.as_str()) else {
-                    return refused(format!(
+                    return unusable(format!(
                         "{path}: it is in conflict with the base branch, and no edit says what it becomes"
                     ));
                 };
                 // The edits are about the base branch's version.
                 let file = match self.edited(path, edits, base.get(path), [&head, &base]).await? {
                     Ok(file) => file,
-                    Err(reason) => return refused(reason),
+                    Err(reason) => return unusable(reason),
                 };
                 resolutions.insert(path.clone(), Resolution::Content(file.after.clone()));
                 files.insert(path.clone(), file);
@@ -369,7 +372,7 @@ impl Task<'_> {
             }
             let file = match self.edited(path, &edits, current.get(path), [&head, &base]).await? {
                 Ok(file) => file,
-                Err(reason) => return refused(reason),
+                Err(reason) => return unusable(reason),
             };
             merged.set(path, &file.mode, &file.after);
             files.insert(path.to_owned(), file);
