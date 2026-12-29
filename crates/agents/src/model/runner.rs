@@ -4,6 +4,7 @@ use carrier_core::model::{Document, ItemSource, Owned, Ownership, ResourceKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::quota::is_zero;
 use crate::limits::meters::QuotaMeter;
 use crate::limits::{LimitKind, UsageLimit};
 
@@ -166,6 +167,11 @@ pub struct Runner {
     pub last_seen: Option<DateTime<Utc>>,
     #[serde(default)]
     pub connected_at: Option<DateTime<Utc>>,
+    /// Restarts of the machine's proxy that cost an agent its work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restarts_while_working: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restart_while_working: Option<DateTime<Utc>>,
     /// The carrier replica that has the machine's control socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_to: Option<String>,

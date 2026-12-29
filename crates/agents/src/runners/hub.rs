@@ -5,18 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use carrier_core::ports::{LeaseStore, Repository};
 use carrier_core::{json, Error, Result, Value};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::is_agent_name;
-use crate::acp::{BoxSocket, Dial, DialError, Opened, Resumption};
+use super::{is_agent_name, RunnerDial};
+use crate::acp::{BoxSocket, DialError, Opened, Resumption};
 use crate::limits::meters::QuotaMeter;
 use crate::model::{edit, AgentLimit, Runner};
 
@@ -27,8 +25,6 @@ pub(super) const CLOSE_REVOKED: u16 = 4403;
 pub(super) const PRESENCE_TTL: Duration = Duration::from_secs(90);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a step that waits for a machine checks that it still exists.
-const CHECK_EVERY: Duration = Duration::from_secs(10);
 const DATA_SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a limit without a reset time is believed.
 const UNKNOWN_RESET: TimeDelta = TimeDelta::minutes(30);
@@ -59,6 +55,8 @@ pub(super) struct Session {
     waiting: Answers,
     next: AtomicU64,
     registered: AtomicBool,
+    /// The restart that led to this socket was counted.
+    counted: AtomicBool,
     /// The socket is no longer served.
     pub(super) gone: CancellationToken,
 }
@@ -77,7 +75,7 @@ pub(super) async fn told_to_close(closing: &mut watch::Receiver<Option<u16>>) ->
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -104,6 +102,7 @@ impl Session {
             waiting: Answers::default(),
             next: AtomicU64::new(1),
             registered: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
             gone: CancellationToken::new(),
         };
         (Arc::new(session), Orders { messages, closing: closed })
@@ -353,10 +352,11 @@ impl RunnerHub {
         }
     }
 
-    /// Have the machine dial a data socket for an ACP connection.
-    async fn open(&self, runner_id: &str, resume: Option<&Resumption>) -> Result<Opened, DialError> {
+    /// Have the machine behind `session` dial a data socket for an ACP connection.
+    pub(super) async fn open(&self, session: &Session, resume: Option<&Resumption>) -> Result<Opened, DialError> {
+        let runner_id = &session.runner_id;
         let connection_id = resume.map_or_else(|| Uuid::new_v4().simple().to_string(), |r| r.connection_id.clone());
-        let slot = (runner_id.to_owned(), connection_id.clone());
+        let slot = (runner_id.clone(), connection_id.clone());
         let (tx, rx) = oneshot::channel();
         let number = self.opened.fetch_add(1, Ordering::Relaxed);
         lock(&self.awaited).insert(slot.clone(), (number, tx));
@@ -364,7 +364,7 @@ impl RunnerHub {
         let params = json!({
             "connection_id": connection_id, "last_seq": resume.map_or(0, |r| r.last_seq), "resume": resume.is_some(),
         });
-        let socket = match self.call(runner_id, "_proxy/open", params).await {
+        let socket = match session.request("_proxy/open", params).await {
             Ok(_) => tokio::time::timeout(DATA_SOCKET_TIMEOUT, rx)
                 .await
                 .ok()
@@ -392,6 +392,31 @@ impl RunnerHub {
     pub async fn close_connection(&self, runner_id: &str, connection_id: &str) {
         if let Err(error) = self.call(runner_id, "_proxy/close", json!({ "connection_id": connection_id })).await {
             tracing::debug!(runner_id, connection_id, %error, "could not close an agent connection");
+        }
+    }
+
+    /// Note that the machine restarted while an agent worked: once, however
+    /// many agents that stopped.
+    pub(crate) async fn count_restart(&self, runner_id: &str) {
+        if self.session(runner_id).is_some_and(|session| session.counted.swap(true, Ordering::Relaxed)) {
+            return;
+        }
+        let change = |runner: &mut Runner| {
+            runner.restarts_while_working = runner.restarts_while_working.saturating_add(1);
+            runner.last_restart_while_working = Some(Utc::now());
+            true
+        };
+        match edit(&*self.runners, runner_id, change).await {
+            Ok(Some(runner)) => tracing::warn!(
+                runner = runner_id,
+                name = runner.title(),
+                restarts = runner.restarts_while_working,
+                "a runner restarted while an agent was working; it may have run out of memory"
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(runner = runner_id, %error, "a runner restarted while an agent was working; not counted")
+            }
         }
     }
 
@@ -432,35 +457,7 @@ impl RunnerHub {
 
     /// Opens agent connections on a machine, waiting `wait` for it to be here.
     pub fn dial(self: &Arc<Self>, runner_id: &str, wait: Duration) -> RunnerDial {
-        RunnerDial { hub: Arc::clone(self), runner_id: runner_id.into(), wait }
-    }
-}
-
-/// See [`RunnerHub::dial`].
-pub struct RunnerDial {
-    hub: Arc<RunnerHub>,
-    runner_id: String,
-    wait: Duration,
-}
-
-#[async_trait]
-impl Dial for RunnerDial {
-    async fn dial(&self, resume: Option<&Resumption>) -> Result<Opened, DialError> {
-        let (id, deadline) = (&self.runner_id, Instant::now() + self.wait);
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if self.hub.wait_here(id, left.min(CHECK_EVERY)).await {
-                return self.hub.open(id, resume).await;
-            }
-            // It may have been revoked, here or on another replica.
-            if matches!(self.hub.runners.get(id).await, Ok(None)) {
-                return Err(DialError::Lost(format!("runner {id} was disconnected in carrier")));
-            }
-            if Instant::now() >= deadline {
-                let seconds = self.wait.as_secs();
-                return Err(DialError::Retry(format!("runner {id} did not come online within {seconds}s")));
-            }
-        }
+        RunnerDial::new(Arc::clone(self), runner_id, wait)
     }
 }
 

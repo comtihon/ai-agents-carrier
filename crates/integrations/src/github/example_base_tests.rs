@@ -122,6 +122,12 @@ fn red_branch() -> (Vec<Value>, Value) {
     (steps.as_array().unwrap().clone(), routes)
 }
 
+/// The same about what version 4 adds.
+fn recipe_4() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#own-workflow-4}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
 /// The steps that take the place of `approve`.
 fn approval() -> Vec<Value> {
     let [steps] = documented("{#approval-own-workflow}");
@@ -175,16 +181,31 @@ fn own(earlier: &str) -> &'static str {
         assert_eq!(before - old.len(), replaced, "{id}");
         old.splice(at..at, routes[id].as_array().cloned().unwrap_or_default());
     }
-    let (red, routes) = red_branch();
-    for id in ["synced", "triage"] {
+    let (more, routes) = recipe_4();
+    // How many routes go, and how many stay behind the new one.
+    for (id, replaced, behind) in [("triage", 2, 3), ("repair", 3, 0), ("checked", 0, 1), ("workflow_guard", 0, 1)] {
         let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
         let old = step["routes"].as_array_mut().unwrap();
-        let at = old.iter().position(|route| route["when"].as_str().unwrap_or_default().contains("base_fix")).unwrap();
-        let end = if id == "synced" { at + 1 } else { at };
-        old.splice(at..end, routes[id].as_array().unwrap().clone());
+        let goes = |route: &Value| {
+            let when = route["when"].as_str().unwrap_or_default();
+            (id == "triage" && when.contains("== 'red'"))
+                || (id == "repair" && (when.contains("blocked_by_repository") || route["next"] == "ask"))
+        };
+        let before = old.len();
+        old.retain(|route| !goes(route));
+        assert_eq!(before - old.len(), replaced, "{id}");
+        let at = old.len() - behind;
+        old.splice(at..at, routes[id].as_array().unwrap().iter().cloned());
+    }
+    let (red, routes) = red_branch();
+    for (id, about, replaced) in [("synced", "base_fix", 1), ("triage", "== 'red'", 0)] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let at = old.iter().position(|route| route["when"].as_str().unwrap_or_default().contains(about)).unwrap();
+        old.splice(at..at + replaced, routes[id].as_array().unwrap().clone());
     }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
-    steps.splice(triage + 1..triage + 1, added);
+    steps.splice(triage + 1..triage + 1, more.into_iter().chain(added));
     let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
     steps.splice(approve..=approve, approval());
     steps.extend(red[1..].iter().cloned());
@@ -213,7 +234,7 @@ fn the_recipes_give_the_shipped_workflow() {
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = steps(EXAMPLE);
-    for step in recipe().0.into_iter().chain(approval()).chain(red_branch().0) {
+    for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()).chain(red_branch().0) {
         assert_eq!(
             with(step.clone(), json!({"text": null})),
             with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))

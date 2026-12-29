@@ -6,6 +6,7 @@
 
 mod availability;
 mod control;
+mod dial;
 mod enrollment;
 mod hub;
 mod machines;
@@ -14,8 +15,9 @@ mod updates;
 mod workspaces;
 
 pub use control::RunnerSockets;
+pub use dial::RunnerDial;
 pub use enrollment::{Approval, Enrollments, NewEnrollment, Poll, RateLimit};
-pub use hub::{CallError, RunnerDial, RunnerHub};
+pub use hub::{CallError, RunnerHub};
 pub use machines::{Machines, RunnerChange};
 pub use releases::{ReleasePolicy, ReleaseWatch};
 pub use updates::{ProxyUpdates, RunnerSetting};

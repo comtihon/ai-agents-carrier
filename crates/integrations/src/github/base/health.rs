@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::actions::APP;
 use super::effects;
-use super::notes::{fix_key, key, Asked, End, Fix, Name, Notes, KEEP};
+use super::notes::{fix_key, key, Asked, End, Fix, Name, Notes, Wait, KEEP};
 use super::tip::{is_within, OnBase, Tip, FRESH};
 use super::BRANCH;
 use crate::github::api::{Installation, Repo};
@@ -23,7 +23,7 @@ use crate::shared::json::text;
 
 /// GitHub shows the old results for a moment after it was asked to run a
 /// check again. After this time it did not do it.
-const LAG: Duration = Duration::from_secs(5 * 60);
+pub(super) const LAG: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +39,11 @@ pub(in crate::github) enum Status {
     /// had failed by chance.
     Rerun,
     Unknown,
+    /// Of [`Patient::retry_early`]: every red check failed before a step of the
+    /// project ran, and running them again did not help.
+    Infrastructure,
+    /// Of the same: a step of the project may have failed, or nothing did.
+    Own,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,7 +151,7 @@ impl Case {
             && text(&head["repo"]["full_name"]).eq_ignore_ascii_case(repo.as_str())
     }
 
-    fn health(&self, status: Status, reason: impl Into<Option<String>>) -> Health {
+    pub fn health(&self, status: Status, reason: impl Into<Option<String>>) -> Health {
         Health { status, base_branch: self.base.clone(), base_sha: self.tip.sha.clone(), reason: reason.into() }
     }
 }
@@ -199,13 +204,33 @@ impl Patient<'_> {
 
     /// Whether this run may be sent back to bring the branch up to date. Once:
     /// a base branch that moves all the time must not keep it from the work.
-    async fn may_sync(&self, case: &Case) -> ApiResult<bool> {
+    pub(super) async fn may_sync(&self, case: &Case) -> ApiResult<bool> {
         let (notes, key) = (self.notes(), key("synced", self.repo, &format!("{}:{}", self.number, self.run_id)));
         if notes.write_once(&key, &case.head, KEEP).await? {
             return Ok(true);
         }
         // The answer got lost, and nothing was done about it.
         Ok(notes.read::<String>(&key).await?.as_ref() == Some(&case.head))
+    }
+
+    /// The note that `case` waits for its base branch. `asked` when a person was
+    /// asked meanwhile.
+    pub(super) fn wait_for(&self, case: &Case, installation: &str, rule: &str, asked: bool) -> Wait {
+        Wait {
+            repo: self.repo.as_str().to_owned(),
+            number: self.number,
+            base: case.base.clone(),
+            installation: installation.to_owned(),
+            head: case.head.clone(),
+            run_id: self.run_id.to_owned(),
+            rule: rule.to_owned(),
+            checks: case.red().map(Name::from).collect(),
+            since: Utc::now(),
+            tip: case.tip.sha.clone(),
+            moved: None,
+            kept: Utc::now(),
+            asked,
+        }
     }
 
     pub async fn look(&self) -> ApiResult<Look> {

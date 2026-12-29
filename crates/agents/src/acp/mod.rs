@@ -14,4 +14,4 @@ pub mod transport;
 pub mod turn;
 
 pub use connection::{AcpError, Connection, Event, Events};
-pub use transport::{pipe, BoxSocket, Dial, DialError, Frame, FrameSocket, Opened, Resumption, WebSocketDial};
+pub use transport::{pipe, BoxSocket, Dial, DialError, Frame, FrameSocket, Opened, Restart, Resumption, WebSocketDial};

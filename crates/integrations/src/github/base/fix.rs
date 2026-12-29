@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use super::health::{Case, Patient, Standing};
-use super::notes::{fix_key, key, End, Fix, How, Name, Wait, KEEP};
+use super::notes::{fix_key, key, End, Fix, How, Name, KEEP};
 use super::tip::Tip;
 use super::BRANCH;
 use crate::github::api::{Installation, NewPull, Repo};
@@ -178,21 +178,7 @@ impl Blocked<'_> {
             }
             Some(Err(why)) => (None, why),
         };
-        let wait = Wait {
-            repo: self.patient.repo.as_str().to_owned(),
-            number: self.patient.number,
-            base: case.base,
-            installation: self.installation.to_owned(),
-            head: case.head,
-            run_id: self.patient.run_id.to_owned(),
-            rule: self.rule.clone(),
-            checks,
-            since: Utc::now(),
-            tip: case.tip.sha,
-            moved: None,
-            kept: Utc::now(),
-            asked: fix.is_none(),
-        };
+        let wait = self.patient.wait_for(&case, self.installation, &self.rule, fix.is_none());
         self.patient.notes().save_wait(&wait).await?;
         Ok(match fix {
             Some(fix) => waiting(&fix),
