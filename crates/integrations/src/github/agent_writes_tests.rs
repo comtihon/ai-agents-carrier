@@ -41,6 +41,36 @@ async fn agents_write_to_no_branch_that_people_release_from() {
 }
 
 #[tokio::test]
+async fn a_rule_against_force_pushes_alone_does_not_stop_agents() {
+    let force = json!({"type": "non_fast_forward"});
+    let cases = [
+        (false, 200, json!([force]), true),
+        (false, 200, json!([force, force]), true),
+        (false, 200, json!([force, {"type": "pull_request"}]), false),
+        (false, 200, json!([{"type": "deletion"}]), false),
+        (false, 200, json!([{"type": "update"}]), false),
+        (false, 200, json!([]), false),
+        (false, 200, json!(vec![force.clone(); 100]), false),
+        (false, 404, json!({"message": "Not Found"}), false),
+        // Classic protection counts whatever the rulesets say.
+        (true, 200, json!([force]), false),
+    ];
+    for (classic, status, rules, allowed) in cases {
+        let hub = hub().await;
+        let view = json!({"protected": true, "protection": {"enabled": classic}});
+        hub.api.on(&format!("GET {REPO}/branches/updates/1"), 200, view).on(
+            &format!("GET {REPO}/rules/branches/updates/1"),
+            status,
+            rules.clone(),
+        );
+        let answer = ask(&hub, "push_files", json!({"branch": "updates/1"})).await;
+        assert_eq!(answer.is_none(), allowed, "classic {classic}: {status} {rules}");
+        // The names stay out of reach, whatever their rules.
+        assert!(ask(&hub, "push_files", json!({"branch": "main"})).await.is_some());
+    }
+}
+
+#[tokio::test]
 async fn agents_open_pull_requests_but_neither_merge_nor_pose_as_carrier() {
     let hub = hub().await;
     assert_eq!(ask(&hub, "create_pull_request", json!({"head": "ada/feature", "base": "main"})).await, None);

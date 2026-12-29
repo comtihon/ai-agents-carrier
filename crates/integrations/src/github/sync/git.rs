@@ -17,6 +17,9 @@ pub(super) const FILE: &str = "100644";
 /// A regular file with the executable bit.
 const EXECUTABLE: &str = "100755";
 
+/// Rules of a branch GitHub lists at once, its maximum.
+const RULES: usize = 100;
+
 /// What a tree has at a path: a file, a symlink or a submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::github) struct Entry {
@@ -72,13 +75,34 @@ impl Installation {
     }
 
     /// Whether nobody but people and their own workflows write to the branch:
-    /// it is the default branch, `main`, `master`, or rules protect it.
+    /// it is the default branch, `main`, `master`, or rules protect it. A rule
+    /// that only forbids force pushes does not count: carrier never forces.
     pub(in crate::github) async fn is_branch_protected(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
         if is_protected(branch) || self.default_branch(repo).await?.eq_ignore_ascii_case(branch) {
             return Ok(true);
         }
         let path = format!("/repos/{}/branches/{}", repo.as_str(), branch_path(branch));
-        Ok(self.get(&path, "reading the branch").await?["protected"] != false)
+        let view = self.get(&path, "reading the branch").await?;
+        if view["protected"] == false {
+            return Ok(false);
+        }
+        // GitHub sets `protected` for any active rule, and `protection.enabled`
+        // for classic branch protection.
+        Ok(view["protection"]["enabled"] != false || !self.only_force_is_forbidden(repo, branch).await?)
+    }
+
+    /// Whether the rulesets of the branch say nothing but "no force pushes".
+    /// When GitHub names no rule, somebody else has to say why it is protected.
+    async fn only_force_is_forbidden(&self, repo: &Repo, branch: &str) -> ApiResult<bool> {
+        let path = format!("/repos/{}/rules/branches/{}?per_page={RULES}", repo.as_str(), branch_path(branch));
+        let answer = match self.get(&path, "reading the rules of the branch").await {
+            // Not to be taken for a branch that is not there.
+            Err(error) if error.is(404) => return Ok(false),
+            answer => answer?,
+        };
+        let rules = items(&answer);
+        // A full page may not be all of them.
+        Ok(!rules.is_empty() && rules.len() < RULES && rules.iter().all(|rule| rule["type"] == "non_fast_forward"))
     }
 
     /// Let GitHub merge the base branch into the pull request's, if its head
