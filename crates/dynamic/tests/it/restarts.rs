@@ -21,6 +21,7 @@ on_each_database!(
     a_takeover_goes_on_with_running_jobs,
     a_job_of_a_dead_process_is_taken_up_once_its_lease_ends,
     two_processes_take_turns_with_one_plan,
+    runs_whose_jobs_end_together_all_go_on,
 );
 
 async fn world(database: &Database, name: &str) -> World {
@@ -264,4 +265,20 @@ async fn the_result_of_a_job_closed_from_outside_is_not_adopted() {
     // Not a failure of the agent: no retry is used up.
     assert_eq!(reasons(&run, "a"), ["initial", "restart"]);
     assert_eq!(world.get(&child).await.status, RunStatus::Cancelled);
+}
+
+/// A step that starts to watch must not drop what another one has not read.
+async fn runs_whose_jobs_end_together_all_go_on(database: Database) {
+    let world = world(&database, "a").await;
+    world.workers.hold("a");
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        ids.push(world.start(json!({"plan": [code("a", &[]), check("test", &["a"])]})).await);
+    }
+    world.started("a", ids.len()).await;
+    world.workers.release("a");
+    for id in ids {
+        completed(&world.settled(&id).await);
+    }
+    assert_eq!((world.workers.ran("a"), world.workers.ran("test")), (12, 12));
 }
