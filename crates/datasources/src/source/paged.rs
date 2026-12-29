@@ -15,6 +15,7 @@ use crate::jmes::search;
 use crate::model::{DataSourceAuth, DataSourceDefinition};
 use crate::paginate::{pager, Pager};
 use crate::response::{check_schema, read, RequestError};
+use crate::risk::operation_writes;
 
 /// Arguments the pipeline adds to a request.
 #[derive(Default)]
@@ -66,8 +67,12 @@ fn headers(source: &DataSourceDefinition, credential: Option<(String, String)>) 
 
 /// Refuse a request that carries a credential to another server than the one
 /// `base_url` names, which is where the credential was checked against. An
-/// address like `https:` names none, but does with a path behind it.
-fn on_server(source: &DataSourceDefinition, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+/// address like `https:` names none, but does with a path behind it. Also
+/// returns the size of its body.
+fn on_server(
+    source: &DataSourceDefinition,
+    request: reqwest::RequestBuilder,
+) -> Result<(reqwest::RequestBuilder, usize)> {
     let (client, request) = request.build_split();
     let request = request.map_err(|error| {
         // The cause; the error itself would quote the URL.
@@ -75,7 +80,8 @@ fn on_server(source: &DataSourceDefinition, request: reqwest::RequestBuilder) ->
         Error::Invalid(format!("data source '{}': the request cannot be built: {why}", source.id))
     })?;
     if source.auth == DataSourceAuth::None || same_origin(&source.base_url, request.url().as_str()) {
-        return Ok(reqwest::RequestBuilder::from_parts(client, request));
+        let size = request.body().and_then(reqwest::Body::as_bytes).map_or(0, <[u8]>::len);
+        return Ok((reqwest::RequestBuilder::from_parts(client, request), size));
     }
     Err(Error::Forbidden(format!(
         "data source '{}' does not send its credential: the request goes to another server than its base_url names",
@@ -90,15 +96,16 @@ impl<P: Protocol> Shared<P> {
         let arguments = Arguments { page: page.to_vec(), credential: attached.query };
         let timeout = Duration::try_from_secs_f64(source.timeout_seconds).unwrap_or(Duration::from_secs(30));
         let request = self.protocol.build(&self.client, call, arguments)?;
-        let request = on_server(source, request)?;
+        let (request, size) = on_server(source, request)?;
         let request = request.headers(headers(source, attached.header)?).timeout(timeout);
+        call.traffic.sent(size, operation_writes(source, &call.op));
         let response = self.client.send(request).await.map_err(|error| match error {
             Error::Unavailable(why) => {
                 Error::Unavailable(format!("data source '{}' operation '{}': {why}", source.id, call.op.name))
             }
             other => other,
         })?;
-        read(response, source, &call.op).await
+        read(response, source, &call.op, &call.traffic).await
     }
 
     async fn request(&self, call: &Call, page: &[(String, Value)]) -> Result<Value, RequestError> {

@@ -18,6 +18,7 @@ Dependencies point downwards only.
 | `carrier-agents` | runtimes (local, docker, k8s, runner, pool), ACP client, runner hub, concurrency, quota, agent step | `app/steps`, `app/runtime`, `app/services`, `runners.py`, `runtime_pools.py`, `concurrency.py`, `quota_queue.py`, `usage_limits.py` |
 | `carrier-integrations` | GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM providers, MCP client, definition repos | `infrastructure/{github,sentry,brain,messaging,triggers,tools,integrations,git}`, `definition_repos` |
 | `carrier-datasources` | data source definitions, executor, sheets, BigQuery | `infrastructure/datasources`, `sheet_compute_service.py` |
+| `carrier-usage` | what was used, counted apart from the runs, and the statistics about it | none |
 | `carrier-auth` | OIDC, permissions, visibility, grants, teams, login script, signed grants | `infrastructure/auth`, `application/{visibility,grants,teams,login*}.py` |
 | `carrier-store` | storage ports on MongoDB, in memory and on GCS / disk | `infrastructure/persistence`, `checkpointer.py`, `datastream*.py` |
 | `carrier-config` | settings and secrets | `core/config.py`, `core/secrets.py` |

@@ -26,4 +26,5 @@ mod push_order;
 mod release;
 mod requests;
 mod sections;
+mod statistics;
 mod support;

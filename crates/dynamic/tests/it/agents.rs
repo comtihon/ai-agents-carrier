@@ -149,6 +149,7 @@ async fn world(ends: Vec<Result<Launched>>) -> (World, Arc<Runtime>) {
         limits: LimitPolicy::default(),
         judge: Judge { llm: Arc::new(Models(Arc::default())), provider: None, model: None },
         values: store.key_values(),
+        usage: Arc::new(carrier_core::ports::NoUsageLog),
     };
     let executor = AgentExecutor {
         desk,

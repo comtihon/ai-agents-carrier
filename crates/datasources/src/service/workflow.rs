@@ -59,11 +59,12 @@ impl WorkflowSources {
 impl DataSources for WorkflowSources {
     async fn call(&self, call: DataSourceCall) -> Result<Value> {
         let source = self.allowed(&call.source, &call.operation, &call.workflow_id).await?;
+        let executor = self.executor.for_workflow(&call.workflow_id);
         if call.inline {
             let cap = Some(INLINE_BYTES);
-            return self.executor.execute_value(&source, &call.operation, call.params, call.limit, cap).await;
+            return executor.execute_value(&source, &call.operation, call.params, call.limit, cap).await;
         }
-        Ok(self.executor.execute(&source, &call.operation, call.params, call.limit).await?.into_state())
+        Ok(executor.execute(&source, &call.operation, call.params, call.limit).await?.into_state())
     }
 
     async fn is_destructive(&self, source: &str, operation: &str) -> Result<bool> {

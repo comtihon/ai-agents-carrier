@@ -76,6 +76,7 @@ carrier-integrations = { path = "crates/integrations" }
 carrier-net = { path = "crates/net" }
 carrier-steps = { path = "crates/steps" }
 carrier-store = { path = "crates/store" }
+carrier-usage = { path = "crates/usage" }
 carrier-workflow = { path = "crates/workflow" }
 
 [workspace.lints.rust]

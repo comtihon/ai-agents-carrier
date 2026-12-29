@@ -12,14 +12,16 @@
 //! delivered twice starts no second run: runs are unique per workflow and
 //! message.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use carrier_core::model::WorkflowDefinition;
-use carrier_core::ports::{full_topic, Repository, RunStarter, StartRun};
+use carrier_core::ports::{
+    full_topic, NoUsageLog, Repository, RunStarter, StartRun, UsageCount, UsageKey, UsageKind, UsageLog, UsageRecord,
+};
 use carrier_core::step::{Step, StepType};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_steps::triggers::{PubsubConfig, PUBSUB, TRIGGER_INFO, TRIGGER_PAYLOAD};
@@ -87,8 +89,14 @@ impl Trigger {
         (self.workflow_id.clone(), self.step_id.clone())
     }
 
-    /// Start a run; `Ok` also when this message or workflow starts none.
-    async fn start(&self, starter: &dyn RunStarter, payload: &Value, message: &Message) -> Result<()> {
+    /// The event it listens to.
+    fn event_id(&self) -> String {
+        event_of(&self.config, &self.topic)
+    }
+
+    /// Start a run; whether one was. A workflow that is switched off starts
+    /// none, nor does a message that started one before.
+    async fn start(&self, starter: &dyn RunStarter, payload: &Value, message: &Message) -> Result<bool> {
         let now = Utc::now();
         let info = json!({
             "type": "pubsub", "topic": self.topic, "subscription": self.subscription,
@@ -108,11 +116,25 @@ impl Trigger {
             Ok(run) => tracing::info!(run, workflow, message, "a Pub/Sub message started a run"),
             Err(error @ (Error::Conflict(_) | Error::NotFound(_))) => {
                 tracing::info!(workflow, message, %error, "a Pub/Sub message started no run");
+                return Ok(false);
             }
             Err(error) => return Err(error),
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// The id of the event a trigger names, or of the one made of its topic.
+fn event_of(config: &PubsubConfig, topic: &str) -> String {
+    config.event().map_or_else(|| event_id_of(topic), str::to_owned)
+}
+
+/// The ids of the events that trigger `workflow`, each once.
+pub fn events_of(workflow: &WorkflowDefinition) -> BTreeSet<String> {
+    let steps = workflow.steps.iter().filter(|step| step.kind == PUBSUB.info().name);
+    let configs = steps.filter_map(|step| PubsubConfig::of(step).ok());
+    let named = configs.filter(|config| config.event().is_some() || config.topic.is_some());
+    named.map(|config| event_of(&config, config.topic.as_deref().unwrap_or_default())).collect()
 }
 
 type Triggers = Arc<Mutex<BTreeMap<Key, Arc<Trigger>>>>;
@@ -139,6 +161,7 @@ pub struct Subscriber {
     config: SubscriberConfig,
     /// By full subscription path.
     streams: tokio::sync::Mutex<HashMap<String, Stream>>,
+    usage: Arc<dyn UsageLog>,
 }
 
 impl Subscriber {
@@ -150,7 +173,14 @@ impl Subscriber {
         starter: Arc<dyn RunStarter>,
         config: SubscriberConfig,
     ) -> Self {
-        Self { client, events, workflows, starter, config, streams: tokio::sync::Mutex::default() }
+        let (streams, usage) = (tokio::sync::Mutex::default(), Arc::new(NoUsageLog));
+        Self { client, events, workflows, starter, config, streams, usage }
+    }
+
+    /// Tell `usage` what arrives. Only before [`Self::start`].
+    #[must_use]
+    pub fn counted_by(self, usage: Arc<dyn UsageLog>) -> Self {
+        Self { usage, ..self }
     }
 
     /// Subscribe the triggers of every workflow.
@@ -302,6 +332,7 @@ impl Subscriber {
             subscription: first.subscription.clone(),
             triggers: Arc::clone(&triggers),
             drop_invalid: self.config.drop_invalid_messages,
+            usage: Arc::clone(&self.usage),
         };
         let task = tokio::spawn(puller.run(stop.clone()));
         Stream { topic_path: first.topic_path.clone(), created, triggers, stop, task }
@@ -340,6 +371,7 @@ struct Puller {
     subscription: String,
     triggers: Triggers,
     drop_invalid: bool,
+    usage: Arc<dyn UsageLog>,
 }
 
 impl Puller {
@@ -394,6 +426,7 @@ impl Puller {
         }
         let payload = decode(&message.data);
         let (mut usable, mut failed) = (0, 0);
+        let mut outcomes = Vec::new();
         for trigger in &triggers {
             let (workflow, step) = (&trigger.workflow_id, &trigger.step_id);
             if let Err(error) = trigger.schema.as_ref().map_or(Ok(()), |schema| check_payload(&payload, schema)) {
@@ -401,16 +434,50 @@ impl Puller {
                 continue;
             }
             usable += 1;
-            if let Err(error) = trigger.start(self.starter.as_ref(), &payload, message).await {
-                failed += 1;
-                tracing::error!(workflow, step, message = message.message_id, %error, "a Pub/Sub message started no run");
+            match trigger.start(self.starter.as_ref(), &payload, message).await {
+                Ok(started) => outcomes.push((trigger, if started { "started" } else { "none" })),
+                Err(error) => {
+                    failed += 1;
+                    tracing::error!(
+                        workflow, step, message = message.message_id, %error, "a Pub/Sub message started no run"
+                    );
+                }
             }
+        }
+        // One that comes back is counted when it is finished.
+        if failed == 0 && (usable > 0 || self.drop_invalid) {
+            self.count(&message.message_id, &triggers, &outcomes).await;
         }
         if usable == 0 {
             return self.drop_invalid;
         }
         // Delivered again it is harmless to those that started.
         failed == 0
+    }
+}
+
+impl Puller {
+    /// Count a message once for its event, and what each trigger made of it.
+    async fn count(&self, message: &str, triggers: &[Arc<Trigger>], outcomes: &[(&Arc<Trigger>, &'static str)]) {
+        let record = |event: String, workflow: Option<String>, outcome: &str| {
+            let key = UsageKey {
+                kind: UsageKind::Event,
+                event_id: Some(event),
+                workflow_id: workflow,
+                outcome: Some(outcome.to_owned()),
+                ..UsageKey::default()
+            };
+            UsageRecord::now(key, UsageCount::once())
+        };
+        for event in triggers.iter().map(|trigger| trigger.event_id()).collect::<BTreeSet<_>>() {
+            let name = json!([event, message]).to_string();
+            let arrived = record(event, None, "received");
+            // Every trigger with a subscription of its own gets the message.
+            self.usage.record(if message.is_empty() { arrived } else { arrived.once(name) }).await;
+        }
+        for (trigger, outcome) in outcomes {
+            self.usage.record(record(trigger.event_id(), Some(trigger.workflow_id.clone()), outcome)).await;
+        }
     }
 }
 

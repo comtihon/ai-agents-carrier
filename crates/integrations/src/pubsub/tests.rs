@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use carrier_core::model::WorkflowDefinition;
-use carrier_core::ports::{PublishRequest, Publisher, Repository};
+use carrier_core::ports::{PublishRequest, Publisher, Repository, UsageLog, UsageRecord};
 use carrier_core::{json, Error, Value};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -82,6 +82,17 @@ struct Setup {
     legacy: Arc<MemoryRepo<LegacyEvent>>,
     starter: Arc<Starter>,
     subscriber: Subscriber,
+    usage: Arc<Recorded>,
+}
+
+#[derive(Default)]
+struct Recorded(Mutex<Vec<UsageRecord>>);
+
+#[async_trait::async_trait]
+impl UsageLog for Recorded {
+    async fn record(&self, usage: UsageRecord) {
+        self.0.lock().unwrap().push(usage);
+    }
 }
 
 const OWN: &str = "projects/proj/subscriptions/aac-wf-t";
@@ -103,7 +114,9 @@ impl Setup {
         let catalogue = Events::new(events.clone(), legacy.clone());
         let workflows = Arc::new(MemoryRepo::default());
         let subscriber = Subscriber::new(client.clone(), catalogue, workflows, starter.clone(), config);
-        Self { _server: server, google, client, events, legacy, starter, subscriber }
+        let usage = Arc::new(Recorded::default());
+        let subscriber = subscriber.counted_by(usage.clone());
+        Self { _server: server, google, client, events, legacy, starter, subscriber, usage }
     }
 
     fn send(&self, id: &str, body: &str) {
@@ -258,6 +271,35 @@ async fn triggers_of_one_subscription_share_its_messages() {
     setup.subscriber.remove("wf-b").await;
     assert!(setup.on().await.is_empty());
     assert!(setup.google.deleted.lock().unwrap().is_empty(), "not carrier's to delete");
+}
+
+#[tokio::test]
+async fn what_arrives_is_counted_with_what_it_starts() {
+    let setup = Setup::new(|_| {}).await;
+    let shared = "projects/proj/subscriptions/shared";
+    setup.google.subscriptions.lock().unwrap().insert(shared.into(), json!({}));
+    for (id, required) in [("wf-a", "a"), ("wf-b", "b")] {
+        let step = trigger(json!({"topic": "orders", "subscription": "shared", "schema": {"required": [required]}}));
+        let workflow = named(id, json!([step]));
+        assert_eq!(events_of(&workflow).into_iter().collect::<Vec<_>>(), ["pubsub-orders"]);
+        setup.subscriber.sync(&workflow).await;
+    }
+    assert!(setup.verdict("m-1", r#"{"a": 1}"#).await);
+    *setup.starter.refuse.lock().unwrap() = Some(Error::Conflict("disabled".into()));
+    assert!(setup.verdict("m-2", r#"{"b": 1}"#).await);
+    let records = std::mem::take(&mut *setup.usage.0.lock().unwrap());
+    let text = |id: &Option<String>| id.clone().unwrap_or_default();
+    let seen: Vec<_> = records.iter().map(|r| (text(&r.key.workflow_id), text(&r.key.outcome))).collect();
+    let expected = [("", "received"), ("wf-a", "started"), ("", "received"), ("wf-b", "none")];
+    assert_eq!(seen, expected.map(|(workflow, outcome)| (workflow.to_owned(), outcome.to_owned())));
+    assert!(records.iter().all(|r| r.key.event_id.as_deref() == Some("pubsub-orders")));
+    // The same message on another subscription is counted once by its name.
+    assert_eq!(records[0].once.as_deref(), Some(r#"["pubsub-orders","m-1"]"#));
+
+    // One that comes back is not counted yet.
+    *setup.starter.refuse.lock().unwrap() = Some(Error::Unavailable("database down".into()));
+    assert!(!setup.verdict("m-3", r#"{"b": 1}"#).await);
+    assert!(setup.usage.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

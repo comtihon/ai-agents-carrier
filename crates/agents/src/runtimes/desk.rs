@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use carrier_core::ports::{AgentTask, KeyValueStore, PublishSpec, Repository, RunStore, WorkspaceArchives};
+use carrier_core::ports::{AgentTask, KeyValueStore, PublishSpec, Repository, RunStore, UsageLog, WorkspaceArchives};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::mask::masker;
 use carrier_steps::TopicPublisher;
@@ -76,6 +76,8 @@ pub struct Desk {
     pub judge: Judge,
     /// Pictures for agents, and the models agents said they offer.
     pub values: Arc<dyn KeyValueStore>,
+    /// Told what every attempt of an agent used.
+    pub usage: Arc<dyn UsageLog>,
 }
 
 /// One task on its way through a runtime.

@@ -20,6 +20,8 @@ use crate::quota::{Capacity, QuotaQueue, QuotaRelease};
 use crate::runtimes::{LaunchOptions, Runtimes};
 use crate::testing::{agent_with, Bench, GitHub, Memory, Secrets};
 
+#[path = "metering_tests.rs"]
+mod metering;
 #[path = "waits_tests.rs"]
 mod waits;
 
@@ -130,6 +132,7 @@ impl RunResumer for Quiet {
 struct Trial {
     bench: Arc<Bench>,
     runtime: Arc<Scripted>,
+    agents: AgentExecutor,
     step: AgentStep,
     queue: QuotaQueue,
 }
@@ -154,8 +157,8 @@ async fn trial(ends: impl IntoIterator<Item = Result<Launched>>) -> Trial {
             memory: Arc::new(Memory),
         },
     };
-    let step = AgentStep::new(QueuedExecutor { agents, queue: queue.clone() }, Arc::new(Quiet));
-    Trial { bench, runtime, step, queue }
+    let step = AgentStep::new(QueuedExecutor { agents: agents.clone(), queue: queue.clone() }, Arc::new(Quiet));
+    Trial { bench, runtime, agents, step, queue }
 }
 
 fn context(state: Value) -> NodeContext {
