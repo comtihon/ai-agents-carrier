@@ -51,19 +51,20 @@ impl RunService {
     }
 
     async fn take_over(&self, candidate: &Run) -> Result<bool> {
-        if candidate.status != RunStatus::Running {
+        // `None`: a peer was faster, or the run moved on.
+        let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(false) };
+        // Until it was claimed, its executor could still pause or continue it:
+        // only what it is now counts.
+        if run.status != RunStatus::Running {
             // It had paused, but its executor died before letting go of it.
-            let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(false) };
             self.leave_paused(&RunWriter::new(Arc::clone(&self.deps().runs), &run)).await?;
             return Ok(true);
         }
         let max = self.0.config.max_recoveries;
-        if max > 0 && candidate.recovery_attempts >= max {
-            self.quarantine(candidate).await?;
+        if max > 0 && run.recovery_attempts >= max {
+            self.quarantine(run).await?;
             return Ok(false);
         }
-        // `None`: a peer was faster, or the run moved on.
-        let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(false) };
         let attempt = self.deps().runs.count_recovery(&run.id).await?;
         tracing::warn!(run = %run.id, workflow = %run.graph_id, attempt, "taking an abandoned run over");
         self.close_orphans(&run, "Parent run taken over by another replica, which has no use for this job").await;
@@ -119,9 +120,8 @@ impl RunService {
 
     /// Give up a run that keeps taking its server down, and stop its workflow
     /// from starting more of them.
-    async fn quarantine(&self, candidate: &Run) -> Result<()> {
-        let Some(run) = self.claim(&candidate.id, false).await? else { return Ok(()) };
-        let attempts = candidate.recovery_attempts;
+    async fn quarantine(&self, run: Run) -> Result<()> {
+        let attempts = run.recovery_attempts;
         let error = format!(
             "auto-failed: crashed the server on {attempts} consecutive recoveries (workflow '{}' disabled to prevent \
              a restart loop)",
