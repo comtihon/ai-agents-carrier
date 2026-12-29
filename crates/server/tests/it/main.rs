@@ -13,6 +13,7 @@ mod agents_world;
 mod apps;
 mod binary;
 mod chat;
+mod concurrency;
 mod dynamic;
 mod golden;
 mod integrations;

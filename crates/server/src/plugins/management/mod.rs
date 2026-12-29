@@ -10,6 +10,7 @@ mod audit;
 mod bindings;
 mod catalogue;
 mod compute;
+mod concurrency;
 mod events;
 mod grants;
 mod messages;
@@ -65,6 +66,7 @@ impl Default for Toolbox {
             approvals::tools(),
             agents::tools(),
             runners::tools(),
+            concurrency::tools(),
             pools::tools(),
             sources::tools(),
             bindings::tools(),
