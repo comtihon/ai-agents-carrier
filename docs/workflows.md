@@ -631,6 +631,10 @@ the UI.
 
 ## Script library
 
+The list can be searched by words in names, descriptions and code. When a super admin chose a model for it
+(section `library` of `/api/v1/settings`: `{"search_llm": {"provider": "…", "model": "…"}}`), people can also describe
+what they need, and the model picks among the scripts they may use. The code of those scripts is sent to that model.
+
 Reusable scripts live in MongoDB (`script_definitions`) and are referenced by
 `script_id` from `python` steps and `python` parts of `combined_datasource`
 steps. Each has a name, a description and the code. Saving from a Python node is
