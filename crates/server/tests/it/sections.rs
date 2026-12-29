@@ -3,6 +3,7 @@
 use carrier_core::model::AgentDefinition;
 use carrier_core::ports::{ChatMessage, ChatRole};
 use carrier_core::{json, Value};
+use carrier_usage::{Spender, SpentOn, Tokens};
 
 use crate::access::{Guarded, ADMINS_WRITE};
 use crate::chat::{Outside, Script};
@@ -119,6 +120,16 @@ async fn scripts_are_found_by_words_and_by_a_model_among_those_the_caller_sees()
     let asked = script.last();
     assert_eq!(asked.model.as_deref(), Some("small"));
     assert!(!asked.messages[0].content.contains("pay_invoice"));
+
+    // It is counted for who asked, and is nothing of the runs.
+    let spent = |user: &str| {
+        let user = Spender::User(user.to_owned());
+        let since = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+        let ledger = &guarded.api.app.services.usage;
+        async move { ledger.spent(&user, SpentOn::Everything, since).await.unwrap() }
+    };
+    assert_eq!(spent("bob").await, Tokens { input: 10, cached_input: 3, output: 2, total: 12 });
+    assert_eq!(spent("ann").await, Tokens::default());
 }
 
 #[tokio::test]

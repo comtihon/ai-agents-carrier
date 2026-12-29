@@ -80,6 +80,8 @@ pub(super) struct Items<T> {
 pub(super) struct Facts {
     pub now: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
+    /// Since when every use is recorded.
+    pub recorded_since: Option<DateTime<Utc>>,
     /// Some workflow, pool or connected app names it.
     pub referenced: bool,
     pub touched: Option<DateTime<Utc>>,
@@ -115,6 +117,10 @@ pub(super) fn judge(rule: &ItemRule, facts: &Facts) -> Verdict {
     if last_used > since {
         return Verdict::Keep;
     }
+    // Later uses may have gone unnoticed.
+    if facts.recorded_since.is_none_or(|recorded| recorded > since) {
+        return Verdict::Unknown;
+    }
     let mut reason = format!("not used since {}", last_used.format("%Y-%m-%d"));
     if by_reference {
         reason.push_str(", in no workflow");
@@ -129,6 +135,8 @@ fn texts(value: &Value, into: &mut BTreeSet<String>) {
     match value {
         Value::String(text) => {
             into.insert(text.clone());
+            // As the name of a role is read.
+            into.insert(text.trim().to_lowercase());
         }
         Value::Array(items) => items.iter().for_each(|item| texts(item, into)),
         Value::Object(fields) => fields.values().for_each(|item| texts(item, into)),
@@ -142,8 +150,8 @@ pub(super) struct References {
     /// By workflows, pools and connected apps.
     stored: BTreeSet<String>,
     /// By what uses items without a workflow, or will. The use of these may
-    /// not be recorded, so "unused" does not apply either; nor to those of the
-    /// definitions unfinished runs still work with.
+    /// not be recorded, so "unused" does not apply either; nor to what
+    /// unfinished runs still work with.
     needed: BTreeSet<String>,
 }
 
@@ -158,12 +166,19 @@ impl Autoclean {
 
     pub(super) async fn references(&self, unfinished: &[Run]) -> Result<References> {
         let (mut stored, mut needed) = (BTreeSet::new(), BTreeSet::new());
+        let mut workflows = BTreeMap::new();
         for workflow in self.workflows.list_all().await? {
-            texts(&json!([workflow.steps, workflow.on_finish]), &mut stored);
+            let mut named = BTreeSet::new();
+            texts(&json!([workflow.steps, workflow.on_finish]), &mut named);
+            stored.extend(named.iter().cloned());
+            workflows.insert(workflow.id, named);
         }
         let pools: Arc<dyn Repository<RuntimePool>> = self.store.repository();
+        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for pool in pools.list_all().await? {
-            stored.extend(pool.members.into_iter().map(|member| member.agent_id));
+            let agents: Vec<_> = pool.members.into_iter().map(|member| member.agent_id).collect();
+            stored.extend(agents.iter().cloned());
+            members.insert(pool.id, agents);
         }
         let apps: Arc<dyn Repository<ConnectedApp>> = self.store.repository();
         texts(&json!(apps.list_all().await?), &mut stored);
@@ -172,11 +187,24 @@ impl Autoclean {
         self.raw::<RawIntegration>(&mut needed).await?;
         self.raw::<RawDraft>(&mut needed).await?;
         for run in unfinished {
+            // It may go on with its workflow as that is now.
+            needed.insert(run.graph_id.clone());
             // Lists leave the definition out.
             if let Some(run) = self.run_store.get(&run.id).await? {
                 texts(&json!([run.workflow_definition, run.dynamic]), &mut needed);
             }
         }
+        // A run may start another workflow.
+        while let Some(id) = workflows.keys().find(|id| needed.contains(*id)).cloned() {
+            needed.extend(workflows.remove(&id).unwrap_or_default());
+        }
+        // The members of a pool work for the agents that run there, and for
+        // the chat when the pool answers in it.
+        let agents = self.agents.list_all().await?;
+        let working = agents.iter().filter(|agent| agent.called().into_iter().any(|name| needed.contains(name)));
+        let mut places: BTreeSet<String> = working.filter_map(|agent| agent.pool_id.clone()).collect();
+        places.extend(members.keys().filter(|pool| needed.contains(*pool)).cloned());
+        needed.extend(places.iter().filter_map(|pool| members.remove(pool)).flatten());
         Ok(References { stored, needed })
     }
 
@@ -193,13 +221,15 @@ impl Autoclean {
         }
         let pins = self.pinned(T::SORT).await?;
         let last_used: BTreeMap<String, DateTime<Utc>> = self.usage.last_used(T::SORT).await?;
+        let recorded_since = self.usage.recorded_since().await?;
         for item in stored.list().await? {
             let is_named = |names: &BTreeSet<String>| item.called().into_iter().any(|name| names.contains(name));
             if item.is_foreign() || pins.contains(item.id()) || is_named(&references.needed) {
                 continue;
             }
             let last_used = last_used.get(item.id()).copied();
-            let facts = Facts { now, last_used, referenced: is_named(&references.stored), touched: item.touched() };
+            let (referenced, touched) = (is_named(&references.stored), item.touched());
+            let facts = Facts { now, last_used, recorded_since, referenced, touched };
             match judge(rule, &facts) {
                 Verdict::Keep => {}
                 Verdict::Unknown => items.unknown += 1,
@@ -223,7 +253,8 @@ mod tests {
     fn judged(mode: ItemMode, last_used: Option<i64>, referenced: bool, touched: Option<i64>) -> Verdict {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let ago = |days| now - TimeDelta::days(days);
-        let facts = Facts { now, last_used: last_used.map(ago), referenced, touched: touched.map(ago) };
+        let recorded_since = Some(ago(500));
+        let facts = Facts { now, last_used: last_used.map(ago), recorded_since, referenced, touched: touched.map(ago) };
         judge(&ItemRule { mode, days: 30 }, &facts)
     }
 
@@ -236,6 +267,22 @@ mod tests {
         for mode in [ItemMode::Unused, ItemMode::Both] {
             assert_eq!(judged(mode, None, false, Some(400)), Verdict::Unknown);
             assert_eq!(judged(mode, None, false, None), Verdict::Unknown);
+        }
+    }
+
+    #[test]
+    fn nothing_is_unused_before_use_was_recorded_that_long() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let ago = |days| now - TimeDelta::days(days);
+        for mode in [ItemMode::Unused, ItemMode::Both] {
+            let verdict = |recorded_since| {
+                let last_used = Some(ago(60));
+                let facts = Facts { now, last_used, recorded_since, referenced: false, touched: Some(ago(400)) };
+                judge(&ItemRule { mode, days: 30 }, &facts)
+            };
+            assert_eq!(verdict(None), Verdict::Unknown);
+            assert_eq!(verdict(Some(ago(29))), Verdict::Unknown);
+            assert!(cleaned(&verdict(Some(ago(30)))));
         }
     }
 

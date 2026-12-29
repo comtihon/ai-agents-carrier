@@ -10,7 +10,7 @@ use super::pack::{Pack, PackWorkflow};
 use super::scopes::{IntegrationScopes, GLOBAL};
 use crate::maintenance::{MaintenanceJobs, SYSTEM};
 
-const FILES: [&str; 14] = [
+const FILES: [&str; 15] = [
     include_str!("system/waiting-agents.yaml"),
     include_str!("system/quota-queue.yaml"),
     include_str!("system/agent-volumes.yaml"),
@@ -25,6 +25,7 @@ const FILES: [&str; 14] = [
     include_str!("system/data-streams.yaml"),
     include_str!("system/orphan-jobs.yaml"),
     include_str!("system/autoclean.yaml"),
+    include_str!("system/usage-statistics.yaml"),
 ];
 
 /// The housekeeping workflows for the jobs this deployment has. One whose job

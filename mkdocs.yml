@@ -36,6 +36,7 @@ nav:
       - Runtime pools: agent-pools.md
       - Data sources: data-sources.md
       - Events: events.md
+      - Chat: chat.md
   - Integrations:
       - MCP integrations: mcp-integrations.md
       - Sentry: sentry.md
@@ -48,6 +49,7 @@ nav:
       - Add-ons: add-ons.md
   - Access control: access-control.md
   - Autoclean: autoclean.md
+  - Statistics: statistics.md
   - Deployment (Helm): deployment.md
   - Moving to the Rust version: migration-to-rust.md
   - API reference: api.md

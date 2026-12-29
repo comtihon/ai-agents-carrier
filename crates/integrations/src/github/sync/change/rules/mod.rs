@@ -13,7 +13,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub(super) use actions::pins;
+pub(super) use actions::{pins, updates, Dependency};
 
 /// A kind of change that a step may allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -57,6 +57,8 @@ pub(super) struct Versions<'a> {
     /// On the base branch.
     pub before: &'a str,
     pub after: &'a str,
+    /// The only versions that may come into it, if not any.
+    pub only: Option<&'a BTreeSet<Dependency>>,
 }
 
 /// The rules for a type of file. Another type gets a variant of its own.

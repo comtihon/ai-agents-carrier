@@ -86,7 +86,10 @@ type Posted = (String, Option<String>, Value);
 
 /// Slack, as far as the callbacks need it.
 #[derive(Default)]
-struct Chat(Mutex<Vec<Posted>>);
+struct Chat(Mutex<Vec<Posted>>, Mutex<Option<Meanwhile>>);
+
+/// What somebody else does while the next message is on its way.
+type Meanwhile = futures::future::BoxFuture<'static, ()>;
 
 #[async_trait]
 impl Messaging for Chat {
@@ -94,6 +97,10 @@ impl Messaging for Chat {
         "slack"
     }
     async fn post(&self, channel: &str, thread: Option<&str>, body: Value) -> Result<String> {
+        let meanwhile = self.1.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
         self.0.lock().unwrap().push((channel.into(), thread.map(str::to_owned), body));
         Ok("1700000000.000100".into())
     }

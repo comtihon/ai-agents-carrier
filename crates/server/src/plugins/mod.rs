@@ -13,6 +13,7 @@ pub mod dynamic;
 pub mod integrations;
 pub mod management;
 mod python_json;
+pub mod statistics;
 
 use std::sync::{Arc, OnceLock};
 
@@ -92,8 +93,9 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Box::new(dynamic::DynamicPlugin::new(Arc::clone(&links))),
         Box::new(apps::AppsPlugin::new(Arc::clone(&links))),
         // Until something records the use of scripts and agents.
-        Box::new(autoclean::AutocleanPlugin::new(Arc::new(autoclean::Unrecorded))),
+        Box::new(autoclean::AutocleanPlugin::default()),
         Box::new(management::ManagementPlugin::new(Arc::clone(&toolbox), Arc::clone(&links))),
         Box::new(chat::ChatPlugin::new(toolbox, links)),
+        Box::new(statistics::StatisticsPlugin),
     ]
 }

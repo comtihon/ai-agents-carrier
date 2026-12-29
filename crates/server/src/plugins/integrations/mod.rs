@@ -204,7 +204,8 @@ impl IntegrationsPlugin {
             Arc::clone(&base.workflows),
             Arc::clone(&base.runs) as _,
             deployment::subscriber(&base.settings),
-        );
+        )
+        .counted_by(Arc::clone(&base.usage) as _);
         let subscription = Subscription {
             subscriber: Arc::new(subscriber),
             workflows: Arc::clone(&base.workflows),

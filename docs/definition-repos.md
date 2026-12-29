@@ -79,7 +79,7 @@ submodules, no hooks), parses every file and then, per item:
   is gone.
 
 Carrier-local state is kept across syncs and never written back: whether a
-workflow is on, an agent's `max_concurrency`, grants, and a workflow's canvas
+workflow is on, `max_concurrency` of agents and workflows, grants, and a workflow's canvas
 layout (`ui`) unless another change is written with it.
 
 A file that does not parse or validate is skipped and reported; the rest of

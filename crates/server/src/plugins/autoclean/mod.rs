@@ -41,7 +41,7 @@ use crate::app::{AgentTargets, Base, Extensions, Plugin, Services};
 
 pub use self::records::Kind as CleanedKind;
 pub use self::settings::AutocleanSettings;
-pub use self::usage::{LastUse, Unrecorded};
+pub use self::usage::LastUse;
 
 /// How long a cleaned script or agent can be restored.
 pub const TRASH_DAYS: i64 = 30;
@@ -160,7 +160,7 @@ impl Autoclean {
         allowed(caller)?;
         Ok(json!({
             "last_run": self.log(caller, 1).await?.pop(),
-            "usage_known": self.usage.is_recorded().await?,
+            "usage_known": self.usage.recorded_since().await?.is_some(),
             "trash": self.trash.list().await?.len(),
             "trash_days": TRASH_DAYS,
         }))
@@ -411,14 +411,22 @@ impl MaintenanceJob for SweepJob {
 
 /// See the module.
 pub struct AutocleanPlugin {
-    usage: Arc<dyn LastUse>,
+    /// Instead of the usage statistics.
+    usage: Option<Arc<dyn LastUse>>,
     clock: Clock,
     built: OnceLock<Arc<Autoclean>>,
 }
 
+impl Default for AutocleanPlugin {
+    fn default() -> Self {
+        Self { usage: None, clock: Utc::now, built: OnceLock::new() }
+    }
+}
+
 impl AutocleanPlugin {
+    /// Goes by what `usage` says instead of by the usage statistics.
     pub fn new(usage: Arc<dyn LastUse>) -> Self {
-        Self { usage, clock: Utc::now, built: OnceLock::new() }
+        Self { usage: Some(usage), ..Self::default() }
     }
 
     #[must_use]
@@ -430,7 +438,8 @@ impl AutocleanPlugin {
 #[async_trait]
 impl Plugin for AutocleanPlugin {
     async fn extend(&self, base: &Base) -> Result<Extensions> {
-        let autoclean = Arc::new(Autoclean::new(base, Arc::clone(&self.usage), self.clock));
+        let usage = self.usage.clone().unwrap_or_else(|| Arc::clone(&base.usage) as _);
+        let autoclean = Arc::new(Autoclean::new(base, usage, self.clock));
         let _ = self.built.set(Arc::clone(&autoclean));
         let routes = routes::all(&autoclean, &base.settings.app.api_prefix);
         Ok(Extensions {

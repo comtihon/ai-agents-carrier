@@ -12,6 +12,7 @@ use carrier_auth::teams::Teams;
 use carrier_auth::visibility::VisibilityRules;
 use carrier_auth::Authenticator;
 use carrier_config::Settings;
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::model::{AgentDefinition, WorkflowDefinition};
 use carrier_core::ports::{
     LlmProvider, MaintenanceJob, McpTools, Messaging, Publisher, Repository, RunListener, ScriptRunner, SecretSource,
@@ -33,6 +34,7 @@ use carrier_steps::notify::{NotifyConfig, SuspensionNotifier};
 use carrier_steps::sandbox::{HostScripts, Sandbox, SandboxConfig};
 use carrier_steps::scripts::{PythonRunner, ScriptDefinition, ScriptLibrary};
 use carrier_steps::{ConversationCleanup, MetaLlm, StepDeps, StreamLimits, TopicPublisher};
+use carrier_usage::Ledger;
 use carrier_workflow::instance::{InstanceConfig, InstanceIdentity, InstanceTakeover};
 use carrier_workflow::maintenance::{MaintenanceJobs, MaintenanceStep};
 use carrier_workflow::outputs::{OutputLimits, StepOutputs};
@@ -51,8 +53,9 @@ use super::extensions::{Base, Extensions, Plugin};
 use super::foundation::{retention, Foundation};
 use super::run_jobs::{run_jobs, RunSlot};
 use super::{App, Services};
+use crate::drafts::Drafts;
 use crate::http::{serve_routes, Routes};
-use crate::sections::{AgentSettings, LibraryCheck, LibrarySettings};
+use crate::sections::{AgentSettings, ChatCheck, ChatSettings, LibraryCheck, LibrarySettings};
 use crate::stars::Stars;
 
 /// Memory for stored step outputs that were read back.
@@ -127,6 +130,7 @@ async fn base(foundation: &Foundation, plugins: &[Box<dyn Plugin>]) -> Result<Ba
         directory,
         catalog: Arc::new(catalog),
         access: Arc::new(VisibilityRules),
+        usage: Arc::new(Ledger::new(store.repository(), store.repository(), store.key_values())),
         admin_settings: AdminSettings::new(store.repository()),
         runs: DeferredRuns::new(),
         sender: Arc::new(sender),
@@ -242,7 +246,8 @@ fn sources(base: &Base, foundation: &Foundation, sandbox: &Arc<dyn ScriptRunner>
         model: sheets_compute.model.clone().unwrap_or_else(|| llm.meta_model.clone()),
     };
     let (http, streams) = (base.http.clone(), Arc::clone(&base.streams));
-    let executor = Executor::new(http, Arc::clone(&credentials), streams, Arc::clone(sandbox), compute);
+    let executor = Executor::new(http, Arc::clone(&credentials), streams, Arc::clone(sandbox), compute)
+        .counted_by(Arc::clone(&base.usage) as _);
     Sources { executor, credentials }
 }
 
@@ -285,6 +290,12 @@ fn stream_limits(settings: &Settings) -> StreamLimits {
 
 /// Built the same way for the steps of every plugin.
 impl Base {
+    /// The same for the slots of every kind of concurrency limit.
+    pub fn slot_timing(&self) -> SlotTiming {
+        let agents = &self.settings.agents;
+        SlotTiming::new(agents.concurrency_ttl, agents.concurrency_poll)
+    }
+
     /// Tells people that a run waits for them. What was sent is remembered in
     /// the database, so any number of these send nothing twice.
     pub fn notifier(&self, chat: Option<Arc<dyn Messaging>>, meta_llm: MetaLlm) -> SuspensionNotifier {
@@ -334,7 +345,8 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         Arc::clone(&base.streams),
         extensions.workspaces.clone(),
         sandbox_timeout,
-    );
+    )
+    .counted_by(Arc::clone(&base.usage) as _);
 
     // Step types, then the jobs one of them runs.
     let mut registry = StepRegistry::new();
@@ -391,6 +403,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
             workflows: Arc::clone(&base.workflows),
             checkpoints: store.checkpointer(),
             values: store.key_values(),
+            leases: store.leases(),
             compiler: compiler.clone(),
             outputs: stored_outputs,
             access: Arc::clone(&base.access),
@@ -402,6 +415,7 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
             heartbeat: ownership.heartbeat,
             takeover_interval: ownership.takeover_interval,
             max_recoveries: ownership.recovery_max_attempts,
+            slots: base.slot_timing(),
             ..RunConfig::new(&base.instance_id)
         },
     ));
@@ -474,12 +488,17 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
         login: access.login,
         admin_settings: base.admin_settings,
         stars: Stars::new(store.repository()),
-        settings_desk: SettingsDesk::new(store.repository(), sections(&llms).into_iter().chain(extensions.sections))?,
+        drafts: Drafts::new(store.repository()),
+        settings_desk: SettingsDesk::new(
+            store.repository(),
+            sections(&llms, store, &base.agents).into_iter().chain(extensions.sections),
+        )?,
         workflows: Scoped::new(Arc::clone(&base.workflows), Arc::clone(&base.catalog)),
         stored_workflows: base.workflows,
         agents: Scoped::new(base.agents, Arc::clone(&base.catalog)),
         scripts: Scoped::new(store.repository(), Arc::clone(&base.catalog)),
         catalog: base.catalog,
+        usage: base.usage,
         targets: extensions.targets.unwrap_or_else(|| Arc::new(NoTargets)),
         managed: extensions.managed.unwrap_or_else(|| Arc::new(NothingManaged)),
         definitions: Definitions::new(compiler, Some(Arc::new(library))),
@@ -508,13 +527,23 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     let routes =
         Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
     let (router, routes) = serve_routes(routes, Arc::clone(&services))?;
-    Ok(App { services, router, routes, execution, background: extensions.background })
+    Ok(App { services, router, routes, execution, background: extensions.background, upgrades: extensions.upgrades })
 }
 
 /// The settings of what is built in.
-fn sections(llms: &Arc<dyn LlmProvider>) -> Vec<SectionEntry> {
+fn sections(
+    llms: &Arc<dyn LlmProvider>,
+    store: &carrier_store::Store,
+    agents: &Arc<dyn Repository<AgentDefinition>>,
+) -> Vec<SectionEntry> {
     let library = SectionEntry::of::<LibrarySettings>().checked(Arc::new(LibraryCheck(Arc::clone(llms))));
-    vec![SectionEntry::of::<AgentSettings>(), library]
+    let chat = SectionEntry::of::<ChatSettings>().checked(Arc::new(ChatCheck {
+        llms: Arc::clone(llms),
+        agents: Arc::clone(agents),
+        runners: store.repository(),
+        pools: store.repository(),
+    }));
+    vec![SectionEntry::of::<AgentSettings>(), library, chat]
 }
 
 /// What the deployment sets for housekeeping people can change afterwards.

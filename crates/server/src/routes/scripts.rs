@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use carrier_auth::access::ScopeRequest;
 use carrier_core::model::Visibility;
-use carrier_core::ports::Llm;
+use carrier_core::ports::{Llm, UsageKind, UsageLog};
 use carrier_core::{json, Error, Object, Value};
 use carrier_net::mask::masker;
 use carrier_steps::scripts::{search, slugify, ScriptDefinition};
@@ -16,6 +16,7 @@ use super::{answer, managed, wants_summary};
 use crate::app::Services;
 use crate::http::{ApiResult, App, Json, Param, Params, Routes, User};
 use crate::sections::LibrarySettings;
+use crate::spending::answered;
 
 pub fn routes() -> Routes {
     Routes::default()
@@ -107,6 +108,7 @@ async fn ai_search(State(app): App, User(caller): User, Json(body): Json<Questio
     let (llm, model) = search_llm(&app).await?;
     let scripts = app.scripts.list(&caller).await?;
     let found = search::ask(&*llm, model, scripts, &body.messages).await?;
+    app.usage.record(answered(&caller, UsageKind::Llm, &found.usage)).await;
     let present = Presenter::new(&app, &caller).await?;
     let mut rows = Vec::with_capacity(found.scripts.len());
     for (script, why) in &found.scripts {

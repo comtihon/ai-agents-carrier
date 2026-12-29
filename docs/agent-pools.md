@@ -58,7 +58,8 @@ so parallel steps of one run agree on a member, and a carrier restart
 re-attaches to it. While a step waits for a member, the run state carries
 `_pool_wait_<step>` (`pool_id`, `pool_name`, `since`, `wait_s`).
 
-Concurrency limits still apply: a pool step on a member counts against that
+Concurrency limits apply twice: `max_concurrency` of the pool agent holds for all
+its steps on whatever member, and a step on a member counts against that
 machine's agent (`runner:<runner_id>:<acp_agent>`), see
 [Concurrency limits](agents.md#concurrency-limits).
 

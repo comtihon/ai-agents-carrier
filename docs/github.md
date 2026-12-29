@@ -621,11 +621,12 @@ your own workflow from it, bring it to version 2 in this order:
    `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
    request need a person.
 5. [What version 4 adds](#own-workflow-4): checks that run again after a failure of a
-   runner, and edits of workflow files that are corrected instead of left to a person.
+   runner, and edits of workflow files that are corrected instead of left to a person. Then
+   [what version 5 adds](#own-workflow-5), two texts.
 6. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
 
 Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
-together. The result works like version 4, except for [updates of forks](github-setup.md#forks):
+together. The result works like version 5, except for [updates of forks](github-setup.md#forks):
 these need the shipped workflow.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
@@ -802,6 +803,23 @@ correct them twice.
   say exactly which edits would pass, write them in feedback and return handback_to: ["coder"]. When
   it is not safe, when you are in doubt or when a person has to decide, return handback_to: [] and
   say why.* `coder` is the id of the job in the `plan` of `repair`.
+
+#### From version 4 to 5 in a workflow of your own {#own-workflow-5}
+
+Only texts change, no step and no route. Without them everything works as before, but the coder
+does not know that it may update a workflow file which only the base branch has, and a person is asked
+when the guard wants that.
+
+- The coder is told, after what it hears about files in conflict: *While a workflow file is in
+  conflict, the edits come with a merge of the base branch. Then look there for workflow files this
+  branch does not have, and propose edits of those, too, if they use what this pull request updates in
+  workflow files: the same version, and nothing else.*
+- The guard is told: *A file that only the base branch has can be among them when others are in
+  conflict, for the versions this pull request brings.*
+- The comment for the person (`tell_guard`) has `{guard_question}` and
+  `{guard.jobs.guard.output.feedback}`. The first says why the step ended when the guard could not
+  answer at all; it needs `needs_human_question: guard_question` in the `output_mapping` of
+  `workflow_guard`.
 
 #### The approval in a workflow of your own {#approval-own-workflow}
 
@@ -1422,7 +1440,7 @@ templates in them are refused when it is saved.
 | `committed` | Of `commit_change`; `head_sha` is the commit. |
 | `refused` | `reason` lists every rule that is broken, with file and line, or says why the pull request cannot take the change. |
 | `unusable` | The edits do not fit the files, for example because the text to find is not there. Whoever proposed them can correct that; `reason` says what is wrong. |
-| `outdated` | The head moved, or the base branch changed workflow files: `sync_branch`, then check again. |
+| `outdated` | The head moved, the base branch changed workflow files, or it moved and the checked change does not fit any more: `sync_branch`, then check again. |
 | `unavailable` | The App is missing, not installed on the repository or lacks a permission. `reason` says which. |
 
 `check_change` also returns `head_sha`, `base_sha`, `files`, `diff` (complete,
@@ -1436,6 +1454,15 @@ an agent that gets the `diff`, or a `human_approval`.
 When the pull request conflicts with its base branch in these files only, the
 edits are about the base branch's version, and the commit is the merge. A
 conflict in any other file has to be resolved first.
+
+Such a merge also brings workflow files that are new on the base branch and that the
+pull request does not have. An edit may be of one of those, too, so that an action gets the
+same version everywhere. The rules below hold, and one more: only versions that
+the pull request itself changes in other workflow files may change there, to exactly
+the version it brings. A tool given to an action counts as that action's: `node-version` of
+`actions/setup-node` allows no `node-version` of another action. Such a change is checked and
+committed for one commit of the base branch; when that moved, `commit_change` answers
+`outdated`. No edit adds a file or brings back one that either side deleted.
 
 **The rules** exist for workflow files of GitHub Actions, directly in
 `.github/workflows`; every other file is refused. The result is compared with the

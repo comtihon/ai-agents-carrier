@@ -36,13 +36,14 @@ use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::IntegrationWorkflows;
 use carrier_workflow::{Definitions, RunService, Scheduler};
 
+use crate::drafts::Drafts;
 use crate::stars::Stars;
 
 pub(crate) use absent::NoLlms;
 pub use approvals::reviewer;
 pub use execution::{shutdown_signal, Running};
 pub use extensions::{
-    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, RunnerTarget,
+    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, RunnerTarget, Upgrade,
 };
 pub use foundation::{Foundation, Google};
 
@@ -62,7 +63,10 @@ pub struct Services {
     /// Shown to and changed by super admins.
     pub settings_desk: SettingsDesk,
     pub stars: Stars,
+    pub drafts: Drafts,
     pub catalog: Arc<carrier_auth::access::Catalog>,
+    /// Counts what is used, and adds it up.
+    pub usage: Arc<carrier_usage::Ledger>,
     /// The definitions as stored, for reads that answer to no caller
     /// (webhooks). Everything else goes through [`Scoped`].
     pub stored_workflows: Arc<dyn Repository<WorkflowDefinition>>,
@@ -105,6 +109,7 @@ pub struct App {
     routes: Vec<crate::http::RouteInfo>,
     execution: Arc<execution::Execution>,
     background: Vec<Arc<dyn Background>>,
+    upgrades: Vec<Arc<dyn Upgrade>>,
 }
 
 impl App {

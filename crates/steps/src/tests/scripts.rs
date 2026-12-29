@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use carrier_core::model::{Owned, Ownership, ResourceKind};
-use carrier_core::ports::{InlineScript, Repository, ScriptCapture};
+use carrier_core::ports::{InlineScript, Repository, ScriptCapture, UsageLog, UsageRecord};
 use carrier_core::step::{BuildContext, StepType};
 use carrier_core::{json, Error};
 use carrier_datasources::service::ScriptShelf;
@@ -54,6 +54,26 @@ async fn code_comes_from_the_library_or_the_step() {
     let workflow = workflow(json!({}));
     let problems = kind.check_references(&step(&kind, missing), &BuildContext { workflow: &workflow }).await.unwrap();
     assert_eq!(problems, ["step 's': script 'gone' not found in the library"]);
+}
+
+#[derive(Default)]
+struct Used(std::sync::Mutex<Vec<Option<String>>>);
+
+#[async_trait::async_trait]
+impl UsageLog for Used {
+    async fn record(&self, usage: UsageRecord) {
+        self.0.lock().unwrap().push(usage.key.script_id);
+    }
+}
+
+#[tokio::test]
+async fn only_scripts_of_the_library_that_exist_are_counted() {
+    let (store, used) = (store_with("lib", "output = 1").await, Arc::new(Used::default()));
+    let kind = Python::new(python(&store, Arc::default(), echo()).counted_by(used.clone()));
+    for fields in [json!({"code": "inline"}), json!({"script_id": "gone"}), json!({"script_id": "lib"})] {
+        done(&kind, fields, json!({})).await;
+    }
+    assert_eq!(*used.0.lock().unwrap(), [Some("lib".to_owned())]);
 }
 
 #[tokio::test]

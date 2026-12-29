@@ -55,6 +55,14 @@ pub trait Repository<T: Document>: Send + Sync {
         unsupported("replacing one version of a definition")
     }
 
+    /// Create `item`, or add its `counters` to those of the stored document,
+    /// whose other fields stay. Atomic: no addition is lost to another one.
+    /// `counters` name whole numbers at the top level.
+    async fn add(&self, item: &T, counters: &[&str]) -> Result<()> {
+        let _ = (item, counters);
+        unsupported("adding to counters")
+    }
+
     /// A lasting id of the place the definitions are kept in, for what is
     /// remembered about that place elsewhere. `None`: the database itself.
     async fn place(&self) -> Result<Option<String>> {

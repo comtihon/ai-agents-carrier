@@ -7,7 +7,7 @@ use carrier_core::{Object, Result, Value};
 use mongodb::bson::Document;
 
 use super::{lock, Documents, Shared};
-use crate::codec::{is_version, to_all_models, to_model, to_models, to_new_version, to_versioned};
+use crate::codec::{is_version, to_all_models, to_model, to_models, to_new_version, to_versioned, Addition};
 use crate::indexes::unique_fields;
 use crate::query::Condition;
 use crate::{already_exists, not_unique};
@@ -96,5 +96,15 @@ impl<T: Model> Repository<T> for MemoryRepository<T> {
 
     async fn replace_version(&self, item: &T, version: &Value) -> Result<bool> {
         self.replace_where(item, &is_version(version)?)
+    }
+
+    async fn add(&self, item: &T, counters: &[&str]) -> Result<()> {
+        let addition = Addition::of(item, counters)?;
+        let new = to_new_version(item)?;
+        let mut documents = lock(&self.documents);
+        match documents.get_mut(item.id()) {
+            Some(stored) => addition.apply(stored),
+            None => store(&mut documents, item, new),
+        }
     }
 }

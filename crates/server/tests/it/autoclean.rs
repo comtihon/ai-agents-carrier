@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use carrier_agents::model::RuntimePool;
 use carrier_core::model::{AgentDefinition, Caller, Document, Run, RunStatus, WorkflowDefinition};
-use carrier_core::ports::{Repository, StartRun};
+use carrier_core::ports::{Repository, StartRun, UsageCount, UsageKey, UsageKind, UsageRecord};
 use carrier_core::{json, Result, Value};
 use carrier_server::app::{Foundation, Plugin};
-use carrier_server::plugins::autoclean::{AutocleanPlugin, CleanedKind, LastUse, Unrecorded};
+use carrier_server::plugins::autoclean::{AutocleanPlugin, CleanedKind, LastUse};
 use carrier_steps::approvals::ApprovalCase;
 use carrier_steps::scripts::ScriptDefinition;
 use carrier_store::Store;
@@ -29,8 +30,8 @@ impl LastUse for Used {
     async fn last_used(&self, _: CleanedKind) -> Result<BTreeMap<String, DateTime<Utc>>> {
         Ok(self.0.iter().map(|(id, days)| (id.clone(), ago(*days))).collect())
     }
-    async fn is_recorded(&self) -> Result<bool> {
-        Ok(true)
+    async fn recorded_since(&self) -> Result<Option<DateTime<Utc>>> {
+        Ok(Some(ago(1000)))
     }
 }
 
@@ -38,6 +39,10 @@ fn ago(days: i64) -> DateTime<Utc> {
     // Whole seconds: stores keep no finer ones than milliseconds.
     let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
     now - TimeDelta::days(days)
+}
+
+fn in_100_days() -> DateTime<Utc> {
+    Utc::now() + TimeDelta::days(100)
 }
 
 struct World {
@@ -50,22 +55,18 @@ struct World {
 impl World {
     async fn new(used: &[(&str, i64)]) -> Self {
         let used = used.iter().map(|(id, days)| ((*id).to_owned(), *days)).collect();
-        Self::with(Arc::new(Used(used))).await
-    }
-
-    async fn with(usage: Arc<dyn LastUse>) -> Self {
-        Self::at(usage, Utc::now).await
+        Self::with(AutocleanPlugin::new(Arc::new(Used(used)))).await
     }
 
     /// Stores say themselves when a run last changed, so runs only get old by
     /// a clock that is ahead.
     async fn later() -> Self {
-        Self::at(Arc::new(Unrecorded), || Utc::now() + TimeDelta::days(100)).await
+        Self::with(AutocleanPlugin::default().with_clock(in_100_days)).await
     }
 
-    async fn at(usage: Arc<dyn LastUse>, clock: fn() -> DateTime<Utc>) -> Self {
+    async fn with(plugin: AutocleanPlugin) -> Self {
         let foundation = Foundation::memory(&[]).unwrap();
-        let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(AutocleanPlugin::new(usage).with_clock(clock))];
+        let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(plugin)];
         let (store, workflows) = (foundation.store.clone(), Arc::clone(&foundation.workflows));
         let api = Api::from(foundation, plugins).await;
         api.app.services.integrations.seed().await;
@@ -108,6 +109,13 @@ impl World {
 
     async fn exists(&self, id: &str) -> bool {
         self.store.runs().get(id).await.unwrap().is_some()
+    }
+
+    /// What somebody has not published yet.
+    async fn draft(&self, id: &str, steps: Value) {
+        let body = json!({ "definition": { "name": id, "steps": steps } });
+        let saved = self.api.call("PUT", &format!("/api/v1/drafts/workflows/{id}"), Some(&body)).await;
+        assert!(saved.status.is_success(), "{}", saved.json());
     }
 
     async fn rules(&self, settings: Value) {
@@ -265,7 +273,7 @@ async fn the_latest_runs_of_each_workflow_stay_under_or() {
 #[tokio::test]
 async fn an_item_without_usage_data_is_never_unused() {
     let settings = json!({ "scripts": { "mode": "unused", "days": 30 }, "agents": { "mode": "both", "days": 30 } });
-    let world = World::with(Arc::new(Unrecorded)).await;
+    let world = World::with(AutocleanPlugin::default()).await;
     world.script("a", json!({})).await;
     world.agent("a", json!({})).await;
     world.rules(settings.clone()).await;
@@ -286,14 +294,14 @@ impl LastUse for Unreadable {
     async fn last_used(&self, _: CleanedKind) -> Result<BTreeMap<String, DateTime<Utc>>> {
         Err(carrier_core::Error::Unavailable("no statistics".into()))
     }
-    async fn is_recorded(&self) -> Result<bool> {
-        Ok(true)
+    async fn recorded_since(&self) -> Result<Option<DateTime<Utc>>> {
+        Ok(Some(ago(1000)))
     }
 }
 
 #[tokio::test]
 async fn usage_that_cannot_be_read_ends_the_pass_before_it_deletes() {
-    let world = World::at(Arc::new(Unreadable), || Utc::now() + TimeDelta::days(100)).await;
+    let world = World::with(AutocleanPlugin::new(Arc::new(Unreadable)).with_clock(in_100_days)).await;
     world.script("a", json!({})).await;
     world.agent("gone", json!({})).await;
     world.run("old", RunStatus::Completed, 0).await;
@@ -397,9 +405,7 @@ async fn unused_scripts_go_and_protected_ones_stay() {
 }
 
 broken!(AnySource, "data_source_definitions", any);
-broken!(AnySettings, "admin_settings", any);
 broken!(AnyIntegration, "integrations", any);
-broken!(AnyDraft, "workflow_drafts", any);
 
 /// Not only workflows need scripts and agents, and nobody may record that.
 #[tokio::test]
@@ -414,13 +420,12 @@ async fn what_is_needed_outside_of_workflows_stays_in_every_mode() {
         }
         let operation = json!({ "name": "read", "binding": { "script_id": "source" } });
         world.put::<AnySource>(json!({ "id": "crm", "kind": "python", "operations": [operation] })).await;
-        let engine = |id: &str| json!({ "kind": "agent", "id": id });
+        let engine = |id: &str| json!({ "kind": "agent", "agent_id": id });
         let chat = json!({ "engine": engine("chat"), "teams": [{ "team_id": "t", "engine": engine("team-chat") }] });
-        world.put::<AnySettings>(json!({ "id": "chat", "value": chat })).await;
+        world.api.call("PUT", "/api/v1/settings/chat", Some(&json!({ "value": chat }))).await.expect(200);
         world.put::<AnyIntegration>(json!({ "id": "x", "agent_id": "integration" })).await;
-        let steps =
-            json!([{ "id": "s", "type": "python", "script_id": "draft" }, { "type": "agent", "agent_id": "draft" }]);
-        world.put::<AnyDraft>(json!({ "id": "w", "definition": { "steps": steps } })).await;
+        let steps = json!([{ "id": "s", "type": "python", "script_id": "draft" }, { "id": "t", "type": "agent", "agent_id": "draft" }]);
+        world.draft("drafted", steps).await;
 
         world.rules(json!({ "scripts": { "mode": mode, "days": 30 }, "agents": { "mode": mode, "days": 30 } })).await;
         let done = world.sweep().await;
@@ -429,6 +434,100 @@ async fn what_is_needed_outside_of_workflows_stays_in_every_mode() {
         assert!(names.iter().all(|id| agents.iter().any(|agent| agent == id)), "{mode}: {agents:?}");
         assert!(!agents.contains(&"gone".to_owned()));
         assert_eq!(world.script_ids().await, ["chat", "draft", "integration", "source", "team-chat"], "{mode}");
+    }
+}
+
+/// By its role, by who took that, through a pool, through a workflow it starts
+/// and through its workflow as that is now.
+#[tokio::test]
+async fn agents_an_unfinished_run_needs_stay() {
+    let needed = ["by-role", "cast", "pooled", "member", "in-child", "in-live"];
+    let used: Vec<(&str, i64)> = needed.iter().map(|id| (*id, 400)).collect();
+    // Without the run all of them go.
+    for (status, left) in [(RunStatus::WaitingAgent, 6), (RunStatus::Completed, 0)] {
+        let world = World::new(&used).await;
+        for id in needed {
+            world.agent(id, json!({})).await;
+        }
+        world.agent("by-role", json!({ "roles": ["surveyor"] })).await;
+        world.agent("pooled", json!({ "default_runtime": "pool", "pool_id": "p" })).await;
+        world.put::<RuntimePool>(json!({ "id": "p", "members": [{ "agent_id": "member" }] })).await;
+        for (id, step) in [
+            ("child", json!({ "id": "a", "type": "agent", "agent_id": "in-child" })),
+            ("live", json!({ "id": "a", "type": "agent", "agent_id": "in-live" })),
+        ] {
+            let workflow = json!({ "id": id, "name": id, "steps": [step] });
+            world.workflows.put(&serde_json::from_value(workflow).unwrap()).await.unwrap();
+        }
+        let steps = json!([
+            { "id": "a", "type": "agent", "agent_id": "pooled" },
+            { "id": "b", "type": "dynamic", "agent_pool": [{ "role": " Surveyor" }] },
+            { "id": "c", "type": "workflow", "workflow_id": "child" },
+        ]);
+        let mut run = Run { status, ..Run::new("r", "live", "") };
+        run.workflow_definition = Some(json!({ "id": "live", "name": "Live", "steps": steps }));
+        run.dynamic.insert("b".into(), json!({ "cast": { "tester": "cast" } }));
+        world.store_run(run).await;
+
+        world.rules(json!({ "agents": { "mode": "unused", "days": 30 } })).await;
+        world.sweep().await;
+        let agents = world.agent_ids().await;
+        let stayed = needed.iter().filter(|id| agents.iter().any(|agent| agent == *id)).count();
+        assert_eq!(stayed, left, "{status:?}: {agents:?}");
+    }
+}
+
+/// The chat may be answered by whichever member of a pool is free.
+#[tokio::test]
+async fn the_members_of_a_pool_that_answers_in_the_chat_stay() {
+    let world = World::new(&[("member", 400), ("gone", 400)]).await;
+    world.agent("member", json!({})).await;
+    world.agent("gone", json!({})).await;
+    world.put::<RuntimePool>(json!({ "id": "p", "members": [{ "agent_id": "member" }] })).await;
+    let chat = json!({ "value": { "engine": { "kind": "runtime", "pool_id": "p" } } });
+    world.api.call("PUT", "/api/v1/settings/chat", Some(&chat)).await.expect(200);
+    world.rules(json!({ "agents": { "mode": "unused", "days": 30 } })).await;
+    assert_eq!(world.sweep().await["agents"], 1);
+    assert!(world.agent_ids().await.contains(&"member".to_owned()));
+}
+
+/// The plugin as it is shipped goes by the usage statistics.
+#[tokio::test]
+async fn unused_goes_by_the_usage_statistics() {
+    let use_of = |key: UsageKey| UsageRecord::now(key, UsageCount::once());
+    let script = |id: &str| UsageKey { kind: UsageKind::Script, script_id: Some(id.into()), ..UsageKey::default() };
+    let agent = UsageKey { kind: UsageKind::Agent, agent_id: Some("asked".into()), ..UsageKey::default() };
+    let agent = UsageKey { member_id: Some("member".into()), ..agent };
+    for (days, cleaned) in [(99, 1), (101, 0)] {
+        let world = World::later().await;
+        for id in ["old", "recent", "never"] {
+            world.script(id, json!({})).await;
+        }
+        for id in ["asked", "member", "never"] {
+            world.agent(id, json!({})).await;
+        }
+        let usage = &world.api.app.services.usage;
+        usage.add(&use_of(script("old"))).await.unwrap();
+        usage.add(&use_of(agent.clone())).await.unwrap();
+        let recent = UsageRecord { at: Utc::now() + TimeDelta::days(50), ..use_of(script("recent")) };
+        usage.add(&recent).await.unwrap();
+
+        // Everything is seen from in 100 days, so a longer time than 100 days
+        // is not covered by what was recorded.
+        let rule = json!({ "mode": "unused", "days": days });
+        let rules = json!({ "scripts": rule, "agents": rule });
+        let preview = world.preview(rules.clone()).await;
+        assert_eq!(preview["scripts"]["count"], cleaned, "{preview}");
+        if cleaned > 0 {
+            assert_eq!(preview["scripts"]["items"][0]["id"], "old");
+            assert!(preview["scripts"]["items"][0]["last_used_at"].is_string(), "{preview}");
+        }
+        assert_eq!(world.api.get(AUTOCLEAN).await.expect(200)["usage_known"], true);
+        world.rules(rules).await;
+        let done = world.sweep().await;
+        assert_eq!((&done["scripts"], &done["agents"]), (&json!(cleaned), &json!(cleaned * 2)), "{days}");
+        assert!(world.script_ids().await.contains(&"never".to_owned()));
+        assert!(world.agent_ids().await.contains(&"never".to_owned()));
     }
 }
 
@@ -509,7 +608,7 @@ async fn settings_that_make_no_sense_are_refused_and_change_nothing() {
 
 #[tokio::test]
 async fn only_super_admins_have_a_say() {
-    let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(AutocleanPlugin::new(Arc::new(Unrecorded)))];
+    let plugins: Vec<Box<dyn Plugin>> = vec![Box::new(AutocleanPlugin::default())];
     let guarded = Guarded::with(&ADMINS_WRITE, plugins).await;
     let (ann, root) = (guarded.token("ann", "WRITER"), guarded.token("root", "ADMIN"));
     for (method, path) in [

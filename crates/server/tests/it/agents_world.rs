@@ -79,7 +79,7 @@ pub struct Carrier {
     pub vars: Vec<(&'static str, String)>,
     database: String,
     log: PathBuf,
-    http: reqwest::Client,
+    pub http: reqwest::Client,
     process: Option<Child>,
 }
 

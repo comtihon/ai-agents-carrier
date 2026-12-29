@@ -25,6 +25,7 @@ use carrier_core::Result;
 use carrier_net::HttpClient;
 use carrier_steps::scripts::ScriptDefinition;
 use carrier_store::Store;
+use carrier_usage::Ledger;
 use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::Integration;
 use carrier_workflow::DeferredRuns;
@@ -58,6 +59,8 @@ pub struct Base {
     pub directory: Arc<Directory>,
     pub catalog: Arc<Catalog>,
     pub access: Arc<dyn AccessPolicy>,
+    /// Counts what is used, and adds it up.
+    pub usage: Arc<Ledger>,
     /// What super admins set at run time; see [`Extensions::sections`].
     pub admin_settings: AdminSettings,
     /// Starts and resumes runs. Usable once the process is built.
@@ -154,6 +157,15 @@ pub trait Background: Send + Sync {
     async fn run(&self, stop: CancellationToken);
 }
 
+/// A change of stored data that this version needs.
+#[async_trait]
+pub trait Upgrade: Send + Sync {
+    /// Called on every start before anything runs, by several replicas at once
+    /// and beside ones of the version before. The process does not start
+    /// without it.
+    async fn upgrade(&self) -> Result<()>;
+}
+
 /// Work that goes on beside the runs and has to outlive them when the process
 /// stops or hands over to its successor.
 #[async_trait]
@@ -186,6 +198,7 @@ pub struct Extensions {
     /// Areas of settings super admins may change at run time.
     pub sections: Vec<SectionEntry>,
     pub background: Vec<Arc<dyn Background>>,
+    pub upgrades: Vec<Arc<dyn Upgrade>>,
     pub closing: Vec<Arc<dyn Closing>>,
 }
 
@@ -201,6 +214,7 @@ impl Extensions {
         self.probes.extend(other.probes);
         self.sections.extend(other.sections);
         self.background.extend(other.background);
+        self.upgrades.extend(other.upgrades);
         self.closing.extend(other.closing);
         Self {
             llms: self.llms.or(other.llms),

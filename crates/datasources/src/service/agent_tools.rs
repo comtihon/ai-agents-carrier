@@ -208,7 +208,13 @@ impl AgentTools {
         if let Some(refusal) = self.hold(grant, source, operation, &arguments).await? {
             return Ok(ToolAnswer::Json(refusal));
         }
-        let reference = match self.executor.execute(source, operation, arguments, None).await? {
+        let run_id = grant.map(|grant| grant.envelope.run_id.as_str()).filter(|id| !id.is_empty());
+        let run = match run_id {
+            Some(id) => self.runs.get(id).await?,
+            None => None,
+        };
+        let executor = self.executor.for_workflow(run.as_ref().map_or("", |run| &run.graph_id));
+        let reference = match executor.execute(source, operation, arguments, None).await? {
             Output::Value(value) => return Ok(answer(value)),
             Output::Stream(reference) => reference,
         };

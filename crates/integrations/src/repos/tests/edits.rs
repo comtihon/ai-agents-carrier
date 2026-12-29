@@ -29,7 +29,7 @@ async fn read_only_items_refuse_edits_but_not_local_changes() {
     world.service.before_save(&caller, &existing, &mut limited, None).await.unwrap();
     assert_eq!(limited.source, existing.source);
     let workflow = world.workflow("review").unwrap();
-    let mut on = WorkflowDefinition { enabled: true, ..workflow.clone() };
+    let mut on = WorkflowDefinition { enabled: true, max_concurrency: Some(1), ..workflow.clone() };
     world.service.before_save(&caller, &workflow, &mut on, None).await.unwrap();
 
     let private = Some(carrier_core::model::Visibility::Private);

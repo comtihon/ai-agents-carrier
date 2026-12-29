@@ -27,7 +27,11 @@ POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
 DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
-GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agents and machines
+GET    /api/v1/concurrency/limits             all concurrency limits you can see (see "Concurrency limits" below); kind=workflow|agent|runtime, key
+POST   /api/v1/concurrency/limits             add one: {kind, limit, workflow_id | agent_id | runner_id + acp_agent} (409 if there is one)
+PUT    /api/v1/concurrency/limits/{key}       change it: {limit}
+DELETE /api/v1/concurrency/limits/{key}       remove it
 GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
 POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
@@ -54,9 +58,29 @@ DELETE /api/v1/events/{id}                    delete event definition
 ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
 ALL    /mcp/management                        MCP tools that manage carrier itself (see mcp-integrations.md)
 
+# Statistics (see statistics.md); period=24h|7d|30d, include_system=true|false
+GET    /api/v1/statistics/agents              tokens, steps and workflows of every agent, agents at work now
+GET    /api/v1/statistics/runs                runs by outcome, per hour or day, and tokens per workflow; top
+GET    /api/v1/statistics/datasources         bytes read and written, risk and source system of every data source
+GET    /api/v1/statistics/events              the most used events with their workflows and agents; top
+GET    /api/v1/statistics/runtimes            runs, workflows, agents and tokens of every runtime
+GET    /api/v1/statistics/runtimes/{key}/usage   the workflows and agents that used one runtime
+GET    /api/v1/statistics/teams/{id}          a team's totals (members, super admins); per person for its admins
+GET    /api/v1/statistics/scripts             who uses every script, its creator and its last use
+GET    /api/v1/statistics/scripts/{id}        the same for one script
+
 # Chat (see "Chat" below)
 POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
 POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
+GET    /api/v1/chat/threads                   the caller's conversations: title, status, latest first
+POST   /api/v1/chat/threads                   begin one without a message
+GET    /api/v1/chat/threads/{id}              one with its messages; PUT {title} renames, DELETE deletes it
+GET    /api/v1/chat/usage                     what the caller and their team used, and their caps
+GET    /api/v1/chat/usage/all                 everybody's (super admin)
+GET    /api/v1/chat/tools                     what the settings can allow (super admin)
+GET    /api/v1/drafts/workflows               the caller's drafts of workflows
+GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and problems; PUT {definition, revision?} changes, DELETE discards it
+POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Data-source deletion approvals
@@ -201,6 +225,40 @@ DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
 
 There is no generated description of the API: `/docs`, `/redoc` and `/openapi.json` do not exist.
 
+## Concurrency limits
+
+`GET /api/v1/concurrency/limits` answers `{workflows: [], agents: [], runtimes: []}`. What the
+limits mean: [Agents → Concurrency limits](agents.md#concurrency-limits). One entry:
+
+```json
+{
+  "key": "runner:r1:codex", "kind": "runtime", "name": "build-box",
+  "workflow_id": null, "agent_id": null,
+  "runner_id": "r1", "runner_name": "build-box", "acp_agent": "codex",
+  "limit": 1, "used": 1,
+  "holders": [{"id": "…", "run_id": "…", "step_id": "write", "agent_id": "a", "workflow_id": "w",
+               "workflow_name": "W", "hidden": false, "acquired_at": "…", "heartbeat_at": "…", "expires_at": "…"}],
+  "queue": [{"position": 1, "enqueued_at": "…", "hidden": true, "run_id": null}],
+  "source": {"type": "runner", "id": "r1", "name": "build-box", "field": "agent_concurrency.codex",
+             "repo": null, "copied_from": null},
+  "can_edit": true
+}
+```
+
+* `queue` entries have the fields of `holders`, with `position` and `enqueued_at` instead of
+  `acquired_at`. In entries of a workflow's limit `step_id` and `agent_id` are `null`.
+* `hidden: true` is a run the caller may not see: all its ids and names are `null`.
+* `used` can be more than `limit` for a while: after the limit was lowered, or a restart.
+* `source.repo` names the definition repository the item comes from. `source.copied_from`
+  (`{agents: [{id, name}], hidden, at}`) names the agent definitions the limit was copied
+  from by [the upgrade](agents.md#upgrading-from-one-queue-per-runtime); `hidden` counts those the
+  caller may not see. `source.type` is `agent` for a machine from a repository whose
+  limit is that of an agent definition.
+
+Errors: 422 for a `limit` below 1, 404 for an item the caller cannot see and a `key` without
+limit, 403 without the right to edit the item (a built-in agent, a read-only workflow, a
+machine managed by a repository).
+
 ## Refused bodies
 
 A body that does not have the expected form answers 422 with every error in it, at most 20:
@@ -224,11 +282,16 @@ sources the caller sees. Every tool runs with the permissions of the caller. The
 | `token` | `content`: text of the assistant |
 | `workflow_started` | `run_id`, `workflow_id`, `workflow_name` |
 | `ask_context` | `questions`, `thread_id`: the assistant waits; answer with `/chat/resume` |
+| `workflow_draft` | `workflow_id`, `is_new`, `revision`, `message`, `changes`, `definition`: the assistant changed a draft |
+| `usage_warning` | `usage`: caps that are nearly used up |
 | `done` | `thread_id`: send it with the next message |
-| `error` | `message` |
+| `error` | `message`; with `code: chat_limit` also `resets_at` and `usage`: a cap is used up |
 
 A conversation is stored after every message, belongs to the user who began it and survives a
-restart. Closing the connection ends the turn.
+restart. Closing the connection ends the turn. Lines that begin with `:` keep the connection open and
+carry nothing.
+
+[Chat](chat.md) describes the settings, caps and drafts.
 
 ## Settings
 

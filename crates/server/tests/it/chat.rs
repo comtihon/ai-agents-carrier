@@ -21,7 +21,7 @@ use crate::access::Guarded;
 use crate::support::{Api, Reply};
 
 /// Answers in order, and keeps what it was asked.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Script {
     answers: Arc<Mutex<VecDeque<ChatMessage>>>,
     asked: Arc<Mutex<Vec<ChatRequest>>>,
@@ -30,6 +30,21 @@ pub struct Script {
     pieces: Arc<Mutex<Option<Pieces>>>,
     /// Set when a stream is dropped before its end.
     cancelled: Arc<AtomicBool>,
+    /// Of every answer.
+    pub usage: Arc<Mutex<Usage>>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        let usage = Usage { input_tokens: 7, cache_read_tokens: 3, output_tokens: 2, ..Usage::default() };
+        Self {
+            answers: Arc::default(),
+            asked: Arc::default(),
+            pieces: Arc::default(),
+            cancelled: Arc::default(),
+            usage: Arc::new(Mutex::new(usage)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,7 +75,7 @@ impl Script {
     }
 
     /// The results the model got last, as texts.
-    fn results(&self) -> Vec<String> {
+    pub fn results(&self) -> Vec<String> {
         let messages = self.last().messages;
         let after = messages.iter().rposition(|m| m.role == ChatRole::Assistant).unwrap();
         messages[after + 1..].iter().map(|m| m.content.clone()).collect()
@@ -73,7 +88,8 @@ impl Llm for Script {
         self.asked.lock().unwrap().push(request);
         let message = self.answers.lock().unwrap().pop_front();
         let message = message.ok_or_else(|| Error::Upstream("the model is out of answers".into()))?;
-        Ok(ChatResponse { message, usage: Usage::default(), model: "m".into() })
+        let usage = self.usage.lock().unwrap().clone();
+        Ok(ChatResponse { message, usage, model: "m".into() })
     }
 
     async fn chat_stream(&self, request: ChatRequest) -> Result<ChatStream> {
@@ -134,7 +150,7 @@ impl Plugin for Outside {
     }
 }
 
-fn plugins(script: &Script) -> Vec<Box<dyn Plugin>> {
+pub fn plugins(script: &Script) -> Vec<Box<dyn Plugin>> {
     let chat = ChatPlugin::new(Arc::new(Toolbox::default()), Arc::new(Links::default()));
     vec![Box::new(Outside(script.clone())), Box::new(chat)]
 }
@@ -146,11 +162,11 @@ async fn api(script: &Script, store: &Store) -> Api {
     Api::from(foundation, plugins(script)).await
 }
 
-fn text(content: &str) -> ChatMessage {
+pub fn text(content: &str) -> ChatMessage {
     ChatMessage::new(ChatRole::Assistant, content)
 }
 
-fn calls(content: &str, calls: &[(&str, Value)]) -> ChatMessage {
+pub fn calls(content: &str, calls: &[(&str, Value)]) -> ChatMessage {
     let call = |(i, (name, arguments)): (usize, &(&str, Value))| ToolCall {
         id: format!("c{i}"),
         name: (*name).into(),
@@ -160,11 +176,12 @@ fn calls(content: &str, calls: &[(&str, Value)]) -> ChatMessage {
 }
 
 #[track_caller]
-fn events(reply: Reply) -> Vec<Value> {
+pub fn events(reply: Reply) -> Vec<Value> {
     assert_eq!(reply.status.as_u16(), 200);
     let body = String::from_utf8(reply.bytes).unwrap();
     let event = |part: &str| serde_json::from_str(part.strip_prefix("data: ").unwrap()).unwrap();
-    body.split_terminator("\n\n").map(event).collect()
+    // A comment only keeps the connection open.
+    body.split_terminator("\n\n").filter(|part| !part.starts_with(':')).map(event).collect()
 }
 
 async fn say(api: &Api, thread: Value, message: &str) -> Vec<Value> {

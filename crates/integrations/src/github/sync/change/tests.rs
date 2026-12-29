@@ -5,6 +5,8 @@ use crate::github::fixture::{pull, with, Hub, BRANCH_PATH, REPO, SECOND};
 use crate::github::GitHubStep;
 use crate::testing::{build, context, done};
 
+mod base_only;
+
 const FILE: &str = "100644";
 const CI: &str = ".github/workflows/ci.yml";
 const OTHER: &str = ".github/workflows/other.yml";

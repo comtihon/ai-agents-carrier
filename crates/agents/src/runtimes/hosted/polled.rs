@@ -43,7 +43,7 @@ impl HostedRuntime {
     }
 
     fn poll_again(&self) -> Option<Launched> {
-        Some(Launched::Again { after: self.polling.interval.min(self.desk.slots.longest_look()) })
+        Some(Launched::Again { after: self.polling.interval.min(self.desk.slots.timing().longest_look()) })
     }
 
     async fn next(&self, job: &Assignment, slot: &mut Slot, whole: bool) -> Result<Option<Launched>> {

@@ -187,6 +187,33 @@ async fn edits_the_guard_finds_incomplete_are_proposed_again() {
     }
 }
 
+/// The same, up to the commit: that file is on the base branch only.
+#[tokio::test]
+async fn a_workflow_only_the_base_branch_has_is_updated_with_the_others() {
+    let world = World::needing_node_24().await;
+    let graphify = ".github/workflows/graphify.yml";
+    let [last, head, tip] = [ci("v4", "v4", "22"), ci("v4", "v5", "22"), ci("v5", "v4", "22")];
+    world.hub.diverged(&[(CI, FILE, &last)], &[(CI, FILE, &head)], &[(CI, FILE, &tip), (graphify, FILE, &last)]);
+    let edits = |paths: &[&str]| -> Value {
+        paths.iter().map(|path| json!({"path": path, "find": "setup-node@v4", "replace": "setup-node@v5"})).collect()
+    };
+    for edits in [edits(&[CI]), edits(&[CI, graphify])] {
+        world.visit("repair", move |_| {
+            let mut result = answer(false, json!({"coder": coder(None)}))?;
+            result["work"]["proposed_change"] = json!({"reason": "setup-node 5", "edits": edits});
+            Ok(result)
+        });
+    }
+    world.guard_wants("graphify.yml has it, too", json!(["coder"]));
+    world.guard("pass", |_| ());
+    world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    world.run().await;
+    assert_eq!(world.labels().await, ["carrier-approved"], "{:?}", world.comments().await);
+    let trees = world.hub.api.bodies(&format!("POST {REPO}/git/trees")).await;
+    let updated = json!({"path": graphify, "mode": FILE, "type": "blob", "content": ci("v4", "v5", "22")});
+    assert!(trees.len() == 1 && trees[0]["tree"].as_array().unwrap().contains(&updated), "{trees:?}");
+}
+
 #[tokio::test]
 async fn a_guard_that_is_never_content_ends_with_a_person() {
     let world = World::needing_node_24().await;
@@ -210,6 +237,23 @@ async fn what_the_guard_finds_unsafe_is_not_proposed_again() {
         world.asked("this release was hijacked").await;
         assert!(world.commits().await.is_empty());
     }
+}
+
+/// Its attempt counts as failed when it says that a person has to decide. What
+/// it returned is there all the same (`carrier-dynamic` tests that).
+#[tokio::test]
+async fn the_reason_of_a_guard_that_asks_for_a_person_is_in_the_comment() {
+    let world = World::needing_node_24().await;
+    world.proposes("node-version: 22", "node-version: 24");
+    world.visit("workflow_guard", |_| {
+        let output = json!({"verdict": "fail", "feedback": "this release was hijacked", "handback_to": []});
+        let guard = with(qa("fail"), json!({"status": "cancelled", "output": output}));
+        let result = json!({"status": "needs_human", "needs_human": true, "jobs": {"guard": guard}});
+        Ok(object(json!({"guard": result, "guard_approved": false, "guard_question": ""})))
+    });
+    world.run().await;
+    world.asked("this release was hijacked").await;
+    assert!(world.commits().await.is_empty());
 }
 
 #[tokio::test]

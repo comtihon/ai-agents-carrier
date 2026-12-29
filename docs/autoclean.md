@@ -32,8 +32,11 @@ Scripts and agents have a `mode`:
 | `unreferenced` | what is in no workflow, and was not changed for 7 days |
 | `both` | what is both |
 
-An item whose last use is not known never counts as unused. Its number is in
-the preview.
+The last use comes from the [usage statistics](statistics.md). An item without a
+recorded use never counts as unused, and nothing does until use was recorded for
+all of the `days`. The preview says how many are kept for that. A use that could
+not be written to the statistics is missing there, so an item may look older
+than it is; pin what must not go.
 
 Runs are deleted when every condition that is set holds (`and`), or one of them
 (`or`). `keep_latest` counts ended runs per workflow. Those are kept whatever
@@ -47,8 +50,12 @@ would delete now, without storing or deleting anything.
 * anything pinned (`PUT /api/v1/autoclean/pins/{kind}/{id}`, where the kind is
   `script`, `agent` or `run`);
 * scripts and agents that come with carrier, an integration or a
-  [definition repository](definition-repos.md), and ones an unfinished run, a
-  data source, an unpublished draft of a workflow, or a setting names;
+  [definition repository](definition-repos.md), and ones that a data source, an
+  unpublished draft of a workflow, an integration or a setting names, such as
+  the agent that answers in the chat;
+* what a run needs that has not ended: scripts and agents its workflow names,
+  by id, name or role, also in workflows it starts, and the members of the pools
+  these agents run in;
 * runs that are running or waiting, have an undecided approval, ended within
   the last hour, or were started by, or started, a run that has not ended.
 
