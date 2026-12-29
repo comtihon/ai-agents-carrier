@@ -3,7 +3,8 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use carrier_core::model::{Permission, TeamRole};
+use carrier_auth::approvals::level;
+use carrier_core::model::{ApprovalLevel, Permission, TeamRole};
 use carrier_core::{json, Object};
 use serde::Deserialize;
 
@@ -21,6 +22,7 @@ pub fn routes() -> Routes {
         .delete("/teams/{id}/members/{sub}", remove_member)
         .get("/users", list_users)
         .put("/users/{sub}/team", set_user_team)
+        .put("/users/{sub}/approvals", set_user_approvals)
         .delete("/users/{sub}", delete_user)
         .get("/auth/login-script", login_script)
         .put("/auth/login-script", save_login_script)
@@ -44,6 +46,7 @@ async fn me(State(app): App, User(caller): User) -> ApiResult {
         "is_admin": subject.is_some() && caller.has(Permission::Admin),
         "is_super_admin": subject.is_some_and(|s| s.is_super_admin),
         "auth_enabled": app.authenticator.enabled(),
+        "approvals": level(&caller),
         "team": team,
     }))
 }
@@ -133,8 +136,24 @@ async fn set_user_team(
     answer(app.teams.set_user_team(&caller, &sub, body.team_id.as_deref(), role).await?)
 }
 
+#[derive(Deserialize)]
+struct ApprovalsRequest {
+    level: ApprovalLevel,
+}
+
+async fn set_user_approvals(
+    State(app): App,
+    User(caller): User,
+    Param(sub): Param<String>,
+    Json(body): Json<ApprovalsRequest>,
+) -> ApiResult {
+    answer(app.teams.set_approvals(&caller, &sub, body.level).await?)
+}
+
 async fn delete_user(State(app): App, User(caller): User, Param(sub): Param<String>) -> ApiResult<StatusCode> {
     app.teams.delete_user(&caller, &sub).await?;
+    app.stars.forget(&sub).await?;
+    app.drafts.forget(&sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

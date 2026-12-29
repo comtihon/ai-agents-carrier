@@ -349,6 +349,9 @@ A new base branch is new work, too, although the head stays the same: a rule who
 `actions` have `edited` starts a run for it, with `:onto-<branch>@<time>` behind the key.
 Other edits, such as a new title, start nothing for a head that is dealt with.
 
+A person can start the workflow again for the same head by
+[removing the label](#label-removed) that kept the rule away.
+
 A new commit is a new key and starts a new run, but only once no run of
 the workflow for that PR is still unfinished: a workflow that pushes to its own
 PR does not start a second run on the head it created; the next event or sweep
@@ -356,7 +359,39 @@ after the run ends picks the new head up. For a workflow that does not push, set
 `catch_up: true`: what arrives while a run is at work gets its own run when that is over
 (`github.reconcile`), unless the run itself gave a review for the new commit and base
 branch. To re-run on the same SHA, use the
-UI's retry/restart button, which reuses the existing run record.
+UI's retry/restart button, which reuses the existing run record, or a label:
+
+### Trying again: a person removes a label {#label-removed}
+
+A workflow that cannot go on gives the pull request a label such as
+`carrier-needs-human`, which its rule has in `exclude_labels`. When a person has solved the
+problem and removes that label, the workflow starts again for the same commit, although it
+had its run. This holds for every label in the `exclude_labels` of an enabled
+`dedupe: pr_head` rule with `action: workflow`, whatever its name, and needs no change of the
+rule: `actions` need not have `unlabeled`. So removing `carrier-approved` by hand has an update
+validated once more.
+
+- **Only a person** can do it: GitHub has to call the sender of the event a `User`, and its
+  login must not end with `[bot]`. Labels that carrier's Apps, other Apps or workflows of
+  GitHub Actions remove start nothing this way. An account of a machine, or a script with
+  somebody's personal token, looks like a person.
+- **Everything else in the rule still counts**, as the pull request is now: another label of
+  `exclude_labels`, author, base branch, forks, drafts, `yields_to`, and rules in front of it.
+  The pull request has to be open. If its checks are not done, `wait_for_all_checks` starts
+  the run when they are; a rule with `on_conflict` or `restart_on_conflict` does not wait for
+  the checks of a pull request with a conflict.
+- **Limits per head commit begin afresh**: attempts after a failed or cancelled run,
+  `max_conflict_restarts`, restarts after a repair of the base branch, and `max_attempts` for
+  stale claims.
+- **One removal is one start** for a workflow, also when GitHub sends the event twice or
+  several labels go at once. While a run of the workflow works on the pull request the removal
+  does nothing, also not later.
+
+The key of such a run is `<head>:again-<time of the removal>`; carrier remembers the removal for
+30 days. `trigger_info.label_removed` has the label. If the webhook gets lost, nothing makes up
+for it, because the pull request does not show who removed a label: add the label and remove
+it again, or let GitHub redeliver the event. Pull requests in which carrier repairs a base
+branch or updates a fork belong to no rule, and this does not apply to them.
 
 ### Waiting for all CI checks: `wait_for_all_checks`
 
@@ -621,11 +656,12 @@ your own workflow from it, bring it to version 2 in this order:
    `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
    request need a person.
 5. [What version 4 adds](#own-workflow-4): checks that run again after a failure of a
-   runner, and edits of workflow files that are corrected instead of left to a person.
+   runner, and edits of workflow files that are corrected instead of left to a person. Then
+   [what version 5 adds](#own-workflow-5), two texts.
 6. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
 
 Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
-together. The result works like version 4, except for [updates of forks](github-setup.md#forks):
+together. The result works like version 5, except for [updates of forks](github-setup.md#forks):
 these need the shipped workflow.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
@@ -802,6 +838,23 @@ correct them twice.
   say exactly which edits would pass, write them in feedback and return handback_to: ["coder"]. When
   it is not safe, when you are in doubt or when a person has to decide, return handback_to: [] and
   say why.* `coder` is the id of the job in the `plan` of `repair`.
+
+#### From version 4 to 5 in a workflow of your own {#own-workflow-5}
+
+Only texts change, no step and no route. Without them everything works as before, but the coder
+does not know that it may update a workflow file which only the base branch has, and a person is asked
+when the guard wants that.
+
+- The coder is told, after what it hears about files in conflict: *While a workflow file is in
+  conflict, the edits come with a merge of the base branch. Then look there for workflow files this
+  branch does not have, and propose edits of those, too, if they use what this pull request updates in
+  workflow files: the same version, and nothing else.*
+- The guard is told: *A file that only the base branch has can be among them when others are in
+  conflict, for the versions this pull request brings.*
+- The comment for the person (`tell_guard`) has `{guard_question}` and
+  `{guard.jobs.guard.output.feedback}`. The first says why the step ended when the guard could not
+  answer at all; it needs `needs_human_question: guard_question` in the `output_mapping` of
+  `workflow_guard`.
 
 #### The approval in a workflow of your own {#approval-own-workflow}
 
@@ -1422,7 +1475,7 @@ templates in them are refused when it is saved.
 | `committed` | Of `commit_change`; `head_sha` is the commit. |
 | `refused` | `reason` lists every rule that is broken, with file and line, or says why the pull request cannot take the change. |
 | `unusable` | The edits do not fit the files, for example because the text to find is not there. Whoever proposed them can correct that; `reason` says what is wrong. |
-| `outdated` | The head moved, or the base branch changed workflow files: `sync_branch`, then check again. |
+| `outdated` | The head moved, the base branch changed workflow files, or it moved and the checked change does not fit any more: `sync_branch`, then check again. |
 | `unavailable` | The App is missing, not installed on the repository or lacks a permission. `reason` says which. |
 
 `check_change` also returns `head_sha`, `base_sha`, `files`, `diff` (complete,
@@ -1436,6 +1489,15 @@ an agent that gets the `diff`, or a `human_approval`.
 When the pull request conflicts with its base branch in these files only, the
 edits are about the base branch's version, and the commit is the merge. A
 conflict in any other file has to be resolved first.
+
+Such a merge also brings workflow files that are new on the base branch and that the
+pull request does not have. An edit may be of one of those, too, so that an action gets the
+same version everywhere. The rules below hold, and one more: only versions that
+the pull request itself changes in other workflow files may change there, to exactly
+the version it brings. A tool given to an action counts as that action's: `node-version` of
+`actions/setup-node` allows no `node-version` of another action. Such a change is checked and
+committed for one commit of the base branch; when that moved, `commit_change` answers
+`outdated`. No edit adds a file or brings back one that either side deleted.
 
 **The rules** exist for workflow files of GitHub Actions, directly in
 `.github/workflows`; every other file is refused. The result is compared with the

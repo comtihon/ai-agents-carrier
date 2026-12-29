@@ -26,7 +26,7 @@ fn scoped<T: Document + Owned>(scoped: &Scoped<T>, c: &Caller, item: T, grant: &
         let checked = scoped.check_change(c, item, scoped.read(c, "").await?, scope).await?;
         scoped.store_written_back(checked).await
     });
-    is_send(async move { scoped.delete_written_back(&scoped.check_delete(c, "").await?).await });
+    is_send(async move { scoped.delete_written_back(c, &scoped.check_delete(c, "").await?).await });
     // A change that borrows, as those of services do.
     is_send(scoped.edit(c, "", scope, |stored| async move { scoped.get(c, stored.id()).await }));
     is_send(scoped.delete(c, ""));

@@ -151,7 +151,10 @@ impl<T: Owned> Scoped<T> {
             Self::keep_origin(caller, &mut item, None);
             let item = self.prepared(caller, item, None, scope).await?;
             return match self.stored.insert(&item).await {
-                Ok(()) => Ok(item),
+                Ok(()) => {
+                    self.changed(caller, &item).await;
+                    Ok(item)
+                }
                 Err(Error::Conflict(_)) => Err(taken()),
                 Err(error) => Err(error),
             };
@@ -222,7 +225,15 @@ impl<T: Owned> Scoped<T> {
         scope: &ScopeRequest,
     ) -> Result<Option<T>> {
         let item = self.checked(caller, item, &stored.item, scope).await?;
-        Ok(self.stored.replace_version(&item, &stored.version).await?.then_some(item))
+        if !self.stored.replace_version(&item, &stored.version).await? {
+            return Ok(None);
+        }
+        self.changed(caller, &item).await;
+        Ok(Some(item))
+    }
+
+    pub(super) async fn changed(&self, caller: &Caller, item: &T) {
+        self.catalog.changed(caller, T::RESOURCE, item.id(), Some(item.ownership())).await;
     }
 
     /// `item` as it may replace `stored`, or why it may not. Every reason
@@ -284,7 +295,7 @@ impl<T: Owned> Scoped<T> {
 
     pub async fn delete(&self, caller: &Caller, id: &str) -> Result<()> {
         self.check_delete(caller, id).await?;
-        self.remove(id).await
+        self.remove(caller, id).await
     }
 
     pub(super) fn check_deletable(caller: &Caller, stored: &T) -> Result<()> {
@@ -296,8 +307,9 @@ impl<T: Owned> Scoped<T> {
         Err(Error::Forbidden(format!("Only the owner of {label} '{id}' (or a super admin) may delete it")))
     }
 
-    pub(super) async fn remove(&self, id: &str) -> Result<()> {
+    pub(super) async fn remove(&self, caller: &Caller, id: &str) -> Result<()> {
         self.stored.delete(id).await?;
+        self.catalog.changed(caller, T::RESOURCE, id, None).await;
         if T::RESOURCE == ResourceKind::Workflow {
             self.catalog.forget_workflow(id).await?;
         }

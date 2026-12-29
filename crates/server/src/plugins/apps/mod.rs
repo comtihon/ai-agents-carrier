@@ -17,6 +17,7 @@ use carrier_agents::runners::{RateLimit, RunnerHub};
 use carrier_core::ports::Repository;
 use carrier_core::Result;
 
+pub(super) use self::model::ConnectedApp;
 use self::service::Apps;
 use super::Links;
 use crate::app::{Base, Extensions, Plugin};

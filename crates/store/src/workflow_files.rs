@@ -79,6 +79,23 @@ impl WorkflowFiles {
         Ok(self.directory.join(format!("{id}.yaml")))
     }
 
+    async fn paths(&self) -> Result<Vec<PathBuf>> {
+        let mut entries = match fs::read_dir(&self.directory).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.map_err(failed(&self.directory))?,
+        };
+        let mut paths = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(failed(&self.directory))? {
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if !hidden && path.extension().is_some_and(|e| e == "yaml") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     async fn load(&self, path: &Path) -> Result<Option<WorkflowDefinition>> {
         let text = match fs::read_to_string(path).await {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -131,25 +148,20 @@ impl Repository<WorkflowDefinition> for WorkflowFiles {
 
     /// Files that cannot be read are logged and left out.
     async fn list(&self) -> Result<Vec<WorkflowDefinition>> {
-        let mut entries = match fs::read_dir(&self.directory).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            entries => entries.map_err(failed(&self.directory))?,
-        };
-        let mut paths = Vec::new();
-        while let Some(entry) = entries.next_entry().await.map_err(failed(&self.directory))? {
-            let path = entry.path();
-            let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            if !hidden && path.extension().is_some_and(|e| e == "yaml") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
         let mut items = Vec::new();
-        for path in paths {
+        for path in self.paths().await? {
             match self.load(&path).await {
                 Ok(item) => items.extend(item),
                 Err(e) => tracing::error!("{e}"),
             }
+        }
+        Ok(items)
+    }
+
+    async fn list_all(&self) -> Result<Vec<WorkflowDefinition>> {
+        let mut items = Vec::new();
+        for path in self.paths().await? {
+            items.extend(self.load(&path).await?);
         }
         Ok(items)
     }

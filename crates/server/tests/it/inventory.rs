@@ -36,6 +36,32 @@ const NEW: &[(&str, Permission)] = &[
     ("POST /api/v1/integrations/{}/setups", Permission::Write),
     ("POST /api/v1/integrations/{}/setups/check", Permission::Write),
     ("POST /api/v1/integrations/{}/setups/skip", Permission::Write),
+    ("GET /api/v1/concurrency/limits", Permission::Read),
+    ("POST /api/v1/concurrency/limits", Permission::Write),
+    ("PUT /api/v1/concurrency/limits/{}", Permission::Write),
+    ("DELETE /api/v1/concurrency/limits/{}", Permission::Write),
+    ("PUT /api/v1/workflows/{}/star", Permission::Read),
+    ("DELETE /api/v1/workflows/{}/star", Permission::Read),
+    ("PUT /api/v1/users/{}/approvals", Permission::Write),
+    ("GET /api/v1/agents/roles", Permission::Read),
+    ("GET /api/v1/scripts/ai-search", Permission::Read),
+    ("POST /api/v1/scripts/ai-search", Permission::Write),
+    ("GET /api/v1/chat/threads", Permission::Read),
+    ("POST /api/v1/chat/threads", Permission::Write),
+    ("GET /api/v1/chat/threads/{}", Permission::Read),
+    ("PUT /api/v1/chat/threads/{}", Permission::Write),
+    ("DELETE /api/v1/chat/threads/{}", Permission::Write),
+    ("GET /api/v1/chat/usage", Permission::Read),
+    ("GET /api/v1/chat/usage/all", Permission::Read),
+    ("GET /api/v1/chat/tools", Permission::Read),
+    ("GET /api/v1/drafts/workflows", Permission::Read),
+    ("GET /api/v1/drafts/workflows/{}", Permission::Read),
+    ("PUT /api/v1/drafts/workflows/{}", Permission::Write),
+    ("DELETE /api/v1/drafts/workflows/{}", Permission::Write),
+    ("POST /api/v1/drafts/workflows/{}/publish", Permission::Write),
+    ("GET /api/v1/settings", Permission::Read),
+    ("GET /api/v1/settings/{}", Permission::Read),
+    ("PUT /api/v1/settings/{}", Permission::Write),
     ("GET /api/v1/apps", Permission::Read),
     ("PATCH /api/v1/apps/{}", Permission::Write),
     ("DELETE /api/v1/apps/{}", Permission::Delete),
@@ -43,6 +69,31 @@ const NEW: &[(&str, Permission)] = &[
     ("POST /api/v1/apps/connections/lookup", Permission::Write),
     ("POST /api/v1/apps/connections/{}/approve", Permission::Write),
     ("POST /api/v1/apps/connections/{}/deny", Permission::Write),
+    ("POST /api/v1/definition-repos/{}/confirm-deletions", Permission::Write),
+    ("GET /api/v1/definition-repos/{}/conflicts/{}/{}", Permission::Read),
+    ("POST /api/v1/definition-repos/{}/conflicts/{}/{}", Permission::Write),
+    ("GET /api/v1/definition-repos/{}/restore", Permission::Read),
+    ("POST /api/v1/definition-repos/{}/restore", Permission::Write),
+    ("GET /api/v1/backup-state", Permission::Read),
+    ("GET /api/v1/integrations/{}/dependents", Permission::Read),
+    ("GET /api/v1/autoclean", Permission::Read),
+    ("POST /api/v1/autoclean/preview", Permission::Write),
+    ("GET /api/v1/autoclean/log", Permission::Read),
+    ("GET /api/v1/autoclean/trash", Permission::Read),
+    ("POST /api/v1/autoclean/trash/{}/restore", Permission::Write),
+    ("GET /api/v1/autoclean/pins", Permission::Read),
+    ("PUT /api/v1/autoclean/pins/{}/{}", Permission::Write),
+    ("DELETE /api/v1/autoclean/pins/{}/{}", Permission::Delete),
+    ("PUT /api/v1/integrations/{}/enabled", Permission::Write),
+    ("GET /api/v1/statistics/agents", Permission::Read),
+    ("GET /api/v1/statistics/runs", Permission::Read),
+    ("GET /api/v1/statistics/datasources", Permission::Read),
+    ("GET /api/v1/statistics/events", Permission::Read),
+    ("GET /api/v1/statistics/runtimes", Permission::Read),
+    ("GET /api/v1/statistics/runtimes/{}/usage", Permission::Read),
+    ("GET /api/v1/statistics/teams/{}", Permission::Read),
+    ("GET /api/v1/statistics/scripts", Permission::Read),
+    ("GET /api/v1/statistics/scripts/{}", Permission::Read),
 ];
 
 /// The same, for routes that authenticate their requests themselves.
@@ -140,7 +191,7 @@ async fn open_routes_are_the_public_paths() {
 async fn every_maintenance_job_has_a_shipped_workflow_and_every_workflow_its_job() {
     let jobs = whole().await.app.services.maintenance_jobs.clone();
     assert_eq!(jobs, carrier_workflow::packs::system_jobs().unwrap());
-    assert_eq!(jobs.len(), 13);
+    assert_eq!(jobs.len(), 15);
 }
 
 /// The compiler's tests use stand-ins for the types of other crates; these

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::git::Credentials;
-use super::model::{AuthKind, DefinitionRepo, RepoAuth, RepoMode, RepoSecret};
+use super::model::{AuthKind, DefinitionRepo, RepoAuth, RepoMode, RepoSecret, SourceOfTruth};
 use super::target::{check_ref, is_commit, Scheme, Target};
 use crate::shared::secrets::{SecretCodec, SecretInput, Vault};
 use crate::shared::signature;
@@ -60,8 +60,10 @@ pub struct RepoInput {
     pub git_ref: String,
     /// Folder with the definitions.
     pub path: String,
-    /// Whether edits are pushed.
-    pub mode: RepoMode,
+    /// Who is right; decides the mode together with `mode`.
+    pub source_of_truth: Option<SourceOfTruth>,
+    /// `read_only` when neither this nor `source_of_truth` is given.
+    pub mode: Option<RepoMode>,
     /// Of every item.
     pub visibility: Visibility,
     /// With visibility `team`.
@@ -88,7 +90,8 @@ impl Default for RepoInput {
             url: String::new(),
             git_ref: DefinitionRepo::default_ref(),
             path: String::new(),
-            mode: RepoMode::default(),
+            source_of_truth: None,
+            mode: None,
             visibility: Visibility::Public,
             team_id: None,
             owner_id: None,
@@ -128,6 +131,14 @@ impl RepoInput {
         serde_json::from_value(body).or_else(|error| invalid(error.to_string()))
     }
 
+    /// The mode asked for.
+    pub(super) fn chosen_mode(&self) -> RepoMode {
+        match self.source_of_truth {
+            Some(truth) => truth.mode(self.mode),
+            None => self.mode.unwrap_or_default(),
+        }
+    }
+
     /// Tidy up and check everything that needs no lookup.
     pub(super) fn checked(mut self) -> Result<(Self, Target)> {
         for text in [&mut self.url, &mut self.git_ref] {
@@ -156,8 +167,15 @@ impl RepoInput {
         let target = Target::parse(&self.url)?;
         if !is_commit(&self.git_ref) {
             check_ref(&self.git_ref)?;
-        } else if self.mode == RepoMode::ReadWrite {
+        } else if self.chosen_mode() == RepoMode::ReadWrite {
             return invalid("a read-write repository must follow a branch, not a commit");
+        } else if self.chosen_mode().exports() {
+            return invalid("a repository that takes changes from carrier must follow a branch, not a commit");
+        }
+        if self.chosen_mode().exports() && self.visibility == Visibility::Private {
+            return invalid(
+                "a repository that takes changes from carrier is 'public' or 'team': private items stay out of git",
+            );
         }
         if self.visibility == Visibility::Team && filled(self.team_id.as_ref()).is_none() {
             return invalid("visibility 'team' needs team_id");

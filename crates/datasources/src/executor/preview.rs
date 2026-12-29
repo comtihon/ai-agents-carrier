@@ -13,6 +13,7 @@ use crate::params;
 use crate::records::iterate;
 use crate::risk::{ChangeKind, DestructivePlan};
 use crate::template::Scope;
+use crate::traffic::{self, Traffic};
 
 /// Requests and values an approver is shown; the count is exact regardless.
 const SHOWN: usize = 20;
@@ -43,10 +44,23 @@ impl Executor {
         if let Some(binding) = source.binding(operation).filter(|b| b.write.is_some()) {
             return crate::sheets::destructive_plan(self, source, binding, params).await;
         }
+        let traffic = Arc::new(Traffic::default());
+        let planned = self.targets(source, operation, params, &traffic).await;
+        traffic::report(&self.0.usage, &traffic, &source.id, &self.1, planned.is_err()).await;
+        planned
+    }
+
+    async fn targets(
+        &self,
+        source: &Arc<DataSourceDefinition>,
+        operation: &str,
+        params: Object,
+        traffic: &Arc<Traffic>,
+    ) -> Result<DestructivePlan> {
         let plan = Plan::new(source, operation)?;
         let op = plan::find(source, operation)?;
-        let mut run =
-            Run { source, scope: Scope::new(params::prepare(&plan.operations(), params)?), lists: BTreeMap::new() };
+        let scope = Scope::new(params::prepare(&plan.operations(), params)?);
+        let mut run = Run { source, scope, lists: BTreeMap::new(), traffic: Arc::clone(traffic) };
         self.resolve_upstream(&plan, &mut run).await?;
 
         let adapter = self.0.adapters.of(source);

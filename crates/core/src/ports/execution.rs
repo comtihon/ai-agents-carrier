@@ -18,6 +18,8 @@ pub struct StartRun {
     pub parent_run_id: Option<String>,
     pub trigger_message_id: Option<String>,
     pub pr_head_dedup_key: Option<String>,
+    /// The id of the person who started it by hand.
+    pub started_by: Option<String>,
     /// Who does the work of the workflow's agent steps, for this run only.
     pub agent: Option<AgentChoice>,
 }
@@ -106,6 +108,11 @@ pub trait McpTools: Send + Sync {
     async fn list(&self) -> Result<Vec<ToolSpec>>;
     /// The tool's raw result (`content`, `structuredContent`, `isError`).
     async fn call(&self, tool: &str, arguments: Object) -> Result<Value>;
+    /// The server that offers `tool`, as far as it is known.
+    fn server_of(&self, tool: &str) -> Option<String> {
+        let _ = tool;
+        None
+    }
 }
 
 /// A chat provider (`slack`).
@@ -115,6 +122,11 @@ pub trait Messaging: Send + Sync {
     /// Post to a channel, or into a thread; the message id.
     async fn post(&self, channel: &str, thread: Option<&str>, body: Value) -> Result<String>;
     async fn open_dm(&self, user_id: &str) -> Result<String>;
+    /// The email of a person there, `None` when it is not known.
+    async fn email_of(&self, user_id: &str) -> Result<Option<String>> {
+        let _ = user_id;
+        Ok(None)
+    }
     async fn history(
         &self,
         channel: &str,

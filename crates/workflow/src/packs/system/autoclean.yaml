@@ -1,0 +1,20 @@
+default_key: autoclean
+pack_version: "1"
+name: "Autoclean"
+description: >-
+  Deletes unused scripts and agents and old runs by the rules in
+  Administration, and empties the trash. Does nothing without a rule.
+enabled: true
+keep_runs: 5
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 6h
+    request_template: "Autoclean"
+    next: run
+  - id: run
+    type: maintenance
+    job: autoclean.sweep
+    output_key: result
+    next: END

@@ -22,8 +22,8 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 
 ## How an ACP step runs
 
-1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot if the
-   runtime has a limit. A runtime out of quota is handled before that, by the
+1. Carrier takes a [concurrency](agents.md#concurrency-limits) slot of the agent
+   and then one of the machine, if they have limits. A runtime out of quota is handled before that, by the
    workflow's quota queue (see [Usage limits](#usage-limits)).
 2. It opens a connection and sends `_proxy/launch` (with `agent` = the
    definition's `acp_agent`, and the workspace for a runner), then
@@ -88,10 +88,10 @@ Keys of `agent_input` that ACP steps read. All are optional.
 |---|---|
 | `acp_cwd` | Session working directory. Default: `/workspace` in a pod; on a runner `<runner workspace>/<run_id>`. |
 | `acp_session_mode` | Mode set with `session/set_mode` on every new or loaded session. The step fails if the adapter refuses it. |
-| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"model": "gpt-5", "reasoning_effort": "low"}` for codex-acp. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
+| `acp_config_options` | `{configId: value}`, each set with `session/set_config_option`, e.g. `{"reasoning_effort": "low"}` for codex-acp. The model belongs in `model`. Refused on a new session: the step fails; on a reloaded one: logged and ignored. |
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
 | `claude_code_options` | Passed as `_meta.claudeCode.options`. |
-| `model` | The model of Claude Code, such as `claude-opus-5-6`: passed as `_meta.claudeCode.options.model`, unless `claude_code_options` or `acp_config_options` name a `model`. Empty: the default of the machine's login. Other adapters ignore it. |
+| `model` | The model, such as `claude-opus-5-6`. Claude Code gets it as `_meta.claudeCode.options.model`; for other adapters it is set as the session's `model` option. An agent that refuses it fails the step, except in a pool and where it does not say what it is: logged there. Empty: the default of the machine's login. |
 | `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
@@ -226,7 +226,7 @@ the way. A pool member has the same field for its own agent.
 | `signed_out` | nobody is signed in |
 | `offline` | the machine is not connected |
 
-`slots`, `slots_used` and `waiting` count the runs under the concurrency limit; they
+`slots`, `slots_used` and `waiting` count the runs under the machine's concurrency limit; they
 are `null` without one.
 
 `quota` is what the agent last said about its account, for example

@@ -5,7 +5,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Json as Body, RequestExt};
 use carrier_core::{json, Value};
-use carrier_integrations::repos::{RepoInput, WebhookAccepted, WebhookProof};
+use carrier_integrations::repos::{Keep, RepoInput, RestoreRequest, WebhookAccepted, WebhookProof};
+use serde::Deserialize;
 
 use super::{Delivery, Integrations};
 use crate::app::Services;
@@ -25,6 +26,12 @@ pub(super) fn routes() -> Routes {
         .delete("/definition-repos/{id}", delete)
         .post("/definition-repos/{id}/sync", sync)
         .post("/definition-repos/{id}/webhook-secret", rotate_secret)
+        .post("/definition-repos/{id}/confirm-deletions", confirm_deletions)
+        .get("/definition-repos/{id}/conflicts/{kind}/{item_id}", conflict)
+        .post("/definition-repos/{id}/conflicts/{kind}/{item_id}", resolve)
+        .get("/definition-repos/{id}/restore", restore_preview)
+        .post("/definition-repos/{id}/restore", restore)
+        .get("/backup-state", backup_state)
         .open(Method::POST, "/webhooks/definition-repos/{id}", receive)
 }
 
@@ -70,6 +77,59 @@ async fn sync(User(caller): User, Extension(parts): Integrations, Param(id): Par
 
 async fn rotate_secret(User(caller): User, Extension(parts): Integrations, Param(id): Param<String>) -> ApiResult {
     answer(parts.repos.get()?.rotate_webhook_secret(&caller, &id).await?)
+}
+
+#[derive(Deserialize)]
+struct Confirmed {
+    items: Vec<String>,
+}
+
+async fn confirm_deletions(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(id): Param<String>,
+    Json(body): Json<Confirmed>,
+) -> ApiResult {
+    answer(parts.repos.get()?.confirm_deletions(&caller, &id, &body.items).await?)
+}
+
+/// Repository, kind and id of an item.
+type Item = Param<(String, String, String)>;
+
+async fn conflict(User(caller): User, Extension(parts): Integrations, Param((id, kind, item)): Item) -> ApiResult {
+    answer(parts.repos.get()?.conflict_view(&caller, &id, &format!("{kind}:{item}")).await?)
+}
+
+#[derive(Deserialize)]
+struct Resolution {
+    keep: Keep,
+}
+
+async fn resolve(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param((id, kind, item)): Item,
+    Json(body): Json<Resolution>,
+) -> ApiResult {
+    answer(parts.repos.get()?.resolve(&caller, &id, &format!("{kind}:{item}"), body.keep).await?)
+}
+
+async fn restore_preview(User(caller): User, Extension(parts): Integrations, Param(id): Param<String>) -> ApiResult {
+    answer(parts.repos.get()?.restore_preview(&caller, &id).await?)
+}
+
+async fn restore(
+    User(caller): User,
+    Extension(parts): Integrations,
+    Param(id): Param<String>,
+    Json(body): Json<RestoreRequest>,
+) -> ApiResult {
+    answer(parts.repos.get()?.restore(&caller, &id, &body).await?)
+}
+
+/// For everybody, about the items they see.
+async fn backup_state(User(caller): User, Extension(parts): Integrations, params: Params) -> ApiResult {
+    answer(parts.repos.get()?.backup_state(&caller, params.text("kind")).await?)
 }
 
 /// Given only to a notification that knew the secret of its repository.

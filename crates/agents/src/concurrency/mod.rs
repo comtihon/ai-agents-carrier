@@ -1,19 +1,25 @@
-//! How many runs may use an agent runtime at once, across all replicas and
-//! everybody's workflows. Runs over the limit queue in order; they do not fail.
+//! How many steps may use an agent at once, across all replicas and
+//! everybody's workflows. Steps over a limit queue in order; they do not fail.
 //!
-//! A runtime is an ACP agent on a machine (`runner:<id>:<agent>`) or any other
-//! agent definition (`agent:<id>`). Its limit is the lowest one configured for
-//! it; without one nothing is counted.
+//! There are two stages, each with its own limit and queue: the agent
+//! definition (`agent:<id>`), then, for an agent on a machine, that machine's
+//! ACP agent (`runner:<id>:<agent>`). In this order, so that a machine is never
+//! held for a step that waits for its agent. The stage before both, the
+//! workflow, belongs to the run service. Without a limit nothing is counted.
 
+mod overview;
+mod upgrade;
 mod view;
 
+pub use overview::Overview;
+pub use upgrade::{CopiedLimits, SeparateLimits};
 pub use view::Viewer;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
+pub use carrier_core::concurrency::LimitKey;
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::model::{AgentDefinition, RuntimeKind};
 use carrier_core::ports::{LeaseStore, Repository};
 use carrier_core::{json, Error, Result, Value};
@@ -23,50 +29,10 @@ use tokio::task::JoinHandle;
 
 use crate::model::Runner;
 
-const TTL: Duration = Duration::from_secs(120);
-const POLL: Duration = Duration::from_secs(2);
-const LONGEST_LOOK: Duration = Duration::from_secs(20);
-/// Asking more often than this only loads the database.
-const SHORTEST_LOOK: Duration = Duration::from_millis(100);
-
-/// What a limit is about.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuntimeKey {
-    Agent(String),
-    Runner { runner_id: String, acp_agent: String },
-}
-
-impl fmt::Display for RuntimeKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Agent(id) => write!(f, "agent:{id}"),
-            Self::Runner { runner_id, acp_agent } => write!(f, "runner:{runner_id}:{acp_agent}"),
-        }
-    }
-}
-
-impl RuntimeKey {
-    pub fn parse(key: &str) -> Option<Self> {
-        match key.split_once(':')? {
-            ("agent", id) => Some(Self::Agent(id.into())),
-            ("runner", rest) => {
-                let (runner, agent) = rest.split_once(':').unwrap_or((rest, ""));
-                Some(Self::Runner { runner_id: runner.into(), acp_agent: agent.into() })
-            }
-            _ => None,
-        }
-    }
-
-    /// The runtime of `agent`; `runner` is the machine it runs on, if any.
-    pub fn of(agent: &AgentDefinition, runner: Option<&Runner>) -> Self {
-        match runner {
-            Some(runner) => Self::Runner {
-                runner_id: runner.id.clone(),
-                acp_agent: acp_agent(agent, Some(runner)).unwrap_or_default(),
-            },
-            None => Self::Agent(agent.id.clone()),
-        }
-    }
+/// The key of the agent that does the steps of `agent` on `runner`.
+fn runtime_key(agent: &AgentDefinition, runner: &Runner) -> LimitKey {
+    let acp_agent = acp_agent(agent, Some(runner)).unwrap_or_default();
+    LimitKey::Runner { runner_id: runner.id.clone(), acp_agent }
 }
 
 /// The ACP agent a definition uses: its own, else the machine's default.
@@ -94,8 +60,7 @@ pub struct Slots {
     leases: Arc<dyn LeaseStore>,
     agents: Arc<dyn Repository<AgentDefinition>>,
     runners: Arc<dyn Repository<Runner>>,
-    ttl: Duration,
-    poll: Duration,
+    timing: SlotTiming,
 }
 
 impl Slots {
@@ -104,54 +69,41 @@ impl Slots {
         agents: Arc<dyn Repository<AgentDefinition>>,
         runners: Arc<dyn Repository<Runner>>,
     ) -> Self {
-        Self { leases, agents, runners, ttl: TTL, poll: POLL }
+        Self { leases, agents, runners, timing: SlotTiming::default() }
     }
 
-    /// `ttl`: how long a slot, or a place in the queue, outlives the last sign
-    /// of its step (120 s by default). `poll`: how often the next in turn asks
-    /// for a slot (2 s), shortened where a place would not survive it. All
-    /// replicas must use the same.
     #[must_use]
-    pub fn with_timing(mut self, ttl: Duration, poll: Duration) -> Self {
-        self.ttl = ttl;
-        self.poll = poll.max(SHORTEST_LOOK).min(self.longest_look());
-        self
+    pub fn with_timing(self, timing: SlotTiming) -> Self {
+        Self { timing, ..self }
     }
 
-    /// A task that holds a slot or queues for one, and nothing else, must look
-    /// at it at least this often, or it loses its place.
-    pub(crate) fn longest_look(&self) -> Duration {
-        LONGEST_LOOK.min(self.ttl / 3)
-    }
-
-    /// When to ask again: the next in turn soon, the others less often.
-    pub(crate) fn look_again(&self, place: Queued) -> Duration {
-        let position = u32::try_from(place.position).unwrap_or(u32::MAX);
-        self.poll.saturating_mul(position).min(self.longest_look())
+    pub(crate) fn timing(&self) -> SlotTiming {
+        self.timing
     }
 
     /// Every configured limit. Counts private definitions of other people:
     /// they use the same machine.
-    pub async fn limits(&self) -> Result<BTreeMap<RuntimeKey, u32>> {
+    pub async fn limits(&self) -> Result<BTreeMap<LimitKey, u32>> {
         let runners = self.runners.list().await?;
         let agents = self.agents.list().await?;
         let mut limits = BTreeMap::new();
         for runner in &runners {
             for (acp_agent, limit) in runner_limits(runner, &agents) {
-                limits.insert(RuntimeKey::Runner { runner_id: runner.id.clone(), acp_agent }, limit);
+                limits.insert(LimitKey::Runner { runner_id: runner.id.clone(), acp_agent }, limit);
             }
         }
-        for agent in agents.iter().filter(|a| a.default_runtime != RuntimeKind::Runner) {
-            if let Some(limit) = agent.max_concurrency.filter(|limit| *limit > 0) {
-                limits.insert(RuntimeKey::Agent(agent.id.clone()), limit);
+        for agent in &agents {
+            if let Some(limit) = limit_of(agent) {
+                limits.insert(LimitKey::Agent(agent.id.clone()), limit);
             }
         }
         Ok(limits)
     }
 
-    /// A claim of `entry` on the runtime of `agent`. The definition's own limit
-    /// counts too: it may be one adjusted for the step.
-    /// `since`: when the step first waited for this runtime, which orders the queue.
+    /// A claim of `entry` on `agent` and, for an agent on a machine, on
+    /// `runner`. The limit is the one of the definition given: it may be one
+    /// adjusted for the step.
+    /// `since`: when the step first waited, which orders the queues.
     pub async fn slot(
         &self,
         agent: &AgentDefinition,
@@ -159,11 +111,20 @@ impl Slots {
         entry: Entry,
         since: DateTime<Utc>,
     ) -> Result<Slot> {
-        let key = RuntimeKey::of(agent, runner);
-        let configured = self.limits().await?.remove(&key);
-        let own = agent.max_concurrency.filter(|limit| *limit > 0);
-        let limit = configured.into_iter().chain(own).min();
-        Ok(Slot { slots: self.clone(), key: key.to_string(), limit, entry, since, heartbeat: None })
+        let mut stages = Vec::new();
+        if let Some(limit) = limit_of(agent) {
+            stages.push(Stage::new(&LimitKey::Agent(agent.id.clone()), limit));
+        }
+        if let Some(runner) = runner {
+            let key = runtime_key(agent, runner);
+            let agents = if is_bounded_by_agents(runner) { self.agents.list().await? } else { Vec::new() };
+            let limit = match &key {
+                LimitKey::Runner { acp_agent, .. } => runner_limits(runner, &agents).remove(acp_agent),
+                _ => None,
+            };
+            stages.extend(limit.map(|limit| Stage::new(&key, limit)));
+        }
+        Ok(Slot { slots: self.clone(), stages, entry, since })
     }
 
     /// Give back the slot, or the place in the queue, of `holder`.
@@ -172,122 +133,186 @@ impl Slots {
     }
 
     async fn keep(&self, key: &str, holder: &str) -> Result<()> {
-        if !self.leases.renew(key, holder, self.ttl).await? {
-            self.leases.acquire_over(key, holder, self.ttl).await?;
+        if !self.leases.renew(key, holder, self.timing.ttl).await? {
+            self.leases.acquire_over(key, holder, self.timing.ttl).await?;
         }
         Ok(())
     }
 }
 
-/// One step's claim on a runtime. Dropping it stops the heartbeat, after which
-/// the lease expires; [`Self::release`] frees it at once.
-pub struct Slot {
-    slots: Slots,
+/// One limit a step has to pass.
+struct Stage {
+    name: &'static str,
     key: String,
-    limit: Option<u32>,
-    entry: Entry,
-    since: DateTime<Utc>,
+    limit: u32,
+    /// Runs while the slot is held.
     heartbeat: Option<JoinHandle<()>>,
 }
 
-/// Where a step stands in the queue of a runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Stage {
+    fn new(key: &LimitKey, limit: u32) -> Self {
+        Self { name: key.stage(), key: key.to_string(), limit, heartbeat: None }
+    }
+
+    fn stop(&mut self) {
+        if let Some(beat) = self.heartbeat.take() {
+            beat.abort();
+        }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// One step's claim on its agent and its runtime. Dropping it stops the
+/// heartbeats, after which the leases expire; [`Self::release`] frees them at
+/// once.
+pub struct Slot {
+    slots: Slots,
+    /// In the order they are taken.
+    stages: Vec<Stage>,
+    entry: Entry,
+    since: DateTime<Utc>,
+}
+
+/// Where a step stands in the queue of a stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
+    /// `agent` or `runtime`.
+    pub stage: &'static str,
+    pub key: String,
     pub limit: u32,
     /// From 1.
     pub position: usize,
     pub holders: usize,
 }
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        if let Some(beat) = self.heartbeat.take() {
-            beat.abort();
-        }
-    }
-}
-
 impl Slot {
-    /// The runtime key, when slots of it are counted.
-    pub fn key(&self) -> Option<&str> {
-        self.limit.map(|_| self.key.as_str())
+    /// The keys whose slots are counted, in the order they are taken.
+    pub fn keys(&self) -> Vec<String> {
+        self.stages.iter().map(|stage| stage.key.clone()).collect()
     }
 
-    /// Take a slot if it is this step's turn; else its place in the queue. The
-    /// place expires: ask again after [`Slots::look_again`].
+    /// Take the slots whose turn it is; else the place in the first queue where
+    /// it is not. Slots of the stages before are kept meanwhile. All of it
+    /// expires: ask again after [`SlotTiming::look_again`].
     pub async fn try_acquire(&mut self) -> Result<Option<Queued>> {
-        let Some(limit) = self.limit.filter(|_| self.heartbeat.is_none()) else { return Ok(None) };
-        if self.slots.leases.acquire(&self.key, &self.entry.id, limit, self.slots.ttl, self.since).await? {
-            self.held().await;
-            return Ok(None);
+        let Self { slots, stages, entry, since } = self;
+        for stage in stages.iter_mut().filter(|stage| stage.heartbeat.is_none()) {
+            let Stage { name, key, limit, .. } = stage;
+            if slots.leases.acquire(key, &entry.id, *limit, slots.timing.ttl, *since).await? {
+                slots.held(stage, entry).await;
+                continue;
+            }
+            let (holders, queue) = slots.leases.inspect(key).await?;
+            let ahead = queue.iter().position(|l| l.holder == entry.id).unwrap_or(queue.len());
+            let (key, position) = (key.clone(), ahead + 1);
+            return Ok(Some(Queued { stage: name, key, limit: *limit, position, holders: holders.len() }));
         }
-        let (holders, queue) = self.slots.leases.inspect(&self.key).await?;
-        let ahead = queue.iter().position(|l| l.holder == self.entry.id).unwrap_or(queue.len());
-        Ok(Some(Queued { limit, position: ahead + 1, holders: holders.len() }))
+        Ok(None)
     }
 
     /// Wait for a turn while something else of the step must be kept open. A
     /// step that holds nothing asks again later instead.
     pub async fn acquire(&mut self) -> Result<()> {
         while self.try_acquire().await?.is_some() {
-            tokio::time::sleep(self.slots.poll).await;
+            tokio::time::sleep(self.slots.timing.poll).await;
         }
         Ok(())
     }
 
-    /// Hold a slot at once, over the limit if need be: the agent of this step
-    /// is running already.
+    /// Hold the slots at once, over the limits if need be: the agent of this
+    /// step is running already.
     pub async fn retake(&mut self) -> Result<()> {
-        if self.limit.is_none() || self.heartbeat.is_some() {
-            return Ok(());
+        let Self { slots, stages, entry, .. } = self;
+        for stage in stages.iter_mut().filter(|stage| stage.heartbeat.is_none()) {
+            slots.leases.acquire_over(&stage.key, &entry.id, slots.timing.ttl).await?;
+            slots.held(stage, entry).await;
         }
-        self.slots.leases.acquire_over(&self.key, &self.entry.id, self.slots.ttl).await?;
-        self.held().await;
         Ok(())
     }
 
-    /// Name the step in the live view. Only for people: failing changes nothing.
-    pub async fn describe(&self) {
-        let Value::Object(details) = json!(self.entry) else { return };
-        if let Err(error) = self.slots.leases.annotate(&self.key, &self.entry.id, details).await {
-            tracing::warn!(key = self.key, holder = self.entry.id, %error, "could not describe a slot");
+    /// Name the step in the live view of `key`.
+    pub async fn describe(&self, key: &str) {
+        self.slots.describe(key, &self.entry).await;
+    }
+
+    /// Free the slots and leave the queues; they can be acquired again.
+    pub async fn release(&mut self) {
+        // The scarcer one first.
+        for stage in self.stages.iter_mut().rev() {
+            stage.stop();
+            if let Err(error) = self.slots.release(&stage.key, &self.entry.id).await {
+                let (key, holder) = (&stage.key, &self.entry.id);
+                tracing::warn!(key, holder, %error, "could not release a concurrency slot");
+            }
+        }
+    }
+}
+
+impl Slots {
+    /// Only for people: failing changes nothing.
+    async fn describe(&self, key: &str, entry: &Entry) {
+        let Value::Object(details) = json!(entry) else { return };
+        if let Err(error) = self.leases.annotate(key, &entry.id, details).await {
+            tracing::warn!(key, holder = entry.id, %error, "could not describe a slot");
         }
     }
 
-    async fn held(&mut self) {
-        let (slots, key, holder) = (self.slots.clone(), self.key.clone(), self.entry.id.clone());
-        self.heartbeat = Some(tokio::spawn(async move {
+    async fn held(&self, stage: &mut Stage, entry: &Entry) {
+        let (slots, key, holder) = (self.clone(), stage.key.clone(), entry.id.clone());
+        stage.heartbeat = Some(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(slots.ttl / 4).await;
+                tokio::time::sleep(slots.timing.ttl / 4).await;
                 // The step runs whether its lease was lost or not.
                 if let Err(error) = slots.keep(&key, &holder).await {
                     tracing::warn!(key, holder, %error, "could not renew a concurrency slot");
                 }
             }
         }));
-        self.describe().await;
+        self.describe(&stage.key, entry).await;
     }
+}
 
-    /// Free the slot or leave the queue; it can be acquired again.
-    pub async fn release(&mut self) {
-        if let Some(beat) = self.heartbeat.take() {
-            beat.abort();
-        }
-        if self.limit.is_some() {
-            if let Err(error) = self.slots.release(&self.key, &self.entry.id).await {
-                tracing::warn!(key = self.key, holder = self.entry.id, %error, "could not release a concurrency slot");
-            }
-        }
+/// The limit of a definition. 0 is none.
+fn limit_of(agent: &AgentDefinition) -> Option<u32> {
+    agent.max_concurrency.filter(|limit| *limit > 0)
+}
+
+/// Whether the limits of agent definitions hold for the whole of the machine's
+/// agent they use, as they did for every machine once. For the others they were
+/// copied to the machine ([`SeparateLimits`]); the limits of one from a
+/// repository are not carrier's to write.
+fn is_bounded_by_agents(runner: &Runner) -> bool {
+    runner.source.is_some()
+}
+
+/// The limit of each agent on `runner`. `agents`: all definitions.
+pub(crate) fn runner_limits(runner: &Runner, agents: &[AgentDefinition]) -> BTreeMap<String, u32> {
+    if is_bounded_by_agents(runner) {
+        return lowest_limits(runner, agents);
     }
+    runner.agent_concurrency.iter().filter(|(_, limit)| **limit > 0).map(|(a, l)| (a.clone(), *l)).collect()
+}
+
+/// The definitions that run on an agent of `runner`, with that agent's name.
+fn users_of<'a>(
+    runner: &'a Runner,
+    agents: &'a [AgentDefinition],
+) -> impl Iterator<Item = (String, &'a AgentDefinition)> {
+    let there = agents.iter().filter(|a| a.default_runtime == RuntimeKind::Runner);
+    let there = there.filter(|a| a.runner_id.as_ref() == Some(&runner.id));
+    there.map(|a| (acp_agent(a, Some(runner)).unwrap_or_default(), a))
 }
 
 /// The lowest limit configured for each agent on `runner`, by the machine or
 /// by one of `agents`.
-pub(crate) fn runner_limits(runner: &Runner, agents: &[AgentDefinition]) -> BTreeMap<String, u32> {
+fn lowest_limits(runner: &Runner, agents: &[AgentDefinition]) -> BTreeMap<String, u32> {
     let own = runner.agent_concurrency.iter().map(|(agent, limit)| (agent.clone(), *limit));
-    let there = agents.iter().filter(|a| a.default_runtime == RuntimeKind::Runner);
-    let there = there.filter(|a| a.runner_id.as_ref() == Some(&runner.id));
-    let defined = there.filter_map(|a| Some((acp_agent(a, Some(runner)).unwrap_or_default(), a.max_concurrency?)));
+    let defined = users_of(runner, agents).filter_map(|(name, agent)| Some((name, limit_of(agent)?)));
     let mut limits = BTreeMap::new();
     for (agent, limit) in own.chain(defined).filter(|(_, limit)| *limit > 0) {
         limits.entry(agent).and_modify(|l: &mut u32| *l = limit.min(*l)).or_insert(limit);
@@ -303,7 +328,9 @@ pub fn merge_limits(
     let mut merged = current.clone();
     for (agent, limit) in changes {
         let agent = agent.trim();
-        if agent.is_empty() || agent.chars().count() > 128 {
+        // An upgrade may have given the machine's unnamed agent a limit.
+        let named = !agent.is_empty() || current.contains_key(agent);
+        if !named || agent.chars().count() > 128 {
             return Err(Error::BadRequest("agent_concurrency needs agent names (1-128 characters)".into()));
         }
         match limit.filter(|l| *l > 0) {

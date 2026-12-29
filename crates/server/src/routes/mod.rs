@@ -5,6 +5,7 @@ mod agent_body;
 mod agents;
 pub(crate) mod approvals;
 mod datasources;
+mod drafts;
 mod grants;
 mod health;
 mod llm;
@@ -15,12 +16,15 @@ mod run_data;
 mod run_view;
 mod runs;
 mod scripts;
+mod settings;
 mod setups;
 mod webhooks;
 mod workflows;
 
 pub(crate) use grants::Presenter;
 
+use carrier_auth::visibility::require_super_admin;
+use carrier_core::model::Caller;
 use carrier_core::{Error, Value};
 use serde::Serialize;
 
@@ -36,7 +40,9 @@ pub fn all(api: &str) -> Routes {
         people::routes(),
         run_data::routes(),
         runs::routes(),
+        drafts::routes(),
         scripts::routes(),
+        settings::routes(),
         setups::routes(),
         webhooks::routes(),
         workflows::routes(),
@@ -52,6 +58,14 @@ pub(crate) fn answer(value: impl Serialize) -> ApiResult {
 /// `?view=summary` leaves out the bulky fields.
 pub(crate) fn wants_summary(params: &Params) -> ApiResult<bool> {
     Ok(params.choice("view", &[("full", false), ("summary", true)])?.unwrap_or_default())
+}
+
+/// `?include_system=false` leaves out what carrier and its integrations
+/// brought along. Only super admins have that choice: nobody else is shown
+/// more than before, whatever they send.
+pub(crate) fn hides_system(params: &Params, caller: &Caller) -> ApiResult<bool> {
+    let include = params.choice("include_system", &[("true", true), ("false", false)])?.unwrap_or(true);
+    Ok(!include && require_super_admin(caller, "hide system items").is_ok())
 }
 
 /// The fields of `value`, which must serialize to an object.

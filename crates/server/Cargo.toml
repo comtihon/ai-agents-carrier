@@ -29,6 +29,7 @@ carrier-integrations.workspace = true
 carrier-net.workspace = true
 carrier-steps.workspace = true
 carrier-store.workspace = true
+carrier-usage.workspace = true
 carrier-workflow.workspace = true
 chrono.workspace = true
 futures.workspace = true

@@ -64,6 +64,14 @@ impl EventKind {
     }
 }
 
+/// A label a person removed from a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unlabeled {
+    pub label: String,
+    /// When, in digits that sort like the time: tells one removal from the next.
+    pub at: String,
+}
+
 /// One thing that happened, as rules match it and as the started workflow gets
 /// it (`trigger_payload`). Every key is always present, empty when it does not
 /// apply, so templates can name it without checking the event first.
@@ -100,6 +108,9 @@ pub struct GitHubEvent {
     /// this change for the deduplication, as the head commit stays the same.
     #[serde(skip)]
     pub retargeted: Option<String>,
+    /// Set when a person removed a label of a pull request.
+    #[serde(skip)]
+    pub unlabeled: Option<Unlabeled>,
     pub labels: Vec<String>,
     pub update_type: Option<UpdateType>,
     pub update_type_source: Option<UpdateSource>,
@@ -158,6 +169,7 @@ impl GitHubEvent {
             pr_from_fork: None,
             pr_conflicts: false,
             retargeted: None,
+            unlabeled: None,
             labels: Vec::new(),
             update_type: None,
             update_type_source: None,
@@ -374,6 +386,18 @@ fn issue(mut event: GitHubEvent, payload: &Value) -> Option<GitHubEvent> {
     Some(event)
 }
 
+/// When a pull request last changed, without punctuation.
+fn changed_at(pr: &Value) -> String {
+    text(&pr["updated_at"]).chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// Whether an account belongs to a person. GitHub calls every App, carrier's own
+/// included, a `Bot` and ends its login with `[bot]`; whom it says nothing about
+/// is none.
+fn is_person(account: &Value) -> bool {
+    account["type"] == "User" && !text(&account["login"]).to_lowercase().ends_with("[bot]")
+}
+
 fn pull_request(mut event: GitHubEvent, payload: &Value) -> Option<GitHubEvent> {
     let pr = &payload["pull_request"];
     pr["number"].as_u64()?;
@@ -381,8 +405,10 @@ fn pull_request(mut event: GitHubEvent, payload: &Value) -> Option<GitHubEvent> 
     event.branch = event.head_branch.clone();
     if event.action == "edited" && payload["changes"]["base"]["ref"]["from"].is_string() {
         // With the time: it may come back to a branch it had before.
-        let at: String = text(&pr["updated_at"]).chars().filter(char::is_ascii_alphanumeric).collect();
-        event.retargeted = Some(format!("{}@{at}", event.base_branch));
+        event.retargeted = Some(format!("{}@{}", event.base_branch, changed_at(pr)));
+    }
+    if event.action == "unlabeled" && is_person(&payload["sender"]) {
+        event.unlabeled = Some(Unlabeled { label: text(&payload["label"]["name"]), at: changed_at(pr) });
     }
     Some(event)
 }

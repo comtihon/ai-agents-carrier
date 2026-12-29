@@ -54,7 +54,8 @@ pub(super) use upstream::{left_out, LeftOut, News};
 /// For an agent that would have to push a workflow file.
 const PROPOSE: &str = "agents may not change workflow files. Leave the file out and report the exact edits as \
                        `proposed_change` in your answer; for a file in conflict they are about the base branch's \
-                       version. If your answer has no such field, say what a person has to change there";
+                       version. While a workflow file is in conflict, they may also update what this pull request \
+                       updates, to the same version, in workflow files that only the base branch has. If your answer has no such field, say what a person has to change there";
 
 /// How often one step starts over because the branch or GitHub's view of it
 /// changed under it.

@@ -17,6 +17,7 @@ use carrier_net::HttpClient;
 use crate::credentials::Credentials;
 use crate::model::{DataSourceDefinition, OperationDefinition, SourceKind};
 use crate::template::Scope;
+use crate::traffic::Traffic;
 
 pub(crate) use http::user_agent;
 
@@ -27,6 +28,7 @@ pub(crate) struct Call {
     pub scope: Scope,
     /// Records the caller wants; `None` = all of them.
     pub limit: Option<u64>,
+    pub traffic: Arc<Traffic>,
 }
 
 /// Set when a fetch stopped before the source had no more: the result is a

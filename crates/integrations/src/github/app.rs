@@ -94,6 +94,9 @@ impl AppSettings {
     }
 
     async fn resolve(&self) -> Result<Option<Arc<GitHubConfig>>> {
+        if self.overrides.is_off().await? {
+            return Ok(None);
+        }
         if let Some(doc) = self.overrides.load().await?.filter(|d| !d.text("app_id").is_empty()) {
             let plain = PlainSettings::of(&doc).with_urls()?;
             let mut secrets = [const { String::new() }; 3];

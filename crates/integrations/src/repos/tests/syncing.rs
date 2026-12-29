@@ -277,3 +277,27 @@ async fn a_sync_keeps_what_is_saved_at_the_same_moment() {
     world.sync().await;
     assert_eq!(kept(&world).source, None);
 }
+
+/// Who approves is said by the repository; how many runs go at once by this
+/// carrier.
+#[tokio::test]
+async fn a_sync_brings_the_approvers_and_keeps_the_limit() {
+    let (world, origin) = (World::new().await, Origin::new());
+    let named = |names: Value| with(review(), "approvers", names);
+    origin.write("workflows/review.yaml", &named(json!(["ann"]))).push();
+    world.connect(&origin, json!({})).await;
+    let first = world.workflow("review").unwrap();
+    assert_eq!((&first.approvers, first.max_concurrency), (&vec!["ann".to_owned()], None));
+
+    let limited = WorkflowDefinition { max_concurrency: Some(2), ..first };
+    world.workflows.0.lock().unwrap().insert("review".into(), limited);
+    let file = with(named(json!(["ann", "bob"])), "max_concurrency", json!(9));
+    origin.write("workflows/review.yaml", &file).push();
+    world.sync().await;
+    let synced = world.workflow("review").unwrap();
+    assert_eq!((synced.approvers.len(), synced.max_concurrency), (2, Some(2)));
+
+    origin.write("workflows/review.yaml", &review()).push();
+    world.sync().await;
+    assert!(world.workflow("review").unwrap().approvers.is_empty());
+}

@@ -2,7 +2,7 @@
 
 ```
 # Workflows
-GET    /api/v1/workflows                      list workflows
+GET    /api/v1/workflows                      list workflows; `include_system=false` hides those of integrations (super admins, also for runs, groups, agents)
 POST   /api/v1/workflows                      create workflow
 GET    /api/v1/workflows/{id}                 get workflow
 PUT    /api/v1/workflows/{id}                 update workflow
@@ -11,6 +11,8 @@ POST   /api/v1/workflows/{id}/duplicate       copy it: body {name?} or {}; new i
 GET    /api/v1/step-types                     step types the caller may use: {step_types: [{type, label, integration, trigger, ...}]}
 
 # Runs
+PUT    /api/v1/workflows/{id}/star            star it for the caller; DELETE removes the star
+GET    /api/v1/workflows/runs                 list runs, newest first; `starred_first=true`: those of starred workflows before the rest
 POST   /api/v1/workflows/runs                 start a run
 GET    /api/v1/workflows/runs/groups          runs grouped by workflow, newest group first: {groups: [{workflow_id, workflow_name, workflow_integration, latest, counts: {completed, failed, running}, total}], total}; limit, offset, search, exclude_workflow_ids
 GET    /api/v1/workflows/runs/{id}            get run status
@@ -20,16 +22,23 @@ POST   /api/v1/workflows/runs/{id}/reject     reject a paused run
 
 # Agents
 GET    /api/v1/agents                         list registered agents
+GET    /api/v1/agents/roles                   roles an agent can have: {roles: [{name, listed, agents}]}
 POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
 PUT    /api/v1/agents/{id}                    update agent definition
 DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
-GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agent runtimes
+GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agents and machines
+GET    /api/v1/concurrency/limits             all concurrency limits you can see (see "Concurrency limits" below); kind=workflow|agent|runtime, key
+POST   /api/v1/concurrency/limits             add one: {kind, limit, workflow_id | agent_id | runner_id + acp_agent} (409 if there is one)
+PUT    /api/v1/concurrency/limits/{key}       change it: {limit}
+DELETE /api/v1/concurrency/limits/{key}       remove it
 GET    /api/v1/quota-locks                    runtimes out of quota: {locks: [{key, locked_until, kind, message, active, queue, ...}]}
 POST   /api/v1/quota-locks/resume             lift a lock now (credits added): body {key}; resumes the first queued run (404 no lock)
 
 # Scripts (Python script library)
-GET    /api/v1/scripts                        list scripts
+GET    /api/v1/scripts                        list scripts; `search`: words in name, description and code, best match first
+GET    /api/v1/scripts/ai-search              whether a model can look for scripts: {available, reason}
+POST   /api/v1/scripts/ai-search              body {messages: [{role, content}]}; {answer, scripts} (503 when no model is set)
 POST   /api/v1/scripts                        create script (409 on name clash; `overwrite: true` to replace)
 GET    /api/v1/scripts/{id}                   get script
 PUT    /api/v1/scripts/{id}                   update script
@@ -49,14 +58,34 @@ DELETE /api/v1/events/{id}                    delete event definition
 ALL    /mcp/datasources                       MCP (streamable-http) tools for all operations
 ALL    /mcp/management                        MCP tools that manage carrier itself (see mcp-integrations.md)
 
+# Statistics (see statistics.md); period=24h|7d|30d, include_system=true|false
+GET    /api/v1/statistics/agents              tokens, steps and workflows of every agent, agents at work now
+GET    /api/v1/statistics/runs                runs by outcome, per hour or day, and tokens per workflow; top
+GET    /api/v1/statistics/datasources         bytes read and written, risk and source system of every data source
+GET    /api/v1/statistics/events              the most used events with their workflows and agents; top
+GET    /api/v1/statistics/runtimes            runs, workflows, agents and tokens of every runtime
+GET    /api/v1/statistics/runtimes/{key}/usage   the workflows and agents that used one runtime
+GET    /api/v1/statistics/teams/{id}          a team's totals (members, super admins); per person for its admins
+GET    /api/v1/statistics/scripts             who uses every script, its creator and its last use
+GET    /api/v1/statistics/scripts/{id}        the same for one script
+
 # Chat (see "Chat" below)
 POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
 POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
+GET    /api/v1/chat/threads                   the caller's conversations: title, status, latest first
+POST   /api/v1/chat/threads                   begin one without a message
+GET    /api/v1/chat/threads/{id}              one with its messages; PUT {title} renames, DELETE deletes it
+GET    /api/v1/chat/usage                     what the caller and their team used, and their caps
+GET    /api/v1/chat/usage/all                 everybody's (super admin)
+GET    /api/v1/chat/tools                     what the settings can allow (super admin)
+GET    /api/v1/drafts/workflows               the caller's drafts of workflows
+GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and problems; PUT {definition, revision?} changes, DELETE discards it
+POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
-GET    /api/v1/approvals/pending/count        badge count for the dock rail
+GET    /api/v1/approvals/pending/count        what the caller can answer: {count, runs}, cases and waiting runs
 GET    /api/v1/approvals/history              past decisions on one workflow+source+operation, plus the streak
 GET    /api/v1/approvals/{id}                 one case
 POST   /api/v1/approvals/{id}/decide          approve or reject; resumes the run waiting on it
@@ -121,6 +150,19 @@ POST   /api/v1/integrations/{integration}/setups/check  body {targets, options}:
 POST   /api/v1/integrations/{integration}/setups        body {setups, targets, options, propose_changes}: install the selected ones and change the options that are given (targets may be empty for setups without `needs_targets`) → {agents, workflows, rules, proposals, open_needs}; 409 while something required is missing (super admin)
 POST   /api/v1/integrations/{integration}/setups/skip   body {skipped}: stop (or resume) suggesting them (super admin)
 
+GET    /api/v1/integrations/{integration}/dependents    github, sentry or gbrain: the workflows and agents that need it, whether it is on and can be deleted (super admin)
+PUT    /api/v1/integrations/{integration}/enabled       body {enabled}: turn it off or on; its settings stay (super admin)
+
+# Autoclean (super admin; see autoclean.md; the rules are the settings `autoclean`)
+GET    /api/v1/autoclean                      the last pass, the size of the trash, whether usage is recorded
+POST   /api/v1/autoclean/preview              body: rules, not stored → what they would delete now; deletes nothing
+GET    /api/v1/autoclean/log[?limit=]         what was deleted and why, newest first
+GET    /api/v1/autoclean/trash                deleted scripts and agents
+POST   /api/v1/autoclean/trash/{id}/restore   bring one back, pinned; 409 when its id is taken
+GET    /api/v1/autoclean/pins                 what is never cleaned
+PUT    /api/v1/autoclean/pins/{kind}/{id}     never clean this script, agent or run
+DELETE /api/v1/autoclean/pins/{kind}/{id}     let the rules apply to it again
+
 # Definition repositories (super admin; see definition-repos.md)
 GET    /api/v1/definition-repos               list, with sync status (no secrets)
 POST   /api/v1/definition-repos               {id, url, ref, path, mode, visibility, team_id, owner_id, trusted, prune, enabled, poll_interval_s, auth} → the repository + webhook_secret (once)
@@ -129,6 +171,12 @@ PUT    /api/v1/definition-repos/{id}          change settings; secrets left out 
 DELETE /api/v1/definition-repos/{id}[?keep_items=true]  remove; its items are deleted (runners revoked) or detached
 POST   /api/v1/definition-repos/{id}/sync     fetch and apply now
 POST   /api/v1/definition-repos/{id}/webhook-secret  rotate → {webhook_url, webhook_secret} (once)
+POST   /api/v1/definition-repos/{id}/confirm-deletions  body {items: ["script:a", ...]}: let these held deletions happen
+GET    /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  both versions of an item changed in carrier and in git
+POST   /api/v1/definition-repos/{id}/conflicts/{kind}/{item_id}  body {keep: "carrier"|"git"}
+GET    /api/v1/definition-repos/{id}/restore  what restoring from a backup repository would do
+POST   /api/v1/definition-repos/{id}/restore  body {commit, items, enable_workflows}; 409 when git has a newer commit
+GET    /api/v1/backup-state[?kind=]           agent, workflow or script: how each item the caller sees is backed up (any user)
 POST   /api/v1/webhooks/definition-repos/{id} push notification (no user auth; X-Hub-Signature-256 / X-Gitlab-Token): fetch now
 
 # Connected apps (see connected-apps.md)
@@ -155,7 +203,8 @@ POST   /api/v1/callbacks/{run-id}/reject
 
 # Caller
 GET    /api/v1/me                             {sub, name, is_admin, is_super_admin, auth_enabled,
-                                               team: {id, name, role} | null}
+                                               team: {id, name, role} | null,
+                                               approvals: all | team | personal | none}
 
 # Teams and users (see "Teams" below for who may call what)
 GET    /api/v1/teams                          super admin: all; others: own team or []
@@ -165,6 +214,7 @@ DELETE /api/v1/teams/{id}                     409 while resources are shared wit
 PUT    /api/v1/teams/{id}/members/{sub}       optional {role: member|admin}
 DELETE /api/v1/teams/{id}/members/{sub}
 GET    /api/v1/users                          super admin: all; team admin: own team + users in no team
+PUT    /api/v1/users/{sub}/approvals          {level: all | team | personal | none}   super admin
 
 # Grants on datasources, agents, workflows (owner, team admin of its team, or super admin)
 GET    /api/v1/{datasources|agents|workflows}/{id}/grants
@@ -174,6 +224,40 @@ DELETE /api/v1/{datasources|agents|workflows}/{id}/grants/{grant_id}
 ```
 
 There is no generated description of the API: `/docs`, `/redoc` and `/openapi.json` do not exist.
+
+## Concurrency limits
+
+`GET /api/v1/concurrency/limits` answers `{workflows: [], agents: [], runtimes: []}`. What the
+limits mean: [Agents → Concurrency limits](agents.md#concurrency-limits). One entry:
+
+```json
+{
+  "key": "runner:r1:codex", "kind": "runtime", "name": "build-box",
+  "workflow_id": null, "agent_id": null,
+  "runner_id": "r1", "runner_name": "build-box", "acp_agent": "codex",
+  "limit": 1, "used": 1,
+  "holders": [{"id": "…", "run_id": "…", "step_id": "write", "agent_id": "a", "workflow_id": "w",
+               "workflow_name": "W", "hidden": false, "acquired_at": "…", "heartbeat_at": "…", "expires_at": "…"}],
+  "queue": [{"position": 1, "enqueued_at": "…", "hidden": true, "run_id": null}],
+  "source": {"type": "runner", "id": "r1", "name": "build-box", "field": "agent_concurrency.codex",
+             "repo": null, "copied_from": null},
+  "can_edit": true
+}
+```
+
+* `queue` entries have the fields of `holders`, with `position` and `enqueued_at` instead of
+  `acquired_at`. In entries of a workflow's limit `step_id` and `agent_id` are `null`.
+* `hidden: true` is a run the caller may not see: all its ids and names are `null`.
+* `used` can be more than `limit` for a while: after the limit was lowered, or a restart.
+* `source.repo` names the definition repository the item comes from. `source.copied_from`
+  (`{agents: [{id, name}], hidden, at}`) names the agent definitions the limit was copied
+  from by [the upgrade](agents.md#upgrading-from-one-queue-per-runtime); `hidden` counts those the
+  caller may not see. `source.type` is `agent` for a machine from a repository whose
+  limit is that of an agent definition.
+
+Errors: 422 for a `limit` below 1, 404 for an item the caller cannot see and a `key` without
+limit, 403 without the right to edit the item (a built-in agent, a read-only workflow, a
+machine managed by a repository).
 
 ## Refused bodies
 
@@ -198,11 +282,22 @@ sources the caller sees. Every tool runs with the permissions of the caller. The
 | `token` | `content`: text of the assistant |
 | `workflow_started` | `run_id`, `workflow_id`, `workflow_name` |
 | `ask_context` | `questions`, `thread_id`: the assistant waits; answer with `/chat/resume` |
+| `workflow_draft` | `workflow_id`, `is_new`, `revision`, `message`, `changes`, `definition`: the assistant changed a draft |
+| `usage_warning` | `usage`: caps that are nearly used up |
 | `done` | `thread_id`: send it with the next message |
-| `error` | `message` |
+| `error` | `message`; with `code: chat_limit` also `resets_at` and `usage`: a cap is used up |
 
 A conversation is stored after every message, belongs to the user who began it and survives a
-restart. Closing the connection ends the turn.
+restart. Closing the connection ends the turn. Lines that begin with `:` keep the connection open and
+carry nothing.
+
+[Chat](chat.md) describes the settings, caps and drafts.
+
+## Settings
+
+What super admins set at run time, in sections: `GET /api/v1/settings` lists them,
+`PUT /api/v1/settings/{name}` takes `{value, version?}`; a field left out of `value` keeps its value, and
+`null` resets it.
 
 ## Trace
 

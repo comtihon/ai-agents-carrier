@@ -146,6 +146,7 @@ impl Session<'_> {
             self.call("authenticate", json!({ "methodId": method }), minutes(2)).await?;
         }
         self.capabilities = agent["agentCapabilities"].clone();
+        self.agent_name = agent["agentInfo"]["name"].as_str().map(str::to_owned);
         Ok(())
     }
 

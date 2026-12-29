@@ -42,6 +42,12 @@ impl Step {
             .map_err(|e| Error::Invalid(format!("step '{}' (type={}): {e}", self.id, self.kind)))
     }
 
+    /// The users, by id or email, its `approvers` name.
+    pub fn approvers(&self) -> Vec<String> {
+        let names = self.config.get("approvers").and_then(Value::as_array).into_iter().flatten();
+        names.filter_map(Value::as_str).map(str::to_owned).collect()
+    }
+
     /// Where the step writes its result: `output_key`, else its id.
     pub fn output_key_or_id(&self) -> &str {
         self.output_key.as_deref().filter(|k| !k.is_empty()).unwrap_or(&self.id)

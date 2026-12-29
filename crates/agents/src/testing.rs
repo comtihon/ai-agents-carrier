@@ -9,7 +9,7 @@ use carrier_core::model::{
 };
 use carrier_core::ports::{
     AgentTask, ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, LlmProvider, Repository, RunStore,
-    ScriptWorkspace, SecretSource, TopicPolicy, Usage, WorkspaceArchives,
+    ScriptWorkspace, SecretSource, TopicPolicy, Usage, UsageLog, UsageRecord, WorkspaceArchives,
 };
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_steps::TopicPublisher;
@@ -101,6 +101,7 @@ pub fn user(id: &str, permissions: &[Permission]) -> Caller {
         name: Some(id.to_uppercase()),
         email: None,
         is_super_admin: false,
+        approvals: Default::default(),
         team: None,
         roles: Default::default(),
     };
@@ -196,6 +197,18 @@ pub struct Bench {
     pub runners: Arc<dyn Repository<Runner>>,
     pub hub: Arc<RunnerHub>,
     pub grants: Arc<Granting>,
+    pub usage: Arc<Counted>,
+}
+
+/// What was reported as used.
+#[derive(Default)]
+pub struct Counted(pub Mutex<Vec<UsageRecord>>);
+
+#[async_trait]
+impl UsageLog for Counted {
+    async fn record(&self, usage: UsageRecord) {
+        self.0.lock().unwrap().push(usage);
+    }
 }
 
 impl Bench {
@@ -205,6 +218,7 @@ impl Bench {
         let runners: Arc<dyn Repository<Runner>> = Arc::new(store.repository());
         let leases = Arc::new(store.leases());
         let grants = Arc::new(Granting::default());
+        let usage = Arc::new(Counted::default());
         let runs: Arc<dyn RunStore> = Arc::new(store.runs());
         runs.create(&Run::new("r", "w", "")).await.unwrap();
         let desk = Desk {
@@ -218,9 +232,10 @@ impl Bench {
             limits: LimitPolicy::default(),
             judge: Judge { llm: Arc::new(ScriptedLlm::new([])), provider: None, model: None },
             values: Arc::new(store.key_values()),
+            usage: usage.clone(),
         };
         let hub = Arc::new(RunnerHub::new("here", runners.clone(), leases));
-        Self { store, desk, agents, runners, hub, grants }
+        Self { store, desk, agents, runners, hub, grants, usage }
     }
 
     pub async fn state(&self) -> Object {

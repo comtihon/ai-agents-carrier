@@ -1,8 +1,12 @@
+use std::collections::BTreeSet;
+
 use axum::extract::State;
 use axum::http::StatusCode;
-use carrier_core::model::{Caller, ResourceKind};
+use carrier_auth::approvals;
+use carrier_core::model::{ApprovalLevel, Caller, ResourceKind, Run, RunStatus};
+use carrier_core::ports::RunFilter;
 use carrier_core::{json, Error, Value};
-use carrier_steps::approvals::{ApprovalCase, CaseFilter, CaseStatus, Reviewer};
+use carrier_steps::approvals::{ApprovalCase, ApproverScope, CaseFilter, CaseStatus, Reviewer};
 use serde::Deserialize;
 
 use super::{answer, wants_summary};
@@ -19,6 +23,9 @@ pub fn routes() -> Routes {
         .post("/approvals/{id}/veto", veto)
 }
 
+/// Waiting runs that are counted.
+const MOST_RUNS: u32 = 200;
+
 const STATUSES: [(&str, CaseStatus); 5] = [
     ("pending", CaseStatus::Pending),
     ("approved", CaseStatus::Approved),
@@ -34,12 +41,29 @@ fn ensure_enabled(app: &Services) -> Result<(), ApiError> {
     Err(ApiError::status(StatusCode::NOT_IMPLEMENTED, "Approvals backend not configured"))
 }
 
+/// The approvals that are the caller's to answer, unless all are.
+pub(crate) async fn scope(app: &Services, caller: &Caller) -> carrier_core::Result<Option<ApproverScope>> {
+    let level = approvals::level(caller);
+    let person = caller.subject().filter(|_| level != ApprovalLevel::None).cloned();
+    let workflows = match level {
+        ApprovalLevel::All => return Ok(None),
+        ApprovalLevel::Team => {
+            let mut workflows = app.workflows.list(caller).await?;
+            workflows.retain(|workflow| approvals::can_approve(caller, Some(&workflow.ownership), &[]));
+            workflows.into_iter().map(|workflow| workflow.id).collect()
+        }
+        ApprovalLevel::Personal | ApprovalLevel::None => BTreeSet::new(),
+    };
+    Ok(Some(ApproverScope { workflows, person }))
+}
+
 /// A filter without what belongs to workflows and data sources the caller may
-/// not see.
+/// not see, or is not theirs to answer.
 pub(crate) async fn visible(app: &Services, caller: &Caller) -> carrier_core::Result<CaseFilter> {
     Ok(CaseFilter {
         hidden_workflows: app.catalog.hidden_ids(caller, ResourceKind::Workflow).await?,
         hidden_datasources: app.catalog.hidden_ids(caller, ResourceKind::DataSource).await?,
+        scope: scope(app, caller).await?,
         ..CaseFilter::default()
     })
 }
@@ -52,6 +76,9 @@ pub(crate) async fn case_for(app: &Services, caller: &Caller, id: &str) -> carri
         if !app.catalog.visible(caller, kind, owner).await? {
             return Err(missing());
         }
+    }
+    if scope(app, caller).await?.is_some_and(|scope| !scope.covers(&case)) {
+        return Err(missing());
     }
     Ok(case)
 }
@@ -81,12 +108,40 @@ async fn list(State(app): App, User(caller): User, params: Params) -> ApiResult 
     answer(json!({ "items": responses(&cases, summary), "total": total, "limit": limit, "offset": offset }))
 }
 
+/// Runs that wait for a decision of the caller, without those of a case.
+async fn waiting_runs(app: &Services, caller: &Caller, of_cases: &BTreeSet<String>) -> carrier_core::Result<usize> {
+    if approvals::level(caller) == ApprovalLevel::None {
+        return Ok(0);
+    }
+    let filter = RunFilter {
+        exclude_workflow_ids: app.catalog.hidden_ids(caller, ResourceKind::Workflow).await?,
+        statuses: vec![RunStatus::WaitingApproval],
+        limit: MOST_RUNS,
+        ..RunFilter::default()
+    };
+    let mut waiting = app.run_store.list(&filter).await?.0;
+    // The run of a case the caller may not answer is not theirs, either.
+    waiting.retain(|run| !of_cases.contains(&run.id));
+    let mut count = 0;
+    for run in &waiting {
+        count += usize::from(may_decide(app, caller, run).await?);
+    }
+    Ok(count)
+}
+
+/// `run` may be a row of a list.
+pub(crate) async fn may_decide(app: &Services, caller: &Caller, run: &Run) -> carrier_core::Result<bool> {
+    Ok(approvals::level(caller) == ApprovalLevel::All || app.runs.may_decide(caller, run).await?)
+}
+
 async fn pending(State(app): App, User(caller): User) -> ApiResult {
     if !app.settings.approvals.enabled {
-        return answer(json!({ "count": 0 }));
+        return answer(json!({ "count": 0, "runs": waiting_runs(&app, &caller, &BTreeSet::new()).await? }));
     }
     let filter = CaseFilter { status: Some(CaseStatus::Pending), ..visible(&app, &caller).await? };
-    answer(json!({ "count": app.approvals.list(&filter, 0, 0).await?.1 }))
+    let (cases, count) = app.approvals.list(&filter, usize::MAX, 0).await?;
+    let of_cases = cases.into_iter().map(|case| case.run_id).collect();
+    answer(json!({ "count": count, "runs": waiting_runs(&app, &caller, &of_cases).await? }))
 }
 
 async fn history(State(app): App, User(caller): User, params: Params) -> ApiResult {
@@ -100,7 +155,14 @@ async fn history(State(app): App, User(caller): User, params: Params) -> ApiResu
             return Err(Error::NotFound("Approval history not found".into()).into());
         }
     }
-    let history = app.approvals.history(workflow, source, operation, small(limit)).await?;
+    let mut history = app.approvals.history(workflow, source, operation, small(limit)).await?;
+    if let Some(scope) = scope(&app, &caller).await? {
+        history.cases.retain(|case| scope.covers(case));
+        // The streak counts them all.
+        if history.cases.is_empty() && !scope.workflows.contains(workflow) {
+            return Err(Error::NotFound("Approval history not found".into()).into());
+        }
+    }
     answer(json!({
         "history_key": history.key,
         "items": responses(&history.cases, summary),

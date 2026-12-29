@@ -785,8 +785,8 @@ by themselves. A `fix-pull-requests` you imported before carrier 2.0 does not do
 it again.
 
 Pull requests with `carrier-needs-human` wait for you: the comment says for what.
-Remove the label after you solved it; the next finished check starts carrier
-again if the head is new.
+Remove the label after you solved it, and carrier
+[starts again](github.md#label-removed), for the same commit, too.
 
 ## Troubleshooting
 

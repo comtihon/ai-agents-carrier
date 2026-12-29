@@ -186,3 +186,20 @@ async fn what_carrier_stops_to_continue_is_handed_to_a_person() {
     assert_eq!(labels(&hub, 7).await, ["carrier-needs-human"]);
     assert!(!waits_still(&hub).await);
 }
+
+/// Removing the label started a run, so that one knows how things are.
+#[tokio::test]
+async fn a_wait_ends_when_a_person_let_the_workflow_begin_again() {
+    let hub = broken().await;
+    fix(&hub, 7, "").await;
+    opened(&hub, repair(json!({"merged": true, "state": "closed"})), &[]);
+    let claims = &hub.github.claims;
+    let day = std::time::Duration::from_secs(24 * 3600);
+    claims.note("again:fix:acme/api:7:abc123", "20261229T100100Z", day).await.unwrap();
+    let mut run = Run::new("again", "fix", "GitHub");
+    run.status = RunStatus::Completed;
+    run.pr_head_dedup_key = Some("acme/api:7:abc123:again-20261229T100100Z".into());
+    hub.starter.runs.0.lock().unwrap().push(run);
+    assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+    assert!(!waits_still(&hub).await);
+}

@@ -11,4 +11,4 @@ mod tests;
 
 pub use client::{PubsubClient, PUBSUB_API};
 pub use events::{EventChanges, EventDefinition, EventList, EventSummary, Events, LegacyEvent, NewEvent};
-pub use subscriber::{Subscriber, SubscriberConfig};
+pub use subscriber::{events_of, Subscriber, SubscriberConfig};

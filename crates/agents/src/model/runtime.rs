@@ -95,8 +95,10 @@ pub struct AgentTaskRecord {
     pub acp: Option<AgentSession>,
     /// `on_start_publish` was sent.
     pub announced: bool,
-    /// The runtime whose slot the task holds or queues for.
+    /// The last of `slots`. Versions that know one slot per task free this one.
     pub slot: Option<String>,
+    /// The concurrency keys whose slots the task holds or queues for.
+    pub slots: Vec<String>,
     pub wait: Option<TaskWait>,
     pub pool: PoolProgress,
     /// The server that has the HTTP task, by its host's name for it. Taken
@@ -119,6 +121,11 @@ pub struct AgentTaskRecord {
 }
 
 impl AgentTaskRecord {
+    /// The concurrency keys that may know this task.
+    pub fn slot_keys(&self) -> impl Iterator<Item = &String> {
+        self.slots.iter().chain(self.slot.iter().filter(|slot| !self.slots.contains(slot)))
+    }
+
     /// Whether a server in `kind` may exist because of this task.
     pub fn may_occupy(&self, kind: RuntimeKind) -> bool {
         if self.cleaned {

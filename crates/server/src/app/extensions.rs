@@ -13,6 +13,7 @@ use carrier_auth::access::Catalog;
 use carrier_auth::directory::Directory;
 use carrier_auth::identity::SenderCheck;
 use carrier_auth::service_identity::ServiceIdentities;
+use carrier_auth::settings::{AdminSettings, SectionEntry};
 use carrier_config::{Secrets, Settings};
 use carrier_core::model::{AgentAddon, AgentDefinition, Caller, Visibility, WorkflowDefinition};
 use carrier_core::ports::{
@@ -22,7 +23,9 @@ use carrier_core::ports::{
 use carrier_core::step::StepType;
 use carrier_core::Result;
 use carrier_net::HttpClient;
+use carrier_steps::scripts::ScriptDefinition;
 use carrier_store::Store;
+use carrier_usage::Ledger;
 use carrier_workflow::outputs::StepOutputs;
 use carrier_workflow::packs::Integration;
 use carrier_workflow::DeferredRuns;
@@ -56,6 +59,10 @@ pub struct Base {
     pub directory: Arc<Directory>,
     pub catalog: Arc<Catalog>,
     pub access: Arc<dyn AccessPolicy>,
+    /// Counts what is used, and adds it up.
+    pub usage: Arc<Ledger>,
+    /// What super admins set at run time; see [`Extensions::sections`].
+    pub admin_settings: AdminSettings,
     /// Starts and resumes runs. Usable once the process is built.
     pub runs: Arc<DeferredRuns>,
     /// Enforces the sender binding of every grant.
@@ -127,6 +134,20 @@ pub trait ManagedItems: Send + Sync {
         visibility: Option<Visibility>,
     ) -> Result<bool>;
     async fn deleting_workflow(&self, caller: &Caller, stored: &WorkflowDefinition) -> Result<()>;
+    async fn saving_script(
+        &self,
+        caller: &Caller,
+        stored: &ScriptDefinition,
+        new: &mut ScriptDefinition,
+        visibility: Option<Visibility>,
+    ) -> Result<bool> {
+        let _ = (caller, stored, new, visibility);
+        Ok(false)
+    }
+    async fn deleting_script(&self, caller: &Caller, stored: &ScriptDefinition) -> Result<()> {
+        let _ = (caller, stored);
+        Ok(())
+    }
 }
 
 /// Work that runs on every replica for as long as the process does, e.g. a
@@ -134,6 +155,15 @@ pub trait ManagedItems: Send + Sync {
 #[async_trait]
 pub trait Background: Send + Sync {
     async fn run(&self, stop: CancellationToken);
+}
+
+/// A change of stored data that this version needs.
+#[async_trait]
+pub trait Upgrade: Send + Sync {
+    /// Called on every start before anything runs, by several replicas at once
+    /// and beside ones of the version before. The process does not start
+    /// without it.
+    async fn upgrade(&self) -> Result<()>;
 }
 
 /// Work that goes on beside the runs and has to outlive them when the process
@@ -165,7 +195,10 @@ pub struct Extensions {
     pub probes: BTreeMap<&'static str, Arc<dyn Probe>>,
     /// Served beside the built-in ones; a path taken twice fails the build.
     pub routes: Routes,
+    /// Areas of settings super admins may change at run time.
+    pub sections: Vec<SectionEntry>,
     pub background: Vec<Arc<dyn Background>>,
+    pub upgrades: Vec<Arc<dyn Upgrade>>,
     pub closing: Vec<Arc<dyn Closing>>,
 }
 
@@ -179,7 +212,9 @@ impl Extensions {
         self.jobs.extend(other.jobs);
         self.integrations.extend(other.integrations);
         self.probes.extend(other.probes);
+        self.sections.extend(other.sections);
         self.background.extend(other.background);
+        self.upgrades.extend(other.upgrades);
         self.closing.extend(other.closing);
         Self {
             llms: self.llms.or(other.llms),

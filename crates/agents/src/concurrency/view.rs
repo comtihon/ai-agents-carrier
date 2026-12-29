@@ -1,12 +1,14 @@
-//! The live view behind `GET /agent-runtimes/concurrency`.
+//! What the live views show: who holds slots, who waits, as far as the viewer
+//! may know. [`Slots::view`] is behind `GET /agent-runtimes/concurrency`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use carrier_core::model::{AgentDefinition, Caller, Owned, WorkflowDefinition};
 use carrier_core::ports::{AccessPolicy, LeaseInfo, Repository};
-use carrier_core::{json, Result, Value};
+use carrier_core::{json, Object, Result, Value};
+use serde::Deserialize;
 
-use super::{Entry, RuntimeKey, Slots};
+use super::{LimitKey, Slots};
 use crate::ports::Visibility;
 
 /// What decides on the part of the view a caller gets.
@@ -23,89 +25,123 @@ impl Viewer<'_> {
     }
 }
 
+/// The details of a lease: a step ([`super::Entry`]) or a run.
+#[derive(Deserialize)]
+struct Details {
+    run_id: String,
+    workflow_id: String,
+    #[serde(default)]
+    step_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+/// Names of workflows by id; `None` for one the viewer may not see.
+pub(super) type Names = HashMap<String, Option<String>>;
+
+/// Who has the slots of one key, and who waits for them.
+pub(super) struct Occupancy {
+    pub holders: Vec<Value>,
+    pub queue: Vec<Value>,
+}
+
 impl Slots {
-    /// Holders and queue per runtime the viewer can see. Runs of workflows
-    /// they cannot see are counted but not named.
+    /// Holders and queue per agent and runtime the viewer can see. Runs of
+    /// workflows they cannot see are counted but not named.
     pub async fn view(&self, key: Option<&str>, viewer: &Viewer<'_>) -> Result<Vec<Value>> {
         let limits: BTreeMap<String, u32> = self.limits().await?.into_iter().map(|(k, l)| (k.to_string(), l)).collect();
         let mut live = self.leases.keys("agent:").await?;
         live.extend(self.leases.keys("runner:").await?);
         let keys: BTreeSet<String> =
             live.into_iter().chain(limits.keys().cloned()).filter(|k| key.is_none_or(|key| key == k)).collect();
-        let mut seen = HashMap::new();
+        let mut names = Names::new();
         let mut rows = Vec::new();
         for key in keys {
-            let Some(runtime) = RuntimeKey::parse(&key) else { continue };
-            if !self.visible(&runtime, viewer).await? {
+            let Some(parsed) = LimitKey::parse(&key) else { continue };
+            if !self.visible(&parsed, viewer).await? {
                 continue;
             }
-            let (holders, queue) = self.leases.inspect_detailed(&key).await?;
+            let Occupancy { mut holders, mut queue } = self.occupancy(&key, viewer, &mut names).await?;
             let limit = limits.get(&key);
             if limit.is_none() && holders.is_empty() && queue.is_empty() {
                 continue;
             }
-            let mut held = Vec::new();
-            for holder in &holders {
-                let mut row = self.row(holder, viewer, &mut seen).await?;
-                row["acquired_at"] = json!(holder.since);
-                held.push(row);
+            for row in holders.iter_mut().chain(&mut queue).filter_map(Value::as_object_mut) {
+                row.shift_remove("workflow_name");
             }
-            let mut queued = Vec::new();
-            for (ahead, waiter) in queue.iter().enumerate() {
-                let mut row = self.row(waiter, viewer, &mut seen).await?;
-                row["position"] = json!(ahead + 1);
-                row["enqueued_at"] = json!(waiter.since);
-                queued.push(row);
-            }
-            let (kind, runner_id, acp_agent, agent_id) = match &runtime {
-                RuntimeKey::Agent(id) => ("agent", None, None, Some(id)),
-                RuntimeKey::Runner { runner_id, acp_agent } => {
+            let (kind, runner_id, acp_agent, agent_id) = match &parsed {
+                LimitKey::Workflow(_) => continue,
+                LimitKey::Agent(id) => ("agent", None, None, Some(id)),
+                LimitKey::Runner { runner_id, acp_agent } => {
                     ("runner", Some(runner_id), Some(acp_agent).filter(|a| !a.is_empty()), None)
                 }
             };
             rows.push(json!({
                 "key": key, "kind": kind, "runner_id": runner_id, "acp_agent": acp_agent, "agent_id": agent_id,
-                "limit": limit, "holders": held, "queue": queued,
+                "limit": limit, "holders": holders, "queue": queue,
             }));
         }
         Ok(rows)
     }
 
-    async fn visible(&self, runtime: &RuntimeKey, viewer: &Viewer<'_>) -> Result<bool> {
-        Ok(match runtime {
-            RuntimeKey::Agent(id) => viewer.sees::<AgentDefinition>(self.agents.get(id).await?),
-            RuntimeKey::Runner { runner_id, .. } => viewer.sees(self.runners.get(runner_id).await?),
+    async fn visible(&self, key: &LimitKey, viewer: &Viewer<'_>) -> Result<bool> {
+        Ok(match key {
+            LimitKey::Workflow(_) => false,
+            LimitKey::Agent(id) => viewer.sees::<AgentDefinition>(self.agents.get(id).await?),
+            LimitKey::Runner { runner_id, .. } => viewer.sees(self.runners.get(runner_id).await?),
         })
     }
 
-    async fn row(&self, info: &LeaseInfo, viewer: &Viewer<'_>, seen: &mut HashMap<String, bool>) -> Result<Value> {
-        let entry: Option<Entry> = serde_json::from_value(Value::Object(info.details.clone())).ok();
-        let shown = match &entry {
-            None => false,
-            Some(entry) => match seen.get(&entry.workflow_id) {
-                Some(visible) => *visible,
-                None => {
-                    let workflow = viewer.workflows.get(&entry.workflow_id).await?;
-                    let visible = match &workflow {
-                        Some(workflow) => viewer.policy.can_see(viewer.caller, workflow),
-                        None => matches!(viewer.caller, Caller::System),
-                    };
-                    seen.insert(entry.workflow_id.clone(), visible);
-                    visible
-                }
-            },
-        };
-        let named = entry.as_ref().filter(|_| shown);
-        Ok(json!({
-            "id": named.map(|_| &info.lease.holder),
-            "run_id": named.map(|e| &e.run_id),
-            "step_id": named.map(|e| &e.step_id),
-            "agent_id": named.map(|e| &e.agent_id),
-            "workflow_id": named.map(|e| &e.workflow_id),
-            "hidden": !shown,
-            // Renewed every quarter of its life.
-            "heartbeat_at": info.lease.expires_at - chrono::Duration::from_std(self.ttl).unwrap_or_default(),
-            "expires_at": info.lease.expires_at,
-        }))
+    pub(super) async fn occupancy(&self, key: &str, viewer: &Viewer<'_>, names: &mut Names) -> Result<Occupancy> {
+        let (held, waiting) = self.leases.inspect_detailed(key).await?;
+        let (mut holders, mut queue) = (Vec::new(), Vec::new());
+        for holder in &held {
+            let mut row = self.row(holder, viewer, names).await?;
+            row.insert("acquired_at".into(), json!(holder.since));
+            holders.push(row.into());
+        }
+        for (ahead, waiter) in waiting.iter().enumerate() {
+            let mut row = self.row(waiter, viewer, names).await?;
+            row.insert("position".into(), json!(ahead + 1));
+            row.insert("enqueued_at".into(), json!(waiter.since));
+            queue.push(row.into());
+        }
+        Ok(Occupancy { holders, queue })
     }
+
+    async fn row(&self, info: &LeaseInfo, viewer: &Viewer<'_>, names: &mut Names) -> Result<Object> {
+        let details: Option<Details> = serde_json::from_value(Value::Object(info.details.clone())).ok();
+        let mut name = None;
+        if let Some(Details { workflow_id: id, .. }) = &details {
+            if !names.contains_key(id) {
+                let shown = match viewer.workflows.get(id).await? {
+                    Some(workflow) => viewer.policy.can_see(viewer.caller, &workflow).then(|| title(&workflow)),
+                    None => matches!(viewer.caller, Caller::System).then(|| id.clone()),
+                };
+                names.insert(id.clone(), shown);
+            }
+            name = names.get(id).cloned().flatten();
+        }
+        let named = details.as_ref().filter(|_| name.is_some());
+        let lived = chrono::Duration::from_std(self.timing.ttl).unwrap_or_default();
+        let row = json!({
+            "id": named.map(|_| &info.lease.holder),
+            "run_id": named.map(|d| &d.run_id),
+            "step_id": named.and_then(|d| d.step_id.as_ref()),
+            "agent_id": named.and_then(|d| d.agent_id.as_ref()),
+            "workflow_id": named.map(|d| &d.workflow_id),
+            "workflow_name": name,
+            "hidden": named.is_none(),
+            // Renewed every quarter of its life.
+            "heartbeat_at": info.lease.expires_at - lived,
+            "expires_at": info.lease.expires_at,
+        });
+        let Value::Object(row) = row else { return Ok(Object::new()) };
+        Ok(row)
+    }
+}
+
+pub(super) fn title(workflow: &WorkflowDefinition) -> String {
+    let WorkflowDefinition { id, name, .. } = workflow;
+    if name.is_empty() { id } else { name }.clone()
 }

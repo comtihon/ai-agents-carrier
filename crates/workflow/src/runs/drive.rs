@@ -12,6 +12,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::admission::{Admission, Turn};
 use super::document::{self, fail_step, show_ended, show_paused, Projection, RunWriter};
 use super::{Active, RunConfig, RunService};
 use crate::compile::{StateReducer, REJECTED};
@@ -27,10 +28,10 @@ enum End {
 }
 
 impl RunService {
-    /// Execute a claimed run in the background.
-    pub(super) fn launch(&self, run: Run, workflow: WorkflowDefinition, command: Command) {
+    /// Execute a claimed run in the background, once it is its turn.
+    pub(super) fn launch(&self, run: Run, workflow: WorkflowDefinition, command: Command, turn: Turn) {
         let (handle, inbox) = control();
-        let active = Active { handle, epoch: run.epoch, lost: CancellationToken::new() };
+        let active = Active { handle, epoch: run.epoch, queued: true, lost: CancellationToken::new() };
         if let Some(previous) = self.active().insert(run.id.clone(), active.clone()) {
             previous.lost.cancel();
         }
@@ -40,10 +41,17 @@ impl RunService {
         let service = self.clone();
         self.0.tasks.spawn(async move {
             let writer = RunWriter::new(Arc::clone(&service.deps().runs), &run);
-            let result = service.execute(&writer, &workflow, command, &active, inbox).await;
+            let result = match service.admit(&run, &writer, &workflow, &command, turn, &active).await {
+                Admission::Granted => {
+                    service.change_active(&writer, |active| active.queued = false);
+                    service.execute(&run, &writer, &workflow, command, &active, inbox).await
+                }
+                Admission::Lost => Ok(End::Lost),
+                Admission::Stopped => Ok(End::Progress(Progress::Stopped)),
+            };
             service.forget(&writer);
             let settled = match result {
-                Ok(end) => service.settle(&writer, &workflow, end).await,
+                Ok(end) => service.settle(&run, &writer, &workflow, end).await,
                 Err(error) => service.end_failed(&writer, &workflow, None, &error.to_string()).await,
             };
             if let Err(error) = settled {
@@ -63,8 +71,15 @@ impl RunService {
         }
     }
 
+    fn change_active(&self, writer: &RunWriter, change: impl FnOnce(&mut Active)) {
+        if let Some(current) = self.active().get_mut(&writer.run_id).filter(|a| a.epoch == writer.epoch) {
+            change(current);
+        }
+    }
+
     async fn execute(
         &self,
+        run: &Run,
         writer: &RunWriter,
         workflow: &WorkflowDefinition,
         command: Command,
@@ -91,7 +106,7 @@ impl RunService {
             let result = tokio::select! {
                 biased;
                 () = active.lost.cancelled() => return Ok(End::Lost),
-                () = self.keep(writer, &handle, resumed.clone()) => return Ok(End::Lost),
+                () = self.keep(run, writer, &handle, resumed.clone()) => return Ok(End::Lost),
                 result = engine.execute(&writer.run_id, command, inbox) => result,
             };
             match (result, resumed) {
@@ -110,9 +125,7 @@ impl RunService {
             }
             command = Command::Recover;
             (handle, inbox) = control();
-            if let Some(current) = self.active().get_mut(&writer.run_id).filter(|a| a.epoch == writer.epoch) {
-                current.handle = handle.clone();
-            }
+            self.change_active(writer, |active| active.handle = handle.clone());
             if self.0.closing.is_cancelled() {
                 handle.stop();
             }
@@ -120,15 +133,15 @@ impl RunService {
     }
 
     /// Whether the run still belongs to this execution.
-    async fn holds(&self, writer: &RunWriter) -> Result<bool> {
+    pub(super) async fn holds(&self, writer: &RunWriter) -> Result<bool> {
         let RunConfig { instance_id, lease_ttl, .. } = &self.0.config;
         self.deps().runs.renew(&writer.run_id, instance_id, writer.epoch, *lease_ttl).await
     }
 
-    /// Hold the lease and hand over values other replicas left. Returns only
-    /// when the lease is lost. `taken` is the step whose value the execution
-    /// begins with.
-    async fn keep(&self, writer: &RunWriter, handle: &RunHandle, taken: Option<String>) {
+    /// Hold the lease and the slot, and hand over values other replicas left.
+    /// Returns only when the lease is lost. `taken` is the step whose value the
+    /// execution begins with.
+    async fn keep(&self, run: &Run, writer: &RunWriter, handle: &RunHandle, taken: Option<String>) {
         let config = &self.0.config;
         let mut held_until = Instant::now() + config.lease_ttl;
         let mut deliveries = FuturesUnordered::new();
@@ -158,7 +171,12 @@ impl RunService {
                 taken.clear();
             }
             match self.holds(writer).await {
-                Ok(true) => held_until = Instant::now() + config.lease_ttl,
+                Ok(true) => {
+                    held_until = Instant::now() + config.lease_ttl;
+                    if let Err(error) = self.keep_turn(run, None).await {
+                        tracing::warn!(run = %run.id, %error, "could not hold the run's slot");
+                    }
+                }
                 Ok(false) => {
                     tracing::warn!(run = %writer.run_id, "lost the run to another execution");
                     return;
@@ -186,10 +204,13 @@ impl RunService {
         step
     }
 
-    async fn settle(&self, writer: &RunWriter, workflow: &WorkflowDefinition, end: End) -> Result<()> {
+    async fn settle(&self, run: &Run, writer: &RunWriter, workflow: &WorkflowDefinition, end: End) -> Result<()> {
         let progress = match end {
             End::Progress(progress) => progress,
-            End::Lost => return Ok(()),
+            End::Lost => {
+                self.leave_if_idle(run).await;
+                return Ok(());
+            }
             End::Interrupted(error) => {
                 tracing::error!(run = %writer.run_id, %error, "execution was interrupted");
                 self.release(writer, true).await;
@@ -217,6 +238,12 @@ impl RunService {
             Progress::Paused { waiting, .. } => {
                 let parse = |s: carrier_graph::Suspended| Ok((s.node, Waiting::from_interrupt(&s.interrupt)?));
                 let waiting = waiting.into_iter().map(parse).collect::<Result<Vec<_>>>()?;
+                // First: whoever continues the run afterwards asks for a slot.
+                if waiting.iter().any(|(_, waiting)| matches!(waiting, Waiting::Agent { .. })) {
+                    self.keep_turn_detached(run).await;
+                } else {
+                    self.give_turn(&run.id, &run.graph_id).await;
+                }
                 writer.edit(|run| show_paused(run, &waiting)).await?;
                 self.leave_paused(writer).await
             }
@@ -283,6 +310,10 @@ impl RunService {
         self.tell_ended(&run).await;
         if let Err(error) = self.0.mailbox.clear(run_id).await {
             tracing::warn!(run = %run_id, %error, "could not clear values left for the run");
+        }
+        // Else somebody continued the run, and the slot is theirs.
+        if self.holds(writer).await.unwrap_or(true) {
+            self.end_turn(&run).await;
         }
         self.release(writer, false).await;
         if let Some(keep) = workflow.keep_runs {

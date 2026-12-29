@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::model::DataRef;
-use carrier_core::ports::{DataStreams, ScriptRequest, ScriptRunner, ScriptWorkspace, WorkspaceArchives};
+use carrier_core::ports::{
+    DataStreams, NoUsageLog, ScriptRequest, ScriptRunner, ScriptWorkspace, UsageCount, UsageKey, UsageKind, UsageLog,
+    UsageRecord, WorkspaceArchives,
+};
 use carrier_core::{json, Error, Object, Result, Value};
 use serde::Deserialize;
 
@@ -108,6 +111,7 @@ pub struct PythonRunner {
     streams: Arc<dyn DataStreams>,
     workspaces: Option<Arc<dyn WorkspaceArchives>>,
     timeout: Duration,
+    usage: Arc<dyn UsageLog>,
 }
 
 impl PythonRunner {
@@ -121,11 +125,21 @@ impl PythonRunner {
         workspaces: Option<Arc<dyn WorkspaceArchives>>,
         timeout: Duration,
     ) -> Self {
-        Self { library, sandbox, host, streams, workspaces, timeout }
+        Self { library, sandbox, host, streams, workspaces, timeout, usage: Arc::new(NoUsageLog) }
+    }
+
+    /// Tell `usage` which scripts of the library run.
+    #[must_use]
+    pub fn counted_by(self, usage: Arc<dyn UsageLog>) -> Self {
+        Self { usage, ..self }
     }
 
     /// The script's `output`, and what happened to its workspace.
     pub(crate) async fn run(&self, spec: &PythonSpec, call: PythonCall<'_>) -> Result<(Value, Object)> {
+        if let Some(id) = &spec.script_id {
+            let key = UsageKey { kind: UsageKind::Script, script_id: Some(id.clone()), ..UsageKey::default() };
+            self.usage.record(UsageRecord::now(key, UsageCount::once())).await;
+        }
         let workspace = match &spec.workspace {
             None => None,
             Some(workspace) => Some(self.sign(workspace, &call).await?),

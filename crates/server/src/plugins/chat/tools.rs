@@ -10,6 +10,8 @@ use carrier_datasources::service::ToolAnswer;
 use carrier_net::mask::masker;
 use carrier_steps::mcp_result_text;
 
+use super::allowed::Allowed;
+use crate::drafts::{changes, Draft};
 use crate::plugins::management::{Ctx, Toolbox};
 
 /// Ends the turn until the user answered.
@@ -17,7 +19,7 @@ pub const ASK_USER: &str = "ask_user";
 
 /// How the names of data source tools begin. The `datasources` server among
 /// the MCP servers would call every source there is, as carrier.
-const SOURCE_TOOLS: &str = "ds_";
+pub(super) const SOURCE_TOOLS: &str = "ds_";
 
 /// Characters of one result a model gets to see.
 const RESULT_CHARS: usize = 100_000;
@@ -45,6 +47,35 @@ static ASK: LazyLock<ToolSpec> = LazyLock::new(|| ToolSpec {
 pub struct Tools {
     pub toolbox: Arc<Toolbox>,
     pub ctx: Ctx,
+    pub allowed: Allowed,
+}
+
+/// The tools that change a draft, see [`crate::drafts`].
+const EDITING: [&str; 2] = ["create_workflow", "update_workflow"];
+/// Their argument for people who watch.
+const MESSAGE: &str = "message";
+const MESSAGE_CHARS: usize = 200;
+
+/// What came of a call.
+pub struct Called {
+    pub text: String,
+    /// The change it made to a draft, as an event.
+    pub drafted: Option<Value>,
+}
+
+impl From<String> for Called {
+    fn from(text: String) -> Self {
+        Self { text, drafted: None }
+    }
+}
+
+/// Let one of [`EDITING`] take a [`MESSAGE`].
+fn add_message(spec: &mut ToolSpec) {
+    spec.input_schema["properties"][MESSAGE] = json!({
+        "type": "string",
+        "description": "What this change does, in at most ten words, e.g. 'Add a step that resolves the ticket'. Shown \
+                        to the user on the canvas.",
+    });
 }
 
 impl Tools {
@@ -62,6 +93,9 @@ impl Tools {
     /// Of two tools with one name the first is used.
     pub async fn specs(&self) -> Result<Vec<ToolSpec>> {
         let mut specs = self.toolbox.specs();
+        for spec in specs.iter_mut().filter(|spec| EDITING.contains(&spec.name.as_str())) {
+            add_message(spec);
+        }
         specs.push(ASK.clone());
         specs.extend(self.ctx.app.source_tools.list(Some(&self.grant().await?)).await?);
         let connected = self.ctx.app.mcp.list().await.unwrap_or_else(|error| {
@@ -73,12 +107,69 @@ impl Tools {
                 specs.push(tool);
             }
         }
+        specs.retain(|spec| self.may(&spec.name));
         Ok(specs)
+    }
+
+    fn may(&self, tool: &str) -> bool {
+        self.allowed.tool(tool, &*self.ctx.app.mcp)
     }
 
     /// Run a call. Whatever goes wrong is told to the model, which can try
     /// something else.
-    pub async fn call(&self, call: &ToolCall) -> String {
+    pub async fn call(&self, call: &ToolCall) -> Called {
+        // Models call tools they were not told about, too.
+        if !self.may(&call.name) {
+            return format!("Error: an administrator does not allow {} in the chat of this user", call.name).into();
+        }
+        if !EDITING.contains(&call.name.as_str()) {
+            return self.run(call).await.into();
+        }
+        let before = self.drafts().await;
+        let text = self.run(call).await;
+        let after = self.drafts().await;
+        let old = |draft: &Draft| before.iter().find(|old| old.id == draft.id).cloned();
+        let new = after.into_iter().find(|draft| old(draft).is_none_or(|old| old.updated_at != draft.updated_at));
+        let Some(draft) = new else { return text.into() };
+        let old = old(&draft);
+        Called { text, drafted: Some(self.drafted(call, old, draft).await) }
+    }
+
+    async fn drafts(&self) -> Vec<Draft> {
+        self.ctx.app.drafts.of(&self.ctx.caller).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "what the chat drafts cannot be shown");
+            Vec::new()
+        })
+    }
+
+    /// Tell those who watch what became of `old`.
+    async fn drafted(&self, call: &ToolCall, old: Option<Draft>, draft: Draft) -> Value {
+        let before = match old {
+            Some(old) => old.definition,
+            None => {
+                let live = self.ctx.app.workflows.find(&self.ctx.caller, &draft.workflow_id).await.ok().flatten();
+                live.and_then(|live| crate::drafts::definition_of(&live).ok()).unwrap_or_default()
+            }
+        };
+        let changes = changes(&before, &draft.definition);
+        let said = call.arguments[MESSAGE].as_str().map(str::trim).filter(|text| !text.is_empty());
+        let said = said.map(|text| masker().mask_text(&text.chars().take(MESSAGE_CHARS).collect::<String>()));
+        let message = said.unwrap_or_else(|| summary(&changes));
+        if let Err(error) = self.ctx.app.drafts.note(&draft, message.clone()).await {
+            tracing::warn!(%error, "a message about a draft was not kept");
+        }
+        json!({
+            "type": "workflow_draft",
+            "workflow_id": draft.workflow_id,
+            "is_new": draft.is_new,
+            "revision": draft.revision,
+            "message": message,
+            "changes": changes,
+            "definition": draft.definition,
+        })
+    }
+
+    async fn run(&self, call: &ToolCall) -> String {
         let arguments = match &call.arguments {
             Value::Object(arguments) => arguments.clone(),
             Value::Null => Object::new(),
@@ -100,6 +191,25 @@ impl Tools {
             ToolAnswer::Json(value) => value.to_string(),
             ToolAnswer::Image { metadata, mime_type, .. } => format!("{metadata}\n[image: {mime_type}]"),
         })
+    }
+}
+
+/// The changes in a few words, when the model has none for them.
+fn summary(changes: &[Value]) -> String {
+    let named = |what: &str| -> Vec<&str> {
+        let of_steps = changes.iter().filter(|change| change["change"] == what);
+        of_steps.filter_map(|change| change["step_id"].as_str()).collect()
+    };
+    let part = |(what, verb): (&str, &str)| {
+        let steps = named(what);
+        (!steps.is_empty()).then(|| format!("{verb} {}", steps.join(", ")))
+    };
+    let parts: Vec<String> =
+        [("added", "Add"), ("changed", "Change"), ("removed", "Remove")].into_iter().filter_map(part).collect();
+    if parts.is_empty() {
+        "Change the settings".into()
+    } else {
+        parts.join("; ").chars().take(MESSAGE_CHARS).collect()
     }
 }
 

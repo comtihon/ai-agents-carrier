@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{keep_last, read_moment};
-use crate::config::JobSpec;
+use crate::config::{JobCategory, JobSpec};
+use crate::outcome::{verdict_of, Verdict};
 use crate::text::clip;
 
 const MAX_NOTES: usize = 50;
@@ -228,10 +229,17 @@ impl Job {
         self.attempts.iter_mut().find(|a| a.n == n)
     }
 
-    /// What the last successful attempt returned.
+    /// What the last successful attempt returned. A validator that turned the
+    /// work down did its job, also when its attempt failed because it asked for
+    /// a person.
     pub fn output(&self) -> Option<&Object> {
-        let finished = self.attempts.iter().rev().filter(|a| a.status == AttemptStatus::Finished);
-        finished.filter_map(|a| a.output.as_ref()).next()
+        let turned_down = |a: &JobAttempt| {
+            self.category == JobCategory::Validation
+                && a.status == AttemptStatus::Failed
+                && verdict_of(a.output.as_ref()) == Verdict::Fail
+        };
+        let counts = |a: &&JobAttempt| a.status == AttemptStatus::Finished || turned_down(a);
+        self.attempts.iter().rev().filter(counts).filter_map(|a| a.output.as_ref()).next()
     }
 
     /// Still part of the plan.

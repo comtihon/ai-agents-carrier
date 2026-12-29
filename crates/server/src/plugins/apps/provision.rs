@@ -16,7 +16,8 @@ const TOOL_KINDS: [&str; 10] =
     ["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"];
 /// Options of the source agent that decide how it is reached or which account
 /// it uses. What it may do is not taken over.
-const KEPT_INPUT: [&str; 5] = ["acp_auth_method", "acp_config_options", "runner_wait_s", "pool_grace_s", "pool_wait_s"];
+const KEPT_INPUT: [&str; 6] =
+    ["acp_auth_method", "acp_config_options", "model", "runner_wait_s", "pool_grace_s", "pool_wait_s"];
 
 #[derive(Deserialize)]
 pub struct Kind {

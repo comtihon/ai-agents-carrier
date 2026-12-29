@@ -952,6 +952,122 @@
    }
   },
   {
+   "name": "list_concurrency_limits",
+   "permission": "read",
+   "description": "Every concurrency limit you can see, with who holds slots and who queues.\n\n        A run passes three stages, each with its own limit and first-come queue:\n        its workflow (runs at once), the agent definition of a step, and the\n        agent on the machine that does the work (runtime). Returns JSON by kind:\n        key, limit, slots used, holders, queue and where the limit is set\n        (source). Runs of workflows you cannot see are counted but hidden.\n        kind: workflow, agent or runtime; empty for all.\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "default": "",
+      "title": "Kind",
+      "type": "string"
+     }
+    },
+    "title": "list_concurrency_limitsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_concurrency_limitsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "set_concurrency_limit",
+   "permission": "write",
+   "description": "Set how many may run at once, for a workflow, an agent or an agent on a machine; creates or changes the limit.\n\n        More wait in a queue and never fail; lowering a limit stops nobody.\n        kind: workflow or agent (id = its id or name) or runtime\n        (id = runner id, agent = the agent's name on the machine, e.g. claude).\n        Needs edit rights on that item.\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "id": {
+      "title": "Id",
+      "type": "string"
+     },
+     "limit": {
+      "title": "Limit",
+      "type": "integer"
+     },
+     "agent": {
+      "default": "",
+      "title": "Agent",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "id",
+     "limit"
+    ],
+    "title": "set_concurrency_limitArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "set_concurrency_limitOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "delete_concurrency_limit",
+   "permission": "write",
+   "description": "Remove the concurrency limit of a workflow, an agent or an agent on a machine; what waits for it starts.\n\n        kind, id and agent as in set_concurrency_limit.\n        ",
+   "inputSchema": {
+    "properties": {
+     "kind": {
+      "title": "Kind",
+      "type": "string"
+     },
+     "id": {
+      "title": "Id",
+      "type": "string"
+     },
+     "agent": {
+      "default": "",
+      "title": "Agent",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "id"
+    ],
+    "title": "delete_concurrency_limitArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "delete_concurrency_limitOutput",
+    "type": "object"
+   }
+  },
+  {
    "name": "list_runtime_pools",
    "permission": "read",
    "description": "List runtime pools you can see: members, how many are online now, and which runs hold which member.\n\n        A runtime pool is a set of runner agents (agents on connected\n        machines, private ones included) that pool agents (default_runtime\n        \"pool\") run on. Each workflow run takes the next online member (round\n        robin) and keeps it for all its steps; it moves on only when that\n        member goes offline.\n        ",
@@ -3182,7 +3298,7 @@
   {
    "name": "list_definition_repos",
    "permission": "read",
-   "description": "Git repositories carrier syncs agents, workflows, pools and runners from (super admins).\n\n        Returns JSON per repository: url, ref, path, mode (read_only |\n        read_write), visibility, trusted, enabled and the last sync status\n        (state, commit, counts, problems).\n        ",
+   "description": "Git repositories carrier syncs agents, workflows, scripts, pools and runners with (super admins).\n\n        Returns JSON per repository: url, ref, path, mode (read_only |\n        read_write | backup | both), visibility, trusted, enabled and the last sync status\n        (state, commit, counts, problems).\n        ",
    "inputSchema": {
     "properties": {},
     "title": "list_definition_reposArguments",
@@ -3236,7 +3352,7 @@
   {
    "name": "create_definition_repo",
    "permission": "write",
-   "description": "Connect a git repository of agents/workflows/pools/runners and sync it (super admins).\n\n        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.\n        path: folder inside the repository holding agents/, workflows/,\n        pools/, runners/. mode: read_only, or read_write (edits in carrier\n        are committed and pushed). visibility: public | team (team_id) |\n        private — every item gets it. trusted: allow executable content\n        (python/execute steps, docker/k8s agents, brain access) and runners.\n        This tool takes no credentials: a private repository needs its token\n        or SSH key set in Administration → Repositories.\n        ",
+   "description": "Connect a git repository of agents/workflows/pools/runners and sync it (super admins).\n\n        repo_id: slug (a-z, 0-9, '-'). url: https://… or ssh://… / git@host:path.\n        path: folder inside the repository holding agents/, workflows/,\n        pools/, runners/. mode: read_only, read_write (edits in carrier\n        are committed and pushed first), backup (carrier commits all its agents,\n        workflows and scripts there) or both (two ways). visibility: public | team (team_id) |\n        private — every item gets it. trusted: allow executable content\n        (python/execute steps, docker/k8s agents, brain access) and runners.\n        This tool takes no credentials: a private repository needs its token\n        or SSH key set in Administration → Repositories.\n        ",
    "inputSchema": {
     "properties": {
      "repo_id": {

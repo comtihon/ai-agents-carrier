@@ -112,6 +112,9 @@ impl Sentry {
     }
 
     async fn resolve(&self) -> Result<Option<Arc<Config>>> {
+        if self.overrides.is_off().await? {
+            return Ok(None);
+        }
         let deployment = &self.deployment;
         let stored = self.overrides.load().await?.filter(|doc| doc.secret(SECRETS[0]).kind().is_some());
         let (source, url, org, token, client_secret) = if let Some(doc) = stored {
@@ -139,9 +142,28 @@ impl Sentry {
 
     /// Calls with the settings in effect.
     pub async fn client(&self) -> Result<SentryClient> {
-        let config = self.config().await?;
-        let config = config.ok_or_else(|| Error::Conflict("Sentry is not configured on this carrier".into()))?;
-        Ok(config.client.clone())
+        match self.config().await? {
+            Some(config) => Ok(config.client.clone()),
+            None => Err(self.overrides.missing("Sentry").await),
+        }
+    }
+
+    /// Whether an administrator turned it off.
+    pub async fn is_off(&self) -> Result<bool> {
+        self.overrides.is_off().await
+    }
+
+    /// Turn it on or off; its settings stay.
+    pub async fn turn(&self, on: bool, actor: Option<&str>) -> Result<()> {
+        self.overrides.turn(on, actor).await?;
+        self.invalidate().await;
+        Ok(())
+    }
+
+    /// Where its settings come from, also while it is off.
+    pub async fn source(&self) -> Result<Option<Source>> {
+        let deployed = self.deployment.deployed().map(|_| Source::Env);
+        Ok(self.overrides.load().await?.map(|_| Source::Ui).or(deployed))
     }
 
     /// Check `Sentry-Hook-Signature` over the raw body. `false` without a

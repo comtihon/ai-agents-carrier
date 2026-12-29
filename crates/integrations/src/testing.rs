@@ -65,12 +65,19 @@ impl KeyValueStore for MemoryKv {
 type Interference<T> = Box<dyn FnOnce(&mut BTreeMap<String, T>) + Send>;
 
 /// Definitions in memory. The second part is done by somebody else, once,
-/// right before the next [`Repository::replace_version`].
-pub struct MemoryRepo<T>(pub Mutex<BTreeMap<String, T>>, pub Mutex<Option<Interference<T>>>);
+/// right before the next [`Repository::replace_version`]. The third: items a
+/// list leaves out, as a store does with those it cannot read.
+pub struct MemoryRepo<T>(pub Mutex<BTreeMap<String, T>>, pub Mutex<Option<Interference<T>>>, Mutex<Vec<String>>);
+
+impl<T> MemoryRepo<T> {
+    pub fn hide(&self, id: &str) {
+        self.2.lock().unwrap().push(id.to_owned());
+    }
+}
 
 impl<T> Default for MemoryRepo<T> {
     fn default() -> Self {
-        Self(Mutex::default(), Mutex::default())
+        Self(Mutex::default(), Mutex::default(), Mutex::default())
     }
 }
 
@@ -80,7 +87,8 @@ impl<T: Document> Repository<T> for MemoryRepo<T> {
         Ok(self.0.lock().unwrap().get(id).cloned())
     }
     async fn list(&self) -> Result<Vec<T>> {
-        Ok(self.0.lock().unwrap().values().cloned().collect())
+        let hidden = self.2.lock().unwrap().clone();
+        Ok(self.0.lock().unwrap().values().filter(|item| !hidden.iter().any(|id| id == item.id())).cloned().collect())
     }
     async fn find(&self, filter: Object) -> Result<Vec<T>> {
         let matches = |item: &T| {

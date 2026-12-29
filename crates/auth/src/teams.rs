@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use carrier_core::model::{Caller, TeamRole};
+use carrier_core::model::{ApprovalLevel, Caller, TeamRole};
 use carrier_core::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -51,6 +51,7 @@ pub struct UserInfo {
     pub is_super_admin: bool,
     pub roles: Vec<String>,
     pub last_seen: Option<DateTime<Utc>>,
+    pub approvals: ApprovalLevel,
     /// `team` once more, flat, which some clients read.
     pub team_id: Option<String>,
     pub team_name: Option<String>,
@@ -120,6 +121,7 @@ fn user_info(user: User, names: &TeamNames) -> UserInfo {
             roles
         },
         last_seen: user.last_seen,
+        approvals: user.approvals.unwrap_or_default(),
         team_id: user.team_id,
         team_role: user.team_role,
         sub: user.sub,
@@ -261,6 +263,14 @@ impl Teams {
             None => None,
         };
         let user = self.directory.set_membership(sub, membership).await?;
+        Ok(user_info(user, &self.directory.team_names().await?))
+    }
+
+    /// Decide which approvals a user may answer.
+    pub async fn set_approvals(&self, caller: &Caller, sub: &str, level: ApprovalLevel) -> Result<UserInfo> {
+        require_super_admin(caller, "decide who approves what")?;
+        self.directory.user(sub).await?.ok_or_else(|| no_user(sub))?;
+        let user = self.directory.set_approvals(sub, level).await?;
         Ok(user_info(user, &self.directory.team_names().await?))
     }
 

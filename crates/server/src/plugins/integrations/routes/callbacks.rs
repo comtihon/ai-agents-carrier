@@ -54,6 +54,12 @@ async fn reject(
 async fn follow_link(app: Arc<Services>, mut request: Request, approved: bool) -> Result<Admitted, ApiError> {
     super::opened_by_a_person(&request)?;
     let Param(id) = request.extract_parts::<Param<String>>().await?;
+    // It says nothing about who opened it.
+    if app.directory.limits_approvals().await? {
+        let refusal = "Links like this one no longer decide: not everybody may approve everything here. Sign in to \
+                       carrier and answer there.";
+        return Err(Error::Forbidden(refusal.into()).into());
+    }
     let decided = if approved {
         app.runs.approve(&Caller::System, &id, from_message(None)).await
     } else {

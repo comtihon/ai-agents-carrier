@@ -13,7 +13,9 @@ conformance!(
     insert_refuses_a_taken_id,
     replace_if_compares_and_swaps,
     a_version_is_replaced_once,
+    counters_add_up,
     find_matches_fields,
+    only_a_full_list_tells_of_what_cannot_be_read,
     unique_names_are_enforced,
     repositories_of_one_type_share_data,
     unsuitable_documents_are_refused,
@@ -62,6 +64,30 @@ fn item(id: &str, version: u32) -> Item {
 
 fn object(value: Value) -> Object {
     value.as_object().unwrap().clone()
+}
+
+/// In the collection of [`Item`], which cannot read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Broken {
+    id: String,
+    version: String,
+}
+
+impl Document for Broken {
+    const COLLECTION: &'static str = "items";
+    const KIND: &'static str = "item";
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+async fn only_a_full_list_tells_of_what_cannot_be_read(store: Store) {
+    let items = store.repository::<Item>();
+    items.put(&item("a", 1)).await.unwrap();
+    assert_eq!(items.list_all().await.unwrap(), [item("a", 1)]);
+    store.repository::<Broken>().put(&Broken { id: "b".into(), version: "x".into() }).await.unwrap();
+    assert_eq!(items.list().await.unwrap(), [item("a", 1)]);
+    assert!(items.list_all().await.is_err());
 }
 
 async fn definitions_are_stored_whole(store: Store) {
@@ -144,6 +170,40 @@ async fn a_version_is_replaced_once(store: Store) {
     }
     items.delete("a").await.unwrap();
     assert!(!items.replace_version(&item("a", 9), &json!(null)).await.unwrap());
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Tally {
+    id: String,
+    label: String,
+    hits: i64,
+    bytes: u64,
+}
+
+impl Document for Tally {
+    const COLLECTION: &'static str = "tallies";
+    const KIND: &'static str = "tally";
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+async fn counters_add_up(store: Store) {
+    let tallies = store.repository::<Tally>();
+    let tally = |label: &str, hits, bytes| Tally { id: "a".into(), label: label.into(), hits, bytes };
+    let results = at_once(20, |i| {
+        let tallies = store.repository::<Tally>();
+        async move { tallies.add(&tally("first", 1, i as u64), &["hits", "bytes"]).await }.boxed()
+    })
+    .await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(tallies.list().await.unwrap(), [tally("first", 20, 190)]);
+    // Less, and more than 32 bits; what is no counter stays.
+    let version = tallies.get_versioned("a").await.unwrap().unwrap().version;
+    tallies.add(&tally("second", -5, 1 << 40), &["hits", "bytes"]).await.unwrap();
+    assert_eq!(tallies.get("a").await.unwrap(), Some(tally("first", 15, 190 + (1 << 40))));
+    assert!(!tallies.replace_version(&tally("late", 0, 0), &version).await.unwrap(), "it is another version now");
+    assert!(tallies.add(&tally("x", 1, 1), &["label"]).await.is_err());
 }
 
 async fn find_matches_fields(store: Store) {

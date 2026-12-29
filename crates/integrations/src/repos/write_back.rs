@@ -5,6 +5,7 @@ use carrier_core::model::{Caller, ItemSource, Visibility};
 use carrier_core::{Error, Result};
 
 use super::document::{canonical, render, RepoItem, Sourced};
+use super::export::one_line;
 use super::git::Signature;
 use super::model::{DefinitionRepo, RepoMode};
 use super::service::DefinitionRepos;
@@ -15,11 +16,6 @@ pub fn refuse_managed<T: Sourced>(item: &T) -> Result<()> {
     let Some(source) = item.source() else { return Ok(()) };
     let (label, id) = (T::RESOURCE.label(), item.id());
     Err(Error::Forbidden(format!("{label} '{id}' is managed by repository '{}': change it in git", source.repo_name)))
-}
-
-/// One line without control characters, for a commit.
-fn one_line(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(100).collect()
 }
 
 impl DefinitionRepos {
@@ -48,6 +44,11 @@ impl DefinitionRepos {
             new.set_source(None);
             return Ok(false);
         };
+        if repo.mode.exports() {
+            // Stored first; git hears of it afterwards.
+            new.set_source((repo.mode == RepoMode::Both).then(|| source.clone()));
+            return Ok(false);
+        }
         let stored = existing.ownership();
         let moved = team_of(new.ownership()) != team_of(stored);
         if moved || visibility.is_some_and(|asked| asked != stored.visibility) {
@@ -74,6 +75,7 @@ impl DefinitionRepos {
     pub async fn before_delete<T: RepoItem>(&self, caller: &Caller, existing: &T) -> Result<()> {
         let Some(source) = existing.source() else { return Ok(()) };
         match self.repos.get(&source.repo_id).await? {
+            Some(repo) if repo.mode.exports() => Ok(()),
             Some(repo) => self.write_back(&repo, caller, existing, source, None).await.map(drop),
             None => Ok(()),
         }

@@ -45,6 +45,7 @@ steps:
 | `enabled` | `true` | A disabled workflow keeps its triggers registered but starts no run, from any trigger or by hand. |
 | `use_meta_llm` | `true` | Run the meta-LLM quality gate after each agent step. See [agent steps](nodes.md#agent). |
 | `fail_on_quota` | `true` | Fail the run when an agent or the meta-LLM is out of quota or credits; `false` parks it in the runtime's queue until the quota is back. See [usage limits](#usage-limits-and-credits-fail_on_quota). |
+| `max_concurrency` | — | Most runs of this workflow at once; more wait their turn and never fail. See [concurrency limits](agents.md#concurrency-limits). |
 | `use_storage` | `false` | Allow `storage` steps. A `storage` step in a workflow with this off fails. |
 | `brain_access` | `none` | `none`, `read` or `write`. Each agent step gets the lower of this and the agent's own level. Unknown values count as `none`. See [Shared memory (gbrain)](gbrain.md). |
 | `brain_write_prefixes` | `[]` | Extra gbrain slug prefixes (for example `kb/initiatives/`) the workflow's agents may write under. Only prefixes in the operator allowlist `GBRAIN_WRITE_PREFIXES_ALLOWED` take effect, and only for agents whose effective level is `write`. |
@@ -300,7 +301,7 @@ everything around it, the merge included.
 | `check_base`, `fix_base` | The checks are red. If they fail on the base branch, too, no agent starts: this pull request [waits](github.md#broken-base) with the label `carrier-waiting` for one that repairs the base branch. If the base branch moved on meanwhile, it goes back to `sync_first` instead. What the coder reports in `outside_change` leads there as well. The [update of a fork](github-setup.md#forks) goes on instead, and a repair never leads to another. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
 | `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
-| `check_workflow`, `workflow_guard`, `commit_workflow` | The coder needs a change in `.github/workflows`, which no agent may push. Rules check the edits it proposed, then the agent `workflow-guard`, then carrier commits them and starts over with `sync_first`, so that CI and QA see the complete update. When the edits do not fit, or the guard says with `handback_to: ["coder"]` that better ones would pass, the coder gets the reason and proposes them again, at most twice; the new ones are checked and reviewed like the first. Any other no ends with a comment that has the edits, for a person. |
+| `check_workflow`, `workflow_guard`, `commit_workflow` | The coder needs a change in `.github/workflows`, which no agent may push. Rules check the edits it proposed, then the agent `workflow-guard`, then carrier commits them and starts over with `sync_first`, so that CI and QA see the complete update. When the edits do not fit, or the guard says with `handback_to: ["coder"]` that better ones would pass, the coder gets the reason and proposes them again, at most twice; the new ones are checked and reviewed like the first. When a workflow file is in conflict, the edits may also update one that only the base branch has, to the version the pull request brings. Any other no ends with a comment that has the edits, for a person. |
 | `final`, `decide` | `check_mergeable` again. Approved is only the commit QA passed on, without conflicts and without red checks. Another head, or a conflict that came up meanwhile, goes back to `sync_first`; a base branch that merely moved does not, which would cost another validation, unless both sides changed workflow files (`workflows_outdated`). |
 | `release`, `approve` | The claim goes first: merge rules refuse pull requests that carry it. |
 
@@ -630,6 +631,10 @@ through it with an empty payload, so a triggered workflow stays testable from
 the UI.
 
 ## Script library
+
+The list can be searched by words in names, descriptions and code. When a super admin chose a model for it
+(section `library` of `/api/v1/settings`: `{"search_llm": {"provider": "…", "model": "…"}}`), people can also describe
+what they need, and the model picks among the scripts they may use. The code of those scripts is sent to that model.
 
 Reusable scripts live in MongoDB (`script_definitions`) and are referenced by
 `script_id` from `python` steps and `python` parts of `combined_datasource`

@@ -6,6 +6,7 @@ use carrier_core::model::{Caller, Permission, Run, RunStatus, StepStatus, Workfl
 use carrier_core::{Error, Object, Result};
 use carrier_graph::{Checkpoint, Command};
 
+use super::admission::Turn;
 use super::document::{fail_step, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
@@ -141,6 +142,7 @@ impl RunService {
             Ok(None) | Err(_) => {
                 tracing::warn!(run = run_id, "no definition to run on_finish with");
                 self.stop_agents(run_id).await;
+                self.end_turn(&run).await;
                 self.release(&writer, false).await;
             }
         }
@@ -157,6 +159,7 @@ impl RunService {
             self.close_children(run_id, "Parent run was deleted").await;
         }
         self.stop_agents(run_id).await;
+        self.end_turn(&run).await;
         self.dispose(&run).await;
         self.deps().runs.delete(run_id).await.map(drop)
     }
@@ -195,7 +198,7 @@ impl RunService {
         change: impl FnOnce(&mut Run) + Send,
     ) -> Result<Run> {
         let run = writer.edit(change).await?;
-        self.launch(run.clone(), workflow, command);
+        self.launch(run.clone(), workflow, command, Turn::now());
         Ok(run)
     }
 

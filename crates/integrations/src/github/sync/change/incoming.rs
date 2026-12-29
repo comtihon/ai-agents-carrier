@@ -152,5 +152,5 @@ async fn versions(
     }
     let (old, new) = tokio::try_join!(client.file_text(repo, &before.sha), client.file_text(repo, &after.sha))?;
     let (Some(old), Some(new)) = (old, new) else { return Ok(Err("it is not a text file")) };
-    Ok(Ok(File { mode: after.mode.clone(), before: old, after: new }))
+    Ok(Ok(File { mode: after.mode.clone(), before: old, after: new, only: None }))
 }

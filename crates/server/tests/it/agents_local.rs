@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use carrier_core::json;
+use carrier_core::{json, Value};
 use reqwest::Method;
 use tokio::time::Instant;
 
@@ -102,6 +102,33 @@ async fn a_task_survives_the_death_of_carrier() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         carrier.call(Method::POST, &format!("/workflows/runs/{run}/terminate"), json!({})).await;
+        all_gone(&agents).await;
+        carrier.stop().await;
+    })
+    .await;
+}
+
+/// The chat asks an agent like a model.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MongoDB and Python"]
+async fn an_agent_answers_in_the_chat() {
+    World::with(|world| async move {
+        let agents = world.directory.join("agents");
+        install(&agents, 0);
+        let mut carrier = carrier(&world, &agents).await;
+        let engine = json!({ "value": { "engine": { "kind": "agent", "agent_id": "fake" } } });
+        carrier.call(Method::PUT, "/settings/chat", engine).await;
+        let request =
+            carrier.http.post(carrier.url("/api/v1/chat")).json(&json!({ "message": "hi", "thread_id": "t" }));
+        let said = request.send().await.unwrap().text().await.unwrap();
+        let events = said.split_terminator("\n\n").filter_map(|line| line.strip_prefix("data: "));
+        let events: Vec<Value> = events.map(|event| serde_json::from_str(event).unwrap()).collect();
+        let answer: String = events.iter().filter_map(|event| event["content"].as_str()).collect();
+        assert!(answer.contains(ANSWER), "{said}\n{}", carrier.logged());
+        assert_eq!(events.last().unwrap()["type"], "done");
+        assert_eq!(carrier.get("/chat/threads/t").await["status"], "finished");
+        let shown = carrier.get("/statistics/agents").await["agents"].clone();
+        assert!(shown.as_array().unwrap().iter().all(|agent| agent["steps"] == 0), "{shown}");
         all_gone(&agents).await;
         carrier.stop().await;
     })

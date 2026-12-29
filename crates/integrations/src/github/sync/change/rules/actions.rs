@@ -69,6 +69,45 @@ pub(in crate::github::sync::change) fn pins(text: &str) -> BTreeSet<String> {
     nodes.into_iter().filter(|node| node.kind == yaml::Kind::Scalar && pin(node)).map(|node| node.value).collect()
 }
 
+/// What a workflow uses, and the value that says which version of it.
+pub(in crate::github::sync::change) type Dependency = (String, String);
+
+/// The one that a value of `nodes` is about.
+fn dependency(node: &Node, nodes: &[Node]) -> Option<Dependency> {
+    let name = match (role(&node.path)?, &node.path[..]) {
+        (Role::Uses, _) => node.value.split_once('@')?.0.to_owned(),
+        (Role::Image, _) => image_parts(&node.value).0.to_owned(),
+        // Many actions have a `version`: it is that of the action.
+        (Role::Tool, [step @ .., Part::Key(with), Part::Key(key)]) if with == "with" => {
+            let is_uses = |path: &[Part]| matches!(path, [of @ .., Part::Key(key)] if key == "uses" && of == step);
+            let action = nodes.iter().find(|node| is_uses(&node.path))?;
+            format!("{} {key}", action.value.split('@').next()?)
+        }
+        (Role::Tool, path) => {
+            let key = path.iter().rev().find_map(|part| match part {
+                Part::Key(key) => Some(key),
+                Part::Item(_) => None,
+            })?;
+            // Of what, nobody can tell.
+            (!key.eq_ignore_ascii_case("version")).then(|| key.clone())?
+        }
+        (Role::Script, _) => return None,
+    };
+    Some((name, node.value.clone()))
+}
+
+/// The versions `after` has of what `before` uses in other versions only.
+pub(in crate::github::sync::change) fn updates(before: &str, after: &str) -> BTreeSet<Dependency> {
+    let all = |text| -> BTreeSet<Dependency> {
+        let nodes = yaml::nodes(text).unwrap_or_default();
+        let values = nodes.iter().filter(|node| node.kind == yaml::Kind::Scalar);
+        values.filter_map(|node| dependency(node, &nodes)).collect()
+    };
+    let (old, new) = (all(before), all(after));
+    let was_used = |(name, _): &&Dependency| old.iter().any(|(old, _)| old == name);
+    new.difference(&old).filter(was_used).cloned().collect()
+}
+
 fn is_commit(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -87,15 +126,17 @@ fn action(before: &str, after: &str, known: &BTreeSet<String>) -> Result<(), Str
     versions::tag(old, new)
 }
 
-fn image(before: &str, after: &str, known: &BTreeSet<String>) -> Result<(), String> {
-    fn split(image: &str) -> (&str, &str, Option<&str>) {
-        let (image, digest) = image.split_once('@').map_or((image, None), |(image, digest)| (image, Some(digest)));
-        match image.rsplit_once(':') {
-            Some((name, tag)) if !tag.contains('/') => (name, tag, digest),
-            _ => (image, "", digest),
-        }
+/// Name, tag and digest.
+fn image_parts(image: &str) -> (&str, &str, Option<&str>) {
+    let (image, digest) = image.split_once('@').map_or((image, None), |(image, digest)| (image, Some(digest)));
+    match image.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, tag, digest),
+        _ => (image, "", digest),
     }
-    let ((old_name, old_tag, old_digest), (new_name, new_tag, new_digest)) = (split(before), split(after));
+}
+
+fn image(before: &str, after: &str, known: &BTreeSet<String>) -> Result<(), String> {
+    let ((old_name, old_tag, old_digest), (new_name, new_tag, new_digest)) = (image_parts(before), image_parts(after));
     if old_name != new_name || old_name.contains("${{") {
         return Err("another image is used".into());
     }
@@ -182,9 +223,22 @@ pub(super) fn check(file: &Versions<'_>, allow: &BTreeSet<Kind>, known: &BTreeSe
         return vec![violation(None, "keys or items were added or removed".into())];
     }
     let mut check = Check { allow, known, lines, tokens: BTreeMap::new(), settled: BTreeSet::new(), found: Vec::new() };
-    for (old, new) in old.iter().zip(&new).filter(|(_, new)| new.kind == yaml::Kind::Scalar) {
-        if old.value != new.value || old.style.kind() != new.style.kind() {
+    let nodes = &new;
+    let may_come = |node: &Node| {
+        let listed = |only: &BTreeSet<_>| dependency(node, nodes).is_some_and(|found| only.contains(&found));
+        // What is no version at all has a reason of its own.
+        role(&node.path).is_none() || file.only.is_none_or(listed)
+    };
+    for (old, new) in old.iter().zip(nodes).filter(|(_, new)| new.kind == yaml::Kind::Scalar) {
+        if old.value == new.value && old.style.kind() == new.style.kind() {
+            continue;
+        }
+        if may_come(new) {
             check.value(old, new);
+        } else {
+            let why = "only the base branch has this file, so only what the pull request itself updates in other \
+                       workflows may change here, and to the same version";
+            check.refuse(new.span.start.line()..=new.span.end.line(), format!("{}: {why}", name(&new.path)));
         }
     }
     check.text();
