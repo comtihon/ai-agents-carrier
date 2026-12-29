@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use super::resolve::{self, or};
 use super::tool::{say, spelled, Ctx, Nothing, Outcome, Tool};
+use super::workflow_draft::{editable, Editable};
 use crate::http::segment;
 use crate::plugins::python_json::dumps_unicode;
 
@@ -37,7 +38,7 @@ struct Get {
 
 /// Steps are given whole: what is read here is what an update sends back.
 async fn get(ctx: Ctx, args: Get) -> Outcome {
-    let w = resolve::workflow(&ctx, &args.workflow_id).await?;
+    let Editable { workflow: w, draft } = editable(&ctx, &args.workflow_id).await?;
     let listed: Vec<String> = w.steps.iter().map(|step| format!("{}({})", step.id, step.kind)).collect();
     let listed = if listed.is_empty() { String::new() } else { format!(" — {}", listed.join(", ")) };
     let access = json!(w.brain_access);
@@ -54,6 +55,10 @@ async fn get(ctx: Ctx, args: Get) -> Outcome {
         format!("Read-only: {}", spelled(w.readonly)),
         format!("Steps: {}{listed}", w.steps.len()),
     ];
+    if let Some(draft) = draft {
+        let what = if draft.is_new { "a new workflow that does not exist yet" } else { "changes that are not live" };
+        lines.push(format!("Draft: this is the user's draft, {what}; the user publishes it"));
+    }
     if args.include_steps && !w.steps.is_empty() {
         lines.push("steps_json:".into());
         lines.push(dumps_unicode(&json!(w.steps)));

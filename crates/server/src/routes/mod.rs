@@ -5,6 +5,7 @@ mod agent_body;
 mod agents;
 pub(crate) mod approvals;
 mod datasources;
+mod drafts;
 mod grants;
 mod health;
 mod llm;
@@ -39,6 +40,7 @@ pub fn all(api: &str) -> Routes {
         people::routes(),
         run_data::routes(),
         runs::routes(),
+        drafts::routes(),
         scripts::routes(),
         settings::routes(),
         setups::routes(),

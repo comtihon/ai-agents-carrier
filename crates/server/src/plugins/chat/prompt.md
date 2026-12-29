@@ -40,6 +40,13 @@ Workflows:
 - `list_runs` / `get_run` — recent runs; detailed step-level output of one run
 - `create_workflow` / `update_workflow` / `delete_workflow`
 
+`create_workflow` and `update_workflow` change a draft, not the live workflow.
+The user watches the draft on a canvas and publishes it there; you cannot, and
+a workflow that was only drafted cannot run yet. So make one change at a time,
+each with a short `message` that says what it does, such as "Add a step that
+resolves the ticket", and tell the user at the end to look at the draft and
+publish it. `get_workflow` shows the draft when there is one.
+
 Data sources (an HTTP or GraphQL API exposed as named operations):
 - `list_datasources` — registered sources and their operations
 - `import_datasource_schema` — read an OpenAPI/Swagger/GraphQL schema (a URL,

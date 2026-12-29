@@ -8,8 +8,8 @@ use carrier_core::{json, Object, Value};
 use carrier_workflow::definition::{apply_layout, implicit_edges, Edge};
 use serde::Deserialize;
 
-use super::resolve;
 use super::tool::{parsed, say, Ctx, Outcome, Stop, Tool};
+use super::workflow_draft::{self, drafts_only, editable};
 use crate::http::segment;
 
 pub fn tools() -> Vec<Tool> {
@@ -112,6 +112,9 @@ async fn create(ctx: Ctx, args: Create) -> Outcome {
     if ctx.app.workflows.find(&ctx.caller, id).await?.is_some() {
         return say(format!("Workflow '{id}' already exists. Use update_workflow to modify it."));
     }
+    if drafts_only(&ctx) && ctx.app.drafts.find(&ctx.caller, id).await?.is_some() {
+        return say(format!("There is a draft of workflow '{id}' already. Use update_workflow to modify it."));
+    }
     // Nobody drew this workflow, so its canvas is laid out here.
     let mut ui = Object::new();
     apply_layout(&mut ui, &steps.sent, false);
@@ -129,6 +132,15 @@ async fn create(ctx: Ctx, args: Create) -> Outcome {
         "brain_access": args.brain_access,
         "brain_write_prefixes": prefixes,
     });
+    if drafts_only(&ctx) {
+        let problems = workflow_draft::save(&ctx, id, &body).await?;
+        let count = steps.sent.len();
+        let notes = steps.notes(&Value::Null);
+        return Ok(format!(
+            "Workflow '{id}' was drafted with {count} step(s). It does not exist until the user publishes the draft.\
+             {notes}{problems}"
+        ));
+    }
     let saved = ctx.post("/workflows", &body).await?;
     let disabled = if args.enabled { "" } else { " It is disabled and will not start until enabled." };
     let storage = if args.use_storage { " Storage is enabled." } else { "" };
@@ -155,7 +167,7 @@ struct Update {
 async fn update(ctx: Ctx, args: Update) -> Outcome {
     check_brain_access(args.brain_access.as_deref())?;
     let prefixes = prefixes(args.brain_write_prefixes)?;
-    let stored = resolve::workflow(&ctx, &args.workflow_id).await?;
+    let stored = editable(&ctx, &args.workflow_id).await?.workflow;
     let id = &stored.id;
     if stored.readonly {
         return say(format!("Workflow '{id}' is read-only and cannot be modified."));
@@ -184,6 +196,14 @@ async fn update(ctx: Ctx, args: Update) -> Outcome {
         "brain_access": args.brain_access,
         "brain_write_prefixes": prefixes,
     });
+    if drafts_only(&ctx) {
+        let problems = workflow_draft::save(&ctx, id, &body).await?;
+        let notes = steps.map(|steps| steps.notes(&Value::Null)).unwrap_or_default();
+        return Ok(format!(
+            "The draft of workflow '{id}' was updated. The live workflow stays as it is until the user publishes the \
+             draft.{notes}{problems}"
+        ));
+    }
     let saved = ctx.put(&format!("/workflows/{}", segment(id)), &body).await?;
     let disabled = if saved["enabled"] == false { " It is disabled and will not start." } else { "" };
     let notes = steps.map(|steps| steps.notes(&saved)).unwrap_or_default();

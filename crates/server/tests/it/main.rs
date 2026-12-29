@@ -14,6 +14,7 @@ mod approvers;
 mod apps;
 mod binary;
 mod chat;
+mod chat_rules;
 mod dynamic;
 mod golden;
 mod integrations;

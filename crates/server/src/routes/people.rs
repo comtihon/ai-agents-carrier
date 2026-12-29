@@ -153,6 +153,7 @@ async fn set_user_approvals(
 async fn delete_user(State(app): App, User(caller): User, Param(sub): Param<String>) -> ApiResult<StatusCode> {
     app.teams.delete_user(&caller, &sub).await?;
     app.stars.forget(&sub).await?;
+    app.drafts.forget(&sub).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
