@@ -567,6 +567,8 @@ if a rule starts the workflow for it:
 ```
 
 The first red check is enough; others that fail later belong to the same repair.
+GitHub also reports Dependabot's own update jobs as a check (`Dependabot`) of the
+default branch. carrier ignores these: no commit repairs them.
 
 What runs after a merge is often more than what checks a pull request, such as a
 deployment. So carrier opens the repair with a commit that changes nothing and
