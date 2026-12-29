@@ -79,6 +79,10 @@ impl ReconcileJob {
         if runs.find_active_by_dedup_prefix(&rule.workflow_id, &format!("{pull}:")).await?.is_some() {
             return Ok(false);
         }
+        // A person let the workflow begin again since; this run is history.
+        if !key.starts_with(&self.router.current(&rule.workflow_id, head).await?) {
+            return Ok(false);
+        }
         // The summary has no state.
         let Some(run) = runs.get(&failed.id).await? else { return Ok(false) };
         let Some(trigger) = run.state.get("trigger_payload") else { return Ok(false) };

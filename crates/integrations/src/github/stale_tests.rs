@@ -87,3 +87,14 @@ async fn a_failed_removal_is_tried_again() {
     hub.api.on(&delete, 200, json!([]));
     assert_eq!(pass(&hub, json!({"max_attempts": 1})).await, 1);
 }
+
+#[tokio::test]
+async fn removals_are_counted_anew_after_a_person_gave_the_pull_request_back() {
+    let hub = hub(json!({})).await;
+    started(&hub, "fix", RunStatus::Cancelled);
+    for expected in [1, 1, 0] {
+        assert_eq!(pass(&hub, json!({})).await, expected);
+    }
+    hub.github.claims.note("again:fix:acme/api:7:abc123", "20261229T100100Z", REMEMBER).await.unwrap();
+    assert_eq!(pass(&hub, json!({})).await, 1);
+}

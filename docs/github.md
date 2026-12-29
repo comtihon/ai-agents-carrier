@@ -349,6 +349,9 @@ A new base branch is new work, too, although the head stays the same: a rule who
 `actions` have `edited` starts a run for it, with `:onto-<branch>@<time>` behind the key.
 Other edits, such as a new title, start nothing for a head that is dealt with.
 
+A person can start the workflow again for the same head by
+[removing the label](#label-removed) that kept the rule away.
+
 A new commit is a new key and starts a new run, but only once no run of
 the workflow for that PR is still unfinished: a workflow that pushes to its own
 PR does not start a second run on the head it created; the next event or sweep
@@ -356,7 +359,39 @@ after the run ends picks the new head up. For a workflow that does not push, set
 `catch_up: true`: what arrives while a run is at work gets its own run when that is over
 (`github.reconcile`), unless the run itself gave a review for the new commit and base
 branch. To re-run on the same SHA, use the
-UI's retry/restart button, which reuses the existing run record.
+UI's retry/restart button, which reuses the existing run record, or a label:
+
+### Trying again: a person removes a label {#label-removed}
+
+A workflow that cannot go on gives the pull request a label such as
+`carrier-needs-human`, which its rule has in `exclude_labels`. When a person has solved the
+problem and removes that label, the workflow starts again for the same commit, although it
+had its run. This holds for every label in the `exclude_labels` of an enabled
+`dedupe: pr_head` rule with `action: workflow`, whatever its name, and needs no change of the
+rule: `actions` need not have `unlabeled`. So removing `carrier-approved` by hand has an update
+validated once more.
+
+- **Only a person** can do it: GitHub has to call the sender of the event a `User`, and its
+  login must not end with `[bot]`. Labels that carrier's Apps, other Apps or workflows of
+  GitHub Actions remove start nothing this way. An account of a machine, or a script with
+  somebody's personal token, looks like a person.
+- **Everything else in the rule still counts**, as the pull request is now: another label of
+  `exclude_labels`, author, base branch, forks, drafts, `yields_to`, and rules in front of it.
+  The pull request has to be open. If its checks are not done, `wait_for_all_checks` starts
+  the run when they are; a rule with `on_conflict` or `restart_on_conflict` does not wait for
+  the checks of a pull request with a conflict.
+- **Limits per head commit begin afresh**: attempts after a failed or cancelled run,
+  `max_conflict_restarts`, restarts after a repair of the base branch, and `max_attempts` for
+  stale claims.
+- **One removal is one start** for a workflow, also when GitHub sends the event twice or
+  several labels go at once. While a run of the workflow works on the pull request the removal
+  does nothing, also not later.
+
+The key of such a run is `<head>:again-<time of the removal>`; carrier remembers the removal for
+30 days. `trigger_info.label_removed` has the label. If the webhook gets lost, nothing makes up
+for it, because the pull request does not show who removed a label: add the label and remove
+it again, or let GitHub redeliver the event. Pull requests in which carrier repairs a base
+branch or updates a fork belong to no rule, and this does not apply to them.
 
 ### Waiting for all CI checks: `wait_for_all_checks`
 

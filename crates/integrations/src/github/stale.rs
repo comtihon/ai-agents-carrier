@@ -95,7 +95,8 @@ impl ReleaseClaimsJob {
         let Pull { client, repo, event, .. } = pull;
         let Some(number) = event.pr_number else { return Ok(false) };
         let claims = &self.router.github.claims;
-        let head = head_key(repo.as_str(), number, &event.sha);
+        let Some(rule) = policy.rules.iter().find(|rule| covers(rule, event, &limits.label)) else { return Ok(false) };
+        let head = self.router.current(&rule.workflow_id, &head_key(repo.as_str(), number, &event.sha)).await?;
         for attempt in 1..=limits.max_attempts {
             let key = format!("released:{head}:{attempt}");
             if !claims.claim(&key, REMEMBER).await? {
