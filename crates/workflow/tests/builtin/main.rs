@@ -12,5 +12,6 @@ mod database;
 mod definitions;
 mod flows;
 mod outside;
+mod queueing;
 mod restarts;
 mod world;

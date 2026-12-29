@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_agents::callbacks::AgentCallbacks;
 use carrier_agents::cleanup::AgentCleanup;
-use carrier_agents::concurrency::Slots;
+use carrier_agents::concurrency::{CopiedLimits, SeparateLimits, Slots};
 use carrier_agents::default_agent::OwnerRuntimes;
 use carrier_agents::inbox::Inbox;
 use carrier_agents::limits::LimitPolicy;
@@ -49,7 +49,7 @@ use self::broker::Broker;
 use self::ports::{AppTokens, DeploymentGrants, Memory, ProvenKeys, Rules};
 use self::targets::Targets;
 use super::{AgentParts, AgentSupport, Links};
-use crate::app::{Base, Extensions, NoLlms, Plugin};
+use crate::app::{Base, Extensions, NoLlms, Plugin, Upgrade};
 
 /// See the module documentation.
 pub struct AgentsPlugin {
@@ -84,6 +84,7 @@ struct AgentApi {
     pools: Arc<RuntimePools>,
     scoped_pools: Scoped<RuntimePool>,
     slots: Slots,
+    copied: CopiedLimits,
     queue: QuotaQueue,
     release: Arc<QuotaRelease>,
     callbacks: AgentCallbacks,
@@ -96,6 +97,15 @@ struct AgentApi {
     storage: String,
     google: Option<crate::app::Google>,
     trusted: carrier_net::HttpClient,
+}
+
+struct RuntimeLimits(SeparateLimits);
+
+#[async_trait]
+impl Upgrade for RuntimeLimits {
+    async fn upgrade(&self) -> Result<()> {
+        self.0.run().await
+    }
 }
 
 async fn signer(base: &Base) -> Option<GcsUrlSigner> {
@@ -263,7 +273,7 @@ impl Plugin for AgentsPlugin {
 
         let fleet = Fleet::new(base);
         let slots = Slots::new(store.leases(), Arc::clone(&base.agents), Arc::clone(&fleet.runners));
-        let slots = slots.with_timing(settings.agents.concurrency_ttl, settings.agents.concurrency_poll);
+        let slots = slots.with_timing(base.slot_timing());
         let signer = signer(base).await.map(|signer| signer.with_endpoint(&self.storage));
         let archives: Arc<dyn WorkspaceArchives> =
             Arc::new(GcsWorkspaces::new(signer.clone(), settings.runners.workspace_url_ttl));
@@ -339,6 +349,7 @@ impl Plugin for AgentsPlugin {
             scoped_pools: Scoped::new(store.repository(), Arc::clone(&base.catalog)),
             pools: fleet.pools,
             slots,
+            copied: CopiedLimits(store.key_values()),
             queue,
             release,
             callbacks: AgentCallbacks { runs, tasks: store.repository(), resumer, notifier: Arc::clone(&notifier) },
@@ -349,7 +360,10 @@ impl Plugin for AgentsPlugin {
             trusted: base.trusted.clone(),
             runners,
         };
+        let separate =
+            SeparateLimits { agents: Arc::clone(&base.agents), runners: fleet.runners, values: store.key_values() };
         Ok(Extensions {
+            upgrades: vec![Arc::new(RuntimeLimits(separate))],
             step_types: vec![Arc::new(AgentStep::new(executor, notifier))],
             workspaces: Some(archives),
             runtimes,

@@ -102,8 +102,8 @@
 | `INSTANCE_TAKEOVER_KEY` | unset: `K_SERVICE` (Cloud Run), else `carrier` | Key of the generation document; carrier services sharing a database need different keys (set it outside Cloud Run) |
 | `K_REVISION` | set by Cloud Run | Names the process in the generation document |
 | `INSTANCE_TAKEOVER_HANDOVER_TIMEOUT_S` | `60` | Longest a new process waits for the old one to hand over before it runs startup recovery and its schedulers anyway |
-| `AGENT_CONCURRENCY_TTL_S` | `120` | A [concurrency slot](acp-agents.md), or a place in the queue for one, is freed this long after the last sign of its step. The same on every replica |
-| `AGENT_CONCURRENCY_POLL_S` | `2` | How often the next step in such a queue asks for a slot (0.1 at least) |
+| `AGENT_CONCURRENCY_TTL_S` | `120` | A [concurrency slot](agents.md#concurrency-limits), or a place in the queue for one, is freed this long after the last sign of its step or run. The same on every replica |
+| `AGENT_CONCURRENCY_POLL_S` | `2` | How often the next in such a queue asks for a slot (0.1 at least) |
 | `ACP_RUNNER_WAIT_S` | `600` | How long a step waits for an offline runner (`agent_input.runner_wait_s` per agent) |
 | `ACP_RUNNER_WORKSPACE_URL_TTL_S` | `86400` | Validity of the signed URLs a runner syncs an `s3`-addon workspace with (max 7 days; re-signed on every launch) |
 | `UI_BASE_URL` | — | carrier-bridge URL; runners print `<UI_BASE_URL>/#approve-runner` as the approval link |

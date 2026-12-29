@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use super::RunnerHub;
-use crate::concurrency::RuntimeKey;
+use crate::concurrency::LimitKey;
 use crate::model::{Runner, SignedIn};
 
 /// The first that applies, in this order.
@@ -33,8 +33,8 @@ pub struct Availability {
 }
 
 impl RunnerHub {
-    /// `online`: whether some replica has the machine. `slots`: the lowest
-    /// concurrency limit configured for the agent there.
+    /// `online`: whether some replica has the machine. `slots`: the
+    /// concurrency limit of the agent there.
     pub(crate) async fn availability(
         &self,
         runner: &Runner,
@@ -44,7 +44,7 @@ impl RunnerHub {
     ) -> Result<Availability> {
         let (mut slots_used, mut waiting) = (None, None);
         if slots.is_some() {
-            let key = RuntimeKey::Runner { runner_id: runner.id.clone(), acp_agent: agent.to_owned() };
+            let key = LimitKey::Runner { runner_id: runner.id.clone(), acp_agent: agent.to_owned() };
             let (holders, queue) = self.leases.inspect(&key.to_string()).await?;
             (slots_used, waiting) = (Some(holders.len()), Some(queue.len()));
         }

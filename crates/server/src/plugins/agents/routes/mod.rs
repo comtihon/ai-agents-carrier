@@ -2,6 +2,7 @@
 //! the credential proxies.
 
 mod callbacks;
+mod concurrency;
 mod enrollment;
 mod files;
 mod limits;
@@ -32,6 +33,7 @@ type Agents = axum::Extension<Arc<AgentApi>>;
 pub(super) fn all(api: &Arc<AgentApi>, prefix: &str) -> Routes {
     let versioned = [
         callbacks::routes(api),
+        concurrency::routes(),
         enrollment::routes(api),
         files::routes(),
         limits::routes(),

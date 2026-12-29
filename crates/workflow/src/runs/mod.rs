@@ -4,6 +4,7 @@
 //! writes are fenced on it. A paused run is held by nobody. Whatever continues
 //! it (a decision, an agent's callback) may arrive at any replica.
 
+mod admission;
 mod children;
 mod control;
 mod deferred;
@@ -21,9 +22,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::model::{Caller, Permission, Run, RunStatus, WorkflowDefinition};
 use carrier_core::ports::{
-    AccessPolicy, AgentChoice, AgentRuntime, KeyValueStore, Repository, RunListener, RunStarter, RunStore, StartRun,
+    AccessPolicy, AgentChoice, AgentRuntime, KeyValueStore, LeaseStore, Repository, RunListener, RunStarter, RunStore,
+    StartRun,
 };
 use carrier_core::{json, Error, Result, Value};
 use carrier_graph::{Checkpointer, Command, RunHandle};
@@ -31,9 +34,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
+use admission::Turn;
 pub use deferred::DeferredRuns;
 pub use housekeeping::{OrphanJobs, WaitingAgents};
 use mailbox::Mailbox;
+pub use resume::OpenDecision;
 
 use crate::compile::Compiler;
 use crate::outputs::StepOutputs;
@@ -44,6 +49,8 @@ pub struct RunDeps {
     pub workflows: Arc<dyn Repository<WorkflowDefinition>>,
     pub checkpoints: Arc<dyn Checkpointer>,
     pub values: Arc<dyn KeyValueStore>,
+    /// The slots of workflows with a concurrency limit.
+    pub leases: Arc<dyn LeaseStore>,
     pub compiler: Compiler,
     /// The store the compiler was built with.
     pub outputs: Option<Arc<StepOutputs>>,
@@ -65,6 +72,8 @@ pub struct RunConfig {
     /// Give a run up after this many recoveries without a step completing, and
     /// disable its workflow; 0 = never.
     pub max_recoveries: u32,
+    /// For the slots of workflows with a concurrency limit.
+    pub slots: SlotTiming,
 }
 
 impl RunConfig {
@@ -75,6 +84,7 @@ impl RunConfig {
             heartbeat: Duration::from_secs(15),
             takeover_interval: Duration::from_secs(15),
             max_recoveries: 3,
+            slots: SlotTiming::default(),
         }
     }
 }
@@ -84,6 +94,8 @@ impl RunConfig {
 struct Active {
     handle: RunHandle,
     epoch: u64,
+    /// Its turn has not come: nothing takes values yet.
+    queued: bool,
     /// Someone else has the run now: stop at once, write nothing.
     lost: CancellationToken,
 }
@@ -179,7 +191,8 @@ impl RunService {
         // of a peer starts it.
         if let Some(claimed) = self.claim(&run.id, false).await? {
             let command = Command::Start(claimed.state.clone());
-            self.launch(claimed.clone(), workflow, command);
+            let turn = Turn::Queue { since: claimed.created_at };
+            self.launch(claimed.clone(), workflow, command, turn);
             return Ok(claimed);
         }
         Ok(run)

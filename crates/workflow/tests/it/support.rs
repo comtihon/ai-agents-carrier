@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carrier_core::concurrency::SlotTiming;
 use carrier_core::interrupt::{Resume, Waiting};
 use carrier_core::model::{Caller, Permission, Run, RunStatus, RuntimeKind, Subject, WorkflowDefinition};
 use carrier_core::ports::{
@@ -317,6 +318,7 @@ impl World {
             workflows: Arc::new(store.repository::<WorkflowDefinition>()),
             checkpoints: store.checkpointer(),
             values: Arc::new(store.key_values()),
+            leases: Arc::new(store.leases()),
             compiler: compiler.clone(),
             outputs: Some(outputs),
             access: Arc::new(TestAccess),
@@ -324,7 +326,8 @@ impl World {
             listeners: vec![listener.clone()],
         };
         let heartbeat = Duration::from_millis(20);
-        let config = RunConfig { heartbeat, max_recoveries, ..RunConfig::new(name) };
+        let slots = SlotTiming { poll: Duration::from_millis(5), ..SlotTiming::default() };
+        let config = RunConfig { heartbeat, max_recoveries, slots, ..RunConfig::new(name) };
         Self { runs: RunService::new(deps, config), store, blobs, script, runtime, listener, compiler }
     }
 

@@ -19,7 +19,7 @@ impl AgentCleanup {
         self.desk.inbox.forget(run_id);
         self.desk.grants.revoke_run(run_id).await?;
         for record in self.desk.records_of(run_id).await? {
-            if let Some(key) = &record.slot {
+            for key in record.slot_keys() {
                 self.desk.slots.release(key, &record.id).await?;
             }
         }
@@ -62,13 +62,21 @@ mod tests {
     #[tokio::test]
     async fn what_a_run_held_is_freed() {
         let bench = Bench::new().await;
-        let record =
-            AgentTaskRecord { id: "t".into(), run_id: "r".into(), slot: Some("agent:a".into()), ..Default::default() };
+        // `slot` alone: what a version with one slot per task stored.
+        let record = AgentTaskRecord {
+            id: "t".into(),
+            run_id: "r".into(),
+            slot: Some("agent:a".into()),
+            slots: vec!["runner:m:x".into()],
+            ..Default::default()
+        };
         bench.desk.tasks.insert(&record).await.unwrap();
         bench.desk.inbox.send("r", "late", false);
         let leases = bench.store.leases();
         let ttl = std::time::Duration::from_secs(60);
-        assert!(carrier_core::ports::LeaseStore::acquire(&leases, "agent:a", "t", 1, ttl, Utc::now()).await.unwrap());
+        for key in ["agent:a", "runner:m:x"] {
+            assert!(carrier_core::ports::LeaseStore::acquire(&leases, key, "t", 1, ttl, Utc::now()).await.unwrap());
+        }
         let used = RunnerWorkspace {
             step_id: "s".into(),
             runner_id: "gone".into(),
@@ -82,9 +90,9 @@ mod tests {
         };
         let run = bench.desk.runs.get("r").await.unwrap().unwrap();
         cleanup.ended(&run).await.unwrap();
-        assert!(carrier_core::ports::LeaseStore::acquire(&leases, "agent:a", "other", 1, ttl, Utc::now())
-            .await
-            .unwrap());
+        for key in ["agent:a", "runner:m:x"] {
+            assert!(carrier_core::ports::LeaseStore::acquire(&leases, key, "other", 1, ttl, Utc::now()).await.unwrap());
+        }
         assert!(bench.desk.inbox.take("r").is_empty());
         assert_eq!(*bench.grants.revoked.lock().unwrap(), ["r"]);
         // The machine is offline: the directory stays on record.

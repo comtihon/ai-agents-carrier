@@ -5,6 +5,7 @@
 //! implementation. `ports` holds the traits the application needs from the
 //! outside; adapters live in their own crates. Nothing here does I/O.
 
+pub mod concurrency;
 pub mod error;
 pub mod integrations;
 pub mod interrupt;

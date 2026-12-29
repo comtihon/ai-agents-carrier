@@ -84,6 +84,53 @@ async fn a_task_queues_without_holding_anything() {
 }
 
 #[tokio::test]
+async fn a_task_queues_for_its_agent_and_then_for_its_machine() {
+    let bench = Bench::new().await;
+    for id in ["m", "n"] {
+        let runner = json!({"id": id, "name": id, "agents": ["claude"], "agent_concurrency": {"claude": 1}});
+        bench.runners.put(&serde_json::from_value(runner).unwrap()).await.unwrap();
+    }
+    let agent = on_machine("m", json!({"max_concurrency": 1}));
+    let admit = |id: &'static str, machine: &'static str| {
+        let (bench, agent) = (&bench, agent.clone());
+        async move {
+            let job = bench.desk.assignment(bench.task(id, id, agent).await).unwrap();
+            let runner = bench.runners.get(machine).await.unwrap().unwrap();
+            let mut slot = bench.desk.slot(&job, Some(&runner)).await.unwrap();
+            let waits = bench.desk.admit(&job, &mut slot).await.unwrap().is_some();
+            job.notes.flush().await;
+            waits
+        }
+    };
+    let leases = bench.store.leases();
+    let busy = "runner:m:claude";
+    assert!(leases.acquire(busy, "somebody", 1, TTL, Utc::now()).await.unwrap());
+    assert!(leases.acquire("agent:on-m", "another", 1, TTL, Utc::now()).await.unwrap());
+    assert!(admit("t", "m").await);
+    let stage = |state: &carrier_core::Object| json!([state["_queue_wait_t"]["stage"], state["_queue_wait_t"]["key"]]);
+    assert_eq!(stage(&bench.state().await), json!(["agent", "agent:on-m"]));
+    assert!(leases.inspect(busy).await.unwrap().1.is_empty(), "one queue at a time");
+    leases.release("agent:on-m", "another").await.unwrap();
+    assert!(admit("t", "m").await);
+    assert_eq!(stage(&bench.state().await), json!(["runtime", busy]));
+    let record = bench.record("t").await;
+    assert_eq!((record.slots, record.slot.as_deref()), (vec!["agent:on-m".to_owned(), busy.to_owned()], Some(busy)));
+
+    // Its pool moves it to a machine that is free: it leaves the other queue.
+    assert!(!admit("t", "n").await);
+    assert!(leases.inspect(busy).await.unwrap().1.is_empty());
+    assert_eq!(bench.record("t").await.slots, ["agent:on-m", "runner:n:claude"]);
+    let state = bench.state().await;
+    assert!(!state.contains_key("_queue_wait_t"));
+    let lines = [
+        "⏳ queued for agent:on-m (position 1, limit 1)",
+        "⏳ queued for runner:m:claude (position 1, limit 1)",
+        "▶ slot acquired",
+    ];
+    assert_eq!(state["_agent_progress_t"], json!(lines));
+}
+
+#[tokio::test]
 async fn a_task_waits_for_its_machine_only_so_long() {
     let bench = Bench::new().await;
     machine(&bench, "m").await;
