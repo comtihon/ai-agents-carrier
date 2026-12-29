@@ -425,7 +425,7 @@ copies single fields. Decisions a person made are appended to
 | Key | Meaning |
 |---|---|
 | `status`, `summary`, `error` | How the step ended: `completed`, `needs_human` or `failed`. |
-| `jobs` | Job id → its category, agent, status and output. |
+| `jobs` | Job id → its category, agent, status and output. The output is that of the last successful attempt, or of a validator that returned `verdict: fail`, also when it asked for a person and its attempt failed. |
 | `approved` | `true` when the step completed and, if any job reported a `head_sha`, `validated_head_sha` is the one pushed last. A plan that pushes commits and has no validation job is never approved. |
 | `validated_head_sha` | The commit the latest finished validation job passed: the last one the jobs it depends on had pushed when it started. `null` when it did not pass, or there was none. |
 | `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
