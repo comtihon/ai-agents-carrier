@@ -8,6 +8,7 @@ use carrier_core::{Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
+use super::metering::outcome;
 use super::{task, AgentConfig};
 use crate::acp::prompt::task_text;
 use crate::concurrency::acp_agent;
@@ -21,6 +22,7 @@ use crate::runners::RunnerHub;
 use crate::runtimes::{final_output, Desk, LaunchOptions, OnStart, Runtimes};
 use crate::setup::access::AccessMap;
 use crate::setup::{AgentSetup, Registry, SetupContext, Sources};
+use crate::tokens::Tokens;
 
 /// What an agent works for: the parts of its workflow that matter to it.
 #[derive(Debug, Clone, Default)]
@@ -221,8 +223,9 @@ impl AgentExecutor {
             None if record.status == TaskStatus::Working => self.launch(call, agent, record, earlier, cancel).await,
             None => {
                 let output = final_output(&record.outputs).unwrap_or_default();
+                let used = Tokens::of_output(&output);
                 let result = self.read(call, record, output).await;
-                self.close(record).await?;
+                self.close(call, record, used, outcome(&result)).await?;
                 result
             }
         }
@@ -262,6 +265,10 @@ impl AgentExecutor {
         launched: Result<Launched>,
         cancel: &CancellationToken,
     ) -> Result<Answer, AgentError> {
+        let used = match &launched {
+            Ok(Launched::Finished(output)) => Tokens::of_output(&output.fields),
+            _ => None,
+        };
         let result = match launched {
             Ok(Launched::Again { after }) => return Ok(Answer::Again { after }),
             Ok(Launched::Detached { agent_url }) => return Ok(Answer::Detached { agent_url }),
@@ -276,14 +283,29 @@ impl AgentExecutor {
         if let Err(error) = self.desk.grants.revoke_scope(&record.id).await {
             tracing::warn!(task = record.id, %error, "could not revoke the grants of an agent task");
         }
-        self.close(record).await?;
+        self.close(call, record, used, outcome(&result)).await?;
         result
     }
 
-    /// The step has acted on the attempt: another try starts a new one.
-    async fn close(&self, record: &AgentTaskRecord) -> Result<()> {
-        let change = |record: &mut AgentTaskRecord| !std::mem::replace(&mut record.closed, true);
-        edit(&*self.desk.tasks, &record.id, change).await.map(drop)
+    /// The step has acted on the attempt: another try starts a new one. Whoever
+    /// closes it counts what it used.
+    async fn close(
+        &self,
+        call: &AgentCall<'_>,
+        record: &AgentTaskRecord,
+        used: Option<Tokens>,
+        outcome: &'static str,
+    ) -> Result<()> {
+        let mut was_open = false;
+        let change = |record: &mut AgentTaskRecord| {
+            was_open = !std::mem::replace(&mut record.closed, true);
+            was_open
+        };
+        let closed = edit(&*self.desk.tasks, &record.id, change).await?;
+        if let Some(record) = closed.filter(|_| was_open) {
+            self.meter(call, &record, used, outcome).await;
+        }
+        Ok(())
     }
 
     /// Whether the agent has the task of `call` already, so that nothing it
@@ -377,8 +399,9 @@ impl AgentExecutor {
         let last = task::latest(call, &attempts).cloned();
         let record = last.unwrap_or_else(|| task::new_attempt(call, None, &Object::new()));
         self.set_status(&record.id, TaskStatus::Finished).await?;
+        let used = Tokens::of_output(&output);
         let result = self.read(call, &record, output).await;
-        self.close(&record).await?;
+        self.close(call, &record, used, outcome(&result)).await?;
         result
     }
 

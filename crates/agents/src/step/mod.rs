@@ -4,6 +4,7 @@
 
 mod config;
 mod executor;
+mod metering;
 mod node;
 mod quota;
 mod task;
