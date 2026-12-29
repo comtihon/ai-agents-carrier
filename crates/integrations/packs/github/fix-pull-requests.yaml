@@ -27,6 +27,12 @@
 #   the same reviewer. If the last checks of the base branch are old, they run
 #   again first.
 #
+#   With a rule for a red branch (below) nobody has to be blocked first: carrier
+#   opens the repair as soon as the checks of the branch fail. Its first commit
+#   changes nothing. If the checks of the pull request fail on it, too, a coder
+#   repairs the code; if they pass, only a deployment or something like it can be
+#   broken, and a person is told without any agent.
+#
 #   `update-forks` starts it as well, for a pull request that brings a fork up to
 #   date. It is the same work with a brief of its own; in the end carrier moves
 #   the fork's branch forward, or approves the pull request if it may not write
@@ -69,6 +75,10 @@
 #       restart_on_conflict: true, restart_ignores_labels: [carrier-approved]
 #     The last line is for an approved pull request that gets a conflict because
 #     another one was merged first: it is worked on and approved again.
+#     For a branch that is red after a merge:
+#       events: [check_run], pull_request: false, branches: [staging],
+#       conclusions: [failure, timed_out],
+#       action: workflow, workflow_id: <id of this workflow>
 #     For everybody's pull requests: no authors, no carrier-approved, and
 #     conclusions: [failure, timed_out], so that green ones are left alone.
 #
@@ -89,6 +99,13 @@ fail_on_quota: false
 use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
+  # Without a pull request it is about a branch that is red by itself. All there
+  # is to do is to open the repair, which gets a run of its own.
+  - id: about
+    type: switch
+    routes:
+      - {when: "not github_event.get('pr_number')", next: fix_branch}
+      - {next: check_open}
   - {id: check_open, type: github, operation: check_pr_open, output_key: opened}
   # An approval of an earlier run is void from here on, and must be gone for
   # GitHub to report the new one: a label that is already there causes no event.
@@ -102,8 +119,11 @@ steps:
   - id: synced
     type: switch
     routes:
-      # A repair of the base branch without a change yet: it can only be red.
-      - when: "github_event.get('base_fix') and sync['result']['head_sha'] == github_event['base_fix']['start']"
+      # A repair of the base branch without a change yet: it can only be red,
+      # unless nothing but the branch itself said so.
+      - when: >-
+          github_event.get('base_fix') and not github_event['base_fix'].get('from_branch') and
+          sync['result']['head_sha'] == github_event['base_fix']['start']
         next: repair
       - {when: "sync['result']['status'] == 'conflict' and len(sync['result']['conflicts']) > 0", next: repair}
       # Up to date, or carrier may not write to the branch, which matters only
@@ -124,6 +144,16 @@ steps:
       - {when: "not ready['result']['mergeable'] and sync['result']['status'] == 'conflict'", next: tell_branch}
       # GitHub had not worked it out in time, or the base branch just moved.
       - {when: "not ready['result']['mergeable']", next: sync_first}
+      # The branch is red, but not because of its code: that is no work for an
+      # agent. Where nothing checks pull requests, one has to find out.
+      - when: >-
+          (github_event.get('base_fix') or {}).get('from_branch') and ready['result']['changed_files'] == 0 and
+          ready['result']['checks']['state'] == 'green'
+        next: tell_deployment
+      - when: >-
+          (github_event.get('base_fix') or {}).get('from_branch') and ready['result']['changed_files'] == 0 and
+          ready['result']['checks']['state'] == 'none'
+        next: repair
       # What fails on the fork itself says nothing about its update.
       - {when: "ready['result']['checks']['only_base_failures'] and github_event.get('upstream')", next: validate}
       - {when: "ready['result']['checks']['state'] == 'red'", next: retry_checks}
@@ -540,6 +570,22 @@ steps:
       again; nobody has to do anything here.
   - {id: waiting, type: github, operation: add_labels, labels: [carrier-waiting], next: END}
 
+  # For a branch that is red by itself: opens the repair, or finds the open one.
+  - id: fix_branch
+    type: github
+    operation: fix_base
+    fallback_app: workflows
+    output_key: repair_of_base
+    next: END
+  - id: tell_deployment
+    type: github
+    operation: comment
+    text: >-
+      The checks of this pull request pass without any change, so no commit here repairs
+      {github_event.base_branch}. What fails there runs only after a merge, such as building an image or a
+      deployment: {github_event.base_fix.checks}. Somebody has to look at that. carrier closes this pull request
+      once {github_event.base_branch} passes again.
+    next: needs_human
   - id: tell_branch
     type: github
     operation: comment
@@ -630,5 +676,5 @@ on_finish:
     type: github
     operation: comment
     text: "carrier stopped on this pull request ({run_status}): {run_error}"
-    when: run_status != "completed" and not _pr_closed_cancel
+    when: run_status != "completed" and not _pr_closed_cancel and github_event.get("pr_number")
     ignore_errors: true
