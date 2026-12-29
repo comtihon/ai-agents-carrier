@@ -170,7 +170,11 @@ impl World {
         let example = self.workflow.replace("wait_seconds: 3600", "wait_seconds: 2");
         let example = example.replace("app: workflows", &format!("app: {SECOND}"));
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
-        for step in workflow.steps.iter_mut().filter(|step| step.config.get("wait_for_checks") == Some(&json!(true))) {
+        let waits = |step: &&mut Step| {
+            step.config.get("wait_for_checks") == Some(&json!(true))
+                || step.config.get("operation") == Some(&json!("retry_checks"))
+        };
+        for step in workflow.steps.iter_mut().filter(waits) {
             step.config.insert("poll_seconds".into(), json!(1));
         }
         Definitions::new(compiler, None).prepare(&Caller::System, &mut workflow).await.unwrap();
@@ -528,6 +532,9 @@ mod conflicts;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;
+
+#[path = "example_infrastructure_tests.rs"]
+mod infrastructure;
 
 #[path = "example_base_tests.rs"]
 mod broken_base;

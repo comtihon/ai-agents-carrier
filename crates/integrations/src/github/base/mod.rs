@@ -12,8 +12,12 @@
 //! the base branch, and whether the pull request contains it
 //! ([`health::Case::standing`]). One that does not is brought up to date before
 //! an agent or a person looks at it.
+//!
+//! Checks that say nothing about any branch, because no step of the project ran,
+//! are for [`early`].
 
 mod actions;
+mod early;
 mod effects;
 mod fix;
 mod health;

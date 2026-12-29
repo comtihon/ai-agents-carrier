@@ -1,4 +1,4 @@
-//! `check_base` and `fix_base`.
+//! `check_base`, `retry_checks` and `fix_base`.
 
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::Step;
@@ -32,6 +32,11 @@ pub(super) fn check_workflow(step: &Step, workflow: &WorkflowDefinition) -> Resu
     )))
 }
 
+/// The routing rule that started the run; empty when somebody did by hand.
+fn rule_of(state: &Object) -> String {
+    state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default()
+}
+
 impl GitHubNode {
     pub(super) async fn base(
         &self,
@@ -46,14 +51,19 @@ impl GitHubNode {
             Patient { github: &self.github, client, repo, number: waiting.number, own_slug, run_id: &ctx.run_id };
         match self.config.operation {
             Operation::FixBase => self.fix_base(ctx, patient, waiting).await,
-            _ => self.check_base(&ctx.state, patient, waiting).await,
+            _ => self.look_at_checks(&ctx.state, patient, waiting).await,
         }
     }
 
-    /// Say whether the base branch is what makes the checks red.
-    async fn check_base(&self, state: &Object, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
+    /// Say whether the base branch is what makes the checks red, or run those
+    /// again that failed before a step of the project ran.
+    async fn look_at_checks(&self, state: &Object, patient: Patient<'_>, waiting: Waiting) -> Result<Done> {
         let every = self.every(state)?;
-        let so_far = match patient.look().await {
+        let looked = match self.config.operation {
+            Operation::RetryChecks => patient.retry_early(&waiting.subject.installation, &rule_of(state)).await,
+            _ => patient.look().await,
+        };
+        let so_far = match looked {
             Ok(Look::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(Look::Done(health)) => return Ok(Done::Result(json!(health))),
             Ok(Look::Wait(health)) => Ok(health),
@@ -72,7 +82,7 @@ impl GitHubNode {
         let blocked = Blocked {
             patient,
             installation: &waiting.subject.installation,
-            rule: ctx.state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default(),
+            rule: rule_of(&ctx.state),
             diagnosis: render(self.config.diagnosis.as_ref(), &ctx.state),
             fallback_app: self.options.fallback_app.as_deref(),
         };
