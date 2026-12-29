@@ -465,6 +465,12 @@ could have made another agent of that name.
 validate in those dynamic steps of the run, so that nobody checks their own work. When
 nobody else is left for a place, the step ends with `needs_human` and `approved: false`.
 
+`github_repositories` of an entry replaces the step's for the jobs of that agent, so that
+one of them can read other repositories than the rest. An entry that is exactly one
+placeholder may name a list: `["{opened.result.research_repositories}"]`. The step's
+`github_fallback_app` does not apply to it. An empty list is refused, since it would mean
+all repositories.
+
 `when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
 unless it holds, also when it cannot be evaluated, and an agent that has the role then
 takes no other place of the pool either.
@@ -510,6 +516,8 @@ Rejecting a decision is an instruction to the meta-agent, not the end of the
 run.
 
 **Failure:** a failed DAG fails the step. A manual retry keeps finished jobs.
+The next attempt of a failed job is told why the last one failed. So is a job added
+later, about jobs of its category that were given up.
 An answer of the meta-agent that cannot be used is sent back twice with what is
 wrong; after that it is asked again later (30 seconds, 2 and 8 minutes, also
 across restarts) while running jobs go on. Then the step fails.
@@ -713,7 +721,8 @@ Acts as the connected GitHub App, without an agent: `get_issue` (default),
 `comment`, `add_labels`, `remove_labels`, `merge`, `check_pr_open`,
 `sync_branch` (bring a pull request's branch up to date), `check_mergeable`
 (no conflicts, the expected head, and what its checks say), `check_base` (do the
-red checks fail on the base branch, too?) or `fix_base` (one pull request that
+red checks fail on the base branch, too?), `retry_checks` (run those again that
+failed because of the runner) or `fix_base` (one pull request that
 repairs it). Fields and output
 are documented in [GitHub: the `github` step](github.md#the-github-step).
 
@@ -727,7 +736,7 @@ are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 **Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
 the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
-is set. `merge`, `sync_branch`, `check_mergeable`, `check_base` and `fix_base` may
+is set. `merge`, `sync_branch`, `check_mergeable`, `check_base`, `retry_checks` and `fix_base` may
 wait; the run survives a restart meanwhile. They and `check_pr_open` end the run as cancelled when
 the pull request is closed, except that `merge` fails.
 

@@ -148,6 +148,10 @@ impl Site for Machine<'_> {
             tracing::warn!(runner = self.runner.id, agent, %error, "could not store the quota of an agent");
         }
     }
+
+    async fn restarted(&self) {
+        self.runtime.hub.count_restart(&self.runner.id).await;
+    }
 }
 
 #[async_trait]

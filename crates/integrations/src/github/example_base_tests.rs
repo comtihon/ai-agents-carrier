@@ -115,6 +115,12 @@ fn recipe() -> (Vec<Value>, Value) {
     (steps.as_array().unwrap().clone(), routes)
 }
 
+/// The same about what version 4 adds.
+fn recipe_4() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#own-workflow-4}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
 /// The steps that take the place of `approve`.
 fn approval() -> Vec<Value> {
     let [steps] = documented("{#approval-own-workflow}");
@@ -125,6 +131,12 @@ fn approval() -> Vec<Value> {
 fn coder_access() -> Value {
     let [access] = documented("A coder needs no more than this");
     access["mcp_access"].clone()
+}
+
+/// Who tells coder and reviewer how things run.
+fn researcher() -> Value {
+    let [place] = documented("{#researcher-own-workflow}");
+    place
 }
 
 /// A workflow somebody made from the `earlier` version of the shipped one, with
@@ -162,8 +174,24 @@ fn own(earlier: &str) -> &'static str {
         assert_eq!(before - old.len(), replaced, "{id}");
         old.splice(at..at, routes[id].as_array().cloned().unwrap_or_default());
     }
+    let (more, routes) = recipe_4();
+    // How many routes go, and how many stay behind the new one.
+    for (id, replaced, behind) in [("triage", 2, 3), ("repair", 3, 0), ("checked", 0, 1), ("workflow_guard", 0, 1)] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let goes = |route: &Value| {
+            let when = route["when"].as_str().unwrap_or_default();
+            (id == "triage" && when.contains("== 'red'"))
+                || (id == "repair" && (when.contains("blocked_by_repository") || route["next"] == "ask"))
+        };
+        let before = old.len();
+        old.retain(|route| !goes(route));
+        assert_eq!(before - old.len(), replaced, "{id}");
+        let at = old.len() - behind;
+        old.splice(at..at, routes[id].as_array().unwrap().iter().cloned());
+    }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
-    steps.splice(triage + 1..triage + 1, added);
+    steps.splice(triage + 1..triage + 1, more.into_iter().chain(added));
     let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
     steps.splice(approve..=approve, approval());
     for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
@@ -171,7 +199,12 @@ fn own(earlier: &str) -> &'static str {
         if step["id"] == "repair" {
             step["agent_pool"][0]["mcp_access"] = coder_access();
         }
+        step["agent_pool"].as_array_mut().unwrap().push(researcher());
+        for job in step["plan"].as_array_mut().unwrap() {
+            job["helper"] = researcher()["role"].clone();
+        }
     }
+    steps.iter_mut().find(|step| step["id"] == "check_open").unwrap()["output_key"] = json!("opened");
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
@@ -185,7 +218,7 @@ fn the_recipes_give_the_shipped_workflow() {
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = steps(EXAMPLE);
-    for step in recipe().0.into_iter().chain(approval()) {
+    for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()) {
         assert_eq!(
             with(step.clone(), json!({"text": null})),
             with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))
@@ -209,6 +242,14 @@ fn the_recipes_give_the_shipped_workflow() {
     }
     let coder = |steps: &HashMap<String, Value>| steps["repair"]["agent_pool"][0].clone();
     assert_eq!(coder(&made), coder(&shipped));
+    for id in ["validate", "repair"] {
+        let place = |steps: &HashMap<String, Value>| steps[id]["agent_pool"].as_array().unwrap().last().cloned();
+        assert_eq!(place(&made), place(&shipped), "{id}");
+        let helpers = |steps: &HashMap<String, Value>| -> Vec<Value> {
+            steps[id]["plan"].as_array().unwrap().iter().map(|job| job["helper"].clone()).collect()
+        };
+        assert_eq!(helpers(&made), helpers(&shipped), "{id}");
+    }
 }
 
 impl Flow {
