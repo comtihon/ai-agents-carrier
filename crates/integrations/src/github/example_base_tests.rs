@@ -388,7 +388,7 @@ impl Flow {
         let deploy = with(lint(6, "failure", 0), json!({"name": "deploy"}));
         self.world.hub.checks("tip", json!([deploy]));
         let rule = json!({"name": "red staging", "events": ["check_run"], "pull_request": false,
-            "branches": ["staging"], "conclusions": ["failure", "timed_out"], "wait_for_all_checks": true,
+            "branches": ["staging"], "conclusions": ["failure", "timed_out"],
             "repos": ["acme/api"], "action": "workflow", "workflow_id": self.workflow_id});
         self.world.hub.policy(json!({ "rules": [rule] })).await;
         let payload = json!({
@@ -403,7 +403,7 @@ impl Flow {
             self.runs.idle().await;
         }
         assert_eq!(self.world.hub.api.calls(OPEN).await.len(), 1);
-        assert_eq!(self.ended().await, [RunStatus::Completed; 2]);
+        assert!(self.ended().await.iter().all(|status| *status == RunStatus::Completed));
     }
 
     /// What the checks of the repair say while it has `files` changed files.

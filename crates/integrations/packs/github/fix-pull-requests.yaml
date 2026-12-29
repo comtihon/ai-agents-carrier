@@ -77,7 +77,7 @@
 #     another one was merged first: it is worked on and approved again.
 #     For a branch that is red after a merge:
 #       events: [check_run], pull_request: false, branches: [staging],
-#       conclusions: [failure, timed_out], wait_for_all_checks: true,
+#       conclusions: [failure, timed_out],
 #       action: workflow, workflow_id: <id of this workflow>
 #     For everybody's pull requests: no authors, no carrier-approved, and
 #     conclusions: [failure, timed_out], so that green ones are left alone.
@@ -548,13 +548,6 @@ steps:
     fallback_app: workflows
     max_loops: 4
     output_key: repair_of_base
-  # Opens the repair, or finds the open one.
-  - id: fix_branch
-    type: github
-    operation: fix_base
-    fallback_app: workflows
-    output_key: repair_of_base
-    next: END
   - id: base_told
     type: switch
     routes:
@@ -577,6 +570,13 @@ steps:
       again; nobody has to do anything here.
   - {id: waiting, type: github, operation: add_labels, labels: [carrier-waiting], next: END}
 
+  # For a branch that is red by itself: opens the repair, or finds the open one.
+  - id: fix_branch
+    type: github
+    operation: fix_base
+    fallback_app: workflows
+    output_key: repair_of_base
+    next: END
   - id: tell_deployment
     type: github
     operation: comment

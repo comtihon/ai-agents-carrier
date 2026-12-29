@@ -527,9 +527,11 @@ if a rule starts the workflow for it:
 
 ```json
 {"name": "red staging", "events": ["check_run"], "pull_request": false, "branches": ["staging"],
- "conclusions": ["failure", "timed_out"], "wait_for_all_checks": true,
+ "conclusions": ["failure", "timed_out"],
  "repos": ["acme/api"], "action": "workflow", "workflow_id": "fix-pull-requests"}
 ```
+
+The first red check is enough; others that fail later belong to the same repair.
 
 What runs after a merge is often more than what checks a pull request, such as a
 deployment. So carrier opens the repair with a commit that changes nothing and
