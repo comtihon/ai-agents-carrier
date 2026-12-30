@@ -431,7 +431,7 @@ that somebody has saved before stays as it is
 
 | Setup | What it does | What it needs besides the App |
 |---|---|---|
-| **Review pull requests** | A reviewer reads every pull request. carrier approves it, or comments what has to change | — |
+| **Review pull requests** | A reviewer reads every pull request. carrier approves it, or requests changes | — |
 | **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it. When the base branch is broken, one pull request [repairs that](github.md#broken-base) for all | **Actions: write**, if carrier shall find that out without an agent; the App `workflows`, if carrier shall repair workflow files, too |
 | **Keep dependencies up to date** | The previous one, and every update of Dependabot is validated, repaired and approved, then merged by GitHub Actions. Updates wait for the repair of a broken base branch, too | `dependabot.yml` and two workflow files in the repository. Name the workflow that has to succeed (`ci_workflow`) if that is not clear |
 | **Keep forks up to date** | Every night what is new upstream is merged into your forks, conflicts are resolved and the result validated ([more](#forks)) | the App on the forks; **Actions: write**, as above; the App `workflows`, if upstream changes workflow files |

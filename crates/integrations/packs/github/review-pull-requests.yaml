@@ -1,4 +1,4 @@
-# Pull request -> reviewed -> approved, or commented with what has to change
+# Pull request -> reviewed -> approved, or changes requested
 #
 # Shipped with carrier's GitHub integration. The setup "Review pull requests"
 # (docs/github-setup.md) installs it with its agent and routing rule; to use it
@@ -12,9 +12,11 @@
 #
 #   carrier approves only when the verdict is pass, the checks are green (or
 #   there are none), GitHub can merge the pull request, and its head and base
-#   branch still are what was reviewed. Everything else becomes a comment with
-#   the findings. A push or a new base branch takes back carrier's earlier
-#   approval and starts a new review, also in the middle of one. It never merges.
+#   branch still are what was reviewed. When the verdict is fail, it requests
+#   changes with the findings. Checks that are not green, a conflict or a review
+#   without a verdict are no reason for that: they become a comment. A push or a
+#   new base branch takes back carrier's earlier review and starts a new one, also
+#   in the middle of one. It never merges.
 #
 #   When only the checks or a conflict are in the way, the job
 #   `github.reconcile` gives the approval as soon as they are not, without
@@ -40,17 +42,17 @@
 #     says reaches agents that can read your tickets.
 id: review-pull-requests
 default_key: review-pull-requests
-pack_version: "1"
+pack_version: "2"
 name: "Review pull requests"
 description: >-
-  Reviews every pull request, then approves it or comments what has to change.
+  Reviews every pull request, then approves it or requests changes.
 enabled: true
 fail_on_quota: false
 use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
   - {id: check_open, type: github, operation: check_pr_open}
-  # GitHub keeps counting an approval after a push. The run comes back here when
+  # GitHub keeps counting an approval or a request for changes after a push. The run comes back here when
   # there was one; `max_loops` reviews are enough for one run.
   - {id: take_back, type: github, operation: dismiss_reviews, all: true, max_loops: 3}
   # The commit and the base branch the review is about.
@@ -120,6 +122,7 @@ steps:
       # Nobody else reviews what changed while this run is at work.
       - {when: "ready['result']['head_sha'] != look['result']['head_sha']", next: take_back}
       - {when: "ready['result']['base_branch'] != look['result']['base_branch']", next: take_back}
+      - {when: "review['jobs']['review']['output']['verdict'] == 'fail'", next: request_changes}
       - {when: "not approved or review['jobs']['review']['output']['verdict'] != 'pass'", next: comment}
       - {when: "ready['result']['checks']['state'] in ['pending', 'unknown']", next: settle}
       - when: "ready['result']['mergeable'] and ready['result']['checks']['state'] in ['green', 'none']"
@@ -133,6 +136,15 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: "{review.jobs.review.output.summary}"
+    output_key: given
+    next: again
+  - id: request_changes
+    type: github
+    operation: submit_review
+    verdict: request_changes
+    expected_head_sha: "{look.result.head_sha}"
+    expected_base_branch: "{look.result.base_branch}"
+    text: "{review.jobs.review.output.feedback}"
     output_key: given
     next: again
   # Without findings there is no review: the step fails, and the run is repeated.

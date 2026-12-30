@@ -41,12 +41,12 @@ async fn what_the_reviewer_passed_is_approved_for_its_commit() {
 }
 
 #[tokio::test]
-async fn findings_become_a_comment() {
-    for answer in ["fail", "unclear"] {
+async fn findings_request_changes_and_a_review_without_a_verdict_does_not() {
+    for (answer, event) in [("fail", "REQUEST_CHANGES"), ("unclear", "COMMENT")] {
         let world = World::reviewing(green()).await;
         world.visit("review", move |_| verdict(answer, "a.rs:3 panics"));
         world.run().await;
-        assert_eq!(world.posted().await, [("COMMENT".into(), "abc123".into(), "a.rs:3 panics".into())]);
+        assert_eq!(world.posted().await, [(event.into(), "abc123".into(), "a.rs:3 panics".into())]);
     }
 }
 
