@@ -44,6 +44,24 @@ updates:
         applies-to: version-updates
         update-types: [minor, patch]
 
+  # The contract check against the web UI (package.json + package-lock.json).
+  # CI runs it in `rust-test`, so an update that breaks it is red.
+  - package-ecosystem: npm
+    directory: /crates/server/tests/bridge
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      bridge-contract-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
   # Base images of the backend and the example client.
   - package-ecosystem: docker
     directories:

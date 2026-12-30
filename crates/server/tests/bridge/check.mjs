@@ -14,11 +14,17 @@ function shape(value, at = "", into = {}) {
 
 const flat = (shapes) => Object.fromEntries(Object.entries(shapes).map(([path, types]) => [path, [...types].sort().join("|")]));
 
+/** The offending value, for a wrong type or a value that is not allowed. */
+const is = ({ keyword, data }) => {
+  if (keyword !== "type" && keyword !== "enum") return "";
+  return `, is ${data !== null && typeof data === "object" ? (Array.isArray(data) ? "array" : "object") : JSON.stringify(data)}`;
+};
+
 export async function check({ bridge, scenario, url, fakes }) {
   // The bridge reads it when it is loaded.
   process.env.NEXT_PUBLIC_BACKEND_URL = url;
   const api = await import(`${pathToFileURL(bridge.module)}?${encodeURIComponent(url)}`);
-  const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true });
+  const ajv = new Ajv({ allErrors: true, verbose: true, strict: false, allowUnionTypes: true });
   formats(ajv);
   const validators = {};
   const rows = [];
@@ -42,7 +48,7 @@ export async function check({ bridge, scenario, url, fakes }) {
     if (schema["x-void"]) return answer.status === 204 || answer.text === "" || typeof answer.body !== "string" ? [] : ["neither empty nor JSON"];
     const valid = validators[name] ??= ajv.compile(schema);
     if (valid(answer.body)) return [];
-    return [...new Set(valid.errors.map((e) => `${(e.instancePath || "/").replace(/\/\d+(?=\/|$)/g, "[]")} ${e.message}${e.params.allowedValues ? `: ${e.params.allowedValues.join(", ")}` : ""}`))];
+    return [...new Set(valid.errors.map((e) => `${(e.instancePath || "/").replace(/\/\d+(?=\/|$)/g, "[]")} ${e.message}${e.params.allowedValues ? `: ${e.params.allowedValues.join(", ")}` : ""}${is(e)}`))];
   };
 
   const call = async (name, args, { as = "", status } = {}) => {
