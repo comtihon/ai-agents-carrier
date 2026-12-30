@@ -192,6 +192,13 @@ impl RunStore for MemoryRunStore {
         Ok(found.into_iter().next())
     }
 
+    async fn find_latest_by_dedup_prefix(&self, workflow_id: &str, prefix: &str) -> Result<Option<RunSummary>> {
+        let found = self.select(|run| {
+            run.graph_id == workflow_id && run.pr_head_dedup_key.as_ref().is_some_and(|key| key.starts_with(prefix))
+        });
+        Ok(found.into_iter().next())
+    }
+
     async fn transition(&self, id: &str, from: &[RunStatus], to: RunStatus) -> Result<Option<Run>> {
         Ok(self.change(
             id,

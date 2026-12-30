@@ -4,18 +4,16 @@
 //! and GitHub reports that with no event. Part of `github.reconcile`, for rules
 //! with `restart_on_conflict`.
 
-use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use carrier_core::model::{Run, RunStatus};
-use carrier_core::ports::RunFilter;
 use carrier_core::{json, Result, Value};
 use chrono::{DateTime, Utc};
 
 use super::events::GitHubEvent;
 use super::policy::{GitHubPolicy, Rule};
-use super::reconcile::{start_again, RECENT_RUNS, REMEMBER};
-use super::router::{conflict_key, head_key, is_conflict_key, split_key, Router};
+use super::reconcile::{start_again, REMEMBER};
+use super::router::{conflict_key, head_key, is_conflict_key, Router};
 use super::stale::as_event_of;
 use super::sweep::{open_pulls, Pull};
 use super::NAMESPACE;
@@ -49,21 +47,12 @@ fn is_over(run: &Run, key: &str) -> bool {
     run.status == RunStatus::Completed || (run.status == RunStatus::Cancelled && is_conflict_key(key))
 }
 
-/// The latest run of each pull request (`{repo}:{pr}` in lower case) the rule's
-/// workflow recently worked on, if it is over.
-async fn finished(router: &Router, rule: &Rule, before: DateTime<Utc>) -> Result<HashMap<String, Run>> {
-    let workflow_ids = Some(vec![rule.workflow_id.clone()]);
-    let (runs, _) = router.runs.list(&RunFilter { workflow_ids, limit: RECENT_RUNS, ..RunFilter::default() }).await?;
-    let mut latest: HashMap<String, Run> = HashMap::new();
-    for run in runs {
-        let Some((pull, _)) = run.pr_head_dedup_key.as_deref().and_then(split_key) else { continue };
-        let pull = pull.to_lowercase();
-        if latest.get(&pull).is_none_or(|other| other.created_at < run.created_at) {
-            latest.insert(pull, run);
-        }
-    }
-    latest.retain(|_, run| run.updated_at <= before && is_over(run, run.pr_head_dedup_key.as_deref().unwrap_or("")));
-    Ok(latest)
+/// The latest run of the rule's workflow for a pull request, if it is over.
+async fn finished(router: &Router, rule: &Rule, pull: &Pull, before: DateTime<Utc>) -> Result<Option<Run>> {
+    let Some(number) = pull.event.pr_number else { return Ok(None) };
+    let prefix = head_key(pull.repo.as_str(), number, "");
+    let latest = router.runs.find_latest_by_dedup_prefix(&rule.workflow_id, &prefix).await?;
+    Ok(latest.filter(|run| run.updated_at <= before && is_over(run, run.pr_head_dedup_key.as_deref().unwrap_or(""))))
 }
 
 fn claim_key(rule: &Rule, head: &str, restart: u64) -> String {
@@ -138,26 +127,22 @@ pub(super) fn refreshed(trigger: &Value, event: &GitHubEvent) -> Value {
 /// One pass over the rules with `restart_on_conflict`.
 pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Limits, job: &str) -> Result<Counts> {
     let mut counts = Counts::default();
-    let mut work = Vec::new();
-    for rule in policy.rules.iter().filter(|rule| rule.enabled && rule.restart_on_conflict) {
-        work.push((rule, finished(router, rule, limits.before).await?));
-    }
-    let pulls_with_runs = work.iter().flat_map(|(_, runs)| runs.keys());
-    let repos: HashSet<String> = pulls_with_runs.filter_map(|pull| Some(pull.rsplit_once(':')?.0.to_owned())).collect();
-    if repos.is_empty() {
+    let rules: Vec<&Rule> = policy.rules.iter().filter(|rule| rule.enabled && rule.restart_on_conflict).collect();
+    if rules.is_empty() {
         return Ok(counts);
     }
-    // The list does not say what conflicts, but it spares asking about each
-    // pull request that was merged long ago.
-    let pulls = open_pulls(&router.github, job, Some(&repos)).await?;
+    // The list does not say what conflicts, but it leaves only pull requests
+    // that are open, however long ago their last run was.
+    let pulls = open_pulls(&router.github, job).await?;
     let mut candidates = Vec::new();
-    for (rule, runs) in &work {
+    for rule in rules {
         for pull in &pulls {
-            let name = head_key(pull.repo.as_str(), pull.event.pr_number.unwrap_or_default(), "").to_lowercase();
-            let Some(run) = runs.get(name.trim_end_matches(':')) else { continue };
             let supposed = GitHubEvent { pr_conflicts: true, ..as_event_of(rule, &pull.event) };
-            if policy.could_restart(rule, &supposed) {
-                candidates.push((*rule, run, pull));
+            if !policy.could_restart(rule, &supposed) {
+                continue;
+            }
+            if let Some(run) = finished(router, rule, pull, limits.before).await? {
+                candidates.push((rule, run, pull));
             }
         }
     }
@@ -172,7 +157,7 @@ pub(super) async fn restart(router: &Router, policy: &GitHubPolicy, limits: &Lim
     let budget = usize::try_from(limits.checks).unwrap_or(usize::MAX).min(total);
     for (rule, run, pull) in candidates.into_iter().take(budget) {
         counts.checked += 1;
-        match restart_one(router, policy, (rule, run, pull), limits.restarts).await {
+        match restart_one(router, policy, (rule, &run, pull), limits.restarts).await {
             Ok(started) => counts.started += u64::from(started),
             Err(error) => {
                 counts.errors += 1;
