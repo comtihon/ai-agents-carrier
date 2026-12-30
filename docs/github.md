@@ -1446,12 +1446,15 @@ as it is now:
   pull request. `true` only for one that a person opened from a branch of the repository,
   in a private repository or one listed in the policy's `research_in_public_repos`. What
   GitHub does not say counts as public.
-- `changes_code` is `false` only when every changed file is changed in place and is a lock
-  file, or a manifest, a `Dockerfile`, a runtime version file or YAML in which every changed
-  line is the line it replaces with only another version, digest or action ref. Everything
-  else is code: an added, deleted or renamed file, a new dependency, another image name,
-  script text, a number such as a timeout. So is what cannot be told, such as more than 300
-  files or a diff GitHub cut off. It looks at the files, not at who wrote them.
+- `changes_code` is `false` only when every changed file is changed in place, and every
+  changed line is the line it replaces with only a higher version, in a manifest, a
+  `Dockerfile`, a runtime version file or YAML. A lock file counts as no code only next to a
+  changed manifest, whoever opened the pull request. Everything else is code: an added,
+  deleted or renamed file, a new dependency, another image name, a lower version, four
+  numbers such as an address, a bare number that can be a port, another hash or digest
+  without a higher version next to it, a timeout, and any YAML or TOML file whose diff shows
+  a script. So is what cannot be told: no files, more than 300, a diff GitHub cut off.
+  Nobody compares a lock file or the hash of an action with the version it claims to be.
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base
