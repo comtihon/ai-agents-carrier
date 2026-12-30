@@ -1058,6 +1058,13 @@ merge_queue:
       base: staging          # default; never main or master
       required_checks: ["api-ci (acme-builds)"]
       required_app: google-cloud-build   # default; the App that reports them
+      without_approval: minor            # default; none | patch | minor
+      person_for:                        # default: the first three
+        - .github/scripts/*
+        - .github/workflows/dependabot-merge.yml
+        - .github/workflows/carrier-approved.yml
+        - cloudbuild-ci.yaml
+  approval_for: ["zitadel*", postgres]   # default: none
 ```
 
 The result of a run has one entry per repository. `step` is `merge`,
@@ -1073,6 +1080,20 @@ on it, it has none of the labels `needs_human`, `carrier-needs-human`,
 `carrier-fixing` and `carrier-waiting`, its own checks are green, and it is a
 patch or minor update with nothing but Dependabot's commit, or carrier approved
 this commit. On a red branch only carrier's own repair can move.
+
+Three settings decide what needs an approval or a person. An update they stop is in `others` with
+the name of the setting:
+
+- `without_approval`, per repository: the largest update that goes in on green
+  checks alone. A major one, a breaking 0.x one and a new language version always
+  need carrier's approval.
+- `approval_for`: dependencies (`*` and `?` allowed) whose updates always need the
+  approval, such as a server that migrates its database for good. A name matches
+  with or without what stands before its last `/`. One listed dependency is
+  enough for a whole group.
+- `person_for`, per repository: files that only a person merges a change of, also
+  when carrier approved it; `*` matches `/`, too. Name what defines the required
+  check. `[]` means no file; without the field the default holds.
 
 Saving the policy without `merge_queue`, as pages do that do not know it, keeps
 the stored one. A queue that this version of carrier cannot read counts as `off`;

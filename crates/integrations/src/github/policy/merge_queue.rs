@@ -4,6 +4,7 @@ use carrier_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{clean, is_protected, is_repository};
+use crate::github::update_type::UpdateType;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +13,34 @@ pub enum QueueMode {
     Off,
     /// Say what would be merged, and change nothing.
     DryRun,
+}
+
+/// The largest update that goes in on green checks alone. A major one, a
+/// breaking 0.x one and a new language version always need carrier's approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unapproved {
+    None,
+    Patch,
+    #[default]
+    Minor,
+}
+
+impl Unapproved {
+    pub(in crate::github) fn allows(self, size: UpdateType) -> bool {
+        match self {
+            Self::None => false,
+            Self::Patch => size == UpdateType::Patch,
+            Self::Minor => size != UpdateType::Major,
+        }
+    }
+}
+
+/// What decides about merging in a repository with its own merge script.
+pub(in crate::github) fn deciding_files() -> Vec<String> {
+    let files =
+        [".github/scripts/*", ".github/workflows/dependabot-merge.yml", ".github/workflows/carrier-approved.yml"];
+    files.map(str::to_owned).to_vec()
 }
 
 fn staging() -> String {
@@ -37,6 +66,12 @@ pub struct Queued {
     /// Slug of the App that reports them.
     #[serde(default = "cloud_build")]
     pub required_app: String,
+    #[serde(default)]
+    pub without_approval: Unapproved,
+    /// Files (globs) that only a person merges a change of. An empty list has
+    /// to be written down: no list means [`deciding_files`].
+    #[serde(default = "deciding_files")]
+    pub person_for: Vec<String>,
 }
 
 /// Unlike `auto_merge` it may name a repository's default branch.
@@ -47,6 +82,22 @@ pub struct MergeQueuePolicy {
     pub mode: QueueMode,
     #[serde(default)]
     pub repositories: Vec<Queued>,
+    /// Dependencies (globs) whose updates need carrier's approval whatever
+    /// their size, such as a server that migrates its database for good.
+    #[serde(default)]
+    pub approval_for: Vec<String>,
+}
+
+/// Such as `.github/x`, unlike `/x`, `./x` and `../x`.
+fn is_hidden(path: &str) -> bool {
+    path.strip_prefix('.').is_some_and(|rest| !rest.starts_with(['/', '.']))
+}
+
+/// Whether every pattern says something. One that is empty would look like a
+/// restriction and be none.
+fn trim(patterns: &mut [String]) -> bool {
+    patterns.iter_mut().for_each(|pattern| *pattern = pattern.trim().to_owned());
+    patterns.iter().all(|pattern| !pattern.is_empty())
 }
 
 impl MergeQueuePolicy {
@@ -56,12 +107,23 @@ impl MergeQueuePolicy {
 
     pub(super) fn normalize(&mut self) -> Result<()> {
         let invalid = |why: String| Err(Error::Invalid(format!("merge_queue: {why}")));
+        if !trim(&mut self.approval_for) {
+            return invalid("approval_for has an empty name".into());
+        }
         let mut seen = Vec::new();
         for queued in &mut self.repositories {
             for field in [&mut queued.repository, &mut queued.base, &mut queued.required_app] {
                 *field = field.trim().to_owned();
             }
+            let has_files = trim(&mut queued.person_for);
             let name = &queued.repository;
+            if !has_files {
+                return invalid(format!("person_for of '{name}' has an empty path"));
+            }
+            // It would match nothing and look like a protection.
+            if let Some(path) = queued.person_for.iter().find(|path| path.starts_with(['/', '.']) && !is_hidden(path)) {
+                return invalid(format!("person_for of '{name}': '{path}' has to begin at the top, as in 'docs/*'"));
+            }
             if !is_repository(name) {
                 return invalid(format!("'{name}' is not owner/name"));
             }

@@ -157,6 +157,9 @@ impl MergeQueueJob {
             required_checks: &required,
             required_app: &queued.required_app,
             own_slug: &own_slug,
+            without_approval: queued.without_approval,
+            approval_for: &policy.merge_queue.approval_for,
+            person_for: &queued.person_for,
         };
         let mut next = Next::nothing("no open update is ready");
         for Candidate { number, .. } in waiting {
