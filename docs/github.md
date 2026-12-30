@@ -202,7 +202,7 @@ The request replaces both lists.
 - **A refusal is an error of the step** that names the App and the limit. No other App takes
   over. Only an agent's merge without workflow files goes on with the agent's own token, as
   without `github_fallback_app`.
-- **`dismiss_reviews` is never stopped.** It only takes approvals back, and a limit added
+- **`dismiss_reviews` is never stopped.** It only takes reviews back, and a limit added
   later must not keep alive an approval that it forbids.
 - **An allowed workflow is that one**, not whichever has its id. After it was deleted and
   created again, take the id off the list, save, and add it again. Renaming a workflow
@@ -1209,13 +1209,16 @@ write `app: approvals` in every `submit_review` and `dismiss_reviews` step. Appr
 back for the checks are given as that App, too. If a branch rule requires an approval, this
 App's counts, so then nobody but carrier has to have looked at a change of carrier.
 
-**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and with
-`app` those of the main App and of that one.
-GitHub keeps counting them after a push unless the branch's rules dismiss stale
-approvals, and always after the base branch was changed. By default it takes back those for
-other commits than the head; with `expected_base_branch` all of them if the pull request
-has another base branch now; with `all: true` all of them, before a new review. Reviews of others are not touched. Carrier recognises its own by the name
-GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does not answer.
+**`operation: dismiss_reviews`** takes back the approvals and the requests for changes
+carrier's App gave earlier, and with `app` those of the main App and of that one. GitHub
+keeps counting an approval after a push unless the branch's rules dismiss stale approvals,
+and always after the base branch was changed. By default it takes back those for other
+commits than the head; with `expected_base_branch` all of them if the pull request has
+another base branch now; with `all: true` all of them, before a new review. A request for
+changes blocks the pull request until the same App approves it or it is taken back, so do
+that before every new review: one that ends in a comment does not replace it. Reviews of
+others are not touched. Carrier recognises its own by the name GitHub gives for the App;
+`GITHUB_APP_SLUG` is used only while GitHub does not answer.
 
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive
@@ -1428,10 +1431,10 @@ as it is now:
 {"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
  "internal_sources": false,
  "changed_files": 3,
+ "changes_code": true,
  "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
- "changes_code": true,
 ```
 
 - `mergeable` is about conflicts and the head, not about checks. It is `false`
@@ -1443,15 +1446,15 @@ as it is now:
   pull request. `true` only for one that a person opened from a branch of the repository,
   in a private repository or one listed in the policy's `research_in_public_repos`. What
   GitHub does not say counts as public.
-- `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
-  `unknown` (too many to read). Carrier's own checks are left out.
-- `fails_on_base` says whether the same check fails on the head of the base
 - `changes_code` is `false` only when every changed file is changed in place and is a lock
   file, or a manifest, a `Dockerfile`, a runtime version file or YAML in which every changed
   line is the line it replaces with only another version, digest or action ref. Everything
   else is code: an added, deleted or renamed file, a new dependency, another image name,
   script text, a number such as a timeout. So is what cannot be told, such as more than 300
   files or a diff GitHub cut off. It looks at the files, not at who wrote them.
+- `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
+  `unknown` (too many to read). Carrier's own checks are left out.
+- `fails_on_base` says whether the same check fails on the head of the base
   branch, too; `null` when it did not run or finish there. With
   `only_base_failures` the repository is broken, not the pull request.
 - `workflows_outdated` is `true` when the pull request and, since its branch

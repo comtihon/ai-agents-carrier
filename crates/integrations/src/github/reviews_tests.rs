@@ -54,7 +54,12 @@ async fn a_review_names_the_commit_it_is_about() {
     let commented =
         result(&hub, with(approval(), json!({"id": "other", "output_key": "step", "verdict": "comment"}))).await;
     assert_eq!(commented["approved"], false);
+    let refused =
+        result(&hub, with(approval(), json!({"id": "third", "output_key": "step", "verdict": "request_changes"})))
+            .await;
+    assert_eq!((&refused["status"], &refused["approved"]), (&json!("posted"), &json!(false)));
     let posted = hub.api.bodies(&format!("POST {REPO}/pulls/7/reviews")).await;
+    assert_eq!(posted[2]["event"], "REQUEST_CHANGES");
     assert_eq!(posted[0], json!({"commit_id": "abc123", "event": "APPROVE", "body": "Fine."}));
     assert_eq!(posted[1]["event"], "COMMENT");
 }
@@ -198,6 +203,22 @@ async fn only_carriers_outdated_approvals_are_taken_back() {
         assert_eq!(outcome["dismissed"], dismissed, "{step}");
     }
     assert_eq!(hub.writes().await.len(), 6);
+}
+
+/// Else it would block the pull request for as long as no review ends with an
+/// approval.
+#[tokio::test]
+async fn a_request_for_changes_is_taken_back_like_an_approval() {
+    let hub = hub().await;
+    let review = |id: u64, login: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": "CHANGES_REQUESTED", "commit_id": commit});
+    let own = "carrier-test[bot]";
+    let listed = json!([review(5, own, "old"), review(6, own, "abc123"), review(8, "ada", "old")]);
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, listed);
+    hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/6/dismissals"), 200, json!({}));
+    for (all, dismissed) in [(false, json!([5])), (true, json!([5, 6]))] {
+        let outcome = result(&hub, json!({"operation": "dismiss_reviews", "all": all})).await;
+        assert_eq!(outcome["dismissed"], dismissed);
+    }
 }
 
 /// `GITHUB_APP_SLUG` is optional, and a typing error in it must not make

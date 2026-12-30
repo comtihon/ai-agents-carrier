@@ -3,7 +3,8 @@
 //!
 //! GitHub keeps counting an approval after a push unless the repository
 //! dismisses stale ones, and always when the pull request gets another base
-//! branch, so carrier takes back its own.
+//! branch, so carrier takes back its own. A request for changes blocks for as
+//! long, so that is taken back, too.
 
 use carrier_core::{json, Error, Result, Value};
 use carrier_steps::{EffectKey, Effects};
@@ -161,7 +162,7 @@ pub(super) async fn submit(
     })))
 }
 
-/// Which approvals no longer say anything.
+/// Which reviews no longer say anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Void<'a> {
     /// A new review decides.
@@ -171,13 +172,15 @@ pub(super) enum Void<'a> {
     Outdated(Option<&'a str>),
 }
 
-/// Take back approvals of `slugs`, carrier's Apps.
+/// Take back approvals and requests for changes of `slugs`, carrier's Apps. A
+/// request would else block the pull request until the same App approves it, also
+/// when the next review ends with only a comment.
 pub(super) async fn dismiss(pull: &Pull<'_>, slugs: &[String], void: Void<'_>) -> Result<Value> {
     let Ok(At { head, base }) = pull.now().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
     let (all, why) = match void {
         Void::All => (true, "carrier is reviewing it again."),
-        Void::Outdated(Some(reviewed)) if reviewed != base => (true, "The base branch changed after this approval."),
-        Void::Outdated(_) => (false, "New commits were pushed after this approval."),
+        Void::Outdated(Some(reviewed)) if reviewed != base => (true, "The base branch changed after this review."),
+        Void::Outdated(_) => (false, "New commits were pushed after this review."),
     };
     let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut dismissed = Vec::new();
@@ -186,7 +189,8 @@ pub(super) async fn dismiss(pull: &Pull<'_>, slugs: &[String], void: Void<'_>) -
         let listed = pull.client.get(&path, "listing the reviews").await?;
         for review in items(&listed) {
             let login = text(&review["user"]["login"]);
-            let ours = review["state"] == "APPROVED" && own.iter().any(|own| login.eq_ignore_ascii_case(own));
+            let counts = review["state"] == "APPROVED" || review["state"] == "CHANGES_REQUESTED";
+            let ours = counts && own.iter().any(|own| login.eq_ignore_ascii_case(own));
             let id = review["id"].as_u64().filter(|_| ours && (all || text(&review["commit_id"]) != head));
             if let Some(id) = id {
                 pull.dismiss(id, why).await?;
