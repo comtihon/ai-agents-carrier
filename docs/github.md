@@ -1431,6 +1431,7 @@ as it is now:
  "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
+ "changes_code": true,
 ```
 
 - `mergeable` is about conflicts and the head, not about checks. It is `false`
@@ -1445,6 +1446,12 @@ as it is now:
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base
+- `changes_code` is `false` only when every changed file is changed in place and is a lock
+  file, or a manifest, a `Dockerfile`, a runtime version file or YAML in which every changed
+  line is the line it replaces with only another version, digest or action ref. Everything
+  else is code: an added, deleted or renamed file, a new dependency, another image name,
+  script text, a number such as a timeout. So is what cannot be told, such as more than 300
+  files or a diff GitHub cut off. It looks at the files, not at who wrote them.
   branch, too; `null` when it did not run or finish there. With
   `only_base_failures` the repository is broken, not the pull request.
 - `workflows_outdated` is `true` when the pull request and, since its branch

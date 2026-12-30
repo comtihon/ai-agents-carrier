@@ -323,6 +323,11 @@ impl Update {
     }
 }
 
+/// Whether a file of this name is written by a resolver.
+pub(super) fn is_lock_file(name: &str) -> bool {
+    lock::merger(name).is_some()
+}
+
 /// Whether the pull request and its base branch both changed workflow files.
 /// The `GITHUB_TOKEN` of a workflow is refused such a merge until the branch
 /// is up to date. `None` when GitHub does not list all files.

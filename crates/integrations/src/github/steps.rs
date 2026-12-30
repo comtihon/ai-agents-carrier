@@ -473,15 +473,18 @@ impl GitHubNode {
             own_slug: config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default(),
         };
         let so_far = match readiness::look(client, repo, waiting.number, &question).await {
-            Ok(readiness::Look::Done(answer)) => return Ok(Done::Result(answer.complete(client, repo).await)),
+            Ok(readiness::Look::Done(answer)) => {
+                return Ok(Done::Result(answer.complete(client, repo, waiting.number).await))
+            }
             Ok(readiness::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(readiness::Look::Wait(answer)) => Ok(answer),
             Err(error) if error.error.is_transient() => Err(error.error),
             Err(error) => return Err(error.into()),
         };
+        let number = waiting.number;
         match waiting.later(every) {
             Some(later) => Ok(later),
-            None => Ok(Done::Result(so_far?.complete(client, repo).await)),
+            None => Ok(Done::Result(so_far?.complete(client, repo, number).await)),
         }
     }
 
