@@ -568,8 +568,8 @@ fails or is cancelled, it is repeated as in the table above.
 | `max_conflict_restarts` | `2` | Per head commit, however often the base branch moves. |
 | `max_conflict_checks` | `20` | Pull requests read per pass; the next pass goes on with the others. |
 
-Each pass also lists the open pull requests of the repositories the latest 100
-runs of the workflow were about.
+Each pass also lists the open pull requests of all connected repositories. How
+long ago the last run was does not matter.
 
 **The workflow has to remove its old approval before it works.** Otherwise the
 label stands on commits nobody validated, and adding it again causes no `labeled`

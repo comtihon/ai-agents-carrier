@@ -237,6 +237,13 @@ impl RunStore for MongoRunStore {
         Ok(self.summaries(filter).await?.into_iter().next())
     }
 
+    async fn find_latest_by_dedup_prefix(&self, workflow_id: &str, prefix: &str) -> Result<Option<RunSummary>> {
+        let filter = doc! {"graph_id": workflow_id, "pr_head_dedup_key": starts_with(prefix)};
+        let newest = doc! {"created_at": -1, "_id": -1};
+        let found = self.runs.find_one(filter).projection(light()).sort(newest).await;
+        found.map_err(fault("runs"))?.map(read).transpose()
+    }
+
     async fn transition(&self, id: &str, from: &[RunStatus], to: RunStatus) -> Result<Option<Run>> {
         let filter = doc! {"_id": id, "status": {"$in": names(from.iter().copied())?}};
         let status = encode(&to, Unrepresentable::Reject)?;
