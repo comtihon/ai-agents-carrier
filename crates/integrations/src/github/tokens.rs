@@ -9,9 +9,10 @@ use carrier_net::gcp::GcpClient;
 use carrier_net::jws::{self, RsaSigner};
 use carrier_net::TokenCache;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use tokio::time::Instant;
 
-use super::api::{Rest, REFRESH_BEFORE};
+use super::api::{Repo, Rest, REFRESH_BEFORE};
 use crate::shared::http::{ApiError, ApiResult};
 use crate::shared::json::text;
 
@@ -86,6 +87,11 @@ pub(super) const WORKFLOWS: &str = "workflows";
 /// The permission for GitHub Actions. Who may write there starts deployments and
 /// deletes logs.
 pub(super) const ACTIONS: &str = "actions";
+
+/// Starts the refusal that names the repositories a token cannot be had for.
+pub(crate) const NO_ACCESS: &str = "the GitHub App has no access to";
+/// Enough for the list of a step, without a burst of calls for a long one.
+const CHECKED_AT_ONCE: usize = 8;
 
 /// What an installation token is for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -265,7 +271,21 @@ impl AppTokens {
         };
         let body = Value::Object(body);
         let answer = self.rest.call(reqwest::Method::POST, &path, &jwt, "minting a token", Some(&body)).await;
-        let answer = answer.map_err(failed)?;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                // GitHub refuses all for one it does not know, without a name.
+                let missing = if error.is(422) { self.out_of_reach(key, &jwt).await } else { Vec::new() };
+                if missing.is_empty() {
+                    return Err(failed(error));
+                }
+                return Err(Error::Forbidden(format!(
+                    "{NO_ACCESS} {}: add it to the App's installation, or correct the name or remove it here if it \
+                     was renamed or deleted",
+                    missing.join(", ")
+                )));
+            }
+        };
         let token = text(&answer["token"]);
         if token.is_empty() {
             return Err(Error::Upstream("installation token request failed: no token in the answer".into()));
@@ -275,6 +295,23 @@ impl AppTokens {
         tracing::info!(installation = key.installation, "GitHub App: minted an installation token");
         let lifetime = lifetime.unwrap_or(Duration::from_secs(3600));
         Ok(Minted { token, lifetime, permissions: permissions_in(&answer).unwrap_or_default() })
+    }
+
+    /// The repositories of `scope` that its installation does not cover, as far
+    /// as GitHub says.
+    async fn out_of_reach(&self, scope: &Scope, jwt: &str) -> Vec<String> {
+        let check = |repo: Repo| async move {
+            let path = format!("/repos/{}/installation", repo.as_str());
+            let missing = match self.rest.call(reqwest::Method::GET, &path, jwt, "looking for a repository", None).await
+            {
+                Ok(view) => view["id"].as_u64().is_some_and(|id| id != scope.installation),
+                // It moved, so its name is another one now.
+                Err(error) => error.is(404) || error.is(301),
+            };
+            missing.then(|| repo.as_str().to_owned())
+        };
+        let checks: Vec<_> = scope.repositories.iter().filter_map(|name| Repo::parse(name).ok()).map(check).collect();
+        futures::stream::iter(checks).buffered(CHECKED_AT_ONCE).filter_map(std::future::ready).collect().await
     }
 
     /// Forget a token GitHub refused.

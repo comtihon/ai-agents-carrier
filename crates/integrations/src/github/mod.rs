@@ -65,6 +65,7 @@ pub use steps::{GitHubStep, GitHubTrigger};
 pub use sweep::WaitChecksJob;
 pub(crate) use sync::{AgentAccess, Called, MergePlan, Plan, ResolveTool, UploadTool};
 pub use tokens::Permissions;
+pub(crate) use tokens::NO_ACCESS;
 
 /// Key-value namespace of deliveries, rule claims, install states and cursors.
 const NAMESPACE: &str = "github_claims";
