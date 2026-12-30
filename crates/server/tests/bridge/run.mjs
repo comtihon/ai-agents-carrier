@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { check, compare } from "./check.mjs";
 import { startFakes } from "./fakes.mjs";
+import { KNOWN, knownFor } from "./known.mjs";
 import { scenario } from "./scenario.mjs";
 import { readBridge } from "./schemas.mjs";
 import { startCarrier } from "./server.mjs";
@@ -32,19 +33,32 @@ for (const target of targets) {
 }
 
 const { rust, python } = reports;
-const known = new Set(python?.rows.flatMap((row) => row.problems.map((p) => `${row.name} ${row.as} ${p}`)));
+const inPython = new Set(python?.rows.flatMap((row) => row.problems.map((p) => `${row.name} ${row.as} ${p}`)));
+const seen = new Map(KNOWN.map((entry) => [entry, 0]));
 let bad = 0;
 for (const row of rust.rows) {
-  const problems = row.problems.map((p) => (known.has(`${row.name} ${row.as} ${p}`) ? `${p} [in Python too]` : p));
-  bad += problems.filter((p) => !p.endsWith("[in Python too]")).length;
-  console.log(`${problems.length ? "BAD" : "ok "} ${row.status} ${row.name}${row.as && ` (${row.as})`}: ${row.method} ${row.path}`);
+  let fresh = 0;
+  const problems = row.problems.map((p) => {
+    const entry = knownFor(row.name, p);
+    if (entry) {
+      seen.set(entry, seen.get(entry) + 1);
+      return `${p} [known]`;
+    }
+    if (inPython.has(`${row.name} ${row.as} ${p}`)) return `${p} [in Python too]`;
+    fresh += 1;
+    return p;
+  });
+  bad += fresh;
+  console.log(`${fresh ? "BAD" : "ok "} ${row.status} ${row.name}${row.as && ` (${row.as})`}: ${row.method} ${row.path}`);
   for (const problem of problems) console.log(`      ${problem}`);
 }
+console.log("\nKnown disagreements (known.mjs):");
+for (const [{ why, problem }, times] of seen) console.log(times ? `${String(times).padStart(4)} times: ${why}` : `not seen, remove it: ${problem}`);
 console.log(`\nnot called: ${rust.uncalled.join(", ")}`);
 for (const [name, report] of Object.entries(reports)) if (report.broke) console.log(`${name}: the scenario ended early: ${report.broke.stack}`);
 if (python) {
   console.log("\nDifferences from Python:");
   for (const { call, what } of compare(rust, python)) console.log(`${call}\n${what.map((w) => `      ${w}`).join("\n")}`);
 }
-console.log(`\n${rust.rows.length} calls, ${bad} problems`);
+console.log(`\n${rust.rows.length} calls, ${bad} new problems, ${[...seen.values()].reduce((sum, times) => sum + times, 0)} known`);
 process.exitCode = bad || rust.broke ? 1 : 0;
