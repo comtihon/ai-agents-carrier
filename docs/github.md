@@ -1067,14 +1067,16 @@ The result of a run has one entry per repository. `step` is `merge`,
 kept; the log has a line `github.merge_queue: dry run` with the step of every
 repository and pass.
 
-An update can move when the checks of the branch are done and green, no run works
+An update can move when the checks of the branch are done and green (a commit
+younger than ten minutes without any is still waited for), no run works
 on it, it has none of the labels `needs_human`, `carrier-needs-human`,
 `carrier-fixing` and `carrier-waiting`, its own checks are green, and it is a
 patch or minor update with nothing but Dependabot's commit, or carrier approved
 this commit. On a red branch only carrier's own repair can move.
 
 Saving the policy without `merge_queue`, as pages do that do not know it, keeps
-the stored one.
+the stored one. A queue that this version of carrier cannot read counts as `off`;
+the rest of the policy still applies.
 
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported

@@ -362,7 +362,17 @@ impl GitHub {
 
 fn in_effect(doc: Option<&IntegrationDoc>) -> GitHubPolicy {
     let Some(doc) = doc else { return GitHubPolicy::default() };
-    GitHubPolicy::parse(doc.fields.clone().into()).unwrap_or_else(|error| {
+    let parsed = GitHubPolicy::parse(doc.fields.clone().into()).or_else(|error| {
+        // A newer carrier may know more modes. This one leaves the queue alone; the rules still hold.
+        let mut others = doc.fields.clone();
+        if others.remove("merge_queue").is_none() {
+            return Err(error);
+        }
+        let policy = GitHubPolicy::parse(others.into())?;
+        tracing::warn!(%error, "the stored merge queue is invalid and off; the rest of the GitHub policy applies");
+        Ok(policy)
+    });
+    parsed.unwrap_or_else(|error: Error| {
         tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
         GitHubPolicy::default()
     })

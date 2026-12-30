@@ -3,6 +3,7 @@ use carrier_core::model::{Run, RunStatus};
 use super::super::tests::{ci, update, World, BOT, CI, MAJOR, MINOR};
 use super::*;
 use crate::github::fixture::{check, pull, running, with, REPO};
+use crate::shared::settings::IntegrationDoc;
 
 fn policy(mode: &str) -> Value {
     let rule = json!({"name": "fix", "events": ["check_run"], "action": "workflow", "workflow_id": "fix"});
@@ -74,6 +75,32 @@ async fn a_branch_that_is_not_settled_comes_first() {
     list(&world, &[json!({"user": {"login": BOT}, "head": {"ref": format!("{}x", base::BRANCH), "sha": "abc1"}})]);
     let (_, report) = step(&world).await;
     assert_eq!(report["number"], 7, "{report}");
+}
+
+#[tokio::test]
+async fn a_new_commit_of_the_branch_waits_for_its_build() {
+    let world = queued(World::new(&[update(MINOR)]).await).await;
+    world.0.checks("tip", json!([check("Dependabot", "success")]));
+    let minutes_ago = |minutes| json!({"date": (Utc::now() - TimeDelta::minutes(minutes)).to_rfc3339()});
+    for (committer, expected) in [(minutes_ago(1), "wait"), (json!({}), "wait"), (minutes_ago(11), "merge")] {
+        let commit = json!({"commit": {"message": "Merge", "committer": committer}});
+        world.0.api.on(&format!("GET {REPO}/commits/tip"), 200, commit);
+        let (found, report) = step(&world).await;
+        assert_eq!(found, expected, "{committer}: {report}");
+    }
+}
+
+#[tokio::test]
+async fn a_queue_of_a_newer_carrier_is_off_and_the_rules_stay() {
+    let world = queued(World::new(&[update(MINOR)]).await).await;
+    let hub = &world.0;
+    let is_policy = |doc: &&mut IntegrationDoc| doc.fields.contains_key("merge_queue");
+    let mut stored = hub.settings.0.lock().unwrap();
+    stored.values_mut().find(is_policy).unwrap().fields["merge_queue"]["mode"] = json!("on");
+    drop(stored);
+    let policy = hub.github.policy().await.unwrap();
+    assert_eq!((policy.rules.len(), policy.merge_queue.mode), (1, QueueMode::Off));
+    assert_eq!(pass(&world).await, json!({"mode": "off"}));
 }
 
 #[tokio::test]

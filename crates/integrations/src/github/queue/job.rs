@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_core::ports::MaintenanceJob;
 use carrier_core::{json, Object, Result, Value};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::{stream, FutureExt, StreamExt};
 
 use super::{look, Decision, Rules, DEPENDABOT, HELD};
@@ -20,6 +21,8 @@ use crate::shared::json::text;
 
 /// Repositories looked at side by side.
 const PARALLEL: usize = 4;
+/// How long a build may take to show up at a new commit of the branch.
+const APPEARS: TimeDelta = TimeDelta::minutes(10);
 
 /// Looks at the open updates of every repository in the policy's `merge_queue`
 /// and reports the next step of each. It has no way to take that step: `dry_run`
@@ -96,6 +99,13 @@ async fn branch(client: &Installation, repo: &Repo, tip: &str, app: &str, own_sl
     };
     let counts = |check: &&Check| check.app == app && !(app == "github-actions" && check.name == "Dependabot");
     let of = |verdict| found.iter().filter(counts).find(|check| check.verdict == verdict);
+    if !found.iter().any(|check| counts(&check)) {
+        // Not every repository builds the branch, or not after every change.
+        let commit = client.commit(repo, tip).await?;
+        let made = text(&commit["commit"]["committer"]["date"]).parse::<DateTime<Utc>>();
+        let is_old = made.is_ok_and(|made| Utc::now() - made >= APPEARS);
+        return Ok(if is_old { Branch::Settled } else { Branch::Running("the branch has no build yet".into()) });
+    }
     Ok(match (of(Verdict::Red), of(Verdict::Pending)) {
         (Some(check), _) => Branch::Red(format!("check '{}' of the branch is red", check.name)),
         (None, Some(check)) => Branch::Running(format!("check '{}' of the branch is still running", check.name)),
