@@ -1063,7 +1063,9 @@ merge_queue:
 The result of a run has one entry per repository. `step` is `merge`,
 `update_branch` (it is ready, but lacks the newest commit of the branch), `wait`
 (the branch or the next update is still being checked), `nothing` or `error`;
-`others` lists what was looked at before and why it cannot move.
+`others` lists what was looked at before and why it cannot move. Ten runs are
+kept; the log has a line `github.merge_queue: dry run` with the step of every
+repository and pass.
 
 An update can move when the checks of the branch are done and green, no run works
 on it, it has none of the labels `needs_human`, `carrier-needs-human`,
