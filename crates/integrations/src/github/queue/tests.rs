@@ -3,14 +3,16 @@ use carrier_core::json;
 use super::*;
 use crate::github::fixture::{check, pull, running, with, Hub, REPO};
 
-const CI: &str = "api-ci";
-const BOT: &str = "carrier-test[bot]";
+pub(super) const CI: &str = "api-ci";
+pub(super) const BOT: &str = "carrier-test[bot]";
 const RULES: Rules<'static> =
-    Rules { base: "staging", required_check: CI, required_app: "google-cloud-build", own_slug: "carrier-test" };
-const MINOR: &str = "Bumps x from 1.0.0 to 1.1.0.\n- dependency-name: x\n  update-type: version-update:semver-minor";
-const MAJOR: &str = "Bumps x from 1.0.0 to 2.0.0.\n- dependency-name: x\n  update-type: version-update:semver-major";
+    Rules { base: "staging", required_checks: &[CI], required_app: "google-cloud-build", own_slug: "carrier-test" };
+pub(super) const MINOR: &str =
+    "Bumps x from 1.0.0 to 1.1.0.\n- dependency-name: x\n  update-type: version-update:semver-minor";
+pub(super) const MAJOR: &str =
+    "Bumps x from 1.0.0 to 2.0.0.\n- dependency-name: x\n  update-type: version-update:semver-major";
 
-fn ci(conclusion: &str) -> Value {
+pub(super) fn ci(conclusion: &str) -> Value {
     with(check(CI, conclusion), json!({"app": {"slug": "google-cloud-build"}}))
 }
 
@@ -21,7 +23,7 @@ fn commit(sha: &str, login: &str, parents: &[&str], message: &str) -> Value {
             "committer": {"date": "2026-12-29T10:00:00Z"}}})
 }
 
-fn update(message: &str) -> Value {
+pub(super) fn update(message: &str) -> Value {
     commit("abc1", DEPENDABOT, &["0"], message)
 }
 
@@ -40,7 +42,7 @@ fn file(line: &str) -> Value {
     json!({"filename": "uv.lock", "status": "modified", "sha": "blob", "patch": patch})
 }
 
-fn labelled(by: &str) -> Value {
+pub(super) fn labelled(by: &str) -> Value {
     json!({"event": "labeled", "label": {"name": "carrier-approved"}, "actor": {"login": by}})
 }
 
@@ -50,10 +52,10 @@ fn record(head: &str) -> Value {
 }
 
 /// Pull request 7 with these commits, green, up to date and without a label.
-struct World(Hub);
+pub(super) struct World(pub Hub);
 
 impl World {
-    async fn new(commits: &[Value]) -> Self {
+    pub async fn new(commits: &[Value]) -> Self {
         let world = Self(Hub::start().await);
         let head = text(&commits.last().unwrap()["sha"]);
         world.0.api.on(&format!("GET {REPO}/pulls/7/commits"), 200, json!(commits));
@@ -69,7 +71,7 @@ impl World {
     }
 
     /// An update that carrier has to approve, and approved at `head`.
-    async fn approved(commits: &[Value], head: &str) -> Self {
+    pub async fn approved(commits: &[Value], head: &str) -> Self {
         let world = Self::new(commits).await;
         world.change(json!({"labels": [{"name": "carrier-approved"}]})).await;
         world.0.api.on(&format!("GET {REPO}/issues/7/events"), 200, json!([labelled(BOT)]));
@@ -83,7 +85,7 @@ impl World {
         self.0.api.on(&format!("GET {REPO}/pulls/7"), 200, pr);
     }
 
-    async fn change(&self, changes: Value) {
+    pub async fn change(&self, changes: Value) {
         let client = self.client().await;
         let pr = client.pull(&Repo::parse("acme/api").unwrap(), 7).await.unwrap();
         self.0.api.on(&format!("GET {REPO}/pulls/7"), 200, with(pr, changes));

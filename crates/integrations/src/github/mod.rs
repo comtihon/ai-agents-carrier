@@ -58,6 +58,7 @@ pub use config::ExtraApp;
 pub use installations::{GitHubInstallation, InstallationView};
 pub use limits::{AppLimit, AppLimits};
 pub use pull_guard::closed_pull_request;
+pub use queue::MergeQueueJob;
 pub use reconcile::ReconcileJob;
 pub use router::{Accepted, Outcome, Router, RouterConfig};
 pub use settings::{GitHub, GitHubDeployment, GitHubDeps, GitHubSettingsRequest};

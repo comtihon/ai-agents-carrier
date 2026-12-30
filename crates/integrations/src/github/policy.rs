@@ -7,6 +7,7 @@
 //! to the next matching rule (see [`super::gate`]).
 
 mod auto_merge;
+mod merge_queue;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,7 @@ use crate::shared::json::string_list;
 
 pub(super) use auto_merge::is_protected;
 pub use auto_merge::{AutoMergePolicy, Checks, MergeMethod};
+pub use merge_queue::{MergeQueuePolicy, QueueMode, Queued};
 
 fn clean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     Value::deserialize(deserializer).map(|value| string_list(&value))
@@ -299,6 +301,8 @@ pub struct GitHubPolicy {
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub auto_merge: AutoMergePolicy,
+    #[serde(default, skip_serializing_if = "MergeQueuePolicy::is_unset")]
+    pub merge_queue: MergeQueuePolicy,
     /// Dependabot group name → the largest update type the group allows.
     #[serde(default)]
     pub dependabot_groups: BTreeMap<String, UpdateType>,
@@ -320,6 +324,7 @@ impl GitHubPolicy {
             serde_json::from_value(value).map_err(|e| Error::Invalid(format!("invalid GitHub policy: {e}")))?;
         policy.rules.iter_mut().try_for_each(Rule::normalize)?;
         policy.auto_merge.validate()?;
+        policy.merge_queue.normalize()?;
         policy.check_yielding()?;
         let allowed = std::mem::take(&mut policy.research_in_public_repos);
         policy.research_in_public_repos =

@@ -10,6 +10,7 @@
 //! part, is a no.
 
 mod commits;
+mod job;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,8 @@ use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 use commits::{made_by, own_commits, same_change};
 
+pub use job::MergeQueueJob;
+
 const DEPENDABOT: &str = "dependabot[bot]";
 /// Somebody else has the pull request: a person or a running workflow.
 const HELD: [&str; 4] = ["needs_human", "carrier-needs-human", "carrier-fixing", "carrier-waiting"];
@@ -49,9 +52,9 @@ static DECIDES: LazyLock<Option<Regex>> =
 pub struct Rules<'a> {
     /// The branch they go into; never `main` or `master`.
     pub base: &'a str,
-    /// Name of the check that must have succeeded, and not been skipped.
-    pub required_check: &'a str,
-    /// Slug of the App that reports it, such as `google-cloud-build`.
+    /// Names of the checks that must have succeeded, and not been skipped.
+    pub required_checks: &'a [&'a str],
+    /// Slug of the App that reports them, such as `google-cloud-build`.
     pub required_app: &'a str,
     /// Slug of carrier's App.
     pub own_slug: &'a str,
@@ -203,15 +206,20 @@ enum Checks {
 }
 
 fn judge(all: &[Check], rules: &Rules<'_>) -> Checks {
-    let required = rules.required_check;
-    if !all.iter().any(|check| check.name == required && check.app == rules.required_app) {
-        return Checks::Running(format!("check '{required}' has not reported yet"));
+    let required = rules.required_checks;
+    if required.is_empty() {
+        return Checks::Running("no check is required".into());
+    }
+    let has_reported = |name: &&&str| all.iter().any(|check| check.name == **name && check.app == rules.required_app);
+    if let Some(name) = required.iter().find(|name| !has_reported(name)) {
+        return Checks::Running(format!("check '{name}' has not reported yet"));
     }
     if let Some(check) = all.iter().find(|check| check.verdict == Verdict::Pending) {
         return Checks::Running(format!("check '{}' is still running", check.name));
     }
     let is_red = |check: &&Check| {
-        check.verdict == Verdict::Red || (check.name == required && check.conclusion != events::SUCCESS)
+        check.verdict == Verdict::Red
+            || (required.contains(&check.name.as_str()) && check.conclusion != events::SUCCESS)
     };
     match all.iter().find(is_red) {
         Some(check) => Checks::Red(format!("check '{}' is red ({})", check.name, check.conclusion)),
