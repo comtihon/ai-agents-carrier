@@ -4,7 +4,7 @@ use carrier_core::{json, Object, Value};
 
 use super::Dag;
 use crate::config::JobCategory;
-use crate::record::{AttemptReason, Job, JobAttempt};
+use crate::record::{AttemptReason, Job, JobAttempt, JobStatus};
 use crate::text::bounded;
 
 /// Fields an agent is asked to return.
@@ -105,6 +105,14 @@ impl Dag<'_> {
             .iter()
             .filter_map(|id| self.record.job(id))
             .filter_map(|dep| {
+                if dep.optional && dep.status == JobStatus::Skipped {
+                    // What it said about earlier work would be out of date.
+                    let result = json!({
+                        "agent": dep.agent_id, "category": dep.category, "title": dep.title, "output": null,
+                        "missing": "This job failed and gave no result. Do your work without it and say so.",
+                    });
+                    return Some((dep.id.clone(), result));
+                }
                 let output = bounded(json!(dep.output()?), 12_000);
                 let result = json!({
                     "agent": dep.agent_id, "category": dep.category, "title": dep.title, "output": output,

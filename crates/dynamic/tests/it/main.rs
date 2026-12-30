@@ -3,6 +3,7 @@
 
 mod agents;
 mod budget;
+mod chain;
 mod database;
 mod people;
 mod planning;
