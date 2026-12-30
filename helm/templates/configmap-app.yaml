@@ -7,9 +7,19 @@ data:
 {{- range $key, $val := .Values.config }}
   {{ $key }}: {{ $val | quote }}
 {{- end }}
-{{- with (.Values.sandbox).namespace }}
+{{- with default (.Values.sandbox).namespace (.Values.agents).namespace }}
 {{- if not (hasKey $.Values.config "AGENT_NAMESPACE") }}
   AGENT_NAMESPACE: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- with (.Values.sandbox).namespace }}
+{{- if not (hasKey $.Values.config "SCRIPT_SANDBOX_NAMESPACE") }}
+  SCRIPT_SANDBOX_NAMESPACE: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- if (.Values.agents).namespace }}
+{{- if not (hasKey $.Values.config "AGENT_SERVICE_ACCOUNT") }}
+  AGENT_SERVICE_ACCOUNT: carrier-agent
 {{- end }}
 {{- end }}
 {{- if (.Values.agentIdentity).enabled }}

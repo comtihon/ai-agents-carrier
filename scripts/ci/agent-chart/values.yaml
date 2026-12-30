@@ -1,3 +1,4 @@
 image: python:3.12-slim
 # Set by carrier: AGENT_PORT, BACKEND_CALLBACK_URL, RUN_ID and the agent's own.
 env: {}
+serviceAccount: {name: ""}

@@ -32,8 +32,8 @@ serviceAccount:
   #   iam.gke.io/gcp-service-account: my-gsa@my-project.iam.gserviceaccount.com
   annotations: {}
 
-# Dedicated namespace for the pods the backend creates (k8s script sandbox and
-# the k8s agent runtime). Empty = the release namespace with the old broad
+# Dedicated namespace for the script pods the backend creates (k8s script
+# sandbox). Agents get their own, see `agents` below. Empty = the release namespace with the old broad
 # agent-manager Role (secrets, deployments, jobs, ...).
 #
 # Set (prod: carrier-sandbox), templates/sandbox.yaml creates the namespace and
@@ -48,12 +48,48 @@ serviceAccount:
 #   - a ResourceQuota allows zero Secrets, so there is nothing to mount
 #   - a NetworkPolicy denies ingress and blocks egress to private ranges and
 #     the metadata server (public HTTPS stays open for workspace signed URLs)
-# The k8s agent runtime (helm-installed agents with LLM keys) does NOT work in
-# such a namespace: it needs Secrets.
+# The k8s agent runtime does NOT work in such a namespace: Helm records its
+# releases in Secrets and agents need a Service. Set `agents.namespace` for it.
 sandbox:
   namespace: ""
   # Upper bound on concurrent sandbox pods.
   maxPods: 50
+
+# Dedicated namespace for agents on the k8s runtime (Helm releases). Needs
+# `sandbox.namespace`, and must be neither that one nor the release's. Empty =
+# agents go where scripts go, which only works without `sandbox.namespace`.
+#
+# Set, templates/agents.yaml creates the namespace and holds it to this:
+#   - the backend may manage Helm releases there (deployments, services,
+#     configmaps, Helm's own Secrets, volumes) but not create pods directly,
+#     exec into them, or change roles, ServiceAccounts or policies
+#   - admission allows only Secrets of Helm's release type, and refuses pods
+#     that read any Secret, use another ServiceAccount than `carrier-agent`
+#     (no permissions, no cloud identity) or carry an API server token
+#   - Pod Security `restricted`: not root, no capabilities, no host access.
+#     Agent charts must comply; pi-cloud-agent's does
+#   - only the backend reaches agents; agents reach DNS, the backend and public
+#     addresses on `egressPorts`, not each other, the cluster, private networks
+#     or the metadata server
+agents:
+  namespace: ""
+  # Upper bound on agent pods, kept warm ones included.
+  maxPods: 20
+  # Upper bound on volumes of agents with a persistent workspace.
+  maxVolumes: 20
+  # Image repositories agent pods may run: exact, or a prefix ending in "/".
+  # Empty: any. The chart is limited by AGENT_HELM_CHART_ALLOWLIST, but an
+  # agent's helm_values may name another image.
+  allowedImages: []
+  egressPorts: [443]
+  # For containers whose chart sets no resources.
+  containerDefaults:
+    defaultRequest: {cpu: 100m, memory: 256Mi}
+    default: {memory: 2Gi}
+  # Also allow the backend's egress to the agents, for a release namespace that
+  # denies egress by default. In a namespace without such a policy this would
+  # cut off all other egress of the backend: leave it off there.
+  allowBackendEgress: false
 
 service:
   type: ClusterIP

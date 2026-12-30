@@ -26,11 +26,21 @@ spec:
     metadata:
       labels: {app.kubernetes.io/instance: {{ .Release.Name }}}
     spec:
+{{- with .Values.serviceAccount.name }}
+      serviceAccountName: {{ . }}
+{{- end }}
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: agent
           image: {{ .Values.image }}
           command: ["python", "/agent/fake_agent.py"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
           env:
 {{- range $name, $value := .Values.env }}
             - name: {{ $name }}
