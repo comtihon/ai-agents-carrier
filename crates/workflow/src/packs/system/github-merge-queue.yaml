@@ -1,0 +1,20 @@
+default_key: github-merge-queue
+pack_version: "1"
+name: "GitHub merge queue"
+description: >-
+  Says which dependency update would be merged next in the repositories of the GitHub policy's merge queue. It merges
+  nothing, and does nothing at all while the queue is off.
+enabled: true
+keep_runs: 150
+use_meta_llm: false
+steps:
+  - id: trigger
+    type: cron
+    every: 30m
+    request_template: "GitHub merge queue"
+    next: run
+  - id: run
+    type: maintenance
+    job: github.merge_queue
+    output_key: result
+    next: END

@@ -1043,6 +1043,37 @@ Then the rules above apply: the sweeper starts a run if the last one was
 cancelled or is gone, `github.reconcile` if it failed. A head with a completed
 run stays as it is, but for [conflicts](#restart-on-conflict).
 
+### Merge queue (dry run) {#merge-queue}
+
+The system workflow `github-merge-queue` (job `github.merge_queue`, every 30
+minutes) says which dependency update carrier would merge next in each
+repository of the policy's `merge_queue`. **It merges nothing**: `dry_run` is the
+only mode besides `off`, the default.
+
+```yaml
+merge_queue:
+  mode: dry_run              # off | dry_run
+  repositories:
+    - repository: acme/api   # one by one, no patterns
+      base: staging          # default; never main or master
+      required_checks: ["api-ci (acme-builds)"]
+      required_app: google-cloud-build   # default; the App that reports them
+```
+
+The result of a run has one entry per repository. `step` is `merge`,
+`update_branch` (it is ready, but lacks the newest commit of the branch), `wait`
+(the branch or the next update is still being checked), `nothing` or `error`;
+`others` lists what was looked at before and why it cannot move.
+
+An update can move when the checks of the branch are done and green, no run works
+on it, it has none of the labels `needs_human`, `carrier-needs-human`,
+`carrier-fixing` and `carrier-waiting`, its own checks are green, and it is a
+patch or minor update with nothing but Dependabot's commit, or carrier approved
+this commit. On a red branch only carrier's own repair can move.
+
+Saving the policy without `merge_queue`, as pages do that do not know it, keeps
+the stored one.
+
 **Auto-merge** merges only when all of these hold on the pull request as
 GitHub reports it at that moment: open, not a draft, not reported
 unmergeable; the base branch is in `auto_merge.base_branches` (never `main` or
