@@ -256,7 +256,7 @@ fn sandbox(settings: &Settings) -> (SandboxConfig, Duration) {
     let sandbox = SandboxConfig {
         image: config.image.clone(),
         memory_mb: config.memory_mb.into(),
-        namespace: settings.agents.namespace.clone(),
+        namespace: config.namespace.clone().unwrap_or_else(|| settings.agents.namespace.clone()),
         workspace_limit_mb: config.workspace_limit_mb.into(),
         data_limit_mb: config.data_limit_mb.into(),
         ..SandboxConfig::default()

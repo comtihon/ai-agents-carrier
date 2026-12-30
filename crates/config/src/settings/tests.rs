@@ -147,6 +147,13 @@ fn service_identities_combine_flat_and_declared() {
 }
 
 #[test]
+fn scripts_may_have_a_namespace_of_their_own() {
+    let s = settings(&[("AGENT_NAMESPACE", "agents"), ("SCRIPT_SANDBOX_NAMESPACE", "scripts")]);
+    assert_eq!((s.agents.namespace.as_str(), s.script_sandbox.namespace.as_deref()), ("agents", Some("scripts")));
+    assert_eq!(settings(&[]).script_sandbox.namespace, None);
+}
+
+#[test]
 fn builds_the_mcp_registry() {
     let s = settings(&[
         ("PORT", "9000"),

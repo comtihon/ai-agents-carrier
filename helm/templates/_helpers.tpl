@@ -30,7 +30,7 @@ Non-empty when the app ConfigMap has anything in it. The ConfigMap and the
 deployment's envFrom ask here, so that neither exists without the other.
 */}}
 {{- define "ai-agents-carrier.hasConfig" -}}
-{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey (.Values.sandbox).namespace (.Values.agentIdentity).enabled -}}
+{{- if or .Values.config .Values.llmIntegrations .Values.mcpIntegrations (.Values.gbrain).url (.Values.sentry).org (.Values.sentry).kmsKey (.Values.integrations).kmsKey (.Values.sandbox).namespace (.Values.agents).namespace (.Values.agentIdentity).enabled -}}
 true
 {{- end -}}
 {{- end -}}

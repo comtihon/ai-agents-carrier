@@ -137,6 +137,8 @@ settings! {
     /// Isolation of `python` steps.
     ScriptSandbox {
         image: String = text("SCRIPT_SANDBOX_IMAGE", "python:3.12-slim"),
+        /// Kubernetes namespace of script pods; `None` = where agents run.
+        namespace: Option<String> = optional("SCRIPT_SANDBOX_NAMESPACE"),
         timeout: Duration = seconds("SCRIPT_SANDBOX_TIMEOUT", 60.0, 0.001),
         memory_mb: u32 = number("SCRIPT_SANDBOX_MEMORY_MB", 512, 1..=u32::MAX),
         /// Ephemeral storage of a Kubernetes sandbox.
