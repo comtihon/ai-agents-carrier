@@ -247,3 +247,28 @@ async fn prompt_and_workspace() {
     assert_eq!(setup.extra["s3_path"], "ws/run1/p");
     assert_eq!(setup.extra["llm_api_key_env"], "OPENAI_API_KEY");
 }
+
+#[tokio::test]
+async fn a_grant_goes_to_carriers_proxy_and_never_to_the_provider() {
+    let llm = |issued: &Issued| (issued.config["extra"]["llm_base_url"].clone(), issued.config["model"].clone());
+    let setup = |fields: Value, broker| async move {
+        let grants = Granting { broker, ..Granting::default() };
+        (build(&agent(json!({ "agent_input": fields })), &SetupContext::default(), &grants).await, grants)
+    };
+    let (own, proxied) = (audience(Binding::Bearer), json!("http://carrier/llm-proxy/anthropic"));
+
+    let (chosen, grants) = setup(json!({"llm_provider": "Anthropic"}), true).await;
+    assert_eq!(llm(&chosen.issue(&grants, &own).await), (proxied.clone(), json!("m")));
+    let machine = audience(Binding::Runner { runner_id: "r1".into(), thumbprint: None });
+    assert_eq!(llm(&chosen.issue(&grants, &machine).await), (proxied.clone(), Value::Null));
+
+    let (with_model, grants) = setup(json!({"llm_provider": "anthropic", "model": "own"}), true).await;
+    assert_eq!(llm(&with_model.issue(&grants, &own).await), (proxied, json!("own")));
+
+    // Carrier has no key for this one, so the agent gets no grant for it.
+    let (without_key, grants) = setup(json!({"llm_provider": "openai"}), true).await;
+    assert_eq!(llm(&without_key.issue(&grants, &own).await), (json!("https://api.openai.com"), Value::Null));
+
+    let (direct, grants) = setup(json!({"llm_provider": "anthropic"}), false).await;
+    assert_eq!(llm(&direct.issue(&grants, &own).await), (json!("https://api.anthropic.com"), Value::Null));
+}

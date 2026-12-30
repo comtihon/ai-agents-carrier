@@ -16,7 +16,7 @@ mod servers;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use carrier_core::integrations::McpTransport;
+use carrier_core::integrations::{LlmIntegration, McpTransport};
 use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess, WorkflowRef};
 use carrier_core::ports::SecretSource;
 use carrier_core::{Object, Result, Value};
@@ -124,6 +124,9 @@ pub struct AgentSetup {
     credentials: BTreeMap<String, LlmVariable>,
     /// The agent's `agent_input`, plus the resolved workspace and LLM.
     pub extra: Object,
+    /// Name and default model of the LLM provider `extra` points at.
+    #[serde(default)]
+    llm: Option<(String, String)>,
     expected_fields: Vec<String>,
     broker: BrokerAccess,
     data_sources: BTreeMap<String, Vec<String>>,
@@ -154,6 +157,7 @@ impl AgentSetup {
         let mut setup = Self {
             model: agent.agent_input.get("model").cloned().unwrap_or_default(),
             extra: extra(agent, ctx, from.registry),
+            llm: llm(agent, from.registry).map(|llm| (llm.name.clone(), llm.default_model.clone())),
             expected_fields: policy.fields().map(str::to_owned).collect(),
             ..Self::default()
         };
@@ -180,10 +184,14 @@ impl AgentSetup {
     }
 }
 
+fn llm<'a>(agent: &AgentDefinition, registry: &'a Registry) -> Option<&'a LlmIntegration> {
+    let provider = text_option(&agent.agent_input, "llm_provider").or(registry.llm_provider.as_deref());
+    provider.and_then(|name| registry.llm(name))
+}
+
 fn extra(agent: &AgentDefinition, ctx: &SetupContext, registry: &Registry) -> Object {
     let mut extra = agent.agent_input.clone();
-    let provider = text_option(&agent.agent_input, "llm_provider").or(registry.llm_provider.as_deref());
-    if let Some(llm) = provider.and_then(|p| registry.llm(p)) {
+    if let Some(llm) = llm(agent, registry) {
         extra.insert("llm_base_url".into(), llm.base_url.clone().into());
         extra.insert("llm_api_key_env".into(), llm.api_key_name().into());
     }

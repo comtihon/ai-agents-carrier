@@ -123,6 +123,18 @@ impl AgentSetup {
             };
             credentials.insert(name.clone(), value.into());
         }
+        let (mut extra, mut model) = (self.extra.clone(), self.model.clone());
+        if let (Some((provider, default_model)), Some(_)) = (&self.llm, &broker) {
+            if self.broker.llm.contains_key(provider) {
+                // The grant is a key for carrier's proxy, not for the provider.
+                extra.insert("llm_base_url".into(), format!("{base}/llm-proxy/{provider}").into());
+                // Without a model, an agent picks one of a provider it knows
+                // and takes the grant there. A machine has a model of its own.
+                if !external && !carrier_expr::truthy(&model) {
+                    model = default_model.clone().into();
+                }
+            }
+        }
         let mut tools = self.tools.clone();
         if external {
             for tool in &mut tools {
@@ -131,8 +143,8 @@ impl AgentSetup {
         }
         let prompt = Some(&self.system_prompt).filter(|p| !p.is_empty());
         let config = json!({
-            "system_prompt": prompt, "model": self.model, "tools": tools, "blocked_commands": self.blocked_commands,
-            "mcp_servers": entries, "extra": self.extra, "expected_output_fields": self.expected_fields,
+            "system_prompt": prompt, "model": model, "tools": tools, "blocked_commands": self.blocked_commands,
+            "mcp_servers": entries, "extra": extra, "expected_output_fields": self.expected_fields,
         });
         issued.config = config.as_object().cloned().unwrap_or_default();
         if !external || !credentials.is_empty() {
