@@ -16,7 +16,8 @@ pub const MAX_TEXT: usize = 8000;
 const MAX_TITLE: usize = 512;
 
 /// Conclusions that count as green.
-pub const GREEN_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
+pub(super) const SUCCESS: &str = "success";
+pub const GREEN_CONCLUSIONS: [&str; 3] = [SUCCESS, "neutral", "skipped"];
 
 /// Events a rule can match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
