@@ -157,7 +157,7 @@ jobs:
           ref: a40a0483ed970edf382ed258966c9d626f805a0e # main after v0.5.124
           path: acp-web-proxy
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Build acp-web-proxy
