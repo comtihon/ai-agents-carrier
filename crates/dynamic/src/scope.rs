@@ -31,6 +31,9 @@ impl DynamicNode {
         if let Err(problem) = config.render_repositories(&ctx.state) {
             return failed(problem);
         }
+        if let Err(problem) = config.leave_out_jobs(&ctx.state) {
+            return failed(problem);
+        }
         let excluded = self.workers_of(run, &config.independent_of)?;
         let mut vacancy = None;
         if config.asks_for_roles() && (cast.is_empty() || !config.is_complete(cast)) {

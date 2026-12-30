@@ -76,6 +76,9 @@ impl Options {
         if config.approve_when_ready.is_some() && config.verdict != Some(Verdict::Comment) {
             return invalid("approve_when_ready is for submit_review with verdict comment".into());
         }
+        if config.passed && config.verdict != Some(Verdict::Comment) {
+            return invalid("passed is for submit_review with verdict comment".into());
+        }
         if config.all && operation != Operation::DismissReviews {
             return invalid(format!("{} takes no all", operation.as_str()));
         }

@@ -201,7 +201,7 @@ async fn a_new_base_branch_after_the_approval_starts_again() {
     flow.world.visit("review", |_| verdict("fail", "not for main"));
     flow.deliver(retargeted("abc123", "staging", "main")).await;
     assert_eq!(api.calls(DISMISSED).await.len(), 1);
-    assert_eq!(flow.reviews().await[1..], [("COMMENT".to_owned(), "abc123".to_owned())]);
+    assert_eq!(flow.reviews().await[1..], [("REQUEST_CHANGES".to_owned(), "abc123".to_owned())]);
     // GitHub delivers at least once.
     flow.deliver(retargeted("abc123", "staging", "main")).await;
     assert_eq!(flow.ended().await.len(), 2);

@@ -183,7 +183,7 @@ impl<'a> Dag<'a> {
 
     /// The job waits for a decision about its failure.
     fn give_up_on(&mut self, job_id: &str, attempt: u32, problem: &str) {
-        if self.no_help_from(job_id, problem) {
+        if self.goes_on_without(job_id, problem) {
             return;
         }
         let Some(job) = self.record.job_mut(job_id) else { return };

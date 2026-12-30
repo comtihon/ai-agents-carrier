@@ -41,12 +41,12 @@ async fn what_the_reviewer_passed_is_approved_for_its_commit() {
 }
 
 #[tokio::test]
-async fn findings_become_a_comment() {
-    for answer in ["fail", "unclear"] {
+async fn findings_request_changes_and_a_review_without_a_verdict_does_not() {
+    for (answer, event) in [("fail", "REQUEST_CHANGES"), ("unclear", "COMMENT")] {
         let world = World::reviewing(green()).await;
         world.visit("review", move |_| verdict(answer, "a.rs:3 panics"));
         world.run().await;
-        assert_eq!(world.posted().await, [("COMMENT".into(), "abc123".into(), "a.rs:3 panics".into())]);
+        assert_eq!(world.posted().await, [(event.into(), "abc123".into(), "a.rs:3 panics".into())]);
     }
 }
 
@@ -77,6 +77,21 @@ async fn red_checks_hold_the_approval_back() {
     assert!(posted[0].2.contains("once its checks are green"), "{posted:?}");
     assert!(posted[0].2.contains("Checks: red") && posted[0].2.contains("Adds a button."), "{posted:?}");
     assert!(world.labels().await.is_empty());
+}
+
+/// What carrier asked for blocks until a review passes, also when the approval
+/// then waits for the checks.
+#[tokio::test]
+async fn only_a_review_that_passed_ends_an_earlier_request_for_changes() {
+    for (answer, lifted) in [("pass", 1), ("unclear", 0), ("fail", 0)] {
+        let world = World::reviewing(red()).await;
+        let given = json!([{"id": 4, "user": {"login": "carrier-test[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": "old"}]);
+        let dismissal = format!("PUT {REPO}/pulls/7/reviews/4/dismissals");
+        world.hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given).on(&dismissal, 200, json!({}));
+        world.visit("review", move |_| verdict(answer, "a.rs:3 panics"));
+        world.run().await;
+        assert_eq!((world.posted().await.len(), world.hub.api.calls(&dismissal).await.len()), (1, lifted), "{answer}");
+    }
 }
 
 /// The job `github.reconcile` starts failed runs again.

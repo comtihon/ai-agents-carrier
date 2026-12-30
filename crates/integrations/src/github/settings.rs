@@ -332,7 +332,15 @@ impl GitHub {
             Some(Value::String(revision)) => Some(revision),
             Some(_) => return Err(Error::Invalid("revision is not a text".into())),
         };
-        let known = ["rules", "auto_merge", "dependabot_groups", "research_in_public_repos", "research_repositories"];
+        let says_queue = body.contains_key("merge_queue");
+        let known = [
+            "rules",
+            "auto_merge",
+            "merge_queue",
+            "dependabot_groups",
+            "research_in_public_repos",
+            "research_repositories",
+        ];
         let body: Object =
             body.iter().filter(|(k, _)| known.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         let fields = fields_of(&GitHubPolicy::parse(body.into())?)?;
@@ -341,7 +349,12 @@ impl GitHub {
                 let why = "somebody changed the GitHub policy in the meantime: load it again and repeat your change";
                 return Err(Error::Conflict(why.into()));
             }
-            Ok(Some(fields.clone()))
+            let mut fields = fields.clone();
+            // A page that does not know the queue must not switch it off.
+            if let (false, Some(queue)) = (says_queue, stored.and_then(|doc| doc.fields.get("merge_queue"))) {
+                fields.insert("merge_queue".into(), queue.clone());
+            }
+            Ok(Some(fields))
         };
         self.policy.change(actor, replace).await
     }
@@ -349,7 +362,17 @@ impl GitHub {
 
 fn in_effect(doc: Option<&IntegrationDoc>) -> GitHubPolicy {
     let Some(doc) = doc else { return GitHubPolicy::default() };
-    GitHubPolicy::parse(doc.fields.clone().into()).unwrap_or_else(|error| {
+    let parsed = GitHubPolicy::parse(doc.fields.clone().into()).or_else(|error| {
+        // A newer carrier may know more modes. This one leaves the queue alone; the rules still hold.
+        let mut others = doc.fields.clone();
+        if others.remove("merge_queue").is_none() {
+            return Err(error);
+        }
+        let policy = GitHubPolicy::parse(others.into())?;
+        tracing::warn!(%error, "the stored merge queue is invalid and off; the rest of the GitHub policy applies");
+        Ok(policy)
+    });
+    parsed.unwrap_or_else(|error: Error| {
         tracing::error!(%error, "the stored GitHub policy is invalid; no rule applies until it is saved again");
         GitHubPolicy::default()
     })

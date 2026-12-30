@@ -6,6 +6,7 @@ use carrier_core::{json, Value};
 use chrono::{DateTime, Utc};
 
 use super::api::{Installation, Repo};
+use super::code_changes;
 use super::events::GREEN_CONCLUSIONS;
 use super::gate::all_statuses;
 use super::policy::any_glob;
@@ -29,8 +30,8 @@ pub(super) struct Question<'a> {
     pub own_slug: &'a str,
 }
 
-/// What the step reports, but for `workflows_outdated`: that takes more
-/// requests, which only the last look makes.
+/// What the step reports, but for `workflows_outdated` and `changes_code`: they
+/// take more requests, which only the last look makes.
 pub(super) struct Answer {
     value: Value,
     base: String,
@@ -47,13 +48,19 @@ impl Answer {
         self.base == base && text(&self.value["head_sha"]).eq_ignore_ascii_case(head)
     }
 
-    pub async fn complete(mut self, client: &Installation, repo: &Repo) -> Value {
+    pub async fn complete(mut self, client: &Installation, repo: &Repo, number: u64) -> Value {
         let head = text(&self.value["head_sha"]);
         let outdated = sync::workflows_outdated(client, repo, &self.base, &head).await.unwrap_or_else(|error| {
             tracing::warn!(repo = repo.as_str(), head, %error, "could not compare the workflow files");
             None
         });
         self.value["workflows_outdated"] = json!(outdated);
+        let count = self.value["changed_files"].as_u64();
+        let changes_code = code_changes::changes_code(client, repo, number, count).await.unwrap_or_else(|error| {
+            tracing::warn!(repo = repo.as_str(), number, %error, "could not list the changed files");
+            true
+        });
+        self.value["changes_code"] = changes_code.into();
         self.value
     }
 }

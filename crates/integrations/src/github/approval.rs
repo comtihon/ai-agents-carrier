@@ -47,6 +47,17 @@ impl Record {
     pub fn is_about(&self, validated: Validated<'_>) -> bool {
         !self.is_edited && self.first_line == validated.first_line()
     }
+
+    pub fn is_edited(&self) -> bool {
+        self.is_edited
+    }
+
+    /// The commit that was validated for `base`.
+    pub fn head_for(&self, base: &str) -> Option<&str> {
+        let head = self.first_line.strip_prefix(RECORD)?.strip_prefix("head=")?.split(' ').next()?;
+        let is_whole = !head.is_empty() && self.first_line == Validated { head, base }.first_line();
+        is_whole.then_some(head)
+    }
 }
 
 pub(super) enum Approved {
