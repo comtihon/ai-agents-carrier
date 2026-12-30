@@ -55,8 +55,9 @@ uvx --with-requirements docs/requirements.txt mkdocs build --strict   # docs
 3. New behaviour has a test; a bug fix has a test that fails without the fix.
 4. CI is green. Tiers (`.github/workflows/ci.yml`):
    - **`pr-gate`** (every PR): actionlint, rustfmt, clippy, all Rust tests on
-     Linux (MongoDB, script sandbox, login scripts, a real acp-web-proxy), ruff,
-     Python unit tests, gitleaks, osv-scanner, docs.
+     Linux (MongoDB, script sandbox, login scripts, a real acp-web-proxy), the
+     contract with carrier-bridge (`crates/server/tests/bridge`), ruff, Python
+     unit tests, gitleaks, osv-scanner, docs.
    - **`full-suite`** (push to main, PR label **`full-ci`**, manual dispatch, weekly):
      the Python suite against real MongoDB, scripts and agents on real Docker and
      on a kind cluster (`scripts/ci/runtimes_*.sh`), plus the release dry run
