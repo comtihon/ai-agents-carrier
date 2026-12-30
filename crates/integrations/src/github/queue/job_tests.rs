@@ -95,9 +95,7 @@ async fn a_queue_of_a_newer_carrier_is_off_and_the_rules_stay() {
     let world = queued(World::new(&[update(MINOR)]).await).await;
     let hub = &world.0;
     let is_policy = |doc: &&mut IntegrationDoc| doc.fields.contains_key("merge_queue");
-    let mut stored = hub.settings.0.lock().unwrap();
-    stored.values_mut().find(is_policy).unwrap().fields["merge_queue"]["mode"] = json!("on");
-    drop(stored);
+    hub.settings.0.lock().unwrap().values_mut().find(is_policy).unwrap().fields["merge_queue"]["mode"] = json!("on");
     let policy = hub.github.policy().await.unwrap();
     assert_eq!((policy.rules.len(), policy.merge_queue.mode), (1, QueueMode::Off));
     assert_eq!(pass(&world).await, json!({"mode": "off"}));
