@@ -205,7 +205,8 @@ async fn a_pass_asks_little_and_the_next_one_goes_on() {
     let hub = approved(json!({})).await;
     let one =
         |number: u64| with(pull(), json!({"number": number, "labels": [{"name": APPROVED}], "mergeable": number != 9}));
-    hub.pulls(&[one(7), one(8), one(9)]);
+    // Number 6 never had a run and takes nobody's turn.
+    hub.pulls(&[one(6), one(7), one(8), one(9)]);
     let first = hub.starter.runs.0.lock().unwrap()[0].clone();
     for number in [8, 9, 10] {
         let mut run = Run { id: format!("r{number}"), ..first.clone() };
@@ -222,4 +223,17 @@ async fn a_pass_asks_little_and_the_next_one_goes_on() {
     assert_eq!(started, [0, 0, 1]);
     // Pull request 10 is closed: not listed, not asked about.
     assert_eq!(hub.api.calls(&format!("GET {REPO}/pulls/")).await.iter().filter(|c| c.ends_with("/10")).count(), 0);
+}
+
+#[tokio::test]
+async fn however_many_runs_there_were_since() {
+    let hub = approved(json!({})).await;
+    let first = hub.starter.runs.0.lock().unwrap()[0].clone();
+    for number in 100..250 {
+        let mut run = Run { id: format!("r{number}"), created_at: Utc::now(), ..first.clone() };
+        run.pr_head_dedup_key = Some(format!("acme/web:{number}:abc123"));
+        hub.starter.runs.0.lock().unwrap().push(run);
+    }
+    assert_eq!(pass(&hub).await, 1);
+    assert_eq!(hub.starter.requests()[1].state["trigger_info"]["retry_of"], first.id);
 }

@@ -415,8 +415,12 @@ impl RunStore for Runs {
             filter.workflow_ids.as_ref().is_none_or(|ids| ids.contains(&r.graph_id))
                 && (filter.statuses.is_empty() || filter.statuses.contains(&r.status))
         };
-        let found: Vec<Run> = self.0.lock().unwrap().iter().filter(wanted).cloned().collect();
+        let mut found: Vec<Run> = self.0.lock().unwrap().iter().filter(wanted).cloned().collect();
         let total = found.len() as u64;
+        found.sort_by_key(|run| std::cmp::Reverse(run.created_at));
+        if filter.limit > 0 {
+            found.truncate(filter.limit as usize);
+        }
         Ok((found, total))
     }
     async fn find_by_dedup_key(&self, workflow: &str, key: &str) -> Result<Option<Run>> {
@@ -430,6 +434,11 @@ impl RunStore for Runs {
                 && r.pr_head_dedup_key.as_ref().is_some_and(|k| k.starts_with(prefix))
         };
         Ok(self.0.lock().unwrap().iter().find(active).cloned())
+    }
+    async fn find_latest_by_dedup_prefix(&self, workflow: &str, prefix: &str) -> Result<Option<Run>> {
+        let wanted =
+            |r: &&Run| r.graph_id == workflow && r.pr_head_dedup_key.as_ref().is_some_and(|k| k.starts_with(prefix));
+        Ok(self.0.lock().unwrap().iter().filter(wanted).max_by_key(|run| run.created_at).cloned())
     }
     async fn create(&self, run: &Run) -> Result<()> {
         self.0.lock().unwrap().push(run.clone());

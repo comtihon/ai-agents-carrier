@@ -1,6 +1,5 @@
 //! `github.wait_checks`: starts what a lost `check_run` delivery left behind.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,14 +63,13 @@ pub(super) struct Pull {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// The open pull requests of every connected repository, or of those in `only`
-/// (names in lower case). What cannot be read is skipped.
-pub(super) async fn open_pulls(github: &GitHub, job: &str, only: Option<&HashSet<String>>) -> Result<Vec<Pull>> {
-    let wanted = |name: &&String| only.is_none_or(|only| only.contains(&name.to_lowercase()));
+/// The open pull requests of every connected repository. What cannot be read is
+/// skipped.
+pub(super) async fn open_pulls(github: &GitHub, job: &str) -> Result<Vec<Pull>> {
     let mut pulls = Vec::new();
     for installation in github.installations().await? {
         let id = installation.number();
-        if installation.details.suspended || !installation.details.repositories.iter().any(|name| wanted(&name)) {
+        if installation.details.suspended || installation.details.repositories.is_empty() {
             continue;
         }
         let client = match github.client(id).await {
@@ -81,7 +79,7 @@ pub(super) async fn open_pulls(github: &GitHub, job: &str, only: Option<&HashSet
                 continue;
             }
         };
-        for name in installation.details.repositories.iter().filter(wanted) {
+        for name in &installation.details.repositories {
             let Ok(repo) = Repo::parse(name) else { continue };
             match client.open_pulls(&repo).await {
                 Ok(listed) => pulls.extend(listed.iter().filter_map(|pr| {
@@ -202,7 +200,7 @@ impl MaintenanceJob for WaitChecksJob {
         if self.router.github.installations().await?.is_empty() {
             return skipped("no installations");
         }
-        let mut pulls = open_pulls(&self.router.github, self.name(), None).await?;
+        let mut pulls = open_pulls(&self.router.github, self.name()).await?;
         let store = &self.router.github.deps.claims;
         let total = pulls.len();
         let cursor = store.get(NAMESPACE, CURSOR).await?.and_then(|v| v.as_u64()).unwrap_or_default() as usize;

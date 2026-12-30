@@ -135,6 +135,8 @@ pub trait RunStore: Send + Sync {
     async fn find_by_dedup_key(&self, workflow_id: &str, key: &str) -> Result<Option<RunSummary>>;
     /// An unfinished run whose dedup key starts with `prefix`.
     async fn find_active_by_dedup_prefix(&self, workflow_id: &str, prefix: &str) -> Result<Option<RunSummary>>;
+    /// The newest run, finished or not, whose dedup key starts with `prefix`.
+    async fn find_latest_by_dedup_prefix(&self, workflow_id: &str, prefix: &str) -> Result<Option<RunSummary>>;
 
     /// Atomically move a run from `from` to running; `None` if it is not there
     /// any more. Two concurrent approvals must not both resume it.

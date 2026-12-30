@@ -449,6 +449,13 @@ async fn runs_are_found_by_commit(store: Store) {
     assert_eq!(runs.find_active_by_dedup_prefix("w", "o/r:1:").await.unwrap(), None);
     assert_eq!(runs.find_active_by_dedup_prefix("w", "o.r:1:").await.unwrap(), None, "no pattern");
     assert_eq!(runs.find_active_by_dedup_prefix("x", "o/r:1:").await.unwrap().unwrap().id, "other");
+
+    let earlier = Run { created_at: moment(-60), ..on("earlier", "w", RunStatus::Running, "o/r:1:0") };
+    runs.create(&earlier).await.unwrap();
+    let latest = runs.find_latest_by_dedup_prefix("w", "o/r:1:").await.unwrap();
+    assert_eq!(latest.unwrap().id, "done", "the newest, finished or not");
+    assert_eq!(runs.find_latest_by_dedup_prefix("w", "o.r:1:").await.unwrap(), None, "no pattern");
+    assert_eq!(runs.find_latest_by_dedup_prefix("w", "o/r:2:").await.unwrap(), None);
 }
 
 async fn prune_keeps_the_newest_finished(store: Store) {

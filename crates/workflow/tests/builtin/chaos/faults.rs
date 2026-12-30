@@ -163,6 +163,7 @@ through! {
         groups(filter [&RunFilter]) -> Result<(Vec<RunGroup>, u64)>;
         find_by_dedup_key(workflow_id [&str], key [&str]) -> Result<Option<RunSummary>>;
         find_active_by_dedup_prefix(workflow_id [&str], prefix [&str]) -> Result<Option<RunSummary>>;
+        find_latest_by_dedup_prefix(workflow_id [&str], prefix [&str]) -> Result<Option<RunSummary>>;
         renew(id [&str], owner [&str], epoch [u64], ttl [Duration]) -> Result<bool>;
         count_recovery(id [&str]) -> Result<u32>;
         add_workspace(id [&str], workspace [&RunnerWorkspace]) -> Result<()>;

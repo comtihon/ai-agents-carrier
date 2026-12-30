@@ -152,7 +152,7 @@ impl MaintenanceJob for ReleaseClaimsJob {
         if !policy.rules.iter().any(|rule| rule.enabled && rule.dedupe == Dedupe::PrHead) {
             return answer(0, 0, 0);
         }
-        let mut pulls = open_pulls(&self.router.github, self.name(), None).await?;
+        let mut pulls = open_pulls(&self.router.github, self.name()).await?;
         pulls.retain(|pull| {
             let event = &pull.event;
             has_label(event, &limits.label)
