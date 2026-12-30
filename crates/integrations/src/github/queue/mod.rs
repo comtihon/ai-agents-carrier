@@ -14,19 +14,16 @@ mod job;
 #[cfg(test)]
 mod tests;
 
-use std::sync::LazyLock;
-
 use carrier_core::Value;
 use chrono::{DateTime, TimeDelta, Utc};
-use regex::Regex;
 
 use super::api::{Installation, Repo};
 use super::approval::{self, recorded, Record};
 use super::events::label_names;
-use super::policy::is_protected;
+use super::policy::{any_glob, is_protected, Unapproved};
 use super::pull_guard::{is_by, state_of, PullState};
 use super::readiness::{checks, Check, Verdict};
-use super::update_type::{of_dependabot, UpdateType};
+use super::update_type::{names_in, of_dependabot, UpdateType};
 use super::{base, events};
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
@@ -42,11 +39,6 @@ const PATIENCE: TimeDelta = TimeDelta::hours(1);
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
 
-/// What decides about merging in the repository. A literal the tests cover; if
-/// it did not compile, nothing would be merged.
-static DECIDES: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^\.github/(scripts/|workflows/(dependabot-merge|carrier-approved)\.yml$)").ok());
-
 /// What holds for the pull requests of a repository.
 #[derive(Debug, Clone, Copy)]
 pub struct Rules<'a> {
@@ -58,6 +50,11 @@ pub struct Rules<'a> {
     pub required_app: &'a str,
     /// Slug of carrier's App.
     pub own_slug: &'a str,
+    pub without_approval: Unapproved,
+    /// Dependencies whose updates always need carrier's approval.
+    pub approval_for: &'a [String],
+    /// Files only a person merges a change of.
+    pub person_for: &'a [String],
 }
 
 /// What to do with a pull request, and why.
@@ -123,11 +120,12 @@ pub async fn look(client: &Installation, repo: &Repo, number: u64, rules: &Rules
     let Some(files) = files.filter(|files| pr["changed_files"].as_u64() == Some(files.len() as u64)) else {
         return leave("GitHub does not list all of its files");
     };
-    if files.iter().any(changes_what_decides) {
-        return leave("it changes what decides about merging: a person merges it");
+    if let Some(file) = files.iter().find_map(|file| for_a_person(file, rules.person_for)) {
+        return leave(format!("it changes '{file}', which is in person_for: a person merges it"));
     }
 
-    let needs_approval = if repairs { Some(format!("it repairs {}", rules.base)) } else { not_plain(&all[..own]) };
+    let needs_approval =
+        if repairs { Some(format!("it repairs {}", rules.base)) } else { not_plain(&all[..own], rules) };
     let Some(big) = needs_approval else {
         return Ok(Decision::Merge { head, why: "patch or minor update, all checks are green".into() });
     };
@@ -233,19 +231,32 @@ fn is_recent(commit: Option<&Value>) -> bool {
     made.is_some_and(|made| Utc::now() - made <= PATIENCE)
 }
 
-fn changes_what_decides(file: &Value) -> bool {
-    let decides = |name: &Value| DECIDES.as_ref().is_none_or(|decides| decides.is_match(&text(name)));
-    decides(&file["filename"]) || decides(&file["previous_filename"])
+/// The name of the file, old or new, that is on the list.
+fn for_a_person(file: &Value, listed: &[String]) -> Option<String> {
+    let names = [text(&file["filename"]), text(&file["previous_filename"])];
+    names.into_iter().find(|name| any_glob(listed, name))
 }
 
-/// Why this is no patch or minor update as Dependabot made it.
-fn not_plain(own: &[Value]) -> Option<String> {
-    match own {
-        [commit] if made_by(commit, DEPENDABOT) => (of_dependabot(&text(&commit["commit"]["message"]))
-            == UpdateType::Major)
-            .then(|| "it is a major, breaking 0.x or language version update".into()),
-        _ => Some("it has commits that are not Dependabot's".into()),
+/// Why an update does not go in on green checks alone.
+fn not_plain(own: &[Value], rules: &Rules<'_>) -> Option<String> {
+    let [commit] = own else { return Some("it has commits that are not Dependabot's".into()) };
+    if !made_by(commit, DEPENDABOT) {
+        return Some("it has commits that are not Dependabot's".into());
     }
+    let message = text(&commit["commit"]["message"]);
+    let size = of_dependabot(&message);
+    if size == UpdateType::Major {
+        return Some("it is a major, breaking 0.x or language version update".into());
+    }
+    // `docker.io/library/postgres` is `postgres`, too.
+    let is_listed = |name: &&str| {
+        any_glob(rules.approval_for, name) || any_glob(rules.approval_for, name.rsplit('/').next().unwrap_or(name))
+    };
+    if let Some(name) = names_in(&message).into_iter().find(is_listed) {
+        return Some(format!("it updates '{name}', which is in approval_for"));
+    }
+    (!rules.without_approval.allows(size))
+        .then(|| format!("a {} update is more than without_approval lets in here", size.as_str()))
 }
 
 /// Whether `bot` was the last to add the label of an approval.

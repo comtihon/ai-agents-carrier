@@ -138,14 +138,20 @@ pub fn detect(
 /// CI does not always see.
 const RUNTIMES: [&str; 8] = ["python", "node", "golang", "ruby", "php", "rust", "openjdk", "eclipse-temurin"];
 
+/// The dependencies a commit of Dependabot names.
+pub(super) fn names_in(message: &str) -> Vec<&str> {
+    let names = NAMES.as_ref().into_iter().flat_map(|names| names.captures_iter(message));
+    names.filter_map(|found| found.get(1)).map(|name| name.as_str()).collect()
+}
+
 /// The biggest update in a commit of Dependabot, stricter than [`detect`]:
 /// major as well when the message does not show the versions of every
 /// dependency, and for a minor version of a language.
 pub(super) fn of_dependabot(message: &str) -> UpdateType {
-    let (Some(names), Some(steps), Some(metadata)) = (NAMES.as_ref(), STEPS.as_ref(), METADATA.as_ref()) else {
+    let (Some(steps), Some(metadata)) = (STEPS.as_ref(), METADATA.as_ref()) else {
         return UpdateType::Major;
     };
-    let names: Vec<_> = names.captures_iter(message).filter_map(|c| c.get(1)).map(|name| name.as_str()).collect();
+    let names = names_in(message);
     let steps: Vec<_> = steps.captures_iter(message).collect();
     let declared: Vec<_> = metadata.captures_iter(message).filter_map(|c| UpdateType::parse(&c[1])).collect();
     if names.is_empty() || steps.len() < names.len() {

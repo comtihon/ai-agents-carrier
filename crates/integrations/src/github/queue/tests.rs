@@ -2,11 +2,19 @@ use carrier_core::json;
 
 use super::*;
 use crate::github::fixture::{check, pull, running, with, Hub, REPO};
+use crate::github::policy::deciding_files;
 
 pub(super) const CI: &str = "api-ci";
 pub(super) const BOT: &str = "carrier-test[bot]";
-const RULES: Rules<'static> =
-    Rules { base: "staging", required_checks: &[CI], required_app: "google-cloud-build", own_slug: "carrier-test" };
+const RULES: Rules<'static> = Rules {
+    base: "staging",
+    required_checks: &[CI],
+    required_app: "google-cloud-build",
+    own_slug: "carrier-test",
+    without_approval: Unapproved::Minor,
+    approval_for: &[],
+    person_for: &[],
+};
 pub(super) const MINOR: &str =
     "Bumps x from 1.0.0 to 1.1.0.\n- dependency-name: x\n  update-type: version-update:semver-minor";
 pub(super) const MAJOR: &str =
@@ -109,7 +117,7 @@ impl World {
     }
 
     async fn look(&self) -> Decision {
-        self.look_by(&RULES).await
+        self.look_by(&Rules { person_for: &deciding_files(), ..RULES }).await
     }
 
     async fn look_by(&self, rules: &Rules<'_>) -> Decision {
@@ -420,6 +428,63 @@ async fn a_repair_needs_the_approval() {
     world.is_left("it repairs staging, and carrier has not approved it").await;
     world.change(json!({"user": {"login": "ada"}})).await;
     world.is_left("neither").await;
+}
+
+async fn says(world: &World, rules: &Rules<'_>) -> String {
+    match world.look_by(rules).await {
+        Decision::Merge { .. } => "merge".into(),
+        Decision::Leave(why) | Decision::Wait(why) | Decision::AskAgain(why) => why,
+    }
+}
+
+#[tokio::test]
+async fn the_policy_says_how_big_an_update_goes_in_unapproved() {
+    let patch = MINOR.replace("1.1.0", "1.0.1").replace("semver-minor", "semver-patch");
+    let plain = World::new(&[update(MINOR)]).await;
+    let small = World::new(&[update(&patch)]).await;
+    let approved = World::approved(&[update(MINOR)], "abc1").await;
+    for (largest, of_minor, of_patch) in [
+        (Unapproved::Minor, "merge", "merge"),
+        (Unapproved::Patch, "a minor update is more than without_approval", "merge"),
+        (Unapproved::None, "a minor update is more than without_approval", "a patch update is more"),
+    ] {
+        let rules = Rules { without_approval: largest, ..RULES };
+        for (world, expected) in [(&plain, of_minor), (&small, of_patch), (&approved, "merge")] {
+            let found = says(world, &rules).await;
+            assert!(found.contains(expected), "{largest:?}: {found}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn listed_dependencies_always_need_the_approval() {
+    let group = "Updates `x` from 1.0.0 to 1.0.1\nUpdates `docker.io/library/Postgres` from 17.1 to 17.2\n\
+                 - dependency-name: x\n  update-type: version-update:semver-patch\n\
+                 - dependency-name: docker.io/library/Postgres\n  update-type: version-update:semver-minor";
+    let listed = ["postgres".to_owned(), "zitadel*".to_owned()];
+    let rules = Rules { approval_for: &listed, ..RULES };
+    let world = World::new(&[update(group)]).await;
+    assert!(says(&world, &rules).await.contains("which is in approval_for"));
+    assert_eq!(says(&world, &RULES).await, "merge");
+    assert_eq!(says(&World::approved(&[update(group)], "abc1").await, &rules).await, "merge");
+    assert_eq!(says(&World::new(&[update(MINOR)]).await, &rules).await, "merge", "x is not listed");
+}
+
+#[tokio::test]
+async fn the_policy_says_which_files_wait_for_a_person() {
+    let world = World::approved(&[update(MAJOR)], "abc1").await;
+    let listed = ["cloudbuild-ci.yaml".to_owned(), ".github/workflows/*".to_owned()];
+    let rules = Rules { person_for: &listed, ..RULES };
+    for (name, expected) in [
+        ("cloudbuild-ci.yaml", "it changes 'cloudbuild-ci.yaml', which is in person_for"),
+        (".github/workflows/deep/ci.yml", "which is in person_for"),
+        ("app/cloudbuild-ci.yaml", "merge"),
+        (".github/scripts/dependabot_merge.py", "merge"),
+    ] {
+        world.files(json!([with(file("+1"), json!({"filename": name}))]));
+        let found = says(&world, &rules).await;
+        assert!(found.contains(expected), "{name}: {found}");
+    }
 }
 
 #[tokio::test]

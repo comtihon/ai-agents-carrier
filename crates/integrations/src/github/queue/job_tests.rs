@@ -3,6 +3,7 @@ use carrier_core::model::{Run, RunStatus};
 use super::super::tests::{ci, update, World, BOT, CI, MAJOR, MINOR};
 use super::*;
 use crate::github::fixture::{check, pull, running, with, REPO};
+use crate::github::policy::{deciding_files, Unapproved};
 use crate::shared::settings::IntegrationDoc;
 
 fn policy(mode: &str) -> Value {
@@ -174,12 +175,39 @@ async fn the_policy_names_repositories_and_no_production_branch() {
         (json!({"repositories": [with(api.clone(), json!({"base": "Main"}))]}), "never allowed"),
         (json!({"repositories": [with(api.clone(), json!({"base": "rel*"}))]}), "exact name"),
         (json!({"repositories": [with(api.clone(), json!({"required_checks": [" "]}))]}), "required_checks"),
+        (json!({"repositories": [with(api.clone(), json!({"without_approval": "major"}))]}), "unknown variant"),
+        (json!({"repositories": [with(api.clone(), json!({"person_for": null}))]}), "invalid type"),
+        (json!({"repositories": [with(api.clone(), json!({"person_for": ["a", " "]}))]}), "empty path"),
+        (json!({"approval_for": [""]}), "empty name"),
         (json!({"repositories": [api.clone(), with(api, json!({"repository": "Acme/API"}))]}), "twice"),
     ] {
         let body = json!({"merge_queue": queue});
         let error = world.0.github.save_policy(body.as_object().unwrap(), None).await.unwrap_err().to_string();
         assert!(error.contains(why), "{body}: {error}");
     }
+}
+
+#[tokio::test]
+async fn what_the_policy_leaves_out_is_as_strict_as_before() {
+    let world = queued(World::new(&[update(MINOR)]).await).await;
+    let read = || async { world.0.github.policy().await.unwrap().merge_queue.repositories.remove(0) };
+    let queued = read().await;
+    assert_eq!((queued.without_approval, queued.person_for), (Unapproved::Minor, deciding_files()));
+    let mut none = policy("dry_run");
+    none["merge_queue"]["repositories"][0]["person_for"] = json!([]);
+    world.0.policy(none).await;
+    assert!(read().await.person_for.is_empty(), "written down");
+}
+
+#[tokio::test]
+async fn it_says_which_rule_stopped_an_update() {
+    let world = queued(World::new(&[update(MINOR)]).await).await;
+    let mut strict = policy("dry_run");
+    strict["merge_queue"]["approval_for"] = json!(["x"]);
+    world.0.policy(strict).await;
+    let (_, report) = step(&world).await;
+    let why = text(&report["others"][0]["why"]);
+    assert_eq!(why, "it updates 'x', which is in approval_for, and carrier has not approved it");
 }
 
 #[tokio::test]

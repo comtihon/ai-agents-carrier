@@ -23,7 +23,9 @@ use crate::shared::json::string_list;
 
 pub(super) use auto_merge::is_protected;
 pub use auto_merge::{AutoMergePolicy, Checks, MergeMethod};
-pub use merge_queue::{MergeQueuePolicy, QueueMode, Queued};
+#[cfg(test)]
+pub(super) use merge_queue::deciding_files;
+pub use merge_queue::{MergeQueuePolicy, QueueMode, Queued, Unapproved};
 
 fn clean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     Value::deserialize(deserializer).map(|value| string_list(&value))
