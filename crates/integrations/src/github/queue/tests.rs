@@ -276,6 +276,38 @@ async fn a_merge_that_brings_more_is_no_update_of_the_branch() {
 }
 
 #[tokio::test]
+async fn a_merge_may_not_move_lines_in_a_file_the_base_branch_left_alone() {
+    let world = World::approved(&[update(MAJOR), merge("abc2", "abc1", BOT)], "abc1").await;
+    let compare = |range: &str, files: Value| {
+        let answer = json!({"files": files, "merge_base_commit": {"sha": "0"}});
+        world.0.api.on(&format!("GET {REPO}/compare/{range}"), 200, answer);
+    };
+    compare("tip...abc1", json!([file("+1.1.0")]));
+    compare("tip...abc2", json!([with(file("+1.1.0"), json!({"sha": "other"}))]));
+    compare("0...tip", json!([{"filename": "README.md"}]));
+    world.is_asked_again().await;
+    compare("0...tip", json!([{"filename": "uv.lock"}]));
+    world.is_merged("abc2").await;
+
+    // Of a big file GitHub shows no lines: carrier looks again.
+    let big = |sha: &str| json!([{"filename": "uv.lock", "status": "modified", "sha": sha}]);
+    compare("tip...abc1", big("blob"));
+    compare("tip...abc2", big("other"));
+    world.is_asked_again().await;
+    compare("tip...abc2", big("blob"));
+    world.is_merged("abc2").await;
+}
+
+#[tokio::test]
+async fn a_commit_that_github_forgot_is_looked_at_again() {
+    for status in [404, 422] {
+        let world = World::approved(&[update(MAJOR)], "gone").await;
+        world.0.api.on(&format!("GET {REPO}/commits/gone"), status, json!({"message": "No commit found"}));
+        world.is_asked_again().await;
+    }
+}
+
+#[tokio::test]
 async fn the_others_wait_an_hour_at_most() {
     let updated = |last: Value| [update(MINOR), last];
     let old = merge("abc2", "abc1", BOT);

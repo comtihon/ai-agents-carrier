@@ -57,14 +57,34 @@ async fn only_updates(
     if client.compare(repo, merged, base).await?.merge_base != *merged {
         return Ok(false);
     }
-    let old = changes_since(client, repo, merged, first).await?;
-    Ok(old.is_some() && old == changes_since(client, repo, merged, &text(&last["sha"])).await?)
+    let old = compared(client, repo, merged, first).await?;
+    let new = compared(client, repo, merged, &text(&last["sha"])).await?;
+    let (Some(before), Some(after)) = (changes(&old["files"], true), changes(&new["files"], true)) else {
+        return Ok(false);
+    };
+    if before != after {
+        return Ok(false);
+    }
+    // The lines do not say where they are. A file that the base branch left
+    // alone has to be the same as a whole.
+    let moved = differing(&old["files"], &new["files"]);
+    if moved.is_empty() {
+        return Ok(true);
+    }
+    let brought = compared(client, repo, &text(&old["merge_base_commit"]["sha"]), merged).await?;
+    let brought = items(&brought["files"]);
+    Ok(brought.len() < MAX_FILES && moved.iter().all(|name| brought.iter().any(|file| file["filename"] == **name)))
 }
 
 /// Whether Dependabot only moved its commit to a newer base: both are its own
 /// and change the same lines.
 pub(super) async fn same_change(client: &Installation, repo: &Repo, old: &str, new: &str) -> ApiResult<bool> {
-    let (old, new) = (client.commit(repo, old).await?, client.commit(repo, new).await?);
+    let old = match client.commit(repo, old).await {
+        // GitHub forgets a commit that is on no branch any more.
+        Err(error) if error.is(404) || error.is(422) => return Ok(false),
+        old => old?,
+    };
+    let new = client.commit(repo, new).await?;
     let lines = |commit: &Value| {
         let is_own = made_by(commit, DEPENDABOT) && items(&commit["parents"]).len() == 1;
         is_own.then(|| changes(&commit["files"], false)).flatten()
@@ -76,11 +96,19 @@ pub(super) async fn same_change(client: &Installation, repo: &Repo, old: &str, n
 /// A file, what happened to it, and its changed lines.
 type Change = (String, String, String, String);
 
-/// What `head` changes since it left `base`.
-async fn changes_since(client: &Installation, repo: &Repo, base: &str, head: &str) -> ApiResult<Option<Vec<Change>>> {
+/// GitHub's answer to what `head` changes since it left `base`.
+async fn compared(client: &Installation, repo: &Repo, base: &str, head: &str) -> ApiResult<Value> {
     let range = format!("{}...{}", encoded(base), encoded(head));
-    let path = format!("/repos/{}/compare/{range}", repo.as_str());
-    Ok(changes(&client.get(&path, "comparing the commits").await?["files"], true))
+    client.get(&format!("/repos/{}/compare/{range}", repo.as_str()), "comparing the commits").await
+}
+
+/// The names of the files of `new` whose content is not the one in `old`.
+fn differing<'a>(old: &Value, new: &'a Value) -> Vec<&'a Value> {
+    let is_same = |file: &Value| {
+        file["sha"].is_string()
+            && items(old).iter().any(|other| other["filename"] == file["filename"] && other["sha"] == file["sha"])
+    };
+    items(new).iter().filter(|file| !is_same(file)).map(|file| &file["filename"]).collect()
 }
 
 /// `None` when GitHub does not show all. It leaves out the lines of a big or
