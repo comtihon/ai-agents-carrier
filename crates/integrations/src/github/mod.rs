@@ -33,6 +33,7 @@ mod merge;
 pub mod policy;
 mod precedence;
 mod pull_guard;
+pub mod queue;
 mod readiness;
 mod reconcile;
 mod reviews;

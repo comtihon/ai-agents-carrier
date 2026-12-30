@@ -63,6 +63,9 @@ static BUMP_TITLE: LazyLock<Option<Regex>> =
     LazyLock::new(|| pattern(r"(?i)\b(?:bump|update)\s+\S+(?:\s+requirement)?\s+from\s+(\S+)\s+to\s+(\S+)"));
 static VERSIONS: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"(?i)\bfrom\s+(\S+)\s+to\s+(\S+)"));
 static HASH_SUFFIX: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"-[0-9a-f]{6,}$"));
+static NAMES: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r#"(?m)^- dependency-name: ['"]?(.+?)['"]?$"#));
+static STEPS: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(r"(?m)^(?:Updates|Bumps) \S+ from (\S+) to (\S+?)\.?$"));
 static VERSION: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"^v?(\d+(?:\.\d+)*)"));
 
 fn from_commit_message(message: &str) -> Option<UpdateType> {
@@ -131,6 +134,34 @@ pub fn detect(
     }
 }
 
+/// Their minor versions break packages that have no build for them yet, which
+/// CI does not always see.
+const RUNTIMES: [&str; 8] = ["python", "node", "golang", "ruby", "php", "rust", "openjdk", "eclipse-temurin"];
+
+/// The biggest update in a commit of Dependabot, stricter than [`detect`]:
+/// major as well when the message does not show the versions of every
+/// dependency, and for a minor version of a language.
+pub(super) fn of_dependabot(message: &str) -> UpdateType {
+    let (Some(names), Some(steps), Some(metadata)) = (NAMES.as_ref(), STEPS.as_ref(), METADATA.as_ref()) else {
+        return UpdateType::Major;
+    };
+    let names: Vec<_> = names.captures_iter(message).filter_map(|c| c.get(1)).map(|name| name.as_str()).collect();
+    let steps: Vec<_> = steps.captures_iter(message).collect();
+    let declared: Vec<_> = metadata.captures_iter(message).filter_map(|c| UpdateType::parse(&c[1])).collect();
+    if names.is_empty() || steps.len() < names.len() {
+        return UpdateType::Major;
+    }
+    let all_declared = declared.len() >= names.len();
+    let by_versions = steps.iter().filter(|step| !all_declared || version(&step[1]).is_none_or(|old| old[0] == 0));
+    let by_versions = by_versions.map(|step| compare_versions(&step[1], &step[2]).unwrap_or(UpdateType::Major));
+    let size = declared.iter().copied().chain(by_versions).max().unwrap_or(UpdateType::Major);
+    let is_runtime = |name: &&str| name.rsplit('/').next().is_some_and(|name| RUNTIMES.contains(&name));
+    if size == UpdateType::Minor && names.iter().any(is_runtime) {
+        return UpdateType::Major;
+    }
+    size
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +196,42 @@ mod tests {
         ] {
             assert_eq!(detect(title, branch, message, &groups), expected, "{title} {branch}");
         }
+    }
+
+    fn message(updates: &[(&str, &str, &str, &str)]) -> String {
+        let steps = updates.iter().map(|(name, old, new, _)| format!("Updates `{name}` from {old} to {new}\n"));
+        let entries = updates.iter().map(|(name, _, _, size)| {
+            let size =
+                if size.is_empty() { String::new() } else { format!("  update-type: version-update:semver-{size}\n") };
+            format!("- dependency-name: {name}\n{size}")
+        });
+        steps.chain(entries).collect()
+    }
+
+    #[test]
+    fn a_commit_of_dependabot_has_to_show_every_step() {
+        for (updates, expected) in [
+            (&[("x", "1.2.3", "1.2.4", "patch")][..], Patch),
+            (&[("x", "1.2.3", "1.2.4", "patch"), ("y", "1.2", "1.3", "minor")], Minor),
+            (&[("x", "1.2.3", "1.2.4", "patch"), ("y", "1.2", "2.0", "major")], Major),
+            (&[("x", "0.348.0", "0.350.0", "minor")], Major),
+            (&[("x", "0.27.0", "0.27.1", "patch")], Minor),
+            (&[("x", "3.14-slim", "3.15-slim", "")], Minor),
+            (&[("x", "3.14-slim", "4.0-slim", "")], Major),
+            (&[("x", "abc", "def", "")], Major),
+            (&[("python", "3.14.2", "3.15-slim", "minor")], Major),
+            (&[("library/node", "3.14.2", "3.15", "minor")], Major),
+            (&[("python", "3.14.2", "3.14.3-slim", "patch")], Patch),
+            (&[("python-dateutil", "3.14.2", "3.15.0", "minor")], Minor),
+        ] {
+            assert_eq!(of_dependabot(&message(updates)), expected, "{updates:?}");
+        }
+        let one = "Bumps [zipp](https://x) from 3.23.0 to 3.24.0.\n- dependency-name: zipp\n  \
+                   update-type: version-update:semver-minor";
+        assert_eq!(of_dependabot(one), Minor);
+        assert_eq!(of_dependabot("Bumps the group with 2 updates."), Major);
+        // One of two versions is missing: it could be a breaking 0.x one.
+        let hidden = one.to_owned() + "\n- dependency-name: other\n  update-type: version-update:semver-minor";
+        assert_eq!(of_dependabot(&hidden), Major);
     }
 }
