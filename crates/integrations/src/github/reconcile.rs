@@ -22,7 +22,7 @@ use crate::shared::json::text;
 
 /// Attempts are counted this long; a head commit is rarely older.
 pub(super) const REMEMBER: Duration = Duration::from_secs(30 * 24 * 3600);
-pub(super) const RECENT_RUNS: u32 = 100;
+const RECENT_RUNS: u32 = 100;
 
 /// Starts the workflow of a `dedupe: pr_head` rule again when its run for the
 /// current head of an open pull request failed.

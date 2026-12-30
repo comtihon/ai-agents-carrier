@@ -1,9 +1,9 @@
 # CI/CD for ai-agents-carrier, in tiers:
 #
 #   cheap tier  every PR and push: actionlint, ruff, unit tests, rustfmt and
-#               clippy, all Rust tests (with MongoDB, the script sandbox and a
-#               real acp-web-proxy), gitleaks, OSV, docs build
-#               (mkdocs --strict).
+#               clippy, all Rust tests (with MongoDB, the script sandbox, a
+#               real acp-web-proxy and the web UI's API module), gitleaks, OSV,
+#               docs build (mkdocs --strict).
 #               Aggregated by `pr-gate`: the branch-protection check.
 #   full tier   push to main, PR labelled `full-ci`, workflow_dispatch, weekly
 #               schedule: the whole pytest suite (unit + integration) against a
@@ -117,7 +117,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   rust-test:
-    name: rust tests (MongoDB, sandbox, acp-web-proxy)
+    name: rust tests (MongoDB, sandbox, acp-web-proxy, carrier-bridge)
     # Not `latest`: scripts run under this image's python3, which is 3.12 as in
     # the carrier image, and under its kernel's seccomp.
     runs-on: ubuntu-24.04
@@ -157,7 +157,7 @@ jobs:
           ref: a40a0483ed970edf382ed258966c9d626f805a0e # main after v0.5.124
           path: acp-web-proxy
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Build acp-web-proxy
@@ -170,6 +170,28 @@ jobs:
         run: |
           bash scripts/ci/run_tests.sh 1 -p carrier-agents --lib -- real_proxy --ignored
           bash scripts/ci/run_tests.sh 1 -p carrier-server --test it -- agents_proxy --ignored
+
+      # The web UI's API module against the carrier `cargo test` built. A pinned
+      # commit: a change in the UI must not fail unrelated pull requests. The
+      # weekly run takes the UI's main and shows what has drifted; move the pin
+      # when it does. Also the only test of the tool's npm packages, so it has to
+      # stay in `pr-gate` for Dependabot's updates of them.
+      - uses: actions/checkout@v7
+        with:
+          repository: comtihon/carrier-bridge
+          ref: ${{ github.event_name == 'schedule' && 'main' || '38ecfab0d4276b797c9fa0478f363862d4ab1181' }} # main of 2026-12-29
+          path: carrier-bridge
+          persist-credentials: false
+      - name: Install carrier-bridge and the contract check
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix carrier-bridge
+          npm ci --no-audit --no-fund --prefix crates/server/tests/bridge
+      - name: Contract with carrier-bridge
+        working-directory: crates/server/tests/bridge
+        env:
+          BRIDGE_DIR: ${{ github.workspace }}/carrier-bridge
+          CARRIER_BIN: ${{ github.workspace }}/target/debug/carrier
+        run: node run.mjs
 
   security:
     name: security (gitleaks, OSV)

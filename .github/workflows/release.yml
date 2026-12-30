@@ -209,7 +209,7 @@ jobs:
       # Also needed for a dry run: the `full` target pulls
       # ghcr.io/comtihon/pi-cloud-agent.
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
