@@ -494,8 +494,21 @@ async fn git_credentials_are_refused_unless_everything_fits() {
 async fn a_failed_mint_says_nothing_about_the_reason() {
     let git = Git::new(true).await;
     git.hub.api.on("POST /app/installations/42/access_tokens", 422, json!({"message": "internal detail"}));
+    git.hub.api.on("GET /repos/acme/api/installation", 200, json!({"id": 42}));
     let refused = git.ask(json!({"repositories": ["acme/api"]}), git.device.cnf(), true).await.err();
     assert_eq!(refused, Some(Error::Upstream("Could not mint a GitHub token".into())));
+}
+
+#[tokio::test]
+async fn a_failed_mint_names_the_steps_repository_without_access() {
+    let git = Git::new(true).await;
+    git.hub.api.on("POST /app/installations/42/access_tokens", 422, json!({"message": "internal detail"}));
+    git.hub.api.on("GET /repos/acme/api/installation", 200, json!({"id": 42}));
+    git.hub.api.on("GET /repos/acme/gone/installation", 404, json!({"message": "Not Found"}));
+    let listed = json!({"repositories": ["acme/api", "acme/gone"]});
+    let refused = git.ask(listed, git.device.cnf(), true).await.err().unwrap().to_string();
+    assert!(refused.contains("no access to acme/gone:"), "{refused}");
+    assert!(!refused.contains("acme/api") && !refused.contains("internal detail"), "{refused}");
 }
 
 struct Proxied {

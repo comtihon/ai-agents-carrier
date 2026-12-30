@@ -16,7 +16,9 @@ use tokio::time::Instant;
 
 use super::uploads::Announced;
 use super::{Admitted, Audit, Gate, Sender, FORBIDDEN, UNVERIFIED};
-use crate::github::{is_known, refusal, AgentAccess, Called, CheckLogsTool, Permissions, ResolveTool, UploadTool};
+use crate::github::{
+    is_known, refusal, AgentAccess, Called, CheckLogsTool, Permissions, ResolveTool, UploadTool, NO_ACCESS,
+};
 use crate::mcp::serve::{failed_call, McpService};
 use crate::mcp::servers::{McpServers, Narrowing, Upstream};
 use crate::shared::json::{string_list, text};
@@ -124,7 +126,11 @@ impl McpBroker {
             }
             Err(error) => {
                 tracing::warn!(server, %error, "minting a git token failed");
-                refuse("error", Error::Upstream("Could not mint a GitHub token".into()))
+                match error {
+                    // The agent knows this list: it is the step's own.
+                    Error::Forbidden(why) if why.starts_with(NO_ACCESS) => refuse("error", Error::Forbidden(why)),
+                    _ => refuse("error", Error::Upstream("Could not mint a GitHub token".into())),
+                }
             }
         }
     }
