@@ -54,7 +54,7 @@ pod x pass '{"volumes": [{"name": "s", "secret": {"secretName": "x"}}]}' | refus
 pod x pass '{"container": {"env": [{"name": "A", "valueFrom": {"secretKeyRef": {"name": "x", "key": "x"}}}]}}' |
     refused "a Secret in a variable" "may not read Secrets"
 pod x pass '{"container": {"envFrom": [{"secretRef": {"name": "x"}}]}}' | refused "a Secret as the environment" "may not read Secrets"
-pod x pass '{"serviceAccountName": "default"}' | refused "another ServiceAccount" "carrier-agent ServiceAccount"
+pod x pass '{"serviceAccountName": "default", "automountServiceAccountToken": false}' | refused "another ServiceAccount" "carrier-agent ServiceAccount"
 pod x pass '{"automountServiceAccountToken": true}' | refused "an API server token" "agent pods may only use"
 pod x pass '{"container": {"image": "python-evil:1"}}' | refused "another image" "agents.allowedImages"
 pod x pass '{"hostNetwork": true}' | refused "the host's network" "restricted"
@@ -91,14 +91,24 @@ def reaches(host, port):
         return True
     except OSError:
         return False
+begun = time.monotonic()
 for _ in range(10):
     if reaches('$backend.$release.svc.cluster.local', 8000):
         break
     time.sleep(1)
 else:
     sys.exit('the backend is out of reach')
-wrong = [host for host, port in (('$database', 27017), ('kubernetes.default.svc.cluster.local', 443)) if reaches(host, port)]
-sys.exit(f'reached {wrong}' if wrong else 0)
+# Network plugins may apply policies to a new pod with a delay.
+while True:
+    wrong = [host for host, port in (('$database', 27017), ('kubernetes.default.svc.cluster.local', 443)) if reaches(host, port)]
+    after = time.monotonic() - begun
+    print(f'{after:.1f}s: reached {wrong}', flush=True)
+    if not wrong or after > 40:
+        break
+    time.sleep(1)
+if not reaches('$backend.$release.svc.cluster.local', 8000):
+    sys.exit('the backend is out of reach once the policies apply')
+sys.exit(1 if wrong else 0)
 "
 pod network "$code" | kubectl create -n "$agents" -f - >/dev/null
 phase=
@@ -107,10 +117,15 @@ for _ in $(seq 90); do
     case $phase in Succeeded | Failed) break ;; esac
     sleep 2
 done
+kubectl logs network -n "$agents" | sed -n '1p;$p'
 if [ "$phase" = Succeeded ]; then
     report ok "an agent reaches the backend, but neither its database nor the API server"
 else
     report FAILED "network of an agent: $phase $(kubectl logs network -n "$agents" 2>&1 | tail -3)"
+fi
+if [ "$phase" != Succeeded ]; then
+    kubectl get networkpolicy -n "$agents" -o yaml
+    kubectl logs -n kube-system -l app=kindnet --tail 40 || true
 fi
 kubectl delete pod network -n "$agents" --wait=false >/dev/null
 
