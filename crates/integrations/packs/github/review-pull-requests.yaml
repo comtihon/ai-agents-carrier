@@ -15,8 +15,9 @@
 #   branch still are what was reviewed. When the verdict is fail, it requests
 #   changes with the findings. Checks that are not green, a conflict or a review
 #   without a verdict are no reason for that: they become a comment. A push or a
-#   new base branch takes back carrier's earlier review and starts a new one, also
-#   in the middle of one. It never merges.
+#   new base branch takes back carrier's earlier approval and starts a new review,
+#   also in the middle of one. A request for changes stays until a review passes.
+#   It never merges.
 #
 #   When only the checks or a conflict are in the way, the job
 #   `github.reconcile` gives the approval as soon as they are not, without
@@ -26,6 +27,9 @@
 # What it needs
 #   - The GitHub App (docs/github.md) with Pull requests: write and Contents,
 #     Checks and Commit statuses: read.
+#   - For pull requests carrier itself opened: another App, set as `app:` in every
+#     `submit_review` and `dismiss_reviews`. GitHub lets no App approve or request
+#     changes on its own pull request, so such a review becomes a comment.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
 #   - An agent with the role `reviewer`, `validator` or `tester`. Yours come
@@ -52,8 +56,9 @@ use_meta_llm: false
 steps:
   - {id: trigger, type: github_trigger}
   - {id: check_open, type: github, operation: check_pr_open}
-  # GitHub keeps counting an approval or a request for changes after a push. The run comes back here when
-  # there was one; `max_loops` reviews are enough for one run.
+  # GitHub keeps counting an approval after a push. The run comes back here when
+  # there was one; `max_loops` reviews are enough for one run. A request for
+  # changes stays until a review passes.
   - {id: take_back, type: github, operation: dismiss_reviews, all: true, max_loops: 3}
   # The commit and the base branch the review is about.
   - {id: look, type: github, operation: check_mergeable, output_key: look}

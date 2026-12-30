@@ -79,6 +79,21 @@ async fn red_checks_hold_the_approval_back() {
     assert!(world.labels().await.is_empty());
 }
 
+/// What carrier asked for blocks until a review passes, also when the approval
+/// then waits for the checks.
+#[tokio::test]
+async fn only_a_review_that_passed_ends_an_earlier_request_for_changes() {
+    for (answer, lifted) in [("pass", 1), ("unclear", 0), ("fail", 0)] {
+        let world = World::reviewing(red()).await;
+        let given = json!([{"id": 4, "user": {"login": "carrier-test[bot]"}, "state": "CHANGES_REQUESTED", "commit_id": "old"}]);
+        let dismissal = format!("PUT {REPO}/pulls/7/reviews/4/dismissals");
+        world.hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, given).on(&dismissal, 200, json!({}));
+        world.visit("review", move |_| verdict(answer, "a.rs:3 panics"));
+        world.run().await;
+        assert_eq!((world.posted().await.len(), world.hub.api.calls(&dismissal).await.len()), (1, lifted), "{answer}");
+    }
+}
+
 /// The job `github.reconcile` starts failed runs again.
 #[tokio::test]
 async fn a_review_that_did_not_happen_fails_the_run() {

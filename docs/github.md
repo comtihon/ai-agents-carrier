@@ -202,7 +202,7 @@ The request replaces both lists.
 - **A refusal is an error of the step** that names the App and the limit. No other App takes
   over. Only an agent's merge without workflow files goes on with the agent's own token, as
   without `github_fallback_app`.
-- **`dismiss_reviews` is never stopped.** It only takes reviews back, and a limit added
+- **`dismiss_reviews` is never stopped.** It only takes approvals back, and a limit added
   later must not keep alive an approval that it forbids.
 - **An allowed workflow is that one**, not whichever has its id. After it was deleted and
   created again, take the id off the list, save, and add it again. Renaming a workflow
@@ -1202,23 +1202,30 @@ as the checks of this commit are green and the pull request can be merged, witho
 run. It forgets about it when the head or the base branch changed, the pull request was
 closed, the run's rule was switched off, another review was given, or after 7 days.
 
-GitHub lets no App approve a pull request it opened itself; the review becomes a comment
-then. To approve what carrier's coders open, add an [additional App](#additional-apps) with
-only **Pull requests: write**, for example `approvals`, install it on the repositories and
-write `app: approvals` in every `submit_review` and `dismiss_reviews` step. Approvals held
-back for the checks are given as that App, too. If a branch rule requires an approval, this
-App's counts, so then nobody but carrier has to have looked at a change of carrier.
+A request for changes blocks the pull request until carrier takes it back, and carrier does
+that only when a later review passed: `approve` (also when GitHub makes a comment of it), a
+`comment` with `approve_when_ready`, or a `comment` with `passed: true`, for one that found
+nothing to change but shall not approve. A push, a new base branch, a review without a
+verdict or a run that ended early leave the request as it is. Requests of others are not
+touched.
 
-**`operation: dismiss_reviews`** takes back the approvals and the requests for changes
-carrier's App gave earlier, and with `app` those of the main App and of that one. GitHub
-keeps counting an approval after a push unless the branch's rules dismiss stale approvals,
-and always after the base branch was changed. By default it takes back those for other
-commits than the head; with `expected_base_branch` all of them if the pull request has
-another base branch now; with `all: true` all of them, before a new review. A request for
-changes blocks the pull request until the same App approves it or it is taken back, so do
-that before every new review: one that ends in a comment does not replace it. Reviews of
-others are not touched. Carrier recognises its own by the name GitHub gives for the App;
-`GITHUB_APP_SLUG` is used only while GitHub does not answer.
+GitHub lets no App approve a pull request it opened itself, nor request changes on it; the
+review becomes a comment then, which blocks nothing. To review what carrier's coders open,
+add an [additional App](#additional-apps) with only **Pull requests: write**, for example
+`approvals`, install it on the repositories and write `app: approvals` in every
+`submit_review` and `dismiss_reviews` step. Approvals held back for the checks are given as
+that App, too. If a branch rule requires an approval, this App's counts, so then nobody but
+carrier has to have looked at a change of carrier.
+
+**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and
+with `app` those of the main App and of that one. GitHub keeps counting an approval after a
+push unless the branch's rules dismiss stale approvals, and always after the base branch was
+changed. By default it takes back those for other commits than the head; with
+`expected_base_branch` all of them if the pull request has another base branch now; with
+`all: true` all of them, before a new review. Requests for changes stay until a review
+[passes](#github-steps-review). Reviews of others are not touched. Carrier recognises its
+own by the name GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does
+not answer.
 
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive

@@ -7,6 +7,7 @@ use crate::testing::{build, context, done, fatal, run};
 
 async fn hub() -> Hub {
     let hub = Hub::start().await;
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, json!([]));
     hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5})).on(
         &format!("PUT {REPO}/pulls/7/reviews/5/dismissals"),
         200,
@@ -124,6 +125,7 @@ async fn carriers_own_pull_request_gets_a_comment_instead() {
 #[tokio::test]
 async fn an_app_of_its_own_can_give_the_reviews() {
     let hub = Hub::with_named_app("approvals").await;
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, json!([]));
     hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5}));
     let approval = with(approval(), json!({"app": "approvals"}));
     // It lacks the permission: the main App does not step in.
@@ -142,6 +144,7 @@ async fn an_app_of_its_own_can_give_the_reviews() {
 async fn an_approval_held_back_is_given_by_the_same_app() {
     let hub = Hub::with_named_app("approvals").await;
     hub.second_app(json!({"pull_requests": "write", "metadata": "read"}));
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, json!([]));
     hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 5}));
     let held = json!({"app": "approvals", "verdict": "comment", "approve_when_ready": "Green now."});
     result(&hub, with(approval(), held)).await;
@@ -205,20 +208,82 @@ async fn only_carriers_outdated_approvals_are_taken_back() {
     assert_eq!(hub.writes().await.len(), 6);
 }
 
-/// Else it would block the pull request for as long as no review ends with an
-/// approval.
-#[tokio::test]
-async fn a_request_for_changes_is_taken_back_like_an_approval() {
-    let hub = hub().await;
-    let review = |id: u64, login: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": "CHANGES_REQUESTED", "commit_id": commit});
-    let own = "carrier-test[bot]";
-    let listed = json!([review(5, own, "old"), review(6, own, "abc123"), review(8, "ada", "old")]);
+/// Requests for changes of carrier's two Apps and of a person.
+async fn blocked() -> Hub {
+    let hub = Hub::with_named_app("approvals").await;
+    hub.second_app(json!({"pull_requests": "write", "metadata": "read"}));
+    hub.api.on("GET /app", 200, json!({"slug": "carrier-test"})).then(
+        "GET /app",
+        200,
+        json!({"slug": "carrier-approvals"}),
+    );
+    let by = |id: u64, login: &str, commit: &str| json!({"id": id, "user": {"login": login}, "state": "CHANGES_REQUESTED", "commit_id": commit});
+    let listed = json!([
+        by(5, "carrier-test[bot]", "old"),
+        by(6, "carrier-approvals[bot]", "abc123"),
+        by(8, "ada", "old"),
+        // Somebody at carrier looked again after the review below.
+        by(10, "carrier-approvals[bot]", "abc123"),
+    ]);
     hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, listed);
-    hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/6/dismissals"), 200, json!({}));
-    for (all, dismissed) in [(false, json!([5])), (true, json!([5, 6]))] {
-        let outcome = result(&hub, json!({"operation": "dismiss_reviews", "all": all})).await;
-        assert_eq!(outcome["dismissed"], dismissed);
+    hub.api.on(&format!("POST {REPO}/pulls/7/reviews"), 200, json!({"id": 9}));
+    for id in [5, 6] {
+        hub.api.on(&format!("PUT {REPO}/pulls/7/reviews/{id}/dismissals"), 200, json!({}));
     }
+    hub
+}
+
+async fn lifted(hub: &Hub) -> Vec<u64> {
+    let mut lifted = Vec::new();
+    for id in [5, 6, 8, 10] {
+        if !hub.api.calls(&format!("PUT {REPO}/pulls/7/reviews/{id}/dismissals")).await.is_empty() {
+            lifted.push(id);
+        }
+    }
+    lifted
+}
+
+/// A push, another base branch or the start of a new review does not mean that
+/// somebody has looked again.
+#[tokio::test]
+async fn a_request_for_changes_stays_until_a_review_passed() {
+    for step in [json!({}), json!({"all": true}), json!({"expected_base_branch": "scratch"})] {
+        let hub = blocked().await;
+        let step = with(step, json!({"operation": "dismiss_reviews", "app": "approvals"}));
+        assert_eq!(result(&hub, step).await["dismissed"], json!([]));
+        assert!(lifted(&hub).await.is_empty());
+    }
+    for (review, expected) in [
+        (json!({}), vec![5, 6]),
+        (json!({"verdict": "comment", "approve_when_ready": "Green now."}), vec![5, 6]),
+        (json!({"verdict": "comment", "passed": true}), vec![5, 6]),
+        (json!({"verdict": "comment"}), vec![]),
+        (json!({"verdict": "request_changes"}), vec![]),
+    ] {
+        let hub = blocked().await;
+        let outcome = result(&hub, with(with(approval(), json!({"app": "approvals"})), review.clone())).await;
+        assert_eq!((&outcome["status"], lifted(&hub).await), (&json!("posted"), expected), "{review}");
+    }
+}
+
+/// Carrier's own pull request: the review passed, but GitHub takes no approval.
+#[tokio::test]
+async fn a_pass_that_cannot_approve_ends_the_block_too() {
+    let hub = blocked().await;
+    let reviews = format!("POST {REPO}/pulls/7/reviews");
+    hub.api.on(&reviews, 422, json!({"message": "own"})).then(&reviews, 200, json!({"id": 9}));
+    let outcome = result(&hub, with(approval(), json!({"app": "approvals"}))).await;
+    assert_eq!((&outcome["approved"], lifted(&hub).await), (&json!(false), vec![5, 6]));
+}
+
+/// Nobody has looked at the commit that came while the review was posted.
+#[tokio::test]
+async fn a_push_right_after_the_review_keeps_the_block() {
+    let hub = blocked().await;
+    hub.api.when(&format!("POST {REPO}/pulls/7/reviews"), &format!("GET {REPO}/pulls/7"), 200, moved());
+    let held = json!({"app": "approvals", "verdict": "comment", "approve_when_ready": "Green now."});
+    result(&hub, with(approval(), held)).await;
+    assert!(lifted(&hub).await.is_empty());
 }
 
 /// `GITHUB_APP_SLUG` is optional, and a typing error in it must not make
@@ -254,6 +319,7 @@ async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
         with(approval(), json!({"expected_base_branch": null})),
         with(approval(), json!({"approve_when_ready": "Fine."})),
         with(approval(), json!({"all": true})),
+        with(approval(), json!({"passed": true})),
         with(approval(), json!({"app": "{app}"})),
         json!({"operation": "comment", "text": "x", "verdict": "approve"}),
     ] {

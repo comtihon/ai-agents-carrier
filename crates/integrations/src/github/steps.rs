@@ -162,6 +162,10 @@ struct GitHubConfig {
     /// the checks are green.
     #[serde(default, deserialize_with = "text_field")]
     approve_when_ready: Option<String>,
+    /// Of a comment: the review found nothing to change, so what carrier asked
+    /// for before no longer blocks.
+    #[serde(default, deserialize_with = "flag")]
+    passed: bool,
     /// Of `dismiss_reviews`: also those for the current head.
     #[serde(default, deserialize_with = "flag")]
     all: bool,
