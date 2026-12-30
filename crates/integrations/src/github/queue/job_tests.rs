@@ -178,6 +178,8 @@ async fn the_policy_names_repositories_and_no_production_branch() {
         (json!({"repositories": [with(api.clone(), json!({"without_approval": "major"}))]}), "unknown variant"),
         (json!({"repositories": [with(api.clone(), json!({"person_for": null}))]}), "invalid type"),
         (json!({"repositories": [with(api.clone(), json!({"person_for": ["a", " "]}))]}), "empty path"),
+        (json!({"repositories": [with(api.clone(), json!({"person_for": ["/ci.yaml"]}))]}), "begin at the top"),
+        (json!({"repositories": [with(api.clone(), json!({"person_for": ["./.github/*"]}))]}), "begin at the top"),
         (json!({"approval_for": [""]}), "empty name"),
         (json!({"repositories": [api.clone(), with(api, json!({"repository": "Acme/API"}))]}), "twice"),
     ] {

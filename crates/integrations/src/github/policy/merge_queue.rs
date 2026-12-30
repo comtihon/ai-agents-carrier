@@ -88,6 +88,11 @@ pub struct MergeQueuePolicy {
     pub approval_for: Vec<String>,
 }
 
+/// Such as `.github/x`, unlike `/x`, `./x` and `../x`.
+fn is_hidden(path: &str) -> bool {
+    path.strip_prefix('.').is_some_and(|rest| !rest.starts_with(['/', '.']))
+}
+
 /// Whether every pattern says something. One that is empty would look like a
 /// restriction and be none.
 fn trim(patterns: &mut [String]) -> bool {
@@ -114,6 +119,10 @@ impl MergeQueuePolicy {
             let name = &queued.repository;
             if !has_files {
                 return invalid(format!("person_for of '{name}' has an empty path"));
+            }
+            // It would match nothing and look like a protection.
+            if let Some(path) = queued.person_for.iter().find(|path| path.starts_with(['/', '.']) && !is_hidden(path)) {
+                return invalid(format!("person_for of '{name}': '{path}' has to begin at the top, as in 'docs/*'"));
             }
             if !is_repository(name) {
                 return invalid(format!("'{name}' is not owner/name"));

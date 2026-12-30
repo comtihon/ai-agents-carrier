@@ -23,7 +23,7 @@ use super::events::label_names;
 use super::policy::{any_glob, is_protected, Unapproved};
 use super::pull_guard::{is_by, state_of, PullState};
 use super::readiness::{checks, Check, Verdict};
-use super::update_type::{names_in, of_dependabot, UpdateType};
+use super::update_type::{all_names, of_dependabot, UpdateType};
 use super::{base, events};
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
@@ -252,7 +252,7 @@ fn not_plain(own: &[Value], rules: &Rules<'_>) -> Option<String> {
     let is_listed = |name: &&str| {
         any_glob(rules.approval_for, name) || any_glob(rules.approval_for, name.rsplit('/').next().unwrap_or(name))
     };
-    if let Some(name) = names_in(&message).into_iter().find(is_listed) {
+    if let Some(name) = all_names(&message).into_iter().find(is_listed) {
         return Some(format!("it updates '{name}', which is in approval_for"));
     }
     (!rules.without_approval.allows(size))

@@ -65,7 +65,7 @@ static VERSIONS: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"(?i)\bfrom
 static HASH_SUFFIX: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"-[0-9a-f]{6,}$"));
 static NAMES: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r#"(?m)^- dependency-name: ['"]?(.+?)['"]?$"#));
 static STEPS: LazyLock<Option<Regex>> =
-    LazyLock::new(|| pattern(r"(?m)^(?:Updates|Bumps) \S+ from (\S+) to (\S+?)\.?$"));
+    LazyLock::new(|| pattern(r"(?m)^(?:Updates|Bumps) (?P<name>\S+) from (?P<old>\S+) to (?P<new>\S+?)\.?$"));
 static VERSION: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"^v?(\d+(?:\.\d+)*)"));
 
 fn from_commit_message(message: &str) -> Option<UpdateType> {
@@ -138,8 +138,19 @@ pub fn detect(
 /// CI does not always see.
 const RUNTIMES: [&str; 8] = ["python", "node", "golang", "ruby", "php", "rust", "openjdk", "eclipse-temurin"];
 
-/// The dependencies a commit of Dependabot names.
-pub(super) fn names_in(message: &str) -> Vec<&str> {
+/// Every dependency a commit of Dependabot names, in the block at its end or
+/// where it shows the versions: one of them may be incomplete.
+pub(super) fn all_names(message: &str) -> Vec<&str> {
+    let steps = STEPS.as_ref().into_iter().flat_map(|steps| steps.captures_iter(message));
+    // `x`, or [x](address)
+    let shown = steps.filter_map(|step| step.name("name")).map(|name| {
+        let name = name.as_str().trim_matches('`');
+        name.strip_prefix('[').and_then(|name| name.split(']').next()).unwrap_or(name).trim_matches('`')
+    });
+    names_in(message).into_iter().chain(shown).collect()
+}
+
+fn names_in(message: &str) -> Vec<&str> {
     let names = NAMES.as_ref().into_iter().flat_map(|names| names.captures_iter(message));
     names.filter_map(|found| found.get(1)).map(|name| name.as_str()).collect()
 }
@@ -158,8 +169,8 @@ pub(super) fn of_dependabot(message: &str) -> UpdateType {
         return UpdateType::Major;
     }
     let all_declared = declared.len() >= names.len();
-    let by_versions = steps.iter().filter(|step| !all_declared || version(&step[1]).is_none_or(|old| old[0] == 0));
-    let by_versions = by_versions.map(|step| compare_versions(&step[1], &step[2]).unwrap_or(UpdateType::Major));
+    let by_versions = steps.iter().filter(|step| !all_declared || version(&step["old"]).is_none_or(|old| old[0] == 0));
+    let by_versions = by_versions.map(|step| compare_versions(&step["old"], &step["new"]).unwrap_or(UpdateType::Major));
     let size = declared.iter().copied().chain(by_versions).max().unwrap_or(UpdateType::Major);
     let is_runtime = |name: &&str| name.rsplit('/').next().is_some_and(|name| RUNTIMES.contains(&name));
     if size == UpdateType::Minor && names.iter().any(is_runtime) {
@@ -212,6 +223,13 @@ mod tests {
             format!("- dependency-name: {name}\n{size}")
         });
         steps.chain(entries).collect()
+    }
+
+    #[test]
+    fn a_name_counts_wherever_the_commit_shows_it() {
+        let cut = "Updates `postgres` from 17.1 to 17.2\nBumps [@a/b](https://x/y) from 1.0.0 to 1.0.1.\n\
+                   - dependency-name: x\n  update-type: version-update:semver-patch";
+        assert_eq!(all_names(cut), ["x", "postgres", "@a/b"]);
     }
 
     #[test]

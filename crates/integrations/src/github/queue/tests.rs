@@ -466,6 +466,8 @@ async fn listed_dependencies_always_need_the_approval() {
     let world = World::new(&[update(group)]).await;
     assert!(says(&world, &rules).await.contains("which is in approval_for"));
     assert_eq!(says(&world, &RULES).await, "merge");
+    let cut = group.replace("- dependency-name: docker.io/library/Postgres\n", "");
+    assert!(says(&World::new(&[update(&cut)]).await, &rules).await.contains("which is in approval_for"));
     assert_eq!(says(&World::approved(&[update(group)], "abc1").await, &rules).await, "merge");
     assert_eq!(says(&World::new(&[update(MINOR)]).await, &rules).await, "merge", "x is not listed");
 }
