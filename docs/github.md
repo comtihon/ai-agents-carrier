@@ -1772,7 +1772,9 @@ Settings saved in the UI override the deployment's, exactly as for Sentry
 Manager references bound to that host; no API response carries one; decrypted
 values are registered with the secret masker and never forwarded to agents.
 Installation tokens are cached until five minutes before they expire and
-never logged. The routing policy is stored separately (no secrets) and stays
+never logged. GitHub refuses a token for all of a step's repositories when it does not
+know one of them; carrier then checks each and names those the App cannot reach (deleted,
+renamed or not in its installation). The routing policy is stored separately (no secrets) and stays
 when the credentials override is removed.
 
 | Variable | Default | Meaning |

@@ -248,6 +248,30 @@ async fn the_policy_page() {
 }
 
 #[tokio::test]
+async fn a_refused_token_names_the_repositories_without_access() {
+    let hub = Hub::start().await;
+    let mint = "POST /app/installations/42/access_tokens";
+    hub.api.on(mint, 422, json!({"message": "There is at least one repository that does not exist"}));
+    let answers = [("api", 200, json!({"id": 42})), ("gone", 404, json!({})), ("moved", 301, json!({}))];
+    for (name, status, answer) in answers {
+        hub.api.on(&format!("GET /repos/acme/{name}/installation"), status, answer);
+    }
+    hub.api.on("GET /repos/acme/elsewhere/installation", 200, json!({"id": 43}));
+    hub.api.on("GET /repos/acme/unknown/installation", 500, json!({}));
+    let all = ["api", "gone", "moved", "elsewhere", "unknown"].map(|name| format!("acme/{name}"));
+    let refused = message(hub.github.installation_token(&all, &Permissions::new()).await);
+    assert!(refused.contains("no access to acme/elsewhere, acme/gone, acme/moved:"), "{refused}");
+
+    // Nothing to name: the status is all there is to say.
+    let refused = message(hub.github.installation_token(&all[..1], &Permissions::new()).await);
+    assert!(refused.contains("HTTP 422"), "{refused}");
+    // Other refusals are not about the repositories.
+    hub.api.on(mint, 403, json!({}));
+    let refused = message(hub.github.installation_token(&all[1..2], &Permissions::new()).await);
+    assert!(refused.contains("HTTP 403"), "{refused}");
+}
+
+#[tokio::test]
 async fn an_agents_token_reaches_workflow_files_only_when_told_to() {
     let hub = Hub::start().await;
     let mint = "POST /app/installations/42/access_tokens";
