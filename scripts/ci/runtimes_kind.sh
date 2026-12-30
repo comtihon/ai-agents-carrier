@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # runtimes_kind.sh <carrier image> <kind cluster>
 #
-# Installs the chart into the cluster kubectl points at, once per place scripts
-# can run in: the release's namespace, where agents run too, and a sandbox
-# namespace with its admission policy, quota and network policy.
+# Installs the chart into the cluster kubectl points at, once per place pods can
+# run in: the release's namespace for scripts and agents, then a namespace of
+# their own for each, with admission policies, quota and network policy.
 set -euo pipefail
 
 image=$1
@@ -66,4 +66,7 @@ install_and_run() {
 
 install_and_run --set config.AGENT_NAMESPACE="$namespace" -- \
     --scripts local,k8s --agent k8s --agent-chart /opt/ci/agent-chart
-install_and_run --set sandbox.namespace=carrier-ci-sandbox -- --scripts k8s
+install_and_run --set sandbox.namespace=carrier-ci-sandbox --set agents.namespace=carrier-ci-agents \
+    --set 'agents.allowedImages={python}' -- \
+    --scripts k8s --agent k8s --agent-chart /opt/ci/agent-chart
+bash "$here/agents_namespace.sh" carrier-ci-agents "$namespace" "$service"

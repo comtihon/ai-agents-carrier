@@ -48,6 +48,47 @@ serviceAccount:
 
 Either way the chart's Role and RoleBinding keep their release-derived names, so the agent-manager permissions follow whichever account the pod actually uses.
 
+## Namespaces for scripts and agents
+
+By default script pods and Helm agents run in the release's namespace, and the
+backend's Role there covers Secrets and deployments. To keep both away from
+the backend's own credentials, give each a namespace:
+
+```yaml
+sandbox:
+  namespace: carrier-sandbox
+agents:
+  namespace: carrier-agents
+  allowedImages: [ghcr.io/comtihon/pi-cloud-agent]
+  # Only when the release's namespace denies egress by default.
+  allowBackendEgress: true
+```
+
+The backend then has no write rights in its own namespace. The two differ in
+what they need: a script pod can reach no credential because none may exist in
+`sandbox.namespace`, and Helm cannot work there, since it records its releases
+in Secrets. In `agents.namespace`:
+
+- only Secrets of Helm's release type can be created, and no pod may read a
+  Secret, by volume or environment;
+- agents run as `carrier-agent`, an account without permissions, cloud identity
+  or API server token, under the Pod Security level `restricted`;
+- only the backend reaches agents, on port 8000. Agents reach DNS, the backend
+  and public addresses on `agents.egressPorts`: not each other, other
+  namespaces, private networks or the metadata server;
+- the backend manages deployments, services, config maps, volumes and Helm's
+  Secrets, but cannot create pods, exec into them or change permissions.
+
+The per-step grants an agent works with are in its pod's environment and so in
+Helm's record too. Whoever may read Secrets or pods in this namespace can read
+them until the step ends: treat read access to it like access to the agents.
+
+The chart sets `AGENT_NAMESPACE`, `SCRIPT_SANDBOX_NAMESPACE` and
+`AGENT_SERVICE_ACCOUNT`; remove them from `config`, whose values win. Agents
+that used a cloud identity or the node's (a bucket through the metadata server)
+lose it here. The rules need Kubernetes 1.30 and a network plugin that enforces
+NetworkPolicy.
+
 ## Gemini on Vertex AI without a key
 
 An LLM integration with `auth: google_adc` authenticates to Vertex AI with the

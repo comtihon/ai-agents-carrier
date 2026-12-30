@@ -1,0 +1,304 @@
+{{- /*
+Namespace for agents on the k8s runtime (values.yaml `agents`). Unlike the
+script sandbox it holds Secrets, because Helm records its releases in them, so
+the rules below keep those out of reach of the agents themselves.
+*/}}
+{{- with (.Values.agents).namespace }}
+{{- $agents := $.Values.agents }}
+{{- $ans := . }}
+{{- $ns := $.Release.Namespace }}
+{{- $sandbox := ($.Values.sandbox).namespace }}
+{{- if not $sandbox }}
+{{- fail "agents.namespace needs sandbox.namespace: scripts must not run among agents" }}
+{{- end }}
+{{- if or (eq $ans $sandbox) (eq $ans $ns) }}
+{{- fail "agents.namespace must differ from sandbox.namespace and the release namespace" }}
+{{- end }}
+{{- $name := include "ai-agents-carrier.fullname" $ }}
+{{- $port := $.Values.config.PORT | default 8000 | int }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ans }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    pod-security.kubernetes.io/enforce: restricted
+---
+# What agents run as: bound to no role and no cloud identity.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: carrier-agent
+  namespace: {{ $ans }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: agent-limits
+  namespace: {{ $ans }}
+spec:
+  hard:
+    pods: {{ $agents.maxPods | quote }}
+    services: {{ $agents.maxPods | quote }}
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+    persistentvolumeclaims: {{ $agents.maxVolumes | quote }}
+{{- with $agents.containerDefaults }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: agent-defaults
+  namespace: {{ $ans }}
+spec:
+  limits:
+    - type: Container
+{{ toYaml . | indent 6 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-agents
+  namespace: {{ $ans }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+rules:
+  # Helm's release records and what agent charts consist of. Pods come from
+  # the Deployment; the backend cannot create one itself.
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps", "services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The `pvc` addon.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  # `helm --wait`, why a pod does not start, and agent identity.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-agents
+  namespace: {{ $ans }}
+  labels:
+    app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ai-agents-carrier.serviceAccountName" $ }}
+    namespace: {{ $ns }}
+roleRef:
+  kind: Role
+  name: {{ $name }}-agents
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents
+  namespace: {{ $ans }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+      ports:
+        - { protocol: TCP, port: 8000 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Callbacks and the credential broker.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+      ports:
+        - { protocol: TCP, port: {{ $port }} }
+{{- with $agents.egressPorts }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+{{- range . }}
+        - { protocol: TCP, port: {{ . | int }} }
+{{- end }}
+{{- end }}
+{{- if $agents.allowBackendEgress }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-to-agents
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "ai-agents-carrier.name" $ }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ans }}
+      ports:
+        - { protocol: TCP, port: 8000 }
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $ans }}-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers
+        + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  validations:
+    # The token volume Kubernetes adds by itself has no audience, so a pod that
+    # would get access to the API server is refused here too.
+    - expression: >-
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v, has(v.configMap) || has(v.emptyDir) || has(v.persistentVolumeClaim) ||
+          (has(v.projected) && v.projected.sources.all(s,
+            has(s.serviceAccountToken) && has(s.serviceAccountToken.audience) &&
+            s.serviceAccountToken.audience == {{ ($.Values.agentIdentity).audience | default "carrier" | quote }})))
+      message: "agent pods may only use configMap, emptyDir, persistentVolumeClaim and carrier-audience token volumes"
+    - expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'carrier-agent'
+      message: "agent pods must run as the carrier-agent ServiceAccount"
+    - expression: "!has(object.spec.imagePullSecrets) || size(object.spec.imagePullSecrets) == 0"
+      message: "agent pods may not use imagePullSecrets"
+    - expression: >-
+        variables.containers.all(c,
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+          (!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))))
+      message: "agent pods may not read Secrets into the environment"
+{{- with $agents.allowedImages }}
+    - expression: >-
+        variables.containers.all(c, {{ toJson . }}.exists(i,
+          i.endsWith('/') ? c.image.startsWith(i)
+          : (c.image == i || c.image.startsWith(i + ':') || c.image.startsWith(i + '@'))))
+      message: "the image is not in agents.allowedImages"
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $ans }}-pods
+spec:
+  policyName: {{ $ans }}-pods
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ans }}
+---
+# The backend may write Secrets for Helm only. One of the ServiceAccount token
+# type would be filled with a credential by Kubernetes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $ans }}-secrets
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "has(object.type) && object.type == 'helm.sh/release.v1'"
+      message: "only Helm release records may be stored in the agents' namespace"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $ans }}-secrets
+spec:
+  policyName: {{ $ans }}-secrets
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ans }}
+---
+# Agents are reached inside the cluster only, under no address but their own.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $ans }}-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: >-
+        (!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0)
+      message: "agent services must be ClusterIP without externalIPs"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $ans }}-services
+spec:
+  policyName: {{ $ans }}-services
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ans }}
+{{- end }}

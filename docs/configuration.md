@@ -124,6 +124,7 @@
 | Variable | Default | Description |
 |---|---|---|
 | `SCRIPT_SANDBOX_IMAGE` | `python:3.12-slim` | Image of sandboxed `python` steps on the `docker` and `k8s` runtimes. Docker pulls it, without credentials, when the machine does not have it; a private image must be there already |
+| `SCRIPT_SANDBOX_NAMESPACE` | `AGENT_NAMESPACE` | Namespace of script pods (`k8s`). The chart sets it from `sandbox.namespace` |
 | `SCRIPT_SANDBOX_TIMEOUT` | `60` | Seconds a script may take |
 | `SCRIPT_SANDBOX_MEMORY_MB` | `512` | Memory of a script |
 | `SANDBOX_WORKSPACE_LIMIT_MB` | `10240` | Ephemeral storage for the workspace of a script (`k8s`) |

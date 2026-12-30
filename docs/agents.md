@@ -130,7 +130,8 @@ local` used to mean the old inline LangGraph agent) need switching to `k8s`.
 
 `k8s` refuses a chart outside `AGENT_HELM_CHART_ALLOWLIST` (when the list is
 set) and drops `helm_values` keys that set identity, mounts, env, privileges
-or placement.
+or placement. With the script sandbox in a namespace of its own, agents need
+one too: [Namespaces for scripts and agents](deployment.md#namespaces-for-scripts-and-agents).
 
 **Per-step runtime and add-ons.** A step (or an `agent_pool` entry of a
 dynamic step) may run the agent elsewhere and with other add-ons, without
