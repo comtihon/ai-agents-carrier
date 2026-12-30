@@ -47,13 +47,19 @@ impl GitHubNode {
                         number,
                         installation: subject.installation.clone(),
                         run_id: ctx.run_id.clone(),
-                        head,
-                        base,
+                        head: head.clone(),
+                        base: base.clone(),
                         text: cut(&of(&self.config.approve_when_ready), MAX_COMMENT),
                     };
                     followups.hold(&held).await?;
                 }
                 None => followups.let_go(repo, number).await?,
+            }
+            let passed = self.config.passed
+                || self.config.approve_when_ready.is_some()
+                || self.config.verdict == Some(Verdict::Approve);
+            if let Some(id) = result["review_id"].as_u64().filter(|_| passed) {
+                reviews::lift(&pull, &self.review_slugs().await?, &review, id).await?;
             }
         }
         Ok(Done::Result(result))
@@ -66,15 +72,9 @@ impl GitHubNode {
         repo: &Repo,
         number: u64,
     ) -> Result<Done> {
-        let app = self.options.app.as_deref();
         let writer = self.as_app(Place::TakeBack);
         let writer = self.github.writer(writer, main, repo, &Needs::REVIEW).await??;
-        // Those of the main App, too: it may have approved before the workflow
-        // got an App for its reviews.
-        let mut slugs = vec![self.github.app_slug().await?];
-        if let Some(app) = app {
-            slugs.push(self.github.slug_of(app).await?);
-        }
+        let slugs = self.review_slugs().await?;
         let base = self.config.expected_base_branch.as_ref().map(|template| render(Some(template), state));
         let void = if self.config.all { Void::All } else { Void::Outdated(base.as_deref()) };
         if self.config.all {
@@ -83,5 +83,15 @@ impl GitHubNode {
         }
         let pull = Pull { client: &writer, repo, number };
         reviews::dismiss(&pull, &slugs, void).await.map(Done::Result)
+    }
+
+    /// The step's App and the main one, too: it may have given reviews before
+    /// the workflow got an App for them.
+    async fn review_slugs(&self) -> Result<Vec<String>> {
+        let mut slugs = vec![self.github.app_slug().await?];
+        if let Some(app) = self.options.app.as_deref() {
+            slugs.push(self.github.slug_of(app).await?);
+        }
+        Ok(slugs)
     }
 }

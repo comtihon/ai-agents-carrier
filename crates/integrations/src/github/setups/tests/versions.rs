@@ -24,7 +24,7 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
     assert!(workflows.get("github-update-forks").await.unwrap().is_none());
 
     // Two texts were shipped as version 1.
-    for text in EARLIER {
+    for text in EARLIER.into_iter().filter(|text| text.contains("\nid: fix-pull-requests\n")) {
         install_first(text, json!({})).await;
         world.apply_forks(json!({})).await.unwrap();
         let steps = workflows.get("github-fix-pull-requests").await.unwrap().unwrap().steps;

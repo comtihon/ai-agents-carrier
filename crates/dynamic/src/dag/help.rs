@@ -51,6 +51,8 @@ impl Dag<'_> {
                 owns: Vec::new(),
                 datasources: Vec::new(),
                 helper: None,
+                optional: false,
+                when: None,
             },
             CreatedBy::Delegation,
         );
@@ -64,9 +66,19 @@ impl Dag<'_> {
         true
     }
 
-    /// Let go of `job_id` if it only looks something up. `false`: it does not.
-    pub(super) fn no_help_from(&mut self, job_id: &str, why: &str) -> bool {
-        let Some(asker) = self.record.job(job_id).and_then(|job| job.delegated_by.clone()) else { return false };
+    /// Let go of `job_id` if the work goes on without it: it only looks
+    /// something up, or is optional. `false`: neither.
+    pub(super) fn goes_on_without(&mut self, job_id: &str, why: &str) -> bool {
+        let Some(job) = self.record.job(job_id) else { return false };
+        let Some(asker) = job.delegated_by.clone() else {
+            if job.optional {
+                // The jobs after it see that in `upstream`.
+                self.set_status(job_id, JobStatus::Skipped);
+                self.record.log("optional_job_failed", Some(job_id), clip(why, 500));
+                return true;
+            }
+            return false;
+        };
         self.set_status(job_id, JobStatus::Skipped);
         self.record.log("no_help", Some(job_id), clip(why, 500));
         self.unanswered(&asker, "looking it up failed");

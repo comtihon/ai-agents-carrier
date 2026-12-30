@@ -287,6 +287,23 @@ pub struct JobSpec {
     /// and the job is told to go on without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper: Option<String>,
+    /// The step goes on when the job fails for good or needs a person; the jobs
+    /// after it are told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// Of an authored job: it is left out of the plan when this does not hold
+    /// for the state. What cannot be told leaves it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+impl JobSpec {
+    fn is_left_out(&self, state: &Object) -> bool {
+        let holds = |when: &String| {
+            Condition::parse(when).map_or(true, |when| when.try_eval(state, Missing::Fallback).unwrap_or(true))
+        };
+        !self.when.as_ref().is_none_or(holds)
+    }
 }
 
 /// A `dynamic` step's own fields. Unknown ones are ignored.
@@ -509,6 +526,15 @@ impl DynamicConfig {
         let twice = |what: &str, ids: Option<String>| ids.map(|ids| format!("{what} lists {ids} more than once"));
         found.extend(twice("agent_pool", repeated(self.agent_pool.iter().map(|a| a.agent_id.as_str()))));
         found.extend(twice("datasources", repeated(self.datasources.iter().map(|d| d.source_id.as_str()))));
+        for job in self.plan.iter().flatten() {
+            if job.category == JobCategory::Validation && (job.optional || job.when.is_some()) {
+                let why = "a check that did not happen must not look like one that passed";
+                found.push(format!("plan: job '{}': a validation job takes no optional or when: {why}", job.id));
+            }
+            if let Some(Err(error)) = job.when.as_ref().map(|when| Condition::parse(when)) {
+                found.push(format!("plan: job '{}': when: {error}", job.id));
+            }
+        }
         if self.plan.as_ref().is_some_and(Vec::is_empty) {
             found.push("plan is empty: list the jobs, or leave plan out to let the meta-agent plan".into());
         }
@@ -539,6 +565,25 @@ impl DynamicConfig {
                 return Err(format!("agent_pool: github_repositories of '{}' name no repository", entry.agent_id));
             }
             *listed = names;
+        }
+        Ok(())
+    }
+
+    /// Take the jobs out of the plan whose `when` does not hold. What waited for
+    /// one waits for what that one waited for.
+    pub(crate) fn leave_out_jobs(&mut self, state: &Object) -> Result<(), String> {
+        let Some(plan) = &mut self.plan else { return Ok(()) };
+        while let Some(at) = plan.iter().position(|job| job.is_left_out(state)) {
+            let gone = plan.remove(at);
+            for job in plan.iter_mut().filter(|job| job.depends_on.contains(&gone.id)) {
+                job.depends_on.retain(|id| *id != gone.id);
+                let inherited: Vec<_> = gone.depends_on.iter().filter(|id| !job.depends_on.contains(id)).collect();
+                let inherited: Vec<String> = inherited.into_iter().cloned().collect();
+                job.depends_on.extend(inherited);
+            }
+        }
+        if plan.is_empty() {
+            return Err("plan: no job is left, `when` holds for none".into());
         }
         Ok(())
     }

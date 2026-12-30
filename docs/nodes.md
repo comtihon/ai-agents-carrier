@@ -405,7 +405,7 @@ it when the work does not have a fixed shape.
 | `independent_of` | no | `[]` | Dynamic steps whose workers must not work in this one. See [roles](#dynamic-roles). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
-| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper)). When set, the meta-agent does not plan; it only reacts to events. |
+| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
 | `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
@@ -474,6 +474,26 @@ all repositories.
 `when` is for optional roles: a [condition](workflows.md#routing-routes-and-switch) on the state. The place stays empty
 unless it holds, also when it cannot be evaluated, and an agent that has the role then
 takes no other place of the pool either.
+
+**Jobs a plan can do without:**{#dynamic-optional-jobs} a job of the `plan` can be left out or
+fail without ending the step, such as a quick look for bugs that a validator checks:
+
+```yaml
+plan:
+  - {id: bugs, category: planning, agent_id: bug-spotter, title: Spot bugs, prompt: "…",
+     optional: true, when: "look['result'].get('changes_code') != False"}
+  - {id: qa, category: validation, agent_id: validator, title: Validate, prompt: "…",
+     depends_on: [bugs]}
+```
+
+- `when` is a [condition](workflows.md#routing-routes-and-switch) on the state at the start
+  of the step. If it does not hold, the job is left out, and the jobs that depend on it
+  depend on what it depended on. A condition that cannot be evaluated keeps the job.
+- `optional: true`: when the job fails for good or needs a person, it is `skipped` and the
+  step goes on. The jobs that depend on it find it in `upstream` with `output: null` and
+  the reason in `missing`. Waiting for quota is no failure.
+- Neither is allowed on a validation job: a check that did not happen must not look like
+  one that passed.
 
 **Asking another agent:**{#dynamic-helper} a job of the `plan` with `helper: <agent_id or role>` can
 answer once with `delegate: "<what to look up>"`. The helper gets the request as a job

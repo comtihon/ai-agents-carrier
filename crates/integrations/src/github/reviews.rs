@@ -3,7 +3,9 @@
 //!
 //! GitHub keeps counting an approval after a push unless the repository
 //! dismisses stale ones, and always when the pull request gets another base
-//! branch, so carrier takes back its own.
+//! branch, so carrier takes back its own. A request for changes blocks until
+//! the same App approves; carrier takes it back only when a later review passed,
+//! never because of a push: nobody has looked again by then.
 
 use carrier_core::{json, Error, Result, Value};
 use carrier_steps::{EffectKey, Effects};
@@ -161,7 +163,7 @@ pub(super) async fn submit(
     })))
 }
 
-/// Which approvals no longer say anything.
+/// Which reviews no longer say anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Void<'a> {
     /// A new review decides.
@@ -171,7 +173,8 @@ pub(super) enum Void<'a> {
     Outdated(Option<&'a str>),
 }
 
-/// Take back approvals of `slugs`, carrier's Apps.
+/// Take back approvals of `slugs`, carrier's Apps. Requests for changes stay:
+/// see [`lift`].
 pub(super) async fn dismiss(pull: &Pull<'_>, slugs: &[String], void: Void<'_>) -> Result<Value> {
     let Ok(At { head, base }) = pull.now().await? else { return Ok(json!({"dismissed": [], "head_sha": null})) };
     let (all, why) = match void {
@@ -179,25 +182,51 @@ pub(super) async fn dismiss(pull: &Pull<'_>, slugs: &[String], void: Void<'_>) -
         Void::Outdated(Some(reviewed)) if reviewed != base => (true, "The base branch changed after this approval."),
         Void::Outdated(_) => (false, "New commits were pushed after this approval."),
     };
-    let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut dismissed = Vec::new();
+    for (id, commit) in own_reviews(pull, slugs, "APPROVED").await? {
+        if all || commit != head {
+            pull.dismiss(id, why).await?;
+            dismissed.push(id);
+        }
+    }
+    Ok(json!({"dismissed": dismissed, "head_sha": head}))
+}
+
+/// Take back the requests for changes `slugs` made before review `passed`, which
+/// found nothing to change. An approval of the same App replaces them by itself,
+/// but not a comment, and not what another App of carrier's asked for.
+pub(super) async fn lift(pull: &Pull<'_>, slugs: &[String], review: &Review<'_>, passed: u64) -> Result<()> {
+    // Nobody has looked at what was pushed in the meantime.
+    let current = matches!(pull.now().await?, Ok(now) if review.mismatch(&now).is_none());
+    if current {
+        for (id, _) in own_reviews(pull, slugs, "CHANGES_REQUESTED").await? {
+            if id < passed {
+                pull.dismiss(id, "A later review by carrier found nothing to change.").await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Id and commit of the reviews in `state` that `slugs` gave.
+async fn own_reviews(pull: &Pull<'_>, slugs: &[String], state: &str) -> Result<Vec<(u64, String)>> {
+    let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
+    let mut found = Vec::new();
     for page in 1..=MAX_PAGES {
         let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
         let listed = pull.client.get(&path, "listing the reviews").await?;
         for review in items(&listed) {
             let login = text(&review["user"]["login"]);
-            let ours = review["state"] == "APPROVED" && own.iter().any(|own| login.eq_ignore_ascii_case(own));
-            let id = review["id"].as_u64().filter(|_| ours && (all || text(&review["commit_id"]) != head));
-            if let Some(id) = id {
-                pull.dismiss(id, why).await?;
-                dismissed.push(id);
+            let ours = review["state"] == state && own.iter().any(|own| login.eq_ignore_ascii_case(own));
+            if let Some(id) = review["id"].as_u64().filter(|_| ours) {
+                found.push((id, text(&review["commit_id"])));
             }
         }
         if items(&listed).len() < PAGE {
             break;
         }
     }
-    Ok(json!({"dismissed": dismissed, "head_sha": head}))
+    Ok(found)
 }
 
 #[cfg(test)]

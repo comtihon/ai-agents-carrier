@@ -1202,20 +1202,30 @@ as the checks of this commit are green and the pull request can be merged, witho
 run. It forgets about it when the head or the base branch changed, the pull request was
 closed, the run's rule was switched off, another review was given, or after 7 days.
 
-GitHub lets no App approve a pull request it opened itself; the review becomes a comment
-then. To approve what carrier's coders open, add an [additional App](#additional-apps) with
-only **Pull requests: write**, for example `approvals`, install it on the repositories and
-write `app: approvals` in every `submit_review` and `dismiss_reviews` step. Approvals held
-back for the checks are given as that App, too. If a branch rule requires an approval, this
-App's counts, so then nobody but carrier has to have looked at a change of carrier.
+A request for changes blocks the pull request until carrier takes it back, and carrier does
+that only when a later review passed: `approve` (also when GitHub makes a comment of it), a
+`comment` with `approve_when_ready`, or a `comment` with `passed: true`, for one that found
+nothing to change but shall not approve. A push, a new base branch, a review without a
+verdict or a run that ended early leave the request as it is. Requests of others are not
+touched.
 
-**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and with
-`app` those of the main App and of that one.
-GitHub keeps counting them after a push unless the branch's rules dismiss stale
-approvals, and always after the base branch was changed. By default it takes back those for
-other commits than the head; with `expected_base_branch` all of them if the pull request
-has another base branch now; with `all: true` all of them, before a new review. Reviews of others are not touched. Carrier recognises its own by the name
-GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does not answer.
+GitHub lets no App approve a pull request it opened itself, nor request changes on it; the
+review becomes a comment then, which blocks nothing. To review what carrier's coders open,
+add an [additional App](#additional-apps) with only **Pull requests: write**, for example
+`approvals`, install it on the repositories and write `app: approvals` in every
+`submit_review` and `dismiss_reviews` step. Approvals held back for the checks are given as
+that App, too. If a branch rule requires an approval, this App's counts, so then nobody but
+carrier has to have looked at a change of carrier.
+
+**`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and
+with `app` those of the main App and of that one. GitHub keeps counting an approval after a
+push unless the branch's rules dismiss stale approvals, and always after the base branch was
+changed. By default it takes back those for other commits than the head; with
+`expected_base_branch` all of them if the pull request has another base branch now; with
+`all: true` all of them, before a new review. Requests for changes stay until a review
+[passes](#github-steps-review). Reviews of others are not touched. Carrier recognises its
+own by the name GitHub gives for the App; `GITHUB_APP_SLUG` is used only while GitHub does
+not answer.
 
 **`operation: check_pr_open`** ends the run cleanly when the pull request has
 already been closed or merged.  Use it as a guard step before expensive
@@ -1428,6 +1438,7 @@ as it is now:
 {"mergeable": true, "state": "unstable", "head_sha": "…", "base_branch": "staging", "reason": null,
  "internal_sources": false,
  "changed_files": 3,
+ "changes_code": true,
  "workflows_outdated": false,
  "checks": {"state": "red", "pending": [], "only_base_failures": true,
             "failing": [{"name": "deploy", "conclusion": "failure", "url": "…", "fails_on_base": true}]}}
@@ -1442,6 +1453,15 @@ as it is now:
   pull request. `true` only for one that a person opened from a branch of the repository,
   in a private repository or one listed in the policy's `research_in_public_repos`. What
   GitHub does not say counts as public.
+- `changes_code` is `false` only when every changed file is changed in place, and every
+  changed line is the line it replaces with only a higher version, in a manifest, a
+  `Dockerfile`, a runtime version file or YAML. A lock file counts as no code only next to a
+  changed manifest, whoever opened the pull request. Everything else is code: an added,
+  deleted or renamed file, a new dependency, another image name, a lower version, four
+  numbers such as an address, a bare number that can be a port, another hash or digest
+  without a higher version next to it, a timeout, and any YAML or TOML file whose diff shows
+  a script. So is what cannot be told: no files, more than 300, a diff GitHub cut off.
+  Nobody compares a lock file or the hash of an action with the version it claims to be.
 - `checks.state` is `green`, `red`, `pending`, `none` (nothing reported) or
   `unknown` (too many to read). Carrier's own checks are left out.
 - `fails_on_base` says whether the same check fails on the head of the base
