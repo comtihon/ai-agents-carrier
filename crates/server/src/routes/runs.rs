@@ -217,6 +217,9 @@ struct ApproveRequest {
     /// A note for whoever goes on with the work.
     #[serde(default)]
     reason: Option<String>,
+    /// `approval_request` of the run they were shown.
+    #[serde(default)]
+    request: Option<String>,
 }
 
 async fn approve(
@@ -225,8 +228,8 @@ async fn approve(
     Param(id): Param<String>,
     body: Option<Json<ApproveRequest>>,
 ) -> ApiResult {
-    let ApproveRequest { corrections, reason } = body.map(|Json(body)| body).unwrap_or_default();
-    let decision = Decision { corrections: corrections.unwrap_or_default(), reason, ..decision(&caller) };
+    let ApproveRequest { corrections, reason, request } = body.map(|Json(body)| body).unwrap_or_default();
+    let decision = Decision { corrections: corrections.unwrap_or_default(), reason, request, ..decision(&caller) };
     shown(app.runs.approve(&caller, &id, decision).await?)
 }
 
@@ -234,6 +237,8 @@ async fn approve(
 struct RejectRequest {
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
 }
 
 async fn reject(
@@ -242,8 +247,8 @@ async fn reject(
     Param(id): Param<String>,
     body: Option<Json<RejectRequest>>,
 ) -> ApiResult {
-    let reason = body.and_then(|Json(body)| body.reason);
-    let decision = Decision { reason, ..decision(&caller) };
+    let RejectRequest { reason, request } = body.map(|Json(body)| body).unwrap_or_default();
+    let decision = Decision { reason, request, ..decision(&caller) };
     shown(app.runs.reject(&caller, &id, decision).await?)
 }
 

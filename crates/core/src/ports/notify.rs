@@ -27,6 +27,8 @@ pub struct Suspension<'a> {
     pub step_id: &'a str,
     /// Tells the visits of a step apart, see [`carrier_graph::NodeContext::id`].
     pub visit: u32,
+    /// The visit as the engine names it, never used again in the run.
+    pub token: u64,
     /// The step runs again after a crash: what was sent is not sent again.
     pub replayed: bool,
     pub state: &'a Object,
@@ -37,6 +39,7 @@ impl<'a> Suspension<'a> {
         Self {
             run_id: &ctx.run_id,
             step_id: &ctx.node,
+            token: ctx.id,
             visit: u32::try_from(ctx.id).unwrap_or(u32::MAX),
             replayed: crate::step::is_replay(ctx),
             state: &ctx.state,

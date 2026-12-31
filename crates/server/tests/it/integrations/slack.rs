@@ -64,8 +64,38 @@ async fn a_button_approves_the_run_and_says_so_in_its_thread() {
     let stored = api.app.services.run_store.get(&run).await.unwrap().unwrap();
     let stored = serde_json::to_value(stored).unwrap().to_string();
     assert!(stored.contains("\"U1\"") && stored.contains("slack"), "{stored}");
-    // Slack signed it, so carrier knows who it was.
-    assert!(stored.contains("\"verified\":true"), "{stored}");
+    // Slack signed it, but nobody asked which user of carrier it was.
+    assert!(!stored.contains("\"verified\":true"), "{stored}");
+}
+
+#[tokio::test]
+async fn a_button_approves_what_takes_a_login_for_a_user_and_the_request_it_showed() {
+    let (api, chat) = with_chat().await;
+    let mut workflow = gated("guarded", None);
+    workflow["steps"][0]["login_required"] = json!(true);
+    save(&api, workflow).await;
+    let started = api.post("/api/v1/workflows/runs", json!({ "workflow_id": "guarded", "user_request": "x" })).await;
+    let run = started.expect(200)["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/workflows/runs/{run}");
+    let shown = api.until(&path, "/status", "waiting_approval").await;
+    let button = format!("{run}#{}", shown["approval_request"].as_str().unwrap());
+    let press = async |value: &str, count: usize| {
+        let before = chat.0.lock().unwrap().len();
+        send(&api, "interactive", &click("approve", value)).await.expect(200);
+        said(&chat, before, count).await.pop().unwrap()
+    };
+    let unknown = press(&button, 1).await;
+    assert!(unknown.contains("does not know you by your Slack email"), "{unknown}");
+    let ada = User { sub: "ada".into(), email: Some("ada@example.com".into()), ..User::default() };
+    api.app.services.store.repository::<User>().put(&ada).await.unwrap();
+    for old in [run.clone(), format!("{run}#before")] {
+        let refused = press(&old, 2).await;
+        assert!(refused.contains("not what the run asks now"), "{refused}");
+    }
+    assert_eq!(api.get(&path).await.expect(200)["status"], "waiting_approval");
+    press(&button, 1).await;
+    let done = api.until(&path, "/status", "completed").await;
+    assert_eq!(done["intermediate_outputs"]["approval_history"][0]["verified"], true);
 }
 
 /// Once somebody is limited, a click counts for the user of carrier behind it.

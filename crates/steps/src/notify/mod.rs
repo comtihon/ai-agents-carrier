@@ -11,7 +11,7 @@ use carrier_core::ports::{ChatAddon, KeyValueStore, Messaging, Notifier, SecretS
 use carrier_core::{Object, Value};
 use carrier_net::HttpClient;
 
-pub use questions::button;
+pub use questions::{button, request_id};
 pub use text::{split_number, truncate, BLOCK_TEXT_LIMIT};
 pub use webhook::NotifySpec;
 

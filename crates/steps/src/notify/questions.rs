@@ -1,5 +1,8 @@
-use carrier_core::ports::{ChatAddon, Messaging, Suspension};
+use std::collections::BTreeMap;
+
+use carrier_core::ports::{ChatAddon, Messaging, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
+use carrier_net::jws::{encode, sha256};
 use carrier_net::mask::mask_value;
 
 use super::text::{numbered, render_payload, truncate, BLOCK_TEXT_LIMIT};
@@ -9,6 +12,8 @@ use crate::template;
 /// Run state that remembers the thread questions of the run are asked in; the
 /// chat webhook finds the waiting run by it.
 const THREAD: &str = "_slack_ask_context_ts";
+/// Leaves room in the block for the solution.
+const QUESTION_LIMIT: usize = 1500;
 const CHANNEL: &str = "_slack_ask_context_channel";
 
 /// Post questions: with the add-on's own template, into the run's thread, or
@@ -130,11 +135,32 @@ fn decision_blocks(
             json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": format!("<{link}|Open the run>") }] }),
         );
     }
+    let about = format!("{}#{}", at.run_id, request_id(at.token, payload));
     blocks.push(json!({ "type": "actions", "elements": [
-        button("approve", yes(payload, decisions), "primary", at.run_id),
-        button("reject", "Reject", "danger", at.run_id),
+        button("approve", yes(payload, decisions), "primary", &about),
+        button("reject", "Reject", "danger", &about),
     ] }));
     Value::Array(blocks)
+}
+
+/// Names what a person is asked: the visit of the step, and all they are
+/// shown. An answer that names another request is about something else.
+pub fn request_id(token: u64, payload: &Object) -> String {
+    let shown: BTreeMap<&String, &Value> = payload.iter().filter(|(key, _)| *key != NOT_SENT).collect();
+    let digest = sha256(json!([token, sorted(&json!(shown))]).to_string());
+    encode(&digest[..12])
+}
+
+/// The same for any order of keys: a store may change it.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields: BTreeMap<&String, Value> = fields.iter().map(|(key, value)| (key, sorted(value))).collect();
+            fields.into_iter().map(|(key, value)| (key.clone(), value)).collect::<Object>().into()
+        }
+        Value::Array(all) => all.iter().map(sorted).collect(),
+        other => other.clone(),
+    }
 }
 
 /// What the button that agrees says; the same as in the UI.
@@ -199,12 +225,14 @@ fn stuck_text(payload: &Object) -> Option<String> {
         return None;
     }
     let question = payload.get("question").map(as_text).unwrap_or_default();
-    let mut lines = vec![question];
-    lines.extend(solution_lines(&Value::Object(payload.clone())));
-    // Shown in the UI: a diff cut short would look like all of it.
+    let mut lines = Vec::new();
+    // Shown in the UI: a diff cut short would look like all of it. First,
+    // because the end of a long text is cut.
     if payload.get("diff").is_some_and(|diff| !as_text(diff).is_empty()) {
         lines.push("_Open the run to see the exact change before you approve it._".into());
     }
+    lines.push(truncate(&question, QUESTION_LIMIT));
+    lines.extend(solution_lines(&Value::Object(payload.clone())));
     Some(lines.join("\n"))
 }
 

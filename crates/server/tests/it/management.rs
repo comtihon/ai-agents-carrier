@@ -302,9 +302,14 @@ async fn what_takes_a_known_person_is_not_approved_by_a_tool() {
     }
     let link = format!("/api/v1/callbacks/{}/approve", run["id"].as_str().unwrap());
     guarded.call(None, "GET", &link, json!({})).await.expect(403);
-    until("waiting_approval").await;
+    let asked = until("waiting_approval").await["approval_request"].clone();
+    let approve = format!("{path}/approve");
+    for request in [Value::Null, json!("another")] {
+        guarded.call(Some(&bob), "POST", &approve, json!({ "request": request })).await.expect(409);
+    }
 
-    guarded.call(Some(&bob), "POST", &format!("{path}/approve"), json!({ "reason": "fine" })).await.expect(200);
+    let fine = json!({ "reason": "fine", "request": asked });
+    guarded.call(Some(&bob), "POST", &approve, fine).await.expect(200);
     let shown = until("completed").await;
     let given = &shown["intermediate_outputs"]["approval_history"][0];
     assert_eq!((&given["verified"], &given["approver_id"]), (&json!(true), &json!("bob")), "{given}");

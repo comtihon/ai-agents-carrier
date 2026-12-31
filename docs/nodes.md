@@ -592,7 +592,8 @@ for (see [roles](#dynamic-roles)) always ends the step.
   first. The request names the number: half of the budget, and what was used
   beyond it. Approved, it counts for this pull request only, and the stopped jobs
   start again. Rejected, the step ends as above. Every further amount is asked for
-  again.
+  again. Whoever may decide approvals may allow it, also with a tool: they could change
+  the limit in the workflow as well.
 * `tokens_used` is `{input, cached_input, output, total}`: `cached_input` is
   part of `input`, `total` is `input + output`. `usage_unknown_jobs` lists the
   jobs with an attempt that did not say what it used, or was cut off; the real
@@ -1204,7 +1205,7 @@ UI, in Slack, through the REST API or through the callback URLs.
 | `notify` | no | — | HTTP notification when the run pauses: `url` (required), `method` (default `POST`), `headers`, `auth` (`bearer` with `token`, or `basic` with `username` / `password`), `payload`. Templated, with `{run_id}`, `{approve_url}` and `{reject_url}` added. |
 | `output_key` | no | `approved` | Where the boolean decision goes. Use distinct keys for several approvals. |
 | `slack_notifications`, `slack_channel` | no | — | Post the request with Approve / Reject buttons to the approvals channel, or to one of its own, without a `notify`. If Slack refuses it, the request in the UI says so (`notification_error`). |
-| `login_required` | no | `false` | Only somebody carrier knows may approve: signed in to carrier, or with the button in Slack while `SLACK_SIGNING_SECRET` is set. The callback URL, API keys and tools (MCP, chat) are refused, because an agent could use them; everybody who may decide can reject. Without authentication in carrier only the button in Slack is left. |
+| `login_required` | no | `false` | Only somebody carrier knows may approve: signed in to carrier, or with carrier's button in Slack while `SLACK_SIGNING_SECRET` is set and if their Slack email is the one of a user of carrier. The callback URL, API keys and tools (MCP, chat) are refused; everybody who may decide can reject. This does not stop an agent that was given a person's own login token: with it, a request to the REST API is that person's. Without authentication in carrier only the button in Slack is left. |
 | `about` | no | — | What exactly is approved, such as a digest. Templated, and stored in `approval_history` with the decision. |
 | `answer_key` | no | — | State key for `{approved, about, reason}`, for the agents that go on. |
 | `restart_loops` | no | `false` | Every answer lets `max_loops` of all steps count from zero: a person decided that the loop goes on. |
@@ -1220,18 +1221,24 @@ state, so a reviewer can edit a value before the run goes on.
 **Resume:**
 
 ```
-POST /api/v1/workflows/runs/{run_id}/approve   body: {"corrections": {...}, "reason": "..."}   (authenticated)
-POST /api/v1/workflows/runs/{run_id}/reject    body: {"reason": "..."}         (authenticated)
+POST /api/v1/workflows/runs/{run_id}/approve   body: {"corrections": {...}, "reason": "...", "request": "..."}   (authenticated)
+POST /api/v1/workflows/runs/{run_id}/reject    body: {"reason": "...", "request": "..."}   (authenticated)
 POST /api/v1/callbacks/{run_id}/approve        (no auth: the run id is the secret)
 POST /api/v1/callbacks/{run_id}/reject         body: {"reason": "..."}
 ```
+
+`request` is `approval_request` of the run as it was shown. A run may ask several times;
+an answer that names another request than the open one is refused (409). The UI and the
+buttons in Slack always send it, and what has `login_required` is not approved without it.
 
 **A request to agree to a solution.** With `type: stuck` in `interrupt_payload` the UI
 and Slack show its fields with a name of their own, and offer *Apply*, or *Try again*
 when there is no solution: `question` (what is in the way), `do_first`, `solution`,
 `then`, `diff`, `repository`, `pull_request` and `head_sha`. Such a request ends by
 itself when the pull request that started the run is closed or its head is another
-than `head_sha`: the run is `cancelled`.
+than `head_sha`: the run is `cancelled`. If the workflow set a label with the request,
+name it in `label`: it is removed when a new commit withdraws the request, so that
+rules which exclude it see the pull request again.
 
 **Approval in Slack.** Point `notify` at Slack's `chat.postMessage`. Reference
 the bot token as `{slack_bot_token}` in `headers` or `auth` instead of storing

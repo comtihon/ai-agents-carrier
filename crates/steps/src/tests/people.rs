@@ -9,7 +9,7 @@ use carrier_store::MemoryStore;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::notify::{NotifyConfig, SuspensionNotifier};
+use crate::notify::{request_id, NotifyConfig, SuspensionNotifier};
 use crate::testing::{build, context, object, FakeChat, FakeLlm, Secrets};
 use crate::{AskContext, HumanApproval, MetaLlm};
 
@@ -145,7 +145,7 @@ async fn an_addon_template_replaces_the_message() {
     let llm = FakeLlm::new([Ok("short".to_owned()), Err(Error::Unavailable("down".into()))]);
     let notifier = notifier(&chat, Some(llm));
     let state = object(json!({"plan": "say \"hi\"", "long": long}));
-    let at = Suspension { run_id: "run-7", step_id: "s", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "run-7", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
     let addon = |payload: Value| ChatAddon {
         slack_notifications: true,
         slack_channel: Some("C9".into()),
@@ -171,7 +171,7 @@ async fn open_decisions_come_with_buttons() {
     let chat = Arc::new(FakeChat::default());
     let notifier = notifier(&chat, None);
     let state = object(json!({"request": "Fix it"}));
-    let at = Suspension { run_id: "run-7", step_id: "dyn", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "run-7", step_id: "dyn", visit: 1, token: 1, replayed: false, state: &state };
     let payload = object(json!({"decisions": [{"kind": "plan", "summary": "Two jobs", "payload": {"actions": [
         {"kind": "add_jobs", "jobs": [{"id": "j1", "category": "code", "agent_id": "dev", "title": "Do", "depends_on": ["j0"]}]},
         {"kind": "remove", "job_ids": ["j2"]},
@@ -185,7 +185,9 @@ async fn open_decisions_come_with_buttons() {
     assert_eq!(body["blocks"][1]["text"]["text"], "*[plan]* Two jobs\n• `j1` code → *dev*: Do (after j0)\n• remove j2");
     assert_eq!(body["blocks"][2]["elements"][0]["text"], "<https://ui.example/#run=run-7|Open the run>");
     let buttons = &body["blocks"][3]["elements"];
-    assert_eq!((&buttons[0]["action_id"], &buttons[1]["value"]), (&json!("approve"), &json!("run-7")));
+    assert_eq!(buttons[0]["action_id"], "approve");
+    // Which request of the run it is about.
+    assert_eq!(buttons[1]["value"], format!("run-7#{}", request_id(1, &payload)));
 }
 
 #[tokio::test]
@@ -224,7 +226,7 @@ async fn every_action_of_a_plan_is_a_line() {
     for (gate, lines) in [(gate, expected.join("\n")), (empty, "[plan] Research first".into())] {
         let chat = Arc::new(FakeChat::default());
         let state = object(json!({}));
-        let at = Suspension { run_id: "run-1", step_id: "develop", visit: 1, replayed: false, state: &state };
+        let at = Suspension { run_id: "run-1", step_id: "develop", visit: 1, token: 1, replayed: false, state: &state };
         let addon = ChatAddon { slack_channel: Some("C-team".into()), ..ChatAddon::default() };
         notifier(&chat, None).decisions(at, &addon, &object(gate)).await;
         let post = chat.posts().remove(0);
@@ -239,7 +241,7 @@ async fn every_action_of_a_plan_is_a_line() {
 async fn a_template_for_decisions_gets_the_plan() {
     let chat = Arc::new(FakeChat::default());
     let state = object(json!({}));
-    let at = Suspension { run_id: "r", step_id: "develop", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "r", step_id: "develop", visit: 1, token: 1, replayed: false, state: &state };
     let addon = ChatAddon { slack_payload: Some(r#"{"text": "{plan}"}"#.into()), ..ChatAddon::default() };
     let gate = object(json!({"type": "dynamic_approval", "plan": "[plan] Research first", "decisions": []}));
     notifier(&chat, None).decisions(at, &addon, &gate).await;
@@ -264,7 +266,8 @@ async fn a_request_shows_what_to_do_and_keeps_the_answer() {
     assert_eq!(blocks.last().unwrap()["elements"][0]["text"]["text"], "Apply");
     let text = blocks[1]["text"]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("No key\n*Do this first:* Add it\n*Proposed solution:* use the key\n_Open the run"),
+        text.starts_with("_Open the run to see")
+            && text.ends_with("_\nNo key\n*Do this first:* Add it\n*Proposed solution:* use the key"),
         "{text}"
     );
 
@@ -291,4 +294,26 @@ async fn a_request_shows_what_to_do_and_keeps_the_answer() {
     let (interrupt, update) = suspended(node.run(context(state)).await.unwrap());
     assert!(interrupt["payload"]["notification_error"].as_str().unwrap().contains("not_in_channel"), "{interrupt}");
     assert_eq!(update, json!({}));
+}
+
+#[test]
+fn a_request_is_named_by_its_visit_and_what_it_shows() {
+    let shown = object(json!({"question": "Go?", "diff": "+1"}));
+    let id = request_id(7, &shown);
+    assert_eq!(id, request_id(7, &object(json!({"diff": "+1", "question": "Go?", "notification_error": "x"}))));
+    assert_ne!(id, request_id(8, &shown));
+    assert_ne!(id, request_id(7, &object(json!({"question": "Go?", "diff": "+2"}))));
+}
+
+#[tokio::test]
+async fn a_long_question_hides_nothing_that_matters() {
+    let chat = Arc::new(FakeChat::default());
+    let state = object(json!({}));
+    let at = Suspension { run_id: "r", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
+    let card = object(json!({"type": "stuck", "question": "x".repeat(9000), "solution": "commit it", "diff": "+1"}));
+    let addon = ChatAddon { slack_notifications: true, ..ChatAddon::default() };
+    notifier(&chat, None).decisions(at, &addon, &card).await;
+    let post = chat.posts().remove(0);
+    let text = post["body"]["blocks"][1]["text"]["text"].as_str().unwrap();
+    assert!(text.contains("Open the run to see") && text.contains("commit it"), "{text}");
 }

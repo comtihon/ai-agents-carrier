@@ -128,14 +128,15 @@ impl Waiting {
         }
     }
 
+    /// Whether only somebody carrier knows may approve it.
+    pub fn needs_login(&self) -> bool {
+        matches!(self, Self::Approval { payload, .. } if payload.get(LOGIN_REQUIRED) == Some(&true.into()))
+    }
+
     /// Whether `resume` approves what takes a person carrier knows, without one.
     pub fn lacks_login(&self, resume: &Resume) -> bool {
-        match (self, resume) {
-            (Self::Approval { payload, .. }, Resume::Decision(decision)) => {
-                payload.get(LOGIN_REQUIRED) == Some(&true.into()) && decision.approved && !decision.verified
-            }
-            _ => false,
-        }
+        let approves = matches!(resume, Resume::Decision(decision) if decision.approved && !decision.verified);
+        approves && self.needs_login()
     }
 
     /// Whether `resume` answers what this step waits for.
@@ -173,9 +174,13 @@ pub struct Decision {
     /// RFC 3339.
     pub decided_at: Option<String>,
     /// Carrier knows who decided: they are signed in, or Slack signed the
-    /// click. Never true for a link that anybody may open, nor for a tool call,
+    /// click of somebody with the email of a user. Never true for a link that anybody may open, nor for a tool call,
     /// which an agent may have made in a person's name.
     pub verified: bool,
+    /// The request they were shown. An answer to another one than the run
+    /// waits for now is refused; not stored.
+    #[serde(skip)]
+    pub request: Option<String>,
 }
 
 /// The value a suspended step is continued with.
