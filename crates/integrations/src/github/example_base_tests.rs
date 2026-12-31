@@ -211,7 +211,7 @@ fn own(earlier: &str) -> &'static str {
     steps.extend(red[1..].iter().cloned());
     steps.insert(1, red[0].clone());
     for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
-        step["limits"] = json!({"max_review_rounds": 2, "token_budget": 30_000_000});
+        step["limits"] = json!({"max_review_rounds": 2, "token_budget": 45_000_000, "ask_for_tokens": true});
         if step["id"] == "repair" {
             step["agent_pool"][0]["mcp_access"] = coder_access();
         }
@@ -224,6 +224,20 @@ fn own(earlier: &str) -> &'static str {
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
+/// The shipped workflow as it ended before it asked people in Approvals, with a
+/// comment and a label. That part is no recipe, see `example_ask_tests`.
+fn without_asking(mut steps: HashMap<String, Value>) -> HashMap<String, Value> {
+    let asking = ["ask_person", "ask_workflow", "look", "which", "needs_approval", "approvable", "resume"];
+    let claims = ["claim_commit", "resume_commit", "unclaim", "unclaim_workflow"];
+    steps.retain(|id, _| !asking.contains(&id.as_str()) && !claims.contains(&id.as_str()));
+    for step in steps.values_mut().filter(|step| step["output_key"] == "told") {
+        step.as_object_mut().unwrap().shift_remove("output_key");
+        step["next"] = json!("needs_human");
+    }
+    steps.get_mut("needs_human").unwrap()["next"] = json!("END");
+    steps
+}
+
 /// Followed to the letter it gives the shipped workflow, but for what is about
 /// forks. (Texts for people and agents may differ.)
 #[test]
@@ -233,7 +247,7 @@ fn the_recipes_give_the_shipped_workflow() {
         let steps = workflow["steps"].as_array().unwrap().clone();
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
-    let shipped = steps(EXAMPLE);
+    let shipped = without_asking(steps(EXAMPLE));
     for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()).chain(red_branch().0) {
         assert_eq!(
             with(step.clone(), json!({"text": null})),

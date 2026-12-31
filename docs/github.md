@@ -706,7 +706,7 @@ your own workflow from it, bring it to version 2 in this order:
 4. In the step `repair`, give the coder's entry in `agent_pool` the
    [`mcp_access`](#agents-never) of a coder, and keep `github_fallback_app: workflows` if you
    have a second App. In `validate` and `repair`, set
-   `limits: {max_review_rounds: 2, token_budget: 30000000}`: more tokens than that for one pull
+   `limits: {max_review_rounds: 2, token_budget: 45000000, ask_for_tokens: true}`: more tokens than that for one pull
    request need a person.
 5. [What version 4 adds](#own-workflow-4): checks that run again after a failure of a
    runner, and edits of workflow files that are corrected instead of left to a person. Then
@@ -1605,6 +1605,7 @@ templates in them are refused when it is saved.
 | `paths` | Required. Globs of the files it may touch. |
 | `allow` | Kinds of change, see the rules. `scripts` only when listed. |
 | `checked` | `commit_change` only: the `result` of `check_change`. |
+| `approved_by` | `commit_change` only: a `human_approval` step whose approval counts instead of the rules. See below. |
 | `app` | The [additional App](#additional-apps) that commits. Everything is read with the main App. |
 
 | `result.status` | What it means |
@@ -1617,12 +1618,35 @@ templates in them are refused when it is saved.
 | `unavailable` | The App is missing, not installed on the repository or lacks a permission. `reason` says which. |
 
 `check_change` also returns `head_sha`, `base_sha`, `files`, `diff` (complete,
-against the base branch), `digest`, and `rounds_left`: how often this step may still run
+against the base branch), `digest`, `approvable` (a person may approve it although it is
+refused: it is about workflow files, the diff is complete and the App can commit), and `rounds_left`: how often this step may still run
 before its `max_loops`, if it has one, for a route that lets the proposer try again. `commit_change` makes the files and
 applies the rules again and commits only if head and digest are what was checked.
 It never uses force, never writes to a protected branch or a fork, and repeated
 after a restart it recognises its commit. In between is the place for a reviewer:
 an agent that gets the `diff`, or a `human_approval`.
+
+**What the rules refuse** can still be committed when a person approves exactly that:
+
+```yaml
+- id: ask_workflow
+  type: human_approval
+  interrupt_payload:
+    type: stuck
+    repository: "{github_event.repo}"
+    head_sha: "{check.result.head_sha}"
+    question: "{check.result.reason}"
+    diff: "{check.result.diff}"
+  login_required: true
+  about: "{check.result.digest}"
+  output_key: commit_it
+```
+
+`commit_change` with `approved_by: ask_workflow` looks at the last decision of that step
+in `approval_history`. It counts only if it is an approval of somebody carrier knows
+(`login_required`) and `about` is the digest of the change that is about to be committed. The
+digest covers the pull request, its head, the files and the rules, so an approval is worth
+nothing after a push. The commit message names who approved.
 
 When the pull request conflicts with its base branch in these files only, the
 edits are about the base branch's version, and the commit is the merge. A

@@ -1,6 +1,7 @@
 //! `check_change` and `commit_change`.
 
-use carrier_core::{json, Error, Result};
+use carrier_core::interrupt::APPROVAL_HISTORY;
+use carrier_core::{json, Error, Result, Value};
 use carrier_expr::render_value;
 use carrier_graph::NodeContext;
 
@@ -23,7 +24,10 @@ impl GitHubNode {
         let Some(policy) = &self.options.policy else { return Err(Error::internal("a change without a policy")) };
         let change = render_value(&self.config.change, state);
         let (github, app, number) = (&*self.github, self.as_app(Place::Head(waiting.number)), waiting.number);
-        let task = sync::Task { github, client, app, repo, number, change: &change, policy };
+        let history = state.get(APPROVAL_HISTORY).unwrap_or(&Value::Null);
+        let approval = self.config.approved_by.as_deref().and_then(|step| sync::Approval::of(history, step));
+        let task =
+            sync::Task { github, client, app, repo, number, change: &change, policy, approval: approval.as_ref() };
         let answer = match self.config.operation {
             Operation::CommitChange => task.commit(&render_value(&self.config.checked, state)).await,
             _ => task.check().await,

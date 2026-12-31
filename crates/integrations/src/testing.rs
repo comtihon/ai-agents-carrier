@@ -187,6 +187,8 @@ pub struct Starter {
     pub runs: Arc<Runs>,
     pub started: Mutex<Vec<StartRun>>,
     pub refuse: Mutex<Option<Error>>,
+    /// What waiting runs show a person.
+    pub cards: Mutex<HashMap<String, Object>>,
 }
 
 impl Starter {
@@ -197,6 +199,18 @@ impl Starter {
 
 #[async_trait]
 impl RunStarter for Starter {
+    async fn card(&self, run_id: &str) -> Result<Option<Object>> {
+        Ok(self.cards.lock().unwrap().get(run_id).cloned())
+    }
+
+    async fn withdraw(&self, run_id: &str, _: &str) -> Result<bool> {
+        let was_open = self.cards.lock().unwrap().remove(run_id).is_some();
+        for run in self.runs.0.lock().unwrap().iter_mut().filter(|run| was_open && run.id == run_id) {
+            run.status = RunStatus::Cancelled;
+        }
+        Ok(was_open)
+    }
+
     async fn start(&self, request: StartRun) -> Result<String> {
         if let Some(error) = self.refuse.lock().unwrap().clone() {
             return Err(error);

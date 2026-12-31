@@ -560,7 +560,8 @@ takes `carrier-approved` away, and the result is validated again. When only chec
 that fail on the fork as well, `carrier-fork-merge.yml` cannot merge, because it waits for
 a green CI. carrier says so once on the pull request, and you merge.
 
-The token budget of one update is 30 million, cached input included. To change it, edit
+The token budget of one update is 45 million, cached input included. When it is used up you are asked for
+more in Approvals, for that update only. To change it, edit
 `limits.token_budget` in the workflow `github-fix-pull-requests`; it is the limit for every
 pull request that workflow works on.
 
@@ -784,9 +785,20 @@ Pull requests with `carrier-waiting` wait for a repair of the base branch and go
 by themselves. A `fix-pull-requests` you imported before carrier 2.0 does not do that: import
 it again.
 
-Pull requests with `carrier-needs-human` wait for you: the comment says for what.
-Remove the label after you solved it, and carrier
-[starts again](github.md#label-removed), for the same commit, too.
+Pull requests with `carrier-needs-human` wait for you: the comment says for what. The
+same is in Approvals, and in Slack if a channel is set up, with a solution if carrier
+knows one. Do what it asks first, then:
+
+- **Apply** (or **Try again**): carrier goes on with the branch as it is then. Reviewer and
+  checks have to pass as always.
+- **Reject**: carrier leaves the pull request to you.
+
+A new commit, a merge or closing the pull request withdraws the request. Removing the
+label [starts the work anew](github.md#label-removed). Until one of these happens the request stays open, and no
+other run works on the pull request.
+
+An edit of a workflow file that carrier's rules do not allow is shown as a diff. Once you
+approve it, carrier commits exactly that. This takes a login or the button in Slack.
 
 ## Troubleshooting
 

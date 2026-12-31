@@ -14,6 +14,7 @@ mod approval;
 mod apps;
 mod apps_admin;
 mod base;
+mod cards;
 mod check_logs;
 mod code_changes;
 mod config;

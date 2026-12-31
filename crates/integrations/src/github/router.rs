@@ -230,6 +230,7 @@ impl Router {
             if policy.needs_pull_request() || may_be_base_fix(&event) || may_be_fork_update(&event) {
                 merge::enrich(&client, &repo, &mut event, &policy).await;
             }
+            self.drop_cards(&client, &repo, &policy, &event).await?;
             outcomes.push(self.apply(&client, &repo, &policy, &event).await?);
             outcomes.extend(self.resume(&client, &repo, &policy, &event).await?);
         }

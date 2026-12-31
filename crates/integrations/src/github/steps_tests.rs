@@ -98,7 +98,8 @@ async fn comments_and_labels() {
     let update = done(run(&comment, state).await);
     assert_eq!(
         update["step"],
-        json!({"ok": true, "operation": "comment", "repo": "acme/api", "number": 7, "result": {"id": 1}})
+        json!({"ok": true, "operation": "comment", "repo": "acme/api", "number": 7,
+               "result": {"id": 1, "text": "Working on T"}})
     );
     assert_eq!(hub.api.bodies(&format!("POST {issue}/comments")).await, [json!({"body": "Working on T"})]);
     done(run(&node(&hub, json!({"operation": "add_labels", "labels": "triaged, busy"})), payload()).await);
