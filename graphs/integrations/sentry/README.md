@@ -13,7 +13,7 @@ is never touched by it. See `docs/integration-packs.md` for the mechanism.
 
 The workflows use only the built-in agent `carrier-default`, so they need no
 agent definition of their own. A default workflow has no owner, so the agent
-runs inside carrier on its configured LLM (see `app/application/default_agent.py`).
+runs inside carrier on its configured LLM.
 It gets GitHub through the `github` server of `MCP_INTEGRATIONS` when the
 carrier has one. To aim it at your own runner or narrow it to some
 repositories, edit the `fix` step (`runtime`, `github_repositories`) or

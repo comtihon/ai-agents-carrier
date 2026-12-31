@@ -1,0 +1,8 @@
+# For the Python that remains: the script sandbox, scripts, test tools, client/.
+target-version = "py312"
+extend-exclude = ["graphs", "graph_definitions", "helm"]
+
+[lint]
+# Only what is wrong for certain: syntax errors, undefined names, invalid
+# comparisons and statements.
+select = ["E9", "F63", "F7", "F82"]

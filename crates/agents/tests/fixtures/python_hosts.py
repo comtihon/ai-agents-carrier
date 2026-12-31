@@ -1,7 +1,8 @@
 """Records what the Python runtimes send to Docker, helm and Kubernetes.
 
-    PYTHONPATH=. python crates/agents/tests/fixtures/python_hosts.py > crates/agents/tests/fixtures/hosts.json
+    PYTHONPATH=. python <this file> > <hosts.json>
 
+Run in a checkout of `v1.2.300`, the last state of the Python app.
 The clients are the real ones, talking to a server that notes every request;
 `helm` is not run, only its command line is noted. The unit tests of
 `runtimes/docker.rs` and `runtimes/k8s.rs` compare the Rust hosts with this.

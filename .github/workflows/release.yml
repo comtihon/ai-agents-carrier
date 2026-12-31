@@ -81,7 +81,7 @@ jobs:
           others=$(git log --format='%H %s' "$GITHUB_SHA..$tip" \
             | grep -vE '^[0-9a-f]{40} chore: bump version to [0-9]+\.[0-9]+\.[0-9]+ \[skip ci\]$' || true)
           files=$(git diff --name-only "$GITHUB_SHA" "$tip" \
-            | grep -vxE 'VERSION|pyproject\.toml|helm/values\.yaml' || true)
+            | grep -vxE 'VERSION|helm/values\.yaml' || true)
           if [ -n "$others" ] || [ -n "$files" ]; then
             echo "::notice::main moved past $GITHUB_SHA with other changes; the newer commit's run releases them"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -158,7 +158,6 @@ jobs:
           PATCH=$(echo "$VERSION" | cut -d. -f3)
           NEW_VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
           echo "$NEW_VERSION" > VERSION
-          sed -i "s/^version = \".*\"/version = \"$NEW_VERSION\"/" pyproject.toml
           sed -i "s/^  tag: .*/  tag: v$VERSION/" helm/values.yaml
           echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
           git diff --stat
@@ -170,7 +169,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add VERSION pyproject.toml helm/values.yaml
+          git add VERSION helm/values.yaml
           git commit -m "chore: bump version to $NEW_VERSION [skip ci]"
           # A merge can land while this job runs: rebase the bump (version
           # files only) onto the new main and retry rather than fail.

@@ -48,28 +48,19 @@ the agent as `task` (see [the agent node](nodes.md#agent)).
 
 ## How CI tests them
 
-[`tests/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/tests/examples)
-loads each file with the real loader, compiles it, and runs it to completion
-with the production run driver, through its approvals (approve and reject).
-Every external system is a stub: the LLM is a scripted fake, agents return
-scripted results that still go through carrier's real output handling
-(`output_mapping`, required fields), Sentry, GitHub, the service catalog and
-Slack approval messages are answered by an in-process HTTP stub, Jira MCP
-tools and the Slack provider are mocks. On Linux the `python` steps run in the
-real seccomp sandbox. The tests assert which steps ran, what each system was
-sent, and what ended up in state.
+[`crates/server/tests/it/examples/`](https://github.com/comtihon/ai-agents-carrier/tree/main/crates/server/tests/it/examples)
+saves each file, unchanged, in the real server and runs it to its end, through
+its approvals (approve and reject). What lies outside carrier is played: every
+request, to the LLM, Sentry, GitHub, the service catalog, Slack and the Jira MCP
+server, goes to a local server under the address the example names, and agents
+answer at once with a scripted result that still goes through carrier's handling
+of outputs (`output_mapping`, required fields). The `python` steps run in the real
+sandbox, so these tests need Linux on x86_64. They check which steps ran, what
+each system was sent, and what ended up in state.
 
-They run in the unit tier of every PR, and in
-[`.github/workflows/examples.yml`](https://github.com/comtihon/ai-agents-carrier/blob/main/.github/workflows/examples.yml):
-nightly, on demand, and on any change to `examples/` or `tests/examples/`.
-`test_examples_build.py` also checks that every file is ASCII, starts with its
-comment block, has a file name equal to its `id`, and that the data source
-definitions validate.
-
-The examples workflow uses GitHub-hosted runners by default. If you set
-`EXAMPLES_RUNNER` to a self-hosted runner label, update the runner to
-[GitHub Actions runner v2.327.1](https://github.com/actions/runner/releases/tag/v2.327.1)
-or later. `setup-uv` v7 uses the runner's Node.js 24 runtime.
+They are part of the Rust tests of every pull request. One of them also checks
+that every file is ASCII, starts with its comment block and has a file name equal
+to its `id`, and that the data sources can be saved.
 
 ---
 
@@ -137,7 +128,7 @@ and `BASE_URL` for the approval message; your project slug and repository.
     status: resolvedInNextRelease
 ```
 
-**Tested** (`test_sentry_autofix.py`): approved, the agent receives exactly
+**Tested** (`sentry_autofix.rs`): approved, the agent receives exactly
 `task` and `issue`, the Slack message carries the PR and the approve link, and
 only after approval is the PR commented and the issue set to
 `resolvedInNextRelease`; rejected, the reason is commented and the issue is
@@ -196,7 +187,7 @@ With the carrier GitHub App integration, a `github_trigger` step replaces the
     output_key: failed_jobs
 ```
 
-**Tested** (`test_failed_build_fix.py`): a failed main build reads the jobs
+**Tested** (`failed_build_fix.rs`): a failed main build reads the jobs
 API with the bound token, keeps only the failed job and step, hands the agent
 a task naming them, and posts the PR; a green build, another branch and an
 unfinished run end after the switch with no API call, agent or message; an
@@ -246,7 +237,7 @@ MCP `tool_input` values are always sent as strings.
       transition_id: "21"              # -> In Progress
 ```
 
-**Tested** (`test_jira_ticket_to_pr.py`): the oldest ticket is claimed,
+**Tested** (`jira_ticket_to_pr.rs`): the oldest ticket is claimed,
 implemented, commented with the PR and moved to review, with the exact tool
 inputs checked; an empty queue touches neither Jira nor an agent; a ticket the
 agent cannot do is commented with its question and moved back to To Do.
@@ -284,9 +275,9 @@ channel id; the backend LLM.
     output_key: digest
 ```
 
-**Tested** (`test_daily_digest.py`): on a Wednesday and on a Monday the search
+**Tested** (`daily_digest.rs`): on a Wednesday and on a Monday the search
 covers the right dates, the LLM prompt holds every merged PR, and the digest
-is posted as written; when GitHub answers 503, the prompt carries the error
+is posted as written; when GitHub refuses the search, the prompt carries the error
 and the run still posts.
 
 ## Parallel incident triage
@@ -345,7 +336,7 @@ before opening a war room.
 A child run receives only its `request`, so everything it needs goes into
 `input_template`. The parent does not wait for it.
 
-**Tested** (`test_parallel_triage.py`): a high-severity incident runs the three
+**Tested** (`parallel_triage.rs`): a high-severity incident runs the three
 branches, joins them into one record, asks in Slack, and after approval starts
 the war-room run, which completes and posts its brief; a rejection posts only
 the summary; low severity skips the approval; an unknown service and a vague

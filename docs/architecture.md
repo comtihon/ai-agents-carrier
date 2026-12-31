@@ -1,7 +1,7 @@
 # Original MVP build spec
 
-> **Historical.** The backend has since been rewritten in Rust; see
-> [Architecture](rust-architecture.md). This is the build specification the backend was started from;
+> **Historical.** The Python backend built from this is no longer in the repository (its last state is
+> the tag `v1.2.300`); for the Rust one see [Architecture](rust-architecture.md). This is the build specification the backend was started from;
 > it used to be the body of `AGENTS.md`. The working rules for agents now live
 > in [`AGENTS.md`](https://github.com/comtihon/ai-agents-carrier/blob/main/AGENTS.md). Parts of this spec no longer match the
 > code, and the code wins:
