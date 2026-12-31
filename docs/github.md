@@ -939,20 +939,50 @@ validators in the plans, and leaves them as they are. **Add these steps** anywhe
     - {next: ask}
 ```
 
-**Change the last route** of these two steps, which was `next: ask`:
+**Change routes.** In `validate` and `unsolved` this takes the place of the last one, `next: ask`. In
+`checked` and `workflow_guard` it takes the place of the one with `rounds_left`, where only the number
+is new:
 
 ```yaml
 validate:
   - {next: check_moved}
 unsolved:
   - {next: check_moved}
+checked:
+  - {when: "check['result']['status'] == 'unusable' and check['result']['rounds_left'] > 5", next: repair}
+workflow_guard:
+  - when: >-
+      check['result']['rounds_left'] > 5 and
+      any('coder' in ((j.get('output') or {}).get('handback_to') or []) for j in guard['jobs'].values())
+    next: repair
 ```
 
-- `sync` is the `output_key` of `sync_first`, which needs `max_loops` (4 in the shipped workflow), and
-  `work` that of `validate` and `repair`.
+**Raise `max_loops`** of these steps, as far as you have them. Each new try passes them again, and a
+step that exceeds its limit fails the run instead of asking a person:
+
+```yaml
+sync_first: 6
+before: 18
+retry_checks: 18
+check_base: 18
+retry_again: 6
+check_workflow: 8
+commit_workflow: 6
+final: 6
+forward: 6
+approve: 6
+fix_base: 6
+```
+
+- The numbers belong together: two rounds of `sync_first` for each of the three tries. What runs once
+  in a round has the same limit; where checks run again within a round it is three times as much.
+  `check_workflow` has two more for corrections, which `rounds_left > 5` still limits to two in a run.
+- `sync` is the `output_key` of `sync_first`, and `work` that of `validate` and `repair`.
 - **Change the text** of `ask`: `{work.explanation}` in the place of `{needs_human_question}`, and
   `{moved.result.reason}` in a line of its own. The [explanation](nodes.md#dynamic) is there also when no
   agent asked anything.
+- In the text of `tell_workflow` write only `{check.result.reason}`, and in that of `tell_commit` only
+  `{commit.result.reason}`. With both, the comment of `tell_commit` has a stray "None".
 
 #### The approval in a workflow of your own {#approval-own-workflow}
 
@@ -1598,7 +1628,7 @@ a person. It changes nothing:
 | `outdated` | The base branch has commits that came after `since` and that the pull request lacks, and the two conflict (`conflict: true`) or a check of the pull request is red. |
 | `current` | Anything else. Also when `since` renders to nothing, or GitHub does not say within `wait_seconds` (default 300) whether there is a conflict. |
 
-The result also has `base_sha`, `reason` (a sentence for a person, `null` when `current`) and
+The result also has `base_sha`, `reason` (a sentence for a person, empty when `current`) and
 `rounds_left`, how often this step may still run in this run: go back to `sync_branch` only while it is
 above 0, because a step that exceeds its `max_loops` fails the run.
 

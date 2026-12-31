@@ -431,7 +431,7 @@ copies single fields. Decisions a person made are appended to
 | `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
 | `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
 | `needs_human`, `needs_human_question` | Only when a person must act. |
-| `explanation` | For the comment to a person, whenever the workflow cannot go on; never empty. The question, else why no commit can help, else the error, else the last results of the jobs. |
+| `explanation` | For the comment to a person, whenever the workflow cannot go on; never empty. The question, else why no commit can help, else the last results of the jobs: `feedback`, `outside_change`, `summary` or `result`, where these are sentences. Data, blocks of code and the text of an error are left out, because the comment may be public. |
 | `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
 | `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
 

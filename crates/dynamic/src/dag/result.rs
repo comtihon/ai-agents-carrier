@@ -83,28 +83,34 @@ fn approved(record: &DynamicRecord) -> bool {
 }
 
 /// What a person has to know when the workflow cannot go on after this step.
-/// Never empty: also when nobody asked anything.
+/// Never empty: also when nobody asked anything. It ends up in public comments,
+/// so an error is only mentioned: it can have anything in it.
 fn explanation(record: &DynamicRecord) -> String {
     let question = match &record.proposed_change {
         Some(change) => Some(proposal::question(change)),
         None => record.needs_human_question.clone().filter(|_| record.needs_human),
     };
-    let known = [question, record.blocked_by_repository.clone(), record.error.clone()];
+    let known = [question, record.blocked_by_repository.clone()];
     if let Some(known) = known.into_iter().flatten().find(|text| !says_nothing(text)) {
         return known;
     }
     let worked =
         record.jobs.iter().filter(|job| job.status != JobStatus::Removed && job.category != JobCategory::Planning);
     let results: Vec<String> = worked
-        .filter_map(|job| {
-            let words = job.output().and_then(last_words).or_else(|| job.last_words())?;
-            Some(format!("- {} ({}): {words}", job.id, job.category))
+        .map(|job| {
+            let words = job.output().and_then(last_words).or_else(|| job.last_words());
+            let words = words.unwrap_or_else(|| format!("{}, with nothing to read here", job.status.name()));
+            format!("- {} ({}): {words}", job.id, job.category)
         })
         .collect();
+    let what = match &record.error {
+        Some(_) => "The work ended with an error, which the run in carrier shows.",
+        None => "The agents asked nothing.",
+    };
     if results.is_empty() {
-        return "The agents asked nothing and left no result; the run shows what they did.".into();
+        return format!("{what} There is no result.");
     }
-    format!("The agents asked nothing. Their last results:\n\n{}", results.join("\n"))
+    format!("{what} The last results of the jobs:\n\n{}", results.join("\n"))
 }
 
 /// What the step writes into the workflow's state, besides the tokens used.

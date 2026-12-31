@@ -48,7 +48,7 @@
 #   tools and images and nothing else, then a reviewer (`workflow-guard`, if you
 #   have an agent for it) has to agree, then carrier commits them. When the
 #   reviewer says that better edits would do, the coder proposes them again, at
-#   most twice (`max_loops` of `check_workflow`). The rest is for a person.
+#   most twice (`rounds_left` of `check_workflow`). The rest is for a person.
 #
 # What it needs
 #   - The GitHub App (docs/github.md) with Contents, Pull requests and Issues:
@@ -119,7 +119,11 @@ steps:
   - {id: claim, type: github, operation: add_labels, labels: [carrier-fixing]}
 
   # Before any agent: no tokens for a branch that is out of date.
-  - {id: sync_first, type: github, operation: sync_branch, fallback_app: workflows, max_loops: 4, output_key: sync}
+  # A step that exceeds its `max_loops` fails the run instead of asking, so these
+  # fit together: two rounds of sync_first for each of the three tries that
+  # `check_moved` allows. What runs once in a round has the same limit, and the
+  # steps that wait for checks have three times as much, as checks run again.
+  - {id: sync_first, type: github, operation: sync_branch, fallback_app: workflows, max_loops: 6, output_key: sync}
   - id: synced
     type: switch
     routes:
@@ -140,7 +144,7 @@ steps:
     operation: check_mergeable
     wait_for_checks: true
     wait_seconds: 3600
-    max_loops: 4
+    max_loops: 18
     output_key: ready
   - id: triage
     type: switch
@@ -169,7 +173,7 @@ steps:
 
   # Did a step of the project fail at all? Checks that failed before run again,
   # with time in between: no agent can repair a runner.
-  - {id: retry_checks, type: github, operation: retry_checks, max_loops: 4, output_key: retry}
+  - {id: retry_checks, type: github, operation: retry_checks, max_loops: 18, output_key: retry}
   - id: retried
     type: switch
     routes:
@@ -186,7 +190,7 @@ steps:
     type: github
     operation: check_base
     wait_seconds: 3600
-    max_loops: 4
+    max_loops: 18
     output_key: base
   - id: diagnosed
     type: switch
@@ -371,7 +375,7 @@ steps:
 
   # Before anybody is asked: the checks the agents could not get green may have
   # failed because of a runner, those of the coder's commit, too.
-  - {id: retry_again, type: github, operation: retry_checks, max_loops: 4, output_key: retry}
+  - {id: retry_again, type: github, operation: retry_checks, max_loops: 6, output_key: retry}
   - id: unsolved
     type: switch
     routes:
@@ -399,8 +403,8 @@ steps:
   - id: moved_on
     type: switch
     routes:
-      # One round of sync_first stays for `decide`: using up its `max_loops`
-      # would fail the run instead of asking.
+      # A new try takes one round of sync_first, and one stays for `decide` or
+      # for checks that run again.
       - when: >-
           moved['result']['status'] == 'outdated' and moved['result']['rounds_left'] > 0 and
           sync['result']['rounds_left'] > 1 and not work.get('budget_exceeded')
@@ -408,21 +412,22 @@ steps:
       - {next: ask}
 
   # The coder proposed changes of workflow files. Rules come first: an agent
-  # can be talked into something, they cannot.
+  # can be talked into something, they cannot. Edits are corrected at most twice:
+  # the other rounds are for new edits after a commit or a new try.
   - id: check_workflow
     type: github
     operation: check_change
     app: workflows
     change: "{work.proposed_change}"
     paths: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
-    max_loops: 3
+    max_loops: 8
     output_key: check
   - id: checked
     type: switch
     routes:
       - {when: "check['result']['status'] == 'allowed'", next: workflow_guard}
       - {when: "check['result']['status'] == 'outdated'", next: sync_first}
-      - {when: "check['result']['status'] == 'unusable' and check['result']['rounds_left'] > 0", next: repair}
+      - {when: "check['result']['status'] == 'unusable' and check['result']['rounds_left'] > 5", next: repair}
       - {next: tell_workflow}
   # Whoever proposed the change does not pass it, even if nobody else has the
   # role: then a person has to look.
@@ -471,7 +476,7 @@ steps:
         next: commit_workflow
       # Only the guard says so, and what comes of it has to pass again.
       - when: >-
-          check['result']['rounds_left'] > 0 and
+          check['result']['rounds_left'] > 5 and
           any('coder' in ((j.get('output') or {}).get('handback_to') or []) for j in guard['jobs'].values())
         next: repair
       - {next: tell_guard}
@@ -483,7 +488,7 @@ steps:
     change: "{work.proposed_change}"
     checked: "{check.result}"
     paths: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
-    max_loops: 2
+    max_loops: 6
     output_key: commit
   - id: committed
     type: switch
@@ -499,7 +504,7 @@ steps:
     operation: check_mergeable
     wait_for_checks: true
     wait_seconds: 3600
-    max_loops: 4
+    max_loops: 6
     output_key: ready
   - id: decide
     type: switch
@@ -541,7 +546,7 @@ steps:
     operation: forward_base
     expected_head_sha: "{ready.result.head_sha}"
     fallback_app: workflows
-    max_loops: 4
+    max_loops: 6
     output_key: forward
   - id: forwarded
     type: switch
@@ -559,7 +564,7 @@ steps:
     operation: approve
     expected_head_sha: "{ready.result.head_sha}"
     expected_base_branch: "{github_event.base_branch}"
-    max_loops: 4
+    max_loops: 6
     output_key: approval
   - id: approved
     type: switch
@@ -575,7 +580,7 @@ steps:
     operation: fix_base
     diagnosis: "{work.blocked_by_repository}"
     fallback_app: workflows
-    max_loops: 4
+    max_loops: 6
     output_key: repair_of_base
   - id: base_told
     type: switch
@@ -658,8 +663,8 @@ steps:
   - id: tell_workflow
     type: github
     operation: comment
-    text: &wanted |
-      This pull request needs a change of workflow files that carrier did not make: {check.result.reason}{commit.result.reason}
+    text: |
+      This pull request needs a change of workflow files that carrier did not make: {check.result.reason}
 
       Reason: {work.proposed_change.reason}
 
@@ -669,7 +674,20 @@ steps:
       {work.proposed_change.edits}
       ```
     next: needs_human
-  - {id: tell_commit, type: github, operation: comment, text: *wanted, next: needs_human}
+  - id: tell_commit
+    type: github
+    operation: comment
+    text: |
+      This pull request needs a change of workflow files that carrier did not make: {commit.result.reason}
+
+      Reason: {work.proposed_change.reason}
+
+      Proposed edits:
+
+      ```
+      {work.proposed_change.edits}
+      ```
+    next: needs_human
   - id: tell_guard
     type: github
     operation: comment

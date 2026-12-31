@@ -19,8 +19,9 @@ enum Look {
     Wait(Value),
 }
 
+/// `reason` is empty and not null: a comment shows null as "None".
 fn current(base_sha: &str) -> Value {
-    json!({"status": "current", "conflict": false, "base_sha": base_sha, "reason": null})
+    json!({"status": "current", "conflict": false, "base_sha": base_sha, "reason": ""})
 }
 
 /// Outdated only when both hold: the base branch has commits that were not

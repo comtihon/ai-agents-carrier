@@ -314,8 +314,12 @@ async fn a_proposed_change_ends_the_step_for_others_to_decide() {
 async fn the_result_explains_itself_when_nobody_asked_anything() {
     for (outcome, expected) in [
         (json!({"verdict": "unclear", "feedback": "I cannot see the logs"}), "verdict unclear: I cannot see the logs"),
-        (json!({"verdict": "pass", "summary": "QA: PASS"}), "QA: PASS"),
-        (json!({"verdict": "n/a"}), "verdict"),
+        (json!({"verdict": "pass", "summary": "QA: PASS"}), "verdict pass: QA: PASS"),
+        (json!({"feedback": ["No test.", "No docs."], "summary": "x"}), "No test.; No docs."),
+        (json!({"verdict": "unclear", "files": {"a.env": "KEY=1"}}), "verdict unclear"),
+        (json!({"verdict": "n/a", "files": {"a.env": "KEY=1"}}), "finished, with nothing to read here"),
+        (json!({"verdict": "ok", "feedback": {"a.env": "KEY=1"}, "result": "{\"a.env\": \"KEY=1\"}"}), "verdict ok"),
+        (json!({"summary": "```\nKEY=1\n```", "result": "See this:\n```\nKEY=1\n```"}), "See this:"),
     ] {
         let world = World::new().await;
         world.workers.will("qa", finished(outcome));
@@ -324,8 +328,23 @@ async fn the_result_explains_itself_when_nobody_asked_anything() {
         let result = result(&run);
         assert_eq!(result.get("needs_human_question"), None);
         let explanation = result["explanation"].as_str().unwrap();
-        assert!(explanation.contains("- qa (validation): ") && explanation.contains(expected), "{explanation}");
+        assert!(explanation.ends_with(&format!("\n- qa (validation): {expected}")), "{explanation}");
     }
+}
+
+/// The comment may be public, and an error can have anything in it.
+#[tokio::test]
+async fn the_explanation_names_an_error_and_does_not_show_it() {
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(json!({"kind": "fail", "text": "a: spawn /srv/runner-7: token=abc"}));
+    world.workers.will("a", failed("spawn /srv/runner-7: token=abc"));
+    let run = world.run(json!({"limits": {"max_retries": 0}})).await;
+    let result = &run.step_outputs[STEP][STEP];
+    assert!(result["error"].as_str().unwrap().contains("runner-7"), "{result}");
+    let explanation = result["explanation"].as_str().unwrap();
+    assert!(explanation.contains("ended with an error") && explanation.contains("- a (execution): "), "{explanation}");
+    assert!(!explanation.contains("runner-7"), "{explanation}");
 }
 
 #[tokio::test]

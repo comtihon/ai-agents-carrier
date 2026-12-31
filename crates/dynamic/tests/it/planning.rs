@@ -127,7 +127,7 @@ async fn a_call_for_a_person_without_a_reason_is_asked_again() {
     assert!(world.workers.input("a", 2)["notes"].to_string().contains("gave no reason"));
 
     for (outputs, expected) in [
-        ([json!({"result": "The runner is full."}), json!({"head_sha": "abc1234"})], "abc1234"),
+        ([json!({"result": "The runner is full."}), json!({"head_sha": "abc1234"})], "The runner is full."),
         ([json!({"result": "The runner is full."}), json!({})], "The runner is full."),
         ([json!({}), json!({})], "did not say why"),
     ] {

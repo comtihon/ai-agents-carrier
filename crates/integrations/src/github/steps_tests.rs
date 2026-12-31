@@ -245,7 +245,7 @@ async fn only_new_commits_that_do_harm_make_the_work_outdated() {
         let case = format!("{tip} {behind} {mergeable} {checks}");
         assert_eq!((&result["status"], &result["conflict"]), (&json!(expected.0), &json!(expected.1)), "{case}");
         assert_eq!((&result["base_sha"], &result["rounds_left"]), (&json!(tip), &json!(2)));
-        assert_eq!(result["reason"].is_null(), expected.0 == "current", "{case}");
+        assert_eq!(result["reason"] == "", expected.0 == "current", "{case}");
         assert_eq!(hub.writes().await, [""; 0]);
         // Without the commit it began with nobody can say that it moved.
         let result = done(checked(&hub, json!({"since": "{nothing}"})).await)["step"]["result"].clone();

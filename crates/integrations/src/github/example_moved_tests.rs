@@ -60,22 +60,96 @@ async fn a_base_branch_that_never_rests_ends_with_a_person_and_not_with_a_failur
         });
     }
     assert_eq!(world.run().await.status, RunStatus::Completed);
-    world.asked("The branch conflicts with staging.").await;
-    assert!(world.comments().await[0].contains("staging moved on during the work"));
+    assert_eq!(world.labels().await, ["carrier-needs-human"]);
+    let why = "The branch conflicts with staging.\n\nstaging moved on during the work, and this pull request \
+               conflicts with it now.";
+    assert_eq!(world.comments().await, [format!("carrier needs a person for this pull request. {why}")]);
+}
+
+/// The checkout of `test` fails on `sha`, and passes when it runs again.
+fn flaky(hub: &Hub, sha: &str, id: u64) {
+    infrastructure::runner_fails(hub, sha, id);
+    infrastructure::runner_is_repaired(hub, sha);
+}
+
+/// `staging` moved to `tip`, which `head` lacks, and a test fails now. GitHub
+/// merges it into the branch, and on that commit, `next`, the runner fails.
+fn moved_with_red_checks(hub: &Hub, head: &str, tip: &str, next: &str, id: u64) {
+    hub.api.on(&format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": tip}}));
+    hub.files(tip, &[("a", FILE, "1\n"), ("b", FILE, tip)]);
+    hub.checks(tip, green());
+    hub.checks(head, red());
+    hub.compared(tip, head, 1);
+    hub.compared(tip, next, 0);
+    hub.commit(next, "Merge staging");
+    flaky(hub, next, id);
+    let mut merged = with(pull(), json!({"mergeable": true}));
+    merged["head"]["sha"] = json!(next);
+    hub.api.when(&format!("PUT {REPO}/pulls/7/update-branch"), &format!("GET {REPO}/pulls/7"), 200, merged);
+}
+
+/// Every try passes the steps in front of the agents again, and every new
+/// commit has the bad luck to lose its runner once.
+#[tokio::test]
+async fn checks_that_run_again_in_every_try_do_not_fail_the_run() {
+    for workflow in broken_base::all_workflows() {
+        let world = World { workflow, ..World::new(green()).await };
+        flaky(&world.hub, "abc123", 20);
+        for (n, head) in (1..).zip(["abc123", "next1", "next2"]) {
+            world.visit("validate", move |hub| {
+                moved_with_red_checks(hub, head, &format!("tip{n}"), &format!("next{n}"), 20 + n);
+                answer(false, json!({"qa": qa("unclear")}))
+            });
+        }
+        let run = world.run().await;
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state.get("error"));
+        assert_eq!((world.labels().await, world.retries().await), (vec!["carrier-needs-human".to_owned()], 3));
+        let asked = "carrier needs a person for this pull request. Which version do you want?\n\nstaging moved on \
+                     during the work, and this pull request has failing checks and lacks its new commits now.";
+        assert_eq!(world.comments().await, [asked]);
+    }
+}
+
+/// The runner also fails on what the coder pushed, which takes a round of the
+/// sync each time: both new tries still happen.
+#[tokio::test]
+async fn checks_of_the_coders_commits_that_run_again_leave_both_tries() {
+    for workflow in broken_base::all_workflows() {
+        let world = conflicting(workflow).await;
+        for (n, before) in (1..).zip(["tip", "tip1", "tip2"]) {
+            let head = format!("head{n}");
+            world.visit("repair", {
+                let head = head.clone();
+                move |hub| {
+                    pushed(hub, &head);
+                    hub.compared(before, &head, 0);
+                    flaky(hub, &head, 30 + n);
+                    answer(false, json!({"coder": coder(Some(&head)), "qa": qa("unclear")}))
+                }
+            });
+            world.visit("validate", move |hub| {
+                moved(hub, before, &head, &format!("tip{n}"));
+                answer(false, json!({"qa": qa("unclear")}))
+            });
+        }
+        let run = world.run().await;
+        assert_eq!((run.status, world.retries().await), (RunStatus::Completed, 3));
+        world.asked("Which version do you want?").await;
+    }
 }
 
 /// Rounds that something else used up are missing here: it asks, too.
 #[tokio::test]
 async fn it_never_runs_into_the_limit_of_the_sync() {
     let world = World::new(green()).await;
-    for head in ["one", "two"] {
+    for head in ["one", "two", "three", "four"] {
         world.visit("validate", move |hub| {
             pushed(hub, head);
             answer(true, json!({"qa": qa("pass")}))
         });
     }
     world.visit("validate", |hub| {
-        moved(hub, "tip", "two", "tip2");
+        moved(hub, "tip", "four", "tip2");
         answer(false, json!({"qa": qa("unclear")}))
     });
     assert_eq!(world.run().await.status, RunStatus::Completed);
@@ -84,21 +158,28 @@ async fn it_never_runs_into_the_limit_of_the_sync() {
 
 #[tokio::test]
 async fn what_the_base_branch_did_not_cause_is_for_a_person_at_once() {
-    // It moved, and nothing is wrong with that.
-    let world = World::new(green()).await;
-    world.visit("validate", |hub| {
-        moved(hub, "tip", "abc123", "tip2");
-        hub.head("abc123", json!(true));
-        answer(false, json!({"qa": qa("unclear")}))
-    });
-    world.run().await;
-    world.asked("Which version do you want?").await;
+    for workflow in broken_base::all_workflows() {
+        // It moved, and nothing is wrong with that.
+        let world = World { workflow, ..World::new(green()).await };
+        world.visit("validate", |hub| {
+            moved(hub, "tip", "abc123", "tip2");
+            hub.head("abc123", json!(true));
+            answer(false, json!({"qa": qa("unclear")}))
+        });
+        world.run().await;
+        // Nothing follows the question, where nothing is to be said about the base branch.
+        let asked = "carrier needs a person for this pull request. Which version do you want?";
+        assert_eq!(
+            (world.labels().await, world.comments().await),
+            (vec!["carrier-needs-human".into()], vec![asked.into()])
+        );
 
-    // The conflict was there before, and the coder did not solve it.
-    let world = conflicting(EXAMPLE).await;
-    world.visit("repair", |_| turned_down("abc123"));
-    world.run().await;
-    world.asked("The branch conflicts with staging.").await;
+        // The conflict was there before, and the coder did not solve it.
+        let world = conflicting(workflow).await;
+        world.visit("repair", |_| turned_down("abc123"));
+        world.run().await;
+        world.asked("The branch conflicts with staging.").await;
+    }
 }
 
 #[tokio::test]

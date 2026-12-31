@@ -142,7 +142,9 @@ impl JobOutcome {
 
     /// Agents often explain it in their output rather than in the reason.
     fn explained(&self) -> Option<String> {
-        self.help_request().or_else(|| self.text("summary").filter(|summary| !says_nothing(summary)))
+        let output = self.output.as_ref()?;
+        let request = self.help_request().and_then(|request| prose(&request.into()));
+        request.or_else(|| output.get("summary").and_then(prose))
     }
 
     /// It asks for a person and does not say what for: an answer nobody can use.
@@ -164,17 +166,29 @@ impl JobOutcome {
     }
 }
 
-/// What an agent's output says, for a person: a sentence of it, else all of it.
+/// What an agent's output says to a person, who may read it in public: only
+/// fields for that, and of these no data and no blocks of code.
 pub(crate) fn last_words(output: &Object) -> Option<String> {
-    let says = |field: &&str| text_of(Some(output), field).filter(|text| !says_nothing(text));
-    let said = ["feedback", "outside_change", "summary", "result"].iter().find_map(says).or_else(|| {
-        // Keys with an underscore are about tokens and the like.
-        let fields = output.iter().filter(|(key, value)| !key.starts_with('_') && truthy(value));
-        let fields: Object = fields.map(|(key, value)| (key.clone(), value.clone())).collect();
-        (!fields.is_empty()).then(|| Value::Object(fields).to_string())
-    })?;
-    let verdict = text_of(Some(output), "verdict").map(|verdict| format!("verdict {verdict}: ")).unwrap_or_default();
-    Some(format!("{verdict}{}", shorten(&said, 2000)))
+    let said = ["feedback", "outside_change", "summary", "result"].iter().find_map(|field| prose(output.get(*field)?));
+    let verdict = output.get("verdict").and_then(prose).filter(|verdict| verdict.chars().count() <= 40);
+    match (verdict, said) {
+        (Some(verdict), Some(said)) => Some(format!("verdict {verdict}: {}", shorten(&said, 2000))),
+        (Some(verdict), None) => Some(format!("verdict {verdict}")),
+        (None, said) => said.map(|said| shorten(&said, 2000)),
+    }
+}
+
+/// The sentences of a text or a list of texts, without blocks of code; `None`
+/// when it is data.
+fn prose(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Array(texts) => texts.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("; "),
+        text => text.as_str()?.to_owned(),
+    };
+    let text: String = text.split("```").step_by(2).collect();
+    let text = text.trim();
+    let is_data = ["{", "[{", "[[", "[\"", "['"].iter().any(|start| text.starts_with(start));
+    (!is_data && !says_nothing(text)).then(|| text.to_owned())
 }
 
 /// Something that happened to an attempt.

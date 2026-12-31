@@ -173,7 +173,7 @@ impl World {
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         let waits = |step: &&mut Step| {
             step.config.get("wait_for_checks") == Some(&json!(true))
-                || step.config.get("operation") == Some(&json!("retry_checks"))
+                || ["retry_checks", "sync_branch"].iter().any(|name| step.config.get("operation") == Some(&json!(name)))
         };
         for step in workflow.steps.iter_mut().filter(waits) {
             step.config.insert("poll_seconds".into(), json!(1));
@@ -492,7 +492,8 @@ async fn a_push_right_before_the_approval_counts_too() {
 #[tokio::test]
 async fn an_endless_race_ends() {
     let world = World::new(green()).await;
-    for round in 1..=4 {
+    // As often as `sync_first` may run.
+    for round in 1..=6 {
         world.visit("validate", move |hub| {
             pushed(hub, &format!("push{round}"));
             answer(true, json!({"qa": qa("pass")}))
