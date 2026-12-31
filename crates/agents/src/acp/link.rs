@@ -26,7 +26,8 @@ pub(super) struct View {
     pub turn: Turn,
     pub files: FileLog,
     pub permissions: PermissionPolicy,
-    /// `session/load` replays the conversation: its updates are history.
+    /// The session is being taken up again. `session/load` replays the
+    /// conversation: its updates are history. `session/resume` sends none.
     pub loading: bool,
     /// What the agent says about its account's quota.
     pub meters: Meters,

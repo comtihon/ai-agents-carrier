@@ -12,8 +12,13 @@ use crate::ports::Binding;
 use crate::runtimes::LaunchOptions;
 use crate::testing::{agent_with, Bench};
 
+#[path = "session/resume_tests.rs"]
+mod resume_tests;
 #[path = "session/role_tests.rs"]
 mod role_tests;
+
+/// Instead of a message: the connection is gone.
+const HANGS_UP: &str = "hangs up";
 
 /// Answers a request with messages; one without an id is its answer.
 type Script = Arc<dyn Fn(&str, &Value) -> Vec<Value> + Send + Sync>;
@@ -48,6 +53,9 @@ impl Dial for Fake {
                 fake.heard.lock().unwrap().push(request.clone());
                 let Some(method) = request["method"].as_str() else { continue };
                 for mut message in (fake.script)(method, &request["params"]) {
+                    if message == HANGS_UP {
+                        return;
+                    }
                     if message.get("method").is_none() {
                         message["id"] = request["id"].clone();
                     }

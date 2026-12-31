@@ -64,7 +64,8 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 
 The proxy numbers and buffers every frame, so a dropped socket is resumed with
 replay. After a carrier restart the step re-attaches to the same connection
-by id; if the connection is gone, it loads the session again (`session/load`).
+by id; if the connection is gone, it loads the session again (`session/load`, or
+`session/resume` for an agent that offers only that).
 
 ### System prompt
 
@@ -519,10 +520,11 @@ job's next attempt, which is a new child run) goes on from it:
   the files still are. With an `s3` addon it restores and uploads the same
   archive as the first attempt (`{workflow_id}` in the path stays the first
   attempt's run); the proxy uploaded it when the stopped turn ended.
-- **Conversation.** It reloads the stopped session with `session/load` (with
-  this attempt's grants) and tells the agent to continue. An agent without
-  `loadSession`, one that refuses the load (e.g. a pod whose session store is
-  gone) or another machine gets a new session whose first prompt has the task
+- **Conversation.** It takes up the stopped session (with this attempt's grants)
+  and tells the agent to continue: with `session/load` when the agent has the
+  `loadSession` capability, else with `session/resume` when it has
+  `sessionCapabilities.resume` (e.g. deepseek-harness). An agent with neither,
+  one that refuses (e.g. a pod whose session store is gone) or another machine gets a new session whose first prompt has the task
   plus the earlier attempt's plan and last steps.
 
 A checkpoint from another agent is ignored; one from another machine or ACP

@@ -35,6 +35,7 @@ mod meters;
 mod model;
 mod open;
 mod pictures;
+mod resume;
 mod role;
 
 pub(crate) use gate::look;
@@ -274,7 +275,7 @@ impl<'a> Session<'a> {
 
     // ─── the session ────────────────────────────────────────────────────
 
-    /// `_meta` of `session/new` and `session/load`.
+    /// `_meta` of `session/new`, `session/load` and `session/resume`.
     fn meta(&self) -> Value {
         let mut config = self.issued.config.clone();
         config.insert("run_id".into(), self.job.task.run_id.clone().into());
@@ -317,70 +318,6 @@ impl<'a> Session<'a> {
         self.set_mode().await?;
         self.set_options(true).await?;
         self.set_model(&session, true).await
-    }
-
-    fn can_load(&self) -> bool {
-        self.capabilities["loadSession"] == true
-    }
-
-    async fn load(&mut self, session_id: &str) -> Result<Result<Value, AcpError>> {
-        let mut params = self.session_params().await?;
-        params.insert("sessionId".into(), session_id.into());
-        self.view.loading = true;
-        let loaded = self.call("session/load", params.into(), minutes(15)).await;
-        self.view.loading = false;
-        Ok(loaded)
-    }
-
-    /// Go on in an earlier attempt's session. When that is impossible, false,
-    /// with a connection a new session can be opened on.
-    async fn reload(&mut self, session_id: &str) -> Result<bool> {
-        if !self.can_load() {
-            self.note("the agent cannot reload its earlier session (no loadSession); starting a new one").await;
-            return Ok(false);
-        }
-        let session = match self.load(session_id).await? {
-            Ok(session) => session,
-            Err(error) => {
-                self.note(format!("earlier session could not be reloaded ({error}); starting a new one")).await;
-                if !matches!(error, AcpError::Method { .. }) {
-                    // The connection may be out of step.
-                    if let Some(link) = self.link.take() {
-                        link.shut_down().await;
-                    }
-                    self.connect().await?;
-                }
-                return Ok(false);
-            }
-        };
-        self.session_id = session_id.to_owned();
-        self.set_mode().await?;
-        self.set_options(false).await?;
-        self.set_model(&session, false).await?;
-        self.note(format!("▶ resumed the session of the earlier attempt ({session_id})")).await;
-        Ok(true)
-    }
-
-    /// Make sure of a live connection to the session after a pause.
-    async fn reconnect(&mut self) -> Result<()> {
-        match &self.link {
-            Some(link) if link.connection.lost().is_none() => return Ok(()),
-            _ => {}
-        }
-        if let Some(link) = self.link.take() {
-            link.connection.close().await;
-        }
-        self.connect().await?;
-        if !self.can_load() {
-            return Err(self
-                .job
-                .error("the agent's connection was lost and it cannot reload its session (no loadSession)"));
-        }
-        let session_id = self.session_id.clone();
-        let session = self.load(&session_id).await?.map_err(|e| self.failed(e))?;
-        self.set_mode().await?;
-        self.set_options(false).await?;
-        self.set_model(&session, false).await
     }
 
     /// `agent_input.acp_session_mode`. An agent that is not in the mode its
