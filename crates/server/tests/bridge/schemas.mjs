@@ -2,7 +2,8 @@
 // `request<T>()` in its `src/lib/api.ts`, as a JSON schema.
 import fs from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { createGenerator } from "ts-json-schema-generator";
 import { build } from "esbuild";
 
@@ -21,8 +22,7 @@ const RAW = {
 };
 
 /** `{function name: type text}` for every exported function that sends one request. */
-function responseTypes(file) {
-  const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+function responseTypes(source) {
   const types = {};
   for (const node of source.statements) {
     if (!ts.isFunctionDeclaration(node) || !node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) continue;
@@ -41,7 +41,7 @@ function responseTypes(file) {
       if (ts.isAsExpression(child) && ts.isTypeReferenceNode(child.type) && child.type.typeName.getText(source) === "Promise") {
         found ??= child.type.typeArguments[0].getText(source);
       }
-      ts.forEachChild(child, visit);
+      child.forEachChild(visit);
     };
     visit(node.body);
     if (!RAW[name] && (!asks || REQUESTS.has(name))) continue;
@@ -50,10 +50,25 @@ function responseTypes(file) {
   return types;
 }
 
+/** `responseTypes` of a file, parsed by the compiler, which runs as its own process. */
+function readResponseTypes(file) {
+  const api = new API();
+  try {
+    const parsed = api.createSourceFileFromFile(file);
+    try {
+      return responseTypes(parsed.sourceFile);
+    } finally {
+      parsed.dispose();
+    }
+  } finally {
+    api.close();
+  }
+}
+
 /** The bridge's API module for node, and `{function: schema}` for its responses. */
 export async function readBridge(bridge, out) {
   const lib = path.join(bridge, "src", "lib");
-  const types = responseTypes(path.join(lib, "api.ts"));
+  const types = readResponseTypes(path.join(lib, "api.ts"));
   // The types are private to the module, so the aliases go into a copy of it.
   const copy = path.join(lib, "__contract.ts");
   const aliases = Object.entries(types).map(([name, type]) => `export type Response_${name} = ${type};`);
