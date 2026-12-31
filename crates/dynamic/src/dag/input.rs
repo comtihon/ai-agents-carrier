@@ -7,15 +7,22 @@ use crate::config::JobCategory;
 use crate::record::{AttemptReason, Job, JobAttempt, JobStatus};
 use crate::text::bounded;
 
+const STUCK: &str = "proposed_solution";
+
+const WHEN_STUCK: &str = "\n\nIf only a person can remove what stops you (`needs_human`), return `proposed_solution`, too, \
+    whenever you know how to go on: {\"do_first\": what they have to do themselves before, empty if nothing, \
+    \"solution\": what you would do then, exact enough to agree to, \"then\": how it is checked}. They answer with yes or \
+    no. Never propose to weaken a check, a permission or a rule without saying so.";
+
 /// Fields an agent is asked to return.
 pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
     let fields: &'static [&'static str] = match job.category {
-        JobCategory::Planning => &["summary", "plan", "delegate"],
+        JobCategory::Planning => &["summary", "plan", "delegate", STUCK],
         JobCategory::Execution => {
-            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change"]
+            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change", STUCK]
         }
-        JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
-        JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
+        JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary", STUCK],
+        JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate", STUCK],
     };
     // A validator may only ask when somebody is there to answer it.
     let asks = (job.category == JobCategory::Validation && job.helper.is_some()).then_some("delegate");
@@ -99,7 +106,7 @@ impl Dag<'_> {
             (_, true) => MAY_ASK,
             _ => "",
         };
-        add("instructions", (instructions(job.category).to_owned() + extra).into());
+        add("instructions", (instructions(job.category).to_owned() + WHEN_STUCK + extra).into());
         let upstream: Object = job
             .depends_on
             .iter()

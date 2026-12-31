@@ -12,7 +12,7 @@ use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
 use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting, APPROVAL_HISTORY};
 use carrier_core::model::{Run, RunPause};
-use carrier_core::ports::{ChatAddon, Suspension};
+use carrier_core::ports::{ChatAddon, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
@@ -418,13 +418,17 @@ impl<'a> Execution<'a> {
             "decisions": open,
             "plan": plan.join("\n"),
         });
-        let payload = masker().mask_known(payload).as_object().cloned().unwrap_or_default();
+        let mut payload = masker().mask_known(payload).as_object().cloned().unwrap_or_default();
         let decisions: Vec<String> = open.iter().map(|d| d.id.clone()).collect();
         // Every gate of a visit is a message of its own, and a gate shown
         // again after a crash is not: so its decisions name it.
         let gate = decisions.first().and_then(|id| u32::from_str_radix(id.get(..8)?, 16).ok());
         let at = Suspension { visit: gate.unwrap_or(self.ctx.visit), replayed: true, ..Suspension::of(self.ctx) };
-        update.extend(self.node.deps.notifier.decisions(at, &self.node.chat, &payload).await);
+        let mut told = self.node.deps.notifier.decisions(at, &self.node.chat, &payload).await;
+        if let Some(problem) = told.shift_remove(NOT_SENT) {
+            payload.insert(NOT_SENT.into(), problem);
+        }
+        update.extend(told);
         self.attached.stay = true;
         Waiting::Approval { payload, rejection_continues: true }
             .suspend_with(update, Some(json!(Scratch { decisions, watching: false })))

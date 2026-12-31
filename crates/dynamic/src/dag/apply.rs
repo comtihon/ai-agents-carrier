@@ -141,7 +141,7 @@ impl Dag<'_> {
                 ActionKind::Message => self.message(job, action),
                 ActionKind::AskHuman => self.ask_human(action),
                 ActionKind::NeedsHuman => {
-                    self.needs_human(&action.text);
+                    self.stuck(&action.text, None, &[]);
                     return Ok(());
                 }
                 ActionKind::Finish => self.finish(&action.text),

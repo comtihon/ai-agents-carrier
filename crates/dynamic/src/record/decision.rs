@@ -79,6 +79,8 @@ pub enum DecisionKind {
     Question,
     /// A budget is used up.
     Escalation,
+    /// The agents cannot go on without a person, with `ask_when_stuck`.
+    Stuck,
     // Of older records.
     Handback,
     Delegate,
@@ -92,6 +94,7 @@ impl DecisionKind {
             Self::Answer => "answer",
             Self::Question => "question",
             Self::Escalation => "escalation",
+            Self::Stuck => "stuck",
             Self::Handback => "handback",
             Self::Delegate => "delegate",
         }
@@ -134,6 +137,11 @@ impl Decision {
 
     pub(crate) fn resolve(&mut self, approved: bool, reason: Option<String>) {
         (self.resolved, self.approved, self.reason) = (true, Some(approved), reason);
+    }
+
+    /// Asks for more tokens than `limits.token_budget`: how many.
+    pub(crate) fn tokens_wanted(&self) -> Option<u64> {
+        self.payload.get("tokens").and_then(Value::as_u64)
     }
 
     pub(crate) fn job_id(&self) -> Option<&str> {

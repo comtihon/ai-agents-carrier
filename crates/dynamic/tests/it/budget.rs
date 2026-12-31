@@ -8,7 +8,11 @@ use carrier_dynamic::record::JobStatus;
 use crate::database::{on_each_database, Database};
 use crate::support::*;
 
-on_each_database!(a_budget_counts_over_the_runs_of_a_pull_request, a_working_agent_is_stopped_at_the_budget);
+on_each_database!(
+    a_budget_counts_over_the_runs_of_a_pull_request,
+    a_working_agent_is_stopped_at_the_budget,
+    a_person_can_allow_more
+);
 
 async fn world(database: &Database) -> World {
     let world = World::on(database.open().await, "a");
@@ -106,4 +110,26 @@ async fn every_attempt_and_the_model_count() {
     );
     let entries = world.store.repository::<TokenEntry>().list().await.unwrap();
     assert_eq!((entries.len(), entries.iter().filter(|e| e.job_id.is_none()).count()), (5, 2));
+}
+
+async fn a_person_can_allow_more(database: Database) {
+    let world = world(&database).await;
+    let plan = json!([code("a", &[]), code("b", &["a"]), code("c", &["b"])]);
+    let limits = json!({"token_budget": 1000, "ask_for_tokens": true});
+    for job in ["a", "b"] {
+        world.workers.will(job, using(job, json!({"summary": "v"}), 1100));
+    }
+    let run = run_for(&world, 7, json!({"plan": plan, "limits": limits})).await;
+    assert_eq!((run.status, world.workers.order()), (RunStatus::WaitingApproval, vec!["a".to_owned()]));
+    let asked = record(&run).open_decisions().next().unwrap().clone();
+    assert_eq!((asked.kind.name(), &asked.payload["tokens"]), ("stuck", &json!(600)));
+    let solution = asked.payload["solution"]["solution"].as_str().unwrap();
+    assert!(solution.contains("600") && solution.contains("o/r#7"), "{solution}");
+
+    // 1000 and 600 are allowed now, and 2200 used.
+    let run = world.approve(&run.id).await;
+    assert_eq!((run.status, world.workers.order().len()), (RunStatus::WaitingApproval, 2));
+    let run = world.decide(&run.id, false, Default::default()).await;
+    assert!(over(&run).contains("2200"));
+    assert_eq!(world.workers.order().len(), 2);
 }

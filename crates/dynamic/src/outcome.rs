@@ -6,6 +6,7 @@ use carrier_expr::{python_str, truthy};
 use serde::{Deserialize, Serialize};
 
 use crate::proposal;
+use crate::solution;
 use crate::text::shorten;
 
 // Agents told to return every field write these when they have nothing to say.
@@ -109,6 +110,11 @@ impl JobOutcome {
     /// `proposed_change`: edits in files the job may not push.
     pub(crate) fn proposed_change(&self) -> Result<Option<Value>, String> {
         self.output.as_ref().and_then(|o| o.get("proposed_change")).map_or(Ok(None), proposal::read)
+    }
+
+    /// `proposed_solution`: how to go on once a person agrees.
+    pub(crate) fn proposed_solution(&self) -> Option<Value> {
+        solution::read(self.output.as_ref()?.get("proposed_solution")?)
     }
 
     /// `handback_to`: a list, or names separated by commas.

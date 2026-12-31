@@ -407,8 +407,9 @@ it when the work does not have a fixed shape.
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
+| `ask_when_stuck` | no | `false` | When only a person can remove what stops the agents, wait for them instead of ending with `needs_human`. See [asking when stuck](#dynamic-stuck). |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
-| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
+| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none), `ask_for_tokens` (false). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
@@ -431,6 +432,7 @@ copies single fields. Decisions a person made are appended to
 | `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
 | `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
 | `needs_human`, `needs_human_question` | Only when a person must act. |
+| `needs_human_solution` | `{do_first, solution, then}`, when an agent knows how to go on once a person has acted or agreed. |
 | `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
 | `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
 
@@ -551,6 +553,24 @@ agent step, so runtimes, add-ons and the quality gate apply. The step is
 validated on save: an empty pool, a job slot no pool agent may fill, or an
 inconsistent `plan` is refused.
 
+#### Asking when stuck {#dynamic-stuck}
+
+An agent that needs a person may return `proposed_solution` next to it:
+`{"do_first": what they have to do themselves, "solution": what the agent would do
+then, "then": how it is checked}`. With `ask_when_stuck: true` the step pauses, in
+every `automation` mode, and shows the question and the solution in Approvals, and in
+Slack with the add-on fields.
+
+* **Approve:** the job starts again. Its notes have the solution and the person's
+  `reason`, if they gave one. Without a solution the approval says that the problem
+  is solved, and the agent looks again. When validators do not agree within
+  `max_review_rounds`, it grants another set of rounds.
+* **Reject:** the step ends as it does without the option, with `needs_human: true`.
+
+Without the option the solution is in `needs_human_solution`, for a workflow that
+asks with a [`human_approval`](#human_approval) of its own. A place nobody is left
+for (see [roles](#dynamic-roles)) always ends the step.
+
 #### Token budget {#dynamic-token-budget}
 
 `limits.token_budget` is a whole number of at least 1; without it, or with
@@ -568,6 +588,11 @@ inconsistent `plan` is refused.
 * When it is used up, no job starts, running ones are stopped, and the step
   ends with `needs_human: true`, `budget_exceeded: true` and one question that
   names the used and the allowed tokens, in every `automation` mode.
+* With `limits.ask_for_tokens: true` (or `ask_when_stuck`) a person is asked
+  first. The request names the number: half of the budget, and what was used
+  beyond it. Approved, it counts for this pull request only, and the stopped jobs
+  start again. Rejected, the step ends as above. Every further amount is asked for
+  again.
 * `tokens_used` is `{input, cached_input, output, total}`: `cached_input` is
   part of `input`, `total` is `input + output`. `usage_unknown_jobs` lists the
   jobs with an attempt that did not say what it used, or was cut off; the real

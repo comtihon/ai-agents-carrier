@@ -34,6 +34,7 @@ mod proposal;
 mod quota;
 pub mod record;
 mod scope;
+mod solution;
 mod step;
 mod text;
 
