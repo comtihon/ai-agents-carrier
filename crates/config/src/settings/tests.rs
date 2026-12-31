@@ -30,6 +30,7 @@ fn defaults() {
     assert_eq!(s.datasource_grant_key(), None);
     assert_eq!(s.quota.queue_tick, Duration::from_secs(30));
     assert_eq!(s.runners.proxy_release_check_interval, Duration::from_secs(3600));
+    assert_eq!(s.runners.proxy_release_channel, ProxyChannel::Stable);
     assert_eq!(s.github.wait_checks_interval, Duration::from_secs(900));
     assert!(s.warnings.is_empty());
 }

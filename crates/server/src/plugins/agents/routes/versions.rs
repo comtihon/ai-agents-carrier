@@ -2,6 +2,7 @@
 
 use axum::extract::State;
 use carrier_agents::runners::Machines;
+use carrier_config::settings::ProxyChannel;
 use carrier_core::{json, Error};
 use chrono::Utc;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ async fn get(State(app): App, axum::Extension(api): Agents, User(caller): User) 
     let mut versions = runners.machines.versions(&caller).await?;
     versions["auto_update"] = json!({
         "enabled": config.proxy_auto_update,
+        "channel": if config.proxy_release_channel == ProxyChannel::Staging { "staging" } else { "stable" },
         "check_interval_s": config.proxy_release_check_interval.as_secs(),
         "soak_s": config.proxy_release_soak.as_secs(),
         "last_check": runners.watch.status().await?,

@@ -118,7 +118,8 @@ async fn new_releases_become_the_default_once_they_have_soaked() {
         add(&world, json!({"id": "stays", "proxy_auto_update": false})).await;
         world.updates.set_target(Some(&release("v1.0.0")), None).await.unwrap();
         let soak = Duration::from_secs(3600);
-        let policy = ReleasePolicy { enabled: true, soak, require_bot: true, bot_logins: vec!["bot".into()] };
+        let policy =
+            ReleasePolicy { enabled: true, staging: false, soak, require_bot: true, bot_logins: vec!["bot".into()] };
         let watch = ReleaseWatch::new(world.updates.clone(), policy);
         let state = watch.run(Object::new()).await.unwrap();
         assert_eq!(state["result"], result, "{state}");
@@ -129,6 +130,48 @@ async fn new_releases_become_the_default_once_they_have_soaked() {
             world.updates.set_target(Some(&release("v1.0.0")), None).await.unwrap();
             assert_eq!(watch.run(Object::new()).await.unwrap()["message"], "v1.1.0 was already applied");
         }
+    }
+}
+
+#[tokio::test]
+async fn the_staging_channel_takes_the_newest_build_of_staging() {
+    let old = Utc::now() - chrono::TimeDelta::hours(2);
+    let build = |tag: &str, prerelease: bool, draft: bool| json!({"tag_name": tag, "author": {"login": "bot"}, "published_at": old, "draft": draft, "prerelease": prerelease});
+    let builds = json!([
+        build("v1.1.0-staging.9", true, false),
+        build("v1.1.0-staging.12", true, false),
+        build("v1.0.9-staging.30", true, false),
+        build("v1.2.0-rc1", true, false),
+        build("v1.3.0-staging.1", true, true),
+        build("v1.4.0", false, false),
+    ]);
+    let releases = json!([build("v1.4.0", false, false)]);
+    for (answer, default, result, tag) in [
+        (&builds, "v1.0.0", "applied", "v1.1.0-staging.12"),
+        (&builds, "v1.1.0-staging.9", "applied", "v1.1.0-staging.12"),
+        // The release of that number came after its staging builds.
+        (&builds, "v1.1.0", "current", "v1.1.0"),
+        (&releases, "v1.0.0", "no_release", "v1.0.0"),
+    ] {
+        let answer = answer.clone();
+        let github = TestServer::with(move |request| match request {
+            r if r.contains("/commits/") => (200, json!({"sha": NEW})),
+            r if r.contains("/releases?") => (200, answer.clone()),
+            _ => (500, json!({})),
+        })
+        .await;
+        let world = world_with(&github.url());
+        world.updates.set_target(Some(&release(default)), None).await.unwrap();
+        let policy = ReleasePolicy {
+            enabled: true,
+            staging: true,
+            soak: Duration::from_secs(3600),
+            require_bot: true,
+            bot_logins: vec!["bot".into()],
+        };
+        let state = ReleaseWatch::new(world.updates.clone(), policy).run(Object::new()).await.unwrap();
+        assert_eq!(state["result"], result, "{default}: {state}");
+        assert_eq!(world.updates.default_release().await.unwrap().unwrap().tag, tag);
     }
 }
 
