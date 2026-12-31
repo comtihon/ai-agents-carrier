@@ -553,6 +553,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrier-chat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "carrier-core",
+ "carrier-store",
+ "chrono",
+ "futures",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "carrier-config"
 version = "0.1.0"
 dependencies = [
