@@ -95,7 +95,8 @@ impl RunService {
         );
         let engine = Engine::new(graph, Arc::clone(&self.deps().checkpoints))
             .with_observer(Arc::new(projection))
-            .with_reducer(Arc::new(StateReducer));
+            .with_reducer(Arc::new(StateReducer))
+            .with_lease(writer.epoch);
         let mut command = command;
         let mut handle = active.handle.clone();
         loop {

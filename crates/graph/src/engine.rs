@@ -142,11 +142,12 @@ pub struct Engine {
     pub(crate) store: Arc<dyn Checkpointer>,
     pub(crate) observer: Arc<dyn Observer>,
     pub(crate) reducer: Arc<dyn Reducer>,
+    pub(crate) lease: u64,
 }
 
 impl Engine {
     pub fn new(graph: Arc<Graph>, store: Arc<dyn Checkpointer>) -> Self {
-        Self { graph, store, observer: Arc::new(NullObserver), reducer: Arc::new(Overwrite) }
+        Self { graph, store, observer: Arc::new(NullObserver), reducer: Arc::new(Overwrite), lease: 0 }
     }
 
     #[must_use]
@@ -158,6 +159,14 @@ impl Engine {
     #[must_use]
     pub fn with_reducer(mut self, reducer: Arc<dyn Reducer>) -> Self {
         self.reducer = reducer;
+        self
+    }
+
+    /// The claim on the run the execution works under. Steps learn it as
+    /// [`crate::NodeContext::lease`].
+    #[must_use]
+    pub fn with_lease(mut self, lease: u64) -> Self {
+        self.lease = lease;
         self
     }
 

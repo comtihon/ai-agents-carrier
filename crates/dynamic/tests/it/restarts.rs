@@ -1,11 +1,15 @@
 //! Processes that stop in the middle, retries and terminations.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::interrupt::Decision;
 use carrier_core::json;
-use carrier_core::model::{Caller, RunStatus};
+use carrier_core::model::{Caller, RunStatus, WorkflowDefinition};
+use carrier_core::step::{BuildContext, StepType};
 use carrier_dynamic::record::{AttemptStatus, JobStatus};
+use carrier_graph::NodeContext;
+use tokio_util::sync::CancellationToken;
 
 use crate::database::{on_each_database, Database};
 use crate::support::*;
@@ -16,6 +20,7 @@ on_each_database!(
     a_job_that_ended_unseen_is_adopted,
     a_retry_repeats_only_what_failed,
     terminating_a_run_stops_its_jobs,
+    a_step_whose_run_was_taken_replaces_no_agent,
     a_question_survives_a_restart,
     a_working_agent_is_taken_up_by_another_process,
     a_takeover_goes_on_with_running_jobs,
@@ -131,6 +136,38 @@ async fn terminating_a_run_stops_its_jobs(database: Database) {
     let job = job_of(&run, "a");
     let statuses: Vec<_> = job.attempts.iter().map(|a| a.status).collect();
     assert_eq!((job.status, statuses), (JobStatus::Finished, vec![AttemptStatus::Cancelled, AttemptStatus::Finished]));
+}
+
+/// Who stops a run takes it, then ends its jobs. The step may look once more
+/// before its execution hears of it.
+async fn a_step_whose_run_was_taken_replaces_no_agent(database: Database) {
+    let world = world(&database, "a").await;
+    world.workers.hold("a");
+    let id = world.start(json!({"plan": [code("a", &[])]})).await;
+    world.started("a", 1).await;
+    let before = world.get(&id).await;
+    let runs = world.store.runs();
+    runs.claim(&id, "b", Duration::from_secs(60), true).await.unwrap().unwrap();
+    runs.finish(&world.workers.task("a", 1).run_id, RunStatus::Cancelled, Some("stopped")).await.unwrap().unwrap();
+
+    let workflow = world.store.repository::<WorkflowDefinition>().get(&before.graph_id).await.unwrap().unwrap();
+    let node = world.dynamic.build(&workflow.steps[0], &BuildContext { workflow: &workflow }).unwrap();
+    let late = NodeContext {
+        run_id: id.clone(),
+        node: STEP.into(),
+        id: 1,
+        state: Arc::new(before.state.clone()),
+        visit: 1,
+        attempt: 1,
+        resume: None,
+        scratch: Some(json!({"watching": true})),
+        recovered: false,
+        lease: before.epoch,
+        cancel: CancellationToken::new(),
+    };
+    let error = node.run(late).await.unwrap_err().to_string();
+    assert!(error.contains("taken over by another execution"), "{error}");
+    assert_eq!((world.workers.ran("a"), reasons(&world.get(&id).await, "a")), (1, vec!["initial"]));
 }
 
 async fn a_working_agent_is_taken_up_by_another_process(database: Database) {

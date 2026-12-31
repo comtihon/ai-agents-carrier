@@ -66,6 +66,10 @@ impl Node for DynamicNode {
             }
         }
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
+        if run.epoch != ctx.lease {
+            // Its new owner may have ended the jobs already: they are not lost.
+            return Err(taken_over(&ctx).into());
+        }
         let (mut record, leftover) = self.record(&ctx, &run)?;
         let scope = match self.scope(&ctx, &run, &mut record.cast).await? {
             Ok(scope) => scope,
@@ -83,6 +87,10 @@ impl Node for DynamicNode {
 fn failed(mut update: Object, error: String) -> NodeOutcome {
     update.insert("error".into(), error.clone().into());
     NodeOutcome::Failed { update, error }
+}
+
+fn taken_over(ctx: &NodeContext) -> Error {
+    Error::Conflict(format!("step '{}': run '{}' was taken over by another execution", ctx.node, ctx.run_id))
 }
 
 impl DynamicNode {
@@ -191,7 +199,7 @@ impl<'a> Execution<'a> {
             quota,
             attached,
             taken_over,
-            epoch: run.epoch,
+            epoch: ctx.lease,
         }
     }
 
@@ -323,8 +331,7 @@ impl<'a> Execution<'a> {
         let id = &self.ctx.run_id;
         let run = self.node.deps.runs.get(id).await?.ok_or_else(|| Error::not_found("run", id))?;
         if run.epoch != self.epoch {
-            let step = &self.ctx.node;
-            return Err(Error::Conflict(format!("step '{step}': run '{id}' was taken over by another execution")));
+            return Err(taken_over(self.ctx));
         }
         Ok(run)
     }

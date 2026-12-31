@@ -286,6 +286,7 @@ impl<'e> Execution<'e> {
             resume: token.resume,
             scratch: token.scratch,
             recovered: token.recovered,
+            lease: self.engine.lease,
             cancel: self.cancel.child_token(),
         };
         let task = self.tasks.spawn(async move { (id, node.run(ctx).await) }.in_current_span());

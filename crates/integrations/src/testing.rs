@@ -264,6 +264,7 @@ pub fn context(state: Value) -> NodeContext {
         resume: None,
         scratch: None,
         recovered: false,
+        lease: 0,
         cancel: tokio_util::sync::CancellationToken::new(),
     }
 }
