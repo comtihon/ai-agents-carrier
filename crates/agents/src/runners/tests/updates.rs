@@ -75,6 +75,21 @@ async fn machines_that_refuse_or_cannot_update() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_machine_whose_owner_turned_updates_on_is_asked_again() {
+    let world = world();
+    let runner = add(&world, json!({"id": "r"})).await;
+    world.updates.set_target(Some(&release("v1.2.3")), None).await.unwrap();
+    let with = |mode: &str| json!({"commit": OLD, "updates": {"mode": mode, "supervised": true}});
+    let machine = connect(&world, &runner, with("off")).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let status = world.hub.runners.get("r").await.unwrap().unwrap().update_status.unwrap();
+    assert_eq!(status.state, UpdateState::Refused);
+    drop(machine);
+    let mut machine = connect(&world, &runner, with("carrier")).await;
+    assert_eq!(next(&mut machine).await["method"], "_proxy/update");
+}
+
 #[tokio::test]
 async fn releases_are_tags_with_a_commit() {
     let github = TestServer::with(|request| match request {

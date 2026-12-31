@@ -459,7 +459,7 @@ idle, and rolls back on its own if the new version does not connect. Progress
 comes back as `update_status` (`requested`, `accepted`, `waiting`,
 `installing`, `restarting`, `done`, `failed`, `refused`, `unsupported`). A
 release that failed on a runner is not asked for again on reconnect; retry it
-explicitly.
+explicitly. One it refused is asked for again once its updates are turned on.
 
 | | REST (`/api/v1/acp/runners`) | Management MCP |
 |---|---|---|

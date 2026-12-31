@@ -189,7 +189,10 @@ impl ProxyUpdates {
         }
         let here = status(UpdateState::Requested, None);
         if let Some(last) = last.filter(|s| !force && s.from_commit == here.from_commit) {
-            if last.state.is_final() && last.state != UpdateState::Done {
+            // Its owner has turned updates on since it refused.
+            let allowed = runner.updates.as_ref().is_some_and(|u| u.mode == "carrier" && u.supervised);
+            let settled = last.state != UpdateState::Refused || !allowed;
+            if last.state.is_final() && last.state != UpdateState::Done && settled {
                 return Ok(format!("not asked again ({})", name(last.state)));
             }
         }
