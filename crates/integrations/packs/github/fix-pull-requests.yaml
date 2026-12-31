@@ -27,6 +27,10 @@
 #   the same reviewer. If the last checks of the base branch are old, they run
 #   again first.
 #
+#   When the base branch moves on while the agents work, and the pull request
+#   conflicts with it or its checks fail, carrier brings it up to date and the
+#   agents begin again, at most twice. Only then a person is asked.
+#
 #   With a rule for a red branch (below) nobody has to be blocked first: carrier
 #   opens the repair as soon as the checks of the branch fail. Its first commit
 #   changes nothing. If the checks of the pull request fail on it, too, a coder
@@ -89,7 +93,7 @@
 # number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "5"
+pack_version: "6"
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -266,7 +270,7 @@ steps:
         next: final
       - when: "[j for j in work['jobs'].values() if j['category'] == 'validation'][-1]['output']['verdict'] == 'fail'"
         next: repair
-      - {next: ask}
+      - {next: check_moved}
 
   - id: repair
     type: dynamic
@@ -380,6 +384,27 @@ steps:
       - when: "work.get('blocked_by_repository') and (github_event.get('base_fix') or github_event.get('upstream'))"
         next: tell_repository
       - {when: "work.get('blocked_by_repository')", next: fix_base}
+      - {next: check_moved}
+
+  # The base branch can move faster than coder and reviewer agree. A conflict
+  # that was not there when they began is no question for a person: they begin
+  # again on the new base branch, with new review rounds, at most twice in a run
+  # (`max_loops`). `token_budget` still counts everything.
+  - id: check_moved
+    type: github
+    operation: check_moved
+    since: "{sync.result.base_sha}"
+    max_loops: 3
+    output_key: moved
+  - id: moved_on
+    type: switch
+    routes:
+      # One round of sync_first stays for `decide`: using up its `max_loops`
+      # would fail the run instead of asking.
+      - when: >-
+          moved['result']['status'] == 'outdated' and moved['result']['rounds_left'] > 0 and
+          sync['result']['rounds_left'] > 1 and not work.get('budget_exceeded')
+        next: sync_first
       - {next: ask}
 
   # The coder proposed changes of workflow files. Rules come first: an agent
@@ -669,7 +694,10 @@ steps:
   - id: ask
     type: github
     operation: comment
-    text: "carrier needs a person for this pull request. {needs_human_question}"
+    text: |
+      carrier needs a person for this pull request. {work.explanation}
+
+      {moved.result.reason}
     next: needs_human
   - {id: needs_human, type: github, operation: add_labels, labels: [carrier-needs-human], next: END}
 

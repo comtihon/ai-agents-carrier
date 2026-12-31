@@ -243,7 +243,8 @@ impl World {
 
 fn answer(approved: bool, jobs: Value) -> Result<Object, NodeError> {
     let question = (!approved).then_some("Which version do you want?");
-    let work = json!({"status": "completed", "summary": "QA: PASS", "error": null, "jobs": jobs});
+    let work =
+        json!({"status": "completed", "summary": "QA: PASS", "error": null, "jobs": jobs, "explanation": question});
     Ok(object(json!({"work": work, "approved": approved, "needs_human_question": question})))
 }
 
@@ -530,6 +531,9 @@ mod forks;
 
 #[path = "example_conflict_tests.rs"]
 mod conflicts;
+
+#[path = "example_moved_tests.rs"]
+mod moved_base;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;

@@ -182,7 +182,11 @@ fn outcome_of(result: Result<Answer, AgentError>) -> Option<JobOutcome> {
             } else {
                 unmet.reason
             };
-            let output = Some(unmet.mapped).filter(|output| !output.is_empty());
+            let mut output = unmet.mapped;
+            if let Some(reply) = unmet.reply {
+                output.entry("result").or_insert_with(|| reply.into());
+            }
+            let output = Some(output).filter(|output| !output.is_empty());
             JobOutcome { output, needs_human: unmet.needs_human, ..JobOutcome::failed(error) }
         }
         Err(AgentError::Other(error)) => JobOutcome::failed(error.to_string()),
@@ -233,6 +237,7 @@ mod tests {
             reason: "no permission".into(),
             mapped: mapped.as_object().unwrap().clone(),
             needs_human: !rejected,
+            reply: None,
             rejected,
         })
     }
@@ -242,6 +247,14 @@ mod tests {
         let failed = outcome_of(Err(unmet(false, json!({})))).unwrap();
         assert_eq!((failed.status, failed.needs_human, failed.output), (OutcomeStatus::Failed, true, None));
         assert_eq!(failed.error.as_deref(), Some("no permission"));
+
+        let mut silent = *match unmet(false, json!({})) {
+            AgentError::Unmet(unmet) => unmet,
+            other => panic!("{other}"),
+        };
+        silent.reply = Some("The runner has no disk left.".into());
+        let failed = outcome_of(Err(silent.into())).unwrap();
+        assert_eq!(json!(failed.output), json!({"result": "The runner has no disk left."}));
 
         let rejected = outcome_of(Err(unmet(true, json!({ "verdict": "fail" })))).unwrap();
         assert_eq!(rejected.error.as_deref(), Some("quality gate rejected the output: no permission"));

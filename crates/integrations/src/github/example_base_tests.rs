@@ -128,6 +128,12 @@ fn recipe_4() -> (Vec<Value>, Value) {
     (steps.as_array().unwrap().clone(), routes)
 }
 
+/// The same about what version 6 adds.
+fn recipe_6() -> (Vec<Value>, Value) {
+    let [steps, routes] = documented("{#own-workflow-6}");
+    (steps.as_array().unwrap().clone(), routes)
+}
+
 /// The steps that take the place of `approve`.
 fn approval() -> Vec<Value> {
     let [steps] = documented("{#approval-own-workflow}");
@@ -206,6 +212,16 @@ fn own(earlier: &str) -> &'static str {
     }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
     steps.splice(triage + 1..triage + 1, more.into_iter().chain(added));
+    let (moved, routes) = recipe_6();
+    for id in ["validate", "unsolved"] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let last = step["routes"].as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(*last, json!({"next": "ask"}), "{id}");
+        *last = routes[id][0].clone();
+    }
+    let ask = steps.iter_mut().find(|step| step["id"] == "ask").unwrap();
+    ask["text"] = json!("{work.explanation}\n\n{moved.result.reason}");
+    steps.extend(moved);
     let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
     steps.splice(approve..=approve, approval());
     steps.extend(red[1..].iter().cloned());
@@ -234,7 +250,10 @@ fn the_recipes_give_the_shipped_workflow() {
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = steps(EXAMPLE);
-    for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()).chain(red_branch().0) {
+    // Version 6 changed a route of it.
+    let unsolved = |step: &Value| step["id"] == "unsolved";
+    let recipe_4 = || recipe_4().0.into_iter().filter(|step| !unsolved(step));
+    for step in recipe().0.into_iter().chain(recipe_4()).chain(recipe_6().0).chain(approval()).chain(red_branch().0) {
         assert_eq!(
             with(step.clone(), json!({"text": null})),
             with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))
@@ -246,8 +265,17 @@ fn the_recipes_give_the_shipped_workflow() {
     assert_eq!(lacks, ["forward", "forwarded", "tell_forward"]);
     for (id, made) in &made {
         let shipped = &shipped[id];
-        for field in ["operation", "github_fallback_app", "expected_head_sha", "output_key", "next", "labels", "limits"]
-        {
+        for field in [
+            "operation",
+            "github_fallback_app",
+            "expected_head_sha",
+            "output_key",
+            "next",
+            "labels",
+            "limits",
+            "since",
+            "max_loops",
+        ] {
             assert_eq!(made[field], shipped[field], "{id}: {field}");
         }
         let routes = |step: &Value| -> Vec<Value> {

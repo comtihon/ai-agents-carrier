@@ -309,6 +309,25 @@ async fn a_proposed_change_ends_the_step_for_others_to_decide() {
     }
 }
 
+/// The workflow asks a person whenever nobody said `pass`.
+#[tokio::test]
+async fn the_result_explains_itself_when_nobody_asked_anything() {
+    for (outcome, expected) in [
+        (json!({"verdict": "unclear", "feedback": "I cannot see the logs"}), "verdict unclear: I cannot see the logs"),
+        (json!({"verdict": "pass", "summary": "QA: PASS"}), "QA: PASS"),
+        (json!({"verdict": "n/a"}), "verdict"),
+    ] {
+        let world = World::new().await;
+        world.workers.will("qa", finished(outcome));
+        let run = world.run(json!({"plan": [check("qa", &[])], "automation": "bypass"})).await;
+        completed(&run);
+        let result = result(&run);
+        assert_eq!(result.get("needs_human_question"), None);
+        let explanation = result["explanation"].as_str().unwrap();
+        assert!(explanation.contains("- qa (validation): ") && explanation.contains(expected), "{explanation}");
+    }
+}
+
 #[tokio::test]
 async fn an_unusable_proposal_changes_nothing() {
     for (written, logged) in [(json!("n/a"), false), (json!({"edits": []}), false), (json!({"edits": [1]}), true)] {

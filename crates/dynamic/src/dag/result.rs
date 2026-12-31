@@ -5,6 +5,8 @@ use carrier_expr::python_str;
 
 use super::{commits, Dag};
 use crate::checks;
+use crate::config::JobCategory;
+use crate::outcome::{last_words, says_nothing};
 use crate::proposal;
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus,
@@ -80,6 +82,31 @@ fn approved(record: &DynamicRecord) -> bool {
     completed && record.blocked_by_repository.is_none() && record.proposed_change.is_none() && current
 }
 
+/// What a person has to know when the workflow cannot go on after this step.
+/// Never empty: also when nobody asked anything.
+fn explanation(record: &DynamicRecord) -> String {
+    let question = match &record.proposed_change {
+        Some(change) => Some(proposal::question(change)),
+        None => record.needs_human_question.clone().filter(|_| record.needs_human),
+    };
+    let known = [question, record.blocked_by_repository.clone(), record.error.clone()];
+    if let Some(known) = known.into_iter().flatten().find(|text| !says_nothing(text)) {
+        return known;
+    }
+    let worked =
+        record.jobs.iter().filter(|job| job.status != JobStatus::Removed && job.category != JobCategory::Planning);
+    let results: Vec<String> = worked
+        .filter_map(|job| {
+            let words = job.output().and_then(last_words).or_else(|| job.last_words())?;
+            Some(format!("- {} ({}): {words}", job.id, job.category))
+        })
+        .collect();
+    if results.is_empty() {
+        return "The agents asked nothing and left no result; the run shows what they did.".into();
+    }
+    format!("The agents asked nothing. Their last results:\n\n{}", results.join("\n"))
+}
+
 /// What the step writes into the workflow's state, besides the tokens used.
 pub(crate) fn result_of(record: &DynamicRecord) -> Object {
     let kept = record.jobs.iter().filter(|j| j.status != JobStatus::Removed);
@@ -101,6 +128,7 @@ pub(crate) fn result_of(record: &DynamicRecord) -> Object {
         ("blocked_by_repository".to_owned(), json!(record.blocked_by_repository)),
         ("proposed_change".to_owned(), json!(record.proposed_change)),
         ("budget_exceeded".to_owned(), record.budget_exceeded.into()),
+        ("explanation".to_owned(), explanation(record).into()),
     ]);
     if let Some(change) = &record.proposed_change {
         // For workflows that do not route on the change itself.

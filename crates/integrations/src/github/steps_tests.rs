@@ -217,3 +217,49 @@ async fn a_replayed_step_does_not_comment_again() {
         assert_eq!(hub.api.bodies(&format!("POST {comments}")).await.len(), posted, "recovered: {recovered}");
     }
 }
+
+#[tokio::test]
+async fn only_new_commits_that_do_harm_make_the_work_outdated() {
+    let checked = |hub: &Hub, more: Value| {
+        let step = json!({"operation": "check_moved", "since": "{sync.result.base_sha}", "max_loops": 3});
+        let node = node(hub, with(step, more));
+        async move { run(&node, with(payload(), json!({"sync": {"result": {"base_sha": "began"}}}))).await }
+    };
+    let (green, red) = (json!([check("t", "success")]), json!([check("t", "failure")]));
+    for (tip, behind, mergeable, checks, expected) in [
+        ("new", 1, json!(false), &green, ("outdated", true)),
+        ("new", 1, json!(true), &red, ("outdated", false)),
+        ("new", 1, json!(true), &green, ("current", false)),
+        // GitHub never got to know it.
+        ("new", 1, json!(null), &green, ("current", false)),
+        // The coder merged it already.
+        ("new", 0, json!(false), &red, ("current", false)),
+        ("began", 1, json!(false), &red, ("current", false)),
+    ] {
+        let hub = Hub::start().await;
+        hub.head("abc123", mergeable.clone());
+        hub.checks("abc123", checks.clone());
+        hub.compared(tip, "abc123", behind);
+        hub.api.on(&format!("GET {REPO}/git/ref/heads/staging"), 200, json!({"object": {"sha": tip}}));
+        let result = done(checked(&hub, json!({"wait_seconds": 0})).await)["step"]["result"].clone();
+        let case = format!("{tip} {behind} {mergeable} {checks}");
+        assert_eq!((&result["status"], &result["conflict"]), (&json!(expected.0), &json!(expected.1)), "{case}");
+        assert_eq!((&result["base_sha"], &result["rounds_left"]), (&json!(tip), &json!(2)));
+        assert_eq!(result["reason"].is_null(), expected.0 == "current", "{case}");
+        assert_eq!(hub.writes().await, [""; 0]);
+        // Without the commit it began with nobody can say that it moved.
+        let result = done(checked(&hub, json!({"since": "{nothing}"})).await)["step"]["result"].clone();
+        assert_eq!(result["status"], "current");
+        if mergeable.is_null() {
+            assert!(matches!(checked(&hub, json!({})).await, Ok(carrier_graph::NodeOutcome::Again { .. })));
+        }
+        hub.pulls(&[with(pull(), json!({"state": "closed"}))]);
+        assert!(matches!(checked(&hub, json!({})).await, Err(NodeError::CancelRun(_))));
+    }
+    for wrong in [json!({"operation": "check_moved"}), json!({"operation": "comment", "text": "x", "since": "y"})] {
+        let hub = Hub::start().await;
+        let step_type = GitHubStep::new(hub.github.clone(), hub.effects.clone());
+        let error = build(&step_type, step(wrong), json!([])).err().unwrap().to_string();
+        assert!(error.contains("needs since"), "{error}");
+    }
+}

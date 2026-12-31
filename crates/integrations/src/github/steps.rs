@@ -4,6 +4,7 @@ mod approve;
 mod base;
 mod change;
 mod forward;
+mod moved;
 mod options;
 mod review;
 mod trigger;
@@ -70,6 +71,7 @@ enum Operation {
     SyncForks,
     ForwardBase,
     Approve,
+    CheckMoved,
 }
 
 impl Operation {
@@ -93,6 +95,7 @@ impl Operation {
             Self::SyncForks => "sync_forks",
             Self::ForwardBase => "forward_base",
             Self::Approve => "approve",
+            Self::CheckMoved => "check_moved",
         }
     }
 
@@ -100,7 +103,7 @@ impl Operation {
     fn pace(self) -> (f64, f64) {
         match self {
             Self::SyncBranch => (600.0, 10.0),
-            Self::CheckMergeable => (300.0, 15.0),
+            Self::CheckMergeable | Self::CheckMoved => (300.0, 15.0),
             Self::CheckChange | Self::CommitChange | Self::FixBase => (300.0, 10.0),
             Self::CheckBase => (3600.0, 30.0),
             Self::RetryChecks => (MAX_WAIT.as_secs_f64(), 60.0),
@@ -135,6 +138,9 @@ struct GitHubConfig {
     /// The same for the base branch.
     #[serde(default, deserialize_with = "text_field")]
     expected_base_branch: Option<String>,
+    /// Of `check_moved`: the commit of the base branch the work began with.
+    #[serde(default, deserialize_with = "text_field")]
+    since: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     wait_for_checks: bool,
     #[serde(default, deserialize_with = "flag")]
@@ -323,11 +329,15 @@ impl GitHubNode {
             }
             Operation::SyncBranch => {
                 let waiting = self.waiting(ctx, subject, number)?;
-                return self.sync(state, &client, &repo, waiting).await;
+                return self.sync(ctx, &client, &repo, waiting).await;
             }
             Operation::CheckMergeable => {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.check_mergeable(state, &client, &repo, waiting).await;
+            }
+            Operation::CheckMoved => {
+                let waiting = self.waiting(ctx, subject, number)?;
+                return self.check_moved(ctx, &client, &repo, waiting).await;
             }
             Operation::CheckChange | Operation::CommitChange => {
                 let waiting = self.waiting(ctx, subject, number)?;
@@ -435,12 +445,16 @@ impl GitHubNode {
     }
 
     /// Bring the pull request's branch up to date with its base branch.
-    async fn sync(&self, state: &Object, client: &Installation, repo: &Repo, mut waiting: Waiting) -> Result<Done> {
-        let every = self.every(state)?;
+    async fn sync(&self, ctx: &NodeContext, client: &Installation, repo: &Repo, mut waiting: Waiting) -> Result<Done> {
+        let every = self.every(&ctx.state)?;
         let progress = waiting.progress.clone().unwrap_or_default();
         let writers = self.writers(Place::Head(waiting.number));
         let failed = match sync::look(client, &writers, repo, waiting.number, progress).await {
-            Ok(sync::Look::Done(report)) => return Ok(Done::Result(json!(report))),
+            Ok(sync::Look::Done(report)) => {
+                let mut result = json!(report);
+                result["rounds_left"] = self.rounds_left(ctx);
+                return Ok(Done::Result(result));
+            }
             Ok(sync::Look::Over(reason)) => return Ok(Done::Cancel(reason)),
             Ok(sync::Look::Again(progress)) => {
                 waiting.progress = Some(progress);
@@ -490,6 +504,12 @@ impl GitHubNode {
             Some(later) => Ok(later),
             None => Ok(Done::Result(so_far?.complete(client, repo, number).await)),
         }
+    }
+
+    /// How often the step may still run in this run, for routes; null without
+    /// `max_loops`.
+    fn rounds_left(&self, ctx: &NodeContext) -> Value {
+        json!(self.max_loops.map(|max| max.saturating_sub(ctx.visit)))
     }
 
     fn every(&self, state: &Object) -> Result<Duration> {
