@@ -1,10 +1,11 @@
 """List the management MCP tools as `tools/list` answers them, for
 `src/plugins/management/tools.json`.
 
-Run from the repository root with an environment that has the app's
-dependencies and no `.env`:
+This is how the file began; tools that came later are only in it. Run in a
+checkout of `v1.2.300`, the last state of the Python app, with its dependencies
+and no `.env`:
 
-    python crates/server/tests/python/management_tools.py crates/server/src/plugins/management/tools.json
+    python <this file> <tools.json>
 
 `permission` is the class `tests/unit/test_tool_permission_gates.py` expects.
 """

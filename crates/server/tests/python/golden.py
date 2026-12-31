@@ -1,8 +1,9 @@
 """Run the golden request script against the Python app and store its answers.
 
-    python golden.py <script.json> <answers.json>
+    git worktree add <directory> v1.2.300    # the last state of the Python app
+    cd <directory> && python <this file> <script.json> <answers.json>
 
-Needs MONGODB_URI. Uses a database of its own and drops it. Nothing in the
+Needs the app's dependencies and MONGODB_URI. Uses a database of its own and drops it. Nothing in the
 script reaches another service.
 """
 
@@ -25,7 +26,7 @@ os.environ.update(
     OPENAI_API_KEY="sk-unit-test-openai",
     LANGCHAIN_TRACING_V2="false",
 )
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+sys.path.insert(0, os.getcwd())
 
 TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?")
 UUID = re.compile(r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}")

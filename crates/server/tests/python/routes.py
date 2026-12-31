@@ -1,9 +1,9 @@
 """List every route of the Python app as JSON, for `tests/fixtures/routes.json`.
 
-Run from the repository root with an environment that has the app's
+Run in a checkout of `v1.2.300`, the last state of the Python app, with its
 dependencies and no `.env`:
 
-    python crates/server/tests/python/routes.py crates/server/tests/fixtures/routes.json
+    python <this file> <routes.json>
 
 `auth` is `self` when the middleware lets the request through and the handler
 authenticates it, else the permission the middleware asks for. `admin` marks
