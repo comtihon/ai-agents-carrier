@@ -20,8 +20,10 @@
 #   to do first and how carrier would go on. Approve it, and carrier goes on
 #   from the beginning with the branch as it is then; reviewer and checks have to
 #   pass as always. Reject it, and the pull request is left to people. A new
-#   commit, a merge or closing the pull request withdraws the request, and taking
-#   the label away starts the work anew.
+#   commit withdraws the request together with the label, and the work begins
+#   again; so it does when somebody takes the label away. A merge or closing the
+#   pull request withdraws it, too. Only the request for more tokens stays after
+#   a commit: they are for the pull request and not for one commit.
 #
 #   Checks that failed before a step of the project ran, in the checkout or
 #   because the runner was lost, run again, up to three times within about 40
@@ -737,6 +739,7 @@ steps:
       repository: "{github_event.repo}"
       pull_request: "{github_event.pr_url}"
       head_sha: "{now.result.head_sha}"
+      label: carrier-needs-human
       question: "{told.result.text}"
       do_first: "{solution.do_first}"
       solution: "{solution.solution}"
@@ -756,6 +759,7 @@ steps:
       repository: "{github_event.repo}"
       pull_request: "{github_event.pr_url}"
       head_sha: "{check.result.head_sha}"
+      label: carrier-needs-human
       question: "{told.result.text}"
       do_first: Read the difference. Workflow files run with the secrets of the repository.
       solution: "carrier commits exactly this difference to {github_event.head_branch}."

@@ -71,3 +71,25 @@ async fn an_event_that_got_lost_is_made_up_for() {
     hub.pulls(&[at("newer")]);
     assert_eq!((withdrawn().await, status(&hub)), (json!(1), RunStatus::Cancelled));
 }
+
+/// The rule leaves pull requests with the label alone, and the workflow set it
+/// when it asked.
+#[tokio::test]
+async fn a_new_commit_is_worked_on_although_a_person_was_asked() {
+    let labelled = |sha: &str| with(at(sha), json!({"labels": [{"name": "carrier-needs-human"}]}));
+    for (label, runs) in [(json!("carrier-needs-human"), 2), (Value::Null, 1)] {
+        let mut card = stuck();
+        card["label"] = label.clone();
+        let hub = asking(card).await;
+        let rule = json!({"name": "fix", "events": ["pull_request"], "actions": ["opened", "synchronize"],
+                          "action": "workflow", "workflow_id": "fix", "dedupe": "pr_head",
+                          "exclude_labels": ["carrier-needs-human"]});
+        hub.policy(json!({"rules": [rule], "auto_merge": {"base_branches": ["staging"]}})).await;
+        let removal = "DELETE /repos/acme/api/issues/7/labels/carrier%2Dneeds%2Dhuman";
+        hub.api.on(removal, 200, json!([]));
+        deliver(&hub, "synchronize", labelled("newer")).await;
+        assert_eq!(status(&hub), RunStatus::Cancelled);
+        assert_eq!(hub.api.calls(removal).await.len(), runs - 1);
+        assert_eq!(hub.starter.runs.0.lock().unwrap().len(), runs, "{label}");
+    }
+}

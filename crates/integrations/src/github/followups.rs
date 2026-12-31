@@ -247,7 +247,8 @@ async fn approve(router: &Router, policy: &GitHubPolicy, notes: &Followups, key:
     let pull = Pull { client: &writer, repo: &repo, number: held.number };
     let review = Review { verdict: Verdict::Approve, head: &held.head, base: &held.base, text: &held.text };
     // A pass that died after the approval is not to repeat it.
-    let at = Suspension { run_id: &held.run_id, step_id: key, visit: 0, replayed: true, state: &Object::new() };
+    let at =
+        Suspension { run_id: &held.run_id, step_id: key, visit: 0, token: 0, replayed: true, state: &Object::new() };
     let effects = Effects::new(Arc::clone(&notes.0));
     match reviews::submit(&pull, &review, (&effects, &EffectKey::at(at, "approval"))).await? {
         Submitted::Done(result) if result["approved"] == true => {

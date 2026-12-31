@@ -45,7 +45,10 @@ impl Asked {
         self.runs.card(&self.id).await.unwrap().expect("nobody is asked")
     }
 
+    /// On the request the run shows now, like the UI.
     async fn approve(&self, decision: Decision) -> Run {
+        let shown = self.run().await.step_outputs["__interrupt__"][0]["request"].as_str().map(str::to_owned);
+        let decision = Decision { request: shown, ..decision };
         self.runs.approve(&Caller::System, &self.id, decision).await.unwrap();
         self.run().await
     }

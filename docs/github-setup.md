@@ -793,8 +793,9 @@ knows one. Do what it asks first, then:
   checks have to pass as always.
 - **Reject**: carrier leaves the pull request to you.
 
-A new commit, a merge or closing the pull request withdraws the request. Removing the
-label [starts the work anew](github.md#label-removed). Until one of these happens the request stays open, and no
+A new commit withdraws the request and the label, and the work begins again. A merge or
+closing the pull request withdraws it, too. Only a request for more tokens stays after a
+new commit, because the tokens are for the pull request. Removing the label [starts the work anew](github.md#label-removed). Until one of these happens the request stays open, and no
 other run works on the pull request.
 
 An edit of a workflow file that carrier's rules do not allow is shown as a diff. Once you
