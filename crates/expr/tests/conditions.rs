@@ -16,7 +16,7 @@ fn parse_error(source: &str) -> String {
     Condition::parse(source).map(|c| panic!("{c:?} parses")).unwrap_err().message
 }
 
-/// Conditions found in `docs/`, `examples/`, `graphs/` and `tests/`.
+/// Conditions found in `docs/`, `examples/`, `graphs/` and the tests of the Python version.
 #[test]
 fn conditions_in_use_parse() {
     for source in [

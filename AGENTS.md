@@ -12,13 +12,12 @@ Rust, one cargo workspace in `crates/`; the program is `carrier` (crate
 `carrier-server`). tokio, axum, serde, the MongoDB driver, kube, bollard. The
 compiler version of a release is the one in the `Dockerfile` (`FROM rust:…`),
 which CI reads from there. Shipped as a Docker image (`slim` and `full` targets,
-linux/amd64) and a Helm chart in `helm/`. Python remains in three places: the
-script sandbox (`crates/steps/src/sandbox/*.py`), scripts for CI and migrations
-(`scripts/`) and the example client (`client/`).
+linux/amd64) and a Helm chart in `helm/`. Python remains in the script sandbox
+(`crates/steps/src/sandbox/*.py`), in scripts for CI and migrations (`scripts/`),
+in tools of the tests and in the example client (`client/`).
 
-The Python application in `app/` with `tests/` is what the Rust code was written
-from. It is the reference for behaviour until it is removed: do not add features
-to it. Rules for it are at the end, under [Python tree](#python-tree).
+Carrier was a Python application before 2.0.0; its last state is the tag
+`v1.2.300`.
 
 ## Commands
 
@@ -41,8 +40,8 @@ uvx --with-requirements docs/requirements.txt mkdocs build --strict   # docs
 - Commit messages are Conventional Commits, matching history:
   `feat(scope): …`, `fix(auth): …`, `chore: …`. Imperative, ≤72 chars subject,
   body says *why*. One logical change per commit.
-- Do not edit `VERSION`, the `version` in `pyproject.toml` or `helm/values.yaml`
-  image tags: the release job bumps them after every merge.
+- Do not edit `VERSION` or the image tags in `helm/values.yaml`: the release job
+  bumps them after every merge.
 - Keep PRs focused. A bug you notice on the way gets its own commit or PR,
   and is mentioned in the PR description.
 
@@ -55,13 +54,13 @@ uvx --with-requirements docs/requirements.txt mkdocs build --strict   # docs
 3. New behaviour has a test; a bug fix has a test that fails without the fix.
 4. CI is green. Tiers (`.github/workflows/ci.yml`):
    - **`pr-gate`** (every PR): actionlint, rustfmt, clippy, all Rust tests on
-     Linux (MongoDB, script sandbox, login scripts, a real acp-web-proxy), the
-     contract with carrier-bridge (`crates/server/tests/bridge`), ruff, Python
-     unit tests, gitleaks, osv-scanner, docs.
+     Linux (MongoDB, script sandbox, login scripts, the workflows of `examples/`,
+     a real acp-web-proxy), the contract with carrier-bridge
+     (`crates/server/tests/bridge`), ruff, gitleaks, osv-scanner, docs.
    - **`full-suite`** (push to main, PR label **`full-ci`**, manual dispatch, weekly):
-     the Python suite against real MongoDB, scripts and agents on real Docker and
-     on a kind cluster (`scripts/ci/runtimes_*.sh`), plus the release dry run
-     (Helm package, both Docker images built, nothing pushed).
+     scripts and agents on real Docker and on a kind cluster
+     (`scripts/ci/runtimes_*.sh`), plus the release dry run (Helm package, both
+     Docker images built, nothing pushed).
    - Add the `full-ci` label to any PR that touches the Docker or Kubernetes
      code, the Dockerfile, `helm/`, dependencies or the workflows. Main runs the full tier before it
      releases, so a red there blocks the release.
@@ -94,6 +93,10 @@ module may compare a type's name. The node returns a `NodeOutcome`: waiting for 
 person, a callback or quota is `Suspend`, looking again later is `Again`; it
 never sleeps or holds a task. Register it where its crate registers the others,
 and add it to `docs/nodes.md`.
+
+**A new example.** A file in `examples/workflows/` needs a section in
+`docs/examples.md` and a test in `crates/server/tests/it/examples/` that runs it
+to its end.
 
 **A new place for agents.** Implement `AgentRuntime` (`carrier_core::ports`); for
 an agent server that is started per task, implement `AgentHost` in
@@ -161,80 +164,3 @@ under about 500 lines.
 - Put logic in routes, I/O in `carrier-core`, or MongoDB calls outside `carrier-store`.
 - Push to `main`, force-push shared branches, merge your own PR without review,
   or create tags/releases by hand.
-
-## Python tree
-
-For fixes in `app/` and `tests/` while they exist. Install with
-`pip install -e . pytest pytest-asyncio asgi-lifespan`, test with
-`pytest -q --ignore=tests/integration` (with MongoDB:
-`CARRIER_REQUIRE_MONGO=1 pytest -q`).
-
-**Typing**
-- New modules start with `from __future__ import annotations` (most of `app/` does).
-- Annotate all function signatures and public attributes. Use `X | None`,
-  `list[str]`, `dict[str, Any]`; no `Optional`/`List`. `Any` only at real
-  boundaries (raw JSON, LangGraph state dicts), never to silence a type error.
-- No type checker runs in CI yet; write code that would pass `mypy` anyway.
-
-**Layering** (`app/`)
-- `api/routes/` are thin: parse, authorise, call a service, map errors to
-  `HTTPException`. No business logic, no Mongo queries in routes.
-- `application/` holds use cases; `domain/models/` holds Pydantic models and
-  rules with no I/O; `infrastructure/` holds Mongo backends, integrations,
-  auth, MCP and orchestration; `steps/` holds the workflow step executors.
-- Get dependencies from the `ApplicationContainer` (`Depends(get_container)`),
-  not module-level singletons. Settings come from `get_settings()` (cached).
-- Register literal routes (`/types`) before parameterised ones (`/{id}`).
-- Every new REST route or management/MCP tool gets a permission requirement;
-  `tests/unit/test_tool_permission_gates.py` must classify any new tool.
-
-**Pydantic and config**
-- Request/response bodies and domain objects are Pydantic v2 `BaseModel`s
-  (`Field(...)`, `model_dump()`, `model_validate()`); no v1 APIs.
-- New settings go in `app/core/config.py` `Settings` with an env alias, a
-  default and a docstring/comment, and a row in the config table in `docs/configuration.md`.
-
-**Async and Mongo**
-- Request paths are async. Never block the event loop: no `requests`, no
-  sync PyMongo, no `time.sleep` in async code. Wrap unavoidable sync SDK calls
-  in `anyio.to_thread.run_sync`.
-- Mongo access goes through a backend class in `infrastructure/persistence/`
-  behind an abstract interface (see `AgentDefinitionBackend` /
-  `MongoAgentBackend`), using Motor. Convert documents to domain models at
-  that boundary; don't pass raw documents upwards.
-- Writes that must be idempotent use upserts with explicit filters. Create
-  indexes in the backend's code (`create_index`), not by hand; data
-  migrations go in `scripts/migrations/`.
-
-**Errors and logging**
-- Raise specific exceptions (`NotFoundError`, a module-level `…Error`
-  subclass); catch narrowly. No bare `except:`; `except Exception` only at a
-  boundary that logs and converts.
-- Error messages say what failed and what to do, with the step/agent id
-  (pattern: `f"[step '{step_id}'] agent '{agent_id}' …"`).
-- `logger = logging.getLogger(__name__)` per module; `%s`-style args
-  (`logger.info("x=%s", x)`), not f-strings. No `print` in `app/`.
-
-**Secrets**
-- Read secrets only through the settings/`app/core/secrets.py` paths
-  (`SECRETS_SOURCE=env|gsm`), at time of use. Never write them to
-  `os.environ`, Mongo, logs, exceptions or API responses; return only names
-  and "resolved: yes/no".
-- Keep the allowlists default-deny: `from_config` secrets are host-bound
-  (`SECRET_HOST_BINDINGS`), keys forwarded to agents are listed in
-  `AGENT_FORWARDED_CONFIG_KEYS`, and templates never see secrets
-  (`TEMPLATE_ENV_ALLOWLIST`). Don't add bypasses.
-
-**Tests**
-
-- Unit tests in `tests/` and `tests/unit/`; Mongo-backed ones in
-  `tests/integration/` (they skip without Mongo locally, fail in CI's full tier).
-- Plain `async def test_…` functions (`asyncio_mode = "auto"`), fixtures in
-  `conftest.py`. API tests use `create_app` + `httpx.AsyncClient(ASGITransport)`
-  inside `asgi_lifespan.LifespanManager`.
-- Mock at the boundary: the repository (`AsyncMock(spec=MongoGraphRunRepository)`),
-  the LLM (`FakeMessagesListChatModel` / `make_mock_llm`), MCP and HTTP clients.
-  Use `spec=` so mocks break when the interface changes. Don't mock the code
-  under test.
-- Use `monkeypatch` for env and settings; never depend on a developer's `.env`.
-- Test credentials are obvious dummies (`"sk-unit-test-…"`); gitleaks runs on CI.

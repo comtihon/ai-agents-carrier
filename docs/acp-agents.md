@@ -31,9 +31,12 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 3. `session/new` with the working directory, the agent's MCP servers and
    `_meta`:
     - `_meta.carrier` — the agent config (tools, MCP servers, grants, run and
-      task id). pi-carrier-agent reads it; other adapters ignore it.
+      task id). pi-carrier-agent reads it, its system prompt included; other
+      adapters ignore it.
     - `_meta.systemPrompt` — the system prompt, appended to Claude Code's
-      preset (claude-agent-acp's slot; others ignore it).
+      preset (claude-agent-acp's slot). For an agent that is not known to read
+      its [system prompt](#system-prompt) from `_meta`, it is in the first
+      prompt instead.
     - `_meta.claudeCode.options` — `agent_input.claude_code_options`, Claude
       Agent SDK options such as `disallowedTools`, held to the agent's grants
       ([below](#what-a-claude-code-session-may-use)).
@@ -61,7 +64,28 @@ meta-LLM gate, output mapping) is the same as for any agent: see
 
 The proxy numbers and buffers every frame, so a dropped socket is resumed with
 replay. After a carrier restart the step re-attaches to the same connection
-by id; if the connection is gone, it loads the session again (`session/load`).
+by id; if the connection is gone, it loads the session again (`session/load`, or
+`session/resume` for an agent that offers only that).
+
+### System prompt
+
+An agent gets its system prompt (its role, with the output protocol and whatever
+else carrier appends) in one place:
+
+| Agent, by the `agentInfo.name` of its `initialize` answer | Place |
+|---|---|
+| `claude-agent-acp`, `claude-code-acp` (with any npm scope) | `_meta.systemPrompt` |
+| `pi-carrier-agent` | `_meta.carrier.system_prompt` |
+| any other: Codex, Gemini CLI, your own | the top of the first prompt, as `## Your instructions`, before `## Your task` |
+
+An agent that does not say its name is taken for Claude Code when the
+definition's `acp_agent` is `claude`; otherwise it gets the prompt. A session that
+is continued is not told again in a prompt: it is in its history.
+
+`agent_input.system_prompt_in_prompt` overrides this: `true` puts it into the first
+prompt of any agent and leaves it out of `_meta`; `false` never puts it into a
+prompt, for an agent of your own that reads `_meta`. An agent that does not read
+it there then works without its role.
 
 ### Permission requests
 
@@ -116,7 +140,7 @@ Keys of `agent_input` that ACP steps read. All are optional.
 | `acp_auth_method` | ACP `authenticate` method id, sent after `initialize`. |
 | `claude_code_options` | Passed as `_meta.claudeCode.options`, held to [the grants](#what-a-claude-code-session-may-use). |
 | `model` | The model, such as `claude-opus-5-6`. Claude Code gets it as `_meta.claudeCode.options.model`; for other adapters it is set as the session's `model` option. An agent that refuses it fails the step, except in a pool and where it does not say what it is: logged there. Empty: the default of the machine's login. |
-| `system_prompt_in_prompt` | Also put the system prompt at the top of the first prompt, for adapters without a system-prompt slot. |
+| `system_prompt_in_prompt` | Where the [system prompt](#system-prompt) goes: `true` = the first prompt, `false` = only `_meta`. Not set: carrier decides by the agent. |
 | `blocked_commands` | More commands whose permission requests are rejected. |
 | `reject_tool_kinds` | ACP tool kinds whose permission requests are rejected. |
 | `runner_wait_s` | How long to wait for an offline runner. Default `ACP_RUNNER_WAIT_S` (600). |
@@ -496,10 +520,11 @@ job's next attempt, which is a new child run) goes on from it:
   the files still are. With an `s3` addon it restores and uploads the same
   archive as the first attempt (`{workflow_id}` in the path stays the first
   attempt's run); the proxy uploaded it when the stopped turn ended.
-- **Conversation.** It reloads the stopped session with `session/load` (with
-  this attempt's grants) and tells the agent to continue. An agent without
-  `loadSession`, one that refuses the load (e.g. a pod whose session store is
-  gone) or another machine gets a new session whose first prompt has the task
+- **Conversation.** It takes up the stopped session (with this attempt's grants)
+  and tells the agent to continue: with `session/load` when the agent has the
+  `loadSession` capability, else with `session/resume` when it has
+  `sessionCapabilities.resume` (e.g. deepseek-harness). An agent with neither,
+  one that refuses (e.g. a pod whose session store is gone) or another machine gets a new session whose first prompt has the task
   plus the earlier attempt's plan and last steps.
 
 A checkpoint from another agent is ignored; one from another machine or ACP

@@ -1,5 +1,6 @@
 //! The same requests as `python/golden.py`, compared with what the Python app
-//! answered. Regenerate `answers.json` with it after changing `script.json`.
+//! answered. It is no longer in the repository: to regenerate `answers.json`
+//! after changing `script.json`, see there.
 
 use std::collections::BTreeMap;
 

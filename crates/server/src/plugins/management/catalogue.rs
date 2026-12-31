@@ -1,6 +1,6 @@
 //! What clients are told about the tools: `tools.json`. Names, texts and
-//! schemas are part of the interface; `tests/python/management_tools.py`
-//! writes the file from the server they were first published by.
+//! schemas are part of the interface: clients know them since the Python
+//! version, from which the file was first written.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
