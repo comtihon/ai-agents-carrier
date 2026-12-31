@@ -27,6 +27,11 @@ fn group() -> Value {
     with(pull(), json!({"title": "Bump the all group with 2 updates"}))
 }
 
+/// One whose title says it, whoever pushed to it.
+fn single() -> Value {
+    with(pull(), json!({"title": "Bump httpx from 1.2.0 to 1.3.0"}))
+}
+
 /// Dependabot's pull requests as an installation shares them out that merges
 /// plain small updates with a workflow of the repository.
 fn rules(major: Value) -> Value {
@@ -112,7 +117,7 @@ async fn an_edited_update_that_nobody_approved_is_picked_up_without_an_event() {
     ] {
         let hub = Hub::start().await;
         hub.policy(rules(option.clone())).await;
-        hub.commits(group(), commits);
+        hub.commits(single(), commits);
         for sha in ["own", "top"] {
             hub.checks(sha, json!([check("test", "success")]));
         }
@@ -121,25 +126,66 @@ async fn an_edited_update_that_nobody_approved_is_picked_up_without_an_event() {
         for label in ["carrier-approved", "carrier-needs-human"] {
             let hub = Hub::start().await;
             hub.policy(rules(option.clone())).await;
-            hub.commits(with(group(), json!({"labels": [{"name": label}]})), commits);
+            hub.commits(with(single(), json!({"labels": [{"name": label}]})), commits);
             hub.checks("top", json!([check("test", "success")]));
             assert_eq!(hub.sweeper().run(Object::new()).await.unwrap()["started"], 0, "{label}");
         }
     }
 }
 
-/// The size is known now where it was not before. That alone must not let in
-/// what somebody added.
+fn checked(sha: &str) -> Value {
+    json!({"action": "completed", "installation": {"id": 42}, "repository": {"full_name": "acme/api"},
+        "check_run": {"name": "t", "head_sha": sha, "status": "completed", "conclusion": "success",
+                      "pull_requests": [{"number": 7, "base": {"ref": "staging"}, "head": {"ref": "b"}}]}})
+}
+
+/// The rules of docs/github.md and docs/github-setup.md: what the first one
+/// would not merge is left to the second, with and without the option.
 #[tokio::test]
-async fn the_action_merges_no_more_than_before() {
+async fn what_auto_merge_refuses_falls_through_to_the_rule_for_majors() {
+    let merge = json!({"name": "merge", "events": ["check_run"], "conclusions": ["success"], "action": "auto_merge",
+        "authors": [DEPENDABOT], "update_types": ["patch", "minor"]});
+    let major = json!({"name": "major", "events": ["check_run"], "conclusions": ["success"], "action": "workflow",
+        "authors": [DEPENDABOT], "update_types": ["major"], "workflow_id": "review"});
+    let merged = |sha: &str| Outcome::Merge { rule: "merge".into(), merged: Ok(sha.into()) };
+    let started = || Outcome::Workflow { rule: "major".into(), run: Ok("run-1".into()) };
+    let top = on_top(APP, "Fix the tests");
+    for option in [json!({}), json!({"include_edited": true})] {
+        for (pr, commits, expected) in [
+            (group(), vec![update("minor")], merged("own")),
+            (group(), vec![update("minor"), top.clone()], started()),
+            (group(), vec![update("major")], started()),
+            // Its title still says how small it is: merged, as before.
+            (single(), vec![update("minor"), top.clone()], merged("top")),
+        ] {
+            let hub = Hub::start().await;
+            let rules = json!([merge, with(major.clone(), option.clone())]);
+            hub.policy(json!({"rules": rules, "auto_merge": {"base_branches": ["staging"]}})).await;
+            hub.commits(pr, &commits);
+            let head = text(&commits.last().unwrap()["sha"]);
+            hub.checks(&head, json!([check("t", "success")]));
+            assert_eq!(hub.deliver("check_run", "d", &checked(&head)).await, [expected], "{option} {commits:?}");
+        }
+    }
+}
+
+/// The size is known now where it was not before. That alone must not let in
+/// what somebody added, neither to a merge nor to a workflow for small updates.
+#[tokio::test]
+async fn small_updates_are_no_more_than_before() {
+    let hub = Hub::start().await;
+    let small = json!({"name": "small", "events": ["check_run"], "update_types": ["patch", "minor"],
+        "action": "workflow", "workflow_id": "merge-small"});
+    hub.policy(json!({ "rules": [small] })).await;
+    hub.commits(group(), &[update("minor"), on_top("ada", "Rewrite everything")]);
+    assert_eq!(hub.deliver("check_run", "edited", &checked("top")).await, [Outcome::Unmatched]);
+    hub.commits(group(), &[update("minor")]);
+    let started = Outcome::Workflow { rule: "small".into(), run: Ok("run-1".into()) };
+    assert_eq!(hub.deliver("check_run", "plain", &checked("own")).await, [started]);
+
     let hub = Hub::start().await;
     let rule = json!({"name": "merge", "events": ["check_run"], "action": "auto_merge"});
     hub.policy(json!({"rules": [rule], "auto_merge": {"base_branches": ["staging"]}})).await;
-    let event = |sha: &str| {
-        json!({"action": "completed", "installation": {"id": 42}, "repository": {"full_name": "acme/api"},
-            "check_run": {"name": "t", "head_sha": sha, "status": "completed", "conclusion": "success",
-                          "pull_requests": [{"number": 7, "base": {"ref": "staging"}, "head": {"ref": "b"}}]}})
-    };
     for (commits, merged) in [
         (vec![update("minor"), on_top("ada", "Rewrite everything")], Err("a major update is not auto-merged".into())),
         (vec![update("minor")], Ok("own".to_owned())),
@@ -147,7 +193,7 @@ async fn the_action_merges_no_more_than_before() {
         hub.commits(group(), &commits);
         let head = text(&commits.last().unwrap()["sha"]);
         hub.checks(&head, json!([check("t", "success")]));
-        let outcome = hub.deliver("check_run", &head, &event(&head)).await;
+        let outcome = hub.deliver("check_run", &head, &checked(&head)).await;
         assert_eq!(outcome, [Outcome::Merge { rule: "merge".into(), merged }]);
     }
 }

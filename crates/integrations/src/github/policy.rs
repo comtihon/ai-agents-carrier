@@ -263,12 +263,13 @@ impl Rule {
 
     /// [`Self::matches`], whatever `conclusions` says.
     pub(super) fn matches_but_for_checks(&self, event: &GitHubEvent) -> bool {
-        let size = event.update_type.unwrap_or(UpdateType::Major);
+        let size = event.size_for_rules().unwrap_or(UpdateType::Major);
         let update_types = self.update_types.is_empty() || (event.pr_number.is_some() && self.takes(size, event));
         update_types && self.could_match(event)
     }
 
-    /// Whether `update_types` lets the update of `event` through.
+    /// Whether `update_types` lets the update of `event` through, whose size
+    /// for rules is `size`.
     pub(super) fn takes(&self, size: UpdateType, event: &GitHubEvent) -> bool {
         self.update_types.contains(&size) || (self.include_edited && event.pr_edited == Some(true))
     }

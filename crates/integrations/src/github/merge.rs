@@ -88,7 +88,8 @@ pub(super) async fn auto_merge(
 ) -> ApiResult<Merge> {
     let pr = client.pull(repo, number).await?;
     let update = Update::of(client, repo, &pr, policy).await;
-    // What others added to an update was never part of its size: it must not get in on that alone.
+    // As rules match it (`GitHubEvent::size_for_rules`): what others added to an update was
+    // never part of its own size and must not get in on that alone.
     let too_big = policy.auto_merge.update_refusal(update.size.max(update.at_head));
     attempt(client, client, (repo, number), &policy.auto_merge, None, &pr, too_big).await
 }
@@ -171,6 +172,7 @@ pub(super) async fn enrich(client: &Installation, repo: &Repo, event: &mut GitHu
     };
     event.update_type = Some(update.as_ref().map_or(UpdateType::Major, |update| update.size));
     event.update_type_source = Some(update.as_ref().map_or(UpdateSource::Fallback, |update| update.source));
+    event.head_update_type = update.as_ref().map(|update| update.at_head);
     event.pr_edited = update.and_then(|update| update.is_edited);
 }
 

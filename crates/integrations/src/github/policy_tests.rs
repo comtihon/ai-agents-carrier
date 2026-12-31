@@ -65,6 +65,13 @@ fn edited_updates_are_taken_where_a_rule_asks_for_them() {
         assert!(on(edited.clone(), &GitHubEvent { update_type: Some(UpdateType::Major), ..event.clone() }));
         assert!(!on(with(edited.clone(), json!({"labels": ["x"]})), &event));
     }
+    // Without the option an edited update is as big as its head commit says, and never smaller.
+    let grouped = GitHubEvent { head_update_type: Some(UpdateType::Major), pr_edited: Some(true), ..event() };
+    let small = json!({"update_types": ["patch", "minor"]});
+    assert!(on(major.clone(), &grouped) && on(edited, &grouped) && !on(small.clone(), &grouped));
+    let hidden =
+        GitHubEvent { update_type: Some(UpdateType::Major), head_update_type: Some(UpdateType::Patch), ..grouped };
+    assert!(on(major.clone(), &hidden) && !on(small, &hidden));
     let stored = json!(rule(major).unwrap());
     assert!(stored.get("include_edited").is_none(), "older versions can read a policy without it: {stored}");
 }

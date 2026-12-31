@@ -318,7 +318,7 @@ rules:
      branches: [staging], authors: ["dependabot[bot]", "carrier-bot[bot]"],
      update_types: [patch, minor], action: auto_merge}
   - {name: escalate major, events: [check_run], conclusions: [success], update_types: [major],
-     authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
+     include_edited: true, authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
   - {name: fix red PR, events: [check_run], conclusions: [failure], pull_request: true,
      branches: [staging], action: workflow, workflow_id: fix-pr}
   - {name: red staging, events: [check_run], conclusions: [failure], pull_request: false,
@@ -366,10 +366,10 @@ already, and a review on top would cost its tokens twice.
 ### Updates somebody else pushed to: `include_edited` {#include-edited}
 
 Where a workflow of the repository merges the plain small updates of Dependabot and carrier
-gets the major ones, one kind belongs to nobody: a green patch or minor update with commits
+gets the major ones, one kind can belong to nobody: a green patch or minor update with commits
 that are not Dependabot's own, such as a repair whose run was cut off, or a merge of the base
 branch. The workflow must not merge it without an approval, and it is not major. With
-`include_edited: true` a rule with `update_types` takes these, too:
+`include_edited: true` a rule with `update_types` takes these, too, whatever their size:
 
 ```yaml
 - name: dependabot major
@@ -392,8 +392,16 @@ branch. The workflow must not merge it without an approval, and it is not major.
   waiting to be merged.
 - The [sweeper](#sweeper-recovering-missed-webhooks) finds pull requests that are stuck like
   this already, without a new event.
-- An `auto_merge` rule for small updates has to stand behind this one: the first rule that
-  matches decides. `auto_merge` rules cannot have the option.
+- **Without the option** `update_types` goes by the larger of two sizes: the update's own, and what
+  the head commit says when it is read alone, as before the option existed. After a push that is
+  major for a group that `dependabot_groups` does not list, and still the step in the title for "Bump
+  X from a to b". So a rule for `[major]` keeps getting what it got, and one for `[patch, minor]`
+  gets nothing new.
+- `auto_merge` merges by the same size. An `auto_merge` rule for `[patch, minor]` therefore leaves
+  what it would refuse as major to the rules behind it. An edited update whose title still says
+  that it is small matches it and is merged when green. To have those validated instead, put the
+  rule with `include_edited` first: the first rule that matches decides. `auto_merge` rules cannot
+  have the option.
 - The rule of the setup *Keep dependencies up to date* has no `update_types`. It takes every
   update already and does not need it.
 
@@ -1158,8 +1166,12 @@ not always see. This is about the names `python`, `node`, `golang`, `ruby`, `php
 
 Dependabot's own commit counts wherever it is in the pull request, so the type stays the same
 when carrier or a person pushes to the branch or merges the base branch into it. Only when no
-commit is Dependabot's by GitHub's signature, the head commit is read instead. The `auto_merge`
-action looks at the head commit as well and goes by the larger of the two.
+commit is Dependabot's by GitHub's signature, the head commit is read instead. This is the
+`update_type` a workflow gets. `update_types` of rules and the `auto_merge` action look at the head
+commit as well and go by [the larger of the two](#include-edited).
+
+An existing rule needs no change to keep what it gets, with one exception: a minor version of a
+language no longer matches `[patch, minor]`. Without a rule for `[major]` nobody takes it.
 
 ## `github_trigger` — a workflow started by a rule
 
