@@ -295,7 +295,7 @@ Rules are checked **in order; the first enabled rule that matches decides**.
 Every filter is optional (empty: any): `events`, `actions`, `repos`
 (`owner/name`, globs), `branches` (a pull request's **base** branch, otherwise
 the event's branch; globs), `conclusions`, `authors` (pull request author),
-`update_types`, `labels` (any of these labels on the pull request or issue),
+`update_types`, [`include_edited`](#include-edited), `labels` (any of these labels on the pull request or issue),
 `exclude_labels` (none of these labels, e.g. `needs_human` so a pull request
 handed to a person is not picked up again on its next push),
 `skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
@@ -362,6 +362,40 @@ already, and a review on top would cost its tokens twice.
   through. Its `exclude_labels` do not matter: they say how far its workflow is. Whether
   the workflow itself is switched on is not looked at: switch off the rule.
 - A rule that yields cannot be named by another one.
+
+### Updates somebody else pushed to: `include_edited` {#include-edited}
+
+Where a workflow of the repository merges the plain small updates of Dependabot and carrier
+gets the major ones, one kind belongs to nobody: a green patch or minor update with commits
+that are not Dependabot's own, such as a repair whose run was cut off, or a merge of the base
+branch. The workflow must not merge it without an approval, and it is not major. With
+`include_edited: true` a rule with `update_types` takes these, too:
+
+```yaml
+- name: dependabot major
+  events: [check_run]
+  pull_request: true
+  authors: ["dependabot[bot]"]
+  update_types: [major]
+  include_edited: true             # default false
+  exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+  action: workflow
+  workflow_id: fix-pull-requests
+  dedupe: pr_head
+  wait_for_all_checks: true
+```
+
+- It counts for pull requests of `dependabot[bot]` only. A commit is Dependabot's own when
+  GitHub signed it for Dependabot; the author it names proves nothing. When GitHub does not
+  list the commits, the option adds nothing, and the next pass asks again.
+- All other filters hold. `carrier-approved` in `exclude_labels` keeps away what is only
+  waiting to be merged.
+- The [sweeper](#sweeper-recovering-missed-webhooks) finds pull requests that are stuck like
+  this already, without a new event.
+- An `auto_merge` rule for small updates has to stand behind this one: the first rule that
+  matches decides. `auto_merge` rules cannot have the option.
+- The rule of the setup *Keep dependencies up to date* has no `update_types`. It takes every
+  update already and does not need it.
 
 ### Permanent dedup: `dedupe: pr_head`
 
@@ -1111,13 +1145,21 @@ push after the check makes GitHub refuse the merge. Anything else is logged
 as a refusal and nothing is merged.
 
 **Update type** (most reliable first): the `update-type:
-version-update:semver-*` entries Dependabot writes into the head commit (the
+version-update:semver-*` entries Dependabot writes into its commit (the
 largest of all updated dependencies); a Dependabot group listed in
 `dependabot_groups` (named in the title, "Bump the *minor-and-patch* group
 …", or the branch, `dependabot/<ecosystem>/<group>-<hash>`); the title "Bump
 X from a to b". Anything unclear is **major**, so it is never auto-merged
 (versions below 1.0: a change of the first non-zero component is major, even
-where Dependabot's metadata says minor).
+where Dependabot's metadata says minor). A minor version of a language, such as
+Python 3.11 to 3.15, is major as well: packages may have no build for it yet, which CI does
+not always see. This is about the names `python`, `node`, `golang`, `ruby`, `php`, `rust`,
+`openjdk` and `eclipse-temurin`, with or without a registry in front.
+
+Dependabot's own commit counts wherever it is in the pull request, so the type stays the same
+when carrier or a person pushes to the branch or merges the base branch into it. Only when no
+commit is Dependabot's by GitHub's signature, the head commit is read instead. The `auto_merge`
+action looks at the head commit as well and goes by the larger of the two.
 
 ## `github_trigger` — a workflow started by a rule
 

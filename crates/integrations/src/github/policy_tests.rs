@@ -53,6 +53,22 @@ fn filters() {
     assert!(!on(json!({"pull_request": true}), &branch));
 }
 
+/// An update somebody else added commits to, whatever its size.
+#[test]
+fn edited_updates_are_taken_where_a_rule_asks_for_them() {
+    let major = json!({"update_types": ["major"]});
+    let edited = with(major.clone(), json!({"include_edited": true}));
+    for (is_edited, takes) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let event = GitHubEvent { pr_edited: is_edited, ..event() };
+        assert_eq!(on(edited.clone(), &event), takes, "{is_edited:?}");
+        assert!(!on(major.clone(), &event));
+        assert!(on(edited.clone(), &GitHubEvent { update_type: Some(UpdateType::Major), ..event.clone() }));
+        assert!(!on(with(edited.clone(), json!({"labels": ["x"]})), &event));
+    }
+    let stored = json!(rule(major).unwrap());
+    assert!(stored.get("include_edited").is_none(), "older versions can read a policy without it: {stored}");
+}
+
 #[test]
 fn issue_filters() {
     let mut comment = GitHubEvent::new(EventKind::IssueComment, "acme/api");
@@ -88,6 +104,11 @@ fn unsafe_or_incomplete_rules_are_refused() {
         (json!({"action": "auto_merge", "pull_request": true, "dedupe": head}), "only to action: workflow"),
         (json!({"events": ["push"], "dedupe": head}), "targets pull requests"),
         (json!({"dedupe": head}), "targets pull requests"),
+        (json!({"include_edited": true}), "without those the rule takes every size"),
+        (
+            json!({"action": "auto_merge", "update_types": ["minor"], "include_edited": true}),
+            "only to action: workflow",
+        ),
         (json!({"restart_on_conflict": true}), "restart_on_conflict requires dedupe: pr_head"),
         (json!({"exclude_labels": ["done"], "restart_ignores_labels": ["done"]}), "only with restart_on_conflict"),
         (

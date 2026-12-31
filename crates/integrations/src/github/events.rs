@@ -105,6 +105,10 @@ pub struct GitHubEvent {
     /// GitHub says it cannot be merged. Not for workflows, which ask again.
     #[serde(skip)]
     pub pr_conflicts: bool,
+    /// Whether an update of Dependabot has commits that are not Dependabot's own, merges
+    /// of the base branch included; `None`: it is no such update, or not known.
+    #[serde(skip)]
+    pub pr_edited: Option<bool>,
     /// Set when the event says that the base branch is another one now: names
     /// this change for the deduplication, as the head commit stays the same.
     #[serde(skip)]
@@ -169,6 +173,7 @@ impl GitHubEvent {
             pr_merged: false,
             pr_from_fork: None,
             pr_conflicts: false,
+            pr_edited: None,
             retargeted: None,
             unlabeled: None,
             labels: Vec::new(),

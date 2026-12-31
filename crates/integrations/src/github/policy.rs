@@ -102,6 +102,11 @@ pub struct Rule {
     pub exclude_labels: Vec<String>,
     #[serde(default, deserialize_with = "update_type_list")]
     pub update_types: Vec<UpdateType>,
+    /// With `update_types`: also updates of Dependabot of any other size that have
+    /// commits which are not Dependabot's own, a merge of the base branch
+    /// included. What merges plain updates leaves those alone.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub include_edited: bool,
     /// `true`: only events about a pull request; `false`: none of them.
     #[serde(default)]
     pub pull_request: Option<bool>,
@@ -208,6 +213,12 @@ impl Rule {
         if self.catch_up && (self.dedupe != Dedupe::PrHead || self.wait_for_all_checks) {
             return invalid("catch_up is for dedupe: pr_head without wait_for_all_checks, which the sweep looks after");
         }
+        if self.include_edited && self.update_types.is_empty() {
+            return invalid("include_edited adds to update_types, and without those the rule takes every size already");
+        }
+        if self.include_edited && !workflow {
+            return invalid("include_edited applies only to action: workflow, which validates what others added");
+        }
         if self.on_conflict && !self.wait_for_all_checks {
             return invalid("on_conflict requires wait_for_all_checks");
         }
@@ -252,10 +263,14 @@ impl Rule {
 
     /// [`Self::matches`], whatever `conclusions` says.
     pub(super) fn matches_but_for_checks(&self, event: &GitHubEvent) -> bool {
-        let update_type = event.update_type.unwrap_or(UpdateType::Major);
-        let update_types =
-            self.update_types.is_empty() || (event.pr_number.is_some() && self.update_types.contains(&update_type));
+        let size = event.update_type.unwrap_or(UpdateType::Major);
+        let update_types = self.update_types.is_empty() || (event.pr_number.is_some() && self.takes(size, event));
         update_types && self.could_match(event)
+    }
+
+    /// Whether `update_types` lets the update of `event` through.
+    pub(super) fn takes(&self, size: UpdateType, event: &GitHubEvent) -> bool {
+        self.update_types.contains(&size) || (self.include_edited && event.pr_edited == Some(true))
     }
 
     /// [`Self::matches`] without the filters a listed pull request cannot

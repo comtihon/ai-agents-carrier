@@ -74,6 +74,14 @@ pub fn with(mut base: Value, changes: Value) -> Value {
     base
 }
 
+/// A commit as a pull request lists it, which GitHub made for `login`.
+pub fn commit_by(sha: &str, login: &str, parents: &[&str], message: &str) -> Value {
+    let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
+    json!({"sha": sha, "parents": parents, "author": {"login": login}, "committer": {"login": "web-flow"},
+        "commit": {"message": message, "verification": {"verified": true},
+            "committer": {"date": "2026-12-29T10:00:00Z"}}})
+}
+
 /// A finished check of App `github-actions`.
 pub fn check(name: &str, conclusion: &str) -> Value {
     json!({"name": name, "status": "completed", "conclusion": conclusion, "app": {"slug": "github-actions"}})
@@ -196,6 +204,14 @@ impl Hub {
             self.api.on(&format!("GET {REPO}/pulls/{}", pr["number"]), 200, pr.clone());
             self.commit(pr["head"]["sha"].as_str().unwrap(), "Bump something");
         }
+    }
+
+    /// Pull request 7 is `pr` with these commits.
+    pub fn commits(&self, pr: Value, commits: &[Value]) {
+        let mut pr = with(pr, json!({"commits": commits.len()}));
+        pr["head"]["sha"] = commits.last().unwrap()["sha"].clone();
+        self.pulls(&[pr]);
+        self.api.on(&format!("GET {REPO}/pulls/7/commits"), 200, json!(commits));
     }
 
     /// The head of pull request 7, on its branch.

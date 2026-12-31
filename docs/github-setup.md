@@ -408,6 +408,11 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
     the rules' `branches`, a pull request's base branch) name an integration
     branch such as `staging`, where Dependabot opens its pull requests
     (`target-branch` in `dependabot.yml`).
+
+    When a workflow of the repository merges the small ones instead, and only those with
+    nothing but Dependabot's own commit, add
+    [`include_edited: true`](github.md#include-edited) to the rule for majors: otherwise nobody
+    takes a green one that somebody pushed to.
     The `fix-pr` workflow is a `github_trigger` step plus an agent step that
     pushes to `{github_event.head_branch}`; a `github` step with
     `operation: merge` can merge it once green. See
