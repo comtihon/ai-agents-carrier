@@ -4,6 +4,7 @@ use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::ports::{ChatAddon, Notifier, Suspension};
 use carrier_core::{json, Error, Object, Value};
 use carrier_graph::{NodeContext, NodeOutcome};
+use carrier_net::mask::masker;
 use carrier_net::{HttpClient, HttpOptions};
 use carrier_store::MemoryStore;
 use wiremock::matchers::method;
@@ -316,4 +317,22 @@ async fn a_long_question_hides_nothing_that_matters() {
     let post = chat.posts().remove(0);
     let text = post["body"]["blocks"][1]["text"]["text"].as_str().unwrap();
     assert!(text.contains("Open the run to see") && text.contains("commit it"), "{text}");
+}
+
+#[tokio::test]
+async fn a_secret_in_a_request_is_not_posted_and_its_button_still_counts() {
+    let secret = "approval-test-secret-value";
+    masker().add(secret);
+    let chat = Arc::new(FakeChat::default());
+    let step = json!({"interrupt_payload": {"type": "stuck", "question": "{plan}"}, "slack_notifications": true});
+    let node = build(&HumanApproval::new(notifier(&chat, None)), step).unwrap();
+    let ctx = context(json!({"plan": format!("it said {secret}"), "request": format!("use {secret}")}));
+    let token = ctx.id;
+    let (interrupt, _) = suspended(node.run(ctx).await.unwrap());
+    let body = chat.posts().remove(0)["body"].clone();
+    assert!(!body.to_string().contains(secret), "{body}");
+    // What the engine stores is masked the same way.
+    let stored = masker().mask_known(interrupt["payload"].clone());
+    let button = body["blocks"].as_array().unwrap().last().unwrap()["elements"][0]["value"].clone();
+    assert!(button.as_str().unwrap().ends_with(&format!("#{}", request_id(token, &object(stored)))), "{button}");
 }

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use carrier_core::ports::{ChatAddon, Messaging, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::jws::{encode, sha256};
-use carrier_net::mask::mask_value;
+use carrier_net::mask::{mask_value, masker};
 
 use super::text::{numbered, render_payload, truncate, BLOCK_TEXT_LIMIT};
 use super::SuspensionNotifier;
@@ -66,7 +66,9 @@ pub(super) async fn decide(
     let names: Vec<String> = names.map(Option::unwrap_or_default).collect();
     let text = format!("Decision needed for run {}: {}", at.run_id, names.join("; "));
     let blocks = decision_blocks(notifier, at, payload, &plan, decisions);
-    chat.post(&channel, None, json!({ "text": truncate(&text, BLOCK_TEXT_LIMIT), "blocks": blocks })).await?;
+    // The request of the run is not from the payload.
+    let body = masker().mask_known(json!({ "text": truncate(&text, BLOCK_TEXT_LIMIT), "blocks": blocks }));
+    chat.post(&channel, None, body).await?;
     Ok(Object::new())
 }
 

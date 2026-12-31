@@ -7,6 +7,7 @@ use carrier_core::ports::{ChatAddon, Notifier, Suspension, NOT_SENT};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
+use carrier_net::mask::masker;
 use serde::Deserialize;
 
 use crate::notify::{NotifySpec, SuspensionNotifier};
@@ -100,7 +101,12 @@ impl HumanApprovalNode {
             };
             (name.clone(), value)
         });
-        let mut payload: Object = payload.collect();
+        // As it is stored: people see it in the chat, too, and an answer names
+        // the request by what it shows.
+        let mut payload = match masker().mask_known(Value::Object(payload.collect())) {
+            Value::Object(payload) => payload,
+            _ => Object::new(),
+        };
         if self.config.login_required {
             payload.insert(LOGIN_REQUIRED.into(), true.into());
         }
