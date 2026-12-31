@@ -1,4 +1,5 @@
-//! What tests may do must not be possible in the binary that is shipped.
+//! What tests may do must not be possible in the binary that is shipped, and
+//! the chart protects the pod it runs in.
 
 use std::path::Path;
 use std::process::Command;
@@ -46,4 +47,16 @@ fn the_image_builds_the_server_alone() {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     assert!(manifest.contains("resolver = \"2\""), "resolver 1 joins the features of tests and builds");
     assert!(!manifest.contains("debug-assertions"), "the guard in carrier-integrations relies on their default");
+}
+
+/// The pod holds live agent sessions and run leases: moving it to drain a node
+/// cancels every agent at work.
+#[test]
+fn the_cluster_autoscaler_leaves_the_pod_alone() {
+    let chart = |file: &str| std::fs::read_to_string(root().join("helm").join(file)).unwrap();
+    let values: serde_json::Value = serde_norway::from_str(&chart("values.yaml")).unwrap();
+    assert_eq!(values["podAnnotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"], "false");
+    let deployment = chart("templates/deployment.yaml");
+    let pod = deployment.split_once("\n  template:").unwrap().1.split_once("\n    spec:").unwrap().0;
+    assert!(pod.contains(".Values.podAnnotations"), "{pod}");
 }
