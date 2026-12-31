@@ -143,10 +143,10 @@ unsetting its flag.
    value and resolved per request, subject to `SECRET_HOST_BINDINGS`. A value
    typed into the UI is encrypted with Cloud KMS (`DATASOURCE_SECRET_KMS_KEY`,
    additional data = the bound host) and stored as `secret_enc`. Existing
-   documents: `scripts/migrations/2026-12-10_datasource_secrets_to_references.py`
-   (dry run by default; `--map <ds>=<CONFIG_NAME>`, `--map-ref
-   <ds>=<secret>`, `--encrypt-unmapped`, `--verify`, `--apply`). Rotate the
-   migrated credentials afterwards — their old plaintext copies may persist in
+   documents keep working; enter the credential again, as a reference, to replace
+   it. For many at once there is a script that needs the Python version
+   ([before the switch](migration-to-rust.md#scripts-of-the-python-version)).
+   Rotate the credentials afterwards — their old plaintext copies may persist in
    backups.
 3. **MongoDB without a password** (`MONGODB_AUTH=gcp-oidc`,
    `MONGODB_OIDC_AUDIENCE=<audience>`): MONGODB-OIDC with the pod's Workload

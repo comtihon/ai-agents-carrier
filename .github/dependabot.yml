@@ -9,8 +9,7 @@
 version: 2
 
 updates:
-  # The backend: Cargo.toml of the workspace + Cargo.lock. The old Python app
-  # (pyproject.toml, uv.lock) is no longer shipped and gets no version updates.
+  # The backend: Cargo.toml of the workspace + Cargo.lock.
   - package-ecosystem: cargo
     directory: /
     schedule:
