@@ -12,6 +12,9 @@ use crate::ports::Binding;
 use crate::runtimes::LaunchOptions;
 use crate::testing::{agent_with, Bench};
 
+#[path = "session/role_tests.rs"]
+mod role_tests;
+
 /// Answers a request with messages; one without an id is its answer.
 type Script = Arc<dyn Fn(&str, &Value) -> Vec<Value> + Send + Sync>;
 

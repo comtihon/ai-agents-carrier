@@ -35,6 +35,7 @@ mod meters;
 mod model;
 mod open;
 mod pictures;
+mod role;
 
 pub(crate) use gate::look;
 use gate::{gate, give_back};
@@ -280,8 +281,11 @@ impl<'a> Session<'a> {
         config.insert("task_id".into(), self.job.options.task_id.clone().into());
         let mut meta = json!({ "carrier": config });
         let system = &self.job.options.setup.system_prompt;
-        if !system.is_empty() {
-            // Read by claude-agent-acp; others ignore it.
+        if self.role_in_prompt() {
+            // An agent that reads it here all the same must not get it twice.
+            meta["carrier"]["system_prompt"] = Value::Null;
+        } else if !system.is_empty() {
+            // Read by claude-agent-acp; pi-carrier-agent reads the other one.
             meta["systemPrompt"] = json!({ "type": "preset", "preset": "claude_code", "append": system });
         }
         let options = self.claude_code_options();
