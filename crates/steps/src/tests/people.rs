@@ -245,3 +245,50 @@ async fn a_template_for_decisions_gets_the_plan() {
     notifier(&chat, None).decisions(at, &addon, &gate).await;
     assert_eq!(chat.posts()[0]["body"]["text"], "[plan] Research first");
 }
+
+#[tokio::test]
+async fn a_request_shows_what_to_do_and_keeps_the_answer() {
+    let chat = Arc::new(FakeChat::default());
+    let step = json!({
+        "interrupt_payload": {"type": "stuck", "question": "No key", "do_first": "Add it", "solution": "{plan}",
+                              "then": "", "diff": "+1"},
+        "slack_notifications": true, "login_required": true, "about": "{plan}", "answer_key": "answer",
+    });
+    let node = build(&HumanApproval::new(notifier(&chat, None)), step.clone()).unwrap();
+    let state = json!({"plan": "use the key"});
+    let (interrupt, _) = suspended(node.run(context(state.clone())).await.unwrap());
+    let payload = &interrupt["payload"];
+    assert_eq!((&payload["solution"], &payload["login_required"]), (&json!("use the key"), &json!(true)));
+    let post = chat.posts().remove(0);
+    let blocks = post["body"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.last().unwrap()["elements"][0]["text"]["text"], "Apply");
+    let text = blocks[1]["text"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("No key\n*Do this first:* Add it\n*Proposed solution:* use the key\n_Open the run"),
+        "{text}"
+    );
+
+    let decision = Decision {
+        approved: true,
+        reason: Some("added".into()),
+        verified: true,
+        // Nobody writes the history by hand.
+        corrections: object(json!({"approval_history": [{"about": "everything"}], "plan": "another"})),
+        ..Decision::default()
+    };
+    let resume = Some(Resume::Decision(decision).into_value());
+    let NodeOutcome::Done(update) = node.run(NodeContext { resume, ..context(state.clone()) }).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(update["answer"], json!({"approved": true, "about": "use the key", "reason": "added"}));
+    assert!(!update.contains_key("plan"));
+    let entry = &update["approval_history"][0];
+    assert_eq!((&entry["about"], &entry["verified"]), (&json!("use the key"), &json!(true)));
+
+    // Whoever opens the run sees that nobody was told.
+    let deaf = Arc::new(FakeChat::failing(Error::Upstream("not_in_channel".into())));
+    let node = build(&HumanApproval::new(notifier(&deaf, None)), step).unwrap();
+    let (interrupt, update) = suspended(node.run(context(state)).await.unwrap());
+    assert!(interrupt["payload"]["notification_error"].as_str().unwrap().contains("not_in_channel"), "{interrupt}");
+    assert_eq!(update, json!({}));
+}

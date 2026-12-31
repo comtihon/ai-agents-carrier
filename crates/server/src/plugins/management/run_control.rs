@@ -67,6 +67,8 @@ fn decision(ctx: &Ctx) -> Decision {
         approver_name: known(by.name).or_else(|| Some(name.into())),
         approver_id: known(by.id),
         approver_source: Some(source.into()),
+        // An agent can hold the session of the person it works for.
+        verified: false,
         ..Decision::default()
     }
 }

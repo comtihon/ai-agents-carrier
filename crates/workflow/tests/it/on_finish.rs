@@ -1,5 +1,6 @@
 use carrier_core::interrupt::Decision;
 use carrier_core::model::{Caller, Run, RunStatus};
+use carrier_core::ports::RunStarter;
 use carrier_core::{json, Value};
 
 use crate::support::World;
@@ -89,4 +90,26 @@ async fn comments_are_left_out_once_the_pull_request_is_closed() {
     let mut found = results(&run);
     found.sort_unstable();
     assert_eq!(found, [("comment", "skipped"), ("status", "finished")]);
+}
+
+/// Nobody has to answer any more, so the run is cancelled, and says so.
+#[tokio::test]
+async fn a_withdrawn_request_cancels_the_run() {
+    let world = World::new();
+    let steps = json!([{"id": "ok", "type": "human_approval"}, {"id": "after", "type": "work"}]);
+    let paused = run(&world, steps, json!([{"id": "tell", "type": "notify"}])).await;
+    assert_eq!(paused.status, RunStatus::WaitingApproval);
+    assert!(world.runs.card(&paused.id).await.unwrap().is_some());
+    assert!(world.runs.withdraw(&paused.id, "the pull request was closed").await.unwrap());
+    let ended = world.get(&paused.id).await;
+    assert_eq!((ended.status, world.script.count("after")), (RunStatus::Cancelled, 0));
+    assert_eq!(
+        (&ended.state["error"], &ended.state["_pr_closed_cancel"]),
+        (&json!("the pull request was closed"), &json!(true))
+    );
+    assert_eq!(results(&ended), [("tell", "finished")]);
+    // Too late to answer, and nothing to withdraw twice.
+    assert!(world.runs.approve(&Caller::System, &paused.id, Decision::default()).await.is_err());
+    assert!(world.runs.card(&paused.id).await.unwrap().is_none());
+    assert!(!world.runs.withdraw(&paused.id, "again").await.unwrap());
 }

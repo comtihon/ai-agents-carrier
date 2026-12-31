@@ -50,6 +50,7 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
     };
     let response = click.response();
     let chat = delivery.parts.chat.clone();
+    let signed = delivery.parts.slack.is_signed();
     tokio::spawn(async move {
         let checked = check_approver(&app, chat.as_deref(), &click).await;
         let thread = chat.filter(|_| !click.channel.is_empty() && !click.message_ts.is_empty());
@@ -64,7 +65,7 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
         if let Some(chat) = &thread {
             tell(&**chat, &click).await;
         }
-        if let Err(error) = decide(&app, click.clone(), step).await {
+        if let Err(error) = decide(&app, click.clone(), step, signed).await {
             tracing::warn!(target = click.target, %error, "a decision made in Slack had no effect");
             refuse(thread.as_deref(), &click, &error).await;
         }
@@ -138,7 +139,7 @@ async fn tell(chat: &dyn Messaging, click: &Click) {
 }
 
 /// `step`: the only one of the run it may decide, if its rights were checked.
-async fn decide(app: &Services, click: Click, step: Option<String>) -> Result<()> {
+async fn decide(app: &Services, click: Click, step: Option<String>, signed: bool) -> Result<()> {
     let Click { action, target, user_name, user_id, .. } = click;
     let filled = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
     let decision = Decision {
@@ -146,6 +147,7 @@ async fn decide(app: &Services, click: Click, step: Option<String>) -> Result<()
         approver_name: filled(&user_name),
         approver_id: filled(&user_id),
         approver_source: Some(SOURCE.into()),
+        verified: signed && !user_id.is_empty(),
         ..Decision::default()
     };
     if let Some(step) = step {

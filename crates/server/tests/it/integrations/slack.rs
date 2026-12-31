@@ -64,6 +64,8 @@ async fn a_button_approves_the_run_and_says_so_in_its_thread() {
     let stored = api.app.services.run_store.get(&run).await.unwrap().unwrap();
     let stored = serde_json::to_value(stored).unwrap().to_string();
     assert!(stored.contains("\"U1\"") && stored.contains("slack"), "{stored}");
+    // Slack signed it, so carrier knows who it was.
+    assert!(stored.contains("\"verified\":true"), "{stored}");
 }
 
 /// Once somebody is limited, a click counts for the user of carrier behind it.

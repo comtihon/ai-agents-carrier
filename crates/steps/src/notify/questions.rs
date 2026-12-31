@@ -50,7 +50,8 @@ pub(super) async fn decide(
     payload: &Object,
 ) -> Result<Object> {
     let Some((chat, channel)) = target(notifier, addon) else { return Ok(Object::new()) };
-    let plan = payload.get("plan").map(as_text).unwrap_or_default();
+    let stuck = stuck_text(payload);
+    let plan = stuck.or_else(|| payload.get("plan").map(as_text)).unwrap_or_default();
     if let Some(template) = filled(&addon.slack_payload) {
         post_template(notifier, at, addon, chat, &channel, template, &[("plan", &plan), ("questions", "")]).await?;
         return Ok(Object::new());
@@ -130,10 +131,27 @@ fn decision_blocks(
         );
     }
     blocks.push(json!({ "type": "actions", "elements": [
-        button("approve", "Approve", "primary", at.run_id),
+        button("approve", yes(payload, decisions), "primary", at.run_id),
         button("reject", "Reject", "danger", at.run_id),
     ] }));
     Value::Array(blocks)
+}
+
+/// What the button that agrees says; the same as in the UI.
+fn yes(payload: &Object, decisions: &[Value]) -> &'static str {
+    let card = Value::Object(payload.clone());
+    let solutions: Vec<&Value> = match card["type"].as_str() {
+        Some("stuck") => vec![&card["solution"]],
+        _ if !decisions.is_empty() && decisions.iter().all(|open| open["kind"] == "stuck") => {
+            decisions.iter().map(|open| &open["payload"]["solution"]["solution"]).collect()
+        }
+        _ => return "Approve",
+    };
+    if solutions.iter().all(|solution| !as_text(solution).is_empty()) {
+        "Apply"
+    } else {
+        "Try again"
+    }
 }
 
 /// A chat button; the callback route tells buttons apart by `action`.
@@ -153,6 +171,7 @@ fn decision_lines(decision: &Value) -> Vec<String> {
     if !question.is_empty() {
         lines.push(format!("> {question}"));
     }
+    lines.extend(solution_lines(&body["solution"]));
     for action in body["actions"].as_array().into_iter().flatten() {
         let text = as_text(&action["text"]);
         match action["kind"].as_str().unwrap_or_default() {
@@ -172,6 +191,30 @@ fn decision_lines(decision: &Value) -> Vec<String> {
         }
     }
     lines
+}
+
+/// A request to agree to a solution, of a `human_approval` step.
+fn stuck_text(payload: &Object) -> Option<String> {
+    if payload.get("type")?.as_str()? != "stuck" {
+        return None;
+    }
+    let question = payload.get("question").map(as_text).unwrap_or_default();
+    let mut lines = vec![question];
+    lines.extend(solution_lines(&Value::Object(payload.clone())));
+    // Shown in the UI: a diff cut short would look like all of it.
+    if payload.get("diff").is_some_and(|diff| !as_text(diff).is_empty()) {
+        lines.push("_Open the run to see the exact change before you approve it._".into());
+    }
+    Some(lines.join("\n"))
+}
+
+fn solution_lines(solution: &Value) -> Vec<String> {
+    let named = [("do_first", "Do this first"), ("solution", "Proposed solution"), ("then", "After you approve")];
+    let line = |(key, label): (&str, &str)| {
+        let text = as_text(&solution[key]);
+        (!text.is_empty()).then(|| format!("*{label}:* {text}"))
+    };
+    named.into_iter().filter_map(line).collect()
 }
 
 fn job_line(job: &Value) -> String {

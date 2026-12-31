@@ -205,6 +205,7 @@ fn decision(caller: &Caller) -> Decision {
         approver_name: named(by.name),
         approver_id: named(by.id),
         approver_source: Some("ui".into()),
+        verified: matches!(caller, Caller::User { .. }),
         ..Decision::default()
     }
 }
@@ -213,6 +214,9 @@ fn decision(caller: &Caller) -> Decision {
 struct ApproveRequest {
     #[serde(default)]
     corrections: Option<Object>,
+    /// A note for whoever goes on with the work.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 async fn approve(
@@ -221,8 +225,8 @@ async fn approve(
     Param(id): Param<String>,
     body: Option<Json<ApproveRequest>>,
 ) -> ApiResult {
-    let corrections = body.and_then(|Json(body)| body.corrections).unwrap_or_default();
-    let decision = Decision { corrections, ..decision(&caller) };
+    let ApproveRequest { corrections, reason } = body.map(|Json(body)| body).unwrap_or_default();
+    let decision = Decision { corrections: corrections.unwrap_or_default(), reason, ..decision(&caller) };
     shown(app.runs.approve(&caller, &id, decision).await?)
 }
 

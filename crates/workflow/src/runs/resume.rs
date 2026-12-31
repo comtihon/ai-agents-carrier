@@ -105,6 +105,9 @@ impl RunService {
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
         let approved = decision.approved;
         let (resume, continues) = match waiting {
+            Waiting::Approval { .. } if waiting.lacks_login(&Resume::Decision(decision.clone())) => {
+                return Err(needs_login());
+            }
             Waiting::Questions(_) => (Resume::Answers { answers: decision.corrections }, false),
             Waiting::Approval { rejection_continues, .. } => (Resume::Decision(decision), rejection_continues),
             Waiting::Agent { .. } | Waiting::Quota(_) => return Err(not_awaiting_approval(run.status)),
@@ -209,6 +212,14 @@ impl RunService {
     }
 }
 
+fn needs_login() -> Error {
+    Error::Forbidden(
+        "This approval takes somebody carrier knows: sign in to carrier and answer there, or use the buttons in Slack \
+         (SLACK_SIGNING_SECRET has to be set)"
+            .into(),
+    )
+}
+
 fn already_answered(step: &str) -> Error {
     Error::Conflict(format!("Step '{step}' was already answered"))
 }
@@ -230,6 +241,7 @@ impl RunResumer for RunService {
         let waiting = self.waiting(&run).await?;
         let mut suited = waiting.iter().filter(|(step, w)| step_id.is_none_or(|id| id == step) && w.accepts(&value));
         let step = match (suited.next(), suited.next()) {
+            (Some((_, waiting)), None) if waiting.lacks_login(&value) => return Err(needs_login()),
             (Some((step, _)), None) => step.clone(),
             (Some(_), Some(_)) => {
                 return Err(Error::Conflict(format!("Several steps of run '{run_id}' wait for this; name the step")));

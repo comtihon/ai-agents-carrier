@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use carrier_core::interrupt::{Decision, Resume, Waiting, APPROVAL_HISTORY};
+use carrier_core::interrupt::{Decision, Resume, Waiting, APPROVAL_HISTORY, LOGIN_REQUIRED};
 use carrier_core::model::WorkflowDefinition;
-use carrier_core::ports::Suspension;
+use carrier_core::ports::{ChatAddon, Notifier, Suspension, NOT_SENT};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
@@ -31,6 +31,20 @@ struct Config {
     interrupt_payload: Object,
     #[serde(default)]
     notify: Option<NotifySpec>,
+    /// Post it with buttons in the approvals channel, without a message of
+    /// one's own in `notify`.
+    #[serde(default, flatten)]
+    chat: ChatAddon,
+    /// Only somebody carrier knows approves it; an open link does not.
+    #[serde(default)]
+    login_required: bool,
+    /// What exactly is approved, such as a digest: goes into the history, so
+    /// that a later step can tell what the approval is worth.
+    #[serde(default)]
+    about: Option<String>,
+    /// State key for `{approved, about, reason}`, for the agents that go on.
+    #[serde(default)]
+    answer_key: Option<String>,
 }
 
 #[async_trait]
@@ -71,7 +85,7 @@ impl Node for HumanApprovalNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match Resume::of(&ctx)? {
             None => Ok(self.ask(&ctx).await),
-            Some(Resume::Decision(decision)) => Ok(NodeOutcome::Done(self.record(decision))),
+            Some(Resume::Decision(decision)) => Ok(NodeOutcome::Done(self.record(decision, &ctx.state))),
             Some(_) => Err(NodeError::Fatal(format!("step '{}' waits for a decision, not for this answer", ctx.node))),
         }
     }
@@ -86,22 +100,38 @@ impl HumanApprovalNode {
             };
             (name.clone(), value)
         });
+        let mut payload: Object = payload.collect();
+        if self.config.login_required {
+            payload.insert(LOGIN_REQUIRED.into(), true.into());
+        }
         let mut update = Object::new();
         if let Some(spec) = &self.config.notify {
             let at = Suspension::of(ctx);
             update = self.notifier.approval(at, spec).await;
         }
+        let mut told = self.notifier.decisions(Suspension::of(ctx), &self.config.chat, &payload).await;
+        if let Some(problem) = told.shift_remove(NOT_SENT) {
+            payload.insert(NOT_SENT.into(), problem);
+        }
+        update.extend(told);
         // A route or template that reads the key while the run waits again
         // must not see the previous round's approval.
         if ctx.state.get(&self.output.key).is_some_and(carrier_expr::truthy) {
             update.insert(self.output.key.clone(), false.into());
         }
-        Waiting::approval(payload.collect()).suspend_with(update, None)
+        Waiting::approval(payload).suspend_with(update, None)
     }
 
-    fn record(&self, decision: Decision) -> Object {
-        let corrections = decision.corrections;
-        let entry = json!({
+    fn record(&self, decision: Decision, state: &Object) -> Object {
+        let mut corrections = decision.corrections;
+        // Nobody edits what was decided before.
+        corrections.shift_remove(APPROVAL_HISTORY);
+        // The fields of such a request describe it and are no state.
+        if self.config.interrupt_payload.get("type").is_some_and(|kind| kind == "stuck") {
+            corrections.clear();
+        }
+        let about = self.config.about.as_ref().map(|about| template::text(about, state));
+        let mut entry = json!({
             "step_id": self.output.step,
             "approved": decision.approved,
             "reason": decision.reason,
@@ -111,9 +141,19 @@ impl HumanApprovalNode {
             "approver_source": decision.approver_source,
             "decided_at": decision.decided_at,
         });
+        if decision.verified {
+            entry["verified"] = true.into();
+        }
+        if let Some(about) = &about {
+            entry["about"] = about.clone().into();
+        }
         let mut update = self.output.update(decision.approved);
         update.insert("reject_reason".into(), json!(decision.reason));
         update.insert(APPROVAL_HISTORY.into(), json!([entry]));
+        if let Some(key) = &self.config.answer_key {
+            let answer = json!({"approved": decision.approved, "about": about, "reason": decision.reason});
+            update.insert(key.clone(), answer);
+        }
         update.extend(corrections);
         update
     }

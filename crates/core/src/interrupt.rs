@@ -128,6 +128,16 @@ impl Waiting {
         }
     }
 
+    /// Whether `resume` approves what takes a person carrier knows, without one.
+    pub fn lacks_login(&self, resume: &Resume) -> bool {
+        match (self, resume) {
+            (Self::Approval { payload, .. }, Resume::Decision(decision)) => {
+                payload.get(LOGIN_REQUIRED) == Some(&true.into()) && decision.approved && !decision.verified
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `resume` answers what this step waits for.
     pub fn accepts(&self, resume: &Resume) -> bool {
         matches!(
@@ -139,6 +149,10 @@ impl Waiting {
         )
     }
 }
+
+/// Key of an approval's payload: `true` = only a [`Decision::verified`] one
+/// approves it. Anybody who may decide can still reject.
+pub const LOGIN_REQUIRED: &str = "login_required";
 
 /// State key with every decision of the run, in order. A step writes only the
 /// entries it adds; they are appended.
@@ -158,6 +172,10 @@ pub struct Decision {
     pub approver_source: Option<String>,
     /// RFC 3339.
     pub decided_at: Option<String>,
+    /// Carrier knows who decided: they are signed in, or Slack signed the
+    /// click. Never true for a link that anybody may open, nor for a tool call,
+    /// which an agent may have made in a person's name.
+    pub verified: bool,
 }
 
 /// The value a suspended step is continued with.

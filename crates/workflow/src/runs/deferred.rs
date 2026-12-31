@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use carrier_core::interrupt::Resume;
 use carrier_core::model::RunStatus;
 use carrier_core::ports::{RunResumer, RunStarter, StartRun};
-use carrier_core::{Error, Result};
+use carrier_core::{Error, Object, Result};
 
 use super::{Inner, RunService};
 
@@ -39,6 +39,14 @@ impl RunStarter for DeferredRuns {
 
     async fn check(&self, workflow_id: &str) -> Result<()> {
         self.get()?.check(workflow_id).await
+    }
+
+    async fn card(&self, run_id: &str) -> Result<Option<Object>> {
+        self.get()?.card(run_id).await
+    }
+
+    async fn withdraw(&self, run_id: &str, reason: &str) -> Result<bool> {
+        self.get()?.withdraw(run_id, reason).await
     }
 }
 

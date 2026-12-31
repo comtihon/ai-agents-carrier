@@ -272,3 +272,41 @@ async fn an_administrators_assistant_sets_up_what_an_integration_ships() {
     let skipped = answer(api, &root, "skip_integration_setups", github).await;
     assert!(text(&skipped).contains("no longer suggested"));
 }
+
+/// An agent may hold the session of a person: a tool call is no proof that they
+/// agreed, and neither is a link.
+#[tokio::test]
+async fn what_takes_a_known_person_is_not_approved_by_a_tool() {
+    let guarded = Guarded::with(&[("MANAGEMENT_MCP_API_KEY", KEY)], plugins::all()).await;
+    let (api, bob) = (&guarded.api, guarded.token("bob", "WRITER"));
+    let ask = json!({ "id": "ask", "type": "human_approval", "message": "Go?", "login_required": true });
+    let workflow = json!({ "id": "wf", "name": "wf", "visibility": "public", "steps": [ask] });
+    guarded.call(Some(&bob), "POST", "/api/v1/workflows", workflow).await.expect(201);
+    let start = json!({ "workflow_id": "wf", "user_request": "go" });
+    let run = guarded.call(Some(&bob), "POST", "/api/v1/workflows/runs", start).await.expect(200);
+    let path = format!("/api/v1/workflows/runs/{}", run["id"].as_str().unwrap());
+    let until = async |status: &str| {
+        for _ in 0..500 {
+            let shown = guarded.call(Some(&bob), "GET", &path, json!({})).await.expect(200);
+            if shown["status"] == status {
+                return shown;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("never {status}");
+    };
+    until("waiting_approval").await;
+    for token in [KEY, bob.as_str()] {
+        let refused = answer(api, token, "approve_run", json!({ "run_id": run["id"] })).await;
+        assert!(refused.to_string().contains("sign in to carrier"), "{refused}");
+    }
+    let link = format!("/api/v1/callbacks/{}/approve", run["id"].as_str().unwrap());
+    guarded.call(None, "GET", &link, json!({})).await.expect(403);
+    until("waiting_approval").await;
+
+    guarded.call(Some(&bob), "POST", &format!("{path}/approve"), json!({ "reason": "fine" })).await.expect(200);
+    let shown = until("completed").await;
+    let given = &shown["intermediate_outputs"]["approval_history"][0];
+    assert_eq!((&given["verified"], &given["approver_id"]), (&json!(true), &json!("bob")), "{given}");
+    assert_eq!(given["reason"], "fine");
+}
