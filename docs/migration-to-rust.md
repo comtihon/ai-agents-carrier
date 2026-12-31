@@ -39,6 +39,22 @@ Change workflows in the old version where both understand the result. Schedules
 are the exception: numbers mean other days in each version, names (`mon-fri`)
 mean the same in both.
 
+### Scripts of the Python version
+
+The Python version itself is no longer in the repository; its last state is the
+tag [`v1.2.300`](https://github.com/comtihon/ai-agents-carrier/tree/v1.2.300).
+Three scripts import it and are only there. Run them before the switch, in the
+old backend's container, if you need them:
+
+- `scripts/migrations/2026-12-10_datasource_secrets_to_references.py` replaces
+  plaintext data source credentials with references (dry run by default;
+  `--map <ds>=<CONFIG_NAME>`, `--map-ref <ds>=<secret>`, `--encrypt-unmapped`,
+  `--verify`, `--apply`).
+- `scripts/migrations/2026-12-17_cron_steps_to_schedules.py` creates the
+  schedules of `cron` steps ahead of time. Not needed: carrier does it at startup.
+- `scripts/cancel_duplicate_dependabot_runs.py` cancels duplicate runs that
+  piled up before runs were limited to one per commit of a pull request.
+
 ## Switching
 
 Do not let the two versions work on one database at the same time. They agree

@@ -1,14 +1,13 @@
 # CI/CD for ai-agents-carrier, in tiers:
 #
-#   cheap tier  every PR and push: actionlint, ruff, unit tests, rustfmt and
-#               clippy, all Rust tests (with MongoDB, the script sandbox, a
-#               real acp-web-proxy and the web UI's API module), gitleaks, OSV,
-#               docs build (mkdocs --strict).
+#   cheap tier  every PR and push: actionlint, ruff, rustfmt and clippy, all
+#               Rust tests (with MongoDB, the script sandbox, the example
+#               workflows, a real acp-web-proxy and the web UI's API module),
+#               gitleaks, OSV, docs build (mkdocs --strict).
 #               Aggregated by `pr-gate`: the branch-protection check.
 #   full tier   push to main, PR labelled `full-ci`, workflow_dispatch, weekly
-#               schedule: the whole pytest suite (unit + integration) against a
-#               real MongoDB, with coverage, and scripts and agents on real
-#               Docker and Kubernetes. Aggregated by `full-suite`.
+#               schedule: scripts and agents on real Docker and Kubernetes.
+#               Aggregated by `full-suite`.
 #   release     push to main, or a dispatch on main with release=true (sent
 #               by the Dependabot merge workflow), after `pr-gate` and
 #               `full-suite` passed on the same commit: tag vX.Y.Z, Helm
@@ -38,10 +37,10 @@ on:
         type: boolean
         default: false
   schedule:
-    # Weekly, Monday 05:17 UTC. Adds signal a PR cannot give: dependencies are
-    # installed unpinned (pyproject ranges, like the Docker image), so a new
-    # upstream release can break the suite with no change here, and new OSV
-    # advisories can land against unchanged locked versions.
+    # Weekly, Monday 05:17 UTC. Adds signal a PR cannot give: new OSV advisories
+    # can land against unchanged locked versions, the web UI's main can drift
+    # from the pinned commit, and the image is built from newer base images and
+    # packages.
     - cron: "17 5 * * 1"
 
 # Supersede older runs of the same PR. Pushes to main are never cancelled: a
@@ -81,28 +80,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - name: ruff check (rules in pyproject [tool.ruff.lint])
+      - name: ruff check (rules in ruff.toml)
         run: uvx ruff@0.17.7 check --output-format=github .
-
-  unit:
-    name: unit tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          cache-dependency-glob: pyproject.toml
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install dependencies
-        run: uv pip install --system -e . pytest pytest-asyncio asgi-lifespan pytest-xdist
-      # No MongoDB here: tests/integration and the Mongo-backed tests elsewhere
-      # skip. They run in `test-full` (push to main, `full-ci` label, weekly).
-      - name: pytest (without tests/integration)
-        run: pytest -q -n auto --durations=10 --ignore=tests/integration
 
   rust-lint:
     name: rustfmt, clippy
@@ -144,7 +123,12 @@ jobs:
       # Compiled for Linux on x86_64 only, so elsewhere they are missing without
       # a word. They fail when the kernel refuses the sandbox's filter.
       - name: The script sandbox was tested
-        run: bash scripts/ci/run_tests.sh 3 -p carrier-steps --lib -- sandbox::child::tests::sandboxed
+        run: bash scripts/ci/run_tests.sh 4 -p carrier-steps --lib -- sandbox::child::tests::sandboxed
+      # The scripts in the examples need the sandbox, so these are missing
+      # elsewhere too.
+      - name: The example workflows were run
+        run: |
+          bash scripts/ci/run_tests.sh 16 -p carrier-server --test it -- examples::
       # A program of its own that prints nothing: its exit code is the result.
       - name: Login scripts in their own process
         run: cargo test --locked -p carrier-auth --test login_worker
@@ -233,7 +217,7 @@ jobs:
   pr-gate:
     name: pr-gate
     if: ${{ !cancelled() }}
-    needs: [actionlint, lint, unit, rust-lint, rust-test, security, docs]
+    needs: [actionlint, lint, rust-lint, rust-test, security, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -247,48 +231,6 @@ jobs:
   # ----------------------------------------------------------------- full tier
   # Runs on push to main, `full-ci` label, workflow_dispatch and the weekly
   # schedule. A plain PR can get the same signal by adding the `full-ci` label.
-  test-full:
-    name: full tests + coverage (MongoDB)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      mongo:
-        image: mongo:7
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          cache-dependency-glob: pyproject.toml
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install dependencies
-        run: uv pip install --system -e . pytest pytest-asyncio asgi-lifespan pytest-cov
-      - name: pytest, whole suite, with coverage
-        env:
-          # A Mongo-related skip fails the run instead (tests/conftest.py).
-          CARRIER_REQUIRE_MONGO: "1"
-        run: |
-          pytest -q --cov=app --cov-report=term --cov-report=xml:coverage.xml
-          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import xml.etree.ElementTree as ET
-          rate = float(ET.parse("coverage.xml").getroot().get("line-rate")) * 100
-          print(f"### Coverage: {rate:.1f}% of lines in app/")
-          EOF
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: coverage-${{ github.sha }}
-          path: coverage.xml
-          retention-days: 14
-          if-no-files-found: ignore
 
   # What only a daemon or a cluster can show: script and agent containers, the
   # chart's RBAC, the sandbox namespace's policies, helm, and the way back from
@@ -323,7 +265,7 @@ jobs:
   full-suite:
     name: full-suite
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
-    needs: [pr-gate, test-full, runtimes]
+    needs: [pr-gate, runtimes]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

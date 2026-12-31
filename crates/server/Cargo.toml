@@ -53,6 +53,7 @@ carrier-integrations = { workspace = true, features = ["test-upstreams"] }
 carrier-net = { workspace = true, features = ["test-server"] }
 mongodb.workspace = true
 sentry = { workspace = true, features = ["test"] }
+serde_norway.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "test-util"] }
 tokio-tungstenite.workspace = true

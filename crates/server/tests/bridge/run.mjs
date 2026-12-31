@@ -15,7 +15,7 @@ fs.mkdirSync(out, { recursive: true });
 
 const bridge = await readBridge(path.resolve(need("BRIDGE_DIR")), out);
 const targets = [{ name: "rust", command: path.resolve(need("CARRIER_BIN")) }];
-if (process.env.PYTHON_BIN) targets.push({ name: "python", command: path.resolve(process.env.PYTHON_BIN), python: true });
+if (process.env.PYTHON_BIN && process.env.PYTHON_APP) targets.push({ name: "python", command: path.resolve(process.env.PYTHON_BIN), python: true });
 
 const reports = {};
 for (const target of targets) {

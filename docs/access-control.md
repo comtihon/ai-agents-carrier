@@ -23,18 +23,16 @@ every credential it holds, not the data.
 (`GET`→READ, `POST`/`PUT`/`PATCH`→WRITE, `DELETE`→DELETE, anything unknown→WRITE),
 so a newly added route inherits a sane requirement instead of defaulting to
 unprotected. The tool surfaces — `/mcp/management` and the chat agent, which both
-arrive as one `POST` — cannot use the method, so their shared implementations in
-`app/application/management_tools.py` and `app/application/run_control.py` are
-each gated individually. The mapping is asserted in
-`tests/unit/test_tool_permission_gates.py`, so a new tool fails the suite until
-it is classified.
+arrive as one `POST` — cannot use the method, so every tool has a permission of
+its own in `crates/server/src/plugins/management/tools.json`. A test compares it
+with what the tool checks, so a new tool fails the suite until it is classified.
 
 **Principals that are not users.** The `/mcp/management` static API key is a
 shared secret with no person behind it: it gets READ/WRITE/DELETE and never
 ADMIN. Callers that authenticate by another mechanism and carry no roles at all —
 Slack HMAC callbacks, signed webhooks, Pub/Sub triggers, agent-container
-callbacks — bypass this model entirely (see `_UNPROTECTED_PREFIXES` in
-`app/api/middleware/auth.py`); nothing about enforcement changes them.
+callbacks — bypass this model entirely (see
+`crates/auth/src/public_paths.rs`); nothing about enforcement changes them.
 
 **Shadow mode.** With `AUTH_ENFORCE_PERMISSIONS=false` the model is still
 evaluated on every authenticated request and every would-be denial is logged

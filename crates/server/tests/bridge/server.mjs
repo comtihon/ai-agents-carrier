@@ -57,7 +57,7 @@ export async function startCarrier({ command, python = false, mongo, fakes, out,
   const log = fs.openSync(logFile, "w");
   const args = python ? ["-m", "uvicorn", "app.main:create_app", "--factory", "--host", "127.0.0.1", "--port", String(port)] : ["serve"];
   // Away from the repository, so that no `.env` is read.
-  if (python) env.PYTHONPATH = REPOSITORY;
+  if (python) env.PYTHONPATH = path.resolve(process.env.PYTHON_APP);
   // Python starts local agents without SystemRoot, and node aborts without it.
   if (python && process.platform === "win32") env.LOCAL_AGENT_COMMAND = "cmd.exe /c agent.cmd";
   const child = spawn(command, args, { cwd: env.STREAM_DIR, env, stdio: ["ignore", log, log] });

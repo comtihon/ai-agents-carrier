@@ -2,8 +2,8 @@
 
 Runs the API module of the real web UI, carrier-bridge,
 against a real `carrier` process and validates every response against the
-TypeScript type the UI declares for it. With a Python environment the same
-calls go to the Python server, and the differences are listed.
+TypeScript type the UI declares for it. With the old Python server at hand the
+same calls go to it too, and the differences are listed.
 
 It is not part of `cargo test`: it needs node, a checkout of the UI and MongoDB.
 
@@ -38,7 +38,7 @@ node run.mjs
 | `BRIDGE_DIR` | Checkout of carrier-bridge with its dependencies. Use a clone of your own: `src/lib/__contract.ts` is written there and removed again. |
 | `CARRIER_BIN` | The `carrier` program. |
 | `CARRIER_TEST_MONGO_URI` | A MongoDB. Each server gets a database `carrier_bridge_<random>`, dropped at the end. |
-| `PYTHON_BIN` | Optional: Python with the requirements of the Python server, to compare with. |
+| `PYTHON_APP`, `PYTHON_BIN` | Optional: a checkout of `v1.2.300`, the last state of the Python server, and a Python with its requirements, to compare with. |
 | `OUT` | Where logs, responses and model requests go. Default `out/`. |
 
 The exit code is 1 when Rust breaks a type of the UI in a way that is neither in

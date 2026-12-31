@@ -1,31 +1,31 @@
 # Carrier in Rust: architecture
 
-The rewrite of `app/` (Python, FastAPI, LangGraph). The Python tree stays in the
-branch as the behavioural reference until the Rust server passes parity; the
-REST, WebSocket and MCP contracts and the MongoDB documents are unchanged, so
-carrier-bridge, acp-web-proxy and existing data keep working.
+Carrier 2 is a rewrite of a Python application (FastAPI, LangGraph), whose last
+state is the tag `v1.2.300`. The REST, WebSocket and MCP contracts and the MongoDB
+documents are unchanged, so carrier-bridge, acp-web-proxy and existing data keep
+working.
 
 ## Crates
 
 Dependencies point downwards only.
 
-| Crate | Owns | Python it replaces |
-|---|---|---|
-| `carrier-server` | axum routes, MCP servers, chat, wiring (`main`) | `app/api`, `app/core/container.py`, `application/management_tools.py` |
-| `carrier-dynamic` | the `dynamic` step: jobs planned by a meta-agent | `orchestration/dynamic` |
-| `carrier-workflow` | definition → graph compiler, step registry, run service, scheduler, takeover, on_finish, system workflows | `yaml_graph.py` (engine half), `run_control.py`, `run_ownership.py`, `schedules.py`, `instance_takeover.py`, `on_finish.py`, `step_outputs.py`, `step_normalization.py`, `graph_layout.py`, `integration_workflows.py` |
-| `carrier-steps` | built-in step types, script sandbox, approvals | `yaml_graph.py` (node half), `script_sandbox.py`, `combined_datasource.py`, `approval_service.py`, `data_artifacts.py`, `webhook_notifier.py` |
-| `carrier-agents` | runtimes (local, docker, k8s, runner, pool), ACP client, runner hub, concurrency, quota, agent step | `app/steps`, `app/runtime`, `app/services`, `runners.py`, `runtime_pools.py`, `concurrency.py`, `quota_queue.py`, `usage_limits.py` |
-| `carrier-integrations` | GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM providers, MCP client, definition repos | `infrastructure/{github,sentry,brain,messaging,triggers,tools,integrations,git}`, `definition_repos` |
-| `carrier-datasources` | data source definitions, executor, sheets, BigQuery | `infrastructure/datasources`, `sheet_compute_service.py` |
-| `carrier-usage` | what was used, counted apart from the runs, and the statistics about it | none |
-| `carrier-auth` | OIDC, permissions, visibility, grants, teams, login script, signed grants | `infrastructure/auth`, `application/{visibility,grants,teams,login*}.py` |
-| `carrier-store` | storage ports on MongoDB, in memory and on GCS / disk | `infrastructure/persistence`, `checkpointer.py`, `datastream*.py` |
-| `carrier-config` | settings and secrets | `core/config.py`, `core/secrets.py` |
-| `carrier-net` | egress-guarded HTTP, secret masking | `infrastructure/net` |
-| `carrier-expr` | templates and conditions | `safe_format.py`, `eval_condition` |
-| `carrier-core` | models and ports, no I/O | `domain/` |
-| `carrier-graph` | the durable graph engine | LangGraph |
+| Crate | Owns |
+|---|---|
+| `carrier-server` | axum routes, MCP servers, chat, wiring (`main`) |
+| `carrier-dynamic` | the `dynamic` step: jobs planned by a meta-agent |
+| `carrier-workflow` | definition → graph compiler, step registry, run service, scheduler, takeover, on_finish, system workflows |
+| `carrier-steps` | built-in step types, script sandbox, approvals |
+| `carrier-agents` | runtimes (local, docker, k8s, runner, pool), ACP client, runner hub, concurrency, quota, agent step |
+| `carrier-integrations` | GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM providers, MCP client, definition repos |
+| `carrier-datasources` | data source definitions, executor, sheets, BigQuery |
+| `carrier-usage` | what was used, counted apart from the runs, and the statistics about it |
+| `carrier-auth` | OIDC, permissions, visibility, grants, teams, login script, signed grants |
+| `carrier-store` | storage ports on MongoDB, in memory and on GCS / disk |
+| `carrier-config` | settings and secrets |
+| `carrier-net` | egress-guarded HTTP, secret masking |
+| `carrier-expr` | templates and conditions |
+| `carrier-core` | models and ports, no I/O |
+| `carrier-graph` | the durable graph engine |
 
 ## Rules
 
@@ -52,7 +52,7 @@ Dependencies point downwards only.
    lease; a suspended one is let go.) Keep deadlines in the scratch.
 8. **Crates take their own typed config** in constructors; only `carrier-server`
    reads `carrier-config`.
-9. **Wire compatibility is tested** against JSON taken from the Python code,
+9. **Wire compatibility is tested** against JSON recorded from the Python version,
    carrier-bridge's `types.ts` / `api.ts` and acp-web-proxy's `dial.ts`.
 
 ## Chat and management tools

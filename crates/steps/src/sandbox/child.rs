@@ -137,6 +137,32 @@ mod tests {
         }
     }
 
+    /// What the boundary rests on; a list of what is allowed is easily extended.
+    #[test]
+    fn no_file_socket_or_process_is_allowed() {
+        let list = BOOTSTRAP.split_once("\nALLOWED_SYSCALLS = (").unwrap().1;
+        let entries = list.split_once("\n)").unwrap().0.lines().filter_map(|line| line.trim().split_once(','));
+        let allowed: Vec<u32> = entries.map(|(number, _)| number.parse().unwrap()).collect();
+        assert!(allowed.contains(&0) && allowed.contains(&231), "read, exit_group: {allowed:?}");
+        for (name, number) in [
+            ("open", 2),
+            ("socket", 41),
+            ("connect", 42),
+            ("clone", 56),
+            ("fork", 57),
+            ("vfork", 58),
+            ("execve", 59),
+            ("ptrace", 101),
+            ("openat", 257),
+            ("process_vm_readv", 310),
+            ("execveat", 322),
+            ("clone3", 435),
+            ("openat2", 437),
+        ] {
+            assert!(!allowed.contains(&number), "{name}");
+        }
+    }
+
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     #[tokio::test]
     async fn refuses_to_run_without_the_kernel_filter() {
@@ -172,6 +198,7 @@ mod tests {
             for code in [
                 "import subprocess",
                 "import socket",
+                "import ctypes",
                 "import importlib",
                 "open('/etc/passwd')",
                 "import os\nos.listdir('/')",
@@ -181,6 +208,19 @@ mod tests {
             ] {
                 assert!(run(code).await.is_err(), "{code}");
             }
+        }
+
+        /// Suppose a script gets past what Python forbids it.
+        #[tokio::test]
+        async fn the_kernel_refuses_what_reflection_finds() {
+            let caught = "except OSError as e:\n    output = e.errno";
+            let open = "b = __builtins__\nf = b['open'] if isinstance(b, dict) else b.open\n";
+            let read = format!("{open}try:\n    output = f('/etc/hostname').read()\n{caught}");
+            assert_eq!(run(&read).await.unwrap(), json!(1), "EPERM");
+            let classes = "found = {c.__name__: c for c in ().__class__.__mro__[1].__subclasses__()}\n";
+            assert_eq!(run(&format!("{classes}output = 'Popen' in found")).await.unwrap(), json!(false));
+            let load = format!("{classes}output = str(found['BuiltinImporter'].load_module('socket'))");
+            assert!(run(&load).await.is_err());
         }
 
         #[tokio::test]

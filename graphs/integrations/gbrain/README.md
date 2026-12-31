@@ -99,8 +99,8 @@ previous run is still going, so a slow pass never stacks up. `misfire`:
 (`poll_interval_s`), brought forward by gbrain's wake push.
 
 Together the pack runs **every phase of gbrain's cycle** (`ALL_PHASES`) plus
-the `ingest` drain, and listens to every outbox event type;
-`tests/test_integration_workflows.py` fails when one has no workflow.
+the `ingest` drain, and listens to every outbox event type; a test
+(`crates/integrations/src/gbrain/pack_tests.rs`) fails when one has no workflow.
 
 ## Phase names
 

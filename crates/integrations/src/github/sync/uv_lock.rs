@@ -206,8 +206,10 @@ pub(in crate::github) mod tests {
     }
 
     #[test]
-    fn the_lock_file_of_this_repository_is_understood() {
-        let text = include_str!("../../../../../uv.lock").replace("\r\n", "\n");
+    fn a_real_lock_file_is_understood() {
+        // carrier's own when it was a Python program. Not named `uv.lock`, or
+        // osv-scanner would report its packages.
+        let text = include_str!("fixtures/uv.lock.txt").replace("\r\n", "\n");
         assert_eq!(merge([&text, &text, &text]).as_deref(), Ok(text.as_str()));
         let lock = Lock::parse(&text).unwrap();
         assert!(lock.links().unwrap().pairs.len() > 100);
