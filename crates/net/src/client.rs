@@ -53,6 +53,9 @@ impl Default for HttpOptions {
 pub struct HttpClient {
     inner: reqwest::Client,
     guard: Option<Arc<Guard>>,
+    /// See [`HttpClient::detoured`].
+    #[cfg(any(test, feature = "test-server"))]
+    detour: Option<Url>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -95,7 +98,7 @@ impl HttpClient {
             }
             direct.proxy(reqwest::Proxy::custom(move |target| proxies.proxy_for(target)))
         })?;
-        Ok(Self { inner, guard: None })
+        Ok(Self::of(inner, None))
     }
 
     pub(crate) fn guarded(policy: EgressPolicy, options: HttpOptions, lookup: Arc<dyn Lookup>) -> Result<Self> {
@@ -117,7 +120,33 @@ impl HttpClient {
         });
         // A proxy would resolve the name itself, behind the check's back.
         let inner = build(&options, |b| b.redirect(redirects).no_proxy().dns_resolver(Arc::clone(&guard)))?;
-        Ok(Self { inner, guard: Some(guard) })
+        Ok(Self::of(inner, Some(guard)))
+    }
+
+    fn of(inner: reqwest::Client, guard: Option<Arc<Guard>>) -> Self {
+        Self {
+            inner,
+            guard,
+            #[cfg(any(test, feature = "test-server"))]
+            detour: None,
+        }
+    }
+
+    /// For tests of definitions with the addresses they have in production: a
+    /// guarded client that sends every request to `server`, one for
+    /// `https://api.example.com/a` as `/api.example.com/a`. Every name counts
+    /// as public, and none is looked up.
+    #[cfg(any(test, feature = "test-server"))]
+    pub fn detoured(server: &str) -> Result<Self> {
+        struct Public;
+        impl Lookup for Public {
+            fn lookup(&self, _: String) -> BoxFuture<'static, std::io::Result<Vec<IpAddr>>> {
+                Box::pin(async { Ok(vec![IpAddr::from([8, 8, 8, 8])]) })
+            }
+        }
+        let server = Url::parse(server).map_err(Error::internal)?;
+        let client = Self::guarded(EgressPolicy::default(), HttpOptions::default(), Arc::new(Public))?;
+        Ok(Self { detour: Some(server), ..client })
     }
 
     /// Start building a request; execute it with [`Self::send`].
@@ -133,6 +162,14 @@ impl HttpClient {
         state_empty_length(&mut request);
         if let Some(guard) = &self.guard {
             guard.policy.check_url_text(request.url())?;
+        }
+        #[cfg(any(test, feature = "test-server"))]
+        if let Some(server) = &self.detour {
+            let meant = request.url().clone();
+            let url = request.url_mut();
+            url.clone_from(server);
+            url.set_path(&format!("/{}{}", meant.host_str().unwrap_or_default(), meant.path()));
+            url.set_query(meant.query());
         }
         self.inner.execute(request).await.map_err(into_error)
     }
@@ -327,6 +364,19 @@ mod tests {
             }
         });
         (port, seen)
+    }
+
+    #[tokio::test]
+    async fn a_detour_keeps_the_rules_for_the_address_that_was_meant() {
+        let (port, seen) = server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let client = HttpClient::detoured(&format!("http://127.0.0.1:{port}")).unwrap();
+        let get = |url: &str| client.send(client.request(Method::GET, url));
+        assert_eq!(get("https://api.example.com/a%20b?q=1%2B1").await.unwrap().status(), 200);
+        assert!(seen.lock().unwrap()[0].starts_with("GET /api.example.com/a%20b?q=1%2B1 HTTP"), "{seen:?}");
+        for internal in ["http://127.0.0.1/", "http://metadata.google.internal/"] {
+            assert!(matches!(get(internal).await, Err(Error::Forbidden(_))), "{internal}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";

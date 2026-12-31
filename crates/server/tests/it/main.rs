@@ -18,6 +18,7 @@ mod chat;
 mod chat_rules;
 mod concurrency;
 mod dynamic;
+mod examples;
 mod golden;
 mod integrations;
 mod inventory;
