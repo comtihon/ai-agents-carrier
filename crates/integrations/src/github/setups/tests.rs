@@ -146,10 +146,7 @@ async fn only_what_was_selected_is_installed() {
     let applied = world.apply(&["review"], false).await.unwrap();
     let named: Vec<&str> = applied.agents.iter().map(|agent| agent.id.as_str()).collect();
     assert_eq!(named, ["carrier-validator", "carrier-bug-spotter"]);
-    assert_eq!(
-        world.ids().await,
-        (BUILTIN.map(String::from).into(), vec!["github-review-pull-requests".to_owned()])
-    );
+    assert_eq!(world.ids().await, (BUILTIN.map(String::from).into(), vec!["github-review-pull-requests".to_owned()]));
     assert_eq!(applied.rules, ["carrier: review pull requests"]);
     let rules = world.rules().await;
     assert_eq!((rules.len(), &rules[0]["repos"]), (1, &json!(["acme/api"])));

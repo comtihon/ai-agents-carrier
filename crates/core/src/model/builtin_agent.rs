@@ -133,7 +133,10 @@ mod tests {
             (json!({"roles": ["reviewer"]}), "roles"),
         ] {
             let refused = stored.edited(agent(fields)).unwrap_err().to_string();
-            assert!(refused.contains(&format!("{what} of agent")) && refused.contains(ADDITIONAL_INSTRUCTIONS), "{refused}");
+            assert!(
+                refused.contains(&format!("{what} of agent")) && refused.contains(ADDITIONAL_INSTRUCTIONS),
+                "{refused}"
+            );
         }
     }
 

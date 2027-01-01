@@ -54,7 +54,8 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
 async fn an_installed_review_keeps_its_one_reviewer_until_it_is_recreated() {
     let world = World::new().await;
     world.apply(&["review"], false).await.unwrap();
-    let second = EARLIER.into_iter().find(|text| text.contains("\ndefault_key: review-pull-requests\npack_version: \"2\""));
+    let second =
+        EARLIER.into_iter().find(|text| text.contains("\ndefault_key: review-pull-requests\npack_version: \"2\""));
     put_back(&world, "github-review-pull-requests", second.unwrap(), json!({})).await;
     let agents: Arc<dyn Repository<AgentDefinition>> = world.store.repository();
     let reviewer: AgentDefinition = serde_norway::from_str(AGENTS[1]).unwrap();

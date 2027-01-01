@@ -15,11 +15,8 @@ use super::privacy::{change_agent, open_to, uses};
 use super::setups::{Installed, InstalledItem};
 use super::IntegrationWorkflows;
 
-const TEXTS: [&str; 3] = [
-    include_str!("agents/coder.yaml"),
-    include_str!("agents/validator.yaml"),
-    include_str!("agents/bug-spotter.yaml"),
-];
+const TEXTS: [&str; 3] =
+    [include_str!("agents/coder.yaml"), include_str!("agents/validator.yaml"), include_str!("agents/bug-spotter.yaml")];
 
 /// Their definitions, as this version of carrier has them.
 pub fn builtin_agents() -> Result<Vec<AgentDefinition>> {

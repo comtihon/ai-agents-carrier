@@ -239,7 +239,14 @@ async fn prompt_and_workspace() {
     };
     let registry = registry();
     let grants = Granting::default();
-    let from = Sources { registry: &registry, secrets: &SECRETS, grants: &grants, github: &GitHub, git: &GitHub, memory: &Memory };
+    let from = Sources {
+        registry: &registry,
+        secrets: &SECRETS,
+        grants: &grants,
+        github: &GitHub,
+        git: &GitHub,
+        memory: &Memory,
+    };
     let setup = AgentSetup::build(&agent, &ctx, &policy, from).await.unwrap();
     assert!(setup.system_prompt.starts_with("Be concise."));
     assert!(setup.system_prompt.contains("You code.\n\n## Output Protocol"));
@@ -313,7 +320,10 @@ async fn without_its_git_server_an_agent_does_not_start() {
     let fields = || json!({"capabilities": {"git": "read"}});
     let refused = |built: Result<AgentSetup>, why: &str| {
         let error = built.err().unwrap().to_string();
-        assert!(error.contains("agent 'a' works on git repositories and cannot start") && error.contains(why), "{error}");
+        assert!(
+            error.contains("agent 'a' works on git repositories and cannot start") && error.contains(why),
+            "{error}"
+        );
     };
     let (none, denied) = (SetupContext::default(), access::parse_access(&json!({"github": null})).unwrap());
     refused(build_git(fields(), &none, &brokered(), &NoGit).await, "no git integration is configured");
@@ -322,8 +332,14 @@ async fn without_its_git_server_an_agent_does_not_start() {
     refused(build_git(fields(), &denied, &brokered(), &GitHub).await, "denied for this use");
     let registry = Registry::default();
     let grants = brokered();
-    let from =
-        Sources { registry: &registry, secrets: &SECRETS, grants: &grants, github: &GitHub, git: &GitHub, memory: &Memory };
+    let from = Sources {
+        registry: &registry,
+        secrets: &SECRETS,
+        grants: &grants,
+        github: &GitHub,
+        git: &GitHub,
+        memory: &Memory,
+    };
     let undeclared = AgentSetup::build(&agent(fields()), &none, &OutputPolicy::default(), from).await;
     refused(undeclared, "not declared in MCP_INTEGRATIONS");
 

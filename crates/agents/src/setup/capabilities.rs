@@ -24,11 +24,14 @@ impl AgentSetup {
             Error::Conflict(format!("agent '{}' works on git repositories and cannot start: {why}", agent.id))
         };
         let git = from.git.server(access).await?;
-        let git = git.ok_or_else(|| cannot("no git integration is configured; set one up under Integrations".into()))?;
+        let git =
+            git.ok_or_else(|| cannot("no git integration is configured; set one up under Integrations".into()))?;
         let name = git.name.as_str();
         let reachable = |i: &&McpIntegration| i.name == name && i.enabled && i.has_target();
         let Some(server) = from.registry.mcp.iter().find(reachable) else {
-            return Err(cannot(format!("the MCP server '{name}' is not declared in MCP_INTEGRATIONS, or switched off")));
+            return Err(cannot(format!(
+                "the MCP server '{name}' is not declared in MCP_INTEGRATIONS, or switched off"
+            )));
         };
         // Only the broker holds an agent to its access.
         if !server.brokered() || !from.grants.broker_active() {
@@ -38,7 +41,8 @@ impl AgentSetup {
         }
         let of_use = ctx.mcp_access.iter().filter_map(|limits| limits.get(name));
         let effective = EffectiveAccess::of(once(Some(&git.access)).chain(of_use.map(Option::as_ref)));
-        let effective = effective.map_err(|why| cannot(format!("the step's access to '{name}' leaves nothing: {why}")))?;
+        let effective =
+            effective.map_err(|why| cannot(format!("the step's access to '{name}' leaves nothing: {why}")))?;
         self.add_brokered(server, effective, ctx);
         self.required.push(git.name);
         Ok(())

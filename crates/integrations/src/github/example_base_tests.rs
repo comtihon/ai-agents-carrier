@@ -295,7 +295,11 @@ fn the_recipes_give_the_shipped_workflow() {
         assert_eq!(asks[0]["interrupt_payload"][field], asked["interrupt_payload"][field], "{field}");
     }
     assert_eq!(all["commit_workflow"]["approved_by"], asks[0]["id"]);
-    let made = steps(own(EARLIER[1]));
+    // Made before carrier had agents of its own.
+    let renamed = own(EARLIER[1])
+        .replace("agent_id: github-coder", "agent_id: carrier-coder")
+        .replace("agent_id: github-reviewer", "agent_id: carrier-validator");
+    let made = steps(&renamed);
     let mut lacks: Vec<&str> = shipped.keys().filter(|id| !made.contains_key(*id)).map(String::as_str).collect();
     lacks.sort_unstable();
     assert_eq!(lacks, ["forward", "forwarded", "tell_forward"]);

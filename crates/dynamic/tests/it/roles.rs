@@ -292,7 +292,8 @@ async fn two_reviewers(
             "automation": "bypass",
         }))
         .await;
-    completed(&run);
+    // Nobody is there to solve what they find, but the workflow goes on.
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
     assert_eq!((world.workers.ran("review"), world.workers.ran("bugs")), (1, 1));
     result(&run).clone()
 }

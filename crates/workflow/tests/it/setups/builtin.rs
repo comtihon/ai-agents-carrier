@@ -105,7 +105,9 @@ async fn an_agent_somebody_made_under_such_an_id_stays_theirs() {
     let hub = git(HubScopes::Git, "");
     hub.agent(json!({"id": "carrier-validator", "name": "Bob's", "owner_id": "bob"})).await;
     let theirs = hub.stored_agent("carrier-validator").await;
-    assert!(matches!(hub.service.open_builtin_agents(&admin()).await, Err(Error::Conflict(why)) if why.contains("carrier-validator")));
+    assert!(
+        matches!(hub.service.open_builtin_agents(&admin()).await, Err(Error::Conflict(why)) if why.contains("carrier-validator"))
+    );
     assert_eq!(hub.agent_ids().await, ["carrier-validator"]);
     assert!(matches!(hub.apply(&["review"]).await, Err(Error::Conflict(_))));
     hub.service.seed().await;
@@ -155,9 +157,12 @@ async fn they_are_let_into_the_workflows_that_name_them_and_no_others() {
     let hub = git(HubScopes::Git, "");
     hub.service.seed().await;
     let applied = hub.apply(&["review"]).await.unwrap();
-    assert_eq!(json!(applied.agents), json!([
-        {"id": "carrier-validator", "outcome": "kept"}, {"id": "carrier-bug-spotter", "outcome": "kept"},
-    ]));
+    assert_eq!(
+        json!(applied.agents),
+        json!([
+            {"id": "carrier-validator", "outcome": "kept"}, {"id": "carrier-bug-spotter", "outcome": "kept"},
+        ])
+    );
     let grants = |agent: AgentDefinition| -> Vec<String> {
         agent.ownership.grants.into_iter().map(|grant| grant.grantee_id).collect()
     };
@@ -170,8 +175,10 @@ async fn they_are_let_into_the_workflows_that_name_them_and_no_others() {
 async fn installed_before(at_least: &str) -> Fixture {
     let hub = git(HubScopes::Git, at_least);
     hub.apply(&["review"]).await.unwrap();
-    hub.agent(json!({"id": "hub-reviewer", "roles": ["reviewer"], "managed_by": "integration:hub", "max_concurrency": 1}))
-        .await;
+    hub.agent(
+        json!({"id": "hub-reviewer", "roles": ["reviewer"], "managed_by": "integration:hub", "max_concurrency": 1}),
+    )
+    .await;
     let mut workflow = hub.workflow("hub-review").await.unwrap();
     let first: Value = serde_norway::from_str(BEFORE).unwrap();
     workflow.pack_version = Some("1".into());
