@@ -2,8 +2,16 @@
 
 ![AI Agents Carrier logo](images/carrier-logo.png){ align=right width="160" }
 
-AI Agents Carrier runs AI coding agents on your engineering events. A workflow,
-written in YAML or drawn in [carrier-bridge](https://github.com/comtihon/carrier-bridge),
+AI Agents Carrier is three things in one:
+
+- a **software factory**: a task or an event goes in, agents do the work and review it, and a person
+  decides where you want one ([teams of agents](nodes.md#dynamic), [GitHub](github.md));
+- an **AI orchestration platform**: different agents and models, in Kubernetes, in Docker or on your own
+  machines, within [limits](agents.md#concurrency-limits) and [access rules](access-control.md);
+- a **workflow automation engine**: triggers, data, scripts, branches and approvals
+  ([workflows](workflows.md), [nodes](nodes.md)), with or without agents.
+
+A workflow, written in YAML or drawn in [carrier-bridge](https://github.com/comtihon/carrier-bridge),
 starts on a trigger (a Sentry issue, a webhook, a cron schedule, a Pub/Sub
 message), gathers context, hands the work to an agent and waits for a human to
 approve the result where you want one.

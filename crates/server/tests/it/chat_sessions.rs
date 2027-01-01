@@ -223,6 +223,10 @@ async fn a_waiting_message_needs_the_role_as_well() {
     tokio::time::timeout(std::time::Duration::from_secs(20), told).await.unwrap();
     let entries = world.call(&world.anna, "GET", &format!("{base}/entries?after=1"), Value::Null, 200).await;
     assert!(entries[0]["text"].as_str().unwrap().contains("you may not use the agent now"), "{entries}");
+    let whole = world.call(&world.anna, "GET", &format!("{base}/entries"), Value::Null, 200).await;
+    assert_eq!(whole.as_array().unwrap().len(), 2, "without a position, the newest: {whole}");
+    let newest = world.call(&world.anna, "GET", &format!("{base}/entries?limit=1"), Value::Null, 200).await;
+    assert_eq!(newest, entries);
     running.stop().await;
 }
 

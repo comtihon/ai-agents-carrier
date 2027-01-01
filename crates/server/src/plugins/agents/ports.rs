@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_agents::ports::{
-    BrokerAccess, DeviceKey, DeviceKeys, GitHubTokens, GrantScope, Grants, SharedMemory, SignedRequest, Visibility,
+    BrokerAccess, DeviceKey, DeviceKeys, GitHubTokens, GitServer, GitServers, GrantScope, Grants, SharedMemory,
+    SignedRequest, Visibility,
 };
 use carrier_agents::setup::access::Permissions;
 use carrier_auth::grants::{
@@ -16,10 +17,10 @@ use carrier_auth::grants::{
 use carrier_auth::identity::{self, jwk_thumbprint, normalize_public_jwk, ProofVerifier};
 use carrier_auth::visibility;
 use carrier_config::{Secret, Settings};
-use carrier_core::model::{BrainAccess, Caller, Standing};
+use carrier_core::model::{BrainAccess, Caller, GitAccess, Standing};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_integrations::gbrain::Brains;
-use carrier_integrations::github::GitHub;
+use carrier_integrations::github::{git_server, GitHub};
 
 use crate::app::Base;
 
@@ -222,6 +223,17 @@ impl GitHubTokens for AppTokens {
             return Err(Error::Forbidden("no GitHub permission is left for this token".into()));
         }
         github.installation_token(repositories.unwrap_or_default(), &narrowed).await.map(Some)
+    }
+}
+
+/// GitHub is the only git integration so far.
+#[async_trait]
+impl GitServers for AppTokens {
+    async fn server(&self, access: GitAccess) -> Result<Option<GitServer>> {
+        if !self.ready().await {
+            return Ok(None);
+        }
+        git_server(access).map(Some)
     }
 }
 

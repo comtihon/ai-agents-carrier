@@ -137,7 +137,7 @@ fn clicks() {
     let inbound = SlackInbound::new("s", true);
     let click = |action: &str| {
         inbound.click(&interactive(&json!({
-            "actions": [{"action_id": action, "value": "run-1"}], "user": {"id": "U1", "name": "kim"},
+            "actions": [{"action_id": action, "value": "run-1#r1"}], "user": {"id": "U1", "name": "kim"},
             "channel": {"id": "C1"}, "container": {"message_ts": "1.1"}})))
     };
     let approved = click("approve").unwrap().unwrap();
@@ -146,6 +146,7 @@ fn clicks() {
         Click {
             action: ClickAction::Approve,
             target: "run-1".into(),
+            request: Some("r1".into()),
             user_name: "kim".into(),
             user_id: "U1".into(),
             channel: "C1".into(),

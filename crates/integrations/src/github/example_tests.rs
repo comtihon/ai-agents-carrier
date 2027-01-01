@@ -11,13 +11,15 @@ use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Object, Result, Value};
 use carrier_dynamic::DynamicConfig;
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
+use carrier_steps::notify::{NotifyConfig, SuspensionNotifier};
+use carrier_steps::HumanApproval;
 use carrier_store::Store;
 use carrier_workflow::{Compiler, Definitions, RunConfig, RunDeps, RunService, StepRegistry};
 
 use super::fixture::{check, pull, with, Hub, BRANCH_PATH, REPO, SECOND};
 use super::router::{Decision, Outcome, Router};
 use super::{GitHubStep, GitHubTrigger};
-use crate::testing::object;
+use crate::testing::{clients, object, MemoryKv, Secrets};
 
 const EXAMPLE: &str = include_str!("../../packs/github/fix-pull-requests.yaml");
 const FILE: &str = "100644";
@@ -122,6 +124,7 @@ impl World {
         hub.api
             .on(&format!("POST {issue}/labels"), 200, json!([]))
             .on(&format!("POST {issue}/comments"), 201, json!({"id": 1}))
+            .on(&format!("DELETE {issue}/labels/carrier%2Dneeds%2Dhuman"), 200, json!([]))
             .on(&format!("DELETE {issue}/labels/carrier%2Dfixing"), 200, json!([]));
         let (script, mail, merges) = (Script::default(), Mail::default(), Merges::default());
         Self { hub: Arc::new(hub), script, mail, merges, author: "dependabot[bot]", workflow: EXAMPLE }
@@ -148,7 +151,16 @@ impl World {
             config: Arc::default(),
         };
         let mut registry = StepRegistry::new();
-        let types: [Arc<dyn StepType>; 3] = [
+        let notifier = SuspensionNotifier::new(
+            clients().trusted,
+            None,
+            Arc::new(Secrets::default()),
+            Arc::new(MemoryKv::default()),
+            None,
+            NotifyConfig::default(),
+        );
+        let types: [Arc<dyn StepType>; 4] = [
+            Arc::new(HumanApproval::new(Arc::new(notifier))),
             Arc::new(GitHubTrigger::new(self.hub.github.clone())),
             Arc::new(GitHubStep::new(self.hub.github.clone(), self.hub.effects.clone())),
             Arc::new(agents),
@@ -184,15 +196,21 @@ impl World {
     }
 
     async fn run_for(&self, payload: Value) -> Run {
+        let (store, _, id) = self.begun(payload).await;
+        let run = store.runs().get(&id).await.unwrap().unwrap();
+        self.assert_visited();
+        assert!(self.workflow != EXAMPLE || self.released().await, "the claim was left behind");
+        run
+    }
+
+    /// A run that ended or waits for a person.
+    async fn begun(&self, payload: Value) -> (Store, Arc<RunService>, String) {
         let (store, runs, workflow_id) = self.service().await;
         let request =
             StartRun { workflow_id, state: object(json!({ "trigger_payload": payload })), ..StartRun::default() };
         let id = runs.start_as(&Caller::System, request).await.unwrap().id;
         runs.idle().await;
-        let run = store.runs().get(&id).await.unwrap().unwrap();
-        self.assert_visited();
-        assert!(self.workflow != EXAMPLE || self.released().await, "the claim was left behind");
-        run
+        (store, runs, id)
     }
 
     fn assert_visited(&self) {
@@ -231,6 +249,16 @@ impl World {
     async fn said(&self) -> Vec<String> {
         let comments = self.hub.api.bodies(&format!("POST {REPO}/issues/7/comments")).await;
         comments.iter().map(|body| body["body"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// How a run stands that needs a person and did not fail: the shipped
+    /// workflow waits for the answer, those of people end with the comment.
+    fn left_to_a_person(&self) -> RunStatus {
+        if self.workflow == EXAMPLE {
+            RunStatus::WaitingApproval
+        } else {
+            RunStatus::Completed
+        }
     }
 
     /// It was handed to a person with this one comment.
@@ -364,7 +392,7 @@ async fn questions_reach_a_person() {
     let world = World::new(red()).await;
     world.visit("repair", |_| answer(false, json!({"coder": coder(None)})));
     let run = world.run().await;
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::WaitingApproval);
     world.asked("Which version do you want?").await;
 }
 
@@ -547,3 +575,6 @@ mod broken_base;
 
 #[path = "example_approval_tests.rs"]
 mod approvals;
+
+#[path = "example_ask_tests.rs"]
+mod asking;

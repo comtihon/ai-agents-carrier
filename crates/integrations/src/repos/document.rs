@@ -11,7 +11,7 @@ use super::model::RepoMode;
 use crate::shared::signature::hex;
 
 /// Fields a file cannot set: ownership, sharing and the server's own marks.
-pub(super) const SERVER_FIELDS: [&str; 18] = [
+pub(super) const SERVER_FIELDS: [&str; 19] = [
     "visibility",
     "owner_id",
     "owner_name",
@@ -21,6 +21,7 @@ pub(super) const SERVER_FIELDS: [&str; 18] = [
     "granted_access",
     "source",
     "builtin",
+    "capabilities",
     "integration",
     "managed_by",
     "default_key",

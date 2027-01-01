@@ -3,7 +3,7 @@ use carrier_core::json;
 
 use super::*;
 use crate::ports::{Binding, GrantScope};
-use crate::testing::{agent_with, GitHub, Granting, Memory, Secrets};
+use crate::testing::{agent_with, GitHub, Granting, Memory, NoGit, Secrets};
 
 const SECRETS: Secrets = Secrets(&[
     ("JIRA_KEY", "jira-token"),
@@ -46,7 +46,8 @@ fn agent(fields: Value) -> AgentDefinition {
 
 async fn build(agent: &AgentDefinition, ctx: &SetupContext, grants: &Granting) -> AgentSetup {
     let registry = registry();
-    let from = Sources { registry: &registry, secrets: &SECRETS, grants, github: &GitHub, memory: &Memory };
+    let from =
+        Sources { registry: &registry, secrets: &SECRETS, grants, github: &GitHub, git: &GitHub, memory: &Memory };
     AgentSetup::build(agent, ctx, &OutputPolicy::default(), from).await.unwrap()
 }
 
@@ -238,7 +239,14 @@ async fn prompt_and_workspace() {
     };
     let registry = registry();
     let grants = Granting::default();
-    let from = Sources { registry: &registry, secrets: &SECRETS, grants: &grants, github: &GitHub, memory: &Memory };
+    let from = Sources {
+        registry: &registry,
+        secrets: &SECRETS,
+        grants: &grants,
+        github: &GitHub,
+        git: &GitHub,
+        memory: &Memory,
+    };
     let setup = AgentSetup::build(&agent, &ctx, &policy, from).await.unwrap();
     assert!(setup.system_prompt.starts_with("Be concise."));
     assert!(setup.system_prompt.contains("You code.\n\n## Output Protocol"));
@@ -271,4 +279,97 @@ async fn a_grant_goes_to_carriers_proxy_and_never_to_the_provider() {
 
     let (direct, grants) = setup(json!({"llm_provider": "anthropic"}), false).await;
     assert_eq!(llm(&direct.issue(&grants, &own).await), (json!("https://api.anthropic.com"), Value::Null));
+}
+
+/// The setup of an agent that can work on repositories, or why there is none.
+async fn build_git(fields: Value, ctx: &SetupContext, grants: &Granting, git: &dyn GitServers) -> Result<AgentSetup> {
+    let registry = registry();
+    let from = Sources { registry: &registry, secrets: &SECRETS, grants, github: &GitHub, git, memory: &Memory };
+    AgentSetup::build(&agent(fields), ctx, &OutputPolicy::default(), from).await
+}
+
+fn brokered() -> Granting {
+    Granting { broker: true, ..Granting::default() }
+}
+
+#[tokio::test]
+async fn a_capability_is_resolved_to_the_server_of_the_integration() {
+    for level in ["read", "write"] {
+        // An add-on for the same server adds nothing to it.
+        let fields = json!({"capabilities": {"git": level}, "addons": [{"type": "mcp", "servers": {"github": true}}]});
+        let of_step = json!({"github": {"tools": ["get_*"]}});
+        let ctx = SetupContext {
+            github_repositories: vec!["acme/api".into()],
+            mcp_access: vec![access::parse_access(&of_step).unwrap()],
+            ..SetupContext::default()
+        };
+        let grants = brokered();
+        let setup = build_git(fields, &ctx, &grants, &GitHub).await.unwrap();
+        let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
+        assert_eq!(servers(&issued), ["github"]);
+        setup.check_issued(&issued).unwrap();
+        let access = json!(setup.broker);
+        assert_eq!(access["mcp_layers"]["github"], json!([[format!("{level}_*")], ["get_*"]]));
+        assert_eq!(access["mcp_opts"]["github"]["permissions"], json!({"contents": level}));
+        assert_eq!(access["mcp_opts"]["github"]["repositories"], json!(["acme/api"]));
+    }
+}
+
+#[tokio::test]
+async fn without_its_git_server_an_agent_does_not_start() {
+    let fields = || json!({"capabilities": {"git": "read"}});
+    let refused = |built: Result<AgentSetup>, why: &str| {
+        let error = built.err().unwrap().to_string();
+        assert!(
+            error.contains("agent 'a' works on git repositories and cannot start") && error.contains(why),
+            "{error}"
+        );
+    };
+    let (none, denied) = (SetupContext::default(), access::parse_access(&json!({"github": null})).unwrap());
+    refused(build_git(fields(), &none, &brokered(), &NoGit).await, "no git integration is configured");
+    refused(build_git(fields(), &none, &Granting::default(), &GitHub).await, "MCP_BROKER_ENABLED=true");
+    let denied = SetupContext { mcp_access: vec![denied], ..SetupContext::default() };
+    refused(build_git(fields(), &denied, &brokered(), &GitHub).await, "denied for this use");
+    let registry = Registry::default();
+    let grants = brokered();
+    let from = Sources {
+        registry: &registry,
+        secrets: &SECRETS,
+        grants: &grants,
+        github: &GitHub,
+        git: &GitHub,
+        memory: &Memory,
+    };
+    let undeclared = AgentSetup::build(&agent(fields()), &none, &OutputPolicy::default(), from).await;
+    refused(undeclared, "not declared in MCP_INTEGRATIONS");
+
+    // The grant is minted once it is known who gets the work.
+    let setup = build_git(fields(), &none, &brokered(), &GitHub).await.unwrap();
+    let broken = Granting { refuse: true, ..brokered() };
+    let issued = setup.issue(&broken, &audience(Binding::Bearer)).await;
+    assert!(setup.check_issued(&issued).unwrap_err().to_string().contains("MCP server 'github'"));
+}
+
+#[tokio::test]
+async fn people_add_to_the_prompt_of_a_built_in_agent() {
+    let input = json!({"system_prompt": "You code.", "additional_instructions": "Write German."});
+    let prompt = |builtin: bool| {
+        let agent = agent(json!({"builtin": builtin, "agent_input": input}));
+        async move { build(&agent, &SetupContext::default(), &Granting::default()).await.system_prompt }
+    };
+    let told = prompt(true).await;
+    assert!(told.starts_with("You code.\n\nAdditional instructions") && told.contains(":\n\nWrite German."), "{told}");
+    // Other agents may use the key for something else.
+    assert!(!prompt(false).await.contains("German"));
+}
+
+/// A person who chats with an agent has it work as in a workflow.
+#[tokio::test]
+async fn in_a_conversation_an_agent_keeps_its_git_tools() {
+    let ctx = SetupContext { is_conversation: true, ..SetupContext::default() };
+    let grants = brokered();
+    let setup = build_git(json!({"capabilities": {"git": "write"}}), &ctx, &grants, &GitHub).await.unwrap();
+    let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
+    assert_eq!(servers(&issued), ["github"]);
+    assert_eq!(json!(setup.broker)["mcp_layers"]["github"], json!([["write_*"]]));
 }

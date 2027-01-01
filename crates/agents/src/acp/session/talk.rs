@@ -164,7 +164,7 @@ impl Session<'_> {
         };
         self.cwd = Some(dir);
         self.connect().await?;
-        self.take_grants().await;
+        self.take_grants().await?;
         if let Some(place) = earlier {
             if self.reload(&place.session_id).await? {
                 return Ok(true);

@@ -34,6 +34,11 @@ Slack HMAC callbacks, signed webhooks, Pub/Sub triggers, agent-container
 callbacks — bypass this model entirely (see
 `crates/auth/src/public_paths.rs`); nothing about enforcement changes them.
 
+**A login token is the person.** Carrier validates tokens of your identity provider and does not
+issue them, so it cannot tell a request of the UI from one of a script or an agent that holds the
+same token. Carrier never hands such a token to an agent. Do not do it either: on the REST API the
+agent could then also approve what has [`login_required`](nodes.md#human_approval).
+
 **Shadow mode.** With `AUTH_ENFORCE_PERMISSIONS=false` the model is still
 evaluated on every authenticated request and every would-be denial is logged
 while the request is served, so turning enforcement on is an evidence-based
@@ -64,14 +69,16 @@ production.
 A [chat session](api.md#chat-sessions) lets a person run commands on the machine of an agent. That takes
 `CHAT_SESSIONS_ENABLED=true` and the permission CHAT_SESSIONS, which only the roles in
 `AUTH_CHAT_SESSION_ROLES` have: no other role includes it, ADMIN and SUPER_ADMIN neither, and shadow mode
-does not give it away. READ, WRITE and DELETE are needed besides it, because an agent can do all of that.
+does not give it away. READ, WRITE and DELETE are needed besides it, because an agent can do all of
+that; in shadow mode every authenticated caller has those three.
 The static API key never has it. Without authentication (`OAUTH_ENABLED=false`) everybody does, once the
 setting is on.
 
 A session belongs to the user who began it. For anybody else, super admins included, it does not exist
-(404). A user can open one with every agent they see. Access is checked again with each message and each
-answer to a question, and once more when a message that waited is sent. The user is not there then, so
-visibility, grants, team and what the settings say about roles are those of that moment, but which roles the
+(404). A user can open one with every agent they see, and the agent has the tools there that it has in a
+workflow: whoever may chat with an agent that writes to git repositories can have it do so.
+Access is checked again with each message and each answer to a question, and once more when a message that
+waited is sent. The user is not there then, so visibility, grants, team and what the settings say about roles are those of that moment, but which roles the
 user has is known from their last request: one that was taken away or given since does not stop a message
 that waits already. A turn that is going on is not ended either. What the agent's
 own policy forbids (`blocked_commands`, `reject_tool_kinds`) is refused without asking, everything else the

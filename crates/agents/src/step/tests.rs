@@ -154,6 +154,7 @@ async fn trial(ends: impl IntoIterator<Item = Result<Launched>>) -> Trial {
             registry: Arc::default(),
             secrets: Arc::new(Secrets(&[])),
             github: Arc::new(GitHub),
+            git: Arc::new(GitHub),
             memory: Arc::new(Memory),
         },
     };
@@ -172,6 +173,7 @@ fn context(state: Value) -> NodeContext {
         resume: None,
         scratch: None,
         recovered: false,
+        lease: 0,
         cancel: CancellationToken::new(),
     }
 }

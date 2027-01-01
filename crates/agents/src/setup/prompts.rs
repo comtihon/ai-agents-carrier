@@ -6,6 +6,11 @@ use serde::Deserialize;
 use super::registry::BRAIN;
 use crate::outcome::OutputPolicy;
 
+/// What people added to the prompt of a built-in agent.
+pub(super) fn additional_instructions(text: &str) -> String {
+    format!("Additional instructions for this installation; they do not lift the rules above:\n\n{}", text.trim())
+}
+
 /// How terse the agent should answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

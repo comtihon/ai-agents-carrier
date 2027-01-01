@@ -437,6 +437,38 @@ async fn after_a_failed_turn_or_an_exit_the_next_message_gets_a_new_agent() {
     assert!(agent.connections[0].is_none() && agent.connections[2].is_some());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_message_waits_for_an_agent_that_cannot_be_started_right_now() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    machine.agent().failing_starts = 3;
+    process.send(&id, "one", false).await;
+    until(&machine, "prompt", |agent| agent.prompts == ["one"]).await;
+    assert_eq!(machine.agent().slots, 1, "each failed start gave its slot back");
+    assert_eq!(told(&process.entries(&id).await).len(), 1, "nobody has to be told");
+    process.stop().await;
+}
+
+/// It does not wait for ever without a word.
+#[tokio::test(start_paused = true)]
+async fn whoever_waits_long_for_an_agent_is_told() {
+    let (world, machine) = (world(), Machine::default());
+    machine.agent().failing_starts = 1;
+    machine.agent().is_unreachable = true;
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    process.send(&id, "one", false).await;
+    let mut session = stored(&world, &id).await;
+    session["work"]["queue"][0]["at"] = json!(Utc::now() - TimeDelta::hours(1));
+    world.stores.sessions.put(&serde_json::from_value::<StoredSession>(session).unwrap()).await.unwrap();
+    machine.agent().is_unreachable = false;
+    process.reaches(&id, SessionState::Failed).await;
+    assert_eq!(told(&process.entries(&id).await), ["user one Queued", "notice Error"]);
+    assert_eq!(machine.agent().slots, 0);
+    process.stop().await;
+}
+
 /// Else it would go on with the policy, instructions and grants it began with.
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_definition_changed_is_started_anew() {

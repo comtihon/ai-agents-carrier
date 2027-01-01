@@ -84,6 +84,11 @@ pub struct PackWorkflow {
     /// reset while it is on, this one is switched on, so that nothing stops.
     #[serde(default)]
     pub split_from: Option<String>,
+    /// An installed earlier version stays as it is when a setup is applied that
+    /// can do with it: this one starts other agents, so somebody has to ask for
+    /// it by recreating the workflow.
+    #[serde(default)]
+    pub keeps_earlier: bool,
     #[serde(default)]
     pub ui: Object,
     #[serde(flatten)]

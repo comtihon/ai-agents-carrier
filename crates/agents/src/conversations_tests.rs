@@ -21,6 +21,7 @@ async fn conversations(bench: &Bench, agent: Value) -> Conversations {
             registry: Arc::new(Registry::default()),
             secrets: Arc::new(Secrets(&[])),
             github: Arc::new(GitHub),
+            git: Arc::new(GitHub),
             memory: Arc::new(Memory),
         },
     };

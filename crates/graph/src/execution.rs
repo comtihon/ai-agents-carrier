@@ -286,6 +286,7 @@ impl<'e> Execution<'e> {
             resume: token.resume,
             scratch: token.scratch,
             recovered: token.recovered,
+            lease: self.engine.lease,
             cancel: self.cancel.child_token(),
         };
         let task = self.tasks.spawn(async move { (id, node.run(ctx).await) }.in_current_span());
@@ -340,6 +341,7 @@ impl<'e> Execution<'e> {
             StepResult::Failed(error) => Some(StepFailure { node: node.clone(), error: error.clone() }),
             _ => None,
         };
+        self.grant_visits(id, &node, &result);
         self.finished(&node, result, update);
         if let Err(failure) = self.advance(id, &node, failure).await {
             return self.fail(id, failure).await.map(Some);
@@ -347,6 +349,14 @@ impl<'e> Execution<'e> {
         self.reject_early(&node);
         self.commit().await?;
         Ok(None)
+    }
+
+    fn grant_visits(&mut self, id: u64, node: &str, result: &StepResult) {
+        let grants = self.engine.graph.node(node).is_some_and(|spec| spec.grants_visits);
+        let resumed = self.checkpoint.token(id).is_some_and(|token| token.resume.is_some());
+        if grants && resumed && matches!(result, StepResult::Done) {
+            self.checkpoint.visits.values_mut().for_each(|visits| *visits = 0);
+        }
     }
 
     fn finished(&mut self, node: &str, result: StepResult, update: State) {

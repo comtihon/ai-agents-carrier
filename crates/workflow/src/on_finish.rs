@@ -117,7 +117,7 @@ pub(crate) async fn execute(run: &Run, steps: Vec<FinishStep>, mut state: Object
             results.insert(step.id, json!({ "status": "skipped" }));
             continue;
         }
-        let result = match run_step(&run.id, &step, &state).await {
+        let result = match run_step(run, &step, &state).await {
             (update, None) => {
                 StateReducer.merge(&mut state, update);
                 json!({ "status": "finished" })
@@ -137,10 +137,10 @@ pub(crate) async fn execute(run: &Run, steps: Vec<FinishStep>, mut state: Object
 }
 
 /// What the step changed, also on the way to a failure, and why it failed.
-async fn run_step(run_id: &str, step: &FinishStep, state: &Object) -> (Object, Option<String>) {
+async fn run_step(run: &Run, step: &FinishStep, state: &Object) -> (Object, Option<String>) {
     let mut changed = Object::new();
     let mut ctx = NodeContext {
-        run_id: run_id.to_owned(),
+        run_id: run.id.clone(),
         node: step.id.clone(),
         id: 1,
         state: Arc::new(state.clone()),
@@ -149,6 +149,7 @@ async fn run_step(run_id: &str, step: &FinishStep, state: &Object) -> (Object, O
         resume: None,
         scratch: None,
         recovered: false,
+        lease: run.epoch,
         cancel: CancellationToken::new(),
     };
     let outcome = loop {

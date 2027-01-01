@@ -71,6 +71,23 @@ async fn max_visits_ends_a_loop() {
 }
 
 #[tokio::test]
+async fn an_answer_can_grant_the_loop_its_visits_again() {
+    for grants_visits in [true, false] {
+        let work = NodeSpec { max_visits: Some(1), ..NodeSpec::task(count(), to("ask")) };
+        let ask = NodeSpec { grants_visits, ..NodeSpec::task(ask(), to("work")) };
+        let b = Bench::new(graph("work", Graph::builder().node("work", work).node("ask", ask)));
+        assert_eq!(waiting(b.start().await), ["ask"]);
+        let answered = b.resume("ask", 1).await;
+        if grants_visits {
+            assert_eq!(waiting(answered), ["ask"]);
+            assert_eq!(waiting(b.resume("ask", 1).await), ["ask"]);
+        } else {
+            assert_eq!(failed(answered), "work: step 'work' exceeded max_loops=1");
+        }
+    }
+}
+
+#[tokio::test]
 async fn skipped_steps_are_not_counted() {
     let skipped = NodeSpec {
         max_visits: Some(1),

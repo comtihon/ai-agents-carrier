@@ -1,5 +1,6 @@
 //! A weaker agent looks first, a stronger one checks what it found and decides.
 
+use carrier_core::interrupt::Decision;
 use carrier_core::model::RunStatus;
 use carrier_core::{json, Value};
 use carrier_dynamic::DynamicConfig;
@@ -126,4 +127,72 @@ fn a_check_can_be_neither_optional_nor_conditional() {
         let refused = DynamicConfig::of(&serde_json::from_value(step).unwrap()).unwrap_err();
         assert!(refused.to_string().contains(why), "{refused}");
     }
+}
+
+/// With `ask_when_stuck` the step waits for the answer instead of ending.
+#[tokio::test]
+async fn a_stuck_job_goes_on_with_what_a_person_agreed_to() {
+    let solution = json!({"do_first": "Add the key", "solution": "Use it", "then": "Tests"});
+    let blocked = || carrier_dynamic::outcome::JobOutcome {
+        needs_human: true,
+        output: json!({"proposed_solution": solution.clone()}).as_object().cloned(),
+        ..failed("no key")
+    };
+    let more = json!({"plan": [code("a", &[])], "automation": "bypass", "ask_when_stuck": true});
+    for approved in [true, false] {
+        let world = World::new().await;
+        world.workers.will("a", blocked());
+        let run = world.run(more.clone()).await;
+        assert_eq!(run.status, RunStatus::WaitingApproval);
+        let asked = record(&run).open_decisions().next().unwrap().clone();
+        assert_eq!((asked.kind.name(), &asked.payload["solution"]), ("stuck", &solution));
+        let reason = Some("it is there".to_owned());
+        let run = world.decide(&run.id, approved, Decision { reason, ..Decision::default() }).await;
+        if approved {
+            completed(&run);
+            let notes = world.workers.input("a", 2)["notes"].to_string();
+            assert!(notes.contains("Use it") && notes.contains("it is there"), "{notes}");
+            assert_eq!(result(&run)["needs_human"], json!(null));
+        } else {
+            assert_eq!((&result(&run)["needs_human"], world.workers.ran("a")), (&json!(true), 1));
+            assert_eq!(result(&run)["needs_human_solution"], solution);
+        }
+    }
+    // Without the option the solution is part of the result.
+    let world = World::new().await;
+    world.workers.will("a", blocked());
+    let run = world.run(with(more, json!({"ask_when_stuck": false}))).await;
+    assert_eq!((&result(&run)["status"], &result(&run)["needs_human_solution"]), (&json!("needs_human"), &solution));
+}
+
+/// Agents are asked for a solution only where somebody does something with it.
+#[tokio::test]
+async fn a_solution_is_asked_for_only_when_it_is_used() {
+    let uses = json!({"output_mapping": {"needs_human_solution": "solution"}});
+    for (more, wanted) in [(json!({}), false), (json!({"ask_when_stuck": true}), true), (uses, true)] {
+        let world = World::new().await;
+        completed(&world.run(with(json!({"plan": [code("a", &[])], "automation": "bypass"}), more)).await);
+        let told = world.workers.input("a", 1)["instructions"].as_str().unwrap().contains("proposed_solution");
+        let returns = json!(world.workers.task("a", 1).step).to_string().contains("proposed_solution");
+        assert_eq!((told, returns), (wanted, wanted));
+    }
+}
+
+/// Validators that never agree get another round when a person wants one.
+#[tokio::test]
+async fn a_person_can_grant_another_review() {
+    let world = World::new().await;
+    let fails = || finished(json!({"verdict": "fail", "feedback": "off by one", "handback_to": ["a"]}));
+    (0..2).for_each(|_| world.workers.will("qa", fails()));
+    let plan = json!([code("a", &[]), check("qa", &["a"])]);
+    let limits = json!({"max_review_rounds": 1});
+    let more = json!({"plan": plan, "automation": "bypass", "ask_when_stuck": true, "limits": limits});
+    let run = world.run(more).await;
+    assert_eq!((run.status, world.workers.ran("a")), (RunStatus::WaitingApproval, 2));
+    let reason = Some("count from one".to_owned());
+    let run = world.decide(&run.id, true, Decision { reason, ..Decision::default() }).await;
+    completed(&run);
+    let notes = world.workers.input("a", 3)["notes"].to_string();
+    assert!(notes.contains("count from one") && notes.contains("off by one"), "{notes}");
+    assert_eq!((world.workers.ran("a"), world.workers.ran("qa")), (3, 3));
 }

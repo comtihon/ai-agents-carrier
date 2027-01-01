@@ -14,7 +14,7 @@ pub struct AgentSettings {
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { roles: ["coder", "reviewer", "validator", "researcher"].map(str::to_owned).into() }
+        Self { roles: ["coder", "reviewer", "validator", "bug-spotter", "researcher"].map(str::to_owned).into() }
     }
 }
 

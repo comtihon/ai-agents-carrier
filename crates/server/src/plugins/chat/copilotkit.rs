@@ -212,6 +212,8 @@ impl Request<'_> {
         Decision {
             approver_name: known(by.name),
             approver_id: known(by.id),
+            // A model decided to call the tool.
+            verified: false,
             reason: reason.map(str::to_owned),
             ..Decision::default()
         }

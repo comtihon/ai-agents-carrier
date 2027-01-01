@@ -44,11 +44,7 @@ pub async fn ensure_default_agent(agents: &dyn Repository<AgentDefinition>) -> R
     let new = || AgentDefinition { created_at: Some(now), ..wanted.clone() };
     let mut written = true;
     edit_or_insert(agents, DEFAULT_AGENT_ID, new, |stored| {
-        let mut wanted = wanted.clone();
-        wanted.max_concurrency = stored.max_concurrency;
-        wanted.created_at = stored.created_at;
-        wanted.updated_at = stored.updated_at;
-        wanted.ownership.grants.clone_from(&stored.ownership.grants);
+        let wanted = wanted.clone().with_settings_of(stored);
         written = json!(wanted) != json!(stored) || stored.updated_at.is_none();
         if written {
             *stored = AgentDefinition { created_at: wanted.created_at.or(Some(now)), updated_at: Some(now), ..wanted };

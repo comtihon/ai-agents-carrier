@@ -86,6 +86,7 @@ impl AgentCallbacks {
                 run_id,
                 step_id: run.current_step.as_deref().unwrap_or_default(),
                 visit: 1,
+                token: 0,
                 replayed: false,
                 state: &run.state,
             };

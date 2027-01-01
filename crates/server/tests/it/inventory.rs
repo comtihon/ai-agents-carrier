@@ -45,6 +45,7 @@ const NEW: &[(&str, Permission)] = &[
     ("DELETE /api/v1/workflows/{}/star", Permission::Read),
     ("PUT /api/v1/users/{}/approvals", Permission::Write),
     ("GET /api/v1/agents/roles", Permission::Read),
+    ("POST /api/v1/agents/builtin/open", Permission::Write),
     ("GET /api/v1/scripts/ai-search", Permission::Read),
     ("POST /api/v1/scripts/ai-search", Permission::Write),
     ("GET /api/v1/chat/threads", Permission::Read),

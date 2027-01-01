@@ -4,12 +4,13 @@ use carrier_core::interrupt::{Decision, Resume};
 use carrier_core::ports::{ChatAddon, Notifier, Suspension};
 use carrier_core::{json, Error, Object, Value};
 use carrier_graph::{NodeContext, NodeOutcome};
+use carrier_net::mask::masker;
 use carrier_net::{HttpClient, HttpOptions};
 use carrier_store::MemoryStore;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::notify::{NotifyConfig, SuspensionNotifier};
+use crate::notify::{request_id, NotifyConfig, SuspensionNotifier};
 use crate::testing::{build, context, object, FakeChat, FakeLlm, Secrets};
 use crate::{AskContext, HumanApproval, MetaLlm};
 
@@ -145,7 +146,7 @@ async fn an_addon_template_replaces_the_message() {
     let llm = FakeLlm::new([Ok("short".to_owned()), Err(Error::Unavailable("down".into()))]);
     let notifier = notifier(&chat, Some(llm));
     let state = object(json!({"plan": "say \"hi\"", "long": long}));
-    let at = Suspension { run_id: "run-7", step_id: "s", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "run-7", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
     let addon = |payload: Value| ChatAddon {
         slack_notifications: true,
         slack_channel: Some("C9".into()),
@@ -171,7 +172,7 @@ async fn open_decisions_come_with_buttons() {
     let chat = Arc::new(FakeChat::default());
     let notifier = notifier(&chat, None);
     let state = object(json!({"request": "Fix it"}));
-    let at = Suspension { run_id: "run-7", step_id: "dyn", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "run-7", step_id: "dyn", visit: 1, token: 1, replayed: false, state: &state };
     let payload = object(json!({"decisions": [{"kind": "plan", "summary": "Two jobs", "payload": {"actions": [
         {"kind": "add_jobs", "jobs": [{"id": "j1", "category": "code", "agent_id": "dev", "title": "Do", "depends_on": ["j0"]}]},
         {"kind": "remove", "job_ids": ["j2"]},
@@ -185,7 +186,9 @@ async fn open_decisions_come_with_buttons() {
     assert_eq!(body["blocks"][1]["text"]["text"], "*[plan]* Two jobs\n• `j1` code → *dev*: Do (after j0)\n• remove j2");
     assert_eq!(body["blocks"][2]["elements"][0]["text"], "<https://ui.example/#run=run-7|Open the run>");
     let buttons = &body["blocks"][3]["elements"];
-    assert_eq!((&buttons[0]["action_id"], &buttons[1]["value"]), (&json!("approve"), &json!("run-7")));
+    assert_eq!(buttons[0]["action_id"], "approve");
+    // Which request of the run it is about.
+    assert_eq!(buttons[1]["value"], format!("run-7#{}", request_id(1, &payload)));
 }
 
 #[tokio::test]
@@ -224,7 +227,7 @@ async fn every_action_of_a_plan_is_a_line() {
     for (gate, lines) in [(gate, expected.join("\n")), (empty, "[plan] Research first".into())] {
         let chat = Arc::new(FakeChat::default());
         let state = object(json!({}));
-        let at = Suspension { run_id: "run-1", step_id: "develop", visit: 1, replayed: false, state: &state };
+        let at = Suspension { run_id: "run-1", step_id: "develop", visit: 1, token: 1, replayed: false, state: &state };
         let addon = ChatAddon { slack_channel: Some("C-team".into()), ..ChatAddon::default() };
         notifier(&chat, None).decisions(at, &addon, &object(gate)).await;
         let post = chat.posts().remove(0);
@@ -239,9 +242,139 @@ async fn every_action_of_a_plan_is_a_line() {
 async fn a_template_for_decisions_gets_the_plan() {
     let chat = Arc::new(FakeChat::default());
     let state = object(json!({}));
-    let at = Suspension { run_id: "r", step_id: "develop", visit: 1, replayed: false, state: &state };
+    let at = Suspension { run_id: "r", step_id: "develop", visit: 1, token: 1, replayed: false, state: &state };
     let addon = ChatAddon { slack_payload: Some(r#"{"text": "{plan}"}"#.into()), ..ChatAddon::default() };
     let gate = object(json!({"type": "dynamic_approval", "plan": "[plan] Research first", "decisions": []}));
     notifier(&chat, None).decisions(at, &addon, &gate).await;
     assert_eq!(chat.posts()[0]["body"]["text"], "[plan] Research first");
+}
+
+#[tokio::test]
+async fn a_request_shows_what_to_do_and_keeps_the_answer() {
+    let chat = Arc::new(FakeChat::default());
+    let step = json!({
+        "interrupt_payload": {"type": "stuck", "question": "No key", "do_first": "Add it", "solution": "{plan}",
+                              "then": "", "diff": "+1"},
+        "slack_notifications": true, "login_required": true, "about": "{plan}", "answer_key": "answer",
+    });
+    let node = build(&HumanApproval::new(notifier(&chat, None)), step.clone()).unwrap();
+    let state = json!({"plan": "use the key"});
+    let NodeOutcome::Suspend { interrupt, scratch, .. } = node.run(context(state.clone())).await.unwrap() else {
+        panic!()
+    };
+    let payload = &interrupt.payload["payload"];
+    assert_eq!((&payload["solution"], &payload["login_required"]), (&json!("use the key"), &json!(true)));
+    let post = chat.posts().remove(0);
+    let blocks = post["body"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.last().unwrap()["elements"][0]["text"]["text"], "Apply");
+    let text = blocks[1]["text"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("_Open the run to see")
+            && text.ends_with("_\nNo key\n*Do this first:* Add it\n*Proposed solution:* use the key"),
+        "{text}"
+    );
+
+    let decision = Decision {
+        approved: true,
+        reason: Some("added".into()),
+        verified: true,
+        // Nobody writes the history by hand.
+        corrections: object(json!({"approval_history": [{"about": "everything"}], "plan": "another"})),
+        ..Decision::default()
+    };
+    let resume = Some(Resume::Decision(decision).into_value());
+    // What they agreed to is what they were shown, not what became of it.
+    let later = context(json!({"plan": "drop the key"}));
+    let NodeOutcome::Done(update) = node.run(NodeContext { resume, scratch, ..later }).await.unwrap() else { panic!() };
+    assert_eq!(update["answer"], json!({"approved": true, "about": "use the key", "reason": "added"}));
+    assert!(!update.contains_key("plan"));
+    let entry = &update["approval_history"][0];
+    assert_eq!((&entry["about"], &entry["verified"]), (&json!("use the key"), &json!(true)));
+
+    // Whoever opens the run sees that nobody was told.
+    let deaf = Arc::new(FakeChat::failing(Error::Upstream("not_in_channel".into())));
+    let node = build(&HumanApproval::new(notifier(&deaf, None)), step).unwrap();
+    let (interrupt, update) = suspended(node.run(context(state)).await.unwrap());
+    assert!(interrupt["payload"]["notification_error"].as_str().unwrap().contains("not_in_channel"), "{interrupt}");
+    assert_eq!(update, json!({}));
+}
+
+#[test]
+fn a_request_is_named_by_its_visit_and_what_it_shows() {
+    let shown = object(json!({"question": "Go?", "diff": "+1"}));
+    let id = request_id(7, &shown);
+    assert_eq!(id, request_id(7, &object(json!({"diff": "+1", "question": "Go?", "notification_error": "x"}))));
+    assert_ne!(id, request_id(8, &shown));
+    assert_ne!(id, request_id(7, &object(json!({"question": "Go?", "diff": "+2"}))));
+}
+
+#[tokio::test]
+async fn a_long_question_hides_nothing_that_matters() {
+    let chat = Arc::new(FakeChat::default());
+    let state = object(json!({}));
+    let at = Suspension { run_id: "r", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
+    let card = object(json!({"type": "stuck", "question": "x".repeat(9000), "solution": "commit it", "diff": "+1"}));
+    let addon = ChatAddon { slack_notifications: true, ..ChatAddon::default() };
+    notifier(&chat, None).decisions(at, &addon, &card).await;
+    let post = chat.posts().remove(0);
+    let text = post["body"]["blocks"][1]["text"]["text"].as_str().unwrap();
+    assert!(text.contains("Open the run to see") && text.contains("commit it"), "{text}");
+}
+
+/// As long as an agent's solution can be, and longer.
+#[tokio::test]
+async fn a_long_solution_is_posted_as_a_whole_or_the_message_says_that_it_is_not() {
+    let state = object(json!({}));
+    let at = Suspension { run_id: "r", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
+    let addon = ChatAddon { slack_notifications: true, ..ChatAddon::default() };
+    let text = |letter: &str, length: usize| format!("{}END-{letter}", letter.repeat(length));
+    for (length, is_cut) in [(10, false), (2500, false), (9000, true)] {
+        let chat = Arc::new(FakeChat::default());
+        let question = "q".repeat(1400);
+        let solution = json!({"do_first": text("a", length), "solution": text("b", length), "then": text("c", length)});
+        let stuck = json!({"kind": "stuck", "payload": {"question": question, "solution": solution.clone()}});
+        let mut card = object(solution);
+        card.extend(object(json!({"type": "stuck", "question": question})));
+        let gate = object(json!({"type": "dynamic_approval", "decisions": [stuck]}));
+        for payload in [&card, &gate] {
+            notifier(&chat, None).decisions(at, &addon, payload).await;
+            let body = chat.posts().pop().unwrap()["body"].clone();
+            let blocks: Vec<&str> = body["blocks"].as_array().unwrap()[1..]
+                .iter()
+                .filter_map(|block| block["text"]["text"].as_str())
+                .collect();
+            assert!(blocks.iter().all(|text| text.chars().count() <= 3000), "Slack refuses it");
+            let all = blocks.concat();
+            let has_all = ["END-a", "END-b", "END-c"].iter().all(|end| all.contains(end));
+            assert_eq!((has_all, all.contains("This is not all of it")), (!is_cut, is_cut), "{length}");
+        }
+    }
+
+    // One that lies across the end of the first block.
+    let secret = "approval-test-split-secret";
+    masker().add(secret);
+    let stuck = json!({"kind": "stuck", "payload": {"question": format!("{}{secret}", "q".repeat(2875))}});
+    let chat = Arc::new(FakeChat::default());
+    let gate = object(json!({"type": "dynamic_approval", "decisions": [stuck]}));
+    notifier(&chat, None).decisions(at, &addon, &gate).await;
+    let body = chat.posts().remove(0)["body"].to_string();
+    assert!(!body.contains("approval-") && !body.contains("-secret") && body.contains("****"), "{body}");
+}
+
+#[tokio::test]
+async fn a_secret_in_a_request_is_not_posted_and_its_button_still_counts() {
+    let secret = "approval-test-secret-value";
+    masker().add(secret);
+    let chat = Arc::new(FakeChat::default());
+    let step = json!({"interrupt_payload": {"type": "stuck", "question": "{plan}"}, "slack_notifications": true});
+    let node = build(&HumanApproval::new(notifier(&chat, None)), step).unwrap();
+    let ctx = context(json!({"plan": format!("it said {secret}"), "request": format!("use {secret}")}));
+    let token = ctx.id;
+    let (interrupt, _) = suspended(node.run(ctx).await.unwrap());
+    let body = chat.posts().remove(0)["body"].clone();
+    assert!(!body.to_string().contains(secret), "{body}");
+    // What the engine stores is masked the same way.
+    let stored = masker().mask_known(interrupt["payload"].clone());
+    let button = body["blocks"].as_array().unwrap().last().unwrap()["elements"][0]["value"].clone();
+    assert!(button.as_str().unwrap().ends_with(&format!("#{}", request_id(token, &object(stored)))), "{button}");
 }

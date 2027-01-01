@@ -35,6 +35,8 @@ pub struct Agent {
     /// Its socket is down: answers do not arrive, and that takes a while to see.
     pub is_deaf: bool,
     pub is_unreachable: bool,
+    /// So many times it cannot be started right now.
+    pub failing_starts: usize,
     /// Nobody may use it any more.
     pub is_forbidden: bool,
     /// Changes with its definition.
@@ -121,6 +123,10 @@ impl AgentBackend for Machine {
 
     async fn open(&self, _: &Session, place: Option<&Value>) -> Result<Opened> {
         let mut agent = self.agent();
+        if agent.failing_starts > 0 {
+            agent.failing_starts -= 1;
+            return Err(Error::Unavailable("the machine is busy".into()));
+        }
         agent.opened.push(place.cloned());
         agent.connections.push(Some(Vec::new()));
         Ok(Opened { link: self.link(agent.connections.len() - 1, agent.version, 0), notes: Vec::new() })

@@ -21,7 +21,9 @@
 # are left out.
 id: check-fork-update
 default_key: check-fork-update
-pack_version: "1"
+pack_version: "2"
+# An installed earlier version stays until somebody recreates the workflow.
+keeps_earlier: true
 name: "Check workflow files of an update of a fork"
 description: >-
   Looks at what upstream changed in files that GitHub Actions run, before
@@ -37,7 +39,7 @@ steps:
     default_agent: false
     github_repositories: ["{github_event.repo}"]
     agent_pool:
-      - agent_id: github-reviewer
+      - agent_id: carrier-validator
         role: [workflow-guard, reviewer, validator, tester]
         categories: [validation]
         # Whoever reviews only reads, whatever the agent itself may do.
@@ -55,7 +57,7 @@ steps:
     plan:
       - id: guard
         category: validation
-        agent_id: github-reviewer
+        agent_id: carrier-validator
         title: Review the change of files that Actions run
         prompt: >-
           A fork is about to get the change in the request from the repository it comes from. These files

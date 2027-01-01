@@ -92,6 +92,9 @@ impl Options {
         if !reviews && config.verdict.is_some() {
             return invalid(format!("{} takes no verdict", operation.as_str()));
         }
+        if config.approved_by.is_some() && operation != Operation::CommitChange {
+            return invalid(format!("{} takes no approved_by", operation.as_str()));
+        }
         let paths = string_list(&config.paths);
         if !operation.takes_change() {
             let given = [&config.change, &config.checked, &config.paths].iter().any(|value| !value.is_null());

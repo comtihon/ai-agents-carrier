@@ -407,8 +407,9 @@ it when the work does not have a fixed shape.
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
+| `ask_when_stuck` | no | `false` | When only a person can remove what stops the agents, wait for them instead of ending with `needs_human`. See [asking when stuck](#dynamic-stuck). |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
-| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none). See [token budget](#dynamic-token-budget). |
+| `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none), `ask_for_tokens` (false). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
@@ -431,6 +432,7 @@ copies single fields. Decisions a person made are appended to
 | `blocked_by_repository` | Why no commit of the jobs can help, else `null`. |
 | `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
 | `needs_human`, `needs_human_question` | Only when a person must act. |
+| `needs_human_solution` | `{do_first, solution, then}`, when an agent knows how to go on once a person has acted or agreed. |
 | `explanation` | For the comment to a person, whenever the workflow cannot go on; never empty. The question, else why no commit can help, else the last results of the jobs: `feedback`, `outside_change`, `summary` or `result`, where these are sentences. Data, blocks of code and the text of an error are left out, because the comment may be public. |
 | `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
 | `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
@@ -449,7 +451,7 @@ to use when nobody has the role:
 
 ```yaml
 agent_pool:
-  - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
+  - {agent_id: carrier-validator, role: [reviewer, validator], categories: [validation]}
   - role: researcher
     optional: true
     categories: [planning]
@@ -459,7 +461,7 @@ agent_pool:
 [Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
 two places. Without an agent for a role and without `agent_id` the step fails, unless
 the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
-changed by others than the workflow's owner, unless an integration shipped it: somebody
+changed by others than the workflow's owner, unless carrier or an integration shipped it: somebody
 could have made another agent of that name.
 
 `independent_of: [<step id>, …]` on the step keeps out every agent that did more than
@@ -552,6 +554,25 @@ agent step, so runtimes, add-ons and the quality gate apply. The step is
 validated on save: an empty pool, a job slot no pool agent may fill, or an
 inconsistent `plan` is refused.
 
+#### Asking when stuck {#dynamic-stuck}
+
+An agent that needs a person may return `proposed_solution` next to it (it is asked for one with
+`ask_when_stuck: true`, or when a step of the workflow names `needs_human_solution`):
+`{"do_first": what they have to do themselves, "solution": what the agent would do
+then, "then": how it is checked}`. With `ask_when_stuck: true` the step pauses, in
+every `automation` mode, and shows the question and the solution in Approvals, and in
+Slack with the add-on fields.
+
+* **Approve:** the job starts again. Its notes have the solution and the person's
+  `reason`, if they gave one. Without a solution the approval says that the problem
+  is solved, and the agent looks again. When validators do not agree within
+  `max_review_rounds`, it grants another set of rounds.
+* **Reject:** the step ends as it does without the option, with `needs_human: true`.
+
+Without the option the solution is in `needs_human_solution`, for a workflow that
+asks with a [`human_approval`](#human_approval) of its own. A place nobody is left
+for (see [roles](#dynamic-roles)) always ends the step.
+
 #### Token budget {#dynamic-token-budget}
 
 `limits.token_budget` is a whole number of at least 1; without it, or with
@@ -569,6 +590,12 @@ inconsistent `plan` is refused.
 * When it is used up, no job starts, running ones are stopped, and the step
   ends with `needs_human: true`, `budget_exceeded: true` and one question that
   names the used and the allowed tokens, in every `automation` mode.
+* With `limits.ask_for_tokens: true` (or `ask_when_stuck`) a person is asked
+  first. The request names the number: half of the budget, and what was used
+  beyond it. Approved, it counts for this pull request only, and the stopped jobs
+  start again. Rejected, the step ends as above. Every further amount is asked for
+  again. Whoever may decide approvals may allow it, also with a tool: they could change
+  the limit in the workflow as well.
 * `tokens_used` is `{input, cached_input, output, total}`: `cached_input` is
   part of `input`, `total` is `input + output`. `usage_unknown_jobs` lists the
   jobs with an attempt that did not say what it used, or was cut off; the real
@@ -1179,6 +1206,11 @@ UI, in Slack, through the REST API or through the callback URLs.
 | `interrupt_payload` | no | `{plan: "{plan}"}` | Key/value pairs shown to the approver. Values templated. |
 | `notify` | no | — | HTTP notification when the run pauses: `url` (required), `method` (default `POST`), `headers`, `auth` (`bearer` with `token`, or `basic` with `username` / `password`), `payload`. Templated, with `{run_id}`, `{approve_url}` and `{reject_url}` added. |
 | `output_key` | no | `approved` | Where the boolean decision goes. Use distinct keys for several approvals. |
+| `slack_notifications`, `slack_channel` | no | — | Post the request with Approve / Reject buttons to the approvals channel, or to one of its own, without a `notify`. If Slack refuses it, the request in the UI says so (`notification_error`). |
+| `login_required` | no | `false` | Only somebody carrier knows may approve: signed in to carrier, or with carrier's button in Slack while `SLACK_SIGNING_SECRET` is set and if their Slack email is the one of a user of carrier. The callback URL, API keys and tools (MCP, chat) are refused; everybody who may decide can reject. **What it does not protect from:** the REST API takes whoever sends a person's login token for that person. Carrier cannot tell the UI from a script or an agent that holds such a token, so never give one to an agent. Without authentication in carrier only the button in Slack is left. |
+| `about` | no | — | What exactly is approved, such as a digest. Templated when the person is asked, and stored in `approval_history` with the decision. |
+| `answer_key` | no | — | State key for `{approved, about, reason}`, for the agents that go on. |
+| `restart_loops` | no | `false` | Every answer lets `max_loops` of all steps count from zero: a person decided that the loop goes on. |
 | `approvers` | no | — | Emails or user ids of people who may answer although their [level](access-control.md#approvals) leaves this approval out. |
 | `routes` | no | — | May have several routes. |
 
@@ -1191,11 +1223,24 @@ state, so a reviewer can edit a value before the run goes on.
 **Resume:**
 
 ```
-POST /api/v1/workflows/runs/{run_id}/approve   body: {"corrections": {...}}   (authenticated)
-POST /api/v1/workflows/runs/{run_id}/reject    body: {"reason": "..."}         (authenticated)
+POST /api/v1/workflows/runs/{run_id}/approve   body: {"corrections": {...}, "reason": "...", "request": "..."}   (authenticated)
+POST /api/v1/workflows/runs/{run_id}/reject    body: {"reason": "...", "request": "..."}   (authenticated)
 POST /api/v1/callbacks/{run_id}/approve        (no auth: the run id is the secret)
 POST /api/v1/callbacks/{run_id}/reject         body: {"reason": "..."}
 ```
+
+`request` is `approval_request` of the run as it was shown. A run may ask several times;
+an answer that names another request than the open one is refused (409). The UI and the
+buttons in Slack always send it, and what has `login_required` is not approved without it (409, too).
+
+**A request to agree to a solution.** With `type: stuck` in `interrupt_payload` the UI
+and Slack show its fields with a name of their own, and offer *Apply*, or *Try again*
+when there is no solution: `question` (what is in the way), `do_first`, `solution`,
+`then`, `diff`, `repository`, `pull_request` and `head_sha`. Such a request ends by
+itself when the pull request that started the run is closed or its head is another
+than `head_sha`: the run is `cancelled`. If the workflow set a label with the request,
+name it in `label`: it is removed when a new commit withdraws the request, so that
+rules which exclude it see the pull request again.
 
 **Approval in Slack.** Point `notify` at Slack's `chat.postMessage`. Reference
 the bot token as `{slack_bot_token}` in `headers` or `auth` instead of storing

@@ -13,6 +13,8 @@ use crate::support::Api;
 
 /// Places in answers that are not compared: request, pointer, why.
 const DIFFERENT: &[(&str, &str, &str)] = &[
+    ("run waits", "/approval_request", "new: an answer names the request it was given on"),
+    ("runs, one", "/runs/0/approval_request", "new: an answer names the request it was given on"),
     ("agents, bad view", "/detail/0/ctx", "clients read `msg`, which says the same"),
     ("workflow without id", "/detail/0/input", "clients do not read their own input back"),
     ("run waits", "/steps/0/input", "nothing recorded yet is an empty object"),

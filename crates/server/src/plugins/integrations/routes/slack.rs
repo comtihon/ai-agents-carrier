@@ -50,6 +50,7 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
     };
     let response = click.response();
     let chat = delivery.parts.chat.clone();
+    let signed = delivery.parts.slack.is_signed();
     tokio::spawn(async move {
         let checked = check_approver(&app, chat.as_deref(), &click).await;
         let thread = chat.filter(|_| !click.channel.is_empty() && !click.message_ts.is_empty());
@@ -64,7 +65,7 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
         if let Some(chat) = &thread {
             tell(&**chat, &click).await;
         }
-        if let Err(error) = decide(&app, click.clone(), step).await {
+        if let Err(error) = decide(&app, click.clone(), step, signed).await {
             tracing::warn!(target = click.target, %error, "a decision made in Slack had no effect");
             refuse(thread.as_deref(), &click, &error).await;
         }
@@ -73,11 +74,11 @@ async fn interactive(app: Arc<Services>, request: Request) -> Result<Admitted, A
 }
 
 /// Whether whoever clicked may decide this. While nobody is limited everybody
-/// in the channel may; afterwards it takes a user of carrier with the same
+/// in the channel may; afterwards, and to approve what needs a login, it takes a user of carrier with the same
 /// email. Answers with the step of the run they were checked for: the click is
 /// carried out as carrier itself, so it must not decide another one.
 async fn check_approver(app: &Services, chat: Option<&dyn Messaging>, click: &Click) -> Result<Option<String>> {
-    if !app.directory.limits_approvals().await? {
+    if !app.directory.limits_approvals().await? && !needs_login(app, click).await? {
         return Ok(None);
     }
     let email = match chat {
@@ -122,6 +123,14 @@ async fn check_approver(app: &Services, chat: Option<&dyn Messaging>, click: &Cl
     Err(Error::Forbidden("You may not decide this approval".into()))
 }
 
+async fn needs_login(app: &Services, click: &Click) -> Result<bool> {
+    if click.action != ClickAction::Approve {
+        return Ok(false);
+    }
+    let Some(run) = app.run_store.get(&click.target).await? else { return Ok(false) };
+    Ok(app.runs.open_decision(&Caller::System, &run).await?.is_some_and(|open| open.needs_login))
+}
+
 async fn refuse(chat: Option<&dyn Messaging>, click: &Click, error: &Error) {
     let Some(chat) = chat else { return };
     let text = json!({ "text": format!("<@{}> {error}", click.user_id) });
@@ -138,14 +147,17 @@ async fn tell(chat: &dyn Messaging, click: &Click) {
 }
 
 /// `step`: the only one of the run it may decide, if its rights were checked.
-async fn decide(app: &Services, click: Click, step: Option<String>) -> Result<()> {
-    let Click { action, target, user_name, user_id, .. } = click;
+async fn decide(app: &Services, click: Click, step: Option<String>, signed: bool) -> Result<()> {
+    let Click { action, target, request, user_name, user_id, .. } = click;
     let filled = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
     let decision = Decision {
         approved: action == ClickAction::Approve,
         approver_name: filled(&user_name),
         approver_id: filled(&user_id),
         approver_source: Some(SOURCE.into()),
+        // With a step their email was looked up.
+        verified: signed && step.is_some(),
+        request,
         ..Decision::default()
     };
     if let Some(step) = step {

@@ -106,9 +106,11 @@ impl Router {
             return Ok(false);
         }
         let note = note_key(&rule.workflow_id, &format!("{pull}{}", event.sha));
-        if self.runs.find_active_by_dedup_prefix(&rule.workflow_id, pull).await?.is_some()
-            || claims.noted(&note).await?.is_some_and(|last| last.as_str() >= at)
-        {
+        let busy = match self.runs.find_active_by_dedup_prefix(&rule.workflow_id, pull).await? {
+            Some(run) => !self.begins_again(&run.id).await?,
+            None => false,
+        };
+        if busy || claims.noted(&note).await?.is_some_and(|last| last.as_str() >= at) {
             claims.release(&lock).await?;
             return Ok(false);
         }

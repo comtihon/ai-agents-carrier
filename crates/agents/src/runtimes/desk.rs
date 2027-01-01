@@ -179,8 +179,11 @@ impl Desk {
     }
 
     /// The configuration for an agent that reaches carrier at `base_url`.
-    pub(crate) async fn issue(&self, job: &Assignment, binding: Binding, base_url: &str) -> Issued {
+    /// Refused when it would lack a server the agent cannot work without.
+    pub(crate) async fn issue(&self, job: &Assignment, binding: Binding, base_url: &str) -> Result<Issued> {
         let audience = Audience { scope: Self::scope(job, binding), base_url: base_url.to_owned() };
-        job.options.setup.issue(&*self.grants, &audience).await
+        let issued = job.options.setup.issue(&*self.grants, &audience).await;
+        job.options.setup.check_issued(&issued)?;
+        Ok(issued)
     }
 }

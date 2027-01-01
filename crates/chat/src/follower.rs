@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::{Error, Result, Value};
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use tokio::time::Instant;
 
 use crate::backend::{Admission, AgentBackend, AgentLink, End, Numbered, Opened, TurnSlot, Update};
@@ -30,6 +30,10 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const CANCEL_GRACE: Duration = Duration::from_secs(60);
 /// Updates kept in memory at most, however fast they come.
 const MAX_BATCH: usize = 500;
+
+/// How long a message waits for an agent that cannot be started right now,
+/// before the person is told.
+const START_WITHIN: TimeDelta = TimeDelta::minutes(10);
 
 const LOST: &str = "The connection to the agent was lost, and with it the rest of this turn. Write again to go on.";
 const UNSENT: &str = "Carrier was interrupted while it sent this message. Send it again.";
@@ -232,8 +236,11 @@ impl Follower {
         self.store().await?;
         if let Err(error) = self.prepare(stored).await? {
             self.hang_up().await;
-            self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
             self.free_slot().await;
+            if error.is_transient() && Utc::now() - next.at < START_WITHIN {
+                return Err(error);
+            }
+            self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
             return Ok(Next::Look);
         }
         let text = self.chat().whole_text(&next.entry).await?;

@@ -49,6 +49,9 @@ async fn a_session_of_10_000_entries_opens_with_two_pages() {
     assert_eq!(positions(&chat.entries_before(5_021, 1_000).await.unwrap()), (100, 4_921, 5_020));
     assert_eq!(positions(&chat.entries_after(5_020, 30).await.unwrap()), (30, 5_021, 5_050));
     assert_eq!(positions(&chat.entries_after(9_995, 30).await.unwrap()), (5, 9_996, 10_000));
+    for behind in [10_001, u64::MAX] {
+        assert_eq!(positions(&chat.entries_before(behind, 30).await.unwrap()), (30, 9_971, 10_000));
+    }
     assert!(chat.entries_before(1, 30).await.unwrap().is_empty());
     assert!(chat.entries_after(10_000, 30).await.unwrap().is_empty());
 }

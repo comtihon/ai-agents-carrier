@@ -128,6 +128,17 @@ impl Waiting {
         }
     }
 
+    /// Whether only somebody carrier knows may approve it.
+    pub fn needs_login(&self) -> bool {
+        matches!(self, Self::Approval { payload, .. } if payload.get(LOGIN_REQUIRED) == Some(&true.into()))
+    }
+
+    /// Whether `resume` approves what takes a person carrier knows, without one.
+    pub fn lacks_login(&self, resume: &Resume) -> bool {
+        let approves = matches!(resume, Resume::Decision(decision) if decision.approved && !decision.verified);
+        approves && self.needs_login()
+    }
+
     /// Whether `resume` answers what this step waits for.
     pub fn accepts(&self, resume: &Resume) -> bool {
         matches!(
@@ -139,6 +150,10 @@ impl Waiting {
         )
     }
 }
+
+/// Key of an approval's payload: `true` = only a [`Decision::verified`] one
+/// approves it. Anybody who may decide can still reject.
+pub const LOGIN_REQUIRED: &str = "login_required";
 
 /// State key with every decision of the run, in order. A step writes only the
 /// entries it adds; they are appended.
@@ -158,6 +173,20 @@ pub struct Decision {
     pub approver_source: Option<String>,
     /// RFC 3339.
     pub decided_at: Option<String>,
+    /// Carrier knows in whose name it was decided: the REST API got a login
+    /// token of theirs, or Slack signed the click of somebody with the email
+    /// of a user. Never true for a link that anybody may open, nor for a tool
+    /// call (management MCP, chat), which is how agents act on carrier.
+    ///
+    /// This is no proof that a person clicked. Carrier does not issue login
+    /// tokens and is not told which client of the identity provider is the
+    /// UI, so an agent that got hold of a person's token passes for them on
+    /// the REST API.
+    pub verified: bool,
+    /// The request they were shown. An answer to another one than the run
+    /// waits for now is refused; not stored.
+    #[serde(skip)]
+    pub request: Option<String>,
 }
 
 /// The value a suspended step is continued with.

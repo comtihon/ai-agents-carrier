@@ -178,6 +178,11 @@ impl Pass<'_, '_> {
         };
         // Read anew each time: other runs may work on the same pull request.
         let used = self.ledger.used(&scope.account.subject).await?;
+        if self.dag.record.open_decisions().any(|open| open.tokens_wanted().is_some()) {
+            // A person is asked already.
+            return Ok(true);
+        }
+        let budget = budget.saturating_add(used.granted);
         let total = used.tokens.total();
         let over = total > budget || (asking == Asking::MayStart && total == budget);
         if over {
@@ -389,6 +394,12 @@ impl Pass<'_, '_> {
             let open = open.clone();
             match open.kind {
                 DecisionKind::Question => self.answered(&open, &verdict),
+                DecisionKind::Stuck => {
+                    if let Some(tokens) = open.tokens_wanted().filter(|_| verdict.approved) {
+                        self.ledger.granted(&self.dag.scope.account, &open.id, tokens).await?;
+                    }
+                    self.dag.unstuck(&open, verdict.approved, verdict.reason.as_deref());
+                }
                 DecisionKind::Escalation if !verdict.approved => {
                     let reason = verdict.reason.as_ref().unwrap_or(&open.summary);
                     self.dag.fail(format!("escalation rejected: {reason}"));

@@ -57,7 +57,7 @@ pub enum Automation {
     Plan,
     Auto,
     /// Nobody is asked anything; what only a person can settle ends the step
-    /// as `needs_human`.
+    /// as `needs_human`, or waits for them with `ask_when_stuck`.
     Bypass,
 }
 
@@ -78,6 +78,8 @@ impl Automation {
             DecisionKind::Rearrange => self == Self::Ask,
             DecisionKind::Plan => matches!(self, Self::Ask | Self::Plan),
             DecisionKind::Question | DecisionKind::Escalation => self != Self::Bypass,
+            // Opened by rules, not by the meta-agent.
+            DecisionKind::Stuck => true,
             DecisionKind::Answer | DecisionKind::Handback | DecisionKind::Delegate => false,
         }
     }
@@ -218,6 +220,9 @@ pub struct Limits {
     /// (or by the run, when no pull request started it). `None` = no limit.
     #[serde(deserialize_with = "budget")]
     pub token_budget: Option<u64>,
+    /// A person may allow more when the budget is used up, with `ask_when_stuck`
+    /// or without. The step waits for their answer.
+    pub ask_for_tokens: bool,
 }
 
 impl Default for Limits {
@@ -230,6 +235,7 @@ impl Default for Limits {
             max_parallel: 4,
             max_review_rounds: 3,
             token_budget: None,
+            ask_for_tokens: false,
         }
     }
 }
@@ -322,6 +328,9 @@ pub struct DynamicConfig {
     pub plan: Option<Vec<JobSpec>>,
     pub datasources: Vec<StepDatasource>,
     pub automation: Automation,
+    /// What only a person can settle waits for them as an approval, instead of
+    /// ending the step as `needs_human`. A rejection ends it that way.
+    pub ask_when_stuck: bool,
     pub limits: Limits,
     /// The meta-agent's LLM; `None` = the deployment's meta-LLM.
     pub dispatcher_provider: Option<String>,
@@ -348,6 +357,7 @@ impl Default for DynamicConfig {
             plan: None,
             datasources: Vec::new(),
             automation: Automation::default(),
+            ask_when_stuck: false,
             limits: Limits::default(),
             dispatcher_provider: None,
             dispatcher_model: None,
@@ -623,6 +633,10 @@ impl DynamicConfig {
     pub fn grants(&self, sources: &[String]) -> BTreeMap<String, Vec<String>> {
         let enabled = sources.iter().filter_map(|id| self.datasource(id)).filter(|d| !d.operations.is_empty());
         enabled.map(|d| (d.source_id.clone(), d.operations.clone())).collect()
+    }
+
+    pub(crate) fn asks_for_tokens(&self) -> bool {
+        self.ask_when_stuck || self.limits.ask_for_tokens
     }
 
     pub fn bypass(&self) -> bool {

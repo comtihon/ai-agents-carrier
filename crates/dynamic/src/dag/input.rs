@@ -7,8 +7,15 @@ use crate::config::JobCategory;
 use crate::record::{AttemptReason, Job, JobAttempt, JobStatus};
 use crate::text::bounded;
 
+const STUCK: &str = "proposed_solution";
+
+const WHEN_STUCK: &str = "\n\nIf only a person can remove what stops you (`needs_human`), return `proposed_solution`, too, \
+    whenever you know how to go on: {\"do_first\": what they have to do themselves before, empty if nothing, \
+    \"solution\": what you would do then, exact enough to agree to, \"then\": how it is checked}. They answer with yes or \
+    no. Never propose to weaken a check, a permission or a rule without saying so.";
+
 /// Fields an agent is asked to return.
-pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
+pub(crate) fn output_fields(job: &Job, wants_solution: bool) -> impl Iterator<Item = &'static str> {
     let fields: &'static [&'static str] = match job.category {
         JobCategory::Planning => &["summary", "plan", "delegate"],
         JobCategory::Execution => {
@@ -19,7 +26,7 @@ pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
     };
     // A validator may only ask when somebody is there to answer it.
     let asks = (job.category == JobCategory::Validation && job.helper.is_some()).then_some("delegate");
-    fields.iter().copied().chain(asks)
+    fields.iter().copied().chain(wants_solution.then_some(STUCK)).chain(asks)
 }
 
 /// Fields it must return. The others stay optional: an agent must not make up
@@ -99,7 +106,8 @@ impl Dag<'_> {
             (_, true) => MAY_ASK,
             _ => "",
         };
-        add("instructions", (instructions(job.category).to_owned() + extra).into());
+        let when_stuck = if self.scope.wants_solution { WHEN_STUCK } else { "" };
+        add("instructions", (instructions(job.category).to_owned() + when_stuck + extra).into());
         let upstream: Object = job
             .depends_on
             .iter()

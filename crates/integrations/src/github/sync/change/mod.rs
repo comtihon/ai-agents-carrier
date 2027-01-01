@@ -77,6 +77,27 @@ pub(in crate::github) struct Task<'a> {
     pub number: u64,
     pub change: &'a Value,
     pub policy: &'a Policy,
+    /// Who approved this very change although the rules forbid it.
+    pub approval: Option<&'a Approval>,
+}
+
+/// A person's approval of a checked change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::github) struct Approval {
+    /// The digest of the check they saw.
+    pub digest: String,
+    pub by: String,
+}
+
+impl Approval {
+    /// The last word of the approval step `step` in the run's history, if it
+    /// is a yes of somebody carrier knows.
+    pub fn of(history: &Value, step: &str) -> Option<Self> {
+        let last = items(history).iter().rev().find(|entry| entry["step_id"] == step)?;
+        let digest = text(&last["about"]);
+        let counts = last["approved"] == json!(true) && last["verified"] == json!(true) && !digest.is_empty();
+        counts.then(|| Self { digest, by: text(&last["approver_name"]) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,22 +184,29 @@ impl Task<'_> {
                 }
                 return Ok(Answer::Done(json!({
                     "status": status, "reason": reason, "head_sha": head_sha, "base_sha": null, "digest": null,
-                    "files": [], "diff": "",
+                    "files": [], "diff": "", "approvable": false,
                 })));
             }
             Look::Ready(ready) => ready,
         };
         let diff = diff_of(&ready.files);
+        let mut approvable = false;
         let (status, reason) = match self.verdict(&ready, &diff).await? {
-            Err(reason) => (Status::Refused, Some(reason)),
+            Err(reason) => {
+                approvable = may_be_approved(&ready.files, &diff) && self.writer().await?.is_ok();
+                (Status::Refused, Some(reason))
+            }
             Ok(()) => match self.writer().await? {
                 Err(why) => (Status::Unavailable, Some(lacking(why)?)),
-                Ok(_) => (Status::Allowed, None),
+                Ok(_) => {
+                    approvable = true;
+                    (Status::Allowed, None)
+                }
             },
         };
         Ok(Answer::Done(json!({
             "status": status, "reason": reason, "head_sha": ready.branches.head_sha, "base_sha": ready.base_sha,
-            "digest": ready.digest(self), "files": ready.files.keys().collect::<Vec<_>>(),
+            "approvable": approvable, "digest": ready.digest(self), "files": ready.files.keys().collect::<Vec<_>>(),
             // Never a part of it, which would look like all of it.
             "diff": if diff.len() > MAX_DIFF { "" } else { &diff },
         })))
@@ -191,8 +219,11 @@ impl Task<'_> {
             Ok(Answer::Done(json!({"status": status, "reason": reason, "head_sha": head})))
         };
         let [head, digest] = ["head_sha", "digest"].map(|key| text(&checked[key]));
-        if checked["status"] != json!(Status::Allowed) || head.is_empty() || digest.is_empty() {
-            return answer(Status::Refused, Some("`checked` is not a check that allowed the change".into()), &head);
+        let approved = self.approval.is_some_and(|approval| approval.digest == digest);
+        let may = checked["status"] == json!(Status::Allowed) || (approved && checked["approvable"] == json!(true));
+        if !may || head.is_empty() || digest.is_empty() {
+            let reason = "`checked` is not a check that allowed the change, and nobody approved exactly this change";
+            return answer(Status::Refused, Some(reason.into()), &head);
         }
         // What no longer fits because of a newer base branch can fit it again.
         let refused = |status, reason, base: &str, head: &str| match text(&checked["base_sha"]) {
@@ -217,7 +248,12 @@ impl Task<'_> {
             }
             return answer(Status::Outdated, Some(format!("the branch is at {now} now")), now);
         }
-        if let Err(reason) = self.verdict(&ready, &diff_of(&ready.files)).await? {
+        let diff = diff_of(&ready.files);
+        if approved {
+            if !may_be_approved(&ready.files, &diff) {
+                return answer(Status::Refused, Some("nobody can have seen all of this change".into()), now);
+            }
+        } else if let Err(reason) = self.verdict(&ready, &diff).await? {
             return refused(Status::Refused, reason, &ready.base_sha, now);
         }
         if ready.digest(self) != digest {
@@ -284,7 +320,9 @@ impl Task<'_> {
         };
         let reason = Change::of(self.change).map(|change| plain(&change.reason, MAX_REASON)).unwrap_or_default();
         let reason = if reason.is_empty() { String::new() } else { format!("Proposed because: {reason}\n\n") };
-        format!("ci: update {what}\n\n{reason}{TRAILER}{digest}")
+        let by = self.approval.filter(|approval| approval.digest == digest).map(|approval| plain(&approval.by, 80));
+        let by = by.map(|by| format!("Approved in carrier by {by}\n\n")).unwrap_or_default();
+        format!("ci: update {what}\n\n{reason}{by}{TRAILER}{digest}")
     }
 
     /// Hold the new files against the rules.
@@ -326,6 +364,12 @@ fn rules_broken(path: &str, file: &File, allow: &BTreeSet<Kind>, known: &BTreeSe
         }
         Err(why) => vec![format!("{path}: {why}")],
     }
+}
+
+/// Whether a person can decide about it: they see all of it, and the files are
+/// workflows as GitHub reads them.
+fn may_be_approved(files: &Files, diff: &str) -> bool {
+    !diff.is_empty() && too_large(diff).is_none() && files.keys().all(|path| RuleSet::of(path).is_ok())
 }
 
 fn too_large(diff: &str) -> Option<String> {

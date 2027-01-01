@@ -45,6 +45,10 @@ pub struct NodeContext {
     /// committed: the process died, the run was stopped, or another branch
     /// failed it. Effects of that execution may exist.
     pub recovered: bool,
+    /// The claim on the run this execution works under, see
+    /// [`crate::Engine::with_lease`]. A run that has a newer one belongs to
+    /// somebody else.
+    pub lease: u64,
     /// Cancelled when the run stops, fails or is taken over by another process.
     /// The step's own future is dropped right after, so this only matters to
     /// work it handed to other tasks or threads.

@@ -230,6 +230,10 @@ impl Router {
             if policy.needs_pull_request() || may_be_base_fix(&event) || may_be_fork_update(&event) {
                 merge::enrich(&client, &repo, &mut event, &policy).await;
             }
+            // Reconciling makes up for it; the rules are not to wait for that.
+            if let Err(error) = self.drop_cards(&client, &repo, &policy, &mut event).await {
+                tracing::warn!(repo = event.repo, pr = event.pr_number, %error, "could not withdraw outdated requests");
+            }
             outcomes.push(self.apply(&client, &repo, &policy, &event).await?);
             outcomes.extend(self.resume(&client, &repo, &policy, &event).await?);
         }

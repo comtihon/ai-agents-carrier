@@ -1,6 +1,8 @@
 //! Pull requests that wait: for a repair, which may end in several ways, or for
 //! a person.
 
+use carrier_core::ports::RunStarter;
+
 use super::*;
 use crate::github::base::notes::{fix_key, wait_key, Fix, Wait};
 
@@ -185,6 +187,71 @@ async fn what_carrier_stops_to_continue_is_handed_to_a_person() {
     }
     assert_eq!(labels(&hub, 7).await, ["carrier-needs-human"]);
     assert!(!waits_still(&hub).await);
+}
+
+/// Run 7 asks a person, because no repair could be opened.
+async fn asking() -> Hub {
+    let hub = broken().await;
+    hub.api.on(OPEN, 422, json!({"message": "not today"}));
+    assert_eq!(fix(&hub, 7, "").await["status"], "person");
+    hub.pulls(&[blocked(7, "abc123", &["carrier-needs-human"])]);
+    for run in hub.starter.runs.0.lock().unwrap().iter_mut().filter(|run| run.id == "run-7") {
+        run.status = RunStatus::WaitingApproval;
+        run.pr_head_dedup_key = Some("acme/api:7:abc123".into());
+    }
+    let card = object(json!({"type": "stuck", "head_sha": "abc123"}));
+    hub.starter.cards.lock().unwrap().insert("run-7".into(), card);
+    hub.checks("tip", json!([job(6, "lint", "success", -1)]));
+    hub
+}
+
+#[tokio::test]
+async fn an_answer_that_arrives_while_the_request_is_withdrawn_counts() {
+    let hub = asking().await;
+    *hub.starter.answers.lock().unwrap() = true;
+    // More often than a head is started again: none of these counts.
+    for _ in 0..4 {
+        assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+    }
+    assert!(started(&hub).is_empty() && removed(&hub, 7).await.is_empty());
+    *hub.starter.answers.lock().unwrap() = false;
+    assert_eq!(reconcile(&hub).await["base_waits_released"], 1);
+    // The name a rule would give its run, so that only one of them starts.
+    assert_eq!(hub.starter.requests()[0].pr_head_dedup_key.as_deref(), Some("acme/api:7:abc123:retry1"));
+    assert_eq!(removed(&hub, 7).await, ["carrier-waiting", "carrier-needs-human"]);
+}
+
+/// A token request, a plan: that run has something else to do first.
+#[tokio::test]
+async fn a_run_that_waits_for_something_else_is_left_alone() {
+    let hub = asking().await;
+    hub.starter.cards.lock().unwrap().insert("run-7".into(), object(json!({"plan": "Deploy?"})));
+    assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+    assert!(started(&hub).is_empty() && waits_still(&hub).await);
+}
+
+#[tokio::test]
+async fn a_withdrawn_request_whose_run_did_not_start_is_made_up_for_once() {
+    use carrier_core::Error;
+    for is_started_by_a_rule in [false, true] {
+        let hub = asking().await;
+        *hub.starter.refuse.lock().unwrap() = Some(Error::Unavailable("shutting down".into()));
+        // Checked before anything is withdrawn.
+        assert_eq!(reconcile(&hub).await["base_waits_released"], 0);
+        assert!(removed(&hub, 7).await.is_empty());
+        *hub.starter.refuse.lock().unwrap() = None;
+        // As if carrier stopped right after it was.
+        assert!(hub.starter.withdraw("run-7", "").await.unwrap());
+        if is_started_by_a_rule {
+            let mut run = Run::new("by-rule", "fix", "GitHub");
+            run.status = RunStatus::Completed;
+            run.pr_head_dedup_key = Some("acme/api:7:abc123:retry1".into());
+            hub.starter.runs.0.lock().unwrap().push(run);
+        }
+        let released = reconcile(&hub).await["base_waits_released"].clone();
+        assert_eq!(released, i32::from(!is_started_by_a_rule));
+        assert!(!waits_still(&hub).await);
+    }
 }
 
 /// Removing the label started a run, so that one knows how things are.

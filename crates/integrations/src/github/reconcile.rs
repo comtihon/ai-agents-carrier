@@ -41,8 +41,12 @@ const RECENT_RUNS: u32 = 100;
 /// its own when that is over, and an approval that was held back for the checks
 /// is given when they are green.
 ///
+/// A run that waits for a person's answer about a pull request that is closed or
+/// has a new commit is cancelled.
+///
 /// A pull request that repairs a broken base branch gets its run, and those that
-/// waited for it another one when the branch works again.
+/// waited for it another one when the branch works again. If one of these asks a
+/// person because of the branch, that request is withdrawn first.
 pub struct ReconcileJob {
     router: Arc<Router>,
 }
@@ -200,12 +204,14 @@ impl MaintenanceJob for ReconcileJob {
                 }
             }
         }
+        let withdrawn = self.router.drop_old_cards(&policy).await?;
         let conflicts = conflict::restart(&self.router, &policy, &limits, self.name()).await?;
         let left = followups::run(&self.router, &policy).await?;
         let bases = base::run(&self.router, &policy).await?;
         Ok(json!({
             "started": started,
             "examined": examined,
+            "requests_withdrawn": withdrawn,
             "missed_started": left.started,
             "approved": left.approved,
             "conflicts_started": conflicts.started,

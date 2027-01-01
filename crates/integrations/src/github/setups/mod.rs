@@ -24,6 +24,7 @@ use super::settings::GitHub;
 use crate::mcp::McpServers;
 use crate::shared::settings::Source;
 use needs::places;
+pub(super) use needs::TOOL_SERVER;
 pub(super) use proposal::BRANCH as PROPOSAL_BRANCH;
 
 const WORKFLOWS: [&str; 4] = [
@@ -33,15 +34,21 @@ const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/check-fork-update.yaml"),
 ];
 /// What was shipped before under the same names.
-const EARLIER: [&str; 7] = [
+const EARLIER: [&str; 11] = [
     include_str!("../../../packs/github/earlier/fix-pull-requests-1.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-1b.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-2.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-3.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-4.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-5.yaml"),
+    include_str!("../../../packs/github/earlier/fix-pull-requests-6.yaml"),
+    include_str!("../../../packs/github/earlier/fix-pull-requests-7.yaml"),
     include_str!("../../../packs/github/earlier/review-pull-requests-1.yaml"),
+    include_str!("../../../packs/github/earlier/review-pull-requests-2.yaml"),
+    include_str!("../../../packs/github/earlier/check-fork-update-1.yaml"),
 ];
+/// Setups use the built-in agents instead; installed workflows may still name
+/// these.
 const AGENTS: [&str; 2] = [
     include_str!("../../../packs/github/agents/github-coder.yaml"),
     include_str!("../../../packs/github/agents/github-reviewer.yaml"),
@@ -124,6 +131,10 @@ impl IntegrationScopes for GitHubScopes {
 
     fn label(&self) -> &str {
         "GitHub"
+    }
+
+    fn is_git(&self) -> bool {
+        true
     }
 
     async fn active_scope(&self, _: Option<&str>) -> Result<Option<String>> {

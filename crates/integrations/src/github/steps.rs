@@ -154,6 +154,10 @@ struct GitHubConfig {
     change: Value,
     #[serde(default)]
     checked: Value,
+    /// Of `commit_change`: the `human_approval` step whose yes counts instead
+    /// of the rules, for the change it was about.
+    #[serde(default)]
+    approved_by: Option<String>,
     #[serde(default)]
     paths: Value,
     #[serde(default)]
@@ -305,7 +309,13 @@ impl GitHubNode {
                     return Err(Error::Invalid("comment needs a non-empty text".into()));
                 }
                 let client = self.writer(&client, &repo, number).await?;
-                let comment = async { Ok(client.comment(&repo, number, &body).await?) };
+                let comment = async {
+                    let mut posted = client.comment(&repo, number, &body).await?;
+                    if let Some(posted) = posted.as_object_mut() {
+                        posted.insert("text".into(), body.clone().into());
+                    }
+                    Ok(posted)
+                };
                 self.effects.once(&EffectKey::of(ctx, "comment"), comment).await?
             }
             Operation::AddLabels => {
@@ -359,7 +369,7 @@ impl GitHubNode {
                     PullState::Open(state) => {
                         let policy = self.github.policy().await?;
                         let research = readiness::research_repositories(&pr, &repo, &policy.research_repositories);
-                        json!({"state": state, "merged": false, "research_repositories": research})
+                        json!({"state": state, "merged": false, "head_sha": text(&pr["head"]["sha"]), "research_repositories": research})
                     }
                 },
                 Err(error) => {

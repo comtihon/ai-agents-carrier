@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use carrier_auth::access::ScopeRequest;
 use carrier_config::settings::{AgentToolEnv, McpTransport, DATASOURCES_MCP};
-use carrier_core::model::{AgentDefinition, Caller};
+use carrier_core::model::{AgentDefinition, Caller, Owned};
 use carrier_core::{json, Error, Value};
 use serde::Deserialize;
 
@@ -24,6 +24,7 @@ pub fn routes() -> Routes {
         .get("/agents/tools", tools)
         .get("/agents/roles", roles)
         .get("/agents/mcp-integrations", mcp_integrations)
+        .post("/agents/builtin/open", open_builtin)
         .get("/agents/{id}", get)
         .put("/agents/{id}", update)
         .delete("/agents/{id}", delete)
@@ -198,10 +199,15 @@ async fn get(State(app): App, User(caller): User, Param(id): Param<String>, para
     answer(present(&Presenter::new(&app, &caller).await?, &agent, workflow_id)?)
 }
 
+/// Make the built-in agents available without an integration.
+async fn open_builtin(State(app): App, User(caller): User) -> ApiResult {
+    answer(json!({ "agents": app.integrations.open_builtin_agents(&caller).await? }))
+}
+
 /// Before anything of the request is looked at, so that the reason is the
-/// same whatever was sent.
+/// same whatever was sent. Of some built-in agents the settings can be changed.
 fn refuse_builtin(agent: &AgentDefinition) -> Result<(), Error> {
-    if !agent.builtin {
+    if !agent.builtin() {
         return Ok(());
     }
     Err(Error::Forbidden(format!(
@@ -223,7 +229,7 @@ async fn update(
         async move {
             check_helm(caller, &body, Some(&stored))?;
             let place = place_again(app, caller, &stored, &body).await?;
-            body.apply(app, stored, place).await
+            stored.edited(body.apply(app, stored.clone(), place).await?)
         }
     };
     let saved = managed::edit(&app.managed, &app.agents, &caller, &id, &scope, changed).await?;
@@ -233,6 +239,10 @@ async fn update(
 async fn delete(State(app): App, User(caller): User, Param(id): Param<String>) -> ApiResult<StatusCode> {
     let stored = app.agents.get(&caller, &id).await?;
     refuse_builtin(&stored)?;
+    if stored.builtin {
+        let why = format!("Agent '{id}' is built into carrier and cannot be deleted; no workflow has to use it");
+        return Err(Error::Forbidden(why).into());
+    }
     managed::delete(&app.managed, &app.agents, &caller, &id).await?;
     app.targets.agent_deleted(&id).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -37,8 +37,16 @@ pub struct TokenEntry {
     /// what it used: `tokens` is then the least it used.
     #[serde(default)]
     pub reported: bool,
+    /// Not used, but allowed by a person on top of the budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub granted: u64,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for a reference
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 impl Document for TokenEntry {
@@ -74,6 +82,7 @@ impl Account {
             job_id: job_id.map(str::to_owned),
             tokens,
             reported,
+            granted: 0,
             updated_at: Utc::now(),
         }
     }
@@ -92,6 +101,8 @@ fn pull_request(trigger: &Value) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Used {
     pub tokens: Tokens,
+    /// What people allowed on top of the budget.
+    pub granted: u64,
     /// Jobs whose agents did not say what they used, or not all of it.
     pub unknown_jobs: BTreeSet<String>,
 }
@@ -99,6 +110,7 @@ pub(crate) struct Used {
 impl Used {
     /// The fields of the step's result.
     pub fn fields(&self, budget: Option<u64>) -> Object {
+        let budget = budget.map(|budget| budget.saturating_add(self.granted));
         let Tokens { input, cached_input, output } = self.tokens;
         let tokens =
             json!({ "input": input, "cached_input": cached_input, "output": output, "total": self.tokens.total() });
@@ -125,6 +137,7 @@ impl Ledger {
         let mut used = Used::default();
         for entry in self.entries.find(filter).await? {
             used.tokens = used.tokens.plus(entry.tokens);
+            used.granted = used.granted.saturating_add(entry.granted);
             used.unknown_jobs.extend(entry.job_id.filter(|_| !entry.reported));
         }
         Ok(used)
@@ -155,6 +168,13 @@ impl Ledger {
     ) -> Result<()> {
         let (tokens, reported) = of_attempt(job_id, outcome, state);
         self.entries.put(&account.entry(attempt, Some(job_id), tokens, reported)).await
+    }
+
+    /// A person allowed `tokens` more. Counted once for each `decision`.
+    pub async fn granted(&self, account: &Account, decision: &str, tokens: u64) -> Result<()> {
+        let mut entry = account.entry(&format!("granted-{}-{decision}", account.run_id), None, Tokens::default(), true);
+        entry.granted = tokens;
+        self.entries.put(&entry).await
     }
 
     pub async fn decided(&self, account: &Account, tokens: Tokens) -> Result<()> {

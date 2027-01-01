@@ -32,7 +32,7 @@ pub use llm::{
     Usage,
 };
 pub use metering::{team_of_run, NoUsageLog, UsageCount, UsageKey, UsageKind, UsageLog, UsageRecord};
-pub use notify::{ChatAddon, Notifier, Suspension};
+pub use notify::{ChatAddon, Notifier, Suspension, NOT_SENT};
 pub use publish::{full_topic, glob_match, PublishRequest, PublishSpec, Publisher, TopicPolicy};
 pub use scripts::{InlineScript, ScriptCapture};
 pub use store::{

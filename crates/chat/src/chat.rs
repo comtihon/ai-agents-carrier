@@ -200,9 +200,11 @@ impl Chat {
         Ok(Snapshot { session: SessionView::new(stored.session, &plan), plan, entries, cursor })
     }
 
-    /// Up to `limit` entries (at most 100) before position `pos`, oldest first.
+    /// Up to `limit` entries (at most 100) before position `pos`, oldest first:
+    /// the newest ones when it is behind the end.
     pub async fn entries_before(&self, pos: u64, limit: usize) -> Result<Vec<Entry>> {
-        self.transcript.before(pos, limit).await
+        let last = self.transcript.last_pos(self.stored().await?.last_page).await?;
+        self.transcript.before(pos.min(last + 1), limit).await
     }
 
     /// Up to `limit` entries (at most 100) after position `pos`, oldest first.

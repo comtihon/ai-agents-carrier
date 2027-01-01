@@ -69,6 +69,7 @@ impl Kind {
             addons: Vec::new(),
             brain_access: BrainAccess::None,
             builtin: false,
+            capabilities: Default::default(),
             source: None,
             ownership: Default::default(),
             created_at: None,

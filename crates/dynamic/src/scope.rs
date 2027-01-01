@@ -89,6 +89,7 @@ impl DynamicNode {
             account: Account::of(run, &self.step_id),
             roster: roster(&config, &agents),
             config,
+            wants_solution: self.wants_solution,
             request,
             keys,
             fail_on_quota: self.workflow.fail_on_quota,

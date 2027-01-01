@@ -42,7 +42,7 @@ async fn an_approval_pauses_and_the_decision_routes() {
     let run = world.run(gated()).await;
     assert_eq!((run.status, run.current_step.as_deref()), (RunStatus::WaitingApproval, Some("approve")));
     assert_eq!(run.step_statuses["approve"], StepStatus::WaitingApproval);
-    assert_eq!(run.step_outputs["__interrupt__"], json!([{"value": {"plan": "the plan"}}]));
+    assert_eq!(run.step_outputs["__interrupt__"][0]["value"], json!({"plan": "the plan"}));
     assert_eq!(run.owner_id, None);
 
     let corrected = Decision { corrections: object(json!({"plan": "better"})), ..decision() };
@@ -411,4 +411,26 @@ async fn live_keys_of_one_step_survive_the_commits_of_another() {
     }
     world.script.gate.add_permits(1);
     world.settled(&id).await;
+}
+
+/// A button of an earlier request is still there when the run asks the next.
+#[tokio::test]
+async fn an_answer_counts_only_for_the_request_it_was_given_on() {
+    let world = World::new();
+    let ask = |id: &str| json!({"id": id, "type": "human_approval"});
+    let run = world.run(json!([ask("one"), ask("two")])).await;
+    let shown = |run: &Run| run.step_outputs["__interrupt__"][0]["request"].as_str().map(str::to_owned);
+    let on = |request: Option<String>| Decision { request, ..decision() };
+    let first = shown(&run);
+    assert!(first.is_some());
+    world.runs.approve(&SYSTEM, &run.id, on(first.clone())).await.unwrap();
+    let run = world.settled(&run.id).await;
+    assert_eq!((run.status, run.current_step.as_deref()), (RunStatus::WaitingApproval, Some("two")));
+
+    let refused = world.runs.approve(&SYSTEM, &run.id, on(first.clone())).await.unwrap_err();
+    assert!(matches!(&refused, Error::Conflict(why) if why.contains("not what the run asks now")), "{refused}");
+    assert!(world.runs.reject(&SYSTEM, &run.id, on(first)).await.is_err());
+    assert_eq!(world.get(&run.id).await.status, RunStatus::WaitingApproval);
+    world.runs.approve(&SYSTEM, &run.id, on(shown(&run))).await.unwrap();
+    assert_eq!(world.settled(&run.id).await.status, RunStatus::Completed);
 }

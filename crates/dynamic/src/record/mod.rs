@@ -118,6 +118,9 @@ pub struct DynamicRecord {
     pub review_rounds: BTreeMap<String, u32>,
     pub needs_human: bool,
     pub needs_human_question: Option<String>,
+    /// `{do_first, solution, then}`, as an agent proposed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_human_solution: Option<Value>,
     /// Execution job → the commit it last pushed.
     pub job_head_sha: BTreeMap<String, String>,
     /// Validators that turned the work down while others still look at it.

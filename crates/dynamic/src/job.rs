@@ -79,7 +79,7 @@ impl JobTask {
             "type": "langgraph-agent",
             "agent_id": job.agent_id,
             "input_mapping": same(&mut payload.keys().map(String::as_str).filter(|key| *key != ANSWERS)),
-            "output_mapping": same(&mut output_fields(job)),
+            "output_mapping": same(&mut output_fields(job, scope.wants_solution)),
             "success_criteria": { "required": required_fields(job.category) },
         });
         let own = config.agent(&job.agent_id).and_then(|agent| agent.github_repositories.as_ref());

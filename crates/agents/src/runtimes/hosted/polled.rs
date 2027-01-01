@@ -132,7 +132,7 @@ impl HostedRuntime {
     async fn hand_over(&self, job: &Assignment, place: Place<'_>, agent_url: &str) -> Result<bool> {
         let callback = self.host.callback_url();
         let binding = self.host.binding(place);
-        let mut config = self.desk.issue(job, binding.clone(), &callback).await.config;
+        let mut config = self.desk.issue(job, binding.clone(), &callback).await?.config;
         // Its `/runs/{id}/agent/*` calls carry this.
         match self.desk.grants.callback(&Desk::scope(job, binding)).await {
             Ok(Some(token)) => drop(config.insert("callback_grant".into(), token.into())),
