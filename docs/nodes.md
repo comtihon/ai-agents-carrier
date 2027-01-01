@@ -855,7 +855,7 @@ GitHub is the only one so far; what is special about it is in
 | `edited` | Somebody else edited the review. |
 | `same_commit` | The review is about this very commit. |
 | `rebased` | The reviewed commit is not in the branch any more. |
-| `base_changed` | The change got another base branch, even if it has the old one again. |
+| `base_changed` | The change got another base branch, even if it has the old one again, or its base branch was rewritten by a force push. |
 | `base_merged` | There is a merge commit since, of the base branch or another one. |
 | `too_large` | More than the host shows, or a diff that does not fit. |
 | `unknown` | The host did not say what it takes to know. |

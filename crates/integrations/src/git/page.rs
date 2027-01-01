@@ -38,6 +38,8 @@ pub(super) struct Page<'a> {
     pub files: &'a [ChangedFile],
     /// How many files the host says there are.
     pub total: usize,
+    /// The host said so, and it is not less than it lists.
+    pub is_counted: bool,
     pub limit: usize,
 }
 
@@ -201,7 +203,9 @@ impl Page<'_> {
         Written {
             text,
             files: self.files.iter().zip(&states).map(|(file, (shown, why))| file.report(*shown, *why)).collect(),
-            complete: unlisted == 0 && !states.iter().any(|(_, reason)| reason.is_some_and(Reason::is_size)),
+            complete: self.is_counted
+                && unlisted == 0
+                && !states.iter().any(|(_, reason)| reason.is_some_and(Reason::is_size)),
         }
     }
 
@@ -228,8 +232,13 @@ impl Page<'_> {
                  says which and why. Nobody has checked those: read them yourself where they matter, and do not call \
                  them reviewed otherwise.\n"
             );
-        } else {
+        } else if self.is_counted {
             text += "The diff is complete.\n";
+        }
+        if !self.is_counted {
+            text +=
+                "The host did not say for certain how many files the change has. There may be more than are listed \
+                     here: find out yourself.\n";
         }
         text
     }

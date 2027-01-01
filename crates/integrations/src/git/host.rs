@@ -93,7 +93,7 @@ pub struct Review {
     /// It was taken back.
     pub dismissed: bool,
     pub text: String,
-    /// The change got another base branch since.
+    /// The change got another base branch since, or that was rewritten.
     #[serde(skip)]
     pub is_retargeted: bool,
 }

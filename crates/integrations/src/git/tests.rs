@@ -276,8 +276,13 @@ async fn only_certain_lock_files_are_nothing_to_review() {
     ] {
         let mut fake = fake(&files);
         assert_eq!(read(&fake, json!({})).await["only_locks_or_versions"], expected, "{files:?}");
-        fake.state.count = Some(files.len() as u64 + 1);
-        assert_eq!(read(&fake, json!({})).await["only_locks_or_versions"], false, "{files:?}");
+        for count in [None, (files.len() as u64).checked_sub(1), Some(files.len() as u64 + 1)] {
+            fake.state.count = count;
+            let result = read(&fake, json!({})).await;
+            let is_told = result["text"].as_str().unwrap().contains("The diff is complete.");
+            let found = (&result["only_locks_or_versions"], &result["complete"], is_told);
+            assert_eq!(found, (&json!(false), &json!(false), false), "{count:?} {files:?}");
+        }
     }
 }
 

@@ -28,7 +28,8 @@ const QUERY: &str = "query($review: ID!, $owner: String!, $name: String!, $numbe
   node(id: $review) { ... on PullRequestReview { lastEditedAt editor { login } } }
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     timelineItems(first: 100, since: $since, itemTypes: [
-      BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, REVIEW_DISMISSED_EVENT
+      BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT,
+      REVIEW_DISMISSED_EVENT
     ]) {
       pageInfo { hasNextPage }
       nodes { __typename ... on ReviewDismissedEvent { previousReviewState review { id } } }
@@ -39,6 +40,7 @@ const QUERY: &str = "query($review: ID!, $owner: String!, $name: String!, $numbe
 /// What happened to the review and the pull request afterwards.
 struct History {
     is_edited: bool,
+    /// Or its base branch was rewritten: commits it lost are new in the change.
     is_retargeted: bool,
     /// The state of the review before it was dismissed.
     was: Option<String>,

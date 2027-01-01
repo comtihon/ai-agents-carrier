@@ -125,6 +125,7 @@ fn answer(question: &Question<'_>, now: &State, files: &[FileDiff], earlier: Ear
         previous: earlier.review.as_ref(),
         only_new: false,
         total: counted.unwrap_or_default().max(files.len()),
+        is_counted: counted.is_some_and(|count| count >= files.len()),
         files: &files,
         limit: question.limit,
     };
@@ -133,7 +134,7 @@ fn answer(question: &Question<'_>, now: &State, files: &[FileDiff], earlier: Ear
     let only_locks = is_listed && !files.is_empty() && files.iter().all(|file| file.only_lock);
     let since = earlier.since.and_then(|new| {
         let new: Vec<ChangedFile> = new.iter().map(|file| ChangedFile::of(file, question.skip)).collect();
-        let written = Page { only_new: true, total: new.len(), files: &new, ..page }.write();
+        let written = Page { only_new: true, total: new.len(), is_counted: true, files: &new, ..page }.write();
         // A part that is missing here nobody would look at.
         if written.complete {
             Ok(written)

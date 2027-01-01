@@ -125,7 +125,12 @@ async fn a_second_review_gets_only_what_is_new() {
     assert!(whole.contains("\n-1\n+2\n") && !whole.contains("only what changed since"));
     assert!(!new.contains("\n-1\n+2\n") && new.contains("+new\n"), "{new}");
     assert!(new.contains("are only what changed since commit 0ld, which carrier reviewed."), "{new}");
-    let asked = &hub.api.bodies("POST /graphql").await[0]["variables"];
+    let asked = &hub.api.bodies("POST /graphql").await[0];
+    // GitHub tells only of what it is asked for.
+    for event in ["BASE_REF_CHANGED", "AUTOMATIC_BASE_CHANGE_SUCCEEDED", "BASE_REF_FORCE_PUSHED", "REVIEW_DISMISSED"] {
+        assert!(asked["query"].as_str().unwrap().contains(&format!("{event}_EVENT")), "{event}");
+    }
+    let asked = &asked["variables"];
     let expected = json!({"review": "PRR_5", "owner": "acme", "name": "api", "number": 7});
     assert_eq!(*asked, with(expected, json!({"since": "2026-12-30T09:59:00Z"})));
 
@@ -144,6 +149,7 @@ async fn a_second_review_gets_only_what_is_new() {
 async fn in_doubt_everything_is_reviewed_again() {
     let commit = |parents: usize| json!({"sha": "c", "parents": vec![json!({"sha": "p"}); parents]});
     let retargeted = json!([{"__typename": "BaseRefChangedEvent"}]);
+    let rewritten = json!([{"__typename": "BaseRefForcePushedEvent"}]);
     let many: Vec<Value> = (0..300).map(|n| file(&format!("{n}"), &["+1"])).collect();
     let with_compare = |more: Value| (COMPARE, 200, with(compared(&[file("b.rs", &["+new"])]), more));
     for ((call, status, body), reason) in [
@@ -157,6 +163,7 @@ async fn in_doubt_everything_is_reviewed_again() {
         (with_compare(json!({"total_commits": null})), "unknown"),
         ((COMPARE, 500, json!({})), "unknown"),
         (("POST /graphql", 200, history(unedited(), retargeted)), "base_changed"),
+        (("POST /graphql", 200, history(unedited(), rewritten)), "base_changed"),
     ] {
         let hub = reviewed().await;
         hub.api.on(call, status, body);
@@ -332,4 +339,20 @@ async fn it_needs_github_and_the_installation_of_the_repository() {
     let requests = hub.api.requests().await;
     let mut read = requests.iter().filter(|request| request.url.path().starts_with(REPO));
     assert!(read.all(|request| request.headers["authorization"] == "Bearer ghs_inst42"));
+}
+
+#[tokio::test]
+async fn the_last_of_very_many_reviews_counts() {
+    let hub = reviewed().await;
+    let theirs = vec![review("someone", "COMMENTED", "Hm."); 99];
+    for page in 1..=12 {
+        let mut listed = theirs.clone();
+        if page < 12 {
+            listed.push(review("carrier-test[bot]", "APPROVED", "An old one."));
+        } else {
+            listed = vec![review("carrier-test[bot]", "CHANGES_REQUESTED", "The last one.")];
+        }
+        hub.api.on(&format!("GET {REPO}/pulls/7/reviews?per_page=100&page={page}"), 200, json!(listed));
+    }
+    assert_eq!(read(&hub, json!({})).await["previous"]["text"], "The last one.");
 }

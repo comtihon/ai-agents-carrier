@@ -18,7 +18,6 @@ use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
 
 const PAGE: usize = 100;
-const MAX_PAGES: usize = 10;
 
 /// What a review says. Fixed when the workflow is stored: which step runs is
 /// for routes to decide, not for a text an agent wrote.
@@ -219,7 +218,8 @@ async fn own_reviews(pull: &Pull<'_>, slugs: &[String], state: &str) -> Result<V
 pub(super) async fn all_own(pull: &Pull<'_>, slugs: &[String]) -> ApiResult<Vec<Value>> {
     let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut found = Vec::new();
-    for page in 1..=MAX_PAGES {
+    // All of them: the last ones count most, and GitHub lists them last.
+    for page in 1.. {
         let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
         let listed = pull.client.get(&path, "listing the reviews").await?;
         let is_ours = |review: &&Value| {
