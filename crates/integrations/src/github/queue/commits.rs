@@ -16,7 +16,7 @@ const MAX_FILES: usize = 300;
 
 /// Whether GitHub made the commit for `login`. Anybody can write another author
 /// into a commit of their own, and sign it, but only GitHub signs as [`GITHUB`].
-pub(super) fn made_by(commit: &Value, login: &str) -> bool {
+pub(in crate::github) fn made_by(commit: &Value, login: &str) -> bool {
     commit["author"]["login"] == login
         && commit["committer"]["login"] == GITHUB
         && commit["commit"]["verification"]["verified"] == true

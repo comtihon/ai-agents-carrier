@@ -128,6 +128,12 @@ fn recipe_4() -> (Vec<Value>, Value) {
     (steps.as_array().unwrap().clone(), routes)
 }
 
+/// The same about what version 6 adds, and the new `max_loops`.
+fn recipe_6() -> (Vec<Value>, Value, Value) {
+    let [steps, routes, limits] = documented("{#own-workflow-6}");
+    (steps.as_array().unwrap().clone(), routes, limits)
+}
+
 /// The steps that take the place of `approve`.
 fn approval() -> Vec<Value> {
     let [steps] = documented("{#approval-own-workflow}");
@@ -206,10 +212,33 @@ fn own(earlier: &str) -> &'static str {
     }
     let triage = steps.iter().position(|step| step["id"] == "triage").unwrap();
     steps.splice(triage + 1..triage + 1, more.into_iter().chain(added));
+    let (moved, routes, limits) = recipe_6();
+    for id in ["validate", "unsolved"] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let last = step["routes"].as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(*last, json!({"next": "ask"}), "{id}");
+        *last = routes[id][0].clone();
+    }
+    for id in ["checked", "workflow_guard"] {
+        let step = steps.iter_mut().find(|step| step["id"] == id).unwrap();
+        let old = step["routes"].as_array_mut().unwrap();
+        let about = |route: &&mut Value| route["when"].as_str().unwrap_or_default().contains("rounds_left");
+        *old.iter_mut().find(about).unwrap() = routes[id][0].clone();
+    }
+    let ask = steps.iter_mut().find(|step| step["id"] == "ask").unwrap();
+    let text = ask["text"].as_str().unwrap().replace("{needs_human_question}", "{work.explanation}");
+    ask["text"] = json!(text + "\n\n{moved.result.reason}");
+    steps.extend(moved);
     let approve = steps.iter().position(|step| step["id"] == "approve").unwrap();
     steps.splice(approve..=approve, approval());
     steps.extend(red[1..].iter().cloned());
     steps.insert(1, red[0].clone());
+    for (id, limit) in limits.as_object().unwrap() {
+        // This one has no steps about forks.
+        if let Some(step) = steps.iter_mut().find(|step| step["id"] == *id) {
+            step["max_loops"] = limit.clone();
+        }
+    }
     for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
         step["limits"] = json!({"max_review_rounds": 2, "token_budget": 45_000_000, "ask_for_tokens": true});
         if step["id"] == "repair" {
@@ -248,20 +277,41 @@ fn the_recipes_give_the_shipped_workflow() {
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
     let shipped = without_asking(steps(EXAMPLE));
-    for step in recipe().0.into_iter().chain(recipe_4().0).chain(approval()).chain(red_branch().0) {
-        assert_eq!(
-            with(step.clone(), json!({"text": null})),
-            with(shipped[step["id"].as_str().unwrap()].clone(), json!({"text": null}))
-        );
+    // Version 6 changed a route of it, and the limits, which are compared below.
+    let unsolved = |step: &Value| step["id"] == "unsolved";
+    let plain = |step: &Value| with(step.clone(), json!({"text": null, "max_loops": null}));
+    let recipe_4 = || recipe_4().0.into_iter().filter(|step| !unsolved(step));
+    for step in recipe().0.into_iter().chain(recipe_4()).chain(recipe_6().0).chain(approval()).chain(red_branch().0) {
+        assert_eq!(plain(&step), plain(&shipped[step["id"].as_str().unwrap()]));
     }
+    // What docs/github.md says about an edit that a person approves.
+    let [asks] = documented("**What the rules refuse** can still");
+    let all = steps(EXAMPLE);
+    let asked = &all["ask_workflow"];
+    for field in ["type", "login_required", "about", "output_key"] {
+        assert_eq!(asks[0][field], asked[field], "{field}");
+    }
+    for field in ["type", "repository", "head_sha", "diff"] {
+        assert_eq!(asks[0]["interrupt_payload"][field], asked["interrupt_payload"][field], "{field}");
+    }
+    assert_eq!(all["commit_workflow"]["approved_by"], asks[0]["id"]);
     let made = steps(own(EARLIER[1]));
     let mut lacks: Vec<&str> = shipped.keys().filter(|id| !made.contains_key(*id)).map(String::as_str).collect();
     lacks.sort_unstable();
     assert_eq!(lacks, ["forward", "forwarded", "tell_forward"]);
     for (id, made) in &made {
         let shipped = &shipped[id];
-        for field in ["operation", "github_fallback_app", "expected_head_sha", "output_key", "next", "labels", "limits"]
-        {
+        for field in [
+            "operation",
+            "github_fallback_app",
+            "expected_head_sha",
+            "output_key",
+            "next",
+            "labels",
+            "limits",
+            "since",
+            "max_loops",
+        ] {
             assert_eq!(made[field], shipped[field], "{id}: {field}");
         }
         let routes = |step: &Value| -> Vec<Value> {

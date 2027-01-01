@@ -185,7 +185,7 @@ impl World {
         let mut workflow: WorkflowDefinition = serde_norway::from_str(&example).unwrap();
         let waits = |step: &&mut Step| {
             step.config.get("wait_for_checks") == Some(&json!(true))
-                || step.config.get("operation") == Some(&json!("retry_checks"))
+                || ["retry_checks", "sync_branch"].iter().any(|name| step.config.get("operation") == Some(&json!(name)))
         };
         for step in workflow.steps.iter_mut().filter(waits) {
             step.config.insert("poll_seconds".into(), json!(1));
@@ -251,6 +251,16 @@ impl World {
         comments.iter().map(|body| body["body"].as_str().unwrap().to_owned()).collect()
     }
 
+    /// How a run stands that needs a person and did not fail: the shipped
+    /// workflow waits for the answer, those of people end with the comment.
+    fn left_to_a_person(&self) -> RunStatus {
+        if self.workflow == EXAMPLE {
+            RunStatus::WaitingApproval
+        } else {
+            RunStatus::Completed
+        }
+    }
+
     /// It was handed to a person with this one comment.
     async fn asked(&self, why: &str) {
         assert_eq!(self.labels().await, ["carrier-needs-human"]);
@@ -261,7 +271,8 @@ impl World {
 
 fn answer(approved: bool, jobs: Value) -> Result<Object, NodeError> {
     let question = (!approved).then_some("Which version do you want?");
-    let work = json!({"status": "completed", "summary": "QA: PASS", "error": null, "jobs": jobs});
+    let work =
+        json!({"status": "completed", "summary": "QA: PASS", "error": null, "jobs": jobs, "explanation": question});
     Ok(object(json!({"work": work, "approved": approved, "needs_human_question": question})))
 }
 
@@ -509,7 +520,8 @@ async fn a_push_right_before_the_approval_counts_too() {
 #[tokio::test]
 async fn an_endless_race_ends() {
     let world = World::new(green()).await;
-    for round in 1..=4 {
+    // As often as `sync_first` may run.
+    for round in 1..=6 {
         world.visit("validate", move |hub| {
             pushed(hub, &format!("push{round}"));
             answer(true, json!({"qa": qa("pass")}))
@@ -548,6 +560,9 @@ mod forks;
 
 #[path = "example_conflict_tests.rs"]
 mod conflicts;
+
+#[path = "example_moved_tests.rs"]
+mod moved_base;
 
 #[path = "example_workflow_tests.rs"]
 mod workflow_files;

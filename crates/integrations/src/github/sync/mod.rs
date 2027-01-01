@@ -80,6 +80,8 @@ pub(super) enum Status {
 pub(super) struct Report {
     pub status: Status,
     pub head_sha: String,
+    /// The commit of the base branch it was compared or merged with.
+    pub base_sha: String,
     /// The files somebody must decide about.
     pub conflicts: Vec<String>,
     pub reason: Option<String>,
@@ -141,8 +143,10 @@ impl Branches {
     }
 }
 
-fn conflict(head_sha: String, conflicts: Vec<String>, reason: String) -> Look {
-    Look::Done(Report { status: Status::Conflict, head_sha, conflicts, reason: Some(reason) })
+/// `sides`: the head and the commit of the base branch.
+fn conflict(sides: (String, String), conflicts: Vec<String>, reason: String) -> Look {
+    let (head_sha, base_sha) = sides;
+    Look::Done(Report { status: Status::Conflict, head_sha, base_sha, conflicts, reason: Some(reason) })
 }
 
 /// Whether GitHub refused for good, not because something moved.
@@ -369,7 +373,8 @@ pub(super) async fn look(
             return Ok(Look::Again(progress));
         }
         if client.compare(repo, &awaited.base, &head_sha).await?.behind == 0 {
-            return Ok(Look::Done(Report { status: awaited.status, head_sha, conflicts: Vec::new(), reason: None }));
+            let (status, base_sha) = (awaited.status, awaited.base.clone());
+            return Ok(Look::Done(Report { status, head_sha, base_sha, conflicts: Vec::new(), reason: None }));
         }
         // Somebody else moved it.
     }
@@ -377,11 +382,11 @@ pub(super) async fn look(
     let compared = client.compare(repo, &base_sha, &head_sha).await?;
     if compared.behind == 0 {
         let status = Status::UpToDate;
-        return Ok(Look::Done(Report { status, head_sha, conflicts: Vec::new(), reason: None }));
+        return Ok(Look::Done(Report { status, head_sha, base_sha, conflicts: Vec::new(), reason: None }));
     }
     let branches = match Branches::of(client, repo, &pr).await? {
         Ok(branches) => branches,
-        Err(reason) => return Ok(conflict(head_sha, Vec::new(), reason)),
+        Err(reason) => return Ok(conflict((head_sha, base_sha), Vec::new(), reason)),
     };
     let commits = Commits { base: compared.merge_base, ours: head_sha.clone(), theirs: base_sha };
     // GitHub is still looking.
@@ -392,7 +397,7 @@ pub(super) async fn look(
         Ok(update) => update,
         Err(found) => {
             let reason = explain(&found);
-            return Ok(conflict(head_sha, paths(found), reason));
+            return Ok(conflict((head_sha, commits.theirs), paths(found), reason));
         }
     };
     let tried = match (writers.app, &update) {
@@ -400,7 +405,7 @@ pub(super) async fn look(
         (None, _) => update.write((client, client), repo, &branches, &commits).await,
         (app, _) => match writers.github.writer(writers.wanted(app), client, repo, &Needs::COMMIT).await? {
             Ok(writer) => update.write((client, &writer), repo, &branches, &commits).await,
-            Err(Unusable::Lacking(reason)) => return Ok(conflict(head_sha, Vec::new(), reason)),
+            Err(Unusable::Lacking(reason)) => return Ok(conflict((head_sha, commits.theirs), Vec::new(), reason)),
             Err(limited) => return Err(Error::from(limited).into()),
         },
     };
@@ -420,13 +425,15 @@ pub(super) async fn look(
             let awaited = Awaited { from: head_sha, base: commits.theirs, status };
             Ok(Look::Again(Progress { starts, awaited: Some(awaited) }))
         }
-        Err(error) if is_forbidden(&error) => Ok(conflict(head_sha, Vec::new(), no_permission(&error))),
+        Err(error) if is_forbidden(&error) => {
+            Ok(conflict((head_sha, commits.theirs), Vec::new(), no_permission(&error)))
+        }
         // The head moved, or GitHub found a conflict it did not know of: start
         // over, unless that does not help.
         Err(error) if error.status.is_some_and(|s| (400..500).contains(&s) && s != 429) => Ok(if starts < MAX_STARTS {
             Look::Again(Progress { starts, awaited: None })
         } else {
-            conflict(head_sha, Vec::new(), error.to_string())
+            conflict((head_sha, commits.theirs), Vec::new(), error.to_string())
         }),
         Err(error) => Err(error),
     }

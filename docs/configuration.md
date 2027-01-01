@@ -78,6 +78,7 @@
 | `DEFINITION_REPO_GIT_TIMEOUT_S` | `120` | Timeout of one git fetch or push (10–900) |
 | `DEFINITION_REPO_SECRET_KMS_KEY` | `INTEGRATION_SECRET_KMS_KEY` | KMS key for repository credentials typed into the UI |
 | `DEFINITION_REPO_COMMIT_EMAIL` | `carrier@users.noreply.carrier` | Author email of commits written back to read-write repositories |
+| `PROXY_RELEASE_CHANNEL` | `stable` | `stable`: releases of acp-web-proxy. `staging`: its newest pre-release `vX.Y.Z-staging.N`, to try changes before a release |
 | `PROXY_RELEASE_SOAK_S` | `3600` | How old a release must be before carrier takes it |
 | `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (the release workflow) |
 | `PROXY_RELEASE_BOT_LOGINS` | `["github-actions[bot]"]` | GitHub logins whose releases count |

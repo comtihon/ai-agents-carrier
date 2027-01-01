@@ -86,7 +86,9 @@ impl OutputPolicy {
         }
         if let Some(reason) = self.rule_violation(&output, &report) {
             let needs_human = matches!(report, Report::NeedsHuman(_));
-            return Err(Unmet { needs_human, ..self.unmet(reason, &output, None) }.into());
+            let silent = matches!(report, Report::NeedsHuman(None));
+            let reply = output.get("result").filter(|reply| silent && !is_blank(reply)).map(python_str);
+            return Err(Unmet { needs_human, reply, ..self.unmet(reason, &output, None) }.into());
         }
         let judgement = match judge {
             Some(judge) => Some(judge.evaluate(self, &output, task).await),

@@ -5,6 +5,8 @@ use carrier_expr::python_str;
 
 use super::{commits, Dag};
 use crate::checks;
+use crate::config::JobCategory;
+use crate::outcome::{last_words, says_nothing};
 use crate::proposal;
 use crate::record::{
     AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus,
@@ -80,6 +82,37 @@ fn approved(record: &DynamicRecord) -> bool {
     completed && record.blocked_by_repository.is_none() && record.proposed_change.is_none() && current
 }
 
+/// What a person has to know when the workflow cannot go on after this step.
+/// Never empty: also when nobody asked anything. It ends up in public comments,
+/// so an error is only mentioned: it can have anything in it.
+fn explanation(record: &DynamicRecord) -> String {
+    let question = match &record.proposed_change {
+        Some(change) => Some(proposal::question(change)),
+        None => record.needs_human_question.clone().filter(|_| record.needs_human),
+    };
+    let known = [question, record.blocked_by_repository.clone()];
+    if let Some(known) = known.into_iter().flatten().find(|text| !says_nothing(text)) {
+        return known;
+    }
+    let worked =
+        record.jobs.iter().filter(|job| job.status != JobStatus::Removed && job.category != JobCategory::Planning);
+    let results: Vec<String> = worked
+        .map(|job| {
+            let words = job.output().and_then(last_words).or_else(|| job.last_words());
+            let words = words.unwrap_or_else(|| format!("{}, with nothing to read here", job.status.name()));
+            format!("- {} ({}): {words}", job.id, job.category)
+        })
+        .collect();
+    let what = match &record.error {
+        Some(_) => "The work ended with an error, which the run in carrier shows.",
+        None => "The agents asked nothing.",
+    };
+    if results.is_empty() {
+        return format!("{what} There is no result.");
+    }
+    format!("{what} The last results of the jobs:\n\n{}", results.join("\n"))
+}
+
 /// What the step writes into the workflow's state, besides the tokens used.
 pub(crate) fn result_of(record: &DynamicRecord) -> Object {
     let kept = record.jobs.iter().filter(|j| j.status != JobStatus::Removed);
@@ -101,6 +134,7 @@ pub(crate) fn result_of(record: &DynamicRecord) -> Object {
         ("blocked_by_repository".to_owned(), json!(record.blocked_by_repository)),
         ("proposed_change".to_owned(), json!(record.proposed_change)),
         ("budget_exceeded".to_owned(), record.budget_exceeded.into()),
+        ("explanation".to_owned(), explanation(record).into()),
     ]);
     if let Some(change) = &record.proposed_change {
         // For workflows that do not route on the change itself.

@@ -6,7 +6,7 @@ use chrono::Utc;
 
 use super::{situations_of, Dag, QuotaNews};
 use crate::config::JobCategory;
-use crate::outcome::{JobEvent, JobOutcome, News, OutcomeStatus};
+use crate::outcome::{last_words, JobEvent, JobOutcome, News, OutcomeStatus};
 use crate::record::{AttemptReason, AttemptStatus, DecisionKind, Job, JobStatus, SituationKind};
 use crate::text::{bounded, clip};
 
@@ -130,9 +130,13 @@ impl Dag<'_> {
             if self.goes_on_without(job_id, &outcome.human_reason()) {
                 return;
             }
+            if outcome.asks_without_reason() && self.may_retry(job_id) {
+                self.queue(job_id, AttemptReason::Retry);
+                return self.note(job_id, "system", NO_REASON);
+            }
             // No retry and no other plan grants a permission; working around
             // it would hide what is missing.
-            let question = format!("job {job_id}: {}", outcome.human_reason());
+            let question = format!("job {job_id}: {}", self.reason_for_a_person(job_id, outcome));
             return self.stuck(&question, outcome.proposed_solution(), &[job_id.to_owned()]);
         }
         if self.may_retry(job_id) {
@@ -140,6 +144,19 @@ impl Dag<'_> {
             return self.note(job_id, "system", &format!("Your previous attempt failed: {error}"));
         }
         self.give_up_on(job_id, n, error);
+    }
+
+    /// From an earlier attempt when this one says nothing at all.
+    fn reason_for_a_person(&self, job_id: &str, outcome: &JobOutcome) -> String {
+        if !outcome.asks_without_reason() || outcome.output.as_ref().and_then(last_words).is_some() {
+            return outcome.human_reason();
+        }
+        let earlier = self.record.job(job_id).and_then(Job::last_words);
+        JobOutcome {
+            output: earlier.map(|words| Object::from_iter([("result".to_owned(), words.into())])),
+            ..outcome.clone()
+        }
+        .human_reason()
     }
 
     /// Whether the retries since the job last ran for another reason are
@@ -249,6 +266,11 @@ impl Dag<'_> {
         self.record.log("usage_limit", Some(job_id), &detail);
     }
 }
+
+/// To an agent that asked for a person and did not say why.
+const NO_REASON: &str = "You asked for a person, but gave no reason, so nobody would know what to do. Look again \
+                         whether you can finish the work yourself. If only a person can, say in the reason of your \
+                         status what stops you and exactly what they must do or decide.";
 
 fn feedback(outcome: &JobOutcome) -> Option<String> {
     outcome.text("feedback").or_else(|| outcome.text("summary"))

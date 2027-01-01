@@ -13,6 +13,8 @@ pub struct Unmet {
     pub reason: String,
     /// What of the output still maps to workflow state; shown next to the error.
     pub mapped: Object,
+    /// What the agent wrote, if it asked for a person without a reason.
+    pub reply: Option<String>,
     /// Only a person can fix it: retrying the agent cannot help.
     pub needs_human: bool,
     /// Turned down by the quality gate or the output contract, rather than

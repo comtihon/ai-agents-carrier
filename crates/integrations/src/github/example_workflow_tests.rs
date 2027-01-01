@@ -274,6 +274,40 @@ async fn edits_that_do_not_fit_the_file_are_corrected_before_the_guard() {
     assert!(world.commits().await.is_empty());
 }
 
+/// New tries and pushes of others make the coder propose edits again. That is
+/// no correction, and the run ends with an answer.
+#[tokio::test]
+async fn edits_for_new_commits_are_no_corrections() {
+    for workflow in super::broken_base::all_workflows() {
+        let world = World { workflow, ..World::needing_node_24().await };
+        for head in ["one", "two", "three"] {
+            world.proposes("node-version: 22", "node-version: 24");
+            world.guard("pass", move |hub| {
+                pushed(hub, head);
+                hub.checks(head, red());
+                hub.api.on(&format!("GET {REPO}/git/commits/{head}"), 200, json!({"tree": {"sha": "abc123tree"}}));
+            });
+        }
+        world.proposes("node-version: 22", "node-version: 24");
+        world.guard("fail", |_| ());
+        assert_eq!(world.run().await.status, world.left_to_a_person());
+        world.asked("node 24 is not needed").await;
+        assert!(world.commits().await.is_empty());
+    }
+}
+
+/// A comment shows null as "None", and the edits were allowed.
+#[test]
+fn a_commit_that_was_refused_is_explained_by_that_alone() {
+    let workflow: Value = serde_norway::from_str(EXAMPLE).unwrap();
+    let state = json!({"check": {"result": {"status": "allowed", "reason": null}},
+        "commit": {"result": {"status": "forbidden", "reason": "GitHub refused it."}},
+        "work": {"proposed_change": {"reason": "setup-uv 7", "edits": ["an edit"]}}});
+    let tell = workflow["steps"].as_array().unwrap().iter().find(|step| step["id"] == "tell_commit").unwrap();
+    let text = carrier_expr::render(tell["text"].as_str().unwrap(), &object(state));
+    assert!(text.contains("did not make: GitHub refused it.\n") && !text.contains("None"), "{text}");
+}
+
 /// The coder has to know what to correct.
 #[test]
 fn the_coder_is_told_what_was_wrong_with_its_edits() {

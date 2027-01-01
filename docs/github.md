@@ -295,7 +295,7 @@ Rules are checked **in order; the first enabled rule that matches decides**.
 Every filter is optional (empty: any): `events`, `actions`, `repos`
 (`owner/name`, globs), `branches` (a pull request's **base** branch, otherwise
 the event's branch; globs), `conclusions`, `authors` (pull request author),
-`update_types`, `labels` (any of these labels on the pull request or issue),
+`update_types`, [`include_edited`](#include-edited), `labels` (any of these labels on the pull request or issue),
 `exclude_labels` (none of these labels, e.g. `needs_human` so a pull request
 handed to a person is not picked up again on its next push),
 `skip_forks` (leaves out pull requests from forks, and those whose origin GitHub
@@ -318,7 +318,7 @@ rules:
      branches: [staging], authors: ["dependabot[bot]", "carrier-bot[bot]"],
      update_types: [patch, minor], action: auto_merge}
   - {name: escalate major, events: [check_run], conclusions: [success], update_types: [major],
-     authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
+     include_edited: true, authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
   - {name: fix red PR, events: [check_run], conclusions: [failure], pull_request: true,
      branches: [staging], action: workflow, workflow_id: fix-pr}
   - {name: red staging, events: [check_run], conclusions: [failure], pull_request: false,
@@ -362,6 +362,48 @@ already, and a review on top would cost its tokens twice.
   through. Its `exclude_labels` do not matter: they say how far its workflow is. Whether
   the workflow itself is switched on is not looked at: switch off the rule.
 - A rule that yields cannot be named by another one.
+
+### Updates somebody else pushed to: `include_edited` {#include-edited}
+
+Where a workflow of the repository merges the plain small updates of Dependabot and carrier
+gets the major ones, one kind can belong to nobody: a green patch or minor update with commits
+that are not Dependabot's own, such as a repair whose run was cut off, or a merge of the base
+branch. The workflow must not merge it without an approval, and it is not major. With
+`include_edited: true` a rule with `update_types` takes these, too, whatever their size:
+
+```yaml
+- name: dependabot major
+  events: [check_run]
+  pull_request: true
+  authors: ["dependabot[bot]"]
+  update_types: [major]
+  include_edited: true             # default false
+  exclude_labels: [carrier-fixing, carrier-needs-human, carrier-approved]
+  action: workflow
+  workflow_id: fix-pull-requests
+  dedupe: pr_head
+  wait_for_all_checks: true
+```
+
+- It counts for pull requests of `dependabot[bot]` only. A commit is Dependabot's own when
+  GitHub signed it for Dependabot; the author it names proves nothing. When GitHub does not
+  list the commits, the option adds nothing, and the next pass asks again.
+- All other filters hold. `carrier-approved` in `exclude_labels` keeps away what is only
+  waiting to be merged.
+- The [sweeper](#sweeper-recovering-missed-webhooks) finds pull requests that are stuck like
+  this already, without a new event.
+- **Without the option** `update_types` goes by the larger of two sizes: the update's own, and what
+  the head commit says when it is read alone, as before the option existed. After a push that is
+  major for a group that `dependabot_groups` does not list, and still the step in the title for "Bump
+  X from a to b". So a rule for `[major]` keeps getting what it got, and one for `[patch, minor]`
+  gets nothing new.
+- `auto_merge` merges by the same size. An `auto_merge` rule for `[patch, minor]` therefore leaves
+  what it would refuse as major to the rules behind it. An edited update whose title still says
+  that it is small matches it and is merged when green. To have those validated instead, put the
+  rule with `include_edited` first: the first rule that matches decides. `auto_merge` rules cannot
+  have the option.
+- The rule of the setup *Keep dependencies up to date* has no `update_types`. It takes every
+  update already and does not need it.
 
 ### Permanent dedup: `dedupe: pr_head`
 
@@ -710,11 +752,12 @@ your own workflow from it, bring it to version 2 in this order:
    request need a person.
 5. [What version 4 adds](#own-workflow-4): checks that run again after a failure of a
    runner, and edits of workflow files that are corrected instead of left to a person. Then
-   [what version 5 adds](#own-workflow-5), two texts.
+   [what version 5 adds](#own-workflow-5), two texts, and
+   [what version 6 adds](#own-workflow-6): a new try when the base branch moved on.
 6. Only now replace [the merge workflow](github-setup.md#merge-workflow-2) in the repository.
 
 Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
-together. The result works like version 5, except for [updates of forks](github-setup.md#forks):
+together. The result works like version 6, except for [updates of forks](github-setup.md#forks):
 these need the shipped workflow.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
@@ -908,6 +951,80 @@ when the guard wants that.
   `{guard.jobs.guard.output.feedback}`. The first says why the step ended when the guard could not
   answer at all; it needs `needs_human_question: guard_question` in the `output_mapping` of
   `workflow_guard`.
+
+#### From version 5 to 6 in a workflow of your own {#own-workflow-6}
+
+A base branch can move faster than coder and reviewer agree: the reviewer turns the work down for a
+conflict that was not there when the coder pushed, the review rounds are used up, and a person is asked
+about something carrier can do. From version 6 on the work begins again on the new base branch, with
+new review rounds, at most twice in a run. All tries count towards `token_budget`. It is asked for
+only when the base branch has new commits **and** the pull request conflicts with it or has a red check;
+everything else still goes to a person at once.
+
+It needs a carrier that knows [`check_moved`](#github-steps-check-moved). It works with any number of
+validators in the plans, and leaves them as they are. **Add these steps** anywhere, such as after `unsolved`:
+
+```yaml
+- id: check_moved
+  type: github
+  operation: check_moved
+  since: "{sync.result.base_sha}"
+  max_loops: 3
+  output_key: moved
+- id: moved_on
+  type: switch
+  routes:
+    - when: >-
+        moved['result']['status'] == 'outdated' and moved['result']['rounds_left'] > 0 and
+        sync['result']['rounds_left'] > 1 and not work.get('budget_exceeded')
+      next: sync_first
+    - {next: ask}
+```
+
+**Change routes.** In `validate` and `unsolved` this takes the place of the last one, `next: ask`. In
+`checked` and `workflow_guard` it takes the place of the one with `rounds_left`, where only the number
+is new:
+
+```yaml
+validate:
+  - {next: check_moved}
+unsolved:
+  - {next: check_moved}
+checked:
+  - {when: "check['result']['status'] == 'unusable' and check['result']['rounds_left'] > 5", next: repair}
+workflow_guard:
+  - when: >-
+      check['result']['rounds_left'] > 5 and
+      any('coder' in ((j.get('output') or {}).get('handback_to') or []) for j in guard['jobs'].values())
+    next: repair
+```
+
+**Raise `max_loops`** of these steps, as far as you have them. Each new try passes them again, and a
+step that exceeds its limit fails the run instead of asking a person:
+
+```yaml
+sync_first: 6
+before: 18
+retry_checks: 18
+check_base: 18
+retry_again: 6
+check_workflow: 8
+commit_workflow: 6
+final: 6
+forward: 6
+approve: 6
+fix_base: 6
+```
+
+- The numbers belong together: two rounds of `sync_first` for each of the three tries. What runs once
+  in a round has the same limit; where checks run again within a round it is three times as much.
+  `check_workflow` has two more for corrections, which `rounds_left > 5` still limits to two in a run.
+- `sync` is the `output_key` of `sync_first`, and `work` that of `validate` and `repair`.
+- **Change the text** of `ask`: `{work.explanation}` in the place of `{needs_human_question}`, and
+  `{moved.result.reason}` in a line of its own. The [explanation](nodes.md#dynamic) is there also when no
+  agent asked anything.
+- In the text of `tell_workflow` write only `{check.result.reason}`, and in that of `tell_commit` only
+  `{commit.result.reason}`. With both, the comment of `tell_commit` has a stray "None".
 
 #### The approval in a workflow of your own {#approval-own-workflow}
 
@@ -1111,13 +1228,25 @@ push after the check makes GitHub refuse the merge. Anything else is logged
 as a refusal and nothing is merged.
 
 **Update type** (most reliable first): the `update-type:
-version-update:semver-*` entries Dependabot writes into the head commit (the
+version-update:semver-*` entries Dependabot writes into its commit (the
 largest of all updated dependencies); a Dependabot group listed in
 `dependabot_groups` (named in the title, "Bump the *minor-and-patch* group
 …", or the branch, `dependabot/<ecosystem>/<group>-<hash>`); the title "Bump
 X from a to b". Anything unclear is **major**, so it is never auto-merged
 (versions below 1.0: a change of the first non-zero component is major, even
-where Dependabot's metadata says minor).
+where Dependabot's metadata says minor). A minor version of a language, such as
+Python 3.11 to 3.15, is major as well: packages may have no build for it yet, which CI does
+not always see. This is about the names `python`, `node`, `golang`, `ruby`, `php`, `rust`,
+`openjdk` and `eclipse-temurin`, with or without a registry in front.
+
+Dependabot's own commit counts wherever it is in the pull request, so the type stays the same
+when carrier or a person pushes to the branch or merges the base branch into it. Only when no
+commit is Dependabot's by GitHub's signature, the head commit is read instead. This is the
+`update_type` a workflow gets. `update_types` of rules and the `auto_merge` action look at the head
+commit as well and go by [the larger of the two](#include-edited).
+
+An existing rule needs no change to keep what it gets, with one exception: a minor version of a
+language no longer matches `[patch, minor]`. Without a rule for `[major]` nobody takes it.
 
 ## `github_trigger` — a workflow started by a rule
 
@@ -1323,6 +1452,9 @@ base branch, without an agent:
 | `conflict` | Nothing was changed. `reason` says why, `conflicts` lists the files somebody must decide about; it is empty when the reason is another one. |
 
 `result.head_sha` is the head afterwards. The step waits until GitHub shows it.
+`result.base_sha` is the commit of the base branch it was compared or merged with, and
+`result.rounds_left` says how often the step may still run in this run (`null` without
+`max_loops`).
 
 Carrier merges itself when GitHub reports a conflict and every file changed on
 both sides can be merged with certainty. No package manager runs:
@@ -1532,6 +1664,27 @@ as it is now:
 - A closed pull request ends the run like `check_pr_open`.
 
 [`fix-pull-requests`](workflows.md#on_finish-dependabot) uses all of these.
+
+**`operation: check_moved`**{#github-steps-check-moved} says whether the base branch is why work on a
+pull request was turned down, so that the workflow can bring it up to date and try again instead of asking
+a person. It changes nothing:
+
+```yaml
+- id: check_moved
+  type: github
+  operation: check_moved
+  since: "{sync.result.base_sha}"  # required: where the base branch was when the work began
+  max_loops: 3
+```
+
+| `status` | Meaning |
+|---|---|
+| `outdated` | The base branch has commits that came after `since` and that the pull request lacks, and the two conflict (`conflict: true`) or a check of the pull request is red. |
+| `current` | Anything else. Also when `since` renders to nothing, or GitHub does not say within `wait_seconds` (default 300) whether there is a conflict. |
+
+The result also has `base_sha`, `reason` (a sentence for a person, empty when `current`) and
+`rounds_left`, how often this step may still run in this run: go back to `sync_branch` only while it is
+above 0, because a step that exceeds its `max_loops` fails the run.
 
 **`operation: check_base`** says whether the red checks of a pull request fail on
 its base branch, too ([why](#broken-base)). It waits for them (`wait_seconds`,

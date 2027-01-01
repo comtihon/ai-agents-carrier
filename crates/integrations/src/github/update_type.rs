@@ -1,11 +1,12 @@
 //! How big a dependency update a pull request is.
 //!
 //! Sources, most reliable first: the `update-type:` entries Dependabot writes
-//! into the head commit (the largest wins); a Dependabot group the policy maps
+//! into its commit (the largest wins); a Dependabot group the policy maps
 //! to a type; the versions in the title. Anything else counts as major, so an
 //! unrecognised update is never merged automatically. Below 1.0 the first
 //! non-zero component is the major one. Dependabot calls 0.4 to 0.5 minor all
 //! the same, so versions in the title or the commit can still raise its type.
+//! A minor version of a language is major, too, whatever says that it is minor.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -60,7 +61,7 @@ static METADATA: LazyLock<Option<Regex>> =
     LazyLock::new(|| pattern(r#"(?i)update-type:\s*['"]?version-update:semver-(patch|minor|major)"#));
 static GROUP_TITLE: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"(?i)\bthe\s+([\w.-]+)\s+group\b"));
 static BUMP_TITLE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| pattern(r"(?i)\b(?:bump|update)\s+\S+(?:\s+requirement)?\s+from\s+(\S+)\s+to\s+(\S+)"));
+    LazyLock::new(|| pattern(r"(?i)\b(?:bump|update)\s+(\S+)(?:\s+requirement)?\s+from\s+(\S+)\s+to\s+(\S+)"));
 static VERSIONS: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"(?i)\bfrom\s+(\S+)\s+to\s+(\S+)"));
 static HASH_SUFFIX: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"-[0-9a-f]{6,}$"));
 static NAMES: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r#"(?m)^- dependency-name: ['"]?(.+?)['"]?$"#));
@@ -104,7 +105,7 @@ fn compare_versions(old: &str, new: &str) -> Option<UpdateType> {
 
 fn from_title(title: &str) -> Option<UpdateType> {
     let found = BUMP_TITLE.as_ref()?.captures(title)?;
-    compare_versions(&found[1], &found[2])
+    compare_versions(&found[2], &found[3])
 }
 
 /// Whether the text names a breaking step from a version below 1.0.
@@ -116,6 +117,19 @@ fn breaks_below_one(text: &str) -> bool {
 
 /// The update type of a pull request; major when unsure.
 pub fn detect(
+    title: &str,
+    branch: &str,
+    commit_message: &str,
+    groups: &BTreeMap<String, UpdateType>,
+) -> (UpdateType, UpdateSource) {
+    let (size, source) = read(title, branch, commit_message, groups);
+    let in_title = BUMP_TITLE.as_ref().and_then(|bump| bump.captures(title)?.get(1)).map(|name| name.as_str());
+    let is_language = || all_names(commit_message).into_iter().chain(in_title).any(is_runtime);
+    (if size == UpdateType::Minor && is_language() { UpdateType::Major } else { size }, source)
+}
+
+/// [`detect`] by what the sources say about versions alone.
+fn read(
     title: &str,
     branch: &str,
     commit_message: &str,
@@ -138,6 +152,12 @@ pub fn detect(
 /// CI does not always see.
 const RUNTIMES: [&str; 8] = ["python", "node", "golang", "ruby", "php", "rust", "openjdk", "eclipse-temurin"];
 
+/// Whether `name` is a language, wherever its image comes from. A package of npm
+/// with a scope, such as `@types/node`, is none.
+fn is_runtime(name: &str) -> bool {
+    !name.starts_with('@') && name.rsplit('/').next().is_some_and(|name| RUNTIMES.contains(&name))
+}
+
 /// Every dependency a commit of Dependabot names, in the block at its end or
 /// where it shows the versions: one of them may be incomplete.
 pub(super) fn all_names(message: &str) -> Vec<&str> {
@@ -157,7 +177,7 @@ fn names_in(message: &str) -> Vec<&str> {
 
 /// The biggest update in a commit of Dependabot, stricter than [`detect`]:
 /// major as well when the message does not show the versions of every
-/// dependency, and for a minor version of a language.
+/// dependency.
 pub(super) fn of_dependabot(message: &str) -> UpdateType {
     let (Some(steps), Some(metadata)) = (STEPS.as_ref(), METADATA.as_ref()) else {
         return UpdateType::Major;
@@ -172,8 +192,7 @@ pub(super) fn of_dependabot(message: &str) -> UpdateType {
     let by_versions = steps.iter().filter(|step| !all_declared || version(&step["old"]).is_none_or(|old| old[0] == 0));
     let by_versions = by_versions.map(|step| compare_versions(&step["old"], &step["new"]).unwrap_or(UpdateType::Major));
     let size = declared.iter().copied().chain(by_versions).max().unwrap_or(UpdateType::Major);
-    let is_runtime = |name: &&str| name.rsplit('/').next().is_some_and(|name| RUNTIMES.contains(&name));
-    if size == UpdateType::Minor && names.iter().any(is_runtime) {
+    if size == UpdateType::Minor && names.into_iter().any(is_runtime) {
         return UpdateType::Major;
     }
     size
@@ -193,6 +212,8 @@ mod tests {
         let zero = "Bumps the all group with 2 updates.\n\nUpdates `a` from 1.2.0 to 1.3.0\n\
                     Updates `b` from 0.27.0 to 0.29.1\n\n  update-type: version-update:semver-minor\n";
         let groups = BTreeMap::from([("minor-and-patch".to_owned(), Minor)]);
+        let language = "Updates `python` from 3.11 to 3.15\n\n- dependency-name: python\n";
+        let language_metadata = format!("{language}  update-type: version-update:semver-minor\n");
         for (title, branch, message, expected) in [
             ("Bump x from 1.0.0 to 2.0.0", "", metadata, (Minor, S::Metadata)),
             ("Bump the all group with 2 updates", "", zero, (Major, S::Metadata)),
@@ -210,6 +231,12 @@ mod tests {
             ("Bump x from 0.0.1 to 0.0.2", "", "", (Major, S::Title)),
             ("Bump x from abc to def", "", "", (Major, S::Fallback)),
             ("Fix a bug", "", "", (Major, S::Fallback)),
+            ("Bump python from 3.11-slim to 3.15-slim", "", "", (Major, S::Title)),
+            ("Bump library/python from 3.15.0 to 3.15.1", "", "", (Patch, S::Title)),
+            ("Bump @types/node from 24.1.0 to 24.2.0", "", "", (Minor, S::Title)),
+            ("Bump python-dateutil from 2.8.0 to 2.9.0", "", "", (Minor, S::Title)),
+            ("Bump the minor-and-patch group", "", language, (Major, S::Group)),
+            ("Bump the images group", "", &language_metadata, (Major, S::Metadata)),
         ] {
             assert_eq!(detect(title, branch, message, &groups), expected, "{title} {branch}");
         }
@@ -247,6 +274,7 @@ mod tests {
             (&[("library/node", "3.14.2", "3.15", "minor")], Major),
             (&[("python", "3.14.2", "3.14.3-slim", "patch")], Patch),
             (&[("python-dateutil", "3.14.2", "3.15.0", "minor")], Minor),
+            (&[("@types/node", "24.1.0", "24.2.0", "minor")], Minor),
         ] {
             assert_eq!(of_dependabot(&message(updates)), expected, "{updates:?}");
         }

@@ -396,7 +396,7 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
       - {name: fix red deps, events: [check_run], conclusions: [failure], pull_request: true,
          branches: [staging], authors: ["dependabot[bot]"], action: workflow, workflow_id: fix-pr}
       - {name: review major, events: [check_run], conclusions: [success], update_types: [major],
-         authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
+         include_edited: true, authors: ["dependabot[bot]"], action: workflow, workflow_id: review-major-update}
     auto_merge:
       base_branches: [staging]
       authors: ["dependabot[bot]"]
@@ -408,6 +408,12 @@ Installed GitHub Apps → Configure*) is fine: *Redirect on update* and the
     the rules' `branches`, a pull request's base branch) name an integration
     branch such as `staging`, where Dependabot opens its pull requests
     (`target-branch` in `dependabot.yml`).
+
+    The order matters: what `auto_merge` would refuse as major goes on to *review major*.
+    [`include_edited: true`](github.md#include-edited) there also takes small updates somebody
+    pushed to that no rule before it took. Rules from before this option need it when a workflow
+    of the repository merges the small ones instead, and only those with nothing but Dependabot's
+    own commit: otherwise nobody takes a green one that somebody pushed to.
     The `fix-pr` workflow is a `github_trigger` step plus an agent step that
     pushes to `{github_event.head_branch}`; a `github` step with
     `operation: merge` can merge it once green. See

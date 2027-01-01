@@ -25,6 +25,7 @@ impl Operation {
                 | Self::RetryChecks
                 | Self::FixBase
                 | Self::Approve
+                | Self::CheckMoved
         )
     }
 
@@ -63,6 +64,9 @@ impl Options {
         let fallback_app = name("fallback_app", &config.fallback_app, brings)?;
         if operation == Operation::ForwardBase && config.expected_head_sha.is_none() {
             return invalid("forward_base needs expected_head_sha: the commit that was validated".into());
+        }
+        if (operation == Operation::CheckMoved) != config.since.is_some() {
+            return invalid("check_moved, and only that, needs since: the base_sha of the sync_branch step".into());
         }
         let reviews = operation == Operation::SubmitReview;
         let subject = [&config.expected_head_sha, &config.expected_base_branch];

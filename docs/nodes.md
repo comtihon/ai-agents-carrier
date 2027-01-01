@@ -433,6 +433,7 @@ copies single fields. Decisions a person made are appended to
 | `proposed_change` | Edits a job needs in files it may not push, else `null`. See [below](#proposed-change). |
 | `needs_human`, `needs_human_question` | Only when a person must act. |
 | `needs_human_solution` | `{do_first, solution, then}`, when an agent knows how to go on once a person has acted or agreed. |
+| `explanation` | For the comment to a person, whenever the workflow cannot go on; never empty. The question, else why no commit can help, else the last results of the jobs: `feedback`, `outside_change`, `summary` or `result`, where these are sentences. Data, blocks of code and the text of an error are left out, because the comment may be public. |
 | `budget_exceeded` | Whether the step ended because of `limits.token_budget`. |
 | `tokens_used`, `token_budget`, `usage_unknown_jobs` | See [token budget](#dynamic-token-budget). |
 
@@ -768,8 +769,8 @@ Acts as the connected GitHub App, without an agent: `get_issue` (default),
 `sync_branch` (bring a pull request's branch up to date), `check_mergeable`
 (no conflicts, the expected head, and what its checks say), `check_base` (do the
 red checks fail on the base branch, too?), `retry_checks` (run those again that
-failed because of the runner) or `fix_base` (one pull request that
-repairs it). Fields and output
+failed because of the runner), `check_moved` (did the base branch move on during
+the work and do harm?) or `fix_base` (one pull request that repairs it). Fields and output
 are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 ```yaml
@@ -782,7 +783,7 @@ are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 **Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
 the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
-is set. `merge`, `sync_branch`, `check_mergeable`, `check_base`, `retry_checks` and `fix_base` may
+is set. `merge`, `sync_branch`, `check_mergeable`, `check_base`, `retry_checks`, `check_moved` and `fix_base` may
 wait; the run survives a restart meanwhile. They and `check_pr_open` end the run as cancelled when
 the pull request is closed, except that `merge` fails.
 
