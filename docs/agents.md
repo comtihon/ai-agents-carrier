@@ -75,7 +75,9 @@ instead of creating its own.
 
 **Who sees them.** Super admins only, like everything an
 [integration ships](integration-packs.md#who-sees-it). The workflows of an integration's pack may
-use those they name.
+use those they name. A super admin may share one like an agent of their own; whoever may use
+`carrier-coder` can then have it write to the repositories of the App. An agent that
+answers as the engine of the carrier chat never has its git tools there.
 
 **What is yours and what is carrier's.** Name, description, roles, prompt (`system_prompt`) and
 `capabilities` belong to carrier and change with its version; a `PUT` with another text for them is
