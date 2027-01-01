@@ -210,20 +210,22 @@ impl Transcript {
     /// The whole text of an entry, however long.
     pub async fn whole_text(&self, id: &str) -> Result<String> {
         let mut stored = self.stored(id).await?;
-        loop {
-            let result = self.texts.whole(&stored.entry, &stored.long).await;
+        let mut result = self.texts.whole(&stored.entry, &stored.long).await;
+        for _ in 0..MAX_RACES {
             if !matches!(result, Err(Error::NotFound(_))) {
-                return result;
+                break;
             }
             // Another text replaces the blob, so it can be gone although the
             // entry is not.
             let now = self.stored(id).await?;
             let key = |stored: &StoredEntry| stored.entry.blob.as_ref().map(|blob| blob.key.clone());
             if key(&now) == key(&stored) {
-                return result;
+                break;
             }
             stored = now;
+            result = self.texts.whole(&stored.entry, &stored.long).await;
         }
+        result
     }
 
     /// Add an entry at the end, or return the one `origin` has made already.

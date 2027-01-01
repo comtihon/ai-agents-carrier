@@ -1,8 +1,13 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use carrier_chat::{
-    Append, Change, Chat, Entry, EntryKind, EntryPage, Event, Frame, StoredSession, ToolCall, ToolUpdate,
+    Append, Change, Chat, ChatStores, Entry, EntryKind, EntryPage, Event, Frame, StoredSession, ToolCall, ToolUpdate,
 };
-use carrier_core::ports::BlobStore;
-use carrier_core::{json, Value};
+use carrier_core::ports::{BlobStore, ByteStream, Repository};
+use carrier_core::{json, Error, Result, Value};
+use chrono::{DateTime, Utc};
 
 use crate::support::{anna, inserts, op, runs, says, world, writes};
 
@@ -197,4 +202,49 @@ async fn an_entry_says_that_its_input_was_cut() {
     let EntryKind::Tool(call) = &entry.kind else { panic!("{entry:?}") };
     assert!(call.input.len() < 5_000);
     assert!(call.input.ends_with("the whole input had 70000 bytes]"), "{}", &call.input[4_000..]);
+}
+
+/// Blobs that are gone, because their entry has just got another text.
+struct AlwaysLate {
+    pages: Arc<dyn Repository<EntryPage>>,
+    page: String,
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl BlobStore for AlwaysLate {
+    async fn write(&self, _: &str, _: ByteStream) -> Result<(String, u64)> {
+        unimplemented!()
+    }
+    async fn read(&self, key: &str) -> Result<ByteStream> {
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        let mut page = json!(self.pages.get(&self.page).await?.unwrap());
+        page["entries"][0]["blob"]["key"] = json!(format!("chat/{n}"));
+        self.pages.put(&serde_json::from_value(page).unwrap()).await?;
+        Err(Error::not_found("blob", key))
+    }
+    async fn list(&self, _: &str) -> Result<Vec<(String, u64)>> {
+        unimplemented!()
+    }
+    async fn delete_prefix(&self, _: &str) -> Result<()> {
+        unimplemented!()
+    }
+    async fn delete_older(&self, _: &str, _: DateTime<Utc>) -> Result<u64> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_always_changes_is_given_up() {
+    let world = world();
+    let chat = world.chat().await;
+    let text = says("x".repeat(100 * 1024));
+    let id = chat.add(&anna(), &op("1"), text).await.unwrap().id;
+    let (pages, page) = (Arc::clone(&world.stores.pages), format!("{}:1", chat.id()));
+    let late = Arc::new(AlwaysLate { pages, page, reads: AtomicUsize::new(0) });
+    let stores = ChatStores { blobs: late.clone(), ..world.stores.clone() };
+    let chat = Chat::open(stores, chat.id()).await.unwrap();
+    assert!(matches!(chat.whole_text(&id).await, Err(Error::NotFound(_))));
+    let reads = late.reads.load(Ordering::SeqCst);
+    assert!((2..100).contains(&reads), "{reads}");
 }
