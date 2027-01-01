@@ -97,9 +97,11 @@ fn of<'a>(result: &'a Value, path: &str) -> &'a Value {
 
 #[tokio::test]
 async fn a_change_is_one_text() {
-    let hub = hub(&[file("src/a.rs", &["-1\n+2", " x\n+3"]), with(file("b.md", &["+4"]), json!({"status": "added"}))]).await;
+    let added = with(file("b.md", &["+4"]), json!({"status": "added"}));
+    let hub = hub(&[file("src/a.rs", &["-1\n+2", " x\n+3"]), added]).await;
     let result = read(&hub, json!({})).await;
-    assert_eq!(result["files"][0], json!({"path": "src/a.rs", "status": "modified", "added": 2, "removed": 1, "diff": "full", "reason": null}));
+    let shown = json!({"added": 2, "removed": 1, "diff": "full", "reason": null});
+    assert_eq!(result["files"][0], with(shown, json!({"path": "src/a.rs", "status": "modified"})));
     for (field, expected) in [
         ("status", json!("read")),
         ("reason", json!(null)),
@@ -285,11 +287,12 @@ async fn only_certain_lock_files_are_nothing_to_review() {
 async fn a_second_review_gets_only_what_is_new() {
     let hub = reviewed().await;
     let result = read(&hub, json!({})).await;
-    let previous = json!({"commit": REVIEWED, "verdict": "request_changes", "dismissed": false, "text": "a.rs:1 is wrong"});
-    assert_eq!(result["previous"], previous);
+    let given = json!({"commit": REVIEWED, "verdict": "request_changes", "dismissed": false});
+    assert_eq!(result["previous"], with(given, json!({"text": "a.rs:1 is wrong"})));
     let since = &result["since"];
     assert_eq!(since["reason"], json!(null));
-    assert_eq!(since["files"], json!([{"path": "b.rs", "status": "modified", "added": 1, "removed": 0, "diff": "full", "reason": null}]));
+    let shown = json!({"added": 1, "removed": 0, "diff": "full", "reason": null});
+    assert_eq!(since["files"], json!([with(shown, json!({"path": "b.rs", "status": "modified"}))]));
     let (whole, new) = (result["text"].as_str().unwrap(), since["text"].as_str().unwrap());
     let heading = "carrier's earlier review of commit 0ld, verdict request_changes";
     for text in [whole, new] {
@@ -299,13 +302,15 @@ async fn a_second_review_gets_only_what_is_new() {
     assert!(!new.contains("\n-1\n+2\n") && new.contains("+new\n"), "{new}");
     assert!(new.contains("are only what changed since commit 0ld, which carrier reviewed."), "{new}");
     let asked = &hub.api.bodies("POST /graphql").await[0]["variables"];
-    let expected = json!({"review": "PRR_5", "owner": "acme", "name": "api", "number": 7, "since": "2026-12-30T09:59:00Z"});
-    assert_eq!(*asked, expected);
+    let expected = json!({"review": "PRR_5", "owner": "acme", "name": "api", "number": 7});
+    assert_eq!(*asked, with(expected, json!({"since": "2026-12-30T09:59:00Z"})));
 
     // Carrier took its approval back before it looked.
     let taken = json!([review("carrier-test[bot]", "DISMISSED", "Fine.")]);
-    let event = json!([{"__typename": "ReviewDismissedEvent", "previousReviewState": "APPROVED", "review": {"id": "PRR_5"}}]);
-    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, taken).on("POST /graphql", 200, history(unedited(), event));
+    let event = json!({"__typename": "ReviewDismissedEvent", "previousReviewState": "APPROVED"});
+    let events = json!([with(event, json!({"review": {"id": "PRR_5"}}))]);
+    hub.api.on(&format!("GET {REPO}/pulls/7/reviews"), 200, taken);
+    hub.api.on("POST /graphql", 200, history(unedited(), events));
     let result = read(&hub, json!({})).await;
     assert_eq!((&result["previous"]["verdict"], &result["previous"]["dismissed"]), (&json!("approve"), &json!(true)));
     assert_eq!(result["since"]["reason"], json!(null));
@@ -408,7 +413,10 @@ async fn it_is_about_exactly_one_commit() {
     let moved = |more: Value| with(with(pull(), json!({"changed_files": 1, "body": "Why."})), more);
     let head = json!({"head": {"ref": "x", "sha": "newer", "repo": {"full_name": "acme/api"}}});
     let base = json!({"base": {"ref": "main", "repo": {"full_name": "acme/api"}}});
-    let at = |commit: &str| with(file("a.rs", &["+1"]), json!({"contents_url": format!("https://x/a.rs?ref={commit}")}));
+    let at = |commit: &str| {
+        let url = format!("https://api.github.com/repos/acme/api/contents/a.rs?ref={commit}");
+        with(file("a.rs", &["+1"]), json!({"contents_url": url}))
+    };
     for (change, commit, branch) in [(head.clone(), "newer", "staging"), (base, "abc123", "main")] {
         let hub = hub(&[at("abc123")]).await;
         let (files, pull) = (format!("GET {REPO}/pulls/7/files"), format!("GET {REPO}/pulls/7"));
@@ -424,9 +432,11 @@ async fn it_is_about_exactly_one_commit() {
     let outcome = run(&node(&hub, json!({})).unwrap(), state()).await;
     assert!(matches!(outcome, Ok(NodeOutcome::Again { .. })), "{outcome:?}");
     let outcome = run(&node(&hub, json!({"wait_seconds": 0})).unwrap(), state()).await;
-    assert!(matches!(&outcome, Err(NodeError::Transient(why)) if why.contains("changed while it was read")), "{outcome:?}");
+    let Err(NodeError::Transient(why)) = outcome else { panic!("{outcome:?}") };
+    assert!(why.contains("changed while it was read"), "{why}");
     // It was closed meanwhile.
-    hub.api.when(&format!("GET {REPO}/pulls/7/reviews"), &format!("GET {REPO}/pulls/7"), 200, moved(json!({"state": "closed"})));
+    let (reviews, pull) = (format!("GET {REPO}/pulls/7/reviews"), format!("GET {REPO}/pulls/7"));
+    hub.api.when(&reviews, &pull, 200, moved(json!({"state": "closed"})));
     hub.api.on(&format!("GET {REPO}/pulls/7/files"), 200, json!([at("abc123")]));
     for _ in 0..2 {
         assert!(matches!(run(&node(&hub, json!({})).unwrap(), state()).await, Err(NodeError::CancelRun(_))));
