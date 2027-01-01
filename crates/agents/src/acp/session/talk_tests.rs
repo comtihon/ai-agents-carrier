@@ -7,6 +7,19 @@ struct OnMachine {
     runner: Runner,
 }
 
+/// Its machine is away after the first socket.
+struct Once(Fake);
+
+#[async_trait]
+impl Dial for Once {
+    async fn dial(&self, resume: Option<&Resumption>) -> Result<Opened, DialError> {
+        match resume {
+            Some(_) => Err(DialError::Retry("away".into())),
+            None => Dial::dial(&self.0, None).await,
+        }
+    }
+}
+
 #[async_trait]
 impl Site for OnMachine {
     async fn machine(&self) -> Result<Option<Runner>> {
@@ -19,7 +32,7 @@ impl Site for OnMachine {
         panic!("nothing is started for a conversation")
     }
     fn dial(&self, _: &Address) -> Result<Arc<dyn Dial>> {
-        Ok(Arc::new(self.fake.clone()))
+        Ok(Arc::new(Once(self.fake.clone())))
     }
     fn audience(&self, _: &Assignment) -> (Binding, String) {
         (Binding::Bearer, "http://carrier".into())
@@ -233,4 +246,23 @@ async fn the_model_changes_between_turns() {
     let chosen: Vec<_> = heard.iter().filter(|m| m["method"] == "session/set_config_option").collect();
     assert_eq!(chosen.len(), 2);
     assert_eq!((&chosen[0]["params"]["configId"], &chosen[0]["params"]["value"]), (&json!("llm"), &json!("big")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_long_for_a_machine_that_is_away() {
+    let fake = fake([vec![says("a"), json!(HANGS_UP)]]);
+    let desktop = desktop(&fake).await;
+    let (mut talk, _) = desktop.open(None).await.unwrap();
+    talk.prompt("one").await.unwrap();
+    talk.next().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = tokio::time::Instant::now();
+    talk.interrupt();
+    assert!(matches!(talk.answer(&json!(7), Some("yes")).await, Err(Error::Unavailable(_))));
+    assert!(matches!(talk.answer(&json!(7), Some("yes")).await, Err(Error::Unavailable(_))));
+    assert!(began.elapsed() < Duration::from_secs(21), "{:?}", began.elapsed());
+
+    let scope = place(&talk).scope;
+    let _ = tokio::time::timeout(Duration::from_secs(1), talk.close()).await;
+    assert_eq!(*desktop.trial.bench.grants.revoked.lock().unwrap(), [scope], "before the machine is back");
 }

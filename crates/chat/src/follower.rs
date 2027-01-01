@@ -34,6 +34,7 @@ const MAX_BATCH: usize = 500;
 const LOST: &str = "The connection to the agent was lost, and with it the rest of this turn. Write again to go on.";
 const UNSENT: &str = "Carrier was interrupted while it sent this message. Send it again.";
 const DENIED: &str = "This message was not sent, because you may not use the agent now";
+const OUTSIDE: &str = "Between two turns the agent asked for a permission, and carrier refused it";
 const STUBBORN: &str = "The agent did not stop when asked, so it was ended.";
 
 struct Live {
@@ -64,6 +65,7 @@ pub(crate) struct Follower {
     backend: Arc<dyn AgentBackend>,
     lease: Lease,
     live: Option<Live>,
+    /// Held for exactly as long as a turn goes on.
     slot: Option<Box<dyn TurnSlot>>,
     /// As stored, plus what `batch` changes.
     threads: Threads,
@@ -288,7 +290,12 @@ impl Follower {
             match live.link.answer(&ask.request, answer.as_deref()).await {
                 Ok(()) => self.chat().passed_on(&ask.entry).await?,
                 // The connection is going; if it stays, this is tried again.
-                Err(error) => tracing::info!(session = self.chat().id(), %error, "an answer did not reach the agent"),
+                // Not the next one now: each may take a while, and the person
+                // may want to end the turn.
+                Err(error) => {
+                    tracing::info!(session = self.chat().id(), %error, "an answer did not reach the agent");
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -357,6 +364,16 @@ impl Follower {
                     return Ok(false);
                 }
                 (EntryKind::Tool(tool_call(change)), Role::Tool { call, is_running: !is_over })
+            }
+            // Nobody may be there, and the next message must not wait for it.
+            Update::Ask { request, title, .. } if self.slot.is_none() => {
+                if let Some(live) = &mut self.live {
+                    if let Err(error) = live.link.answer(&request, None).await {
+                        tracing::info!(session = self.chat().id(), %error, "a refusal did not reach the agent");
+                    }
+                }
+                let text = format!("{OUTSIDE}: {title}");
+                (EntryKind::Notice { level: NoticeLevel::Info, text }, Role::Notice)
             }
             Update::Ask { request, title, options } => {
                 let kind = EntryKind::Permission { title, options, answer: None, answered_by: None };

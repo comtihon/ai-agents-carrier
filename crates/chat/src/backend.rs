@@ -107,7 +107,9 @@ pub trait AgentLink: Send {
     /// the last turn.
     async fn configure(&mut self, agent: &AgentChoice) -> Result<()>;
 
-    /// Begin a turn. Returns when the message is on its way.
+    /// Begin a turn. Returns when the message is on its way. Like the other
+    /// calls it must not wait for long for a machine that is away: meanwhile
+    /// nobody sees what the person wants.
     async fn prompt(&mut self, text: &str) -> Result<()>;
 
     /// Ask the agent to end the turn; [`Update::Ended`] follows.

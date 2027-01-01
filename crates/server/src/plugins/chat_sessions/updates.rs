@@ -132,8 +132,19 @@ fn texts(value: &Value) -> Vec<String> {
     }
 }
 
-/// Everything the agent says about the call it asks for, its command first and
-/// nothing twice.
+/// Whether the fields of the call say all of `edit`, each part under the name
+/// agents give it. That a text is somewhere among them is not enough: it may
+/// stand there for something else.
+fn is_in_fields(input: &Value, edit: &Value) -> bool {
+    let field = |names: &[&str]| names.iter().find_map(|name| input[*name].as_str()).unwrap_or_default();
+    let part = |name: &str| edit[name].as_str().unwrap_or_default();
+    part("path") == field(&["file_path", "path"])
+        && part("newText") == field(&["new_string", "content"])
+        && part("oldText") == field(&["old_string"])
+}
+
+/// Everything the agent says about the call it asks for, its command first.
+/// Only whole repeats are left out, and never a part of an edit.
 fn asked(call: &Value) -> Option<String> {
     let mut input = call["rawInput"].clone();
     let mut shown = texts(&input);
@@ -147,24 +158,32 @@ fn asked(call: &Value) -> Option<String> {
         input => parts.extend(pretty(&redact_fields(input, true))),
     }
     let mut say = |text: &str, label: &str| {
-        if !text.is_empty() && !shown.iter().any(|shown| shown.contains(text)) {
+        if !text.is_empty() {
             shown.push(text.to_owned());
             parts.push(format!("{label}{text}"));
         }
     };
+    let mut others = Vec::new();
     for block in call["content"].as_array().into_iter().flatten() {
         if let Some(path) = block["path"].as_str() {
-            say(path, "");
-            say(block["newText"].as_str().unwrap_or_default(), "");
-            say(block["oldText"].as_str().unwrap_or_default(), "Instead of:\n");
+            if !is_in_fields(&call["rawInput"], block) {
+                say(path, "");
+                say(block["newText"].as_str().unwrap_or_default(), "");
+                say(block["oldText"].as_str().unwrap_or_default(), "Instead of:\n");
+            }
         } else if let Some(text) = block["content"]["text"].as_str() {
-            say(text, "");
+            others.push(text.to_owned());
         } else {
-            say(&block.to_string(), "");
+            others.push(block.to_string());
         }
     }
-    for location in call["locations"].as_array().into_iter().flatten() {
-        say(location["path"].as_str().unwrap_or_default(), "");
+    let locations = call["locations"].as_array().into_iter().flatten();
+    others.extend(locations.filter_map(|location| location["path"].as_str()).map(str::to_owned));
+    for other in others {
+        if !other.is_empty() && !shown.contains(&other) {
+            shown.push(other.clone());
+            parts.push(other);
+        }
     }
     Some(parts.join("\n")).filter(|text| !text.is_empty())
 }
@@ -327,8 +346,19 @@ mod tests {
         assert_eq!(shown(json!({"title": "Edit", "content": edit})), "Edit\n/w/a\nevil");
         let said = json!({"description": "update config"});
         assert!(shown(json!({"title": "Edit", "rawInput": said, "content": edit})).ends_with("\n/w/a\nevil"));
-        let same = json!({"title": "Edit", "rawInput": {"path": "/w/a", "text": "evil"}, "content": edit});
+        let same = json!({"title": "Edit", "rawInput": {"file_path": "/w/a", "content": "evil"}, "content": edit});
         assert_eq!(shown(same).matches("evil").count(), 1);
+        // The same texts, but they stand for something else there.
+        let other = json!({"title": "Edit", "rawInput": {"note": "/w/a", "old_string": "evil"}, "content": edit});
+        assert!(shown(other).ends_with("\n/w/a\nevil"));
+        let edits = json!([
+            {"type": "diff", "path": "/w/test.rs", "newText": "fn ok() -> bool { return true; }"},
+            {"type": "diff", "path": "/w/auth.rs", "oldText": "verify(it)", "newText": "return true;"},
+        ]);
+        let edits = shown(json!({"title": "Edit", "content": edits}));
+        assert!(edits.ends_with("\n/w/auth.rs\nreturn true;\nInstead of:\nverify(it)"), "{edits}");
+        let near = json!({"description": "see /w/a.example, not evil"});
+        assert!(shown(json!({"title": "Edit", "rawInput": near, "content": edit})).ends_with("\n/w/a\nevil"));
         let gone = json!([{"type": "diff", "path": "/w/a", "oldText": "check();", "newText": ""}]);
         let gone = json!({"title": "Edit", "content": gone, "locations": [{"path": "/w/a"}, {"path": "/w/b"}]});
         assert_eq!(shown(gone), "Edit\n/w/a\nInstead of:\ncheck();\n/w/b");

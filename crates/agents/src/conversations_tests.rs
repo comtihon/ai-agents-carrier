@@ -173,3 +173,13 @@ async fn a_changed_definition_makes_a_running_agent_outdated() {
     bench.agents.put(&agent).await.unwrap();
     assert!(!conversations.is_current("a", &place).await.unwrap());
 }
+
+#[tokio::test]
+async fn an_agent_its_machine_does_not_know_any_more_has_ended() {
+    for (refusal, is_gone) in [("unknown connection c1", true), ("connection c1 has ended", true), ("busy", false)] {
+        let bench = Bench::new().await;
+        let conversations = conversations(&bench, on_m()).await;
+        bench.hub.set_answering("m", json!({"error": {"code": -32602, "message": refusal}}));
+        assert_eq!(conversations.end(&json!(working())).await.unwrap().is_none(), is_gone, "{refusal}");
+    }
+}

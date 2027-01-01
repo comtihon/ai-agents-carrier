@@ -15,6 +15,10 @@ use crate::runners::RunnerHub;
 /// The quota of an account is stored at most this often.
 const STORE_QUOTA_EVERY: Duration = Duration::from_secs(60);
 
+/// How long something may take to get on its way while the machine is away.
+/// Whoever waits does not see meanwhile that the person ends the turn.
+const SEND_WITHIN: Duration = Duration::from_secs(10);
+
 /// How to find the session again, for a later process or agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TalkPlace {
@@ -99,6 +103,9 @@ pub struct Talk {
     /// What the agent last said about its limit, which explains a failure.
     rate_limit: Option<Value>,
     is_prompted: bool,
+    /// Answers given in this turn. They are on their way even if that took
+    /// too long to wait for.
+    answered: Vec<(Value, Option<String>)>,
     /// Its process ended. The proxy keeps the connection all the same, and
     /// answers whatever is asked over it with an error.
     has_exited: bool,
@@ -189,6 +196,7 @@ impl Talk {
             quota_stored: None,
             rate_limit: None,
             is_prompted: false,
+            answered: Vec::new(),
             has_exited: false,
         }
     }
@@ -225,7 +233,7 @@ impl Talk {
         let (connection, events) = (&self.connection, &mut self.events);
         let mut meanwhile = Vec::new();
         let answer = {
-            let answer = connection.request("session/set_config_option", params, minutes(2));
+            let answer = connection.request("session/set_config_option", params, Duration::from_secs(30));
             tokio::pin!(answer);
             loop {
                 tokio::select! {
@@ -248,22 +256,33 @@ impl Talk {
         let params = json!({ "sessionId": self.about.place.session_id, "prompt": prompt });
         self.is_prompted = true;
         self.connection.follow("session/prompt", params);
-        Ok(self.connection.flushed().await?)
+        self.sent().await
     }
 
-    pub async fn interrupt(&self) -> Result<()> {
+    /// Ask the agent to end the turn, as soon as it can be reached.
+    pub fn interrupt(&self) {
         self.connection.notify("session/cancel", json!({ "sessionId": self.about.place.session_id }));
-        Ok(self.connection.flushed().await?)
     }
 
-    /// Answer [`Said::Ask`] with the id of an option, or call it off.
-    pub async fn answer(&self, id: &Value, option: Option<&str>) -> Result<()> {
+    async fn sent(&self) -> Result<()> {
+        let late = |_| Error::Unavailable("the machine of the agent does not answer".into());
+        Ok(tokio::time::timeout(SEND_WITHIN, self.connection.flushed()).await.map_err(late)??)
+    }
+
+    /// Answer [`Said::Ask`] with the id of an option, or call it off. After an
+    /// error it is not known to have arrived: repeat it.
+    pub async fn answer(&mut self, id: &Value, option: Option<&str>) -> Result<()> {
+        let answer = (id.clone(), option.map(str::to_owned));
+        if self.answered.contains(&answer) {
+            return self.sent().await;
+        }
         let outcome = match option {
             Some(option) => json!({ "outcome": "selected", "optionId": option }),
             None => json!({ "outcome": "cancelled" }),
         };
         self.connection.respond(id.clone(), Ok(json!({ "outcome": outcome })));
-        Ok(self.connection.flushed().await?)
+        self.answered.push(answer);
+        self.sent().await
     }
 
     /// What the agent says next; `None` when the connection or the agent is
@@ -290,8 +309,9 @@ impl Talk {
         let Self { connection, events, about, .. } = self;
         // What it still says must not hold up the end.
         drop(events);
-        connection.shut_down().await;
+        // First: the machine may be away, and then its end takes a while.
         revoke(&about.desk, &about.place.scope).await;
+        connection.shut_down().await;
     }
 
     fn take(&mut self, Arrived { frame, event }: Arrived) {
@@ -338,6 +358,7 @@ impl Talk {
 
     fn ended(&mut self, result: Result<Value, AcpError>) -> Ended {
         self.is_prompted = false;
+        self.answered.clear();
         self.report_quota(true);
         let error = match result {
             Ok(result) => {

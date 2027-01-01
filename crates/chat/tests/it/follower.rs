@@ -458,3 +458,50 @@ async fn an_agent_whose_definition_changed_is_started_anew() {
     assert_eq!(agent.opened, [None, Some(json!({"connection": 0, "version": 0}))]);
     assert!(agent.connections[0].is_none() && agent.connections[1].is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_permission_between_two_turns_is_refused_and_holds_nothing_up() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    process.send(&id, "build", false).await;
+    until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::Idle).await;
+    machine.says(ask());
+    until(&machine, "refusal", |agent| agent.answers == [(json!(7), None)]).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(process.snapshot(&id).await.session.session.state, SessionState::Idle);
+    process.send(&id, "more", false).await;
+    until(&machine, "second prompt", |agent| agent.prompts == ["build", "more"]).await;
+    assert_eq!(machine.agent().answers.len(), 1);
+    let EntryKind::Notice { text, .. } = &process.entries(&id).await[1].kind else { panic!() };
+    assert!(text.ends_with("refused it: rm -r build"), "{text}");
+}
+
+/// The agent hears neither the answers nor that it should stop.
+#[tokio::test(start_paused = true)]
+async fn a_turn_ends_in_time_while_the_socket_is_down() {
+    for is_closed in [false, true] {
+        let (world, machine) = (world(), Machine::default());
+        let process = Process::start(&world, &machine);
+        let id = process.session().await;
+        process.send(&id, "clean", false).await;
+        until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+        for request in 0..8 {
+            let Update::Ask { title, options, .. } = ask() else { panic!() };
+            machine.says(Update::Ask { request: json!(request), title, options });
+        }
+        process.reaches(&id, SessionState::NeedsYou).await;
+        machine.agent().is_deaf = true;
+        process.chats.interrupt(&user("anna"), &id, &op("stop")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if is_closed {
+            process.chats.close(&user("anna"), &id).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(if is_closed { 15 } else { 90 })).await;
+        assert!(machine.agent().connections[0].is_none());
+        let state = if is_closed { SessionState::Closed } else { SessionState::Idle };
+        assert_eq!(process.snapshot(&id).await.session.session.state, state);
+    }
+}

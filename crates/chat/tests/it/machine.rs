@@ -32,6 +32,8 @@ pub struct Agent {
     pub resumed: usize,
     pub slots: usize,
     pub refuses_prompts: bool,
+    /// Its socket is down: answers do not arrive, and that takes a while to see.
+    pub is_deaf: bool,
     pub is_unreachable: bool,
     /// Nobody may use it any more.
     pub is_forbidden: bool,
@@ -183,6 +185,10 @@ impl AgentLink for Link {
     }
 
     async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
+        if self.machine.agent().is_deaf {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            return Err(Error::Unavailable("the machine does not answer".into()));
+        }
         self.machine.agent().answers.push((request.clone(), option.map(Into::into)));
         Ok(())
     }

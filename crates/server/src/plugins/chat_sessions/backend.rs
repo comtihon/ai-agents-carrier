@@ -163,7 +163,8 @@ impl AgentLink for Link {
     }
 
     async fn interrupt(&mut self) -> Result<()> {
-        self.talk.interrupt().await.map_err(masked)
+        self.talk.interrupt();
+        Ok(())
     }
 
     async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {

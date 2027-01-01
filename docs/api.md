@@ -338,7 +338,9 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
 - A permission request shows everything the agent says about the call, and says so when it is cut (at 16384
   characters). There a value is hidden by its name only if it can be nothing but a credential:
   `token="$(…)"`, `--api-key …`, paths, addresses, branches and plain words stay visible, because nobody should
-  allow what they cannot see.
+  allow what they cannot see. An edit is always shown as a whole.
+- A permission the agent asks for between two turns is refused, and a notice says so: nobody may be there, and
+  the next message must not wait for it.
 
 ## Settings
 
