@@ -19,6 +19,8 @@ const WATCHER: &str = "release-watcher";
 #[derive(Debug, Clone)]
 pub struct ReleasePolicy {
     pub enabled: bool,
+    /// Follow the builds of its `staging` branch instead of the releases.
+    pub staging: bool,
     /// How old a release must be, so that a bad one can be pulled first.
     pub soak: Duration,
     /// Only releases published by one of `bot_logins`, that is by the release
@@ -34,12 +36,27 @@ pub struct ReleaseWatch {
     pub policy: ReleasePolicy,
 }
 
-/// `vX.Y.Z` without a suffix.
-fn version(tag: &str) -> Option<[u64; 3]> {
-    let mut parts =
-        tag.strip_prefix('v')?.split('.').map(|p| p.parse().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
+/// `vX.Y.Z`, or `vX.Y.Z-staging.N`, which comes before the release of that number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Version([u64; 3], u64);
+
+impl Version {
+    const RELEASE: u64 = u64::MAX;
+
+    fn of(tag: &str) -> Option<Self> {
+        let number = |p: &str| p.parse().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit()));
+        let (release, build) = match tag.strip_prefix('v')?.split_once("-staging.") {
+            Some((release, build)) => (release, number(build)?),
+            None => (tag.strip_prefix('v')?, Self::RELEASE),
+        };
+        let mut parts = release.split('.').map(number);
+        let version = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(Self(version, build))
+    }
+
+    const fn is_staging(self) -> bool {
+        self.1 != Self::RELEASE
+    }
 }
 
 impl ReleaseWatch {
@@ -76,6 +93,26 @@ impl ReleaseWatch {
         Ok(state)
     }
 
+    /// Where GitHub tells the newest build of the channel.
+    const fn path(&self) -> &'static str {
+        if self.policy.staging {
+            "releases?per_page=50"
+        } else {
+            "releases/latest"
+        }
+    }
+
+    /// The build in GitHub's answer to [`Self::path`]; null when there is none.
+    fn newest(&self, answer: Value) -> Value {
+        let Value::Array(mut releases) = answer else { return answer };
+        let staging = |release: &Value| {
+            let version = Version::of(release["tag_name"].as_str()?)?;
+            (version.is_staging() && release["draft"] != true).then_some(version)
+        };
+        let newest = (0..releases.len()).filter(|&i| staging(&releases[i]).is_some());
+        newest.max_by_key(|&i| staging(&releases[i])).map_or(Value::Null, |i| releases.swap_remove(i))
+    }
+
     /// Result and message; the inner error is a problem worth telling.
     async fn decide(
         &self,
@@ -84,9 +121,12 @@ impl ReleaseWatch {
         fresh: bool,
     ) -> Result<Result<(&'static str, String), String>> {
         let repository = &self.updates.repository;
+        let path = self.path();
+        // Another channel now: what GitHub said about the last one is no answer.
+        let fresh = fresh || state.get("path").is_none_or(|last| last != path);
         let known = state.get("release").is_some_and(Value::is_object) && !fresh;
         let etag = state.get("etag").and_then(Value::as_str).filter(|_| known).map(str::to_owned);
-        let answer = match self.updates.github("releases/latest", etag.as_deref()).await {
+        let answer = match self.updates.github(path, etag.as_deref()).await {
             Ok(answer) => answer,
             Err(error) => return Ok(Err(format!("could not reach GitHub: {error}"))),
         };
@@ -95,7 +135,8 @@ impl ReleaseWatch {
             304 => {}
             200 => {
                 let etag = answer.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let found: Value = answer.json().await.unwrap_or_default();
+                let found = self.newest(answer.json().await.unwrap_or_default());
+                state.insert("path".into(), json!(path));
                 state.insert("etag".into(), json!(etag));
                 state.insert(
                     "release".into(),
@@ -113,10 +154,13 @@ impl ReleaseWatch {
         }
         let release = state.get("release").cloned().unwrap_or_default();
         let tag = release["tag"].as_str().unwrap_or_default();
-        if release["draft"] == true || release["prerelease"] == true {
+        if self.policy.staging && tag.is_empty() {
+            return Ok(Ok(("no_release", format!("{repository} has no staging build among its last releases"))));
+        }
+        if release["draft"] == true || (release["prerelease"] == true && !self.policy.staging) {
             return Ok(Ok(("skipped", format!("{tag} is a draft or pre-release"))));
         }
-        let Some(new) = version(tag) else {
+        let Some(new) = Version::of(tag).filter(|version| version.is_staging() == self.policy.staging) else {
             return Ok(Ok(("skipped", format!("'{tag}' is not a plain vX.Y.Z release"))));
         };
         let author = release["author"].as_str().filter(|a| !a.is_empty()).unwrap_or("unknown");
@@ -128,7 +172,7 @@ impl ReleaseWatch {
         }
         let default = self.updates.default_release().await?;
         if let Some(default) = &default {
-            if version(&default.tag).unwrap_or_default() >= new {
+            if Version::of(&default.tag).unwrap_or_default() >= new {
                 return Ok(Ok(("current", format!("the default is {}; {tag} is not newer", default.tag))));
             }
         }
