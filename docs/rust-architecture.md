@@ -19,6 +19,7 @@ Dependencies point downwards only.
 | `carrier-integrations` | GitHub, Sentry, gbrain, Slack, Pub/Sub, LLM providers, MCP client, definition repos |
 | `carrier-datasources` | data source definitions, executor, sheets, BigQuery |
 | `carrier-usage` | what was used, counted apart from the runs, and the statistics about it |
+| `carrier-chat` | development chat sessions: transcript, plan, live changes; of carrier it needs only `carrier-core` (not wired into the server yet) |
 | `carrier-auth` | OIDC, permissions, visibility, grants, teams, login script, signed grants |
 | `carrier-store` | storage ports on MongoDB, in memory and on GCS / disk |
 | `carrier-config` | settings and secrets |
