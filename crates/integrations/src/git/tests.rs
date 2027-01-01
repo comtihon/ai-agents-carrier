@@ -364,7 +364,7 @@ async fn skipped_diffs_are_not_lock_files() {
     for (path, skip, expected) in [
         ("a.rs", json!({"add": ["*"]}), false),
         ("Cargo.lock", json!({"add": ["*"]}), true),
-        ("Cargo.lock", json!({"remove": ["*"]}), true),
+        ("Cargo.lock", json!({"remove": ["*"]}), false),
     ] {
         let result = read(&fake(&[file(path, &["+1"])]), json!({"skip_diffs": skip})).await;
         assert_eq!(result["only_locks_or_versions"], expected, "{path} {skip}");

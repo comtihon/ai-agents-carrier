@@ -66,7 +66,7 @@ pub(super) struct SkipDiffs {
     remove: Vec<String>,
 }
 
-pub(super) fn is_lock_file(path: &str) -> bool {
+fn is_lock_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or_default();
     LOCK_FILES.contains(&name)
 }

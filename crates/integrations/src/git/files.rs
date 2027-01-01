@@ -5,7 +5,7 @@ use carrier_net::mask::masker;
 use serde::Serialize;
 
 use super::host::FileDiff;
-use super::skip::{is_lock_file, SkipDiffs};
+use super::skip::SkipDiffs;
 
 /// Only for files the host shows no text of.
 const BINARY: [&str; 30] = [
@@ -73,7 +73,8 @@ pub(super) struct ChangedFile {
     pub hunks: Vec<String>,
     /// Why there is less than the whole diff in `hunks`.
     pub missing: Option<Reason>,
-    /// Nothing but versions a resolver wrote down changed.
+    /// Nothing but versions a resolver wrote down changed, and the workflow
+    /// does not want them to be read.
     pub only_lock: bool,
 }
 
@@ -120,7 +121,7 @@ impl ChangedFile {
             }
         };
         Self {
-            only_lock: status == "modified" && previous.is_none() && is_lock_file(path),
+            only_lock: status == "modified" && previous.is_none() && unwanted == Some(Reason::LockFile),
             hunks: patch.filter(|_| unwanted.is_none()).map(|patch| hunks(&masked(patch))).unwrap_or_default(),
             path: masked(path),
             previous: previous.map(masked),

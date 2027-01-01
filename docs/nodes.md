@@ -840,8 +840,8 @@ GitHub is the only one so far; what is special about it is in
   Lock, generated, vendored and binary files leave it `true`, and so do files `skip_diffs.add` leaves
   out: somebody decided that.
 - `only_locks_or_versions` is `true` only when every changed file is a lock file that was changed in
-  place. A changed manifest makes it `false`, whatever changed in it. `skip_diffs` has no influence on
-  it. It does not say that the lock file is harmless: nobody compared it with its manifest.
+  place. A changed manifest makes it `false`, whatever changed in it. A lock file that
+  `skip_diffs.remove` shows makes it `false`, too; `skip_diffs.add` has no influence. It does not say that the lock file is harmless: nobody compared it with its manifest.
 - `previous` is carrier's last review with a text, and `null` when there is none or somebody else edited
   it. `verdict` is `approve`, `request_changes` or `comment`, also after the review was taken back
   (`dismissed`).
