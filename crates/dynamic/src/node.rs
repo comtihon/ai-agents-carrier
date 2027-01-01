@@ -39,6 +39,7 @@ pub(crate) struct DynamicNode {
     pub request_template: Option<String>,
     pub chat: ChatAddon,
     pub config: DynamicConfig,
+    pub wants_solution: bool,
     pub workflow: WorkflowScope,
     pub owner_id: Option<String>,
 }

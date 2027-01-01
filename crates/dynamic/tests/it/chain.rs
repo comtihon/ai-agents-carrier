@@ -165,6 +165,19 @@ async fn a_stuck_job_goes_on_with_what_a_person_agreed_to() {
     assert_eq!((&result(&run)["status"], &result(&run)["needs_human_solution"]), (&json!("needs_human"), &solution));
 }
 
+/// Agents are asked for a solution only where somebody does something with it.
+#[tokio::test]
+async fn a_solution_is_asked_for_only_when_it_is_used() {
+    let uses = json!({"output_mapping": {"needs_human_solution": "solution"}});
+    for (more, wanted) in [(json!({}), false), (json!({"ask_when_stuck": true}), true), (uses, true)] {
+        let world = World::new().await;
+        completed(&world.run(with(json!({"plan": [code("a", &[])], "automation": "bypass"}), more)).await);
+        let told = world.workers.input("a", 1)["instructions"].as_str().unwrap().contains("proposed_solution");
+        let returns = json!(world.workers.task("a", 1).step).to_string().contains("proposed_solution");
+        assert_eq!((told, returns), (wanted, wanted));
+    }
+}
+
 /// Validators that never agree get another round when a person wants one.
 #[tokio::test]
 async fn a_person_can_grant_another_review() {

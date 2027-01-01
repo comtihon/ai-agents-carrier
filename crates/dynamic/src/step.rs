@@ -11,7 +11,7 @@ use carrier_agents::step::WorkflowScope;
 use carrier_core::model::{AgentDefinition, Run, RunStatus, WorkflowDefinition};
 use carrier_core::ports::{ChatAddon, LlmProvider, Notifier, Repository, RunFilter, RunListener, RunStore};
 use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
-use carrier_core::{Object, Result, Value};
+use carrier_core::{json, Object, Result, Value};
 use carrier_expr::python_str;
 use carrier_graph::Node;
 
@@ -20,6 +20,9 @@ use crate::crew::{Crew, Pace};
 use crate::job::JobAgent;
 use crate::ledger::{Ledger, TokenEntry};
 use crate::node::DynamicNode;
+
+/// The output with what an agent proposed when the step ended without a person.
+const SOLUTION: &str = "needs_human_solution";
 
 /// The LLM that plans, where a step does not name its own.
 #[derive(Clone)]
@@ -111,6 +114,8 @@ impl Dynamic {
             output_mapping: mapping.into_iter().map(|(from, to)| (from, python_str(&to))).collect(),
             request_template: around.request_template.filter(|t| !t.is_empty()),
             chat: around.chat,
+            // Without the option the solution is only an output, for a workflow that asks itself.
+            wants_solution: config.ask_when_stuck || json!(workflow).to_string().contains(SOLUTION),
             config,
             workflow: WorkflowScope::of(workflow),
             owner_id: workflow.ownership.owner_id.clone(),
@@ -171,7 +176,7 @@ impl RunListener for JobsEnd {
 /// One entry of `approval_history`, as every approval step records it.
 pub(crate) fn approval_entry(step_id: &str, verdict: &carrier_core::interrupt::Decision) -> Value {
     let corrections: Option<&Object> = Some(&verdict.corrections).filter(|c| !c.is_empty());
-    carrier_core::json!({
+    json!({
         "step_id": step_id,
         "approved": verdict.approved,
         "reason": verdict.reason,

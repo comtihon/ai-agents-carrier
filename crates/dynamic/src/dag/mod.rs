@@ -43,6 +43,8 @@ pub(crate) struct Scope {
     /// Whom the tokens are counted for.
     pub account: Account,
     pub config: DynamicConfig,
+    /// Somebody does something with a `proposed_solution`.
+    pub wants_solution: bool,
     pub request: String,
     pub roster: String,
     /// Agent → the quota it shares with others.

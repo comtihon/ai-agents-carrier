@@ -15,18 +15,18 @@ const WHEN_STUCK: &str = "\n\nIf only a person can remove what stops you (`needs
     no. Never propose to weaken a check, a permission or a rule without saying so.";
 
 /// Fields an agent is asked to return.
-pub(crate) fn output_fields(job: &Job) -> impl Iterator<Item = &'static str> {
+pub(crate) fn output_fields(job: &Job, wants_solution: bool) -> impl Iterator<Item = &'static str> {
     let fields: &'static [&'static str] = match job.category {
-        JobCategory::Planning => &["summary", "plan", "delegate", STUCK],
+        JobCategory::Planning => &["summary", "plan", "delegate"],
         JobCategory::Execution => {
-            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change", STUCK]
+            &["summary", "branch", "head_sha", "artifacts", "delegate", "outside_change", "proposed_change"]
         }
-        JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary", STUCK],
-        JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate", STUCK],
+        JobCategory::Validation => &["verdict", "feedback", "handback_to", "summary"],
+        JobCategory::Integration => &["summary", "branch", "head_sha", "conflicts", "delegate"],
     };
     // A validator may only ask when somebody is there to answer it.
     let asks = (job.category == JobCategory::Validation && job.helper.is_some()).then_some("delegate");
-    fields.iter().copied().chain(asks)
+    fields.iter().copied().chain(wants_solution.then_some(STUCK)).chain(asks)
 }
 
 /// Fields it must return. The others stay optional: an agent must not make up
@@ -106,7 +106,8 @@ impl Dag<'_> {
             (_, true) => MAY_ASK,
             _ => "",
         };
-        add("instructions", (instructions(job.category).to_owned() + WHEN_STUCK + extra).into());
+        let when_stuck = if self.scope.wants_solution { WHEN_STUCK } else { "" };
+        add("instructions", (instructions(job.category).to_owned() + when_stuck + extra).into());
         let upstream: Object = job
             .depends_on
             .iter()
