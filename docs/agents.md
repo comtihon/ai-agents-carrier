@@ -19,6 +19,8 @@ MCP (`create_agent`, `update_agent`, …) and the UI.
 | `description` | What the agent is for. Shown in the UI and given to the dynamic-workflow dispatcher, which picks agents for jobs by it. **Not** sent to the agent. |
 | `roles` | What the agent can work as, such as `[reviewer, tester]`. Workflows that ask for a role find it by them. See [Roles](#roles). |
 | `managed_by` | `integration:<name>` on an agent an integration [ships](integration-packs.md#setups), else `null`. Set by the server only. |
+| `builtin` | Comes with carrier. Set by the server only. See [the built-in agents](#the-built-in-agents). |
+| `capabilities` | `{git: read}` or `{git: write}` on built-in agents: they get the tools of the git integration that is configured, not of a server named here. Set by the server only. |
 | `default_runtime` | Where the agent runs: `local`, `docker`, `k8s`, `runner` or `pool`. See [Runtimes](#runtimes). Default `local`. |
 | `protocol` | How carrier talks to the agent process: `http-poll` (the pi-cloud-agent HTTP API, the default) or `acp` ([Agent Client Protocol](acp-agents.md) through acp-web-proxy). `runner` and `pool` agents are always `acp`. |
 | `acp_agent` | ACP only: which agent of the proxy's config to launch (`claude`, `codex`, `pi`, …). Empty: the proxy's default agent. |
@@ -50,9 +52,53 @@ without an owner: everybody who may write could change what those do. To use suc
 an agent anyway, name it in the workflow without a role, or let the workflow's owner make
 their own.
 
+A workflow names an agent for when nobody has the role (`agent_id`). If that is a
+[built-in one](#the-built-in-agents), it comes before other shipped agents, and after those of
+people. Otherwise a built-in agent is never found by its role.
+
+## The built-in agents
+
+Three agents for work on code come with carrier. They know no particular git host and replace
+`github-coder` and `github-reviewer`, which earlier versions shipped.
+
+| Agent | What it does | Roles | Git |
+|---|---|---|---|
+| `carrier-coder` | Repairs a change request on its own branch: the smallest fix at the cause, and no check is loosened | `coder` | write |
+| `carrier-validator` | Judges a change request as a whole: does it do what it says, do the tests prove it, does what depends on it still fit | `reviewer`, `validator` | read |
+| `carrier-bug-spotter` | Looks for bugs in the lines that changed, tries to refute each, and fails the change only for one that has to be fixed | `bug-spotter` | read |
+
+**When they are there.** Carrier creates them as soon as a git integration (today: the GitHub
+App) is configured, and when a [setup](integration-packs.md#setups) needs them. A super admin can
+do it without an integration: `POST /api/v1/agents/builtin/open`. They do nothing until a workflow
+uses them. Carrier never touches an agent of yours that has one of these ids, and then says so
+instead of creating its own.
+
+**Who sees them.** Super admins only, like everything an
+[integration ships](integration-packs.md#who-sees-it). The workflows of an integration's pack may
+use those they name.
+
+**What is yours and what is carrier's.** Name, description, roles, prompt (`system_prompt`) and
+`capabilities` belong to carrier and change with its version; a `PUT` with another text for them is
+refused (422), one that leaves them out keeps them. Everything else is yours and stays through every
+update and restart: runtime, model, the other keys of `agent_input`, limits, add-ons, owner. Put rules
+of your own into `agent_input.additional_instructions`; carrier adds them after its prompt. The
+agents cannot be deleted.
+
+**Tools.** `git: read` and `git: write` become the MCP server `github` with the
+[tools and permissions](github.md#agent-access-levels) the agents shipped before had. A step's
+`mcp_access` narrows them, and an add-on for the same server does not widen them. Without a
+configured App, without that server in `MCP_INTEGRATIONS`, without `MCP_BROKER_ENABLED=true`, or when
+the step denies the server, the agent does not start, and the step says what is missing.
+
+Without a runtime of its own such an agent runs on the workflow owner's runtime in a dynamic step,
+like the default agent.
+
+Coming from `github-coder` and `github-reviewer`? See
+[moving to the built-in agents](integration-packs.md#move-to-built-in).
+
 ## The built-in default agent
 
-Every carrier has one agent of its own, `carrier-default` ("Default agent"). It
+Every carrier has a general-purpose agent, `carrier-default` ("Default agent"). It
 is created at startup and put back as carrier defines it on every start, so it
 cannot be edited, shared or deleted (the API answers 403). It names no provider
 and no model: a general-purpose role that runs wherever it is placed.
@@ -83,8 +129,8 @@ and no model: a general-purpose role that runs wherever it is placed.
 ### Roles
 
 `roles` says what an agent is good for. An agent can be given the roles on the list that super admins keep
-(section `agents` of `/api/v1/settings`); it begins with `coder`, `reviewer`, `validator`, `researcher` and those in
-use. An agent keeps a role that is taken off the list.
+(section `agents` of `/api/v1/settings`); it begins with `coder`, `reviewer`, `validator`, `bug-spotter`, `researcher` and
+those in use. An agent keeps a role that is taken off the list.
 
 ### agent_input
 
@@ -97,6 +143,7 @@ are also read by carrier:
 | Key | Used for |
 |---|---|
 | `system_prompt` | The agent's system prompt. Carrier appends to it: a compression instruction, an *Output Protocol* section when the step has an `output_mapping`, and a shared-memory section when the agent has gbrain access. How an ACP agent gets it: [System prompt](acp-agents.md#system-prompt). |
+| `additional_instructions` | [Built-in agents](#the-built-in-agents) only: your own rules, added after carrier's prompt. |
 | `model` | The model, for every kind of agent. A `model` in `acp_config_options` or `claude_code_options` is moved here when the agent is saved. |
 | `llm_provider` | Name of an entry in `LLM_INTEGRATIONS`. Carrier adds its `llm_base_url` and `llm_api_key_env` to `extra`. With the credential broker on, `llm_base_url` is carrier's `/llm-proxy/<name>`, and an agent without a `model` that carrier starts itself gets the provider's `default_model`. Default: `LLM_PROVIDER`. |
 | `compression_level` | Output compression instruction; a step's `compression_level` wins. Default `none`. |
