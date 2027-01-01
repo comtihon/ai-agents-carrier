@@ -30,6 +30,7 @@ impl AccessPolicy for Everybody {
     }
 }
 
+const BUILTIN: [&str; 3] = ["carrier-bug-spotter", "carrier-coder", "carrier-validator"];
 const PULLS: &str = "POST /repos/acme/api/pulls";
 
 struct World {
@@ -139,10 +140,16 @@ async fn only_what_was_selected_is_installed() {
     let before = world.look(json!({})).await;
     assert!(before.suggested && before.setups.iter().all(|s| !s.installed));
     assert_eq!(world.service.seed().await, Vec::<String>::new());
-    assert_eq!(world.ids().await, (vec![], vec![]));
+    // The built-in agents are there from the first git integration on; alone they do nothing.
+    assert_eq!(world.ids().await, (BUILTIN.map(String::from).into(), vec![]));
 
     let applied = world.apply(&["review"], false).await.unwrap();
-    assert_eq!(world.ids().await, (vec!["github-reviewer".into()], vec!["github-review-pull-requests".into()]));
+    let named: Vec<&str> = applied.agents.iter().map(|agent| agent.id.as_str()).collect();
+    assert_eq!(named, ["carrier-validator", "carrier-bug-spotter"]);
+    assert_eq!(
+        world.ids().await,
+        (BUILTIN.map(String::from).into(), vec!["github-review-pull-requests".to_owned()])
+    );
     assert_eq!(applied.rules, ["carrier: review pull requests"]);
     let rules = world.rules().await;
     assert_eq!((rules.len(), &rules[0]["repos"]), (1, &json!(["acme/api"])));

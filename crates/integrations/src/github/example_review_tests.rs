@@ -4,11 +4,25 @@ use super::*;
 
 const REVIEW: &str = include_str!("../../packs/github/review-pull-requests.yaml");
 
-pub(super) fn verdict(verdict: &str, feedback: &str) -> Result<Object, NodeError> {
-    let output = json!({"verdict": verdict, "summary": "Adds a button.", "feedback": feedback});
-    let approved = verdict == "pass";
-    Ok(object(json!({"review": {"jobs": {"review": {"output": output}}}, "approved": approved})))
+/// What the step says when the two reviewers answered like that. `null`: one
+/// gave no answer.
+fn answers(review: Value, bugs: Value) -> Result<Object, NodeError> {
+    let approved = [&review, &bugs].iter().all(|output| output["verdict"] == "pass");
+    let jobs = json!({"review": {"output": review}, "bugs": {"output": bugs}});
+    Ok(object(json!({"review": {"jobs": jobs}, "approved": approved})))
 }
+
+fn says(verdict: &str, summary: &str, feedback: &str) -> Value {
+    json!({"verdict": verdict, "summary": summary, "feedback": feedback})
+}
+
+/// The validator decides; the bug spotter found nothing.
+pub(super) fn verdict(verdict: &str, feedback: &str) -> Result<Object, NodeError> {
+    answers(says(verdict, "Adds a button.", feedback), says("pass", "No bugs found.", ""))
+}
+
+/// The text of the approval after [`verdict`] `pass`.
+pub(super) const APPROVAL: &str = "Adds a button.\n\nNo bugs found.";
 
 impl World {
     pub(super) async fn reviewing(checks: Value) -> Self {
@@ -36,7 +50,7 @@ async fn what_the_reviewer_passed_is_approved_for_its_commit() {
     world.visit("review", |_| verdict("pass", ""));
     let run = world.run().await;
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
-    assert_eq!(world.posted().await, [("APPROVE".into(), "abc123".into(), "Adds a button.".into())]);
+    assert_eq!(world.posted().await, [("APPROVE".into(), "abc123".into(), APPROVAL.into())]);
     assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
 }
 
@@ -62,7 +76,7 @@ async fn a_push_during_the_review_is_reviewed_by_the_same_run() {
         world.visit("review", |_| verdict("pass", ""));
         let run = world.run().await;
         assert_eq!(run.status, RunStatus::Completed);
-        assert_eq!(world.posted().await, [("APPROVE".into(), "newer".into(), "Adds a button.".into())]);
+        assert_eq!(world.posted().await, [("APPROVE".into(), "newer".into(), APPROVAL.into())]);
     }
 }
 
@@ -102,4 +116,70 @@ async fn a_review_that_did_not_happen_fails_the_run() {
     let run = world.run().await;
     assert_eq!((run.status, world.posted().await.len()), (RunStatus::Failed, 0));
     assert!(world.labels().await.is_empty() && world.comments().await.is_empty());
+}
+
+#[tokio::test]
+async fn one_of_the_two_reviewers_is_enough_to_request_changes() {
+    let good = || says("pass", "Adds a button.", "");
+    let bad = |feedback: &str| says("fail", "Adds a button.", feedback);
+    for (review, bugs, text) in [
+        (good(), bad("a.rs:3: bug: panics."), "a.rs:3: bug: panics."),
+        (bad("It is not tested."), good(), "It is not tested."),
+        (bad("It is not tested."), bad("a.rs:3: bug: panics."), "It is not tested.\n\na.rs:3: bug: panics."),
+        (Value::Null, bad("a.rs:3: bug: panics."), "a.rs:3: bug: panics."),
+        (bad("It is not tested."), Value::Null, "It is not tested."),
+    ] {
+        let world = World::reviewing(green()).await;
+        world.visit("review", move |_| answers(review, bugs));
+        world.run().await;
+        assert_eq!(world.posted().await, [("REQUEST_CHANGES".into(), "abc123".into(), text.into())]);
+    }
+}
+
+/// Whichever of them it is, and even if the step called the work approved.
+#[tokio::test]
+async fn a_missing_verdict_never_approves() {
+    let good = || says("pass", "Adds a button.", "");
+    let unclear = || says("unclear", "", "I cannot read it.");
+    for (review, bugs, posted) in [
+        (good(), unclear(), true),
+        (unclear(), good(), true),
+        (good(), Value::Null, false),
+        (Value::Null, good(), false),
+        (Value::Null, Value::Null, false),
+        (good(), json!({}), false),
+    ] {
+        let world = World::reviewing(green()).await;
+        let of = format!("{review} {bugs}");
+        world.visit("review", move |_| {
+            let mut state = answers(review, bugs)?;
+            state.insert("approved".into(), json!(true));
+            Ok(state)
+        });
+        let run = world.run().await;
+        let expected = [("COMMENT".to_owned(), "abc123".to_owned(), "I cannot read it.".to_owned())];
+        assert_eq!(world.posted().await, expected[..usize::from(posted)], "{of}");
+        // Without anything to say the run fails, and `github.reconcile` repeats it.
+        assert_eq!(run.status, if posted { RunStatus::Completed } else { RunStatus::Failed }, "{of}");
+    }
+    // A job that is not there at all, as in an edited workflow.
+    let world = World::reviewing(green()).await;
+    world.visit("review", |_| {
+        Ok(object(json!({"review": {"jobs": {"review": {"output": {"verdict": "pass"}}}}, "approved": true})))
+    });
+    let run = world.run().await;
+    assert_eq!((run.status, world.posted().await.len()), (RunStatus::Failed, 0));
+}
+
+/// Both passed, but the step is not done: nobody may take that for a yes.
+#[tokio::test]
+async fn two_verdicts_without_the_steps_approval_are_not_enough() {
+    let world = World::reviewing(green()).await;
+    world.visit("review", |_| {
+        let mut state = verdict("pass", "Something is open.")?;
+        state.insert("approved".into(), json!(false));
+        Ok(state)
+    });
+    world.run().await;
+    assert_eq!(world.posted().await, [("COMMENT".into(), "abc123".into(), "Something is open.".into())]);
 }

@@ -23,7 +23,8 @@ impl GitHubNode {
     ) -> Result<Done> {
         let of = |template: &Option<String>| render(template.as_ref(), &ctx.state);
         let (head, base) = (of(&self.config.expected_head_sha), of(&self.config.expected_base_branch));
-        let body = cut(&of(&self.config.text), MAX_COMMENT);
+        // What several agents say is put together with lines between it.
+        let body = cut(of(&self.config.text).trim(), MAX_COMMENT);
         let review =
             Review { verdict: self.config.verdict.unwrap_or(Verdict::Comment), head: &head, base: &base, text: &body };
         let app = self.as_app(Place::Review { number, base: &base });
@@ -49,7 +50,7 @@ impl GitHubNode {
                         run_id: ctx.run_id.clone(),
                         head: head.clone(),
                         base: base.clone(),
-                        text: cut(&of(&self.config.approve_when_ready), MAX_COMMENT),
+                        text: cut(of(&self.config.approve_when_ready).trim(), MAX_COMMENT),
                     };
                     followups.hold(&held).await?;
                 }

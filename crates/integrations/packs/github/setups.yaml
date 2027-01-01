@@ -2,7 +2,7 @@
 # Nothing here works before somebody selects it: when the App comes from the environment,
 # its workflows are there from the start, but switched off.
 #
-# `agents`: the shipped agents its workflows name for the places nobody else
+# `agents`: the built-in agents its workflows name for the places nobody else
 # takes. `needs`: prerequisites, by the names in src/github/setups/needs.rs.
 # `at_least`: versions of workflows without which the setup does not work.
 # `rules`: routing rules as in docs/github.md, without the repositories; the
@@ -11,13 +11,13 @@
 - key: review
   name: Review pull requests
   description: >-
-    A reviewer reads every pull request, then carrier approves it or comments
-    what has to change. It looks up tickets named in the description when you
+    A validator judges every pull request and a bug spotter looks for bugs in
+    it, then carrier approves it or comments what has to change. The validator looks up tickets named in the description when you
     have an agent with the role "researcher", but not in public repositories.
     Updates of Dependabot are left to
     "Keep dependencies up to date" where that is set up.
   workflows: [review-pull-requests]
-  agents: [github-reviewer]
+  agents: [carrier-validator, carrier-bug-spotter]
   needs: [app, repositories, permissions, tool_server, researcher]
   rules:
     - name: "carrier: review pull requests"
@@ -42,7 +42,7 @@
     When the base branch itself is broken, carrier opens one pull request that
     repairs it, and the others wait for that.
   workflows: [fix-pull-requests]
-  agents: [github-coder, github-reviewer]
+  agents: [carrier-coder, carrier-validator]
   # Without `reruns` a coder finds out what carrier could have asked GitHub.
   needs: [app, repositories, permissions, tool_server, workflows_app, reruns]
   rules:
@@ -127,7 +127,7 @@
   workflows: [update-forks, fix-pull-requests, check-fork-update]
   # Version 1 approves without the commit the merge workflow asks for.
   at_least: {fix-pull-requests: 2}
-  agents: [github-coder, github-reviewer]
+  agents: [carrier-coder, carrier-validator]
   needs: [app, repositories, permissions, tool_server, forks, fork_merge_workflow, workflows_app, reruns]
   options:
     - key: schedule
