@@ -18,6 +18,7 @@ use crate::gbrain::{
     BrainCallStep, BrainDeps, BrainMaintenanceStep, BrainNextItemStep, Brains, BrainsConfig, ServerJobs,
     ServerJobsDeps, GBRAIN_TRIGGER,
 };
+use crate::git::GitStep;
 use crate::github::fixture::Hub;
 use crate::github::{GitHubStep, GitHubTrigger};
 use crate::sentry::{Sentry, SentryDeployment, SentryDeps, SentryStep, SENTRY_TRIGGER};
@@ -33,11 +34,12 @@ const ELSEWHERE: [(&str, bool); 6] = [
     ("llm", true),
     ("python", false),
 ];
-const OURS: [&str; 8] = [
+const OURS: [&str; 9] = [
     "gbrain_call",
     "gbrain_events",
     "gbrain_maintenance",
     "gbrain_next_item",
+    "git",
     "github",
     "github_trigger",
     "sentry",
@@ -94,6 +96,7 @@ fn definitions(hub: &Hub) -> Definitions {
         Arc::new(BrainNextItemStep),
         Arc::new(SENTRY_TRIGGER),
         Arc::new(SentryStep::new(sentry, hub.effects.clone())),
+        Arc::new(GitStep::new(vec![hub.github.clone()])),
         Arc::new(GitHubTrigger::new(hub.github.clone())),
         Arc::new(GitHubStep::new(hub.github.clone(), hub.effects.clone())),
     ];

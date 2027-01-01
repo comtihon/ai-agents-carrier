@@ -79,8 +79,9 @@ impl Name {
     }
 
     fn why_step(self, parts: &Parts, step: &Step) -> Option<String> {
-        // `github`, `github_trigger`, `gbrain_call`, …
-        if step.kind.split(['_', '-']).next() == Some(self.id()) {
+        // `github`, `github_trigger`, `gbrain_call`, …; GitHub is the only host `git` can read from.
+        let is_git = self == Self::GitHub && step.kind == "git";
+        if is_git || step.kind.split(['_', '-']).next() == Some(self.id()) {
             return Some(format!("step '{}' ({})", step.id, step.kind));
         }
         let tool = step.config.get("tool").and_then(Value::as_str).filter(|_| step.kind == "mcp")?;

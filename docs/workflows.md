@@ -233,7 +233,7 @@ Steps fail in one of three ways. Which one applies is listed per node in the
    `data_source`, `workflow`.
 
 `ignore_errors: true` turns case 1 or 2 into case 3 on the steps that support
-it: `slack`, `pubsub_publish`, `sentry` and agent steps. The step is still
+it: `slack`, `pubsub_publish`, `git`, `sentry` and agent steps. The step is still
 marked `failed`, and the run ends with `outcome: completed_with_errors` (see
 [Run status and outcome](#run-status-and-outcome)). `http_call` has
 `ignore_http_errors`. `execute` has the opposite switch, `stop_on_failure`.

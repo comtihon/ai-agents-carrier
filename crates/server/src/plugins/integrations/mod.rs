@@ -23,6 +23,7 @@ use carrier_integrations::gbrain::{
     BrainCallStep, BrainDeps, BrainEvents, BrainMaintenanceStep, BrainNextItemStep, Brains, PollEventsJob, ServerJobs,
     ServerJobsDeps, GBRAIN_TRIGGER,
 };
+use carrier_integrations::git::GitStep;
 use carrier_integrations::github::setups::{self, GitHubScopes, GitHubSetups};
 use carrier_integrations::github::{
     GitHub, GitHubDeps, GitHubStep, GitHubTrigger, MergeQueueJob, ReconcileJob, ReleaseClaimsJob, Router, WaitChecksJob,
@@ -236,6 +237,7 @@ impl IntegrationsPlugin {
 fn step_types(base: &Base, parts: &Parts) -> Vec<Arc<dyn StepType>> {
     let effects = Effects::new(base.store.key_values());
     vec![
+        Arc::new(GitStep::new(vec![Arc::clone(&parts.github) as _])),
         Arc::new(GitHubTrigger::new(Arc::clone(&parts.github))),
         Arc::new(GitHubStep::new(Arc::clone(&parts.github), effects.clone()).starting_runs(Arc::clone(&parts.router))),
         Arc::new(SENTRY_TRIGGER),

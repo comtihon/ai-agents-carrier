@@ -33,6 +33,10 @@ async fn an_integration_names_what_needs_it() {
         (&sentry["configured"], &sentry["enabled"], &sentry["deletable"]),
         (&json!(true), &json!(true), &json!(false))
     );
+    let read = json!({ "id": "read", "type": "git", "operation": "read_change" });
+    save(&api, gated("reading", Some(read))).await;
+    let github = api.get(&path("github", "dependents")).await.expect(200);
+    assert_eq!(github["workflows"][0]["reason"], "step 'read' (git)", "{github}");
     let gbrain = api.get(&path("gbrain", "dependents")).await.expect(200);
     assert_eq!((&gbrain["configured"], &gbrain["agents"][0]["id"]), (&json!(false), &json!("writer")));
     api.get(&path("slack", "dependents")).await.expect(404);
