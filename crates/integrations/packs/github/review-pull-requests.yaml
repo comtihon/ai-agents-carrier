@@ -5,16 +5,18 @@
 # by hand, upload this file.
 #
 # What it does
-#   An agent reviews the pull request and answers with a verdict; it can only
-#   read. When the description names a ticket or something else outside the
-#   repository, it asks an agent with the role `researcher`. Without one the
-#   review goes on and says what could not be looked up.
+#   Two agents look at the pull request at the same time, and can only read: a
+#   validator judges the change as a whole, and a bug spotter looks for bugs in
+#   the lines that changed. Each answers with a verdict. When the description
+#   names a ticket or something else outside the repository, the validator asks an
+#   agent with the role `researcher`. Without one the review goes on and says what
+#   could not be looked up.
 #
-#   carrier approves only when the verdict is pass, the checks are green (or
+#   carrier approves only when both verdicts are pass, the checks are green (or
 #   there are none), GitHub can merge the pull request, and its head and base
-#   branch still are what was reviewed. When the verdict is fail, it requests
-#   changes with the findings. Checks that are not green, a conflict or a review
-#   without a verdict are no reason for that: they become a comment. A push or a
+#   branch still are what was reviewed. When one of them is fail, it requests
+#   changes with the findings of both. Checks that are not green, a conflict or a
+#   review without a verdict are no reason for that: they become a comment. A push or a
 #   new base branch takes back carrier's earlier approval and starts a new review,
 #   also in the middle of one. A request for changes stays until a review passes.
 #   It never merges.
@@ -32,8 +34,9 @@
 #     changes on its own pull request, so such a review becomes a comment.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
-#   - An agent with the role `reviewer`, `validator` or `tester`. Yours come
-#     first, else the shipped `github-reviewer` does it.
+#   - An agent with the role `reviewer`, `validator` or `tester`, and another one
+#     with the role `bug-spotter`. Yours come first, else the built-in
+#     `carrier-validator` and `carrier-bug-spotter` do it.
 #   - Optional: an agent with the role `researcher` that can read your tickets.
 #     It is asked only in private repositories and for pull requests of people;
 #     `research_in_public_repos` of the GitHub policy allows public ones.
@@ -46,7 +49,9 @@
 #     says reaches agents that can read your tickets.
 id: review-pull-requests
 default_key: review-pull-requests
-pack_version: "2"
+pack_version: "3"
+# An installed earlier version stays until somebody recreates the workflow.
+keeps_earlier: true
 name: "Review pull requests"
 description: >-
   Reviews every pull request, then approves it or requests changes.
@@ -80,7 +85,8 @@ steps:
           actions: read
           metadata: read
     agent_pool:
-      - {agent_id: github-reviewer, role: [reviewer, validator, tester], categories: [validation]}
+      - {agent_id: carrier-validator, role: [reviewer, validator, tester], categories: [validation]}
+      - {agent_id: carrier-bug-spotter, role: bug-spotter, categories: [validation]}
       # What it finds can end up in the review, so not where strangers read it
       # or write what it is asked. Unknown counts as no.
       - role: researcher
@@ -90,19 +96,29 @@ steps:
     plan:
       - id: review
         category: validation
-        agent_id: github-reviewer
+        agent_id: carrier-validator
         helper: researcher
-        title: Review the pull request
+        title: Judge the pull request
         prompt: >-
-          Review the pull request in the request at exactly the head commit named there: its title and
-          description, the complete diff and the code around it. Check that it does what it says,
-          breaks nothing and is tested. If the title or the description names a ticket, a document or
-          something else outside the repository that says what the change is for, and you cannot read
-          it yourself, ask for it with delegate: name it and say what you want to know. Do not review
+          Judge the pull request in the request as a whole, at exactly the head commit named there: does it
+          do what its title and description say, is that tested, and does it break nothing around it?
+          Somebody else searches the diff for bugs. If the title or the description names a ticket, a
+          document or something else outside the repository that says what the change is for, and you cannot
+          read it yourself, ask for it with delegate: name it and say what you want to know. Do not review
           the checks, carrier looks at them. Verdict pass if it can be merged as it is, else fail. In
-          summary say in a few sentences what the change does and what you checked. In feedback list
-          every problem with file and line and what has to change. Say in both what you could not
-          look up. Change nothing.
+          summary say in a few sentences what the change does and what you checked. In feedback list every
+          problem with file and line and what has to change. Say in both what you could not look up.
+          Change nothing.
+      - id: bugs
+        category: validation
+        agent_id: carrier-bug-spotter
+        title: Look for bugs in the diff
+        prompt: >-
+          Look for bugs in the diff of the pull request in the request, at exactly the head commit named
+          there. Somebody else judges purpose, tests and checks. Verdict fail only if the change adds a bug
+          that has to be fixed before it is merged, else pass. In feedback list these bugs, one line each:
+          file and line, severity, what goes wrong and the fix. In summary say in one sentence what you looked
+          at, and list smaller risks and questions. Change nothing.
     request_template: |
       Pull request {github_event.pr_url} by {github_event.pr_author} in {github_event.repo},
       branch {github_event.head_branch} into {look.result.base_branch}.
@@ -127,8 +143,18 @@ steps:
       # Nobody else reviews what changed while this run is at work.
       - {when: "ready['result']['head_sha'] != look['result']['head_sha']", next: take_back}
       - {when: "ready['result']['base_branch'] != look['result']['base_branch']", next: take_back}
-      - {when: "review['jobs']['review']['output']['verdict'] == 'fail'", next: request_changes}
-      - {when: "not approved or review['jobs']['review']['output']['verdict'] != 'pass'", next: comment}
+      # One of them is enough to ask for changes, and only both can approve.
+      - when: >-
+          (review['jobs'].get('review', {}).get('output') or {}).get('verdict') == 'fail' or
+          (review['jobs'].get('bugs', {}).get('output') or {}).get('verdict') == 'fail'
+        next: request_changes
+      - when: >-
+          (review['jobs'].get('review', {}).get('output') or {}).get('verdict') != 'pass'
+        next: comment
+      - when: >-
+          (review['jobs'].get('bugs', {}).get('output') or {}).get('verdict') != 'pass'
+        next: comment_bugs
+      - {when: "not approved", next: comment}
       - {when: "ready['result']['checks']['state'] in ['pending', 'unknown']", next: settle}
       - when: "ready['result']['mergeable'] and ready['result']['checks']['state'] in ['green', 'none']"
         next: approve
@@ -140,7 +166,10 @@ steps:
     verdict: approve
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
-    text: "{review.jobs.review.output.summary}"
+    text: |
+      {review.jobs.review.output.summary}
+
+      {review.jobs.bugs.output.summary}
     output_key: given
     next: again
   - id: request_changes
@@ -149,7 +178,10 @@ steps:
     verdict: request_changes
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
-    text: "{review.jobs.review.output.feedback}"
+    text: |
+      {review.jobs.review.output.feedback}
+
+      {review.jobs.bugs.output.feedback}
     output_key: given
     next: again
   # Without findings there is no review: the step fails, and the run is repeated.
@@ -162,6 +194,15 @@ steps:
     text: "{review.jobs.review.output.feedback}"
     output_key: given
     next: again
+  - id: comment_bugs
+    type: github
+    operation: submit_review
+    verdict: comment
+    expected_head_sha: "{look.result.head_sha}"
+    expected_base_branch: "{look.result.base_branch}"
+    text: "{review.jobs.bugs.output.feedback}"
+    output_key: given
+    next: again
   - id: hold
     type: github
     operation: submit_review
@@ -169,13 +210,18 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     # This commit needs no other review, only its checks.
-    approve_when_ready: "{review.jobs.review.output.summary}"
+    approve_when_ready: |
+      {review.jobs.review.output.summary}
+
+      {review.jobs.bugs.output.summary}
     text: |
       The review found no problem, but carrier does not approve the pull request yet. Checks: {ready.result.checks.state}. {ready.result.reason}
 
       carrier approves this commit by itself within a week, once its checks are green and it can be merged. After a push it reviews the new commit.
 
       {review.jobs.review.output.summary}
+
+      {review.jobs.bugs.output.summary}
     output_key: given
     next: again
   - id: again

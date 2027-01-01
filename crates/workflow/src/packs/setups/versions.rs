@@ -1,6 +1,7 @@
 //! Installed workflows that are older than what a setup needs.
 //!
-//! One that nobody changed is replaced when a setup is applied. What people
+//! One that nobody changed is replaced when a setup is applied, unless the new
+//! version says it has to be asked for and the setup works without it. What people
 //! changed is theirs: the setup says so instead of starting something that the
 //! older version ends wrongly.
 
@@ -47,6 +48,17 @@ pub(super) fn refreshed(
     pack.earlier.iter().filter(is_version).any(is_unchanged).then(|| with_options(workflow))
 }
 
+/// The version of `workflow` that `parts` cannot do without.
+pub(super) fn least(parts: &[&Setup], workflow: &PackWorkflow) -> Option<u32> {
+    parts.iter().filter_map(|setup| setup.at_least.get(&workflow.default_key)).max().copied()
+}
+
+/// Whether `stored`, an earlier version, stays although it could be replaced.
+pub(super) fn is_kept(parts: &[&Setup], workflow: &PackWorkflow, stored: &WorkflowDefinition) -> bool {
+    let is_enough = |least| number(stored.pack_version.as_deref()) >= least;
+    workflow.keeps_earlier && least(parts, workflow).is_none_or(is_enough)
+}
+
 /// What stands in the way of `parts` when `workflow` is installed as `stored`.
 pub(super) fn need(
     pack: &Pack,
@@ -55,8 +67,8 @@ pub(super) fn need(
     workflow: &PackWorkflow,
     stored: &WorkflowDefinition,
 ) -> Option<Need> {
-    let least = parts.iter().filter_map(|setup| setup.at_least.get(&workflow.default_key)).max()?;
-    if number(stored.pack_version.as_deref()) >= *least {
+    let least = least(parts, workflow)?;
+    if number(stored.pack_version.as_deref()) >= least {
         return None;
     }
     let name = &workflow.definition.name;

@@ -267,3 +267,49 @@ async fn independent_of_names_another_dynamic_step() {
         assert!(refused.to_string().contains("independent_of"), "{refused}");
     }
 }
+
+/// A validator and somebody who looks for bugs, at the same time.
+async fn two_reviewers(
+    first: carrier_dynamic::outcome::JobOutcome,
+    second: carrier_dynamic::outcome::JobOutcome,
+) -> Value {
+    let world = World::on(carrier_store::Store::memory(), "a");
+    for (id, role) in [("carrier-validator", "reviewer"), ("carrier-bug-spotter", "bug-spotter")] {
+        let origin = json!({"id": id, "roles": [role], "builtin": true, "managed_by": "integration:git"});
+        store(&world, origin).await;
+    }
+    let job = |id: &str, agent: &str| json!({"id": id, "category": "validation", "agent_id": agent, "prompt": "Look."});
+    world.workers.will("review", first);
+    world.workers.will("bugs", second);
+    let run = world
+        .run(json!({
+            "agent_pool": [
+                {"agent_id": "carrier-validator", "role": "reviewer", "categories": ["validation"]},
+                {"agent_id": "carrier-bug-spotter", "role": "bug-spotter", "categories": ["validation"]},
+            ],
+            "plan": [job("review", "carrier-validator"), job("bugs", "carrier-bug-spotter")],
+            "default_agent": false,
+            "automation": "bypass",
+        }))
+        .await;
+    // Nobody is there to solve what they find, but the workflow goes on.
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state);
+    assert_eq!((world.workers.ran("review"), world.workers.ran("bugs")), (1, 1));
+    result(&run).clone()
+}
+
+#[tokio::test]
+async fn work_is_approved_only_when_both_reviewers_pass_it() {
+    let fails = |feedback: &str| finished(json!({"verdict": "fail", "feedback": feedback}));
+    for (first, second, verdicts, approved) in [
+        (passes(), passes(), ["pass", "pass"], true),
+        (passes(), fails("a.rs:3"), ["pass", "fail"], false),
+        (fails("untested"), passes(), ["fail", "pass"], false),
+        (fails("untested"), fails("a.rs:3"), ["fail", "fail"], false),
+    ] {
+        let result = two_reviewers(first, second).await;
+        // Whoever reads the result sees what each of them said.
+        let said = ["review", "bugs"].map(|job| result["jobs"][job]["output"]["verdict"].clone());
+        assert_eq!((json!(said), &result["approved"]), (json!(verdicts), &json!(approved)));
+    }
+}

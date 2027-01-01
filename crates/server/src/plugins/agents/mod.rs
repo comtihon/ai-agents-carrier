@@ -307,6 +307,7 @@ impl Plugin for AgentsPlugin {
                     registry: Arc::new(registry::registry(settings, &base.secrets)?),
                     secrets: Arc::clone(&base.secrets) as _,
                     github: Arc::clone(&github) as _,
+                    git: Arc::clone(&github) as _,
                     memory: Arc::new(Memory(support.brains.clone())),
                 },
             },

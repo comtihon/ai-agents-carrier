@@ -18,8 +18,13 @@ impl AgentSetup {
         ctx: &SetupContext,
         from: Sources<'_>,
     ) -> Result<()> {
+        self.add_capabilities(agent, ctx, from).await?;
         let mut unknown = Vec::new();
         for (name, setting) in enabled_servers(agent) {
+            if self.required.iter().any(|given| given == name) {
+                // An add-on must not widen what the capability allows.
+                continue;
+            }
             if name == BRAIN || name == DATASOURCES {
                 tracing::warn!(
                     agent = agent.id,

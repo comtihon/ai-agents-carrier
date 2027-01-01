@@ -431,13 +431,13 @@ assistant does the same with the [management MCP](mcp-integrations.md) tools
 
 With the App from the environment ([path B](#path-b-by-hand-configured-through-the-environment))
 the workflows are there already, switched off. Set them up in the same way: this switches
-on the ones you select, makes you their owner and adds their agents and rules. A workflow
+on the ones you select, makes you their owner and adds their rules. A workflow
 that somebody has saved before stays as it is
 ([details](integration-packs.md#switched-off)).
 
 | Setup | What it does | What it needs besides the App |
 |---|---|---|
-| **Review pull requests** | A reviewer reads every pull request. carrier approves it, or requests changes | — |
+| **Review pull requests** | A validator judges every pull request as a whole, and a bug spotter looks for bugs in what changed. carrier approves it when both pass it, or requests changes | — |
 | **Fix failed builds and conflicts** | A coder repairs a red or conflicting pull request on its own branch, a reviewer validates it. When the base branch is broken, one pull request [repairs that](github.md#broken-base) for all | **Actions: write**, if carrier shall find that out without an agent; the App `workflows`, if carrier shall repair workflow files, too |
 | **Keep dependencies up to date** | The previous one, and every update of Dependabot is validated, repaired and approved, then merged by GitHub Actions. Updates wait for the repair of a broken base branch, too | `dependabot.yml` and two workflow files in the repository. Name the workflow that has to succeed (`ci_workflow`) if that is not clear |
 | **Keep forks up to date** | Every night what is new upstream is merged into your forks, conflicts are resolved and the result validated ([more](#forks)) | the App on the forks; **Actions: write**, as above; the App `workflows`, if upstream changes workflow files |
@@ -458,9 +458,11 @@ that somebody has saved before stays as it is
    their contents to add by hand.
 
 **Your agents come first.** The workflows ask for [roles](agents.md#roles), not for
-certain agents: `coder` or `developer`, and `reviewer`, `validator` or `tester`. The
-shipped `github-coder` and `github-reviewer` work only when none of your agents
-has the role. The wizard shows who would work in each step. Whoever proposes a change of
+certain agents: `coder` or `developer`; `reviewer`, `validator` or `tester`; and
+`bug-spotter` in the review. The [built-in](agents.md#the-built-in-agents) `carrier-coder`,
+`carrier-validator` and `carrier-bug-spotter` work only when none of your agents has the role.
+Workflows that an earlier version installed go on with `github-coder` and `github-reviewer` until you
+[move them](integration-packs.md#move-to-built-in). The wizard shows who would work in each step. Whoever proposes a change of
 workflow files never passes it: if no other agent has a fitting role, carrier asks a
 person on the pull request.
 
@@ -502,6 +504,11 @@ you changed stays as it is, and a workflow you switched off stays off. An option
 change there is changed in the workflow; the others keep the value the workflow has. What
 goes into files of the repository, such as the workflow to start after a merge, is
 remembered from the last time, for all repositories.
+
+**Two reviewers.** The validator and the bug spotter work at the same time and cannot change
+anything. One `fail` is enough to request changes, with what both found. Without a clear
+`pass` of both there is no approval: a review without a verdict becomes a comment, and one that did
+not happen is repeated.
 
 **What is reviewed.** Forks and drafts are left out. So are Dependabot's pull requests
 in repositories with *Keep dependencies up to date*, which validates them itself. When

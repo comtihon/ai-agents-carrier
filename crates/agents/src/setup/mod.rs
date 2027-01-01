@@ -7,6 +7,7 @@
 //! read.
 
 pub mod access;
+mod capabilities;
 mod credentials;
 mod issue;
 mod prompts;
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use carrier_core::integrations::{LlmIntegration, McpTransport};
-use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess, WorkflowRef};
+use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess, WorkflowRef, ADDITIONAL_INSTRUCTIONS};
 use carrier_core::ports::SecretSource;
 use carrier_core::{Object, Result, Value};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ pub use prompts::Compression;
 pub use registry::{CliTimeout, CliTool, Registry, ToolEnv, ToolSpec, WorkspaceHook, BRAIN, DATASOURCES};
 
 use crate::outcome::{result_protocol, OutputPolicy};
-use crate::ports::{BrokerAccess, GitHubTokens, Grants, SharedMemory};
+use crate::ports::{BrokerAccess, GitHubTokens, GitServers, Grants, SharedMemory};
 use access::AccessMap;
 use registry::text_option;
 
@@ -121,6 +122,9 @@ pub struct AgentSetup {
     model: Value,
     tools: Vec<Object>,
     mcp_servers: Vec<McpServer>,
+    /// Without these of `mcp_servers` the agent must not start.
+    #[serde(default)]
+    required: Vec<String>,
     credentials: BTreeMap<String, LlmVariable>,
     /// The agent's `agent_input`, plus the resolved workspace and LLM.
     pub extra: Object,
@@ -144,6 +148,7 @@ pub struct Sources<'a> {
     pub secrets: &'a dyn SecretSource,
     pub grants: &'a dyn Grants,
     pub github: &'a dyn GitHubTokens,
+    pub git: &'a dyn GitServers,
     pub memory: &'a dyn SharedMemory,
 }
 
@@ -165,8 +170,10 @@ impl AgentSetup {
             .compression
             .or_else(|| agent.agent_input.get("compression_level").and_then(|v| Compression::deserialize(v).ok()));
         let own = text_option(&agent.agent_input, "system_prompt");
-        let lead: Vec<&str> = compression.and_then(Compression::instruction).into_iter().chain(own).collect();
-        setup.system_prompt = lead.join("\n\n");
+        let added = text_option(&agent.agent_input, ADDITIONAL_INSTRUCTIONS).filter(|_| agent.builtin);
+        let added = added.map(prompts::additional_instructions);
+        let lead = compression.and_then(Compression::instruction).into_iter().chain(own).chain(added.as_deref());
+        setup.system_prompt = lead.collect::<Vec<_>>().join("\n\n");
         setup.tell(&prompts::output_protocol(policy));
         setup.tell(result_protocol(!setup.expected_fields.is_empty()));
         setup.add_mcp_servers(agent, ctx, from).await?;

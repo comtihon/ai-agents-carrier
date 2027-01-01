@@ -71,6 +71,30 @@ pub enum AgentAddon {
     },
 }
 
+/// How far an agent reaches into the repositories it works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAccess {
+    /// Reads code, change requests and checks, and changes nothing.
+    Read,
+    /// Writes files as well, and nothing else.
+    Write,
+}
+
+/// What an agent can do without a tool server being named: carrier finds the
+/// one of the integration that is configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitAccess>,
+}
+
+impl Capabilities {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentDefinition {
     pub id: String,
@@ -105,8 +129,12 @@ pub struct AgentDefinition {
     pub brain_access: BrainAccess,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// Comes with carrier; see [`Self::is_configurable`].
     #[serde(default)]
     pub builtin: bool,
+    /// Only carrier sets it.
+    #[serde(default, skip_serializing_if = "Capabilities::is_empty")]
+    pub capabilities: Capabilities,
     /// What the agent is good for (`coder`, `reviewer`, `researcher`, …). A
     /// workflow may ask for a role instead of naming an agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

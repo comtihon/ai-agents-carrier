@@ -15,7 +15,7 @@ use crate::github::policy::any_glob;
 use crate::shared::http::Health;
 
 /// The tool server the shipped agents and workflows use.
-const TOOL_SERVER: &str = "github";
+pub(in crate::github) const TOOL_SERVER: &str = "github";
 /// The merge workflow in forks whose branch carrier does not write to.
 pub(super) const FORK_MERGE: &str = "fork_merge_workflow";
 

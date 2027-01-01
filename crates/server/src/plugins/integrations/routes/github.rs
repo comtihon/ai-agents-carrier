@@ -10,7 +10,7 @@ use carrier_integrations::github::{
     AppLimits, AppManifestRequest, AppRequest, GitHubSettingsRequest, InstallationView, SetupQuery,
 };
 
-use super::{dependents, opened_by_a_person, parts_of, super_admin, verified, Delivery, Integrations, Parts};
+use super::{dependents, opened_by_a_person, parts_of, seed, super_admin, verified, Delivery, Integrations, Parts};
 use crate::app::Services;
 use crate::http::{Admitted, ApiError, ApiResult, App, Json, Param, Params, Proof, Routes, User};
 use crate::plugins::integrations::deployment::public_url;
@@ -64,6 +64,7 @@ async fn save(
     Json(update): Json<GitHubSettingsRequest>,
 ) -> ApiResult {
     parts.github.save(&update, super_admin(&caller)?.as_deref()).await?;
+    seed(&app).await;
     describe(&app, &parts).await
 }
 
@@ -142,7 +143,10 @@ async fn manifest_done(app: Arc<Services>, mut request: Request) -> Result<Admit
     let base = app.settings.app.base_url.trim_end_matches('/');
     let github = &parts_of(&request)?.github;
     let status = match github.complete_manifest(params.text("code"), params.text("state"), base).await {
-        Ok(_) => "created",
+        Ok(_) => {
+            seed(&app).await;
+            "created"
+        }
         Err(error) => {
             tracing::warn!(%error, "creating the GitHub App failed");
             "error"

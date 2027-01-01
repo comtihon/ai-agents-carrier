@@ -31,7 +31,7 @@ pub(super) fn as_shipped(pack: &Pack, agent: &AgentDefinition) -> AgentDefinitio
     agent
 }
 
-fn uses(workflow: &WorkflowDefinition, agent_id: &str) -> bool {
+pub(super) fn uses(workflow: &WorkflowDefinition, agent_id: &str) -> bool {
     workflow.references().iter().any(|used| used.kind == ResourceKind::Agent && used.id == agent_id)
 }
 
@@ -48,7 +48,7 @@ fn is_of_same_owner(agent: &AgentDefinition, workflow: &WorkflowDefinition) -> b
 }
 
 /// Let `workflow` use `agent`; whether that changed anything.
-fn open_to(agent: &mut AgentDefinition, workflow: &WorkflowDefinition) -> bool {
+pub(super) fn open_to(agent: &mut AgentDefinition, workflow: &WorkflowDefinition) -> bool {
     let grants = &agent.ownership.grants;
     let has_grant = grants.iter().any(|g| g.grantee_type == GranteeType::Workflow && g.grantee_id == workflow.id);
     if has_grant || agent.ownership.visibility == Visibility::Public || is_of_same_owner(agent, workflow) {
@@ -68,8 +68,9 @@ fn open_to(agent: &mut AgentDefinition, workflow: &WorkflowDefinition) -> bool {
 }
 
 impl IntegrationWorkflows {
-    /// Let `workflow` use the agents of the pack it names.
+    /// Let `workflow` use the agents of the pack it names, and the built-in ones.
     pub(super) async fn open_agents(&self, pack: &Pack, workflow: &WorkflowDefinition) -> Result<()> {
+        self.open_builtin_to(workflow).await?;
         for agent in &pack.agents {
             if uses(workflow, &agent.id) {
                 let change = |agent: &mut AgentDefinition| is_ours(pack, agent) && open_to(agent, workflow);
@@ -154,7 +155,7 @@ impl IntegrationWorkflows {
 
 /// Store what `change` makes of agent `id`, if it is there and `change` says
 /// that it did anything.
-async fn change_agent(
+pub(super) async fn change_agent(
     agents: &dyn Repository<AgentDefinition>,
     id: &str,
     change: impl Fn(&mut AgentDefinition) -> bool + Send + Sync,

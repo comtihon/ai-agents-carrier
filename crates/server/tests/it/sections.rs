@@ -20,7 +20,7 @@ async fn only_super_admins_see_and_change_settings() {
     let all = guarded.call(Some(&admin), "GET", "/api/v1/settings", json!({})).await.expect(200);
     assert!(["agents", "library"].iter().all(|name| all["sections"][name]["version"] == 0), "{all}");
     let first = guarded.call(Some(&admin), "GET", path, json!({})).await.expect(200);
-    assert_eq!(first["value"], json!({ "roles": ["coder", "reviewer", "validator", "researcher"] }));
+    assert_eq!(first["value"], json!({ "roles": ["coder", "reviewer", "validator", "bug-spotter", "researcher"] }));
 
     let save = |body: Value| guarded.call(Some(&admin), "PUT", path, body);
     let saved =
@@ -79,7 +79,8 @@ async fn an_older_database_is_brought_up_to_date_once() {
     assert_eq!(json!(agents.get("ignored").await.unwrap().unwrap().agent_input), json!({}));
     let admin = guarded.token("ada", "ADMIN");
     let section = guarded.call(Some(&admin), "GET", "/api/v1/settings/agents", json!({})).await.expect(200);
-    assert_eq!(section["value"]["roles"], json!(["coder", "reviewer", "validator", "researcher", "scribe"]));
+    let expected = json!(["coder", "reviewer", "validator", "bug-spotter", "researcher", "scribe"]);
+    assert_eq!(section["value"]["roles"], expected);
     running.stop().await;
 }
 

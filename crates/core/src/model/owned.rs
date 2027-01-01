@@ -265,7 +265,7 @@ impl Owned for AgentDefinition {
     }
 
     fn builtin(&self) -> bool {
-        self.builtin
+        self.builtin && !self.is_configurable()
     }
 
     /// What an integration ships is up to its administrators, like its
@@ -275,7 +275,12 @@ impl Owned for AgentDefinition {
     }
 
     fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
+        if let Some(stored) = stored.filter(|stored| stored.is_configurable()) {
+            *self = stored.clone().with_settings_of(self);
+            return;
+        }
         self.managed_by = stored.and_then(|s| s.managed_by.clone());
+        self.capabilities = stored.map(|s| s.capabilities).unwrap_or_default();
         if !written_back {
             self.source = stored.and_then(|s| s.source.clone());
         }

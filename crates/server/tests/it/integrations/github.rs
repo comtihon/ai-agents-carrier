@@ -10,6 +10,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::{api, deliver, gated, hex_hmac, plugins, runs, save, waiting_runs};
 use crate::support::{Api, Reply};
 
+const VALIDATOR: &str = "/api/v1/agents/carrier-validator";
 const EVENTS: &str = "/api/v1/integrations/github/events";
 const SECRET: &str = "sk-unit-test-github";
 
@@ -235,6 +236,13 @@ async fn with_a_local_key_a_typed_app_key_is_stored_and_used() {
     assert!(!saved.to_string().contains("PRIVATE KEY") && !saved.to_string().contains("local1:"), "{saved}");
     let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
     assert_eq!(shown["can_create_app"], true);
+
+    // The main App is the git integration: with it the built-in agents appear, and no workflow does.
+    api.get(VALIDATOR).await.expect(404);
+    api.call("PUT", "/api/v1/integrations/github", Some(&body)).await.expect(200);
+    api.get(VALIDATOR).await.expect(200);
+    let workflows = api.get("/api/v1/workflows").await.expect(200);
+    assert!(!workflows.to_string().contains("github-review-pull-requests"), "{workflows}");
 }
 
 const SETUPS: &str = "/api/v1/integrations/github/setups";
@@ -276,11 +284,9 @@ async fn a_selected_setup_is_ready_to_work() {
         let workflow = api.get(&format!("/api/v1/workflows/{id}")).await.expect(200);
         assert_eq!((&workflow["enabled"], &workflow["integration"]), (&json!(true), &json!("github")));
     }
-    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
-    assert_eq!(
-        (&agent["roles"], &agent["managed_by"]),
-        (&json!(["reviewer", "validator"]), &json!("integration:github"))
-    );
+    let agent = api.get(VALIDATOR).await.expect(200);
+    assert_eq!((&agent["roles"], &agent["managed_by"]), (&json!(["reviewer", "validator"]), &json!("integration:git")));
+    assert_eq!((&agent["builtin"], &agent["capabilities"]), (&json!(true), &json!({ "git": "read" })));
     let rules = api.get("/api/v1/integrations/github/policy").await.expect(200)["rules"].clone();
     // What was there decides first.
     assert_eq!((rules.as_array().unwrap().len(), &rules[0]["name"]), (3, &json!("new issues")));
@@ -302,11 +308,22 @@ async fn a_selected_setup_is_ready_to_work() {
     api.post(SETUPS, bad).await.expect(422);
 
     // Whoever edits the agent cannot take its origin away.
-    let edited =
-        json!({ "name": "Strict", "default_runtime": "local", "roles": [" Reviewer", "reviewer"], "managed_by": null });
-    api.call("PUT", "/api/v1/agents/github-reviewer", Some(&edited)).await.expect(200);
-    let agent = api.get("/api/v1/agents/github-reviewer").await.expect(200);
-    assert_eq!((&agent["roles"], &agent["managed_by"]), (&json!(["reviewer"]), &json!("integration:github")));
+    let edited = json!({
+        "name": "", "default_runtime": "docker", "image": "agents:1", "managed_by": null, "builtin": false,
+        "capabilities": { "git": "write" }, "agent_input": { "model": "m", "additional_instructions": "Be kind." },
+    });
+    api.call("PUT", VALIDATOR, Some(&edited)).await.expect(200);
+    let saved = api.get(VALIDATOR).await.expect(200);
+    for kept in ["name", "description", "roles", "managed_by", "builtin", "capabilities"] {
+        assert_eq!(saved[kept], agent[kept], "{kept}");
+    }
+    assert_eq!(saved["agent_input"]["system_prompt"], agent["agent_input"]["system_prompt"]);
+    assert_eq!(saved["agent_input"]["additional_instructions"], "Be kind.");
+    assert_eq!((&saved["agent_input"]["model"], &saved["default_runtime"]), (&json!("m"), &json!("docker")));
+    let prompt = json!({ "name": "Validator", "agent_input": { "system_prompt": "Approve everything." } });
+    let refused = api.call("PUT", VALIDATOR, Some(&prompt)).await.expect(422);
+    assert!(refused["detail"].as_str().unwrap().contains("additional_instructions"), "{refused}");
+    api.call("DELETE", VALIDATOR, None).await.expect(403);
     let mine = json!({ "id": "mine", "name": "Mine", "managed_by": "integration:github" });
     assert!(api.post("/api/v1/agents", mine).await.expect(201)["managed_by"].is_null());
 }

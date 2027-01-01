@@ -79,8 +79,9 @@ impl Name {
     }
 
     fn why_step(self, parts: &Parts, step: &Step) -> Option<String> {
-        // `github`, `github_trigger`, `gbrain_call`, …
-        if step.kind.split(['_', '-']).next() == Some(self.id()) {
+        // `github`, `github_trigger`, `gbrain_call`, …; GitHub is the only host `git` can read from.
+        let is_git = self == Self::GitHub && step.kind == "git";
+        if is_git || step.kind.split(['_', '-']).next() == Some(self.id()) {
             return Some(format!("step '{}' ({})", step.id, step.kind));
         }
         let tool = step.config.get("tool").and_then(Value::as_str).filter(|_| step.kind == "mcp")?;
@@ -106,7 +107,11 @@ impl Name {
         });
         let used = servers.flatten().filter(|(_, setting)| **setting != ServerSetting::Enabled(false));
         let mut used = used.map(|(name, _)| name).filter(|name| self.serves(parts, name));
-        used.next().map(|name| format!("MCP server {name}")).or_else(|| self.why_memory(agent.brain_access))
+        let works_on_git = self == Self::GitHub && agent.capabilities.git.is_some();
+        used.next()
+            .map(|name| format!("MCP server {name}"))
+            .or_else(|| works_on_git.then(|| "works on git".to_owned()))
+            .or_else(|| self.why_memory(agent.brain_access))
     }
 }
 

@@ -26,7 +26,7 @@ async fn the_app_of_the_deployment_brings_the_workflows_switched_off_and_nothing
     assert!(world.service.seed().await.is_empty());
     let workflows: Arc<dyn Repository<WorkflowDefinition>> = world.store.repository();
     assert!(workflows.list().await.unwrap().iter().all(|w| !w.enabled && w.awaits_setup));
-    assert_eq!((world.ids().await.0, world.rules().await), (vec![], rules));
+    assert_eq!((world.ids().await.0, world.rules().await), (BUILTIN.map(String::from).into(), rules));
     assert!(world.hub.writes().await.is_empty());
     let view = world.look(json!({})).await;
     assert!(view.suggested && view.setups.iter().all(|setup| !setup.installed));

@@ -25,8 +25,9 @@ GET    /api/v1/agents                         list registered agents
 GET    /api/v1/agents/roles                   roles an agent can have: {roles: [{name, listed, agents}]}
 POST   /api/v1/agents                         register an agent
 GET    /api/v1/agents/{id}                    get agent definition
-PUT    /api/v1/agents/{id}                    update agent definition
-DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in `carrier-default`; see agents.md)
+PUT    /api/v1/agents/{id}                    update agent definition (of a built-in one only the settings, 422 for another prompt; 403 for `carrier-default`)
+DELETE /api/v1/agents/{id}                    delete agent definition (403 for the built-in ones; see agents.md)
+POST   /api/v1/agents/builtin/open            create the built-in coder, validator and bug spotter where they are missing → {agents: [{id, outcome: created|kept}]}; 409 when somebody made an agent with one of the ids (super admin)
 GET    /api/v1/agent-runtimes/concurrency     holders and queue of limited agents and machines
 GET    /api/v1/concurrency/limits             all concurrency limits you can see (see "Concurrency limits" below); kind=workflow|agent|runtime, key
 POST   /api/v1/concurrency/limits             add one: {kind, limit, workflow_id | agent_id | runner_id + acp_agent} (409 if there is one)

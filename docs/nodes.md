@@ -13,7 +13,7 @@ the tables below. "Templated" means `{key}` placeholders are filled from state.
 |---|---|
 | [Triggers](#triggers) | `cron`, `http`, `pubsub`, `sentry_trigger` |
 | [AI and agents](#ai-and-agents) | `llm`, `langgraph-agent`, `claude-agent`, `dynamic`, `execute` |
-| [Tools and integrations](#tools-and-integrations) | `mcp`, `http_call`, `slack`, `sentry`, `pubsub_publish`, `gbrain_*` |
+| [Tools and integrations](#tools-and-integrations) | `mcp`, `http_call`, `slack`, `git`, `github`, `sentry`, `pubsub_publish`, `gbrain_*` |
 | [Data](#data) | `data_source`, `combined_datasource`, `python`, `data`, `storage` |
 | [Control flow](#control-flow) | `switch`, `parallel`, `join`, `proceed_or`, `workflow` |
 | [Human in the loop](#human-in-the-loop) | `human_approval`, `ask_context` |
@@ -451,7 +451,7 @@ to use when nobody has the role:
 
 ```yaml
 agent_pool:
-  - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
+  - {agent_id: carrier-validator, role: [reviewer, validator], categories: [validation]}
   - role: researcher
     optional: true
     categories: [planning]
@@ -461,7 +461,7 @@ agent_pool:
 [Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
 two places. Without an agent for a role and without `agent_id` the step fails, unless
 the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
-changed by others than the workflow's owner, unless an integration shipped it: somebody
+changed by others than the workflow's owner, unless carrier or an integration shipped it: somebody
 could have made another agent of that name.
 
 `independent_of: [<step id>, …]` on the step keeps out every agent that did more than
@@ -762,6 +762,125 @@ Slack's own `ts` / `user` / `thread_ts` names added.
 
 **Gotchas:** there is no token field. The provider reads `SLACK_BOT_TOKEN`, so a
 credential never lives in a workflow, and errors are scrubbed of it.
+
+### `git` — read a proposed change for agents {#git}
+
+`operation: read_change` reads a change request (a pull request) once, without an agent, so that the
+agents of a later step get it in their first prompt and need not clone, diff and ask the git host
+themselves. It changes nothing.
+
+```yaml
+steps:
+  - {id: trigger, type: github_trigger}
+  - id: change
+    type: git
+    operation: read_change
+    # expected_head_sha: "{look.result.head_sha}"
+    # expected_base_branch: "{look.result.base_branch}"
+    max_chars: 100000
+    skip_diffs:
+      add: ["docs/api/**", "*.snap"]
+      remove: ["*.pb.go"]
+  - id: review
+    type: claude-agent
+    agent_id: reviewer
+    user_template: |
+      Review this change.
+      {change.result.text}
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `operation` | yes | — | `read_change`. |
+| `repo`, `number` | no | the trigger's event | Which change. Templated. Set both in a workflow no event starts. |
+| `expected_head_sha`, `expected_base_branch` | no | — | The only head commit and base branch that count. Templated; a value that renders to nothing never matches. |
+| `max_chars` | no | `100000` | Size of each text, 5000 to 500000. Templated. |
+| `skip_diffs` | no | — | `add` and `remove`: lists of file patterns, see [below](#git-skip-diffs). Not templated. |
+| `app` | no | the main one | Under which of its names on the host carrier gives the reviews that count as its own. Not templated. |
+| `wait_seconds`, `poll_seconds` | no | `300`, `15` | How long to try again while the host does not answer or the change moves on (at most 7200), and how often. Templated. |
+| `ignore_errors` | no | `false` | Store the error and continue. |
+| `output_key` | no | step id | Where the result goes. |
+
+The change is read from the git host whose trigger the workflow has, else from the one that is set up.
+GitHub is the only one so far; what is special about it is in
+[GitHub: the `git` step](github.md#git-step). Without a git host the step fails and says so.
+
+**Writes:** `{ok, operation, repo, number, result}`. The `result`:
+
+```json
+{"status": "read", "reason": null, "head_sha": "…", "base_branch": "staging",
+ "title": "…", "description": "…",
+ "files": [{"path": "src/a.rs", "status": "modified", "added": 10, "removed": 2, "diff": "full", "reason": null},
+           {"path": "Cargo.lock", "status": "modified", "added": 90, "removed": 88, "diff": "none", "reason": "lock_file"}],
+ "complete": true, "only_locks_or_versions": false,
+ "text": "…",
+ "previous": {"commit": "…", "verdict": "request_changes", "dismissed": false, "text": "…"},
+ "since": {"reason": null, "files": [], "text": "…"}}
+```
+
+- `text` has the title, the description, carrier's last review if there is one, the list of files and
+  the diff. What a file's `diff` is: `full`, `part` or `none`, with a `reason` unless it is `full`:
+
+| `reason` | Meaning |
+|---|---|
+| `lock_file` | Known by its exact name, such as `Cargo.lock`. |
+| `vendored` | In `vendor` or `third_party` at the root, in `vendor/<host>/`, `node_modules` or `bower_components`. |
+| `generated` | By its name, such as `*.min.js`, `*.pb.go` or `*.generated.*`. What a file says about itself does not count. |
+| `configured` | Only `skip_diffs.add` leaves it out. |
+| `binary`, `no_text` | The host shows no changed text: a picture, or a file that is empty, was only moved or got another mode. |
+| `too_large` | The host does not show the diff, or cut it off. |
+| `limit` | It did not fit into `max_chars`. |
+
+- A diff is cut only between files and between hunks. As many files as possible are whole, the smallest
+  first; of the others come the hunks that fit. The text says at its beginning how many diffs are
+  missing, in the list which and why, and that the agent has to read them itself. A description, an
+  earlier review and a list of files that are longer than a fifth of `max_chars` are cut, and the text
+  says so; `description` and `files` in the result are whole.
+- `complete` is `false` when a diff is missing because of its size, or the host did not list all files.
+  Lock, generated, vendored and binary files leave it `true`, and so do files `skip_diffs.add` leaves
+  out: somebody decided that.
+- `only_locks_or_versions` is `true` only when every changed file is a lock file that was changed in
+  place. A changed manifest makes it `false`, whatever changed in it. A lock file that
+  `skip_diffs.remove` shows makes it `false`, too; `skip_diffs.add` has no influence. It does not say that the lock file is harmless: nobody compared it with its manifest.
+- `previous` is carrier's last review with a text, and `null` when there is none or somebody else edited
+  it. `verdict` is `approve`, `request_changes` or `comment`, also after the review was taken back
+  (`dismissed`).
+- `since.text` is for a second review: title, description, that review, and the files and the diff from
+  its commit to the head. It is empty unless that is certainly all that is new. Then `since.reason` says
+  why, and the whole change has to be reviewed:
+
+| `since.reason` | Meaning |
+|---|---|
+| `no_review` | Carrier has not reviewed it. |
+| `edited` | Somebody else edited the review. |
+| `same_commit` | The review is about this very commit. |
+| `rebased` | The reviewed commit is not in the branch any more. |
+| `base_changed` | The change got another base branch, even if it has the old one again, or its base branch was rewritten by a force push. |
+| `base_merged` | There is a merge commit since, of the base branch or another one. |
+| `too_large` | More than the host shows, or a diff that does not fit. |
+| `unknown` | The host did not say what it takes to know. |
+
+- The result is about exactly one commit and base branch. They are looked at before and after the rest;
+  if something changed, title and description included, everything is read again, until `wait_seconds`
+  are over and the step fails. When the change is not at `expected_head_sha` or `expected_base_branch`,
+  `status` is `outdated` with a `reason`, and nothing else is read: route on it.
+
+**Which diffs are left out**{#git-skip-diffs}: lock files, vendored and generated files, as in the table
+above. `skip_diffs.add` leaves out more, and `skip_diffs.remove` shows files that would be left out; it
+wins over `add` and over the built-in rules. What is left out is still in the list of files with its
+reason. Patterns are matched like `paths` of the `github` step: against the whole path, case-sensitive,
+`?` for one character and `*` for any, `/` included, so `*.pb.go` is at any depth. A file that was moved
+is left out only if it would have been at its old path, too. Patterns are fixed when the workflow is
+stored, and one with `{` or `}` is refused: a text from a change must not decide what its reviewers do
+not see. `remove` does not lift the limits for size and binary files.
+
+**Failure:** an error of the host fails the run unless `ignore_errors` is set. The run survives a restart
+while the step waits. A closed or merged change ends the run as cancelled.
+
+**Gotchas:** all of it was written by others. In `text` and `since.text` every line of carrier begins with
+a mark that is made up for each text and is not in the content, so no description and no file can end its
+section or pass for carrier. The other fields have no such mark: use them in conditions, not in prompts.
+Secrets carrier knows are masked.
 
 ### `github` — one operation on a GitHub issue or pull request {#github}
 

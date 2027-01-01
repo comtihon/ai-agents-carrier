@@ -4,7 +4,7 @@
 
 use carrier_core::ports::RunFilter;
 
-use super::reviews::verdict;
+use super::reviews::{verdict, APPROVAL};
 use super::*;
 use crate::github::router::RouterConfig;
 use crate::github::ReconcileJob;
@@ -218,7 +218,7 @@ async fn an_approval_held_back_for_the_checks_follows_them() {
     assert_eq!(flow.reconcile().await["approved"], 0);
     flow.world.hub.checks("abc123", green());
     assert_eq!(flow.reconcile().await["approved"], 1);
-    assert_eq!(flow.world.posted().await[1], ("APPROVE".into(), "abc123".into(), "Adds a button.".into()));
+    assert_eq!(flow.world.posted().await[1], ("APPROVE".into(), "abc123".into(), APPROVAL.into()));
     assert_eq!((flow.reconcile().await["approved"].clone(), flow.ended().await.len()), (json!(0), 1));
 }
 

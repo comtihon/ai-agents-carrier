@@ -18,7 +18,9 @@ workflow: an ordinary workflow definition (`name`, `description`, `steps`,
   brains with the same URL), not one per scope;
 - `split_from`: the default workflow that did this work before. When *recreate*
   replaces an older version of that one while it is on, this one is switched
-  on, so that nothing stops running.
+  on, so that nothing stops running;
+- `keeps_earlier: true`: applying a setup does not replace an installed earlier
+  version (see [Upgrades](#setups)), because this one starts other agents.
 
 `agents/*.yaml` holds agent definitions the pack's workflows use; each is
 created once if absent and never overwritten.
@@ -29,7 +31,7 @@ created once if absent and never overwritten.
 |---|---|---|---|
 | gbrain | `graphs/integrations/gbrain/` | maintenance phases and dream cycle (see its README) | `gbrain-maintainer` (created once if absent) |
 | Sentry | `graphs/integrations/sentry/` | `fix-pr`: new or reopened error → fix PR, link on the issue | none: the built-in `carrier-default` |
-| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; by a [setup](#setups), or [switched off](#switched-off) | `github-reviewer`, `github-coder` |
+| GitHub | `crates/integrations/packs/github/` (in the binary) | `review-pull-requests`, `fix-pull-requests`, `update-forks`, `check-fork-update`; by a [setup](#setups), or [switched off](#switched-off) | the [built-in](agents.md#the-built-in-agents) `carrier-coder`, `carrier-validator`, `carrier-bug-spotter`; `github-reviewer` and `github-coder` only for what earlier versions installed |
 
 Sentry's steps (`sentry_trigger`, `sentry`) stay built in: anyone can use them
 in their own workflows; only the pack's workflows carry `integration: sentry`.
@@ -118,7 +120,7 @@ binary, and nothing works before somebody selects it.
 
 `setups.yaml` of the pack describes them: `key`, `name`, `description`, `includes`
 (other setups it brings along), `workflows`, `at_least` (versions of them, or of included ones, it cannot do
-without), `agents` (the shipped ones its workflows
+without), `agents` (the built-in or shipped ones its workflows
 name for [roles](agents.md#roles) nobody else has), `needs`,
 `rules`, each with an `origin` that never changes, and `options`. carrier's core knows nothing about what is in there. What
 only the integration can do is behind one interface, `SetupSupport`
@@ -148,7 +150,9 @@ so with `needs_targets`, which counts the setups it includes as well.
 - **Upgrades.** A new version of a shipped workflow does not replace the installed one by
   itself; *recreate* does, for installed ones. Applying a setup replaces one that is still as
   an earlier version was shipped (`outcome: updated`) and keeps its options, its owner and
-  whether it is on. One that somebody edited stays. If it is older than the setup needs
+  whether it is on. A version marked `keeps_earlier` does this only where the setup cannot work
+  with the installed one (`at_least`); else the earlier one stays until somebody uses *recreate*.
+  One that somebody edited stays. If it is older than the setup needs
   (`at_least`), that is a required need `workflow`, and nothing is installed until
   somebody resets it. carrier recognises an earlier version by its copy in
   `packs/<integration>/earlier/`: whoever raises a `pack_version` puts the old file there,
@@ -158,13 +162,38 @@ so with `needs_targets`, which counts the setups it includes as well.
 - **Changes outside carrier**, such as files of a repository, are proposed for a person
   to accept, and only when `propose_changes` is set.
 
+### Moving from `github-coder` and `github-reviewer` {#move-to-built-in}
+
+Version 3 of `review-pull-requests`, version 8 of `fix-pull-requests` and version 2 of
+`check-fork-update` use the [built-in agents](agents.md#the-built-in-agents). An update of
+carrier changes nothing by itself: installed workflows keep their version and their agents,
+and `github-coder` and `github-reviewer` are neither changed nor deleted. The built-in agents
+appear in the list of agents, and no installed workflow starts them.
+
+To move:
+
+1. Give the built-in agents the runtime, model and limits of the old ones, and copy rules you
+   added to the old prompts to `agent_input.additional_instructions`. Without a runtime they run on
+   that of the workflow's owner.
+2. *Recreate* the workflows of the integration. That resets **all** installed workflows of its
+   pack, also options such as the time of the nightly update; note yours before.
+3. The review then has **two** agents, the validator and the bug spotter, which costs more tokens.
+   carrier approves only when both pass the pull request.
+4. Once no workflow uses them any more, you can delete `github-coder` and `github-reviewer`.
+
+A workflow of your own, or a copy of a shipped one, goes on with the agents it names. Agents of
+yours with a fitting [role](agents.md#roles) come first, as before. For a bug spotter of your
+own, give an agent the role `bug-spotter`; if that is missing in your list of roles, a super admin
+adds it in the settings.
+
 ### Without the wizard: created, but switched off {#switched-off}
 
 Who configures the GitHub App in the UI is asked by the wizard. Who configures it
 through the environment (`GITHUB_APP_*`) is not. So carrier then creates the
 workflows of GitHub's pack at start, **switched off**, once per place like all default
-workflows: one you delete does not come back by itself. It creates no routing rules and no agents,
-and changes nothing in repositories.
+workflows: one you delete does not come back by itself. It creates no routing rules, and
+changes nothing in repositories. The [built-in agents](agents.md#the-built-in-agents) are created with
+any git integration, and do nothing by themselves.
 
 | The main App comes from | At start |
 |---|---|
@@ -174,19 +203,16 @@ and changes nothing in repositories.
 
 - **Setting them up.** They count as *not set up*: the API marks them with
   `awaits_setup: true`, and the wizard is still suggested. A setup switches such a
-  workflow on, sets your options, makes you its owner, and adds the agents and rules
+  workflow on, sets your options, makes you its owner, and adds the rules
   (`outcome: updated`).
 - **What you touched is yours.** The first time somebody saves the workflow, the mark is
   gone for good, also if it is switched on and off again. A setup then leaves it as it is, and
   one that is off stays off (`outcome: switched_off`).
 - **Switching one on by hand** works, too. It then runs only where a rule or a schedule
-  starts it. It has no owner, and a later setup does not change that. The shipped agents
-  come only with a setup; until then it finds only agents with the right
-  [role](agents.md#roles) that have no owner either, and fails without one. So prefer
-  the setup.
+  starts it. It has no owner, and a later setup does not change that. It works
+  with the built-in agents, or with agents with the right [role](agents.md#roles) that have no
+  owner either.
 - **Who sees them.** Only those who may modify the integration, as for all its workflows.
-- **No agents**, because one without an owner could be changed by everybody who may write.
-  The workflows are valid without them.
 
 The routes are in the [API reference](api.md); [GitHub's setups](github-setup.md#set-up-default-workflows)
 show how they are used.

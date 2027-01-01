@@ -13,6 +13,7 @@ use super::{
     Setup, SetupView, SetupsView,
 };
 use crate::definition::{change_stored, Written};
+use crate::packs::builtin::{builtin_agents, opened_by};
 use crate::packs::{
     awaits_setup, build, default_workflow, privacy, state_of, workflow_id, DefaultState, Integration,
     IntegrationWorkflows, Pack, PackWorkflow, GLOBAL,
@@ -42,13 +43,12 @@ fn unique<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
     items.map(String::as_str).filter(|item| seen.insert(*item)).collect()
 }
 
-/// A shipped agent as `caller` installs it.
-fn shipped(pack: &Pack, agent: &AgentDefinition, caller: &Caller) -> AgentDefinition {
-    let mut agent = privacy::as_shipped(pack, agent);
-    agent.ownership.owner_id = owner(caller).map(str::to_owned);
-    agent.ownership.owner_name = caller.subject().and_then(|subject| subject.name.clone());
-    (agent.created_at, agent.updated_at) = (Some(Utc::now()), Some(Utc::now()));
-    agent
+/// The agents `parts` name, as `caller` installs them: those of the pack and the
+/// built-in ones.
+fn agents_of(pack: &Pack, parts: &[&Setup], caller: &Caller) -> Result<Vec<AgentDefinition>> {
+    let shipped = pack.agents.iter().map(|agent| privacy::as_shipped(pack, agent));
+    let all = shipped.chain(builtin_agents()?);
+    Ok(all.filter(|agent| is_used(agent, parts)).map(|agent| opened_by(&agent, caller)).collect())
 }
 
 impl IntegrationWorkflows {
@@ -69,7 +69,7 @@ impl IntegrationWorkflows {
         let options = self.options(pack, offer).await?;
         let given = given_options(offer, &scope.options, &options, &targets)?;
         let scope = Scope { targets: known_targets(&scope.targets, &targets)?, options: in_effect(&options, &given) };
-        let agents = self.agents_with(pack, caller).await?;
+        let agents = self.agents_with(pack, offer, caller).await?;
         let mut setups = Vec::new();
         for setup in offer.setups.iter() {
             let parts = offer.setups.with_included(std::slice::from_ref(&setup.key))?;
@@ -163,20 +163,20 @@ impl IntegrationWorkflows {
         if !rules.is_empty() {
             offer.support.check_rules(&rules, &scope.targets).await?;
         }
-        let agents: Vec<&AgentDefinition> = pack.agents.iter().filter(|agent| is_used(agent, &parts)).collect();
+        let agents = agents_of(pack, &parts, caller)?;
         self.check_free(pack, &agents, &workflows).await?;
 
         let mut applied = Applied { setups: parts.iter().map(|s| s.key.clone()).collect(), ..Applied::default() };
         for agent in agents {
-            let outcome = match self.deps.agents.insert(&shipped(pack, agent, caller)).await {
+            let outcome = match self.deps.agents.insert(&agent).await {
                 Ok(()) => Installed::Created,
                 Err(Error::Conflict(_)) => Installed::Kept,
                 Err(error) => return Err(error),
             };
-            applied.agents.push(InstalledItem { id: agent.id.clone(), outcome });
+            applied.agents.push(InstalledItem { id: agent.id, outcome });
         }
         for workflow in workflows {
-            applied.workflows.push(self.install((pack, offer), workflow, &chosen, caller).await?);
+            applied.workflows.push(self.install((pack, offer, &parts), workflow, &chosen, caller).await?);
         }
         self.remember(name, &parts, &answered).await?;
         // Last: they start the workflows.
@@ -213,11 +213,12 @@ impl IntegrationWorkflows {
     }
 
     /// Of a workflow that is there only the fields of `chosen` are touched,
-    /// unless it is an earlier version as it was shipped, or nobody set it up
-    /// yet: that one becomes what would be created now.
+    /// unless it is an earlier version as it was shipped that need not stay (see
+    /// [`versions::is_kept`]), or nobody set it up yet: that one becomes what
+    /// would be created now.
     async fn install(
         &self,
-        (pack, offer): (&Pack, &Offer),
+        (pack, offer, parts): (&Pack, &Offer, &[&Setup]),
         workflow: &PackWorkflow,
         chosen: &[(&Place, &Value)],
         caller: &Caller,
@@ -241,7 +242,8 @@ impl IntegrationWorkflows {
                     if awaits_setup(pack, workflow, stored) {
                         return Some(WorkflowDefinition { created_at: stored.created_at, ..fresh.clone() });
                     }
-                    let current = versions::refreshed(pack, offer, workflow, stored);
+                    let current = versions::refreshed(pack, offer, workflow, stored)
+                        .filter(|_| !versions::is_kept(parts, workflow, stored));
                     let is_newer = current.is_some();
                     let mut new = current.unwrap_or_else(|| stored.clone());
                     new.updated_at = Utc::now();
@@ -265,7 +267,7 @@ impl IntegrationWorkflows {
 
     /// Refuse when somebody made something of their own under an id that is
     /// needed: it is not overwritten, and must not be taken for ours.
-    async fn check_free(&self, pack: &Pack, agents: &[&AgentDefinition], workflows: &[&PackWorkflow]) -> Result<()> {
+    async fn check_free(&self, pack: &Pack, agents: &[AgentDefinition], workflows: &[&PackWorkflow]) -> Result<()> {
         let taken = |what: &str, id: &str| {
             Err(Error::Conflict(format!(
                 "there already is {what} '{id}' that somebody made; rename or delete it, then apply the setup again"
@@ -273,7 +275,7 @@ impl IntegrationWorkflows {
         };
         for agent in agents {
             let stored = self.deps.agents.get(&agent.id).await?;
-            if stored.is_some_and(|stored| stored.managed_by != Some(pack.managed_by())) {
+            if stored.is_some_and(|stored| stored.managed_by != agent.managed_by || stored.builtin != agent.builtin) {
                 return taken("an agent", &agent.id);
             }
         }
@@ -331,14 +333,12 @@ impl IntegrationWorkflows {
         Ok(())
     }
 
-    /// Every agent, and those of the pack as they would be installed.
-    async fn agents_with(&self, pack: &Pack, caller: &Caller) -> Result<Vec<AgentDefinition>> {
+    /// Every agent, and those of the offer as they would be installed.
+    async fn agents_with(&self, pack: &Pack, offer: &Offer, caller: &Caller) -> Result<Vec<AgentDefinition>> {
         let mut agents = self.deps.agents.list().await?;
-        for agent in &pack.agents {
-            if !agents.iter().any(|stored| stored.id == agent.id) {
-                agents.push(shipped(pack, agent, caller));
-            }
-        }
+        let mut offered = agents_of(pack, &offer.setups.iter().collect::<Vec<_>>(), caller)?;
+        offered.retain(|agent| !agents.iter().any(|stored| stored.id == agent.id));
+        agents.extend(offered);
         Ok(agents)
     }
 }
