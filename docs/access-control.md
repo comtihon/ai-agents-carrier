@@ -69,9 +69,13 @@ API key never has it. Without authentication
 (`OAUTH_ENABLED=false`) everybody does, once the setting is on.
 
 A session belongs to the user who began it. For anybody else, super admins included, it does not exist
-(404). A user can open one with every agent they see; access is checked again with each message. What
-the agent's own policy forbids (`blocked_commands`, `reject_tool_kinds`) is refused without asking,
-everything else the agent asks for is the user's decision.
+(404). A user can open one with every agent they see. Access is checked again with each message and each
+answer to a question, and once more when a message that waited is sent. The user is not there then, so
+visibility, grants and team are those of that moment, but the roles are those of their last request: that a
+role was taken away (super admin, or one of `AUTH_CHAT_SESSION_ROLES`) does not stop a message that
+waits already. A turn that is going on is not ended either. What the agent's own policy forbids
+(`blocked_commands`, `reject_tool_kinds`) is refused without asking, everything else the agent asks for is
+the user's decision.
 
 ## Ownership and visibility
 

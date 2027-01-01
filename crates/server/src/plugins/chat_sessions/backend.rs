@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_agents::concurrency::Slot;
 use carrier_agents::conversations::{redact, Conversations, Talk, Turn};
+use carrier_auth::directory::Directory;
 use carrier_auth::visibility::can_see;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, ModelOffer, Numbered, Opened, Session,
@@ -21,6 +23,7 @@ const MAX_MODEL: usize = 200;
 pub struct MachineAgents {
     pub conversations: Conversations,
     pub agents: Arc<dyn Repository<AgentDefinition>>,
+    pub directory: Arc<Directory>,
 }
 
 /// An error can quote the agent or its machine, and is shown.
@@ -61,6 +64,17 @@ impl AgentBackend for MachineAgents {
             return Err(Error::Invalid(format!("a model has a name of up to {MAX_MODEL} characters")));
         }
         Ok(())
+    }
+
+    async fn check_absent(&self, user: Option<&str>, choice: &AgentChoice) -> Result<()> {
+        let caller = match user {
+            Some(id) => {
+                let subject = self.directory.absent(id).await.map_err(masked)?;
+                Caller::User { subject, permissions: BTreeSet::new() }
+            }
+            None => Caller::System,
+        };
+        self.check(&caller, choice).await
     }
 
     async fn admit(&self, session: &Session, since: DateTime<Utc>, is_running: bool) -> Result<Admission> {

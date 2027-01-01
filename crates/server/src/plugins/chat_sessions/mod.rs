@@ -59,7 +59,11 @@ impl Plugin for ChatSessionsPlugin {
                 pages: base.store.repository(),
                 blobs: Arc::clone(&base.blobs),
             };
-            let backend = MachineAgents { conversations, agents: Arc::clone(&base.agents) };
+            let backend = MachineAgents {
+                conversations,
+                agents: Arc::clone(&base.agents),
+                directory: Arc::clone(&base.directory),
+            };
             Arc::new(Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend)))
         });
         let background = chats.iter().map(|chats| Arc::new(Following(Arc::clone(chats))) as _).collect();

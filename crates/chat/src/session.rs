@@ -82,6 +82,11 @@ pub struct Connection {
     pub last_frame: u64,
 }
 
+/// The owner of sessions when authentication is off.
+pub(crate) const EVERYBODY: &str = "system";
+/// Before the id of a user who owns a session.
+pub(crate) const USER: &str = "user:";
+
 /// The stored document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSession {
@@ -117,6 +122,12 @@ impl StoredSession {
     /// needed any more.
     pub fn place(&self) -> Option<&Value> {
         Some(&self.work.place).filter(|place| !place.is_null())
+    }
+
+    /// The user it belongs to, by id; see [`crate::owner_of`].
+    pub(crate) fn user(&self) -> Option<&str> {
+        let is_everybodys = self.owner == EVERYBODY;
+        (!is_everybodys).then(|| self.owner.strip_prefix(USER).unwrap_or(&self.owner))
     }
 }
 

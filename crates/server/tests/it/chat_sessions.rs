@@ -1,8 +1,11 @@
 //! `/chat2` as its clients see it. The machine of the agent is not connected,
 //! so messages wait; `carrier-chat` and `carrier-agents` test the turns.
 
+use carrier_auth::directory::User;
+use carrier_core::model::{AgentDefinition, TeamRole};
 use carrier_core::{json, Value};
 use carrier_server::plugins;
+use carrier_store::Store;
 
 use crate::access::Guarded;
 
@@ -18,6 +21,7 @@ const ON: [(&str, &str); 6] = [
 
 struct World {
     guarded: Guarded,
+    store: Store,
     anna: String,
     ben: String,
 }
@@ -29,15 +33,16 @@ async fn world() -> World {
         let mut agent =
             json!({ "id": id, "name": id, "protocol": "acp", "default_runtime": "runner", "runner_id": "m" });
         agent.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        serde_json::from_value::<carrier_core::model::AgentDefinition>(agent).unwrap()
+        serde_json::from_value::<AgentDefinition>(agent).unwrap()
     };
     let agents = store.repository();
     agents.insert(&agent("coder", json!({}))).await.unwrap();
     agents.insert(&agent("hidden", json!({ "visibility": "private", "owner_id": "carl" }))).await.unwrap();
     agents.insert(&agent("pod", json!({ "default_runtime": "k8s" }))).await.unwrap();
+    agents.insert(&agent("reds", json!({ "visibility": "team", "team_id": "red" }))).await.unwrap();
     let guarded = Guarded::on(foundation, plugins::all()).await;
     let (anna, ben) = (guarded.token("anna", "DEV"), guarded.token("ben", "DEV"));
-    World { guarded, anna, ben }
+    World { guarded, store, anna, ben }
 }
 
 impl World {
@@ -145,6 +150,51 @@ async fn only_visible_agents_on_machines_can_be_used() {
     world.call(&world.anna, "POST", SESSIONS, new("a", "hidden"), 404).await;
     world.call(&world.anna, "POST", SESSIONS, new("b", "nobody"), 404).await;
     world.call(&world.anna, "POST", SESSIONS, new("c", "pod"), 422).await;
+}
+
+/// The person is not there when a message that waited is sent: what is stored
+/// about them and the agent decides.
+#[tokio::test]
+async fn a_waiting_message_needs_access_to_the_agent_as_it_is_then() {
+    let world = world().await;
+    let users = world.store.repository::<User>();
+    let join = |team: Option<&'static str>| {
+        let users = users.clone();
+        async move {
+            let mut anna = users.get("anna").await.unwrap().unwrap();
+            (anna.team_id, anna.team_role) = (team.map(str::to_owned), team.map(|_| TeamRole::Member));
+            users.put(&anna).await.unwrap();
+        }
+    };
+    world.call(&world.anna, "GET", SESSIONS, Value::Null, 200).await;
+    join(Some("red")).await;
+    let mut sessions = Vec::new();
+    for (op, agent) in [("s1", "coder"), ("s2", "reds")] {
+        let made = world.call(&world.anna, "POST", SESSIONS, new(op, agent), 201).await;
+        let base = format!("{SESSIONS}/{}", made["session"]["id"].as_str().unwrap());
+        let text = json!({ "op_id": "m1", "text": "build" });
+        world.call(&world.anna, "POST", &format!("{base}/messages"), text, 200).await;
+        sessions.push(base);
+    }
+    join(None).await;
+
+    let running = world.guarded.api.app.start().await.unwrap();
+    // The first gets as far as the machine, which does not exist.
+    for (base, why) in sessions.iter().zip(["the machine of agent 'coder'", "you may not use the agent now"]) {
+        let path = format!("{base}/entries?after=1");
+        let told = async {
+            loop {
+                let entries = world.call(&world.anna, "GET", &path, Value::Null, 200).await;
+                if let Some(text) = entries[0]["text"].as_str() {
+                    return text.to_owned();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let told = tokio::time::timeout(std::time::Duration::from_secs(20), told).await.unwrap();
+        assert!(told.contains(why), "{told}");
+    }
+    running.stop().await;
 }
 
 /// The stream is opened by hand: it does not end by itself.

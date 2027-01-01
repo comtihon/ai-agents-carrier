@@ -33,6 +33,7 @@ const MAX_BATCH: usize = 500;
 
 const LOST: &str = "The connection to the agent was lost, and with it the rest of this turn. Write again to go on.";
 const UNSENT: &str = "Carrier was interrupted while it sent this message. Send it again.";
+const DENIED: &str = "This message was not sent, because you may not use the agent now";
 const STUBBORN: &str = "The agent did not stop when asked, so it was ended.";
 
 struct Live {
@@ -202,6 +203,16 @@ impl Follower {
     /// Send the next message.
     async fn begin(&mut self, stored: &StoredSession) -> Result<Next> {
         let Some(next) = stored.work.queue.first() else { return Ok(Next::Look) };
+        // It may have waited for days.
+        match self.backend.check_absent(stored.user(), &stored.session.agent).await {
+            Ok(()) => {}
+            Err(error @ (Error::NotFound(_) | Error::Forbidden(_) | Error::Invalid(_))) => {
+                self.chat().hold(SessionState::Failed, NoticeLevel::Error, format!("{DENIED}: {error}")).await?;
+                return Ok(Next::Look);
+            }
+            // Not known now: the message waits.
+            Err(error) => return Err(error),
+        }
         match self.backend.admit(&stored.session, next.at, false).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Ok(Admission::Queued) => return Ok(Next::Listen),

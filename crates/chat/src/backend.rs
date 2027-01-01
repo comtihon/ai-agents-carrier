@@ -16,8 +16,13 @@ pub trait AgentBackend: Send + Sync {
     async fn agents(&self, caller: &Caller) -> Result<Vec<AgentOffer>>;
 
     /// Refuse an agent `caller` may not use, or not in this way. Asked again
-    /// with every message: access can be taken away.
+    /// with every message and answer: access can be taken away.
     async fn check(&self, caller: &Caller, agent: &AgentChoice) -> Result<()>;
+
+    /// [`Self::check`] for a user who is not asking now, by their id; `None` is
+    /// everybody, without authentication. What cannot be known of them counts
+    /// against them.
+    async fn check_absent(&self, user: Option<&str>, agent: &AgentChoice) -> Result<()>;
 
     /// Ask for a place among those who use the agent, for one turn. `since`
     /// orders the queue. `is_running`: the turn is going on already, so it gets

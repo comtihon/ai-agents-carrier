@@ -23,7 +23,7 @@ use crate::follower::{Follower, LOOK_EVERY};
 use crate::lease::{self, Lease};
 use crate::once::{OpId, Operations};
 use crate::plan::Author;
-use crate::session::{AgentChoice, Seen, SessionState, SessionView, StoredSession};
+use crate::session::{AgentChoice, Seen, SessionState, SessionView, StoredSession, EVERYBODY, USER};
 
 /// About how often every process looks for sessions nobody follows.
 const TAKE_UP_EVERY: Duration = Duration::from_secs(5);
@@ -42,9 +42,9 @@ const MAX_ANSWERS: usize = 32 * 1024;
 /// whoever has it could read what the others wrote.
 pub fn owner_of(caller: &Caller) -> Result<String> {
     match caller {
-        Caller::User { subject, .. } => Ok(format!("user:{}", subject.id)),
+        Caller::User { subject, .. } => Ok(format!("{USER}{}", subject.id)),
         // Everybody, when authentication is off.
-        Caller::System => Ok("system".into()),
+        Caller::System => Ok(EVERYBODY.into()),
         Caller::ApiKey { .. } => Err(Error::Forbidden("a chat session needs a signed-in person".into())),
     }
 }
@@ -253,6 +253,8 @@ impl Chats {
         if body.to_string().len() > MAX_ANSWERS {
             return Err(Error::Invalid(format!("the answer is longer than {MAX_ANSWERS} bytes")));
         }
+        // To allow something is as much as to ask for it.
+        self.backend.check(caller, &stored.session.agent).await?;
         let by = name_of(caller);
         let give = open.chat.answer(entry, &answer, &by);
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, give).await?;

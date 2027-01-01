@@ -320,7 +320,8 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
 - Every POST carries an `op_id` its client made: 1 to 64 letters, digits, `-` or `_`. Repeating a request
   answers with the first result; the same `op_id` with another body is a 409.
 - Messages wait in the order they came, at most 20. `mode: now` puts one first and interrupts the turn.
-  After a failure or a spent quota the queue waits until the user writes again.
+  After a failure or a spent quota the queue waits until the user writes again. So it does when the user
+  may not use the agent any more by the time a message is to be sent; a notice says so.
 - `open_entries` of a session are the questions that wait for the user. An interrupt calls them off.
 - `events` is `text/event-stream`. Each event is `id: <cursor>` and `data: {"event", "data"}` with the
   event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment

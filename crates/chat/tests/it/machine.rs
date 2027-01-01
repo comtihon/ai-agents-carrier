@@ -33,6 +33,8 @@ pub struct Agent {
     pub slots: usize,
     pub refuses_prompts: bool,
     pub is_unreachable: bool,
+    /// Nobody may use it any more.
+    pub is_forbidden: bool,
 }
 
 #[derive(Clone)]
@@ -95,7 +97,13 @@ impl AgentBackend for Machine {
     }
 
     async fn check(&self, _: &Caller, agent: &AgentChoice) -> Result<()> {
-        (agent.id == "claude").then_some(()).ok_or_else(|| Error::not_found("agent", &agent.id))
+        let is_found = agent.id == "claude" && !self.agent().is_forbidden;
+        is_found.then_some(()).ok_or_else(|| Error::not_found("agent", &agent.id))
+    }
+
+    async fn check_absent(&self, id: Option<&str>, agent: &AgentChoice) -> Result<()> {
+        assert_eq!(id, Some("anna"));
+        self.check(&user("anna"), agent).await
     }
 
     async fn admit(&self, _: &Session, _: DateTime<Utc>, _: bool) -> Result<Admission> {

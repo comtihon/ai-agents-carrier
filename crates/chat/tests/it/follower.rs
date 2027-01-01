@@ -6,7 +6,7 @@ use carrier_chat::{
     Answer, Delivery, End, Entry, EntryKind, Event, PermissionOption, SessionState, StoredSession, ToolStatus,
     ToolUpdate, Update,
 };
-use carrier_core::{json, Value};
+use carrier_core::{json, Error, Value};
 use chrono::{TimeDelta, Utc};
 
 use crate::machine::{until, user, Agent, Machine, Process, FRAMES};
@@ -360,4 +360,48 @@ async fn an_interrupted_agent_is_ended_when_its_machine_returns() {
     second.send(&id, "again", false).await;
     until(&machine, "prompt", |agent| agent.prompts.len() == 2).await;
     assert!(machine.agent().opened[1].is_some(), "it goes on where it was");
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_lost_the_agent_can_allow_nothing() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    process.send(&id, "clean", false).await;
+    until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+    machine.says(ask());
+    process.reaches(&id, SessionState::NeedsYou).await;
+    let question = process.entries(&id).await.pop().unwrap();
+    machine.agent().is_forbidden = true;
+    let (anna, allow) = (user("anna"), Answer::Permission { answer: "allow".into() });
+    let refused = process.chats.answer(&anna, &id, &op("yes"), &question.id, allow.clone()).await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(process.entries(&id).await.pop().unwrap(), question);
+    assert!(machine.agent().answers.is_empty());
+
+    machine.agent().is_forbidden = false;
+    process.chats.answer(&anna, &id, &op("yes"), &question.id, allow).await.unwrap();
+    until(&machine, "answer", |agent| !agent.answers.is_empty()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_waited_is_not_sent_for_who_lost_the_agent() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    process.send(&id, "one", false).await;
+    until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+    process.send(&id, "two", false).await;
+    machine.agent().is_forbidden = true;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::Failed).await;
+    let expected = ["user one Sent", "user two Queued", "notice Error"];
+    assert_eq!(told(&process.entries(&id).await), expected);
+    assert_eq!(machine.agent().prompts, ["one"]);
+
+    machine.agent().is_forbidden = false;
+    process.send(&id, "three", false).await;
+    until(&machine, "prompt", |agent| agent.prompts.len() == 2).await;
+    assert_eq!(machine.agent().prompts, ["one", "two"]);
 }
