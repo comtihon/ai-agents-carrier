@@ -203,6 +203,25 @@ async fn a_spent_account_is_noted_with_the_machine() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_agent_that_exited_says_nothing_more() {
+    let exited = json!({"method": "_proxy/agent_exited", "params": {"code": 137}});
+    let refused = json!({"error": {"code": -32603, "message": "agent process has exited"}});
+    // Between two turns, and within one.
+    for (script, is_done) in [(vec![ended(), exited.clone()], true), (vec![exited.clone(), refused], false)] {
+        let fake = fake([script]);
+        let desktop = desktop(&fake).await;
+        let (mut talk, _) = desktop.open(None).await.unwrap();
+        talk.prompt("one").await.unwrap();
+        let (mut heard, end) = turn(&mut talk).await;
+        assert_eq!(matches!(end, Ended::Done(_)), is_done, "{end:?}");
+        while let Some(more) = talk.next().await {
+            heard.push(more);
+        }
+        assert!(matches!(&heard[..], [Heard { said: Said::Notice(text), .. }] if text.contains("137")), "{heard:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_model_changes_between_turns() {
     let fake = choosy("codex-acp", &["small", "big"]);
     let desktop = desktop(&fake).await;

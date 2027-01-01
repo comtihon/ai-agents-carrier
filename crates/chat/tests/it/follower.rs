@@ -412,6 +412,31 @@ async fn a_message_that_waited_is_not_sent_for_who_lost_the_agent() {
     assert_eq!(machine.agent().prompts, ["one", "two"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_turn_or_an_exit_the_next_message_gets_a_new_agent() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.session().await;
+    process.send(&id, "one", false).await;
+    until(&machine, "prompt", |agent| agent.prompts.len() == 1).await;
+    machine.says(Update::Ended(End::Failed("agent process has exited".into())));
+    process.reaches(&id, SessionState::Failed).await;
+
+    process.send(&id, "two", false).await;
+    until(&machine, "prompt", |agent| agent.prompts.len() == 2).await;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::Idle).await;
+    machine.breaks();
+
+    process.send(&id, "three", false).await;
+    until(&machine, "prompt", |agent| agent.prompts.len() == 3).await;
+    let agent = machine.agent();
+    // Each goes on in the session of the one before.
+    let place = |connection: usize| Some(json!({"connection": connection, "version": 0}));
+    assert_eq!(agent.opened, [None, place(0), place(1)]);
+    assert!(agent.connections[0].is_none() && agent.connections[2].is_some());
+}
+
 /// Else it would go on with the policy, instructions and grants it began with.
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_definition_changed_is_started_anew() {

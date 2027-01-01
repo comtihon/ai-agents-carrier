@@ -2,7 +2,6 @@
 //! the same machines, slots, quota, credentials and policies, but every update
 //! goes to whoever follows the session.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,9 +73,9 @@ fn is_at(place: &TalkPlace, agent: &AgentDefinition, runner: &Runner) -> bool {
 fn fingerprint(agent: &AgentDefinition) -> String {
     let agent =
         AgentDefinition { ownership: Ownership::default(), created_at: None, updated_at: None, ..agent.clone() };
-    let mut hasher = DefaultHasher::new();
-    json!(agent).to_string().hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    // Stored, so it must not change with the version of Rust.
+    let digest = carrier_net::jws::sha256(json!(agent).to_string());
+    digest[..16].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Runner and directory of the place a [`Talk`] gave.

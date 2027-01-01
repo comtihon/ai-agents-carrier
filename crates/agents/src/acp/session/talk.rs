@@ -98,6 +98,10 @@ pub struct Talk {
     quota_stored: Option<Instant>,
     /// What the agent last said about its limit, which explains a failure.
     rate_limit: Option<Value>,
+    is_prompted: bool,
+    /// Its process ended. The proxy keeps the connection all the same, and
+    /// answers whatever is asked over it with an error.
+    has_exited: bool,
 }
 
 impl Session<'_> {
@@ -184,6 +188,8 @@ impl Talk {
             meters: Meters::default(),
             quota_stored: None,
             rate_limit: None,
+            is_prompted: false,
+            has_exited: false,
         }
     }
 
@@ -195,7 +201,7 @@ impl Talk {
         };
         let from = Resumption { connection_id, last_seq };
         let parts = Connection::resume(dial, from, about.place.next_id).await?;
-        Ok(Self::new(parts, about, String::new(), last_seq))
+        Ok(Self { is_prompted: true, ..Self::new(parts, about, String::new(), last_seq) })
     }
 
     /// The proxy's id of the connection, and how many frames opening it took.
@@ -240,6 +246,7 @@ impl Talk {
         let text = format!("{}{text}", std::mem::take(&mut self.role));
         let prompt = json!([{ "type": "text", "text": text }]);
         let params = json!({ "sessionId": self.about.place.session_id, "prompt": prompt });
+        self.is_prompted = true;
         self.connection.follow("session/prompt", params);
         Ok(self.connection.flushed().await?)
     }
@@ -259,8 +266,8 @@ impl Talk {
         Ok(self.connection.flushed().await?)
     }
 
-    /// What the agent says next; `None` when the connection is gone. Nothing
-    /// is lost when the future is dropped.
+    /// What the agent says next; `None` when the connection or the agent is
+    /// gone. Nothing is lost when the future is dropped.
     pub async fn next(&mut self) -> Option<Heard> {
         loop {
             while let Some(report) = self.reports.front() {
@@ -269,6 +276,9 @@ impl Talk {
             }
             if let Some(heard) = self.heard.pop_front() {
                 return Some(heard);
+            }
+            if self.has_exited && !self.is_prompted {
+                return None;
             }
             let arrived = self.events.recv().await?;
             self.take(arrived);
@@ -302,7 +312,10 @@ impl Talk {
                     self.meters.snapshot(&params, Utc::now());
                     return self.report_quota(false);
                 }
-                "_proxy/agent_exited" => Said::Notice(format!("The agent exited (code {}).", params["code"])),
+                "_proxy/agent_exited" => {
+                    self.has_exited = true;
+                    Said::Notice(format!("The agent exited (code {}).", params["code"]))
+                }
                 _ => return,
             },
             Event::Request { id, method, params } => match method.as_str() {
@@ -324,6 +337,7 @@ impl Talk {
     }
 
     fn ended(&mut self, result: Result<Value, AcpError>) -> Ended {
+        self.is_prompted = false;
         self.report_quota(true);
         let error = match result {
             Ok(result) => {

@@ -321,6 +321,10 @@ impl Follower {
                 }
                 None => {
                     self.store().await?;
+                    // Or another follower took the connection over.
+                    if self.lease.is_held().await {
+                        self.hang_up().await;
+                    }
                     self.live = None;
                     return Ok(());
                 }
@@ -361,7 +365,11 @@ impl Follower {
             Update::Ended(end) => {
                 self.store().await?;
                 let received = self.live.as_ref().map(|live| (live.number, frame));
-                self.chat().end_turn(&TurnEnd::from(end), received).await?;
+                let end = TurnEnd::from(end);
+                if end.must_end {
+                    self.hang_up().await;
+                }
+                self.chat().end_turn(&end, received).await?;
                 self.turn_is_over().await;
                 return Ok(true);
             }
@@ -489,7 +497,9 @@ impl From<End> for TurnEnd {
             End::OutOfQuota(why) => (SessionState::OutOfQuota, Some((NoticeLevel::Warning, why))),
             End::Failed(why) => (SessionState::Failed, Some((NoticeLevel::Error, why))),
         };
-        Self { state, notice, is_undelivered: false, must_end: false }
+        // Its process may have died, and then it would fail every time.
+        let must_end = state == SessionState::Failed;
+        Self { state, notice, is_undelivered: false, must_end }
     }
 }
 
