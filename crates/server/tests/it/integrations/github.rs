@@ -236,6 +236,13 @@ async fn with_a_local_key_a_typed_app_key_is_stored_and_used() {
     assert!(!saved.to_string().contains("PRIVATE KEY") && !saved.to_string().contains("local1:"), "{saved}");
     let shown = api.get("/api/v1/integrations/github/apps").await.expect(200);
     assert_eq!(shown["can_create_app"], true);
+
+    // The main App is the git integration: with it the built-in agents appear, and no workflow does.
+    api.get(VALIDATOR).await.expect(404);
+    api.call("PUT", "/api/v1/integrations/github", Some(&body)).await.expect(200);
+    api.get(VALIDATOR).await.expect(200);
+    let workflows = api.get("/api/v1/workflows").await.expect(200);
+    assert!(!workflows.to_string().contains("github-review-pull-requests"), "{workflows}");
 }
 
 const SETUPS: &str = "/api/v1/integrations/github/setups";
