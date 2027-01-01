@@ -85,6 +85,21 @@ fn a_denied_role_on_an_allow_list_still_denies() {
     assert_eq!(policy.denied(&roles(&["CLIENT", "STAFF"])), roles(&["CLIENT"]));
 }
 
+/// Also in shadow mode, where everybody may do everything else.
+#[test]
+fn chat_sessions_take_a_listed_role() {
+    for enforce in [true, false] {
+        let policy = PolicyConfig { enforce, chat_sessions: names(&["DEV", "CLIENT"]), ..config() };
+        let policy = AuthorizationPolicy::new(&policy);
+        let may = |held: &[&str]| policy.evaluate(&roles(held)).permissions.contains(&Permission::ChatSessions);
+        assert!(may(&["STAFF", "DEV"]));
+        assert!(!may(&["STAFF", "PLATFORM_ADMIN"]));
+        assert!(!may(&["STAFF", "DEV", "CLIENT"]));
+        assert_eq!(may(&["DEV"]), !enforce, "without access there is nothing");
+        assert!(!policy.api_key_caller().has(Permission::ChatSessions));
+    }
+}
+
 #[test]
 fn super_admin_can_be_a_role_of_its_own() {
     let policy = AuthorizationPolicy::new(&PolicyConfig { super_admin: names(&["ROOT"]), ..config() });

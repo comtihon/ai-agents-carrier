@@ -75,6 +75,9 @@ pub struct SetupContext {
     /// usage limit keeps the first attempt's.
     pub workspace_run_id: String,
     pub project_id: String,
+    /// A person reads the answers: the agent is not told how to report the
+    /// result of a task.
+    pub is_conversation: bool,
 }
 
 /// How an entry authenticates its caller.
@@ -167,8 +170,10 @@ impl AgentSetup {
         let own = text_option(&agent.agent_input, "system_prompt");
         let lead: Vec<&str> = compression.and_then(Compression::instruction).into_iter().chain(own).collect();
         setup.system_prompt = lead.join("\n\n");
-        setup.tell(&prompts::output_protocol(policy));
-        setup.tell(result_protocol(!setup.expected_fields.is_empty()));
+        if !ctx.is_conversation {
+            setup.tell(&prompts::output_protocol(policy));
+            setup.tell(result_protocol(!setup.expected_fields.is_empty()));
+        }
         setup.add_mcp_servers(agent, ctx, from).await?;
         setup.add_data_sources(agent, ctx, from.registry);
         setup.add_brain(agent, ctx, from).await?;
@@ -195,7 +200,8 @@ fn extra(agent: &AgentDefinition, ctx: &SetupContext, registry: &Registry) -> Ob
         extra.insert("llm_base_url".into(), llm.base_url.clone().into());
         extra.insert("llm_api_key_env".into(), llm.api_key_name().into());
     }
-    for addon in &agent.addons {
+    // A conversation keeps its files on the machine.
+    for addon in agent.addons.iter().filter(|_| !ctx.is_conversation) {
         if let AgentAddon::S3 { bucket, path, .. } = addon {
             let path = path.replace("{workflow_id}", &ctx.workspace_run_id).replace("{project_id}", &ctx.project_id);
             extra.insert("s3_bucket".into(), bucket.clone().into());

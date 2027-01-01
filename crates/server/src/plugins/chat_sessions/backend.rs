@@ -1,0 +1,155 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use carrier_agents::concurrency::Slot;
+use carrier_agents::conversations::{Conversations, Talk, Turn};
+use carrier_auth::visibility::can_see;
+use carrier_chat::{
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, ModelOffer, Numbered, Opened, Session,
+    TurnSlot,
+};
+use carrier_core::model::{AgentDefinition, Caller, Owned};
+use carrier_core::ports::Repository;
+use carrier_core::{Error, Result, Value};
+use chrono::{DateTime, Utc};
+
+use super::updates::Translator;
+
+const MAX_MODEL: usize = 200;
+
+/// The agents of carrier on connected machines, as the chat knows agents.
+pub struct MachineAgents {
+    pub conversations: Conversations,
+    pub agents: Arc<dyn Repository<AgentDefinition>>,
+}
+
+#[async_trait]
+impl AgentBackend for MachineAgents {
+    async fn agents(&self, caller: &Caller) -> Result<Vec<AgentOffer>> {
+        let all = self.agents.list().await?;
+        let mut offers = Vec::new();
+        for agent in all.iter().filter(|a| Conversations::supports(a) && can_see(caller, a.standing())) {
+            let offer = self.conversations.offer(agent).await?;
+            let models = offer.models.into_iter().map(|model| ModelOffer { id: model.value, name: model.name });
+            offers.push(AgentOffer {
+                id: agent.id.clone(),
+                name: agent.name.clone(),
+                models: models.collect(),
+                can_start: offer.obstacle.is_none(),
+                reason: offer.obstacle,
+            });
+        }
+        Ok(offers)
+    }
+
+    /// Whoever sees an agent may use it, as in a workflow.
+    async fn check(&self, caller: &Caller, choice: &AgentChoice) -> Result<()> {
+        let agent = self.agents.get(&choice.id).await?.filter(|agent| can_see(caller, agent.standing()));
+        let agent = agent.ok_or_else(|| Error::not_found("agent", &choice.id))?;
+        if !Conversations::supports(&agent) {
+            return Err(Error::Invalid(format!("agent '{}' does not run on a connected machine", choice.id)));
+        }
+        if choice.effort.is_some() {
+            return Err(Error::Invalid("the effort of an agent cannot be chosen yet".into()));
+        }
+        if choice.model.as_ref().is_some_and(|model| model.trim().is_empty() || model.len() > MAX_MODEL) {
+            return Err(Error::Invalid(format!("a model has a name of up to {MAX_MODEL} characters")));
+        }
+        Ok(())
+    }
+
+    async fn admit(&self, session: &Session, since: DateTime<Utc>, is_running: bool) -> Result<Admission> {
+        let turn = self.conversations.turn(&session.id, &session.agent.id, since, is_running).await?;
+        Ok(match turn {
+            Turn::Granted(slot) => Admission::Granted(Box::new(Held(slot))),
+            Turn::Queued => Admission::Queued,
+            Turn::Away => Admission::Unreachable,
+            Turn::Exhausted(why) => Admission::OutOfQuota(why),
+        })
+    }
+
+    async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened> {
+        let agent = &session.agent;
+        let (talk, notes) = self.conversations.open(&session.id, &agent.id, agent.model.as_deref(), place).await?;
+        Ok(Opened { link: Box::new(Link::new(talk)), notes })
+    }
+
+    async fn resume(
+        &self,
+        session: &Session,
+        place: &Value,
+        connection: &Connection,
+    ) -> Result<Option<Box<dyn AgentLink>>> {
+        let found = self.conversations.resume(&session.id, &session.agent.id, place, connection.last_frame).await?;
+        Ok(found.map(|talk| Box::new(Link::new(talk)) as _))
+    }
+}
+
+struct Held(Box<Slot>);
+
+#[async_trait]
+impl TurnSlot for Held {
+    async fn release(mut self: Box<Self>) {
+        self.0.release().await;
+    }
+}
+
+struct Link {
+    talk: Talk,
+    translator: Translator,
+}
+
+impl Link {
+    fn new(talk: Talk) -> Self {
+        Self { talk, translator: Translator::default() }
+    }
+}
+
+#[async_trait]
+impl AgentLink for Link {
+    fn connection(&self) -> (String, u64) {
+        self.talk.connection()
+    }
+
+    fn place(&self) -> Value {
+        self.talk.place()
+    }
+
+    async fn configure(&mut self, agent: &AgentChoice) -> Result<()> {
+        match &agent.model {
+            Some(model) => self.talk.set_model(model).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn prompt(&mut self, text: &str) -> Result<()> {
+        self.talk.prompt(text).await
+    }
+
+    async fn interrupt(&mut self) -> Result<()> {
+        self.talk.interrupt().await
+    }
+
+    async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
+        self.talk.answer(request, option).await
+    }
+
+    async fn next(&mut self) -> Option<Numbered> {
+        loop {
+            if let Some(update) = self.translator.next() {
+                return Some(update);
+            }
+            match self.talk.next().await {
+                Some(heard) => self.translator.hear(heard),
+                None => {
+                    self.translator.end_text();
+                    return self.translator.next();
+                }
+            }
+        }
+    }
+
+    async fn close(self: Box<Self>) {
+        self.talk.close().await;
+    }
+}

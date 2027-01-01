@@ -18,7 +18,7 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]{8,}"));
 
 /// `text` without credentials: known ones, and what looks like one by its name.
-pub(super) fn redact(text: &str) -> String {
+pub fn redact(text: &str) -> String {
     let text = mask_text(text);
     let text = AUTH_HEADER.replace_all(&text, |c: &Captures<'_>| format!("{} {REDACTED}", &c[1]));
     SECRET_ASSIGNMENT.replace_all(&text, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1])).into_owned()

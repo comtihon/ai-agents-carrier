@@ -59,6 +59,20 @@ Recommended order: deploy with enforcement off → read the query above → fix 
 roleless client → enforce in a non-production environment → enforce in
 production.
 
+### Chat sessions
+
+A [chat session](api.md#chat-sessions) lets a person run commands on the machine of an agent. That
+takes `CHAT_SESSIONS_ENABLED=true` and the permission CHAT_SESSIONS, which only the roles in
+`AUTH_CHAT_SESSION_ROLES` have: no other role includes it, ADMIN and SUPER_ADMIN neither, and shadow
+mode does not give it away. READ, WRITE and DELETE are needed besides it, as for every route. The static
+API key never has it. Without authentication
+(`OAUTH_ENABLED=false`) everybody does, once the setting is on.
+
+A session belongs to the user who began it. For anybody else, super admins included, it does not exist
+(404). A user can open one with every agent they see; access is checked again with each message. What
+the agent's own policy forbids (`blocked_commands`, `reject_tool_kinds`) is refused without asking,
+everything else the agent asks for is the user's decision.
+
 ## Ownership and visibility
 
 Agents, data sources, library scripts and workflows are each `public`, `team`

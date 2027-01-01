@@ -19,6 +19,8 @@ pub struct PolicyConfig {
     pub admin: Vec<String>,
     /// Empty: the admin roles.
     pub super_admin: Vec<String>,
+    /// Empty: nobody.
+    pub chat_sessions: Vec<String>,
     pub deny: Vec<String>,
 }
 
@@ -34,6 +36,7 @@ pub struct AuthorizationPolicy {
     project_id: Option<String>,
     access: BTreeSet<String>,
     deny: BTreeSet<String>,
+    chat_sessions: BTreeSet<String>,
     graded: Vec<(Permission, BTreeSet<String>)>,
 }
 
@@ -46,6 +49,8 @@ pub struct Verdict {
     pub strict: BTreeSet<Permission>,
 }
 
+/// What shadow mode gives to everybody. [`Permission::ChatSessions`] is not
+/// among them: it opens a shell on somebody's machine.
 const ALL: [Permission; 6] = [
     Permission::Access,
     Permission::Read,
@@ -67,6 +72,7 @@ impl AuthorizationPolicy {
             project_id: config.project_id.clone(),
             access: roles(&config.access),
             deny: roles(&config.deny),
+            chat_sessions: roles(&config.chat_sessions),
             graded: vec![
                 (Permission::Read, roles(&config.read)),
                 (Permission::Write, roles(&config.write)),
@@ -101,7 +107,13 @@ impl AuthorizationPolicy {
             strict.insert(Permission::Access);
             strict.extend(self.graded.iter().filter(|(_, allowed)| !roles.is_disjoint(allowed)).map(|(p, _)| *p));
         }
-        Verdict { permissions: if self.enforce { strict.clone() } else { ALL.into() }, strict }
+        let mut permissions = if self.enforce { strict.clone() } else { ALL.into() };
+        let may_chat = roles.is_disjoint(&self.deny) && !roles.is_disjoint(&self.chat_sessions);
+        if may_chat && permissions.contains(&Permission::Access) {
+            permissions.insert(Permission::ChatSessions);
+            strict.insert(Permission::ChatSessions);
+        }
+        Verdict { permissions, strict }
     }
 
     /// The denied ones among `roles`.

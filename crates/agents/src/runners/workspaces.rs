@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use carrier_core::model::{Run, RunStatus};
 use carrier_core::ports::{RunFilter, RunStore};
 use carrier_core::{json, Value};
@@ -29,6 +30,14 @@ const KEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 pub struct RunnerWorkspaces {
     hub: Arc<RunnerHub>,
     runs: Arc<dyn RunStore>,
+    others: Option<Arc<dyn KeptDirectories>>,
+}
+
+/// Names directories that must stay although no run has them.
+#[async_trait]
+pub trait KeptDirectories: Send + Sync {
+    /// Those on the machine. Fails rather than leave one out.
+    async fn on(&self, runner_id: &str) -> carrier_core::Result<Vec<String>>;
 }
 
 struct Recorded {
@@ -62,7 +71,12 @@ fn is_safe(dir: &str) -> bool {
 
 impl RunnerWorkspaces {
     pub fn new(hub: Arc<RunnerHub>, runs: Arc<dyn RunStore>) -> Self {
-        Self { hub, runs }
+        Self { hub, runs, others: None }
+    }
+
+    #[must_use]
+    pub fn with(self, others: Arc<dyn KeptDirectories>) -> Self {
+        Self { others: Some(others), ..self }
     }
 
     /// How many directories of `run` are gone. `forget`: take them off the run
@@ -110,7 +124,8 @@ impl RunnerWorkspaces {
         }
     }
 
-    /// Every directory on the machine that an unfinished run has.
+    /// Every directory on the machine that an unfinished run has, and the
+    /// others that must stay.
     async fn needed(&self, runner_id: &str) -> carrier_core::Result<BTreeSet<String>> {
         let unfinished =
             RunFilter { statuses: RunStatus::INCOMPLETE.to_vec(), include_jobs: true, ..RunFilter::default() };
@@ -119,6 +134,9 @@ impl RunnerWorkspaces {
             // The list leaves out the state, where older versions recorded them.
             let Some(run) = self.runs.get(&summary.id).await? else { continue };
             dirs.extend(recorded(&run).into_iter().filter(|r| r.runner_id == runner_id).map(|r| r.dir));
+        }
+        if let Some(others) = &self.others {
+            dirs.extend(others.on(runner_id).await?);
         }
         Ok(dirs)
     }
@@ -190,5 +208,24 @@ mod tests {
             found,
             [("m".into(), "/w/r".into(), None), ("n".into(), "/x/r".into(), Some("_runner_workspace_b".into())),]
         );
+    }
+
+    struct Chats(Option<&'static str>);
+
+    #[async_trait]
+    impl KeptDirectories for Chats {
+        async fn on(&self, runner_id: &str) -> carrier_core::Result<Vec<String>> {
+            let dir = self.0.ok_or_else(|| carrier_core::Error::Unavailable("no database".into()))?;
+            Ok(vec![format!("{dir}-{runner_id}")])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_without_the_others_is_not_sent() {
+        let bench = crate::testing::Bench::new().await;
+        let workspaces = RunnerWorkspaces::new(bench.hub.clone(), bench.desk.runs.clone());
+        let kept = workspaces.clone().with(Arc::new(Chats(Some("/w/chat"))));
+        assert_eq!(kept.needed("m").await.unwrap(), BTreeSet::from(["/w/chat-m".to_owned()]));
+        assert!(workspaces.with(Arc::new(Chats(None))).needed("m").await.is_err());
     }
 }

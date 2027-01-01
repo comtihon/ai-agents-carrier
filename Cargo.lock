@@ -756,6 +756,7 @@ dependencies = [
  "base64 0.23.1",
  "carrier-agents",
  "carrier-auth",
+ "carrier-chat",
  "carrier-config",
  "carrier-core",
  "carrier-datasources",

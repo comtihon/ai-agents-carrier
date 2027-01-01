@@ -8,7 +8,7 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::connection::{AcpError, Connection, Event, Events, Reply};
+use super::connection::{AcpError, Arrived, Connection, Event, Events, Reply};
 use super::files::FileLog;
 use super::permission::PermissionPolicy;
 use super::transport::{Dial, DialError, Resumption};
@@ -91,6 +91,8 @@ impl View {
                 }
                 other => connection.respond(id, Err(AcpError::unknown_method(other))),
             },
+            // Requests are not followed here.
+            Event::Answer { .. } => {}
         }
     }
 }
@@ -104,6 +106,11 @@ impl Link {
     pub async fn open(dial: Arc<dyn Dial>, from: Option<Resumption>, first_id: i64) -> Result<Self, DialError> {
         let (connection, events) = Connection::open(dial, from, first_id).await?;
         Ok(Self { connection, events })
+    }
+
+    /// The connection and what arrives over it, for a reader of its own.
+    pub fn into_parts(self) -> (Connection, Events) {
+        (self.connection, self.events)
     }
 
     /// End the agent process and the connection. What the agent still says is
@@ -121,11 +128,11 @@ impl Link {
         let answer = loop {
             tokio::select! {
                 biased;
-                Some(event) = events.recv() => view.see(event, connection).await,
+                Some(Arrived { event, .. }) = events.recv() => view.see(event, connection).await,
                 answer = &mut answer => break answer,
             }
         };
-        while let Ok(event) = events.try_recv() {
+        while let Ok(Arrived { event, .. }) = events.try_recv() {
             view.see(event, connection).await;
         }
         answer
@@ -163,7 +170,7 @@ impl Link {
         let answer = loop {
             tokio::select! {
                 biased;
-                Some(event) = events.recv() => {
+                Some(Arrived { event, .. }) = events.recv() => {
                     view.see(event, connection).await;
                     if view.question.is_some() && deadline.is_none() {
                         cancel();
@@ -185,7 +192,7 @@ impl Link {
                 }
             }
         };
-        while let Ok(event) = events.try_recv() {
+        while let Ok(Arrived { event, .. }) = events.try_recv() {
             view.see(event, connection).await;
         }
         let mut answer = answer?;

@@ -21,7 +21,7 @@ pub use hub::{CallError, RunnerHub};
 pub use machines::{Machines, RunnerChange};
 pub use releases::{ReleasePolicy, ReleaseWatch};
 pub use updates::{ProxyUpdates, RunnerSetting};
-pub use workspaces::RunnerWorkspaces;
+pub use workspaces::{KeptDirectories, RunnerWorkspaces};
 
 use std::collections::BTreeMap;
 

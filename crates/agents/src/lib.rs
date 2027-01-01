@@ -6,6 +6,7 @@ pub mod acp;
 pub mod callbacks;
 pub mod cleanup;
 pub mod concurrency;
+pub mod conversations;
 pub mod default_agent;
 pub mod failure;
 pub mod images;

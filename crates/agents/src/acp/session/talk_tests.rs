@@ -1,0 +1,204 @@
+use super::talk::{Ended, Heard, Said, Subject, Talk, TalkPlace};
+use super::*;
+
+/// The fake agent on a connected machine.
+struct OnMachine {
+    fake: Fake,
+    runner: Runner,
+}
+
+#[async_trait]
+impl Site for OnMachine {
+    async fn machine(&self) -> Result<Option<Runner>> {
+        Ok(Some(self.runner.clone()))
+    }
+    fn acp_agent(&self) -> Option<&str> {
+        Some("codex")
+    }
+    async fn start(&self, _: &Assignment) -> Result<Address> {
+        panic!("nothing is started for a conversation")
+    }
+    fn dial(&self, _: &Address) -> Result<Arc<dyn Dial>> {
+        Ok(Arc::new(self.fake.clone()))
+    }
+    fn audience(&self, _: &Assignment) -> (Binding, String) {
+        (Binding::Bearer, "http://carrier".into())
+    }
+}
+
+fn runner() -> Runner {
+    let labels = json!({"workspace": "/w"});
+    serde_json::from_value(json!({"id": "m", "name": "box", "secret_hash": "h", "labels": labels})).unwrap()
+}
+
+struct Desktop {
+    trial: Trial,
+    site: OnMachine,
+}
+
+async fn desktop(fake: &Fake) -> Desktop {
+    let mut trial = trial().await;
+    trial.job.task.run_id = "chat-7".into();
+    trial.job.options.setup.system_prompt = "Be kind.".into();
+    trial.bench.runners.insert(&runner()).await.unwrap();
+    Desktop { trial, site: OnMachine { fake: fake.clone(), runner: runner() } }
+}
+
+impl Desktop {
+    async fn open(&self, earlier: Option<&TalkPlace>) -> Result<(Talk, Vec<String>)> {
+        let (bench, job) = (&self.trial.bench, &self.trial.job);
+        Session::new(&bench.desk, job, &self.site, Some(runner())).talk(bench.hub.clone(), earlier).await
+    }
+
+    async fn resume(&self, place: TalkPlace, last_seq: u64) -> Result<Talk, DialError> {
+        let permissions = PermissionPolicy::new(&["gh".into()], &Object::new());
+        let (desk, hub) = (self.trial.bench.desk.clone(), self.trial.bench.hub.clone());
+        let about = Subject { desk, hub, runner: runner(), place, permissions };
+        Talk::resume(Arc::new(self.site.fake.clone()), about, last_seq).await
+    }
+}
+
+fn place(talk: &Talk) -> TalkPlace {
+    serde_json::from_value(talk.place()).unwrap()
+}
+
+/// What is said until the turn ends, with the frames.
+async fn turn(talk: &mut Talk) -> (Vec<Heard>, Ended) {
+    let mut heard = Vec::new();
+    loop {
+        match talk.next().await.unwrap() {
+            Heard { said: Said::Ended(ended), .. } => return (heard, ended),
+            other => heard.push(other),
+        }
+    }
+}
+
+fn texts(heard: &[Heard]) -> Vec<(u64, &str)> {
+    fn text(heard: &Heard) -> (u64, &str) {
+        match &heard.said {
+            Said::Update(update) => (heard.frame, update["content"]["text"].as_str().unwrap()),
+            other => panic!("{other:?}"),
+        }
+    }
+    heard.iter().map(text).collect()
+}
+
+fn permission(id: u32, title: &str) -> Value {
+    let options = json!([{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]);
+    let params = json!({"toolCall": {"title": title}, "options": options});
+    json!({"id": id, "method": "session/request_permission", "params": params})
+}
+
+#[tokio::test(start_paused = true)]
+async fn turns_follow_one_another_in_one_session() {
+    let fake = fake([vec![says("a"), says("b"), ended()], vec![says("c"), ended()]]);
+    let desktop = desktop(&fake).await;
+    let (mut talk, notes) = desktop.open(None).await.unwrap();
+    assert_eq!(notes, Vec::<String>::new());
+    // launch, initialize, session/new
+    assert_eq!(talk.connection(), ("c1".into(), 3));
+    assert_eq!((place(&talk).cwd.as_str(), place(&talk).session_id.as_str()), ("/w/chat-7", "s1"));
+    talk.prompt("one").await.unwrap();
+    let (heard, end) = turn(&mut talk).await;
+    assert_eq!((texts(&heard), end), (vec![(4, "a"), (5, "b")], Ended::Done("end_turn".into())));
+    talk.prompt("two").await.unwrap();
+    assert_eq!(texts(&turn(&mut talk).await.0), [(7, "c")]);
+    // Codex reads its instructions nowhere but in its first prompt.
+    assert_eq!(fake.prompts(), ["## Your instructions\nBe kind.\n\n## Your task\none", "two"]);
+
+    let scope = place(&talk).scope;
+    talk.close().await;
+    assert_eq!(fake.methods().last().unwrap(), "_proxy/shutdown");
+    assert_eq!(*desktop.trial.bench.grants.revoked.lock().unwrap(), [scope]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_agent_goes_on_in_the_session() {
+    let fake = fake([vec![says("a"), ended()]]);
+    let desktop = desktop(&fake).await;
+    let earlier = TalkPlace { session_id: "s0".into(), cwd: "/w/old".into(), ..TalkPlace::default() };
+    let (mut talk, notes) = desktop.open(Some(&earlier)).await.unwrap();
+    assert_eq!(notes, Vec::<String>::new());
+    talk.prompt("go on").await.unwrap();
+    // The history that is replayed is not heard again, nor the role told.
+    assert_eq!(texts(&turn(&mut talk).await.0), [(5, "a")]);
+    assert_eq!(fake.prompts(), ["go on"]);
+    assert_eq!((place(&talk).cwd.as_str(), place(&talk).session_id.as_str()), ("/w/old", "s0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_process_takes_over_a_turn_where_the_last_one_stopped() {
+    let mut fake = fake([vec![says("a")]]);
+    let desktop1 = desktop(&fake).await;
+    let (mut talk, _) = desktop1.open(None).await.unwrap();
+    let place = place(&talk);
+    talk.prompt("one").await.unwrap();
+    assert_eq!(talk.next().await.unwrap().frame, 4);
+    drop(talk);
+
+    let mut answer = ended();
+    answer["id"] = json!(place.next_id);
+    fake.replay = Some(vec![says("b"), answer]);
+    let desktop2 = desktop(&fake).await;
+    let mut talk = desktop2.resume(place.clone(), 4).await.unwrap();
+    let (heard, end) = turn(&mut talk).await;
+    assert_eq!((texts(&heard), end), (vec![(5, "b")], Ended::Done("end_turn".into())));
+    let resumed = fake.dialled.lock().unwrap().last().unwrap().clone().unwrap();
+    assert_eq!((resumed.connection_id.as_str(), resumed.last_seq), ("c1", 4));
+
+    let lost = desktop1.resume(place, 4).await;
+    assert!(matches!(lost, Err(DialError::Lost(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_policy_does_not_settle_is_asked() {
+    let asked = vec![permission(50, "gh pr merge"), permission(51, "rm -r build")];
+    let fake = Fake { replay: Some(asked), ..fake([]) };
+    let desktop = desktop(&fake).await;
+    let place = TalkPlace { connection_id: Some("c1".into()), next_id: 4, ..TalkPlace::default() };
+    let mut talk = desktop.resume(place, 3).await.unwrap();
+    let Said::Notice(refused) = talk.next().await.unwrap().said else { panic!() };
+    assert!(refused.contains("gh pr merge"));
+    let Heard { frame: 5, said: Said::Ask { id, params } } = talk.next().await.unwrap() else { panic!() };
+    assert_eq!((&id, &params["toolCall"]["title"]), (&json!(51), &json!("rm -r build")));
+    talk.answer(&id, Some("yes")).await.unwrap();
+    talk.answer(&id, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let heard = fake.heard.lock().unwrap().clone();
+    let answers: Vec<_> = heard.iter().filter(|m| m["method"].is_null()).collect();
+    let outcomes: Vec<_> = answers.iter().map(|m| (&m["id"], &m["result"]["outcome"])).collect();
+    let picked = |id: &str| json!({"outcome": "selected", "optionId": id});
+    let expected =
+        [(json!(50), picked("no")), (json!(51), picked("yes")), (json!(51), json!({"outcome": "cancelled"}))];
+    assert_eq!(outcomes, expected.iter().map(|(id, outcome)| (id, outcome)).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spent_account_is_noted_with_the_machine() {
+    let spent = json!({"error": {"code": -32603, "message": "You've hit your usage limit · resets 5pm"}});
+    let fake = fake([vec![spent], vec![says("a"), ended()]]);
+    let desktop = desktop(&fake).await;
+    let (mut talk, _) = desktop.open(None).await.unwrap();
+    let limits = || async { desktop.trial.bench.runners.get("m").await.unwrap().unwrap().limits };
+    talk.prompt("one").await.unwrap();
+    assert!(matches!(turn(&mut talk).await.1, Ended::Exhausted(_)));
+    let _ = tokio::time::timeout(Duration::from_secs(1), talk.next()).await;
+    assert!(limits().await.contains_key("codex"));
+    talk.prompt("two").await.unwrap();
+    turn(&mut talk).await;
+    assert!(limits().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_model_changes_between_turns() {
+    let fake = choosy("codex-acp", &["small", "big"]);
+    let desktop = desktop(&fake).await;
+    let (mut talk, _) = desktop.open(None).await.unwrap();
+    talk.set_model("big").await.unwrap();
+    talk.set_model("big").await.unwrap();
+    assert!(matches!(talk.set_model("other").await, Err(Error::Upstream(_))));
+    let heard = fake.heard.lock().unwrap().clone();
+    let chosen: Vec<_> = heard.iter().filter(|m| m["method"] == "session/set_config_option").collect();
+    assert_eq!(chosen.len(), 2);
+    assert_eq!((&chosen[0]["params"]["configId"], &chosen[0]["params"]["value"]), (&json!("llm"), &json!("big")));
+}

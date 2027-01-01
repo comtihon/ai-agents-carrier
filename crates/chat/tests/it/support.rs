@@ -166,7 +166,8 @@ pub fn world() -> World {
 impl World {
     pub async fn chat(&self) -> Chat {
         let agent = AgentChoice { id: "claude".into(), model: None, effort: None };
-        let new = NewSession { title: "Start-up".into(), goal: "Start faster".into(), project: None, agent };
+        let (title, goal) = ("Start-up".into(), "Start faster".into());
+        let new = NewSession { owner: "user:anna".into(), title, goal, project: None, agent };
         Chat::create(self.stores.clone(), new).await.unwrap()
     }
 

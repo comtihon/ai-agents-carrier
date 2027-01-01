@@ -52,9 +52,9 @@ async fn requests_answers_and_events_in_order() {
     assert_eq!(connection.wait(reply).await, Ok(json!({"sessionId": "s"})));
     assert_eq!(
         events.try_recv().unwrap(),
-        Event::Notification { method: "session/update".into(), params: json!({"a": 1}) }
+        Arrived { frame: 1, event: Event::Notification { method: "session/update".into(), params: json!({"a": 1}) } }
     );
-    let Event::Request { id, method, .. } = events.try_recv().unwrap() else { panic!() };
+    let Event::Request { id, method, .. } = events.try_recv().unwrap().event else { panic!() };
     connection.respond(id.clone(), Err(AcpError::unknown_method(&method)));
     assert_eq!(
         text(&mut proxy).await,
@@ -162,7 +162,7 @@ async fn an_agent_that_says_more_than_is_read_is_slowed_down() {
     assert_eq!(events.len(), MAX_EVENTS);
     connection.notify("session/cancel", json!({}));
     for n in 0..1000 {
-        let Some(Event::Notification { params, .. }) = events.recv().await else { panic!() };
+        let Some(Arrived { event: Event::Notification { params, .. }, .. }) = events.recv().await else { panic!() };
         assert_eq!(params, json!(n));
     }
     assert_eq!(connection.wait(reply).await, Ok(json!("done")));

@@ -1,0 +1,253 @@
+//! A machine whose agent says what the test tells it to. It outlives the
+//! carrier processes that talk to it.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use carrier_chat::{
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Chats, Connection, Entry, NewChat, Numbered, Opened,
+    Page, Session, SessionState, Snapshot, TurnSlot, Update,
+};
+use carrier_core::model::{Caller, Subject};
+use carrier_core::{json, Error, Result, Value};
+use chrono::{DateTime, Utc};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::support::{op, World};
+
+/// Each update is the last of so many frames; the others say nothing.
+pub const FRAMES: u64 = 3;
+
+#[derive(Default)]
+pub struct Agent {
+    /// What was said over each connection; `None` once it is gone.
+    pub connections: Vec<Option<Vec<Update>>>,
+    pub prompts: Vec<String>,
+    pub answers: Vec<(Value, Option<String>)>,
+    pub interrupts: usize,
+    /// The place each opening started from.
+    pub opened: Vec<Option<Value>>,
+    pub resumed: usize,
+    pub slots: usize,
+    pub refuses_prompts: bool,
+    pub is_unreachable: bool,
+}
+
+#[derive(Clone)]
+pub struct Machine {
+    agent: Arc<Mutex<Agent>>,
+    changed: watch::Sender<()>,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self { agent: Arc::default(), changed: watch::Sender::new(()) }
+    }
+}
+
+impl Machine {
+    pub fn agent(&self) -> MutexGuard<'_, Agent> {
+        self.agent.lock().unwrap()
+    }
+
+    /// The agent says something over the newest connection.
+    pub fn says(&self, update: Update) {
+        self.agent().connections.last_mut().unwrap().as_mut().unwrap().push(update);
+        self.changed.send_replace(());
+    }
+
+    pub fn writes(&self, text: &str) {
+        self.says(Update::Text { text: text.into(), is_thought: false });
+    }
+
+    pub fn breaks(&self) {
+        *self.agent().connections.last_mut().unwrap() = None;
+        self.changed.send_replace(());
+    }
+
+    fn link(&self, connection: usize, seen: u64) -> Box<dyn AgentLink> {
+        Box::new(Link { machine: self.clone(), connection, seen })
+    }
+}
+
+struct Slot(Machine);
+
+#[async_trait]
+impl TurnSlot for Slot {
+    async fn release(self: Box<Self>) {
+        self.0.agent().slots -= 1;
+    }
+}
+
+#[async_trait]
+impl AgentBackend for Machine {
+    async fn agents(&self, _: &Caller) -> Result<Vec<AgentOffer>> {
+        Ok(Vec::new())
+    }
+
+    async fn check(&self, _: &Caller, agent: &AgentChoice) -> Result<()> {
+        (agent.id == "claude").then_some(()).ok_or_else(|| Error::not_found("agent", &agent.id))
+    }
+
+    async fn admit(&self, _: &Session, _: DateTime<Utc>, _: bool) -> Result<Admission> {
+        let mut agent = self.agent();
+        if agent.is_unreachable {
+            return Ok(Admission::Unreachable);
+        }
+        agent.slots += 1;
+        Ok(Admission::Granted(Box::new(Slot(self.clone()))))
+    }
+
+    async fn open(&self, _: &Session, place: Option<&Value>) -> Result<Opened> {
+        let mut agent = self.agent();
+        agent.opened.push(place.cloned());
+        agent.connections.push(Some(Vec::new()));
+        Ok(Opened { link: self.link(agent.connections.len() - 1, 0), notes: Vec::new() })
+    }
+
+    async fn resume(&self, _: &Session, _: &Value, connection: &Connection) -> Result<Option<Box<dyn AgentLink>>> {
+        let index: usize = connection.id.parse().unwrap();
+        let mut agent = self.agent();
+        agent.resumed += 1;
+        Ok(agent.connections[index].is_some().then(|| self.link(index, connection.last_frame / FRAMES)))
+    }
+}
+
+struct Link {
+    machine: Machine,
+    connection: usize,
+    seen: u64,
+}
+
+#[async_trait]
+impl AgentLink for Link {
+    fn connection(&self) -> (String, u64) {
+        (self.connection.to_string(), 0)
+    }
+
+    fn place(&self) -> Value {
+        json!({"connection": self.connection})
+    }
+
+    async fn configure(&mut self, _: &AgentChoice) -> Result<()> {
+        Ok(())
+    }
+
+    async fn prompt(&mut self, text: &str) -> Result<()> {
+        let mut agent = self.machine.agent();
+        if agent.refuses_prompts {
+            return Err(Error::Unavailable("the machine went away".into()));
+        }
+        agent.prompts.push(text.into());
+        Ok(())
+    }
+
+    async fn interrupt(&mut self) -> Result<()> {
+        self.machine.agent().interrupts += 1;
+        Ok(())
+    }
+
+    async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
+        self.machine.agent().answers.push((request.clone(), option.map(Into::into)));
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Option<Numbered> {
+        let mut changed = self.machine.changed.subscribe();
+        loop {
+            {
+                let agent = self.machine.agent();
+                let said = agent.connections[self.connection].as_ref()?;
+                if let Some(update) = said.get(usize::try_from(self.seen).unwrap()) {
+                    self.seen += 1;
+                    return Some(Numbered { frame: self.seen * FRAMES, update: update.clone() });
+                }
+            }
+            changed.changed().await.ok()?;
+        }
+    }
+
+    async fn close(self: Box<Self>) {
+        self.machine.agent().connections[self.connection] = None;
+    }
+}
+
+pub fn user(id: &str) -> Caller {
+    let subject = Subject {
+        id: id.into(),
+        name: None,
+        email: None,
+        is_super_admin: false,
+        team: None,
+        roles: Default::default(),
+        approvals: Default::default(),
+    };
+    Caller::User { subject, permissions: Default::default() }
+}
+
+/// A carrier process.
+pub struct Process {
+    pub chats: Arc<Chats>,
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Process {
+    pub fn start(world: &World, machine: &Machine) -> Self {
+        let (values, leases) = (world.store.key_values(), world.store.leases());
+        let chats = Arc::new(Chats::new(world.stores.clone(), values, leases, Arc::new(machine.clone())));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(Arc::clone(&chats).run(async move {
+            let _ = stopped.await;
+        }));
+        Self { chats, stop: Some(stop), task }
+    }
+
+    pub async fn stop(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        self.task.await.unwrap();
+    }
+
+    pub async fn session(&self) -> String {
+        let agent = AgentChoice { id: "claude".into(), model: None, effort: None };
+        let new = NewChat { title: "Start-up".into(), goal: String::new(), project: None, agent };
+        let made = self.chats.create(&user("anna"), &op("create"), new).await.unwrap();
+        made.session.session.id
+    }
+
+    pub async fn send(&self, id: &str, text: &str, now: bool) -> Entry {
+        self.chats.send(&user("anna"), id, &op(text), text.into(), now).await.unwrap()
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Snapshot {
+        self.chats.get(&user("anna"), id).await.unwrap()
+    }
+
+    pub async fn entries(&self, id: &str) -> Vec<Entry> {
+        self.chats.entries(&user("anna"), id, Page::After(0), 100).await.unwrap()
+    }
+
+    pub async fn reaches(&self, id: &str, state: SessionState) {
+        for _ in 0..2_000 {
+            if self.snapshot(id).await.session.session.state == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never {state:?}: {:?}", self.snapshot(id).await);
+    }
+}
+
+/// Wait until the agent is as `expected`. The clock of the tests is paused, so
+/// this takes no time.
+pub async fn until(machine: &Machine, what: &str, expected: impl Fn(&Agent) -> bool) {
+    for _ in 0..2_000 {
+        if expected(&machine.agent()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
+}

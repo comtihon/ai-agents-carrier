@@ -48,7 +48,7 @@ impl RunnerRuntime {
         !self.hub.is_retired()
     }
 
-    async fn machine(&self, job: &Assignment) -> Result<Machine<'_>> {
+    pub(crate) async fn machine(&self, job: &Assignment) -> Result<Machine<'_>> {
         let agent = &job.task.agent;
         if agent.protocol != AgentProtocol::Acp {
             let (step, id) = (&job.task.step_id, &agent.id);
@@ -88,7 +88,7 @@ pub(super) fn seconds(task: &AgentTask, key: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok().filter(|d| !d.is_zero())
 }
 
-struct Machine<'a> {
+pub(crate) struct Machine<'a> {
     runtime: &'a RunnerRuntime,
     runner: Runner,
     acp_agent: Option<String>,

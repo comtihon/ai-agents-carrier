@@ -1,0 +1,187 @@
+//! `/chat2` as its clients see it. The machine of the agent is not connected,
+//! so messages wait; `carrier-chat` and `carrier-agents` test the turns.
+
+use carrier_core::{json, Value};
+use carrier_server::plugins;
+
+use crate::access::Guarded;
+
+const SESSIONS: &str = "/api/v1/chat2/sessions";
+const ON: [(&str, &str); 6] = [
+    ("CHAT_SESSIONS_ENABLED", "true"),
+    ("AUTH_ACCESS_ROLES", "[\"DEV\", \"ADMIN\"]"),
+    ("AUTH_READ_ROLES", "[\"DEV\", \"ADMIN\"]"),
+    ("AUTH_WRITE_ROLES", "[\"DEV\", \"ADMIN\"]"),
+    ("AUTH_DELETE_ROLES", "[\"DEV\", \"ADMIN\"]"),
+    ("AUTH_CHAT_SESSION_ROLES", "[\"DEV\"]"),
+];
+
+struct World {
+    guarded: Guarded,
+    anna: String,
+    ben: String,
+}
+
+async fn world() -> World {
+    let foundation = Guarded::foundation(&ON);
+    let store = foundation.store.clone();
+    let agent = |id: &str, more: Value| {
+        let mut agent =
+            json!({ "id": id, "name": id, "protocol": "acp", "default_runtime": "runner", "runner_id": "m" });
+        agent.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value::<carrier_core::model::AgentDefinition>(agent).unwrap()
+    };
+    let agents = store.repository();
+    agents.insert(&agent("coder", json!({}))).await.unwrap();
+    agents.insert(&agent("hidden", json!({ "visibility": "private", "owner_id": "carl" }))).await.unwrap();
+    agents.insert(&agent("pod", json!({ "default_runtime": "k8s" }))).await.unwrap();
+    let guarded = Guarded::on(foundation, plugins::all()).await;
+    let (anna, ben) = (guarded.token("anna", "DEV"), guarded.token("ben", "DEV"));
+    World { guarded, anna, ben }
+}
+
+impl World {
+    async fn call(&self, token: &str, method: &str, path: &str, body: Value, status: u16) -> Value {
+        self.guarded.call(Some(token), method, path, body).await.expect(status)
+    }
+
+    async fn session(&self) -> String {
+        let made = self.call(&self.anna, "POST", SESSIONS, new("s1", "coder"), 201).await;
+        made["session"]["id"].as_str().unwrap().to_owned()
+    }
+}
+
+fn new(op: &str, agent: &str) -> Value {
+    json!({ "op_id": op, "title": "Start-up", "goal": "Start faster", "agent": { "id": agent } })
+}
+
+#[tokio::test]
+async fn a_session_exists_for_its_owner_only() {
+    let world = world().await;
+    let base = format!("{SESSIONS}/{}", world.session().await);
+    let sent = json!({ "op_id": "m1", "text": "build" });
+    let entry = world.call(&world.anna, "POST", &format!("{base}/messages"), sent.clone(), 200).await;
+    let entry = entry["id"].as_str().unwrap();
+    let cursor = world.call(&world.anna, "GET", &base, Value::Null, 200).await["cursor"].clone();
+    let cursor = cursor.as_str().unwrap();
+
+    let none = Value::Null;
+    let requests = [
+        ("GET", String::new(), none.clone()),
+        ("PATCH", String::new(), json!({ "title": "Mine" })),
+        ("DELETE", String::new(), none.clone()),
+        ("GET", "/entries".into(), none.clone()),
+        ("GET", format!("/entries/{entry}/output"), none.clone()),
+        ("GET", format!("/events?cursor={cursor}"), none),
+        ("POST", "/messages".into(), sent),
+        ("POST", "/interrupt".into(), json!({ "op_id": "x1" })),
+        ("POST", "/answers".into(), json!({ "op_id": "x2", "entry": entry, "answer": "allow" })),
+        ("POST", "/seen".into(), json!({ "op_id": "x3", "pos": 1, "plan_rev": 1 })),
+    ];
+    let admin = world.guarded.token("root", "ADMIN");
+    for (method, path, body) in requests {
+        world.call(&world.ben, method, &format!("{base}{path}"), body.clone(), 404).await;
+        world.call(&admin, method, &format!("{base}{path}"), body, 403).await;
+    }
+    assert_eq!(world.call(&world.ben, "GET", SESSIONS, Value::Null, 200).await, json!([]));
+    let mine = world.call(&world.anna, "GET", SESSIONS, Value::Null, 200).await;
+    assert_eq!((mine.as_array().unwrap().len(), &mine[0]["title"]), (1, &json!("Start-up")));
+    assert_eq!(mine[0].get("owner"), None);
+}
+
+#[tokio::test]
+async fn a_repeated_request_changes_nothing() {
+    let world = world().await;
+    let id = world.session().await;
+    assert_eq!(world.session().await, id);
+    world
+        .call(&world.anna, "POST", SESSIONS, json!({ "op_id": "s1", "title": "x", "agent": { "id": "coder" } }), 409)
+        .await;
+
+    let path = format!("{SESSIONS}/{id}/messages");
+    let message = |text: &str| json!({ "op_id": "m1", "text": text });
+    let first = world.call(&world.anna, "POST", &path, message("build"), 200).await;
+    assert_eq!(world.call(&world.anna, "POST", &path, message("build"), 200).await, first);
+    world.call(&world.anna, "POST", &path, message("other"), 409).await;
+    let path = format!("{SESSIONS}/{id}/entries?after=0&limit=5");
+    let entries = world.call(&world.anna, "GET", &path, Value::Null, 200).await;
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_is_read_changed_and_closed() {
+    let world = world().await;
+    let base = format!("{SESSIONS}/{}", world.session().await);
+    let (anna, none) = (&world.anna, Value::Null);
+    let changed = world.call(anna, "PATCH", &base, json!({ "title": "New", "model": "opus" }), 200).await;
+    assert_eq!((&changed["title"], &changed["agent"]["model"]), (&json!("New"), &json!("opus")));
+    let text = json!({ "op_id": "m1", "text": "line\none" });
+    let entry = world.call(anna, "POST", &format!("{base}/messages"), text, 200).await;
+    assert_eq!(entry["delivery"], "queued");
+    let output = format!("{base}/entries/{}/output", entry["id"].as_str().unwrap());
+    let reply = world.guarded.call(Some(anna), "GET", &output, none.clone()).await;
+    assert!(reply.headers["content-type"].to_str().unwrap().starts_with("text/plain"));
+    assert_eq!(reply.bytes, b"line\none");
+
+    world.call(anna, "POST", &format!("{base}/interrupt"), json!({ "op_id": "i1" }), 204).await;
+    world.call(anna, "POST", &format!("{base}/seen"), json!({ "op_id": "r1", "pos": 1, "plan_rev": 0 }), 204).await;
+    world.call(anna, "POST", &format!("{base}/seen"), json!({ "op_id": "r1" }), 422).await;
+    world.call(anna, "GET", &format!("{base}/events"), none.clone(), 422).await;
+    let shown = world.call(anna, "GET", &base, none.clone(), 200).await;
+    assert_eq!(shown["session"]["last_seen"]["anna"]["pos"], 1);
+    assert_eq!(shown["session"]["open_entries"], json!([]));
+
+    world.call(anna, "DELETE", &base, none.clone(), 204).await;
+    assert_eq!(world.call(anna, "GET", &base, none, 200).await["session"]["state"], "closed");
+    world.call(anna, "POST", &format!("{base}/messages"), json!({ "op_id": "m2", "text": "hi" }), 409).await;
+}
+
+#[tokio::test]
+async fn only_visible_agents_on_machines_can_be_used() {
+    let world = world().await;
+    let agents = world.call(&world.anna, "GET", "/api/v1/chat2/agents", Value::Null, 200).await;
+    let ids: Vec<_> = agents.as_array().unwrap().iter().map(|agent| agent["id"].as_str().unwrap()).collect();
+    assert_eq!((ids, &agents[0]["can_start"]), (vec!["coder"], &json!(false)));
+    world.call(&world.anna, "POST", SESSIONS, new("a", "hidden"), 404).await;
+    world.call(&world.anna, "POST", SESSIONS, new("b", "nobody"), 404).await;
+    world.call(&world.anna, "POST", SESSIONS, new("c", "pod"), 422).await;
+}
+
+/// The stream is opened by hand: it does not end by itself.
+#[tokio::test]
+async fn live_changes_are_server_sent_events() {
+    use futures::StreamExt;
+    use tower::ServiceExt;
+
+    let world = world().await;
+    let base = format!("{SESSIONS}/{}", world.session().await);
+    let cursor = world.call(&world.anna, "GET", &base, Value::Null, 200).await["cursor"].clone();
+    let request = axum::http::Request::builder()
+        .uri(format!("{base}/events?cursor={}", cursor.as_str().unwrap()))
+        .header("authorization", format!("Bearer {}", world.anna))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = world.guarded.api.app.router().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream; charset=utf-8");
+    let message = json!({ "op_id": "m1", "text": "build" });
+    world.call(&world.anna, "POST", &format!("{base}/messages"), message, 200).await;
+    let mut body = response.into_body().into_data_stream();
+    let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+    let (id, data) = first.split("\n\n").next().unwrap().split_once("\ndata: ").unwrap();
+    assert!(id.starts_with("id: ") && id.contains('.'), "{id}");
+    let event: Value = serde_json::from_str(data).unwrap();
+    assert_eq!((&event["event"], &event["data"]["text"]), (&json!("entry"), &json!("build")));
+}
+
+#[tokio::test]
+async fn what_works_is_told_and_switched_off_by_default() {
+    let world = world().await;
+    let can = world.call(&world.anna, "GET", "/api/v1/chat2/capabilities", Value::Null, 200).await;
+    assert_eq!(can, json!({ "user_id": "anna", "features": ["permissions", "interrupt", "queue", "model"] }));
+
+    let off = Guarded::with(&ON[1..], plugins::all()).await;
+    let anna = off.token("anna", "DEV");
+    let can = off.call(Some(&anna), "GET", "/api/v1/chat2/capabilities", Value::Null).await.expect(200);
+    assert_eq!(can["features"], json!([]));
+    off.call(Some(&anna), "POST", SESSIONS, new("s1", "coder")).await.expect(503);
+}

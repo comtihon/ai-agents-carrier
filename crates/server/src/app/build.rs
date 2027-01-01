@@ -186,6 +186,7 @@ impl AccessControl {
             delete: config.delete_roles.clone(),
             admin: config.admin_roles.clone(),
             super_admin: config.super_admin_roles.clone(),
+            chat_sessions: config.chat_session_roles.clone(),
             deny: config.deny_roles.clone(),
         }));
         if foundation.tokens.is_none() && foundation.login_script.is_some() {

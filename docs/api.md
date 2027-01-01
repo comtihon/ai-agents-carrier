@@ -83,6 +83,22 @@ GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and
 POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
+# Chat sessions (see "Chat sessions" below); permission CHAT_SESSIONS
+GET    /api/v1/chat2/capabilities             {user_id, features}; what is not listed does not exist
+GET    /api/v1/chat2/agents                   agents the caller may use, their models, whether each can start now
+GET    /api/v1/chat2/sessions                 the caller's sessions, those that need them first
+POST   /api/v1/chat2/sessions                 body {op_id, title, goal?, project?, agent: {id, model?}}
+GET    /api/v1/chat2/sessions/{id}            {session, plan, entries, cursor}; the newest entries
+PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?}
+DELETE /api/v1/chat2/sessions/{id}            close it: the agent ends, what was written stays readable
+GET    /api/v1/chat2/sessions/{id}/entries    a page in order: before=<pos> or after=<pos>, limit (at most 100)
+GET    /api/v1/chat2/sessions/{id}/entries/{entry}/output  the whole of a long text, as text/plain
+GET    /api/v1/chat2/sessions/{id}/events     live changes after cursor=<cursor>, a stream
+POST   /api/v1/chat2/sessions/{id}/messages   body {op_id, text, mode?}; mode queue (default) or now
+POST   /api/v1/chat2/sessions/{id}/interrupt  body {op_id}; end the turn
+POST   /api/v1/chat2/sessions/{id}/answers    body {op_id, entry, answer}; to a permission, by the id of an option
+POST   /api/v1/chat2/sessions/{id}/seen       body {op_id, pos, plan_rev}; how far the caller has read
+
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
 GET    /api/v1/approvals/pending/count        what the caller can answer: {count, runs}, cases and waiting runs
@@ -293,6 +309,24 @@ restart. Closing the connection ends the turn. Lines that begin with `:` keep th
 carry nothing.
 
 [Chat](chat.md) describes the settings, caps and drafts.
+
+## Chat sessions
+
+Long work with one agent on a connected machine (`default_runtime: runner`, ACP). The session, its
+messages and its directory on the machine stay until it is closed; the agent's concurrency slot is held
+only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no features in `capabilities`);
+[Access control](access-control.md#chat-sessions) says who may use them.
+
+- Every POST carries an `op_id` its client made: 1 to 64 letters, digits, `-` or `_`. Repeating a request
+  answers with the first result; the same `op_id` with another body is a 409.
+- Messages wait in the order they came, at most 20. `mode: now` puts one first and interrupts the turn.
+  After a failure or a spent quota the queue waits until the user writes again.
+- `open_entries` of a session are the questions that wait for the user. An interrupt calls them off.
+- `events` is `text/event-stream`. Each event is `id: <cursor>` and `data: {"event", "data"}` with the
+  event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment
+  `: ping` comes after 15 s of silence. The stream ends after 15 minutes: connect again with the last cursor.
+- Secrets carrier knows, and what looks like one, are masked in everything the agent says before it is
+  stored. What the user writes is kept and sent to the agent as it is.
 
 ## Settings
 

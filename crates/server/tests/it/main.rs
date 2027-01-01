@@ -16,6 +16,7 @@ mod autoclean;
 mod binary;
 mod chat;
 mod chat_rules;
+mod chat_sessions;
 mod concurrency;
 mod dynamic;
 mod examples;
