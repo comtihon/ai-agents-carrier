@@ -105,6 +105,13 @@ pub struct GitHubEvent {
     /// GitHub says it cannot be merged. Not for workflows, which ask again.
     #[serde(skip)]
     pub pr_conflicts: bool,
+    /// Whether an update of Dependabot has commits that are not Dependabot's own, merges
+    /// of the base branch included; `None`: it is no such update, or not known.
+    #[serde(skip)]
+    pub pr_edited: Option<bool>,
+    /// The update type as the head commit alone tells it, whoever made that.
+    #[serde(skip)]
+    pub head_update_type: Option<UpdateType>,
     /// Set when the event says that the base branch is another one now: names
     /// this change for the deduplication, as the head commit stays the same.
     #[serde(skip)]
@@ -169,6 +176,8 @@ impl GitHubEvent {
             pr_merged: false,
             pr_from_fork: None,
             pr_conflicts: false,
+            pr_edited: None,
+            head_update_type: None,
             retargeted: None,
             unlabeled: None,
             labels: Vec::new(),
@@ -225,6 +234,14 @@ impl GitHubEvent {
         } else {
             &self.branch
         }
+    }
+
+    /// The size `update_types` of rules match: the larger of the update's own
+    /// and what the head commit says. What `auto_merge` refuses because of the
+    /// head commit is no small update for a rule either, or the rule would claim
+    /// it and leave it to nobody.
+    pub fn size_for_rules(&self) -> Option<UpdateType> {
+        self.update_type.max(self.head_update_type)
     }
 
     /// Whom a rule's `authors` is about: of the comment, the issue or the pull

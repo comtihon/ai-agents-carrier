@@ -452,12 +452,14 @@ commit. A connected runner that runs another commit is asked to update over
 its control socket (`_proxy/update {ref, sha}`) right away, and an offline one
 when it next connects. The machine stays in charge: it updates only when its
 own `config.yaml` allows it (`updates.mode: carrier`, the default; `off`
-refuses), installs only from its configured source, waits until its agents are
+refuses; for containers see
+[its images](https://github.com/comtihon/acp-web-proxy/blob/main/docs/images.md)),
+installs only from its configured source, waits until its agents are
 idle, and rolls back on its own if the new version does not connect. Progress
 comes back as `update_status` (`requested`, `accepted`, `waiting`,
 `installing`, `restarting`, `done`, `failed`, `refused`, `unsupported`). A
 release that failed on a runner is not asked for again on reconnect; retry it
-explicitly.
+explicitly. One it refused is asked for again once its updates are turned on.
 
 | | REST (`/api/v1/acp/runners`) | Management MCP |
 |---|---|---|
@@ -495,7 +497,10 @@ the default are asked to update (offline ones when they connect). Precedence:
 a release set on a runner itself always wins; with auto-update off and no
 release of its own, a runner is never asked to update; each release is applied
 once, so an operator who moves the default back keeps it there until the next
-release. The last check (`result`: `applied`, `current`, `soaking`, `skipped`,
+release. `PROXY_RELEASE_CHANNEL=staging` follows the pre-releases
+`vX.Y.Z-staging.N` of the `staging` branch instead, by the same rules, and never
+takes a plain release. Where builds are frequent, lower `PROXY_RELEASE_SOAK_S`: only
+the newest one counts. The last check (`result`: `applied`, `current`, `soaking`, `skipped`,
 `no_release`, `error`) is under `auto_update.last_check` in
 `GET /proxy-version` and `list_runner_versions`. `PROXY_AUTO_UPDATE_ENABLED=false`
 stops the watcher.
@@ -553,6 +558,7 @@ are recognised from their text one level up, by the same rules.
 | `ACP_PROXY_REPO` | `comtihon/acp-web-proxy` | Where release tags are looked up |
 | `PROXY_AUTO_UPDATE_ENABLED` | `true` | Run the release watcher |
 | `PROXY_RELEASE_CHECK_INTERVAL_S` | `3600` | How often it checks |
+| `PROXY_RELEASE_CHANNEL` | `stable` | `stable`: releases; `staging`: the newest pre-release `vX.Y.Z-staging.N` |
 | `PROXY_RELEASE_SOAK_S` | `3600` | Minimum release age |
 | `PROXY_RELEASE_REQUIRE_BOT` | `true` | Take only releases published by `PROXY_RELEASE_BOT_LOGINS` (default `github-actions[bot]`) |
 | `ACP_POOL_GRACE_S`, `ACP_POOL_WAIT_S` | `120`, `0` | [Runtime pool](agent-pools.md#timing) timing |

@@ -1,7 +1,7 @@
 use carrier_core::json;
 
 use super::*;
-use crate::github::fixture::{check, pull, running, with, Hub, REPO};
+use crate::github::fixture::{check, commit_by as commit, pull, running, with, Hub, REPO};
 use crate::github::policy::deciding_files;
 
 pub(super) const CI: &str = "api-ci";
@@ -22,13 +22,6 @@ pub(super) const MAJOR: &str =
 
 pub(super) fn ci(conclusion: &str) -> Value {
     with(check(CI, conclusion), json!({"app": {"slug": "google-cloud-build"}}))
-}
-
-fn commit(sha: &str, login: &str, parents: &[&str], message: &str) -> Value {
-    let parents: Vec<Value> = parents.iter().map(|sha| json!({"sha": sha})).collect();
-    json!({"sha": sha, "parents": parents, "author": {"login": login}, "committer": {"login": "web-flow"},
-        "commit": {"message": message, "verification": {"verified": true},
-            "committer": {"date": "2026-12-29T10:00:00Z"}}})
 }
 
 pub(super) fn update(message: &str) -> Value {

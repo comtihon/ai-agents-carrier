@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use super::documents::AgentTool;
 use super::McpIntegration;
 use crate::reader::settings;
@@ -67,6 +69,17 @@ settings! {
     }
 }
 
+/// Which builds of acp-web-proxy connected machines follow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyChannel {
+    /// The latest release, `vX.Y.Z`.
+    #[default]
+    Stable,
+    /// The newest pre-release `vX.Y.Z-staging.N`, a build of its `staging` branch.
+    Staging,
+}
+
 settings! {
     /// Machines connected with acp-web-proxy, and runtime pools of them.
     Runners {
@@ -85,6 +98,7 @@ settings! {
         proxy_repo: String = text("ACP_PROXY_REPO", "comtihon/acp-web-proxy"),
         /// Follow acp-web-proxy releases.
         proxy_auto_update: bool = flag("PROXY_AUTO_UPDATE_ENABLED", true),
+        proxy_release_channel: ProxyChannel = choice("PROXY_RELEASE_CHANNEL", "stable, staging"),
         /// How often to look for one.
         proxy_release_check_interval: Duration = seconds("PROXY_RELEASE_CHECK_INTERVAL_S", 3600.0, 60.0),
         /// Age a release must have before it is taken.

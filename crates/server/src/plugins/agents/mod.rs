@@ -34,6 +34,7 @@ use carrier_agents::step::{AgentExecutor, AgentStep, Provisions, QueuedExecutor}
 use carrier_auth::access::{Catalog, Scoped};
 use carrier_auth::grants::GrantAuthority;
 use carrier_auth::identity::ProofVerifier;
+use carrier_config::settings::ProxyChannel;
 use carrier_config::Settings;
 use carrier_core::ports::{
     AccessPolicy, AgentRuntime, LlmProvider, MaintenanceJob, Notifier, Repository, RunListener, RunResumer, RunStore,
@@ -240,6 +241,7 @@ impl Fleet {
         let proofs = ProofVerifier::new(base.settings.agent_grants.runner_proof_max_age, base.store.key_values());
         let policy = ReleasePolicy {
             enabled: config.proxy_auto_update,
+            staging: config.proxy_release_channel == ProxyChannel::Staging,
             soak: config.proxy_release_soak,
             require_bot: config.proxy_release_require_bot,
             bot_logins: config.proxy_release_bot_logins.clone(),

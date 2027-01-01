@@ -301,6 +301,7 @@ everything around it, the merge included.
 | `check_base`, `fix_base` | The checks are red. If they fail on the base branch, too, no agent starts: this pull request [waits](github.md#broken-base) with the label `carrier-waiting` for one that repairs the base branch. If the base branch moved on meanwhile, it goes back to `sync_first` instead. What the coder reports in `outside_change` leads there as well. The [update of a fork](github-setup.md#forks) goes on instead, and a repair never leads to another. |
 | `validate` | QA alone: a green update, major ones included, needs no coder unless QA finds a problem. |
 | `repair` | Coder and QA, for a red update, a conflict or what `validate` found. |
+| `check_moved`, `moved_on` | The agents did not agree, and a person is next. If the base branch moved on meanwhile and the pull request conflicts with it or its checks are red, the work goes [back to `sync_first`](github.md#own-workflow-6) with new review rounds, at most twice. |
 | `check_workflow`, `workflow_guard`, `commit_workflow` | The coder needs a change in `.github/workflows`, which no agent may push. Rules check the edits it proposed, then the agent `workflow-guard`, then carrier commits them and starts over with `sync_first`, so that CI and QA see the complete update. When the edits do not fit, or the guard says with `handback_to: ["coder"]` that better ones would pass, the coder gets the reason and proposes them again, at most twice; the new ones are checked and reviewed like the first. When a workflow file is in conflict, the edits may also update one that only the base branch has, to the version the pull request brings. Any other no ends with a comment that has the edits, for a person. |
 | `final`, `decide` | `check_mergeable` again. Approved is only the commit QA passed on, without conflicts and without red checks. Another head, or a conflict that came up meanwhile, goes back to `sync_first`; a base branch that merely moved does not, which would cost another validation, unless both sides changed workflow files (`workflows_outdated`). |
 | `release`, `approve` | The claim goes first: merge rules refuse pull requests that carry it. |
@@ -466,6 +467,10 @@ ends with `needs_human`, and the agent's reason becomes
 meta-agent might pick (leave the change out, pin an older version) would hide
 what is needed. A workflow that labels the PR on `needs_human` (e.g.
 `carrier-needs-human`) hands it to a person this way.
+
+An agent that reports it without a reason, and explains nothing in `delegate` or `summary`
+either, is asked again for one, within `limits.max_retries`. If it stays silent, the question
+has its last result instead.
 
 #### Validator handback and exhaustion in every mode
 

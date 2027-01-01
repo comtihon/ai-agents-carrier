@@ -38,6 +38,8 @@ const DIFFERENT: &[(&str, &str, &str)] = &[
     ("pool agent", "/system", NEW),
     ("limited agent", "/system", NEW),
     ("addon with access", "/system", NEW),
+    ("proxy versions", "/auto_update/channel", NEW),
+    ("proxy versions, one runner", "/auto_update/channel", NEW),
 ];
 
 #[tokio::test]

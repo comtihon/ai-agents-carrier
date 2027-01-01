@@ -14,26 +14,34 @@ fn ended(id: u64, conclusion: &str) -> Value {
     json!([with(check("test", conclusion), json!({"id": id, "completed_at": at}))])
 }
 
+/// The checkout of `test` failed on `sha`; the base branch passes it.
+pub(super) fn runner_fails(hub: &Hub, sha: &str, id: u64) {
+    let steps = json!([{"name": "Run actions/checkout@v4", "conclusion": "failure"}]);
+    let job = json!({"run_id": 70, "conclusion": "failure", "steps": steps});
+    hub.api.on(&format!("GET {REPO}/actions/jobs/{id}"), 200, job).on(RETRY, 201, json!({})).on(
+        &format!("GET {REPO}/pulls/7/files"),
+        200,
+        json!([{"filename": "mcp/uv.lock"}]),
+    );
+    hub.checks(sha, ended(id, "failure"));
+}
+
+/// Running them again helps.
+pub(super) fn runner_is_repaired(hub: &Hub, sha: &str) {
+    let checks = json!({"check_runs": ended(11, "success")});
+    hub.api.when(RETRY, &format!("GET {REPO}/commits/{sha}/check-runs"), 200, checks);
+}
+
 impl World {
-    /// The checkout of `test` failed on `sha`; the base branch passes it.
     fn runner_fails(&self, sha: &str, id: u64) {
-        let steps = json!([{"name": "Run actions/checkout@v4", "conclusion": "failure"}]);
-        let job = json!({"run_id": 70, "conclusion": "failure", "steps": steps});
-        self.hub.api.on(&format!("GET {REPO}/actions/jobs/{id}"), 200, job).on(RETRY, 201, json!({})).on(
-            &format!("GET {REPO}/pulls/7/files"),
-            200,
-            json!([{"filename": "mcp/uv.lock"}]),
-        );
-        self.hub.checks(sha, ended(id, "failure"));
+        runner_fails(&self.hub, sha, id);
     }
 
-    /// Running them again helps.
     fn runner_is_repaired(&self, sha: &str) {
-        let checks = json!({"check_runs": ended(11, "success")});
-        self.hub.api.when(RETRY, &format!("GET {REPO}/commits/{sha}/check-runs"), 200, checks);
+        runner_is_repaired(&self.hub, sha);
     }
 
-    async fn retries(&self) -> usize {
+    pub(super) async fn retries(&self) -> usize {
         self.hub.api.calls(RETRY).await.len()
     }
 }

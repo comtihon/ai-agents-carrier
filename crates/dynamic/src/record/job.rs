@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{keep_last, read_moment};
 use crate::config::{JobCategory, JobSpec};
-use crate::outcome::{verdict_of, Verdict};
+use crate::outcome::{last_words, verdict_of, Verdict};
 use crate::text::clip;
 
 const MAX_NOTES: usize = 50;
@@ -227,6 +227,11 @@ impl Job {
 
     pub(crate) fn attempt_mut(&mut self, n: u32) -> Option<&mut JobAttempt> {
         self.attempts.iter_mut().find(|a| a.n == n)
+    }
+
+    /// What the last attempt that said anything said, successful or not.
+    pub(crate) fn last_words(&self) -> Option<String> {
+        self.attempts.iter().rev().find_map(|attempt| attempt.output.as_ref().and_then(last_words))
     }
 
     /// What the last successful attempt returned. A validator that turned the
