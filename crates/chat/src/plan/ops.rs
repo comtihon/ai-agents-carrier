@@ -1,7 +1,11 @@
 use carrier_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{ItemStatus, Occasion, Plan, PlanItem};
+use super::{size_of, ItemStatus, Occasion, Plan, PlanItem};
+
+/// Of goal and items, in bytes: with the history they are one document, which
+/// the database limits, and every change sends them to the clients.
+const MAX_SIZE: usize = 1024 * 1024;
 
 /// One operation of the tool `update_plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,10 +55,13 @@ impl Plan {
                 PlanOp::Cancel { id, reason } => {
                     let reason = required("reason for cancelling an item", reason)?;
                     let at = next.position(id)?;
-                    next.items[at].set_status(ItemStatus::Cancelled);
+                    next.items[at].set_status(ItemStatus::Cancelled)?;
                     next.items[at].reason = Some(reason);
                 }
             }
+        }
+        if size_of(&(&next.goal, &next.items)) > MAX_SIZE {
+            return Err(Error::Invalid(format!("the plan would be longer than {MAX_SIZE} bytes; shorten its texts")));
         }
         self.replace_with(next, occasion);
         Ok(())
@@ -89,7 +96,7 @@ impl Plan {
             item.title = required("title of an item", title)?;
         }
         if let Some(status) = update.status {
-            item.set_status(settable(status)?);
+            item.set_status(settable(status)?)?;
         }
         if let Some(result) = &update.result {
             item.result = Some(result.clone());
@@ -121,14 +128,19 @@ impl Plan {
 }
 
 impl PlanItem {
-    fn set_status(&mut self, status: ItemStatus) {
-        // While a person is asked, "in progress" is what the item already is.
-        if self.status == ItemStatus::NeedsHuman && status == ItemStatus::InProgress {
-            return;
+    fn set_status(&mut self, status: ItemStatus) -> Result<()> {
+        if self.status == ItemStatus::NeedsHuman {
+            // While a person is asked, "in progress" is what the item already is.
+            if status == ItemStatus::InProgress {
+                return Ok(());
+            }
+            let id = &self.id;
+            return Err(Error::Invalid(format!("item '{id}' waits for a person; change its status after the answer")));
         }
         self.status = status;
         self.question = None;
         self.reason = None;
+        Ok(())
     }
 }
 

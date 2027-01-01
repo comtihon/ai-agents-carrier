@@ -9,6 +9,9 @@ mod ops;
 
 pub use ops::{ItemUpdate, NewItem, PlanOp};
 
+/// Of the history, in bytes. The oldest changes go first.
+const MAX_HISTORY: usize = 128 * 1024;
+
 /// Stored under the id of its session. The goal is part of it, so that it and
 /// its history change in one write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +22,9 @@ pub struct Plan {
     /// Never deleted, only cancelled.
     pub items: Vec<PlanItem>,
     pub history: Vec<PlanChange>,
+    /// How many older changes `history` does not have any more.
+    #[serde(default)]
+    pub history_dropped: u64,
 }
 
 impl Document for Plan {
@@ -121,7 +127,7 @@ pub(crate) struct Occasion {
 
 impl Plan {
     pub fn new(session: &str, goal: String) -> Self {
-        Self { id: session.to_owned(), goal, rev: 1, items: Vec::new(), history: Vec::new() }
+        Self { id: session.to_owned(), goal, rev: 1, items: Vec::new(), history: Vec::new(), history_dropped: 0 }
     }
 
     pub fn summary(&self) -> PlanSummary {
@@ -191,7 +197,20 @@ impl Plan {
         }
         next.rev = rev;
         next.history.extend(changes);
+        next.shorten_history();
         *self = next;
+    }
+
+    /// The latest change stays, however long.
+    fn shorten_history(&mut self) {
+        let mut size = 0;
+        let is_kept = |change: &&PlanChange| {
+            size += size_of(change);
+            change.rev == self.rev || size <= MAX_HISTORY
+        };
+        let dropped = self.history.len() - self.history.iter().rev().take_while(is_kept).count();
+        self.history.drain(..dropped);
+        self.history_dropped += dropped as u64;
     }
 
     fn position(&self, id: &str) -> Result<usize> {
@@ -221,6 +240,10 @@ impl PlanItem {
         let old = fields(old);
         fields(self).into_iter().filter(|(name, value)| name != "id" && old.get(name) != Some(value)).collect()
     }
+}
+
+fn size_of(value: &impl Serialize) -> usize {
+    serde_json::to_string(value).map_or(0, |json| json.len())
 }
 
 #[cfg(test)]

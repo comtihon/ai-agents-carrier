@@ -89,7 +89,39 @@ fn a_question_holds_the_innermost_item_until_it_is_answered() {
     plan.ask("Which log?", &at(6));
     send(&mut plan, 6, json!([{"op": "update", "id": "2", "status": "in_progress"}])).unwrap();
     assert_eq!(plan, asked, "the agent cannot take the question back");
+    for op in [
+        json!({"op": "update", "id": "2", "status": "done"}),
+        json!({"op": "update", "id": "2", "status": "pending"}),
+        json!({"op": "cancel", "id": "2", "reason": "No answer"}),
+    ] {
+        let error = message(send(&mut plan, 6, json!([op])));
+        assert!(error.contains("waits for a person"), "{error}");
+        assert_eq!(plan, asked);
+    }
 
     plan.answered(&at(7));
     assert_eq!((plan.items[1].status, &plan.items[1].question), (ItemStatus::InProgress, &None));
+}
+
+/// The plan is one document, and the database limits its size.
+#[test]
+fn a_plan_stays_small_and_says_what_its_history_lost() {
+    let mut plan = plan();
+    for n in 0..100 {
+        let details = format!("{n:>10000}");
+        send(&mut plan, 5, json!([{"op": "update", "id": "1", "details": details}])).unwrap();
+    }
+    assert!(size_of(&plan.history) < MAX_HISTORY + 1_000);
+    assert!(plan.history.len() > 10);
+    assert_eq!(plan.history_dropped + plan.history.len() as u64, 104);
+    assert_eq!(plan.history.last().unwrap().rev, plan.rev);
+
+    let long = "x".repeat(2 * MAX_HISTORY);
+    send(&mut plan, 5, json!([{"op": "update", "id": "1", "result": long}])).unwrap();
+    assert_eq!((plan.history.len(), plan.history_dropped), (1, 104), "the latest change is always there");
+
+    let before = plan.clone();
+    let error = message(send(&mut plan, 5, json!([{"op": "update", "id": "1", "details": long.repeat(5)}])));
+    assert!(error.contains("shorten"), "{error}");
+    assert_eq!(plan, before);
 }
