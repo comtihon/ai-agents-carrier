@@ -210,18 +210,23 @@ pub(super) async fn lift(pull: &Pull<'_>, slugs: &[String], review: &Review<'_>,
 
 /// Id and commit of the reviews in `state` that `slugs` gave.
 async fn own_reviews(pull: &Pull<'_>, slugs: &[String], state: &str) -> Result<Vec<(u64, String)>> {
+    let all = all_own(pull, slugs).await?;
+    let wanted = all.iter().filter(|review| review["state"] == state);
+    Ok(wanted.filter_map(|review| Some((review["id"].as_u64()?, text(&review["commit_id"])))).collect())
+}
+
+/// The reviews `slugs` gave, the oldest first.
+pub(super) async fn all_own(pull: &Pull<'_>, slugs: &[String]) -> ApiResult<Vec<Value>> {
     let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut found = Vec::new();
     for page in 1..=MAX_PAGES {
         let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
         let listed = pull.client.get(&path, "listing the reviews").await?;
-        for review in items(&listed) {
+        let is_ours = |review: &&Value| {
             let login = text(&review["user"]["login"]);
-            let ours = review["state"] == state && own.iter().any(|own| login.eq_ignore_ascii_case(own));
-            if let Some(id) = review["id"].as_u64().filter(|_| ours) {
-                found.push((id, text(&review["commit_id"])));
-            }
-        }
+            own.iter().any(|own| login.eq_ignore_ascii_case(own))
+        };
+        found.extend(items(&listed).iter().filter(is_ours).cloned());
         if items(&listed).len() < PAGE {
             break;
         }
