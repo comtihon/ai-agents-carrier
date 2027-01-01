@@ -2,7 +2,7 @@
 
 ![AI Agents Carrier: a workflow on the flight deck, carrier-bridge on the bridge, acp-web-proxy on the mast, and pi, Codex and Claude agents taking off](docs/images/carrier.jpg)
 
-**Put AI coding agents to work on the events your team already handles by hand.**
+**A software factory, an AI orchestration platform and a workflow automation engine in one.**
 
 A bug report comes in, a build breaks, a ticket lands in the backlog. Carrier
 catches the event, gives an AI agent the context it needs, lets it do the work
@@ -15,6 +15,26 @@ developer's own laptop with the Claude Code, Codex or Gemini CLI they already
 use.
 
 📖 **Documentation:** [ai-agents-carrier.readthedocs.io](https://ai-agents-carrier.readthedocs.io)
+
+## Three things in one
+
+**Software factory.** A task or an event goes in, checked work comes out. A
+[team of agents](https://ai-agents-carrier.readthedocs.io/en/latest/nodes/#dynamic)
+plans the job and works on it in parallel, other agents review the result, and
+carrier waits for the checks of the pull request. When the agents are stuck, a
+person gets the question and the work goes on after the answer.
+
+**AI orchestration platform.** Claude Code, Codex, pi, Gemini CLI or a direct
+LLM call, in Kubernetes, in Docker or on your own machines. Carrier hands out
+the work within concurrency limits, parks it when a usage limit is reached and
+resumes it afterwards, and controls what each agent may see and do.
+
+**Workflow automation engine.** Triggers, data sources, scripts, HTTP calls,
+branches, parallel steps and approvals, drawn on a canvas or written in YAML.
+A workflow does not need an agent at all.
+
+Use one of them or all three: they share the same workflows, runs and access
+control.
 
 ## Ecosystem
 
