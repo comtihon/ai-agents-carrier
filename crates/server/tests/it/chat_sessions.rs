@@ -2,6 +2,7 @@
 //! so messages wait; `carrier-chat` and `carrier-agents` test the turns.
 
 use carrier_auth::directory::User;
+use carrier_chat::{SessionState, StoredSession};
 use carrier_core::model::{AgentDefinition, TeamRole};
 use carrier_core::{json, Value};
 use carrier_server::plugins;
@@ -194,6 +195,34 @@ async fn a_waiting_message_needs_access_to_the_agent_as_it_is_then() {
         let told = tokio::time::timeout(std::time::Duration::from_secs(20), told).await.unwrap();
         assert!(told.contains(why), "{told}");
     }
+    running.stop().await;
+}
+
+/// A role that was taken away while the message waited, as far as carrier knows.
+#[tokio::test]
+async fn a_waiting_message_needs_the_role_as_well() {
+    let world = world().await;
+    let base = format!("{SESSIONS}/{}", world.session().await);
+    let text = json!({ "op_id": "m1", "text": "build" });
+    world.call(&world.anna, "POST", &format!("{base}/messages"), text, 200).await;
+    let users = world.store.repository::<User>();
+    let mut anna = users.get("anna").await.unwrap().unwrap();
+    anna.roles = Some(vec!["ADMIN".into()]);
+    users.put(&anna).await.unwrap();
+
+    let running = world.guarded.api.app.start().await.unwrap();
+    let sessions = world.store.repository::<StoredSession>();
+    let told = async {
+        loop {
+            if sessions.list().await.unwrap()[0].session.state == SessionState::Failed {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), told).await.unwrap();
+    let entries = world.call(&world.anna, "GET", &format!("{base}/entries?after=1"), Value::Null, 200).await;
+    assert!(entries[0]["text"].as_str().unwrap().contains("you may not use the agent now"), "{entries}");
     running.stop().await;
 }
 

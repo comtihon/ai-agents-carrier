@@ -1,16 +1,16 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_agents::concurrency::Slot;
 use carrier_agents::conversations::{redact, Conversations, Talk, Turn};
 use carrier_auth::directory::Directory;
+use carrier_auth::policy::AuthorizationPolicy;
 use carrier_auth::visibility::can_see;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, ModelOffer, Numbered, Opened, Session,
     TurnSlot,
 };
-use carrier_core::model::{AgentDefinition, Caller, Owned};
+use carrier_core::model::{AgentDefinition, Caller, Owned, Permission};
 use carrier_core::ports::Repository;
 use carrier_core::{Error, Result, Value};
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ pub struct MachineAgents {
     pub conversations: Conversations,
     pub agents: Arc<dyn Repository<AgentDefinition>>,
     pub directory: Arc<Directory>,
+    pub policy: Arc<AuthorizationPolicy>,
 }
 
 /// An error can quote the agent or its machine, and is shown.
@@ -70,9 +71,14 @@ impl AgentBackend for MachineAgents {
         let caller = match user {
             Some(id) => {
                 let subject = self.directory.absent(id).await.map_err(masked)?;
-                let subject =
+                let mut subject =
                     subject.ok_or_else(|| Error::Forbidden("carrier does not know the user any more".into()))?;
-                Caller::User { subject, permissions: BTreeSet::new() }
+                // The settings may say something else about the roles by now.
+                let verdict = self.policy.evaluate(&subject.roles);
+                subject.is_super_admin = verdict.strict.contains(&Permission::SuperAdmin);
+                let caller = Caller::User { subject, permissions: verdict.permissions };
+                caller.require(Permission::ChatSessions)?;
+                caller
             }
             None => Caller::System,
         };

@@ -63,6 +63,7 @@ impl Plugin for ChatSessionsPlugin {
                 conversations,
                 agents: Arc::clone(&base.agents),
                 directory: Arc::clone(&base.directory),
+                policy: Arc::clone(&base.policy),
             };
             Arc::new(Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend)))
         });

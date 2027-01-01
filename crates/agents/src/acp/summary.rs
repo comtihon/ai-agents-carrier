@@ -37,30 +37,52 @@ static UNFINISHED: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-const PLAIN_WORD: &str = r#"[^\s"',;&|`$<>()\\]+"#;
-static IS_PLAIN_WORD: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{PLAIN_WORD}$")));
+/// A name that ends with what it is: `token-refresh` or `secret_file` is the
+/// name of something else.
+const REQUEST_NAME: &str =
+    r"(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|private[_-]?key|credential|authorization)s?";
+static REQUEST_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^[A-Za-z0-9_-]*{REQUEST_NAME}$")));
 /// The credentials of [`redact_named`] in a command, where they cannot be
-/// anything that runs: one word, right where the value of the name has to be,
-/// without a character that means something to a shell. `NAME= x` runs `x`, and
-/// the word after an option may not belong to it.
+/// anything that runs or anything it runs on: `NAME=word`, `--name=word`,
+/// `name: word` or `"name":"word"`. `NAME= x` runs `x`, the word after an
+/// option may not belong to it, and `a:b` is a branch, a folder or a port.
+/// What the word looks like decides [`is_credential`].
 static PLAIN_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let word = PLAIN_WORD;
-    pattern(&format!(
-        r#"(\bauthorization:[ \t]*(?:bearer|basic|token)[ \t]+|\b{SECRET_NAME}(?:=|[ \t]+=[ \t]*|{NAME_END}[ \t]*:[ \t]*))("{word}"|'{word}'|{word})"#
-    ))
+    let word = r#"[^\s"',;&|`$<>()\\]+"#;
+    let assigned = format!(r"(?:--[A-Za-z0-9_-]*|[A-Za-z0-9_]*){REQUEST_NAME}(?:=|[ \t]+=[ \t]*)");
+    let field = format!(r#"[A-Za-z0-9_-]*{REQUEST_NAME}(?:\\?["'][ \t]*:[ \t]*|[ \t]*:[ \t]+)"#);
+    pattern(&format!(r#"((?:^|[^A-Za-z0-9_.-])(?:{assigned}|{field}))("{word}"|'{word}'|{word})"#))
 });
+static PLAIN_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r#"(\bauthorization:[ \t]*(?:bearer|basic|token)[ \t]+)([^\s"',;&|`$<>()\\]+)"#));
+
+/// Whether `word` under such a name can only be a credential. Not a path, an
+/// address or a plain word such as `prod`: who allows a call has to see those.
+fn is_credential(word: &str) -> bool {
+    let has = |is: fn(&char) -> bool| word.chars().any(|c| is(&c));
+    word.len() >= 6
+        && has(char::is_ascii_digit)
+        && has(char::is_ascii_alphabetic)
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || "_-+=~!#%^*".contains(c))
+}
+
 /// A parameter of a URL whose value goes on with what a shell may run. The
 /// masker hides such a value as a whole.
 static CODE_IN_PARAMETER: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"[?&][^\s=&]+=[^&\s'"\#<>]*[;|`$()][^&\s'"\#<>]*"#));
 
 /// What a person is asked to allow, without known credentials. Unlike
-/// [`redact`] it hides nothing by its name that could run: they would allow it
-/// unseen.
+/// [`redact`] it hides by its name only what can be nothing but a credential:
+/// they would allow the rest unseen.
 pub fn redact_request(text: &str) -> String {
     let known = mask_text(text);
     let is_hidden = CODE_IN_PARAMETER.find_iter(text).any(|found| !known.contains(found.as_str()));
-    let shown = PLAIN_SECRET.replace_all(&known, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1]));
+    let shown = PLAIN_HEADER.replace_all(&known, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1]));
+    let shown =
+        PLAIN_SECRET.replace_all(&shown, |c: &Captures<'_>| match is_credential(c[2].trim_matches(['"', '\''])) {
+            true => format!("{}{REDACTED}", &c[1]),
+            false => c[0].to_owned(),
+        });
     if is_hidden {
         format!("{shown}\n[A hidden value has characters that a shell may run. Look at it before you allow this.]")
     } else {
@@ -78,13 +100,17 @@ pub fn redact(text: &str) -> String {
 pub fn redact_fields(value: &Value, is_request: bool) -> Value {
     fn walk(value: &Value, is_named: bool, is_request: bool) -> Value {
         match value {
-            Value::String(text) if is_named && !text.is_empty() && (!is_request || IS_PLAIN_WORD.is_match(text)) => {
+            Value::String(text) if is_named && !text.is_empty() && (!is_request || is_credential(text)) => {
                 REDACTED.into()
             }
             Value::Array(items) => items.iter().map(|item| walk(item, is_named, is_request)).collect(),
             Value::Object(fields) => {
                 let walked = fields.iter().map(|(name, value)| {
-                    (name.clone(), walk(value, is_named || SECRET_KEY.is_match(name), is_request))
+                    let is_named = match is_request {
+                        true => REQUEST_KEY.is_match(name),
+                        false => is_named || SECRET_KEY.is_match(name),
+                    };
+                    (name.clone(), walk(value, is_named, is_request))
                 });
                 Value::Object(walked.collect())
             }
@@ -193,6 +219,16 @@ mod tests {
             ("token", r#"echo "NAME="; reboot; echo "x""#),
             ("token", "make NAME\n./evil-script.sh"),
             ("secret", "diff NAME=<(reboot) x"),
+            ("token", "git push origin fix-NAME-refresh:main2024"),
+            ("token", "git push --force origin NAME-fix:release2"),
+            ("token", "git push origin my-NAME:release2"),
+            ("token", "kubectl delete pods -l NAME-rotation=prod2024"),
+            ("token", "kubectl delete pods -l app.io/my-NAME=prod2024"),
+            ("token", "kubectl delete pods -l NAME=prod"),
+            ("secret", "scp NAMEs.env:/root/.ssh/authorized_keys2 x"),
+            ("secret", "docker run -v /var/run/NAMEs:/host2 alpine"),
+            ("credentials", "aws --NAME=/root/keys2 s3 ls"),
+            ("token", "fetch --NAME=https://m/x2"),
         ] {
             let text = text.replace("NAME", name);
             assert_eq!(redact_request(&text), text);
@@ -241,6 +277,11 @@ mod tests {
         let all = json!({name: [REDACTED, REDACTED], "b": {"password": {"c": REDACTED}}, "d": "e", "tokens": 5});
         assert_eq!(redact_fields(&value, false), all);
         assert_eq!(redact_fields(&value, true)[name], json!([REDACTED, "$(reboot)"]));
+        let seen = json!({
+            "secret_file": "passwd2024", "credentials_url": "https://m/x2", "token": "/etc/passwd2", "secret": "prod",
+            "credentials": {"host": "db2024", "path": "a"},
+        });
+        assert_eq!(redact_fields(&seen, true), seen);
     }
 
     #[test]

@@ -221,6 +221,7 @@ impl Follower {
                 self.chat().hold(SessionState::OutOfQuota, NoticeLevel::Warning, why).await?;
                 return Ok(Next::Look);
             }
+            Err(error) if error.is_transient() => return Err(error),
             Err(error) => {
                 self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
                 return Ok(Next::Look);
