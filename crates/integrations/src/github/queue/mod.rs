@@ -27,11 +27,12 @@ use super::update_type::{all_names, of_dependabot, UpdateType};
 use super::{base, events};
 use crate::shared::http::ApiResult;
 use crate::shared::json::{items, text};
-use commits::{made_by, own_commits, same_change};
+pub(super) use commits::made_by;
+use commits::{own_commits, same_change};
 
 pub use job::MergeQueueJob;
 
-const DEPENDABOT: &str = "dependabot[bot]";
+pub(super) const DEPENDABOT: &str = "dependabot[bot]";
 /// Somebody else has the pull request: a person or a running workflow.
 const HELD: [&str; 4] = ["needs_human", "carrier-needs-human", "carrier-fixing", "carrier-waiting"];
 /// How long the others wait for the checks of one that was brought up to date.

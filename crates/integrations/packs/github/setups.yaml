@@ -99,7 +99,8 @@
         - {value: "no", name: A person merges them}
         - {value: "yes", name: They are merged like approved updates}
   rules:
-    # Green ones, too: nobody else looks at them.
+    # Green ones, too: nobody else looks at them. Without `update_types` it takes every
+    # size, also what others pushed to (`include_edited` is for rules that have them).
     - name: "carrier: dependency updates"
       origin: setup:github:autobump
       events: [check_run]

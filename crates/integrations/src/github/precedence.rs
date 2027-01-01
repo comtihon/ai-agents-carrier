@@ -20,7 +20,8 @@ impl Rule {
     fn is_about(&self, event: &GitHubEvent) -> bool {
         let mut event = as_event_of(self, event);
         event.labels.retain(|label| !contains(&self.exclude_labels, label));
-        let of_size = self.update_types.is_empty() || event.update_type.is_some_and(|t| self.update_types.contains(&t));
+        let of_size =
+            self.update_types.is_empty() || event.size_for_rules().is_some_and(|size| self.takes(size, &event));
         self.action == RuleAction::Workflow && event.pr_number.is_some() && of_size && self.could_match(&event)
     }
 }
