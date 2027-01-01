@@ -3,7 +3,9 @@
 
 use carrier_core::interrupt::Decision;
 use carrier_core::ports::RunStarter;
+use chrono::{Duration, Utc};
 
+use super::infrastructure::{runner_fails, runner_is_repaired};
 use super::*;
 
 const SOLUTION: &str = "Hold lodash back at 4.17";
@@ -105,6 +107,32 @@ async fn a_person_can_be_asked_as_often_as_they_answer() {
         let run = asked.approve(signed_in("again")).await;
         assert_eq!(run.status, RunStatus::WaitingApproval, "round {round}: {:?}", run.state.get("error"));
     }
+    asked.world.assert_visited();
+}
+
+/// The head is the same, and so is the run: only the answer grants new reruns.
+#[tokio::test]
+async fn after_an_answer_about_the_runner_the_checks_run_again() {
+    let world = World::new(red()).await;
+    runner_fails(&world.hub, "abc123", 7);
+    let (store, runs, workflow_id) = world.service().await;
+    let id = "run-of-7".to_owned();
+    let used_up: Vec<_> = [100, 80, 60].map(|ago| Utc::now() - Duration::minutes(ago)).into();
+    world.hub.github.base_notes().write(&format!("early:acme/api:7:{id}:abc123"), &used_up).await.unwrap();
+    let payload = json!({"repo": "acme/api", "pr_number": 7, "installation_id": "42", "base_branch": "staging",
+                         "pr_author": world.author});
+    let state = object(json!({ "trigger_payload": payload }));
+    let request = StartRun { run_id: Some(id.clone()), workflow_id, state, ..StartRun::default() };
+    runs.start_as(&Caller::System, request).await.unwrap();
+    let asked = Asked { world, store, runs, id };
+    assert_eq!(asked.run().await.status, RunStatus::WaitingApproval);
+    assert!(asked.card().await["question"].as_str().unwrap().contains("ran them again 3 times"));
+    assert_eq!(asked.world.retries().await, 0);
+
+    runner_is_repaired(&asked.world.hub, "abc123");
+    asked.world.visit("validate", |_| answer(true, json!({"qa": qa("pass")})));
+    let run = asked.approve(signed_in("git-lfs is installed")).await;
+    assert_eq!((run.status, asked.world.retries().await), (RunStatus::Completed, 1), "{:?}", run.state.get("error"));
     asked.world.assert_visited();
 }
 

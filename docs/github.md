@@ -722,7 +722,8 @@ before a person is asked, **`retry_checks`** looks at the jobs of the red checks
 every one of them failed in *Set up job*, in *Initialize containers* or in the checkout
 (`actions/checkout`, or a step called *Checkout* or *Checkout code*), or without any
 failed step, which is how a lost runner looks, the failed jobs run again: 2, 10 and 30 minutes
-after the failure, at most three times for each head commit in a run. If the base
+after the failure, at most three times for each head commit in a run, and as often again
+after every approval a person gives in that run (*Try again*). If the base
 branch moved on and is not known to be broken, the pull request is brought up to date
 instead, which starts the checks, too. One failure in any other step, and it is the
 project's: the coder gets it as before. Jobs that were cancelled next to such a failure do not count.
@@ -1799,7 +1800,8 @@ an agent that gets the `diff`, or a `human_approval`.
 
 `commit_change` with `approved_by: ask_workflow` looks at the last decision of that step
 in `approval_history`. It counts only if it is an approval of somebody carrier knows
-(`login_required`) and `about` is the digest of the change that is about to be committed. The
+([`login_required`](nodes.md#human_approval), which also says what it does not protect from) and `about`, as
+it was when they were asked, is the digest of the change that is about to be committed. The
 digest covers the pull request, its head, the files and the rules, so an approval is worth
 nothing after a push. The commit message names who approved.
 

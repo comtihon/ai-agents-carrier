@@ -162,7 +162,7 @@ impl Notes {
         serde_json::from_value(value).map(Some).map_err(|e| Error::internal(format!("{key} cannot be read: {e}")))
     }
 
-    pub(super) async fn write(&self, key: &str, note: &impl Serialize) -> Result<()> {
+    pub(in crate::github) async fn write(&self, key: &str, note: &impl Serialize) -> Result<()> {
         self.0.set(NAMESPACE, key, json!(note), Some(KEEP)).await
     }
 

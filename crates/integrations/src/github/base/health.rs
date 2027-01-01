@@ -72,6 +72,8 @@ pub(in crate::github) struct Patient<'a> {
     /// Carrier's App, whose own checks do not count.
     pub own_slug: &'a str,
     pub run_id: &'a str,
+    /// How often a person said in this run that it goes on.
+    pub approvals: usize,
 }
 
 /// A pull request's checks and those of its base branch; or only the branch,

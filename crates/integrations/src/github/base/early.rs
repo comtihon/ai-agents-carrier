@@ -77,8 +77,13 @@ impl Patient<'_> {
         // The time of this step is over, not the number of attempts.
         let wait = || Ok(Look::Wait(case.health(Status::Rerun, None)));
         let notes = self.notes();
-        // Another run, which somebody or a base branch that works asked for, counts anew.
-        let asked_key = key("early", self.repo, &format!("{}:{}:{}", self.number, self.run_id, case.head));
+        // Another run, which somebody or a base branch that works asked for, counts anew. So does
+        // this one after a yes: whoever gave it has seen to the runner.
+        let mut of = format!("{}:{}:{}", self.number, self.run_id, case.head);
+        if self.approvals > 0 {
+            of += &format!(":{}", self.approvals);
+        }
+        let asked_key = key("early", self.repo, &of);
         let mut asked: Vec<DateTime<Utc>> = notes.read(&asked_key).await?.unwrap_or_default();
         let is_running = case.checks.iter().any(|check| check.verdict == Verdict::Pending);
         let red: Vec<&Check> = case.red().collect();
