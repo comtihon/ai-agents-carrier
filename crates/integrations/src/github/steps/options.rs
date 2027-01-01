@@ -12,7 +12,7 @@ use crate::github::sync::{Kind, Policy};
 use crate::shared::json::string_list;
 
 impl Operation {
-    /// Whether it writes, or looks at what another step wrote or will write.
+    /// Whether it writes, or looks at what another step will write.
     fn takes_app(self) -> bool {
         // The label and comment of `approve` are always the main App's: the
         // merge workflow must know them again.
@@ -88,9 +88,6 @@ impl Options {
         }
         if operation != Operation::FixBase && config.diagnosis.is_some() {
             return invalid(format!("{} takes no diagnosis", operation.as_str()));
-        }
-        if operation != Operation::ReadChange && config.max_chars.is_some() {
-            return invalid(format!("{} takes no max_chars", operation.as_str()));
         }
         if !reviews && config.verdict.is_some() {
             return invalid(format!("{} takes no verdict", operation.as_str()));

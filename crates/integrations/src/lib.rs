@@ -11,6 +11,7 @@ compile_error!(
 );
 
 pub mod gbrain;
+pub mod git;
 pub mod github;
 pub mod llm;
 pub mod mcp;

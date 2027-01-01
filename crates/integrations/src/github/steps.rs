@@ -6,7 +6,6 @@ mod change;
 mod forward;
 mod moved;
 mod options;
-mod read;
 mod review;
 mod trigger;
 
@@ -73,7 +72,6 @@ enum Operation {
     ForwardBase,
     Approve,
     CheckMoved,
-    ReadChange,
 }
 
 impl Operation {
@@ -98,7 +96,6 @@ impl Operation {
             Self::ForwardBase => "forward_base",
             Self::Approve => "approve",
             Self::CheckMoved => "check_moved",
-            Self::ReadChange => "read_change",
         }
     }
 
@@ -106,7 +103,7 @@ impl Operation {
     fn pace(self) -> (f64, f64) {
         match self {
             Self::SyncBranch => (600.0, 10.0),
-            Self::CheckMergeable | Self::CheckMoved | Self::ReadChange => (300.0, 15.0),
+            Self::CheckMergeable | Self::CheckMoved => (300.0, 15.0),
             Self::CheckChange | Self::CommitChange | Self::FixBase => (300.0, 10.0),
             Self::CheckBase => (3600.0, 30.0),
             Self::RetryChecks => (MAX_WAIT.as_secs_f64(), 60.0),
@@ -146,9 +143,6 @@ struct GitHubConfig {
     since: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     wait_for_checks: bool,
-    /// Of `read_change`: the characters of each text it makes.
-    #[serde(default, deserialize_with = "text_field")]
-    max_chars: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     ignore_errors: bool,
     /// See [`Options`].
@@ -354,10 +348,6 @@ impl GitHubNode {
             Operation::CheckMoved => {
                 let waiting = self.waiting(ctx, subject, number)?;
                 return self.check_moved(ctx, &client, &repo, waiting).await;
-            }
-            Operation::ReadChange => {
-                let waiting = self.waiting(ctx, subject, number)?;
-                return self.read_change(state, &client, &repo, waiting).await;
             }
             Operation::CheckChange | Operation::CommitChange => {
                 let waiting = self.waiting(ctx, subject, number)?;

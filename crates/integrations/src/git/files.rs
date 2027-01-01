@@ -1,48 +1,13 @@
-//! The changed files of a pull request, and which diffs a reviewer does not
-//! need. In doubt a diff is shown: what is left out nobody looks at.
+//! The changed files, and how much of their diffs there is to show.
 
 use carrier_core::{json, Value};
 use carrier_net::mask::masker;
 use serde::Serialize;
 
-use crate::github::sync;
-use crate::shared::json::text;
+use super::host::FileDiff;
+use super::skip::{is_lock_file, SkipDiffs};
 
-/// Besides the ones [`sync::is_lock_file`] knows.
-const LOCK_FILES: [&str; 12] = [
-    "bun.lockb",
-    "deno.lock",
-    "flake.lock",
-    "mix.lock",
-    "pubspec.lock",
-    "packages.lock.json",
-    "gradle.lockfile",
-    "go.work.sum",
-    "Chart.lock",
-    "Package.resolved",
-    "Cartfile.resolved",
-    ".terraform.lock.hcl",
-];
-const GENERATED: [&str; 17] = [
-    ".min.js",
-    ".min.mjs",
-    ".min.css",
-    ".js.map",
-    ".mjs.map",
-    ".css.map",
-    ".pb.go",
-    ".pb.gw.go",
-    ".pb.cc",
-    ".pb.h",
-    "_pb2.py",
-    "_pb2.pyi",
-    "_pb2_grpc.py",
-    ".g.dart",
-    ".freezed.dart",
-    ".g.cs",
-    ".designer.cs",
-];
-/// Only for files GitHub shows no text of.
+/// Only for files the host shows no text of.
 const BINARY: [&str; 30] = [
     "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tiff", "avif", "pdf", "zip", "gz", "tgz", "bz2", "xz", "zst",
     "7z", "jar", "war", "whl", "exe", "dll", "so", "dylib", "wasm", "woff", "woff2", "ttf", "mp4", "mp3",
@@ -55,10 +20,12 @@ pub(super) enum Reason {
     LockFile,
     Generated,
     Vendored,
+    /// The workflow does not want it shown.
+    Configured,
     Binary,
-    /// Nothing GitHub shows: binary, empty, moved, another mode.
+    /// Nothing the host shows: binary, empty, moved, another mode.
     NoText,
-    /// For GitHub.
+    /// For the host.
     TooLarge,
     /// The size limit of the step.
     Limit,
@@ -70,9 +37,10 @@ impl Reason {
             Self::LockFile => "lock file",
             Self::Generated => "generated file",
             Self::Vendored => "vendored file",
+            Self::Configured => "left out by the settings of this workflow",
             Self::Binary => "binary file",
             Self::NoText => "no changed text: binary, empty, moved or another mode",
-            Self::TooLarge => "too large for GitHub to show",
+            Self::TooLarge => "too large for the git host to show",
             Self::Limit => "over the size limit of this text",
         }
     }
@@ -109,40 +77,6 @@ pub(super) struct ChangedFile {
     pub only_lock: bool,
 }
 
-fn is_lock_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    sync::is_lock_file(name) || LOCK_FILES.contains(&name)
-}
-
-/// `vendor` is also what a shop calls its suppliers, so below the root it
-/// counts only as Go fills it: `vendor/example.com/…`.
-fn is_vendored(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    let folders = &parts[..parts.len() - 1];
-    matches!(folders.first(), Some(&("vendor" | "third_party" | "third-party")))
-        || folders.iter().any(|folder| matches!(*folder, "node_modules" | "bower_components"))
-        || folders.windows(2).any(|pair| pair[0] == "vendor" && pair[1].contains('.'))
-}
-
-fn is_generated(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or_default();
-    GENERATED.iter().any(|end| name.ends_with(end))
-        || name.contains(".generated.")
-        || lower.split('/').any(|folder| folder == "__generated__")
-}
-
-/// By its path alone: what a file says about itself is the author's word.
-fn unwanted(path: &str) -> Option<Reason> {
-    if is_lock_file(path) {
-        Some(Reason::LockFile)
-    } else if is_vendored(path) {
-        Some(Reason::Vendored)
-    } else {
-        is_generated(path).then_some(Reason::Generated)
-    }
-}
-
 /// Lines of a patch always begin with a blank, `+`, `-` or `\`, so `@@` begins
 /// a hunk and nothing else.
 fn hunks(patch: &str) -> Vec<String> {
@@ -167,16 +101,12 @@ pub(super) fn masked(text: &str) -> String {
 }
 
 impl ChangedFile {
-    /// From GitHub's entry for it.
-    pub fn of(file: &Value) -> Self {
-        let path = text(&file["filename"]);
-        let previous = file["previous_filename"].as_str().filter(|old| *old != path);
-        let status = text(&file["status"]);
-        let count = |field: &str| file[field].as_u64().unwrap_or_default();
-        let (added, removed) = (count("additions"), count("deletions"));
-        // Code that moves to where nobody looks is code.
-        let unwanted = unwanted(&path).filter(|_| previous.is_none_or(|old| self::unwanted(old).is_some()));
-        let patch = file["patch"].as_str().filter(|patch| !patch.is_empty());
+    pub fn of(file: &FileDiff, skip: &SkipDiffs) -> Self {
+        let FileDiff { path, status, added, removed, .. } = file;
+        let (added, removed) = (*added, *removed);
+        let previous = file.previous.as_deref().filter(|old| old != path);
+        let unwanted = skip.reason(path, previous);
+        let patch = file.patch.as_deref().filter(|patch| !patch.is_empty());
         let missing = match (unwanted, patch) {
             (Some(reason), _) => Some(reason),
             (None, Some(patch)) => {
@@ -190,11 +120,11 @@ impl ChangedFile {
             }
         };
         Self {
-            only_lock: status == "modified" && previous.is_none() && is_lock_file(&path),
+            only_lock: status == "modified" && previous.is_none() && is_lock_file(path),
             hunks: patch.filter(|_| unwanted.is_none()).map(|patch| hunks(&masked(patch))).unwrap_or_default(),
-            path: masked(&path),
+            path: masked(path),
             previous: previous.map(masked),
-            status,
+            status: status.clone(),
             added,
             removed,
             missing,

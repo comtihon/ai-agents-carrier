@@ -1,15 +1,15 @@
-//! What carrier said about an earlier commit, and what came since.
+//! Carrier's last review of a pull request, and what came since.
 //!
 //! Both are given only when it is certain: a review somebody else wrote or
 //! edited is not carrier's, and a diff that leaves out a part nobody reviewed
-//! would hide it. In doubt the whole change has to be reviewed again.
+//! would hide it.
 
 use carrier_core::{json, Error, Value};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use reqwest::Method;
-use serde::Serialize;
 
-use super::files::masked;
+use super::diff;
+use crate::git::{FileDiff, Gap, Review};
 use crate::github::api::{encoded, Installation};
 use crate::github::reviews::{self, Pull};
 use crate::shared::http::{ApiError, ApiResult};
@@ -35,50 +35,6 @@ const QUERY: &str = "query($review: ID!, $owner: String!, $name: String!, $numbe
     }
   } }
 }";
-
-/// Why there is no diff since the last review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Gap {
-    NoReview,
-    /// Somebody else changed carrier's review.
-    Edited,
-    SameCommit,
-    /// The reviewed commit is not in the branch any more.
-    Rebased,
-    BaseChanged,
-    /// The base branch, or another one, was merged into it.
-    BaseMerged,
-    TooLarge,
-    /// GitHub did not say what it takes to know.
-    Unknown,
-}
-
-/// Carrier's last review.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct Previous {
-    pub commit: String,
-    /// As in `submit_review`.
-    pub verdict: Option<&'static str>,
-    /// It was taken back.
-    pub dismissed: bool,
-    pub text: String,
-}
-
-impl Previous {
-    pub fn heading(&self) -> String {
-        let verdict = self.verdict.unwrap_or("not known");
-        let dismissed = if self.dismissed { ", taken back since" } else { "" };
-        format!("carrier's earlier review of commit {}, verdict {verdict}{dismissed}", self.commit)
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Earlier {
-    pub previous: Option<Previous>,
-    /// GitHub's entries of the files that changed since.
-    pub since: Result<Vec<Value>, Gap>,
-}
 
 /// What happened to the review and the pull request afterwards.
 struct History {
@@ -109,32 +65,23 @@ fn unless_limited<T>(answer: ApiResult<T>) -> ApiResult<Option<T>> {
     }
 }
 
-/// Carrier's last review of the pull request and what came after it, up to
-/// `head`. `slug` is the App whose reviews count.
-pub(super) async fn find(pull: &Pull<'_>, slug: &str, head: &str) -> ApiResult<Earlier> {
-    let none = |gap| Earlier { previous: None, since: Err(gap) };
+/// `slug` is the App whose reviews count.
+pub(super) async fn last_review(pull: &Pull<'_>, slug: &str) -> ApiResult<Result<Review, Gap>> {
     let said = |review: &Value| review["state"] != "PENDING" && !text(&review["body"]).trim().is_empty();
     let reviews = reviews::all_own(pull, &[slug.to_owned()]).await?;
-    let Some(review) = reviews.into_iter().rfind(said) else { return Ok(none(Gap::NoReview)) };
-    let Some(history) = history(pull, slug, &review).await? else { return Ok(none(Gap::Unknown)) };
+    let Some(review) = reviews.into_iter().rfind(said) else { return Ok(Err(Gap::NoReview)) };
+    let Some(history) = history(pull, slug, &review).await? else { return Ok(Err(Gap::Unknown)) };
     if history.is_edited {
-        return Ok(none(Gap::Edited));
+        return Ok(Err(Gap::Edited));
     }
     let state = text(&review["state"]);
-    let previous = Previous {
+    Ok(Ok(Review {
         commit: text(&review["commit_id"]),
         verdict: verdict(history.was.as_deref().unwrap_or(&state)),
         dismissed: state == "DISMISSED",
-        text: masked(&text(&review["body"])),
-    };
-    let since = if previous.commit.eq_ignore_ascii_case(head) {
-        Err(Gap::SameCommit)
-    } else if history.is_retargeted {
-        Err(Gap::BaseChanged)
-    } else {
-        since(pull, &previous.commit, head).await?
-    };
-    Ok(Earlier { previous: Some(previous), since })
+        text: text(&review["body"]),
+        is_retargeted: history.is_retargeted,
+    }))
 }
 
 async fn history(pull: &Pull<'_>, slug: &str, review: &Value) -> ApiResult<Option<History>> {
@@ -183,7 +130,7 @@ async fn graphql(client: &Installation, variables: &Value) -> ApiResult<Value> {
 
 /// The files that differ between `from` and `head`, if that is all that is new
 /// in the pull request.
-async fn since(pull: &Pull<'_>, from: &str, head: &str) -> ApiResult<Result<Vec<Value>, Gap>> {
+pub(super) async fn since(pull: &Pull<'_>, from: &str, head: &str) -> ApiResult<Result<Vec<FileDiff>, Gap>> {
     let (mut files, mut commits) = (Vec::new(), 0);
     for page in 1.. {
         let range = format!("{}...{}", encoded(from), encoded(head));
@@ -199,7 +146,7 @@ async fn since(pull: &Pull<'_>, from: &str, head: &str) -> ApiResult<Result<Vec<
         let Some(total) = answer["total_commits"].as_u64() else { return Ok(Err(Gap::Unknown)) };
         if page == 1 {
             // Only the first page has them.
-            files = items(&answer["files"]).to_vec();
+            files = items(&answer["files"]).iter().map(diff).collect();
             if files.len() >= MAX_FILES || total > MAX_COMMITS as u64 {
                 return Ok(Err(Gap::TooLarge));
             }
