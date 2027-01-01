@@ -18,8 +18,9 @@ pub fn git_server(access: GitAccess) -> Result<GitServer> {
         GitAccess::Read => (&[], "read"),
         GitAccess::Write => (&WRITING, "write"),
     };
+    let tools = [&READING[..], writing].concat();
     let access = json!({
-        "tools": [&READING[..], writing].concat(),
+        "tools": tools,
         "permissions": {
             "contents": contents, "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read",
             "actions": "read", "metadata": "read",
