@@ -12,8 +12,9 @@
   name: Review pull requests
   description: >-
     A validator judges every pull request and a bug spotter looks for bugs in
-    it, then carrier approves it or comments what has to change. The validator looks up tickets named in the description when you
-    have an agent with the role "researcher", but not in public repositories.
+    it, then carrier approves it or comments what has to change. The validator
+    looks up tickets named in the description when you have an agent with the
+    role "researcher", but not in public repositories.
     Updates of Dependabot are left to
     "Keep dependencies up to date" where that is set up.
   workflows: [review-pull-requests]
