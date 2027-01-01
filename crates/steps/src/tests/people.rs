@@ -259,8 +259,10 @@ async fn a_request_shows_what_to_do_and_keeps_the_answer() {
     });
     let node = build(&HumanApproval::new(notifier(&chat, None)), step.clone()).unwrap();
     let state = json!({"plan": "use the key"});
-    let (interrupt, _) = suspended(node.run(context(state.clone())).await.unwrap());
-    let payload = &interrupt["payload"];
+    let NodeOutcome::Suspend { interrupt, scratch, .. } = node.run(context(state.clone())).await.unwrap() else {
+        panic!()
+    };
+    let payload = &interrupt.payload["payload"];
     assert_eq!((&payload["solution"], &payload["login_required"]), (&json!("use the key"), &json!(true)));
     let post = chat.posts().remove(0);
     let blocks = post["body"]["blocks"].as_array().unwrap();
@@ -281,9 +283,9 @@ async fn a_request_shows_what_to_do_and_keeps_the_answer() {
         ..Decision::default()
     };
     let resume = Some(Resume::Decision(decision).into_value());
-    let NodeOutcome::Done(update) = node.run(NodeContext { resume, ..context(state.clone()) }).await.unwrap() else {
-        panic!()
-    };
+    // What they agreed to is what they were shown, not what became of it.
+    let later = context(json!({"plan": "drop the key"}));
+    let NodeOutcome::Done(update) = node.run(NodeContext { resume, scratch, ..later }).await.unwrap() else { panic!() };
     assert_eq!(update["answer"], json!({"approved": true, "about": "use the key", "reason": "added"}));
     assert!(!update.contains_key("plan"));
     let entry = &update["approval_history"][0];

@@ -8,7 +8,7 @@ use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::notify::{NotifySpec, SuspensionNotifier};
 use crate::outcome::{Outcome, Output};
@@ -75,6 +75,14 @@ impl StepType for HumanApproval {
     }
 }
 
+/// What the step remembers of its request.
+#[derive(Default, Serialize, Deserialize)]
+struct Asked {
+    /// `about` as it was when the person was asked: they decide on that,
+    /// whatever became of the state since.
+    about: Option<String>,
+}
+
 struct HumanApprovalNode {
     output: Output,
     config: Config,
@@ -86,7 +94,10 @@ impl Node for HumanApprovalNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match Resume::of(&ctx)? {
             None => Ok(self.ask(&ctx).await),
-            Some(Resume::Decision(decision)) => Ok(NodeOutcome::Done(self.record(decision, &ctx.state))),
+            Some(Resume::Decision(decision)) => {
+                let asked = ctx.scratch.and_then(|asked| serde_json::from_value(asked).ok()).unwrap_or_default();
+                Ok(NodeOutcome::Done(self.record(decision, asked)))
+            }
             Some(_) => Err(NodeError::Fatal(format!("step '{}' waits for a decision, not for this answer", ctx.node))),
         }
     }
@@ -125,10 +136,13 @@ impl HumanApprovalNode {
         if ctx.state.get(&self.output.key).is_some_and(carrier_expr::truthy) {
             update.insert(self.output.key.clone(), false.into());
         }
-        Waiting::approval(payload).suspend_with(update, None)
+        let about =
+            self.config.about.as_ref().map(|about| masker().mask_known(template::text(about, &ctx.state).into()));
+        let asked = Asked { about: about.as_ref().and_then(Value::as_str).map(str::to_owned) };
+        Waiting::approval(payload).suspend_with(update, Some(json!(asked)))
     }
 
-    fn record(&self, decision: Decision, state: &Object) -> Object {
+    fn record(&self, decision: Decision, Asked { about }: Asked) -> Object {
         let mut corrections = decision.corrections;
         // Nobody edits what was decided before.
         corrections.shift_remove(APPROVAL_HISTORY);
@@ -136,7 +150,6 @@ impl HumanApprovalNode {
         if self.config.interrupt_payload.get("type").is_some_and(|kind| kind == "stuck") {
             corrections.clear();
         }
-        let about = self.config.about.as_ref().map(|about| template::text(about, state));
         let mut entry = json!({
             "step_id": self.output.step,
             "approved": decision.approved,
