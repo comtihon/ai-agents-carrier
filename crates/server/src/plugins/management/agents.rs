@@ -1,6 +1,6 @@
 //! Agent definitions.
 
-use carrier_core::model::{AgentDefinition, AgentProtocol, Permission};
+use carrier_core::model::{AgentDefinition, AgentProtocol, Owned, Permission};
 use carrier_core::{json, Value};
 use serde::Deserialize;
 
@@ -140,7 +140,7 @@ async fn update(ctx: Ctx, args: Update) -> Outcome {
     check_known("default_runtime", args.default_runtime.as_deref(), &RUNTIMES)?;
     let stored = resolve::agent(&ctx, &args.agent_id).await?;
     let id = stored.id.clone();
-    if stored.builtin {
+    if stored.builtin() {
         return say(format!(
             "Agent '{id}' is built into carrier and cannot be changed; create your own agent instead."
         ));

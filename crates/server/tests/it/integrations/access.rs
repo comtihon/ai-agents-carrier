@@ -117,6 +117,16 @@ async fn only_super_admins_see_or_change_settings_of_the_organisation() {
     for (method, path) in [("GET", ""), ("POST", ""), ("POST", "/check"), ("POST", "/skip")] {
         call(&writer, method, &format!("github/setups{path}")).await.expect(403);
     }
+    // The built-in agents are for the same people as what an integration ships.
+    ask(&writer, "POST", "agents/builtin/open").await.expect(403);
+    ask(&writer, "GET", "agents/carrier-coder").await.expect(404);
+    let opened = ask(&root, "POST", "agents/builtin/open").await.expect(200);
+    assert_eq!(opened["agents"][0], json!({ "id": "carrier-coder", "outcome": "created" }));
+    for method in ["GET", "PUT", "DELETE"] {
+        ask(&writer, method, "agents/carrier-coder").await.expect(404);
+    }
+    assert!(!ask(&writer, "GET", "agents").await.expect(200).to_string().contains("carrier-coder"));
+    ask(&root, "GET", "agents/carrier-coder").await.expect(200);
     // It has no owner, and still not everybody may see or change it.
     for method in ["GET", "PUT", "DELETE"] {
         ask(&writer, method, "workflows/waiting").await.expect(404);
