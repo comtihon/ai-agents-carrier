@@ -189,6 +189,8 @@ pub struct Starter {
     pub refuse: Mutex<Option<Error>>,
     /// What waiting runs show a person.
     pub cards: Mutex<HashMap<String, Object>>,
+    /// Somebody answers them right before they are withdrawn.
+    pub answers: Mutex<bool>,
 }
 
 impl Starter {
@@ -204,6 +206,9 @@ impl RunStarter for Starter {
     }
 
     async fn withdraw(&self, run_id: &str, _: &str) -> Result<bool> {
+        if *self.answers.lock().unwrap() {
+            return Ok(false);
+        }
         let was_open = self.cards.lock().unwrap().remove(run_id).is_some();
         for run in self.runs.0.lock().unwrap().iter_mut().filter(|run| was_open && run.id == run_id) {
             run.status = RunStatus::Cancelled;

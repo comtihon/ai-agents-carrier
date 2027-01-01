@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::RunStatus;
+use carrier_core::interrupt::APPROVAL_HISTORY;
+use carrier_core::model::{Run, RunStatus};
 use carrier_core::ports::StartRun;
 use carrier_core::{json, Error, Object, Result, Value};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::fix::{lock_key, LOCK};
 use super::notes::{fix_key, End, Fix, How, Notes, Wait};
@@ -22,6 +23,7 @@ use crate::github::policy::{GitHubPolicy, Rule};
 use crate::github::reconcile::{start_again, REMEMBER};
 use crate::github::router::{head_key, Router};
 use crate::github::stale::as_event_of;
+use crate::shared::json::items;
 
 /// Runs for one repair; then a person has to look at it.
 const ATTEMPTS: u32 = 3;
@@ -91,6 +93,17 @@ pub(in crate::github) async fn run(router: &Router, policy: &GitHubPolicy) -> Re
         count(&key, pass.release(&key).await, |counts| &mut counts.released);
     }
     Ok(counts)
+}
+
+/// Whether a person decided how the run goes on, or that it does not, after it
+/// was blocked: its pull request waits for nothing any more.
+fn was_answered(run: &Run, since: DateTime<Utc>) -> bool {
+    let history = run.state.get(APPROVAL_HISTORY).map(items).unwrap_or_default();
+    let is_later = |entry: &Value| {
+        let at = entry["decided_at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        at.is_some_and(|at| at > since)
+    };
+    run.status == RunStatus::Rejected || history.iter().any(is_later)
 }
 
 fn has(pr: &Value, label: &str) -> bool {
@@ -299,10 +312,23 @@ impl Pass<'_> {
         }
         let prefix = head_key(repo.as_str(), wait.number, "");
         let earlier = self.router.runs.get(&wait.run_id).await?;
+        // Whether that run asks a person for this reason, and nobody answered.
+        let mut is_asking = false;
         if let Some(earlier) = &earlier {
-            if self.router.runs.find_active_by_dedup_prefix(&earlier.graph_id, &prefix).await?.is_some()
-                || !earlier.status.is_terminal()
-            {
+            let active = self.router.runs.find_active_by_dedup_prefix(&earlier.graph_id, &prefix).await?;
+            if active.is_some_and(|run| run.id != earlier.id) {
+                return Ok(false);
+            }
+            if was_answered(earlier, wait.since) {
+                // Once it is over it writes no newer note.
+                let now: Option<Wait> = self.notes.read(key).await?;
+                if earlier.status.is_terminal() && now.is_some_and(|now| now.since == wait.since) {
+                    self.notes.forget(key).await?;
+                }
+                return Ok(false);
+            }
+            is_asking = !earlier.status.is_terminal();
+            if is_asking && !(wait.asked && self.router.asks_how_to_go_on(&earlier.id).await?) {
                 return Ok(false);
             }
         }
@@ -319,7 +345,10 @@ impl Pass<'_> {
             // Another commit, or a person let the workflow begin again since.
             let is_of_current = earlier.pr_head_dedup_key.as_ref().is_some_and(|key| key.starts_with(&current));
             let is_new = !event.sha.eq_ignore_ascii_case(&wait.head) || (current != head && !is_of_current);
-            had_run = is_new && self.router.free_key(&earlier.graph_id, &current).await?.is_none();
+            // Its request was withdrawn, and then rules may start a run, too.
+            let is_open = earlier.status == RunStatus::Cancelled
+                && earlier.pr_head_dedup_key.as_ref().is_some_and(|key| key.split(":retry").next() == Some(&*current));
+            had_run = (is_new || is_open) && self.router.free_key(&earlier.graph_id, &current).await?.is_none();
             head = current;
         }
         if event.pr_state != "open" || had_run {
@@ -351,6 +380,10 @@ impl Pass<'_> {
                 return Ok(false);
             }
         }
+        if is_asking && self.router.starter.check(&earlier.graph_id).await.is_err() {
+            // Nothing would take the place of the request.
+            return Ok(false);
+        }
         let mut hope = None;
         if is_moved {
             // Nothing says that the new commit helps, so not for every one: a
@@ -373,13 +406,30 @@ impl Pass<'_> {
             self.ask(&writer, &repo, &mut wait, &pr, &why).await?;
             return self.notes.forget(key).await.map(|()| false);
         };
+        if is_asking {
+            let why = format!("{} works again, so this pull request continues by itself", wait.base);
+            let withdrawn = self.router.starter.withdraw(&earlier.id, &why).await;
+            if !matches!(withdrawn, Ok(true)) {
+                // Somebody answered just now: their run goes on, and no other starts.
+                for claim in hope.iter().chain([&claim]) {
+                    self.router.github.claims.release(claim).await?;
+                }
+                return withdrawn;
+            }
+        }
         writer.remove_label(&repo, wait.number, WAITING).await?;
         if wait.asked {
             writer.remove_label(&repo, wait.number, NEEDS_HUMAN).await?;
         }
         let trigger = refreshed(earlier.state.get("trigger_payload").unwrap_or(&Value::Null), &event);
         let why = ("base_repaired", json!(restart));
-        let run_key = format!("{head}:base{restart}");
+        // A withdrawn run leaves its head open to rules. With the key they would
+        // use, only one of the two starts.
+        let open = match is_asking || earlier.status == RunStatus::Cancelled {
+            true => self.router.free_key(&earlier.graph_id, &head).await?,
+            false => None,
+        };
+        let run_key = open.unwrap_or_else(|| format!("{head}:base{restart}"));
         let started = start_again(self.router, &earlier, trigger, why, run_key, &claim).await;
         if matches!(started, Ok(true)) {
             self.notes.forget(key).await?;

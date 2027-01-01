@@ -729,7 +729,8 @@ project's: the coder gets it as before. Jobs that were cancelled next to such a 
 
 If it still fails, a person is asked with the check and the step that failed.
 `github.reconcile` continues the pull request, and removes `carrier-needs-human`, when these
-checks pass on the base branch.
+checks pass on the base branch. The request in Approvals is withdrawn then. Once somebody has
+answered it, their answer counts: after *Reject* the pull request stays with them.
 
 A pull request that changes `.github/`, `.gitattributes` or `.gitmodules` can be the
 cause itself, for example with a version of an action that does not exist. Its jobs run
@@ -758,7 +759,8 @@ your own workflow from it, bring it to version 2 in this order:
 
 Steps 2 and 3 do not depend on each other, and carrier refuses to save what does not fit
 together. The result works like version 6, except for [updates of forks](github-setup.md#forks):
-these need the shipped workflow.
+these need the shipped workflow. So do the requests in Approvals of version 7; yours ends with a
+comment and the label.
 
 Version 3 adds [the researcher](#researcher-own-workflow), who tells coder and reviewer how
 things run. Version 4 adds [the repair of a branch that is red by itself](#red-branch-own-workflow).

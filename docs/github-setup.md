@@ -800,7 +800,8 @@ knows one. Do what it asks first, then:
 - **Reject**: carrier leaves the pull request to you.
 
 A new commit withdraws the request and the label, and the work begins again. A merge or
-closing the pull request withdraws it, too. Only a request for more tokens stays after a
+closing the pull request withdraws it, too. If the base branch or a runner was the problem, the request
+is withdrawn and the work goes on once the base branch passes the checks again. Only a request for more tokens stays after a
 new commit, because the tokens are for the pull request. Removing the label [starts the work anew](github.md#label-removed). Until one of these happens the request stays open, and no
 other run works on the pull request.
 

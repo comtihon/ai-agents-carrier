@@ -45,7 +45,8 @@ const RECENT_RUNS: u32 = 100;
 /// has a new commit is cancelled.
 ///
 /// A pull request that repairs a broken base branch gets its run, and those that
-/// waited for it another one when the branch works again.
+/// waited for it another one when the branch works again. If one of these asks a
+/// person because of the branch, that request is withdrawn first.
 pub struct ReconcileJob {
     router: Arc<Router>,
 }

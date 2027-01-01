@@ -82,6 +82,11 @@ impl Router {
         Ok((self.starter.withdraw(run_id, &reason).await?, label))
     }
 
+    /// Whether the run waits for a person to say how it goes on.
+    pub(super) async fn asks_how_to_go_on(&self, run_id: &str) -> Result<bool> {
+        Ok(self.starter.card(run_id).await?.as_ref().is_some_and(is_stuck))
+    }
+
     /// A person wants the work on the pull request to begin again: that
     /// answers a request, too. `false`: something else is going on.
     pub(super) async fn begins_again(&self, run_id: &str) -> Result<bool> {

@@ -676,3 +676,6 @@ async fn a_repair_of_a_workflow_file_is_committed_with_the_second_app() {
         assert!(world.hub.api.calls(OPEN).await.is_empty());
     }
 }
+
+#[path = "example_withdrawn_tests.rs"]
+mod withdrawn;
