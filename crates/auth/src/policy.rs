@@ -109,7 +109,9 @@ impl AuthorizationPolicy {
         }
         let mut permissions = if self.enforce { strict.clone() } else { ALL.into() };
         let may_chat = roles.is_disjoint(&self.deny) && !roles.is_disjoint(&self.chat_sessions);
-        if may_chat && permissions.contains(&Permission::Access) {
+        // An agent can do all of that for whoever talks to it.
+        let needed = [Permission::Access, Permission::Read, Permission::Write, Permission::Delete];
+        if may_chat && needed.iter().all(|permission| permissions.contains(permission)) {
             permissions.insert(Permission::ChatSessions);
             strict.insert(Permission::ChatSessions);
         }

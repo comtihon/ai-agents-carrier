@@ -327,7 +327,9 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment
   `: ping` comes after 15 s of silence. The stream ends after 15 minutes: connect again with the last cursor.
 - Closing a session takes the agent's grants at once. When its machine is offline or connected to another
-  process, the agent is ended once it can be reached; until then its directory stays.
+  process, the agent is ended once it can be reached; until then its directory stays. An agent whose definition
+  names another machine by now loses its grants at once too, but when its old machine is offline at the
+  next message, it ends only by the idle time of acp-web-proxy.
 - Secrets carrier knows, and what looks like one by its format or its name (`API_TOKEN=…`, `password: …`,
   `Authorization: …`), are masked in everything the agent says before it is stored, in errors too. Text that
   could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in
