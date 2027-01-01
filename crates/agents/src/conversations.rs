@@ -16,7 +16,7 @@ use crate::acp::session::talk::{revoke, Subject, TalkPlace};
 pub use crate::acp::session::talk::{Ended, Heard, Said, Talk};
 use crate::acp::session::Session;
 use crate::acp::site::Site;
-pub use crate::acp::summary::redact;
+pub use crate::acp::summary::{certain_len, redact, redact_broken_off, redact_named};
 use crate::acp::DialError;
 use crate::concurrency::{acp_agent, Entry, Slot};
 use crate::model::Runner;

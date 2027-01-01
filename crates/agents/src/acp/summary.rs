@@ -17,11 +17,40 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]{8,}"));
 
+/// A quoted value whose closing quote is missing. In prose the quote after a
+/// name mostly ends something, as in `set "password:" to x`, and then a space
+/// or punctuation follows it.
+const OPEN_QUOTE: &str = r#"(?:"[^"\s,.;:)\]}][^"]*|'[^'\s,.;:)\]}][^']*)"#;
+static BROKEN_OFF: LazyLock<Regex> =
+    LazyLock::new(|| pattern(&format!(r"(\b{SECRET_NAME}\s*[=:]\s*|--{SECRET_NAME}[ =]){OPEN_QUOTE}$")));
+/// The beginnings of what the two patterns above match, at the end of a text.
+static UNFINISHED: LazyLock<Regex> = LazyLock::new(|| {
+    let value = format!(r#"(?:{OPEN_QUOTE}|["']|[^\s"',;&|]*)"#);
+    pattern(&format!(
+        r"(?:\b{SECRET_NAME}\s*(?:[=:]\s*{value})?|--{SECRET_NAME}[ =]{value}|\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]*|[A-Za-z0-9_.-]+)$"
+    ))
+});
+
 /// `text` without credentials: known ones, and what looks like one by its name.
 pub fn redact(text: &str) -> String {
-    let text = mask_text(text);
-    let text = AUTH_HEADER.replace_all(&text, |c: &Captures<'_>| format!("{} {REDACTED}", &c[1]));
+    redact_named(&mask_text(text))
+}
+
+/// [`redact`] for a text that went through the masker already.
+pub fn redact_named(text: &str) -> String {
+    let text = AUTH_HEADER.replace_all(text, |c: &Captures<'_>| format!("{} {REDACTED}", &c[1]));
     SECRET_ASSIGNMENT.replace_all(&text, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1])).into_owned()
+}
+
+/// [`redact_named`] for a text that may stop within a secret.
+pub fn redact_broken_off(text: &str) -> String {
+    let text = redact_named(text);
+    BROKEN_OFF.replace(&text, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1])).into_owned()
+}
+
+/// Up to where [`redact_named`] is certain, whatever follows `text`.
+pub fn certain_len(text: &str) -> usize {
+    UNFINISHED.find(text).map_or(text.len(), |open| open.start())
 }
 
 fn shorten(text: &str, max: usize) -> String {

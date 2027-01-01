@@ -8,7 +8,8 @@ use crate::changes::ToolUpdate;
 use crate::entry::{NoticeLevel, PermissionOption};
 use crate::session::{AgentChoice, Connection, Session};
 
-/// Reaches coding agents. Everything it hands over has its secrets masked.
+/// Reaches coding agents. Everything it hands over has its secrets masked,
+/// errors too: they are shown in the transcript.
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
     /// The agents `caller` may open a session with.

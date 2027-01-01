@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_agents::concurrency::Slot;
-use carrier_agents::conversations::{Conversations, Talk, Turn};
+use carrier_agents::conversations::{redact, Conversations, Talk, Turn};
 use carrier_auth::visibility::can_see;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, ModelOffer, Numbered, Opened, Session,
@@ -23,6 +23,11 @@ pub struct MachineAgents {
     pub agents: Arc<dyn Repository<AgentDefinition>>,
 }
 
+/// An error can quote the agent or its machine, and is shown.
+fn masked(error: Error) -> Error {
+    error.map_text(redact)
+}
+
 #[async_trait]
 impl AgentBackend for MachineAgents {
     async fn agents(&self, caller: &Caller) -> Result<Vec<AgentOffer>> {
@@ -36,7 +41,7 @@ impl AgentBackend for MachineAgents {
                 name: agent.name.clone(),
                 models: models.collect(),
                 can_start: offer.obstacle.is_none(),
-                reason: offer.obstacle,
+                reason: offer.obstacle.as_deref().map(redact),
             });
         }
         Ok(offers)
@@ -59,19 +64,20 @@ impl AgentBackend for MachineAgents {
     }
 
     async fn admit(&self, session: &Session, since: DateTime<Utc>, is_running: bool) -> Result<Admission> {
-        let turn = self.conversations.turn(&session.id, &session.agent.id, since, is_running).await?;
+        let turn = self.conversations.turn(&session.id, &session.agent.id, since, is_running).await.map_err(masked)?;
         Ok(match turn {
             Turn::Granted(slot) => Admission::Granted(Box::new(Held(slot))),
             Turn::Queued => Admission::Queued,
             Turn::Away => Admission::Unreachable,
-            Turn::Exhausted(why) => Admission::OutOfQuota(why),
+            Turn::Exhausted(why) => Admission::OutOfQuota(redact(&why)),
         })
     }
 
     async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened> {
         let agent = &session.agent;
-        let (talk, notes) = self.conversations.open(&session.id, &agent.id, agent.model.as_deref(), place).await?;
-        Ok(Opened { link: Box::new(Link::new(talk)), notes })
+        let opened = self.conversations.open(&session.id, &agent.id, agent.model.as_deref(), place).await;
+        let (talk, notes) = opened.map_err(masked)?;
+        Ok(Opened { link: Box::new(Link::new(talk)), notes: notes.iter().map(|note| redact(note)).collect() })
     }
 
     async fn resume(
@@ -80,8 +86,8 @@ impl AgentBackend for MachineAgents {
         place: &Value,
         connection: &Connection,
     ) -> Result<Option<Box<dyn AgentLink>>> {
-        let found = self.conversations.resume(&session.id, &session.agent.id, place, connection.last_frame).await?;
-        Ok(found.map(|talk| Box::new(Link::new(talk)) as _))
+        let found = self.conversations.resume(&session.id, &session.agent.id, place, connection.last_frame).await;
+        Ok(found.map_err(masked)?.map(|talk| Box::new(Link::new(talk)) as _))
     }
 }
 
@@ -117,21 +123,21 @@ impl AgentLink for Link {
 
     async fn configure(&mut self, agent: &AgentChoice) -> Result<()> {
         match &agent.model {
-            Some(model) => self.talk.set_model(model).await,
+            Some(model) => self.talk.set_model(model).await.map_err(masked),
             None => Ok(()),
         }
     }
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
-        self.talk.prompt(text).await
+        self.talk.prompt(text).await.map_err(masked)
     }
 
     async fn interrupt(&mut self) -> Result<()> {
-        self.talk.interrupt().await
+        self.talk.interrupt().await.map_err(masked)
     }
 
     async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
-        self.talk.answer(request, option).await
+        self.talk.answer(request, option).await.map_err(masked)
     }
 
     async fn next(&mut self) -> Option<Numbered> {

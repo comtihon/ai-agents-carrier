@@ -124,7 +124,7 @@ fn ask(request: Value, params: &Value) -> Update {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let options = params["options"].as_array().into_iter().flatten().map(|option| PermissionOption {
         id: text(&option["optionId"]),
-        name: text(&option["name"]),
+        name: redact(&text(&option["name"])),
         kind: text(&option["kind"]),
     });
     Update::Ask { request, title, options: options.collect() }
@@ -181,6 +181,18 @@ mod tests {
             (5, Update::Tool { call: "c".into(), change: call }),
             (6, Update::Ended(End::Done)),
         ];
+        assert_eq!(told, expected.map(|(frame, update)| Numbered { frame, update }));
+    }
+
+    #[test]
+    fn messages_and_thoughts_have_no_secrets() {
+        let told = translate([
+            chunk("agent_thought_chunk", &format!("{}=hun", "API_TOKEN")),
+            chunk("agent_thought_chunk", "ter2 it is"),
+            chunk("agent_message_chunk", &format!("{}: hunter2", "password")),
+        ]);
+        let text = |text: &str, is_thought| Update::Text { text: text.into(), is_thought };
+        let expected = [(2, text("API_TOKEN=[REDACTED] it is", true)), (3, text("password: [REDACTED]", false))];
         assert_eq!(told, expected.map(|(frame, update)| Numbered { frame, update }));
     }
 
