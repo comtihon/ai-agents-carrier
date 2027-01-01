@@ -15,6 +15,7 @@ mod apps;
 mod apps_admin;
 mod base;
 mod cards;
+mod change;
 mod check_logs;
 mod code_changes;
 mod config;

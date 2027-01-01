@@ -28,6 +28,9 @@ pub struct GitHubTrigger {
 }
 
 impl GitHubTrigger {
+    /// Its type, and where it puts the event unless it says otherwise.
+    pub(in crate::github) const EVENTS: (&'static str, &'static str) = (TRIGGER_TYPE, EVENT_KEY);
+
     /// The step type.
     pub fn new(github: Arc<GitHub>) -> Self {
         Self { github }

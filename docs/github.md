@@ -1858,6 +1858,21 @@ Two escape hatches are provided for unusual workflows:
   should run, not be cancelled.  Document this in the routing rule's
   description so future editors know the skip is intentional.
 
+### The `git` step on GitHub {#git-step}
+
+[`git` with `operation: read_change`](nodes.md#git) gives agents a pull request in their prompt. What is
+special about it on GitHub:
+
+- It reads as the main App, through the installation of the event if that is about the same repository,
+  else through the one connected for the repository. The App needs what `check_mergeable` needs too:
+  **Pull requests** and **Contents: read**.
+- `app` names the [additional App](#additional-apps) whose reviews count as carrier's, which is the one of
+  your `submit_review` steps. Everything that writes as this App counts as carrier, an agent's review
+  too: another reason to give reviews as an additional App.
+- GitHub lists at most 3000 files of a pull request; with more, `complete` is `false`. It does not show
+  the diff of very large files (`too_large`).
+- `since` is `too_large` with 300 files or more than 250 commits since the review.
+
 ### Security: issue text is untrusted
 
 Anyone who may open an issue or comment writes `issue_title`, `issue_body`
