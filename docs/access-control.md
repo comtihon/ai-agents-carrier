@@ -34,6 +34,11 @@ Slack HMAC callbacks, signed webhooks, Pub/Sub triggers, agent-container
 callbacks — bypass this model entirely (see
 `crates/auth/src/public_paths.rs`); nothing about enforcement changes them.
 
+**A login token is the person.** Carrier validates tokens of your identity provider and does not
+issue them, so it cannot tell a request of the UI from one of a script or an agent that holds the
+same token. Carrier never hands such a token to an agent. Do not do it either: on the REST API the
+agent could then also approve what has [`login_required`](nodes.md#human_approval).
+
 **Shadow mode.** With `AUTH_ENFORCE_PERMISSIONS=false` the model is still
 evaluated on every authenticated request and every would-be denial is logged
 while the request is served, so turning enforcement on is an evidence-based

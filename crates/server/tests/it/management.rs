@@ -273,8 +273,9 @@ async fn an_administrators_assistant_sets_up_what_an_integration_ships() {
     assert!(text(&skipped).contains("no longer suggested"));
 }
 
-/// An agent may hold the session of a person: a tool call is no proof that they
-/// agreed, and neither is a link.
+/// An agent may hold the token of a person: a tool call with it is no proof that
+/// they agreed, and neither is a link. The REST API takes the same token for the
+/// person, as from the UI: it cannot tell the two apart.
 #[tokio::test]
 async fn what_takes_a_known_person_is_not_approved_by_a_tool() {
     let guarded = Guarded::with(&[("MANAGEMENT_MCP_API_KEY", KEY)], plugins::all()).await;
@@ -304,10 +305,12 @@ async fn what_takes_a_known_person_is_not_approved_by_a_tool() {
     guarded.call(None, "GET", &link, json!({})).await.expect(403);
     let asked = until("waiting_approval").await["approval_request"].clone();
     let approve = format!("{path}/approve");
-    for request in [Value::Null, json!("another")] {
-        guarded.call(Some(&bob), "POST", &approve, json!({ "request": request })).await.expect(409);
+    for (request, why) in [(Value::Null, "`approval_request`"), (json!("another"), "not what the run asks now")] {
+        let refused = guarded.call(Some(&bob), "POST", &approve, json!({ "request": request })).await.expect(409);
+        assert!(refused.to_string().contains(why), "{refused}");
     }
 
+    // `bob` is the very token the tool was refused with.
     let fine = json!({ "reason": "fine", "request": asked });
     guarded.call(Some(&bob), "POST", &approve, fine).await.expect(200);
     let shown = until("completed").await;

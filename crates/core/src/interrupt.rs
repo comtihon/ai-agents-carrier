@@ -173,9 +173,15 @@ pub struct Decision {
     pub approver_source: Option<String>,
     /// RFC 3339.
     pub decided_at: Option<String>,
-    /// Carrier knows who decided: they are signed in, or Slack signed the
-    /// click of somebody with the email of a user. Never true for a link that anybody may open, nor for a tool call,
-    /// which an agent may have made in a person's name.
+    /// Carrier knows in whose name it was decided: the REST API got a login
+    /// token of theirs, or Slack signed the click of somebody with the email
+    /// of a user. Never true for a link that anybody may open, nor for a tool
+    /// call (management MCP, chat), which is how agents act on carrier.
+    ///
+    /// This is no proof that a person clicked. Carrier does not issue login
+    /// tokens and is not told which client of the identity provider is the
+    /// UI, so an agent that got hold of a person's token passes for them on
+    /// the REST API.
     pub verified: bool,
     /// The request they were shown. An answer to another one than the run
     /// waits for now is refused; not stored.

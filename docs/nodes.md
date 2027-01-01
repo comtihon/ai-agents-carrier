@@ -556,7 +556,8 @@ inconsistent `plan` is refused.
 
 #### Asking when stuck {#dynamic-stuck}
 
-An agent that needs a person may return `proposed_solution` next to it:
+An agent that needs a person may return `proposed_solution` next to it (it is asked for one with
+`ask_when_stuck: true`, or when a step of the workflow names `needs_human_solution`):
 `{"do_first": what they have to do themselves, "solution": what the agent would do
 then, "then": how it is checked}`. With `ask_when_stuck: true` the step pauses, in
 every `automation` mode, and shows the question and the solution in Approvals, and in
@@ -1206,8 +1207,8 @@ UI, in Slack, through the REST API or through the callback URLs.
 | `notify` | no | — | HTTP notification when the run pauses: `url` (required), `method` (default `POST`), `headers`, `auth` (`bearer` with `token`, or `basic` with `username` / `password`), `payload`. Templated, with `{run_id}`, `{approve_url}` and `{reject_url}` added. |
 | `output_key` | no | `approved` | Where the boolean decision goes. Use distinct keys for several approvals. |
 | `slack_notifications`, `slack_channel` | no | — | Post the request with Approve / Reject buttons to the approvals channel, or to one of its own, without a `notify`. If Slack refuses it, the request in the UI says so (`notification_error`). |
-| `login_required` | no | `false` | Only somebody carrier knows may approve: signed in to carrier, or with carrier's button in Slack while `SLACK_SIGNING_SECRET` is set and if their Slack email is the one of a user of carrier. The callback URL, API keys and tools (MCP, chat) are refused; everybody who may decide can reject. This does not stop an agent that was given a person's own login token: with it, a request to the REST API is that person's. Without authentication in carrier only the button in Slack is left. |
-| `about` | no | — | What exactly is approved, such as a digest. Templated, and stored in `approval_history` with the decision. |
+| `login_required` | no | `false` | Only somebody carrier knows may approve: signed in to carrier, or with carrier's button in Slack while `SLACK_SIGNING_SECRET` is set and if their Slack email is the one of a user of carrier. The callback URL, API keys and tools (MCP, chat) are refused; everybody who may decide can reject. **What it does not protect from:** the REST API takes whoever sends a person's login token for that person. Carrier cannot tell the UI from a script or an agent that holds such a token, so never give one to an agent. Without authentication in carrier only the button in Slack is left. |
+| `about` | no | — | What exactly is approved, such as a digest. Templated when the person is asked, and stored in `approval_history` with the decision. |
 | `answer_key` | no | — | State key for `{approved, about, reason}`, for the agents that go on. |
 | `restart_loops` | no | `false` | Every answer lets `max_loops` of all steps count from zero: a person decided that the loop goes on. |
 | `approvers` | no | — | Emails or user ids of people who may answer although their [level](access-control.md#approvals) leaves this approval out. |
@@ -1230,7 +1231,7 @@ POST /api/v1/callbacks/{run_id}/reject         body: {"reason": "..."}
 
 `request` is `approval_request` of the run as it was shown. A run may ask several times;
 an answer that names another request than the open one is refused (409). The UI and the
-buttons in Slack always send it, and what has `login_required` is not approved without it.
+buttons in Slack always send it, and what has `login_required` is not approved without it (409, too).
 
 **A request to agree to a solution.** With `type: stuck` in `interrupt_payload` the UI
 and Slack show its fields with a name of their own, and offer *Apply*, or *Try again*

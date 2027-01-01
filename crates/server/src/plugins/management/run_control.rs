@@ -67,7 +67,8 @@ fn decision(ctx: &Ctx) -> Decision {
         approver_name: known(by.name).or_else(|| Some(name.into())),
         approver_id: known(by.id),
         approver_source: Some(source.into()),
-        // An agent can hold the session of the person it works for.
+        // Agents decide through these tools, also with the token of the person
+        // they work for. On the REST API that token counts: see `Decision::verified`.
         verified: false,
         ..Decision::default()
     }

@@ -205,6 +205,7 @@ fn decision(caller: &Caller) -> Decision {
         approver_name: named(by.name),
         approver_id: named(by.id),
         approver_source: Some("ui".into()),
+        // By their login token, whoever holds it: see `Decision::verified`.
         verified: matches!(caller, Caller::User { .. }),
         ..Decision::default()
     }

@@ -115,7 +115,7 @@ impl RunService {
         }
         match decision.request.take() {
             Some(answered) if Some(&answered) != request.as_ref() => return Err(another_request()),
-            None if decision.approved && decision.verified && waiting.needs_login() => return Err(another_request()),
+            None if decision.approved && decision.verified && waiting.needs_login() => return Err(unnamed_request()),
             _ => {}
         }
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
@@ -253,6 +253,14 @@ fn needs_login() -> Error {
 fn another_request() -> Error {
     Error::Conflict(
         "This is not what the run asks now, so nothing was decided: open the run in carrier and answer what it shows"
+            .into(),
+    )
+}
+
+fn unnamed_request() -> Error {
+    Error::Conflict(
+        "This approval does not say which request it is about, so nothing was decided: open the run in carrier and \
+         answer there (with the API, send the `approval_request` of the run as `request`)"
             .into(),
     )
 }

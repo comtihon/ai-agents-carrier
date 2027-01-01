@@ -88,9 +88,10 @@ async fn a_button_approves_what_takes_a_login_for_a_user_and_the_request_it_show
     assert!(unknown.contains("does not know you by your Slack email"), "{unknown}");
     let ada = User { sub: "ada".into(), email: Some("ada@example.com".into()), ..User::default() };
     api.app.services.store.repository::<User>().put(&ada).await.unwrap();
-    for old in [run.clone(), format!("{run}#before")] {
-        let refused = press(&old, 2).await;
-        assert!(refused.contains("not what the run asks now"), "{refused}");
+    let old = [(run.clone(), "does not say which request"), (format!("{run}#before"), "not what the run asks now")];
+    for (button, why) in old {
+        let refused = press(&button, 2).await;
+        assert!(refused.contains(why), "{refused}");
     }
     assert_eq!(api.get(&path).await.expect(200)["status"], "waiting_approval");
     press(&button, 1).await;
