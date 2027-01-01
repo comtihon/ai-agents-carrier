@@ -319,6 +319,46 @@ async fn a_long_question_hides_nothing_that_matters() {
     assert!(text.contains("Open the run to see") && text.contains("commit it"), "{text}");
 }
 
+/// As long as an agent's solution can be, and longer.
+#[tokio::test]
+async fn a_long_solution_is_posted_as_a_whole_or_the_message_says_that_it_is_not() {
+    let state = object(json!({}));
+    let at = Suspension { run_id: "r", step_id: "s", visit: 1, token: 1, replayed: false, state: &state };
+    let addon = ChatAddon { slack_notifications: true, ..ChatAddon::default() };
+    let text = |letter: &str, length: usize| format!("{}END-{letter}", letter.repeat(length));
+    for (length, is_cut) in [(10, false), (2500, false), (9000, true)] {
+        let chat = Arc::new(FakeChat::default());
+        let question = "q".repeat(1400);
+        let solution = json!({"do_first": text("a", length), "solution": text("b", length), "then": text("c", length)});
+        let stuck = json!({"kind": "stuck", "payload": {"question": question, "solution": solution.clone()}});
+        let mut card = object(solution);
+        card.extend(object(json!({"type": "stuck", "question": question})));
+        let gate = object(json!({"type": "dynamic_approval", "decisions": [stuck]}));
+        for payload in [&card, &gate] {
+            notifier(&chat, None).decisions(at, &addon, payload).await;
+            let body = chat.posts().pop().unwrap()["body"].clone();
+            let blocks: Vec<&str> = body["blocks"].as_array().unwrap()[1..]
+                .iter()
+                .filter_map(|block| block["text"]["text"].as_str())
+                .collect();
+            assert!(blocks.iter().all(|text| text.chars().count() <= 3000), "Slack refuses it");
+            let all = blocks.concat();
+            let has_all = ["END-a", "END-b", "END-c"].iter().all(|end| all.contains(end));
+            assert_eq!((has_all, all.contains("This is not all of it")), (!is_cut, is_cut), "{length}");
+        }
+    }
+
+    // One that lies across the end of the first block.
+    let secret = "approval-test-split-secret";
+    masker().add(secret);
+    let stuck = json!({"kind": "stuck", "payload": {"question": format!("{}{secret}", "q".repeat(2875))}});
+    let chat = Arc::new(FakeChat::default());
+    let gate = object(json!({"type": "dynamic_approval", "decisions": [stuck]}));
+    notifier(&chat, None).decisions(at, &addon, &gate).await;
+    let body = chat.posts().remove(0)["body"].to_string();
+    assert!(!body.contains("approval-") && !body.contains("-secret") && body.contains("****"), "{body}");
+}
+
 #[tokio::test]
 async fn a_secret_in_a_request_is_not_posted_and_its_button_still_counts() {
     let secret = "approval-test-secret-value";

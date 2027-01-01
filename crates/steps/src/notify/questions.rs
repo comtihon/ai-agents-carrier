@@ -12,8 +12,12 @@ use crate::template;
 /// Run state that remembers the thread questions of the run are asked in; the
 /// chat webhook finds the waiting run by it.
 const THREAD: &str = "_slack_ask_context_ts";
-/// Leaves room in the block for the solution.
+/// Leaves room in the message for the solution.
 const QUESTION_LIMIT: usize = 1500;
+/// Blocks for what is decided. Slack also refuses a message whose blocks are too
+/// long together.
+const MAX_SECTIONS: usize = 4;
+const IS_CUT: &str = ":warning: *This is not all of it.* Open the run in carrier and read the rest before you approve.";
 const CHANNEL: &str = "_slack_ask_context_channel";
 
 /// Post questions: with the add-on's own template, into the run's thread, or
@@ -130,8 +134,10 @@ fn decision_blocks(
     }
     let lines = decisions.iter().flat_map(decision_lines).collect::<Vec<_>>().join("\n");
     let body = [lines.as_str(), plan, "(no details)"].into_iter().find(|text| !text.is_empty()).unwrap_or_default();
-    let section = |text: &str| json!({ "type": "section", "text": { "type": "mrkdwn", "text": truncate(text, BLOCK_TEXT_LIMIT) } });
-    let mut blocks = vec![section(&head), section(body)];
+    // Before it is split: half a secret would not be recognised.
+    let body = as_text(&masker().mask_known(body.into()));
+    let mut blocks = vec![section(&truncate(&head, BLOCK_TEXT_LIMIT))];
+    blocks.extend(sections(&body));
     if let Some(link) = notifier.run_link(at.run_id) {
         blocks.push(
             json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": format!("<{link}|Open the run>") }] }),
@@ -143,6 +149,30 @@ fn decision_blocks(
         button("reject", "Reject", "danger", &about),
     ] }));
     Value::Array(blocks)
+}
+
+fn section(text: &str) -> Value {
+    json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } })
+}
+
+/// All of `text`, in as many blocks as it takes, or a last one that says that
+/// something is missing: nobody is to approve what they were not shown.
+fn sections(text: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while !rest.trim().is_empty() {
+        if blocks.len() == MAX_SECTIONS {
+            blocks.push(section(IS_CUT));
+            break;
+        }
+        let end = rest.char_indices().nth(BLOCK_TEXT_LIMIT).map_or(rest.len(), |(at, _)| at);
+        // At the end of a line, unless that leaves most of the block empty.
+        let line = rest[..end].rfind('\n').filter(|at| end < rest.len() && *at > end / 2);
+        let (block, more) = rest.split_at(line.unwrap_or(end));
+        blocks.push(section(block));
+        rest = more.trim_start_matches('\n');
+    }
+    blocks
 }
 
 /// Names what a person is asked: the visit of the step, and all they are
@@ -229,7 +259,7 @@ fn stuck_text(payload: &Object) -> Option<String> {
     let question = payload.get("question").map(as_text).unwrap_or_default();
     let mut lines = Vec::new();
     // Shown in the UI: a diff cut short would look like all of it. First,
-    // because the end of a long text is cut.
+    // because the end of a long text can be missing.
     if payload.get("diff").is_some_and(|diff| !as_text(diff).is_empty()) {
         lines.push("_Open the run to see the exact change before you approve it._".into());
     }
