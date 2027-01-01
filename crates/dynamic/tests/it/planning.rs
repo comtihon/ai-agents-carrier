@@ -108,6 +108,41 @@ async fn what_only_a_person_can_fix_ends_the_step_without_failing_it() {
     }
 }
 
+/// Nobody can act on a call for a person that says nothing.
+#[tokio::test]
+async fn a_call_for_a_person_without_a_reason_is_asked_again() {
+    let silent = |output: Value| JobOutcome {
+        status: failed("").status,
+        error: Some("the agent needs a person: no reason given".into()),
+        needs_human: true,
+        ..finished(output)
+    };
+    let plan =
+        |retries: u32| json!({"plan": [code("a", &[])], "automation": "bypass", "limits": {"max_retries": retries}});
+    let world = World::new().await;
+    world.workers.will("a", silent(json!({"summary": "n/a"})));
+    let run = world.run(plan(2)).await;
+    completed(&run);
+    assert_eq!((reasons(&run, "a"), record(&run).needs_human), (vec!["initial", "retry"], false));
+    assert!(world.workers.input("a", 2)["notes"].to_string().contains("gave no reason"));
+
+    for (outputs, expected) in [
+        ([json!({"result": "The runner is full."}), json!({"head_sha": "abc1234"})], "The runner is full."),
+        ([json!({"result": "The runner is full."}), json!({})], "The runner is full."),
+        ([json!({}), json!({})], "did not say why"),
+    ] {
+        let world = World::new().await;
+        outputs.into_iter().for_each(|output| world.workers.will("a", silent(output)));
+        let run = world.run(plan(1)).await;
+        assert_eq!((run.status, world.workers.ran("a")), (RunStatus::Completed, 2));
+        let result = result(&run);
+        assert_eq!(result["status"], "needs_human");
+        for text in ["needs_human_question", "explanation"] {
+            assert!(result[text].as_str().unwrap().contains(expected), "{expected}: {result}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_question_in_the_result_is_answered_for_the_next_attempt() {
     let world = World::new().await;

@@ -1,6 +1,6 @@
 //! `check_change` and `commit_change`.
 
-use carrier_core::{json, Error, Result};
+use carrier_core::{Error, Result};
 use carrier_expr::render_value;
 use carrier_graph::NodeContext;
 
@@ -31,8 +31,8 @@ impl GitHubNode {
         match answer {
             Ok(sync::Answer::Done(mut result)) => {
                 if self.config.operation == Operation::CheckChange {
-                    // How often the proposer may still try, for routes.
-                    result["rounds_left"] = json!(self.max_loops.map(|max| max.saturating_sub(ctx.visit)));
+                    // How often the proposer may still try.
+                    result["rounds_left"] = self.rounds_left(ctx);
                 }
                 Ok(Done::Result(result))
             }

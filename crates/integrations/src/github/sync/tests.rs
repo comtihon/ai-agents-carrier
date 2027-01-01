@@ -88,7 +88,10 @@ async fn a_lock_file_conflict_ends_with_a_commit_with_two_parents() {
     hub.head("merged", json!(null));
     hub.compared("tip", "merged", 0);
     let report = result(look(&node, Some(scratch)).await);
-    assert_eq!(report, json!({"status": "merged", "head_sha": "merged", "conflicts": [], "reason": null}));
+    assert_eq!(
+        report,
+        json!({"status": "merged", "head_sha": "merged", "base_sha": "tip", "conflicts": [], "reason": null, "rounds_left": null})
+    );
     assert_eq!(hub.writes().await.len(), 3);
 }
 

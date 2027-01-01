@@ -133,19 +133,62 @@ impl JobOutcome {
         (!says_nothing(&request)).then_some(request)
     }
 
-    /// Why a person is needed. Agents often explain it in their output rather
-    /// than in the reason they report.
-    pub(crate) fn human_reason(&self) -> String {
+    /// The reason the agent reported for asking for a person, if it is one.
+    fn stated_reason(&self) -> Option<&str> {
         let error = self.error.as_deref().unwrap_or_default().trim();
-        if !error.is_empty() && !error.ends_with("no reason given") {
-            return error.to_owned();
+        let reason = error.strip_prefix("the agent needs a person:").unwrap_or(error);
+        (!says_nothing(reason) && !error.ends_with("no reason given")).then_some(error)
+    }
+
+    /// Agents often explain it in their output rather than in the reason.
+    fn explained(&self) -> Option<String> {
+        let output = self.output.as_ref()?;
+        let request = self.help_request().and_then(|request| prose(&request.into()));
+        request.or_else(|| output.get("summary").and_then(prose))
+    }
+
+    /// It asks for a person and does not say what for: an answer nobody can use.
+    pub(crate) fn asks_without_reason(&self) -> bool {
+        self.needs_human && self.stated_reason().is_none() && self.explained().is_none()
+    }
+
+    /// Why a person is needed.
+    pub(crate) fn human_reason(&self) -> String {
+        if let Some(reason) = self.stated_reason() {
+            return reason.to_owned();
         }
-        match self.help_request().or_else(|| self.text("summary")) {
-            Some(detail) => format!("the agent needs a person: {}", shorten(&detail, 4000)),
-            None if error.is_empty() => "the agent needs a person".into(),
-            None => error.to_owned(),
+        let result = || self.output.as_ref().and_then(last_words);
+        match (self.explained(), result()) {
+            (Some(detail), _) => format!("the agent needs a person: {}", shorten(&detail, 4000)),
+            (None, Some(result)) => format!("the agent needs a person and did not say why. Its last result: {result}"),
+            (None, None) => "the agent needs a person. It did not say why and returned no result".into(),
         }
     }
+}
+
+/// What an agent's output says to a person, who may read it in public: only
+/// fields for that, and of these no data and no blocks of code.
+pub(crate) fn last_words(output: &Object) -> Option<String> {
+    let said = ["feedback", "outside_change", "summary", "result"].iter().find_map(|field| prose(output.get(*field)?));
+    let verdict = output.get("verdict").and_then(prose).filter(|verdict| verdict.chars().count() <= 40);
+    match (verdict, said) {
+        (Some(verdict), Some(said)) => Some(format!("verdict {verdict}: {}", shorten(&said, 2000))),
+        (Some(verdict), None) => Some(format!("verdict {verdict}")),
+        (None, said) => said.map(|said| shorten(&said, 2000)),
+    }
+}
+
+/// The sentences of a text or a list of texts, without blocks of code; `None`
+/// when it is data.
+fn prose(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Array(texts) => texts.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("; "),
+        text => text.as_str()?.to_owned(),
+    };
+    let text: String = text.split("```").step_by(2).collect();
+    let text = text.trim();
+    let is_data = ["{", "[{", "[[", "[\"", "['"].iter().any(|start| text.starts_with(start));
+    (!is_data && !says_nothing(text)).then(|| text.to_owned())
 }
 
 /// Something that happened to an attempt.
