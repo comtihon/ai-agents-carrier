@@ -66,6 +66,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 carrier-agents = { path = "crates/agents" }
 carrier-auth = { path = "crates/auth" }
+carrier-chat = { path = "crates/chat" }
 carrier-config = { path = "crates/config" }
 carrier-core = { path = "crates/core" }
 carrier-datasources = { path = "crates/datasources" }

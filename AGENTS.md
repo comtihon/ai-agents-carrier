@@ -76,7 +76,8 @@ uvx --with-requirements docs/requirements.txt mkdocs build --strict   # docs
 ports, no I/O) and the libraries `carrier-expr`, `carrier-graph`, `carrier-net`;
 then `carrier-store`, `carrier-auth`, `carrier-config`; then the features
 (`carrier-steps`, `carrier-agents`, `carrier-integrations`,
-`carrier-datasources`, `carrier-workflow`, `carrier-dynamic`, `carrier-usage`); and
+`carrier-datasources`, `carrier-workflow`, `carrier-dynamic`, `carrier-usage`,
+`carrier-chat`, which may use no crate of carrier but `carrier-core`); and
 `carrier-server`, which wires them. A feature crate takes its own typed
 configuration; only `carrier-server` reads `carrier-config`.
 
