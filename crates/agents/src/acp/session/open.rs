@@ -57,7 +57,7 @@ impl Session<'_> {
         self.address = self.site.start(self.job).await?;
         self.connect().await?;
         let (binding, base_url) = self.site.audience(self.job);
-        self.issued = self.desk.issue(self.job, binding, &base_url).await;
+        self.issued = self.desk.issue(self.job, binding, &base_url).await?;
         if !self.issued.withheld.is_empty() {
             let names = self.issued.withheld.join(", ");
             self.note(format!(

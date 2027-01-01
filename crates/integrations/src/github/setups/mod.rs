@@ -24,6 +24,7 @@ use super::settings::GitHub;
 use crate::mcp::McpServers;
 use crate::shared::settings::Source;
 use needs::places;
+pub(super) use needs::TOOL_SERVER;
 pub(super) use proposal::BRANCH as PROPOSAL_BRANCH;
 
 const WORKFLOWS: [&str; 4] = [

@@ -12,12 +12,12 @@ use carrier_agents::inbox::Inbox;
 use carrier_agents::limits::LimitPolicy;
 use carrier_agents::model::{AgentTaskRecord, Runner, TaskStatus};
 use carrier_agents::outcome::Judge;
-use carrier_agents::ports::{BrokerAccess, GitHubTokens, GrantScope, Grants, SharedMemory};
+use carrier_agents::ports::{BrokerAccess, GitHubTokens, GitServer, GitServers, GrantScope, Grants, SharedMemory};
 use carrier_agents::runners::RunnerHub;
 use carrier_agents::runtimes::{Desk, LaunchOptions, Runtimes};
 use carrier_agents::setup::access::Permissions;
 use carrier_agents::step::{AgentExecutor, Provisions};
-use carrier_core::model::{BrainAccess, RunStatus, RuntimeKind};
+use carrier_core::model::{BrainAccess, GitAccess, RunStatus, RuntimeKind};
 use carrier_core::ports::{
     AgentOutput, AgentRuntime, AgentTask, Launched, Repository, ScriptWorkspace, SecretSource, TopicPolicy, Usage,
     WorkspaceArchives,
@@ -75,6 +75,13 @@ impl SecretSource for Nothing {
 #[async_trait]
 impl GitHubTokens for Nothing {
     async fn token(&self, _: Option<&[String]>, _: Option<&Permissions>) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl GitServers for Nothing {
+    async fn server(&self, _: GitAccess) -> Result<Option<GitServer>> {
         Ok(None)
     }
 }
@@ -163,6 +170,7 @@ async fn world(ends: Vec<Result<Launched>>) -> (World, Arc<Runtime>) {
             registry: Arc::default(),
             secrets: Arc::new(Nothing),
             github: Arc::new(Nothing),
+            git: Arc::new(Nothing),
             memory: Arc::new(Nothing),
         },
     };

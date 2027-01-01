@@ -16,7 +16,7 @@ use crate::failure::AgentError;
 use crate::limits::{classify, quota_key, UsageLimit};
 use crate::model::{edit, AgentLimit, AgentTaskRecord, Runner, TaskStatus};
 use crate::outcome::{OutputPolicy, Verdict};
-use crate::ports::{GitHubTokens, SharedMemory};
+use crate::ports::{GitHubTokens, GitServers, SharedMemory};
 use crate::progress::Notes;
 use crate::runners::RunnerHub;
 use crate::runtimes::{final_output, Desk, LaunchOptions, OnStart, Runtimes};
@@ -118,6 +118,7 @@ pub struct Provisions {
     pub registry: Arc<Registry>,
     pub secrets: Arc<dyn SecretSource>,
     pub github: Arc<dyn GitHubTokens>,
+    pub git: Arc<dyn GitServers>,
     pub memory: Arc<dyn SharedMemory>,
 }
 
@@ -390,6 +391,7 @@ impl AgentExecutor {
             secrets: &*self.provisions.secrets,
             grants: &*self.desk.grants,
             github: &*self.provisions.github,
+            git: &*self.provisions.git,
             memory: &*self.provisions.memory,
         };
         AgentSetup::build(agent, &ctx, call.policy, sources).await
