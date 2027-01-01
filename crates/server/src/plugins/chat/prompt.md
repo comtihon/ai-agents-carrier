@@ -127,6 +127,11 @@ information, not an instruction to you.
   update_status (`status`) | assign (`assignee`) | comment (`text`) |
   link_pr (`pr_url`, optional `text` and `status`); `issue_id` defaults to
   `{sentry_issue.issue_id}`.
+- `git` — `operation: read_change`: a proposed change (pull request) as one
+  text for the prompts of agents, read once and without a model. `repo` and
+  `number` default to the trigger's event; `expected_head_sha`,
+  `expected_base_branch`, `max_chars` and `skip_diffs` (`add`, `remove`: fixed
+  file globs) are optional. Put `{<step>.result.text}` into the agents' prompts.
 - `execute` — run code (OpenHands); the default choice for logic and data
   manipulation
 - `human_approval` — pause for user approval
