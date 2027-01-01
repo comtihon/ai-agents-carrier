@@ -6,6 +6,7 @@
 //! who can edit, disable or delete it, and get it back with
 //! [`IntegrationWorkflows::recreate`].
 
+mod builtin;
 mod catalogue;
 mod pack;
 mod privacy;
@@ -23,6 +24,7 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
+pub use builtin::builtin_agents;
 pub use pack::{Pack, PackDefinition, PackWorkflow};
 pub use scopes::{IntegrationScopes, GLOBAL};
 pub use system::{system_jobs, system_pack, SystemIntegration};
@@ -345,6 +347,7 @@ impl IntegrationWorkflows {
     /// Best effort: problems are logged. Returns the new ids.
     pub async fn seed(&self) -> Vec<String> {
         self.narrow_installed().await;
+        self.keep_builtin_agents().await;
         let mut created = Vec::new();
         let marks = match self.marks().await {
             Ok(marks) => marks,
