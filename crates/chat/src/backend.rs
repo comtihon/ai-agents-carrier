@@ -37,6 +37,11 @@ pub trait AgentBackend: Send + Sync {
         place: &Value,
         connection: &Connection,
     ) -> Result<Option<Box<dyn AgentLink>>>;
+
+    /// End the agent at `place`, and take from it what it was allowed. `None`
+    /// once both are done, or need not be; until then the place to call this
+    /// with again, here or in a process that reaches the machine.
+    async fn end(&self, place: &Value) -> Result<Option<Value>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

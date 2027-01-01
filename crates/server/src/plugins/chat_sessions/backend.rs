@@ -89,6 +89,10 @@ impl AgentBackend for MachineAgents {
         let found = self.conversations.resume(&session.id, &session.agent.id, place, connection.last_frame).await;
         Ok(found.map_err(masked)?.map(|talk| Box::new(Link::new(talk)) as _))
     }
+
+    async fn end(&self, place: &Value) -> Result<Option<Value>> {
+        self.conversations.end(place).await.map_err(masked)
+    }
 }
 
 struct Held(Box<Slot>);

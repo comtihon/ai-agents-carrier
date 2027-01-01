@@ -112,16 +112,11 @@ impl StoredSession {
         self.session.state == SessionState::Closed
     }
 
-    /// Since when nobody waits for the rest of the turn.
-    pub(crate) fn over_since(&self) -> Option<DateTime<Utc>> {
-        let closed = self.is_closed().then_some(self.session.updated_at);
-        closed.or(self.work.turn.as_ref()?.interrupted)
-    }
-
     /// Where the backend said its agent works; `None` before the first turn
-    /// and once the session is closed, when nothing of it is needed any more.
+    /// and once the agent of a closed session was ended, when nothing of it is
+    /// needed any more.
     pub fn place(&self) -> Option<&Value> {
-        Some(&self.work.place).filter(|place| !place.is_null() && !self.is_closed())
+        Some(&self.work.place).filter(|place| !place.is_null())
     }
 }
 
@@ -140,6 +135,9 @@ pub(crate) struct Work {
     pub asks: Vec<Ask>,
     /// The backend's own note of how to find the agent again.
     pub place: Value,
+    /// The agent at `place` has to be ended, by whoever reaches it. Stored, so
+    /// that neither a restart nor a machine that is away leaves it at work.
+    pub must_end: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

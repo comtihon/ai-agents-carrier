@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::{Error, Result};
+use carrier_core::{Error, Result, Value};
 use chrono::Utc;
 use tokio::time::Instant;
 
@@ -121,6 +121,10 @@ impl Follower {
 
     /// Do what the session asks for.
     async fn act(&mut self, stored: &StoredSession) -> Result<Next> {
+        if let Some(turn) = stored.work.turn.as_ref().filter(|_| stored.is_closed()) {
+            self.cut(SessionState::Closed, None, !turn.is_sent).await?;
+            return Ok(Next::Look);
+        }
         let Some(turn) = &stored.work.turn else {
             if stored.wants_turn() {
                 return self.begin(stored).await;
@@ -129,14 +133,13 @@ impl Follower {
                 return Ok(Next::Listen);
             }
             self.hang_up().await;
+            if stored.work.must_end {
+                return self.end_agent(&stored.work.place).await;
+            }
             return Ok(Next::Leave);
         };
         if self.live.is_none() {
             return self.take_up(stored, turn).await;
-        }
-        if stored.is_closed() {
-            self.cut(SessionState::Closed, None, false).await?;
-            return Ok(Next::Look);
         }
         let is_interrupted = turn.interrupted.is_some();
         self.pass_answers(&stored.work, is_interrupted).await?;
@@ -149,12 +152,21 @@ impl Follower {
         Ok(Next::Listen)
     }
 
+    /// End an agent that no follower holds. The machine may be connected to
+    /// another process, which then does this.
+    async fn end_agent(&mut self, place: &Value) -> Result<Next> {
+        let rest = self.backend.end(place).await?;
+        let next = if rest.is_none() { Next::Look } else { Next::Leave };
+        self.chat().ended(place, rest).await?;
+        Ok(next)
+    }
+
     /// Go on with a turn that an earlier follower left.
     async fn take_up(&mut self, stored: &StoredSession, turn: &Turn) -> Result<Next> {
         // An agent that has to stop is told so if it can be reached: by another
         // process perhaps, or here once its machine is back from a restart.
-        // Later it is ended without.
-        let over_for = stored.over_since().and_then(|since| (Utc::now() - since).to_std().ok());
+        // Later the turn ends without, and the agent when it can be reached.
+        let over_for = turn.interrupted.and_then(|since| (Utc::now() - since).to_std().ok());
         let is_over = over_for.is_some_and(|time| time >= CANCEL_GRACE);
         match self.backend.admit(&stored.session, Utc::now(), true).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
@@ -413,7 +425,7 @@ impl Follower {
         self.store().await?;
         self.hang_up().await;
         let notice = notice.map(|(level, text)| (level, text.to_owned()));
-        self.chat().end_turn(&TurnEnd { state, notice, is_undelivered }, None).await?;
+        self.chat().end_turn(&TurnEnd { state, notice, is_undelivered, must_end: true }, None).await?;
         self.turn_is_over().await;
         Ok(())
     }
@@ -459,7 +471,7 @@ impl From<End> for TurnEnd {
             End::OutOfQuota(why) => (SessionState::OutOfQuota, Some((NoticeLevel::Warning, why))),
             End::Failed(why) => (SessionState::Failed, Some((NoticeLevel::Error, why))),
         };
-        Self { state, notice, is_undelivered: false }
+        Self { state, notice, is_undelivered: false, must_end: false }
     }
 }
 

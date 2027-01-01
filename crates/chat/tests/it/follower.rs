@@ -30,10 +30,15 @@ async fn is_followed(world: &World, id: &str) -> bool {
     stored(world, id).await["has_work"] == true
 }
 
+/// Where its agent is, for the list of directories that must stay.
+async fn place(world: &World, id: &str) -> Option<Value> {
+    world.stores.sessions.get(id).await.unwrap().unwrap().place().cloned()
+}
+
 /// The clock of stored times is not that of the tests.
-async fn an_hour_later(world: &World, id: &str) {
+async fn interrupted_an_hour_ago(world: &World, id: &str) {
     let mut session = stored(world, id).await;
-    session["updated_at"] = json!(Utc::now() - TimeDelta::hours(1));
+    session["work"]["turn"]["interrupted"] = json!(Utc::now() - TimeDelta::hours(1));
     world.stores.sessions.put(&serde_json::from_value::<StoredSession>(session).unwrap()).await.unwrap();
 }
 
@@ -270,6 +275,7 @@ async fn dying_while_a_message_is_sent_never_sends_it_twice() {
     }
 }
 
+/// The machine may come back days later. Until then somebody has to remember.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_its_agent_even_out_of_reach() {
     for is_unreachable in [false, true] {
@@ -284,17 +290,74 @@ async fn a_closed_session_ends_its_agent_even_out_of_reach() {
         let second = Process::start(&world, &machine);
         second.chats.close(&user("anna"), &id).await.unwrap();
         tokio::time::sleep(Duration::from_secs(20)).await;
-        if is_unreachable {
-            assert_eq!(told(&second.entries(&id).await)[0], "user build Sent");
-            assert!(is_followed(&world, &id).await, "its machine may come back");
-            an_hour_later(&world, &id).await;
-            tokio::time::sleep(Duration::from_secs(20)).await;
-        }
-        assert!(!is_followed(&world, &id).await);
         assert_eq!(second.snapshot(&id).await.session.session.state, SessionState::Closed);
         assert_eq!(told(&second.entries(&id).await), ["user build Sent", "user more Failed"]);
-        assert_eq!(machine.agent().connections[0].is_none(), !is_unreachable);
         let late = second.chats.send(&user("anna"), &id, &op("late"), "late".into(), false).await;
         assert!(late.is_err());
+        if is_unreachable {
+            assert!(is_followed(&world, &id).await && place(&world, &id).await.is_some());
+            second.stop().await;
+            let _third = Process::start(&world, &machine);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(machine.agent().connections[0].is_some());
+            machine.agent().is_unreachable = false;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        assert!(machine.agent().connections[0].is_none());
+        assert!(!is_followed(&world, &id).await);
+        assert_eq!(place(&world, &id).await, None);
     }
+}
+
+/// No follower has the agent of a quiet session after a restart.
+#[tokio::test(start_paused = true)]
+async fn closing_a_quiet_session_after_a_restart_ends_its_agent() {
+    for is_elsewhere in [false, true] {
+        let (world, machine) = (world(), Machine::default());
+        let elsewhere = machine.elsewhere();
+        let first = Process::start(&world, &machine);
+        let id = first.session().await;
+        first.send(&id, "build", false).await;
+        until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+        machine.says(Update::Ended(End::Done));
+        first.reaches(&id, SessionState::Idle).await;
+        first.stop().await;
+        assert!(machine.agent().connections[0].is_some(), "a restart does not end it");
+        assert!(!is_followed(&world, &id).await);
+
+        let second = Process::start(&world, if is_elsewhere { &elsewhere } else { &machine });
+        second.chats.close(&user("anna"), &id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if is_elsewhere {
+            assert!(place(&world, &id).await.is_some(), "its directory stays meanwhile");
+            let _third = Process::start(&world, &machine);
+            until(&machine, "ended", |agent| agent.connections[0].is_none()).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(machine.agent().connections[0].is_none());
+        assert!(!is_followed(&world, &id).await);
+        assert_eq!(place(&world, &id).await, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_agent_is_ended_when_its_machine_returns() {
+    let (world, machine) = (world(), Machine::default());
+    let first = Process::start(&world, &machine);
+    let id = first.session().await;
+    first.send(&id, "loop", false).await;
+    until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+    first.stop().await;
+    machine.agent().is_unreachable = true;
+    let second = Process::start(&world, &machine);
+    second.chats.interrupt(&user("anna"), &id, &op("stop")).await.unwrap();
+    interrupted_an_hour_ago(&world, &id).await;
+    second.reaches(&id, SessionState::Idle).await;
+    assert!(machine.agent().connections[0].is_some());
+    machine.agent().is_unreachable = false;
+    until(&machine, "ended", |agent| agent.connections[0].is_none()).await;
+
+    second.send(&id, "again", false).await;
+    until(&machine, "prompt", |agent| agent.prompts.len() == 2).await;
+    assert!(machine.agent().opened[1].is_some(), "it goes on where it was");
 }

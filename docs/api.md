@@ -325,6 +325,8 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
 - `events` is `text/event-stream`. Each event is `id: <cursor>` and `data: {"event", "data"}` with the
   event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment
   `: ping` comes after 15 s of silence. The stream ends after 15 minutes: connect again with the last cursor.
+- Closing a session takes the agent's grants at once. When its machine is offline or connected to another
+  process, the agent is ended once it can be reached; until then its directory stays.
 - Secrets carrier knows, and what looks like one by its format or its name (`API_TOKEN=…`, `password: …`,
   `Authorization: …`), are masked in everything the agent says before it is stored, in errors too. Text that
   could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in

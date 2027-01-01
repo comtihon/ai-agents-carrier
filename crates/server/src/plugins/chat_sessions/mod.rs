@@ -77,8 +77,9 @@ impl Background for Following {
     }
 }
 
-/// The directories of sessions that are not closed. Also asked while sessions
-/// are switched off: they are still there when they come back.
+/// The directories of sessions whose agent is still needed, or not ended yet.
+/// Also asked while sessions are switched off: they are still there when they
+/// come back.
 pub struct SessionDirectories(pub Arc<dyn Repository<StoredSession>>);
 
 #[async_trait]

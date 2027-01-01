@@ -77,3 +77,69 @@ fn a_place_names_its_directory() {
     assert_eq!(directory(&json!(place)), Some(("m", "/w/chat-1")));
     assert_eq!(directory(&Value::Null), None);
 }
+
+fn working() -> TalkPlace {
+    TalkPlace {
+        runner_id: "m".into(),
+        acp_agent: Some("claude".into()),
+        cwd: "/w/chat-1".into(),
+        connection_id: Some("c1".into()),
+        scope: "s1".into(),
+        ..TalkPlace::default()
+    }
+}
+
+fn on_m() -> Value {
+    json!({"default_runtime": "runner", "protocol": "acp", "runner_id": "m"})
+}
+
+fn closed(asked: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+    let asked = asked.lock().unwrap();
+    asked.iter().filter(|m| m["method"] == "_proxy/close").map(|m| m["params"]["connection_id"].clone()).collect()
+}
+
+#[tokio::test]
+async fn an_agent_is_ended_when_its_machine_is_here() {
+    let bench = Bench::new().await;
+    let conversations = conversations(&bench, on_m()).await;
+    let rest = conversations.end(&json!(working())).await.unwrap().unwrap();
+    assert_eq!(*bench.grants.revoked.lock().unwrap(), ["s1"], "not only once the machine is back");
+    assert_eq!(directory(&rest), Some(("m", "/w/chat-1")));
+
+    // The agent may be gone from carrier by then.
+    bench.agents.delete("a").await.unwrap();
+    let asked = bench.hub.set_obedient("m");
+    assert_eq!(conversations.end(&rest).await.unwrap(), None);
+    tokio::task::yield_now().await;
+    assert_eq!(closed(&asked), ["c1"]);
+    assert_eq!(bench.grants.revoked.lock().unwrap().len(), 1);
+
+    bench.hub.set_here("m", false);
+    bench.runners.delete("m").await.unwrap();
+    assert_eq!(conversations.end(&json!(working())).await.unwrap(), None, "there is no such machine any more");
+}
+
+/// The definition names another machine or agent now.
+#[tokio::test(start_paused = true)]
+async fn an_agent_at_another_place_is_ended_and_not_taken_up() {
+    let mut elsewhere = working();
+    elsewhere.runner_id = "old".into();
+    let mut other = working();
+    other.acp_agent = Some("codex".into());
+    for place in [elsewhere, other] {
+        let bench = Bench::new().await;
+        let conversations = conversations(&bench, on_m()).await;
+        let asked = bench.hub.set_obedient(&place.runner_id);
+        assert!(conversations.resume("1", "a", &json!(place), 3).await.unwrap().is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            (closed(&asked), bench.grants.revoked.lock().unwrap().clone()),
+            (vec![json!("c1")], vec!["s1".into()])
+        );
+
+        // Neither machine lets an agent be reached here, and still the old one ends.
+        assert!(conversations.open("1", "a", None, Some(&json!(place))).await.is_err());
+        assert_eq!(closed(&asked).len(), 2);
+        assert_eq!(bench.grants.revoked.lock().unwrap()[1], "s1");
+    }
+}

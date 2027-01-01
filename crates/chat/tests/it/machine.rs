@@ -39,15 +39,22 @@ pub struct Agent {
 pub struct Machine {
     agent: Arc<Mutex<Agent>>,
     changed: watch::Sender<()>,
+    /// Connected to another process than the one with this handle.
+    is_elsewhere: bool,
 }
 
 impl Default for Machine {
     fn default() -> Self {
-        Self { agent: Arc::default(), changed: watch::Sender::new(()) }
+        Self { agent: Arc::default(), changed: watch::Sender::new(()), is_elsewhere: false }
     }
 }
 
 impl Machine {
+    /// As a process sees it that it is not connected to.
+    pub fn elsewhere(&self) -> Self {
+        Self { is_elsewhere: true, ..self.clone() }
+    }
+
     pub fn agent(&self) -> MutexGuard<'_, Agent> {
         self.agent.lock().unwrap()
     }
@@ -93,7 +100,7 @@ impl AgentBackend for Machine {
 
     async fn admit(&self, _: &Session, _: DateTime<Utc>, _: bool) -> Result<Admission> {
         let mut agent = self.agent();
-        if agent.is_unreachable {
+        if agent.is_unreachable || self.is_elsewhere {
             return Ok(Admission::Unreachable);
         }
         agent.slots += 1;
@@ -112,6 +119,16 @@ impl AgentBackend for Machine {
         let mut agent = self.agent();
         agent.resumed += 1;
         Ok(agent.connections[index].is_some().then(|| self.link(index, connection.last_frame / FRAMES)))
+    }
+
+    async fn end(&self, place: &Value) -> Result<Option<Value>> {
+        let mut agent = self.agent();
+        if agent.is_unreachable || self.is_elsewhere {
+            return Ok(Some(place.clone()));
+        }
+        let index = usize::try_from(place["connection"].as_u64().unwrap()).unwrap();
+        agent.connections[index] = None;
+        Ok(None)
     }
 }
 

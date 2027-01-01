@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use carrier_core::model::{AgentDefinition, AgentProtocol, RuntimeKind};
 use carrier_core::ports::AgentTask;
-use carrier_core::{Error, Object, Result, Value};
+use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -58,6 +58,15 @@ pub struct Conversations {
 /// whom its grants are for.
 fn run_id(conversation: &str) -> String {
     format!("chat-{conversation}")
+}
+
+fn read(place: &Value) -> Result<TalkPlace> {
+    serde_json::from_value(place.clone())
+        .map_err(|error| Error::Internal(format!("unreadable place of a chat session: {error}")))
+}
+
+fn is_at(place: &TalkPlace, agent: &AgentDefinition, runner: &Runner) -> bool {
+    place.runner_id == runner.id && place.acp_agent == agent.acp_agent
 }
 
 /// Runner and directory of the place a [`Talk`] gave.
@@ -144,15 +153,13 @@ impl Conversations {
             choose_model(&mut agent.agent_input, model);
         }
         let earlier = place.and_then(|place| serde_json::from_value::<TalkPlace>(place.clone()).ok());
-        // An agent moved to another machine has neither files nor session there.
-        let earlier = earlier.filter(|place| place.runner_id == runner.id && place.acp_agent == agent.acp_agent);
         if let Some(place) = &earlier {
-            // An agent left behind by a process that ended.
-            if let Some(connection) = &place.connection_id {
-                self.executor.hub.close_connection(&place.runner_id, connection).await;
-            }
-            revoke(&self.executor.desk, &place.scope).await;
+            // An agent left behind by a process that ended, or by a change of
+            // the definition.
+            self.stop(place).await?;
         }
+        // An agent moved to another machine has neither files nor session there.
+        let earlier = earlier.filter(|place| is_at(place, &agent, &runner));
         let job = self.assignment(conversation, agent).await?;
         let site = self.runtime.machine(&job).await?;
         let machine = site.machine().await?;
@@ -169,10 +176,10 @@ impl Conversations {
         place: &Value,
         last_seq: u64,
     ) -> Result<Option<Talk>> {
-        let place: TalkPlace = serde_json::from_value(place.clone())
-            .map_err(|error| Error::Internal(format!("unreadable place of chat '{conversation}': {error}")))?;
+        let place = read(place)?;
         let (agent, runner) = self.agent(agent_id).await?;
-        if runner.id != place.runner_id {
+        if !is_at(&place, &agent, &runner) {
+            self.stop(&place).await?;
             return Ok(None);
         }
         let job = self.assignment(conversation, agent).await?;
@@ -189,6 +196,28 @@ impl Conversations {
                 revoke(&self.executor.desk, &scope).await;
                 Ok(None)
             }
+        }
+    }
+
+    /// End the agent at `place`, whatever became of its definition. While its
+    /// machine cannot be told, returns the place to try again with; the grants
+    /// are gone by then.
+    pub async fn end(&self, place: &Value) -> Result<Option<Value>> {
+        let place = read(place)?;
+        if self.stop(&place).await? || self.executor.runners.get(&place.runner_id).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(json!(TalkPlace { scope: String::new(), ..place })))
+    }
+
+    /// True when the agent is gone for certain. Its grants are in any case.
+    async fn stop(&self, place: &TalkPlace) -> Result<bool> {
+        if !place.scope.is_empty() {
+            self.executor.desk.grants.revoke_scope(&place.scope).await?;
+        }
+        match &place.connection_id {
+            Some(connection) => Ok(self.executor.hub.close_connection(&place.runner_id, connection).await),
+            None => Ok(true),
         }
     }
 

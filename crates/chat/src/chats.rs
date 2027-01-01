@@ -25,7 +25,7 @@ use crate::once::{OpId, Operations};
 use crate::plan::Author;
 use crate::session::{AgentChoice, Seen, SessionState, SessionView, StoredSession};
 
-/// How often every process looks for sessions nobody follows.
+/// About how often every process looks for sessions nobody follows.
 const TAKE_UP_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a session stays open after its last use. The cursor of a snapshot is
@@ -98,6 +98,9 @@ pub struct Chats {
     backend: Arc<dyn AgentBackend>,
     /// This process, as a holder of leases.
     holder: String,
+    /// A little different in each process. In step with each other, one that
+    /// cannot reach a machine could always be faster than the one that can.
+    take_up_every: Duration,
     /// By id, with the time of the last use. Followers and readers share one,
     /// so that they see the same live changes.
     open: Mutex<HashMap<String, (Arc<OpenChat>, Instant)>>,
@@ -112,9 +115,11 @@ impl Chats {
         leases: Arc<dyn LeaseStore>,
         backend: Arc<dyn AgentBackend>,
     ) -> Self {
-        let holder = Uuid::new_v4().simple().to_string();
+        let id = Uuid::new_v4();
+        let take_up_every = TAKE_UP_EVERY + Duration::from_millis(8) * (u32::from(id.as_bytes()[0]) + 1);
+        let holder = id.simple().to_string();
         let operations = Operations::new(values);
-        Self { stores, operations, leases, backend, holder, open: Mutex::default(), work: Notify::new() }
+        Self { stores, operations, leases, backend, holder, take_up_every, open: Mutex::default(), work: Notify::new() }
     }
 
     // ─── what a person does ─────────────────────────────────────────────
@@ -189,7 +194,8 @@ impl Chats {
         Ok(SessionView::new(stored.session, &open.chat.plan().await?))
     }
 
-    /// End the session for good. What was written stays readable.
+    /// End the session for good; whoever follows it ends the agent. What was
+    /// written stays readable.
     pub async fn close(&self, caller: &Caller, id: &str) -> Result<()> {
         let (open, _) = self.of(caller, id).await?;
         open.chat.close().await?;
@@ -335,7 +341,7 @@ impl Chats {
                 }
                 Err(error) => tracing::warn!(%error, "could not look for chat sessions with work"),
             }
-            let again = tokio::time::sleep(TAKE_UP_EVERY);
+            let again = tokio::time::sleep(self.take_up_every);
             tokio::pin!(again);
             loop {
                 tokio::select! {

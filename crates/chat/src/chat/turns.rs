@@ -20,6 +20,8 @@ pub(crate) struct TurnEnd {
     pub notice: Option<(NoticeLevel, String)>,
     /// The agent did not get the message, as far as is known.
     pub is_undelivered: bool,
+    /// The agent may still be at it.
+    pub must_end: bool,
 }
 
 fn notice((level, text): (NoticeLevel, String)) -> EntryKind {
@@ -78,6 +80,7 @@ impl Chat {
         let _writing = self.writing.lock().await;
         let close = |stored: &mut StoredSession| {
             stored.session.state = SessionState::Closed;
+            stored.work.must_end = !stored.work.place.is_null();
             Ok(())
         };
         let queue = self.edit_session(close).await?.work.queue;
@@ -187,11 +190,34 @@ impl Chat {
             stored.session.open_entries.clear();
             let work = &mut stored.work;
             (work.turn, work.asks, work.threads) = (None, Vec::new(), Threads::default());
+            work.must_end |= end.must_end;
             if !stored.is_closed() {
                 stored.session.state = end.state;
             }
         })
         .await
+    }
+
+    /// What [`crate::AgentBackend::end`] said about the agent at `place`.
+    pub(crate) async fn ended(&self, place: &Value, rest: Option<Value>) -> Result<()> {
+        let _writing = self.writing.lock().await;
+        self.edit_session(|stored| {
+            let is_closed = stored.is_closed();
+            let work = &mut stored.work;
+            if work.place != *place {
+                return Ok(());
+            }
+            work.must_end = rest.is_some();
+            match &rest {
+                Some(rest) => work.place.clone_from(rest),
+                None if is_closed => work.place = Value::Null,
+                // The next agent goes on from there.
+                None => {}
+            }
+            Ok(())
+        })
+        .await
+        .map(drop)
     }
 
     /// Keep the queue as it is until the person writes again, and say why.

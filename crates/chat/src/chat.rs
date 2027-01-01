@@ -265,6 +265,9 @@ impl Chat {
             .edit_session(|stored| {
                 if let Some(place) = place {
                     stored.work.place.clone_from(place);
+                    // The one before was ended for it. It may have been closed
+                    // while this one started.
+                    stored.work.must_end = stored.is_closed();
                 }
                 let number = match &stored.connection {
                     Some(current) if current.id == connection => return Ok(()),
@@ -493,7 +496,7 @@ impl Chat {
                 SessionState::NeedsYou if stored.session.open_entries.is_empty() => SessionState::Working,
                 state => state,
             };
-            stored.has_work = stored.work.turn.is_some() || stored.wants_turn();
+            stored.has_work = stored.work.turn.is_some() || stored.wants_turn() || stored.work.must_end;
             visible = stored.session != before;
             if visible {
                 stored.session.rev = before.rev + 1;

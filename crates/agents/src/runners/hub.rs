@@ -294,6 +294,22 @@ impl RunnerHub {
         }
     }
 
+    /// Pretend the machine connected and does all it is asked. Returns that.
+    #[cfg(test)]
+    pub(crate) fn set_obedient(&self, runner_id: &str) -> Arc<Mutex<Vec<Value>>> {
+        let (session, mut orders) = Session::new(runner_id);
+        assert!(self.attach(&session));
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(message) = orders.messages.recv().await {
+                session.answered(&json!({ "id": message["id"], "result": {} }));
+                lock(&log).push(message);
+            }
+        });
+        asked
+    }
+
     pub(super) async fn announce(&self, runner_id: &str) -> Result<()> {
         // Two replicas may both think they have it for a moment: no limit.
         self.leases.acquire(&presence_key(runner_id), &self.replica, u32::MAX, PRESENCE_TTL, Utc::now()).await.map(drop)
@@ -388,11 +404,14 @@ impl RunnerHub {
         waiting.send(Box::new(socket.take_until(Box::pin(trust.cancelled_owned()))))
     }
 
-    /// Stop an agent on a machine. A machine that is gone stops it by itself.
-    pub async fn close_connection(&self, runner_id: &str, connection_id: &str) {
-        if let Err(error) = self.call(runner_id, "_proxy/close", json!({ "connection_id": connection_id })).await {
+    /// Stop an agent on a machine. False when the machine did not confirm it: it
+    /// may be gone, or connected to another process.
+    pub async fn close_connection(&self, runner_id: &str, connection_id: &str) -> bool {
+        let closed = self.call(runner_id, "_proxy/close", json!({ "connection_id": connection_id })).await;
+        if let Err(error) = &closed {
             tracing::debug!(runner_id, connection_id, %error, "could not close an agent connection");
         }
+        closed.is_ok()
     }
 
     /// Note that the machine restarted while an agent worked: once, however
