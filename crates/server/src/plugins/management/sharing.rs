@@ -47,7 +47,7 @@ async fn share_workflow(ctx: &Ctx, item: &WorkflowDefinition, scope: &ScopeReque
 }
 
 async fn share_agent(ctx: &Ctx, item: &AgentDefinition, scope: &ScopeRequest) -> Outcome<Scopes> {
-    if item.builtin {
+    if item.builtin() {
         return say(format!(
             "Agent '{}' is built into carrier and cannot be changed; create your own agent instead.",
             item.id

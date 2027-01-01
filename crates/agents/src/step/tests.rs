@@ -154,6 +154,7 @@ async fn trial(ends: impl IntoIterator<Item = Result<Launched>>) -> Trial {
             registry: Arc::default(),
             secrets: Arc::new(Secrets(&[])),
             github: Arc::new(GitHub),
+            git: Arc::new(GitHub),
             memory: Arc::new(Memory),
         },
     };

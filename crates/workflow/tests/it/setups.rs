@@ -13,6 +13,7 @@ use carrier_workflow::packs::{Integration, IntegrationDeps, IntegrationScopes, I
 
 use crate::support::{registry, user, TestAccess, World};
 
+mod builtin;
 mod deployed;
 mod privacy;
 mod versions;
@@ -150,6 +151,8 @@ enum HubScopes {
     Nowhere,
     Ui,
     Deployment,
+    /// In the UI, and agents reach repositories through it.
+    Git,
 }
 
 #[async_trait]
@@ -160,6 +163,10 @@ impl IntegrationScopes for HubScopes {
 
     fn label(&self) -> &str {
         "Hub"
+    }
+
+    fn is_git(&self) -> bool {
+        *self == Self::Git
     }
 
     async fn active_scope(&self, _: Option<&str>) -> Result<Option<String>> {

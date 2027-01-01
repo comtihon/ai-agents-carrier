@@ -6,7 +6,7 @@ use carrier_core::{Error, Object, Result};
 use serde::Deserialize;
 
 use super::SetupOption;
-use crate::packs::Pack;
+use crate::packs::{builtin_agents, Pack};
 
 /// A selectable piece: workflows, the agents that work in them, the rules that
 /// start them and what they need.
@@ -27,7 +27,8 @@ pub struct Setup {
     /// setups bring, where an earlier one would end its work wrongly.
     #[serde(default)]
     pub at_least: BTreeMap<String, u32>,
-    /// Agents of the pack its workflows name for places nobody else takes.
+    /// Agents of the pack, or built-in ones, its workflows name for places
+    /// nobody else takes.
     #[serde(default)]
     pub agents: Vec<String>,
     /// Names of prerequisites; the integration knows what they mean.
@@ -50,6 +51,7 @@ impl Setups {
     pub fn parse(text: &str, pack: &Pack) -> Result<Self> {
         let invalid = |what: String| Error::Invalid(format!("setups of {}: {what}", pack.integration));
         let setups: Vec<Setup> = serde_norway::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        let builtin = builtin_agents()?;
         for (at, setup) in setups.iter().enumerate() {
             let before = |key: &String| setups[..at].iter().any(|s| s.key == *key);
             let unknown = |kind: &str, name: &str| Err(invalid(format!("'{}' names no {kind} '{name}'", setup.key)));
@@ -73,7 +75,7 @@ impl Setups {
                     return unknown("workflow with that version", key);
                 }
             }
-            let shipped = |id: &&String| pack.agents.iter().any(|agent| agent.id == **id);
+            let shipped = |id: &&String| pack.agents.iter().chain(&builtin).any(|agent| agent.id == **id);
             if let Some(id) = setup.agents.iter().find(|id| !shipped(id)) {
                 return unknown("agent", id);
             }

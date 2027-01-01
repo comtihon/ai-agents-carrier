@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use carrier_core::model::{BrainAccess, Caller, Standing};
+use carrier_core::model::{BrainAccess, Caller, GitAccess, Standing};
 use carrier_core::{json, Object, Result, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Runner;
-use crate::setup::access::Permissions;
+use crate::setup::access::{AccessLimit, Permissions};
 
 /// Who may present a grant (its `cnf` claim).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,6 +98,22 @@ pub trait GitHubTokens: Send + Sync {
     /// all the installation has.
     async fn token(&self, repositories: Option<&[String]>, permissions: Option<&Permissions>)
         -> Result<Option<String>>;
+}
+
+/// The tool server agents reach repositories through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitServer {
+    /// Of the MCP server.
+    pub name: String,
+    /// What an agent with the access asked for may do there.
+    pub access: AccessLimit,
+}
+
+/// The git integration of the deployment, whichever it is.
+#[async_trait]
+pub trait GitServers: Send + Sync {
+    /// `None`: no git integration is configured.
+    async fn server(&self, access: GitAccess) -> Result<Option<GitServer>>;
 }
 
 /// The shared company memory (gbrain).

@@ -71,7 +71,7 @@ fn coders_write_files_and_reviewers_nothing() {
         for (step, entry) in entries {
             // An entry without a level of its own has that of the step.
             let github = &entry.get("mcp_access").unwrap_or(&step["mcp_access"])["github"];
-            if entry["agent_id"] == "github-coder" {
+            if entry["agent_id"] == "carrier-coder" {
                 grants(github, &coding, "write", "coder");
             } else {
                 // The older ones do without `actions_*`.

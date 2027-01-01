@@ -451,7 +451,7 @@ to use when nobody has the role:
 
 ```yaml
 agent_pool:
-  - {agent_id: github-reviewer, role: [reviewer, validator], categories: [validation]}
+  - {agent_id: carrier-validator, role: [reviewer, validator], categories: [validation]}
   - role: researcher
     optional: true
     categories: [planning]
@@ -461,7 +461,7 @@ agent_pool:
 [Who is taken](agents.md#roles) is decided once for each run of the step; nobody takes
 two places. Without an agent for a role and without `agent_id` the step fails, unless
 the entry is `optional`. It also fails when the agent `agent_id` names is gone or can be
-changed by others than the workflow's owner, unless an integration shipped it: somebody
+changed by others than the workflow's owner, unless carrier or an integration shipped it: somebody
 could have made another agent of that name.
 
 `independent_of: [<step id>, …]` on the step keeps out every agent that did more than

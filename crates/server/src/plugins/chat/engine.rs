@@ -15,7 +15,7 @@ use carrier_agents::model::WaitKind;
 use carrier_agents::step::{AgentCall, AgentConfig, AgentExecutor, Answer, Origin, WorkflowScope};
 use carrier_agents::tokens::Tokens;
 use carrier_core::model::{
-    AgentAddon, AgentDefinition, AgentProtocol, BrainAccess, Caller, Run, RunKind, RunStatus, RuntimeKind,
+    AgentAddon, AgentDefinition, AgentProtocol, BrainAccess, Caller, Capabilities, Run, RunKind, RunStatus, RuntimeKind,
 };
 use carrier_core::ports::{
     ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, RunStore, ToolCall, Usage, UsageCount, UsageKey, UsageKind,
@@ -108,6 +108,7 @@ fn limited(mut agent: AgentDefinition, allowed: &Allowed) -> AgentDefinition {
             AgentAddon::Mcp { .. } | AgentAddon::S3 { .. } | AgentAddon::Datasource { .. } => None,
         })
         .collect();
+    agent.capabilities = Capabilities::default();
     agent.brain_access = BrainAccess::None;
     agent
 }
@@ -434,14 +435,16 @@ mod tests {
 
     #[test]
     fn an_agent_keeps_only_the_programs_that_are_allowed() {
-        let agent = json!({ "id": "a", "brain_access": "write", "addons": [
+        let agent = json!({ "id": "a", "brain_access": "write", "capabilities": { "git": "write" }, "addons": [
             { "type": "mcp", "servers": { "jira": true } },
             { "type": "tools", "tools": { "gh": true, "kubectl": true } },
             { "type": "datasource", "source_id": "s", "allowed_operations": ["x"] },
         ] });
         let agent: AgentDefinition = serde_json::from_value(agent).unwrap();
+        assert!(agent.capabilities.git.is_some());
         let agent = limited(agent, &Allowed::new(Some(&["cli:gh".to_owned()])));
         assert_eq!(json!(agent.addons), json!([{ "type": "tools", "hidden": false, "tools": { "gh": true } }]));
         assert_eq!(agent.brain_access, BrainAccess::None);
+        assert!(agent.capabilities.git.is_none());
     }
 }

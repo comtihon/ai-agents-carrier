@@ -77,8 +77,8 @@
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
 #   - An agent for each role. Yours come first: any agent with the role `coder`,
-#     or `reviewer`, `validator` or `tester`. Without one the shipped agents
-#     `github-coder` and `github-reviewer` do the work. The access of a reviewer
+#     or `reviewer`, `validator` or `tester`. Without one the built-in agents
+#     `carrier-coder` and `carrier-validator` do the work. The access of a reviewer
 #     to `github` is read-only here, whatever the agent has.
 #   - Optional: an agent with the role `repository-researcher`, and in the GitHub
 #     policy `research_repositories`, such as the one with your infrastructure.
@@ -105,7 +105,9 @@
 # only; raise the number for everything this workflow does.
 id: fix-pull-requests
 default_key: fix-pull-requests
-pack_version: "7"
+pack_version: "8"
+# An installed earlier version stays until somebody recreates the workflow.
+keeps_earlier: true
 name: "Fix pull requests"
 description: >-
   Updates, fixes and validates a pull request with failed checks or conflicts,
@@ -226,7 +228,7 @@ steps:
     limits: &limits {max_review_rounds: 2, token_budget: 45000000, ask_for_tokens: true}
     github_repositories: ["{github_event.repo}"]
     agent_pool:
-      - agent_id: github-reviewer
+      - agent_id: carrier-validator
         role: &reviewer [reviewer, validator, tester]
         categories: [validation]
         # Whoever reviews only reads, whatever the agent itself may do.
@@ -252,7 +254,7 @@ steps:
     plan:
       - id: qa
         category: validation
-        agent_id: github-reviewer
+        agent_id: carrier-validator
         helper: repository-researcher
         title: Validate the change
         prompt: >-
@@ -303,7 +305,7 @@ steps:
     # files. The coder gets no token of it and cannot change these files.
     github_fallback_app: workflows
     agent_pool:
-      - agent_id: github-coder
+      - agent_id: carrier-coder
         role: [coder, developer]
         categories: [execution]
         # It writes code and nothing else: labels, comments and approvals are carrier's.
@@ -329,7 +331,7 @@ steps:
               statuses: read
               actions: read
               metadata: read
-      - {agent_id: github-reviewer, role: *reviewer, categories: [validation], mcp_access: *read_only}
+      - {agent_id: carrier-validator, role: *reviewer, categories: [validation], mcp_access: *read_only}
       # Looks up how things run, such as the version of a database, in the
       # repositories of the policy's `research_repositories` and nowhere else.
       - role: repository-researcher
@@ -341,7 +343,7 @@ steps:
     plan:
       - id: coder
         category: execution
-        agent_id: github-coder
+        agent_id: carrier-coder
         helper: repository-researcher
         title: Fix the pull request
         prompt: >-
@@ -372,7 +374,7 @@ steps:
           lost, no commit can help: say so in outside_change, and carrier runs it again.
       - id: qa
         category: validation
-        agent_id: github-reviewer
+        agent_id: carrier-validator
         helper: repository-researcher
         depends_on: [coder]
         title: Validate the fix
@@ -462,14 +464,14 @@ steps:
     default_agent: false
     github_repositories: ["{github_event.repo}"]
     agent_pool:
-      - agent_id: github-reviewer
+      - agent_id: carrier-validator
         role: [workflow-guard, reviewer, validator, tester]
         categories: [validation]
         mcp_access: *read_only
     plan:
       - id: guard
         category: validation
-        agent_id: github-reviewer
+        agent_id: carrier-validator
         title: Review the change of workflow files
         prompt: >-
           Somebody wants carrier to commit the change of GitHub Actions workflows in the request. These

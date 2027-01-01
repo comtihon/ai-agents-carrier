@@ -218,6 +218,7 @@ fn a_file_cannot_set_what_belongs_to_the_server() {
     agent["visibility"] = json!("private");
     agent["owner_id"] = json!("mallory");
     agent["builtin"] = json!(true);
+    agent["capabilities"] = json!({"git": "write"});
     agent["grants"] = json!([{"kind": "user", "subject": "mallory", "access": "read_write"}]);
     let on =
         with(with(with(review(), "id", json!("on")), "enabled", json!(true)), "managed_by", json!("integration:x"));
@@ -229,7 +230,7 @@ fn a_file_cannot_set_what_belongs_to_the_server() {
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     let agent = &found.agents[0].item;
     assert_eq!((&agent.ownership.owner_id, agent.ownership.visibility), (&None, Visibility::Public));
-    assert!(!agent.builtin && agent.ownership.grants.is_empty());
+    assert!(!agent.builtin && agent.capabilities.is_empty() && agent.ownership.grants.is_empty());
     let enabled: Vec<_> = found.workflows.iter().map(|w| (w.item.id.as_str(), w.item.enabled)).collect();
     assert_eq!(enabled, [("on", true), ("sly", false), ("review", false)]);
     assert_eq!(found.workflows[0].item.managed_by, None);

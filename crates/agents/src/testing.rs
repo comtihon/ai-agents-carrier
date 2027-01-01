@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_core::model::{
-    AgentDefinition, BrainAccess, Caller, Permission, Run, Standing, Subject, Visibility as Seen,
+    AgentDefinition, BrainAccess, Caller, GitAccess, Permission, Run, Standing, Subject, Visibility as Seen,
 };
 use carrier_core::ports::{
     AgentTask, ChatMessage, ChatRequest, ChatResponse, ChatRole, Llm, LlmProvider, Repository, RunStore,
@@ -21,10 +21,10 @@ use crate::inbox::Inbox;
 use crate::limits::LimitPolicy;
 use crate::model::{AgentTaskRecord, Runner};
 use crate::outcome::Judge;
-use crate::ports::{BrokerAccess, GitHubTokens, GrantScope, Grants, SharedMemory, Visibility};
+use crate::ports::{BrokerAccess, GitHubTokens, GitServer, GitServers, GrantScope, Grants, SharedMemory, Visibility};
 use crate::runners::RunnerHub;
 use crate::runtimes::{Desk, LaunchOptions};
-use crate::setup::access::Permissions;
+use crate::setup::access::{AccessLimit, Permissions};
 
 pub fn agent(id: &str) -> AgentDefinition {
     agent_with(id, json!({}))
@@ -169,6 +169,26 @@ impl GitHubTokens for GitHub {
         permissions: Option<&Permissions>,
     ) -> Result<Option<String>> {
         Ok(Some(format!("ghs {} {}", json!(repositories), json!(permissions))))
+    }
+}
+
+/// The server `github`, with other tools than an add-on would name.
+#[async_trait]
+impl GitServers for GitHub {
+    async fn server(&self, access: GitAccess) -> Result<Option<GitServer>> {
+        let level = json!(access);
+        let access = json!({"tools": [format!("{}_*", level.as_str().unwrap())], "permissions": {"contents": level}});
+        Ok(Some(GitServer { name: "github".into(), access: AccessLimit::parse(&access)? }))
+    }
+}
+
+/// No git integration.
+pub struct NoGit;
+
+#[async_trait]
+impl GitServers for NoGit {
+    async fn server(&self, _: GitAccess) -> Result<Option<GitServer>> {
+        Ok(None)
     }
 }
 

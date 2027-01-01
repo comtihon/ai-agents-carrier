@@ -106,7 +106,11 @@ impl Name {
         });
         let used = servers.flatten().filter(|(_, setting)| **setting != ServerSetting::Enabled(false));
         let mut used = used.map(|(name, _)| name).filter(|name| self.serves(parts, name));
-        used.next().map(|name| format!("MCP server {name}")).or_else(|| self.why_memory(agent.brain_access))
+        let works_on_git = self == Self::GitHub && agent.capabilities.git.is_some();
+        used.next()
+            .map(|name| format!("MCP server {name}"))
+            .or_else(|| works_on_git.then(|| "works on git".to_owned()))
+            .or_else(|| self.why_memory(agent.brain_access))
     }
 }
 

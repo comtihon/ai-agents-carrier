@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use carrier_core::model::{AgentAddon, AgentDefinition, ServerSetting};
+use carrier_core::model::{AgentAddon, AgentDefinition, GitAccess, ServerSetting};
 use carrier_core::{json, Value};
 
 use super::MetaView;
@@ -216,6 +216,11 @@ fn datasources(config: &DynamicConfig) -> String {
 /// What an agent can reach, so that no job goes to one that cannot do it.
 fn capabilities(agent: &AgentDefinition) -> String {
     let mut parts = Vec::new();
+    match agent.capabilities.git {
+        Some(GitAccess::Read) => parts.push("git: read".to_owned()),
+        Some(GitAccess::Write) => parts.push("git: write".to_owned()),
+        None => {}
+    }
     for addon in &agent.addons {
         match addon {
             AgentAddon::Mcp { servers, .. } => {

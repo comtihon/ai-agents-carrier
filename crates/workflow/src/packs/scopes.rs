@@ -12,6 +12,11 @@ pub trait IntegrationScopes: Send + Sync {
     /// For messages: `Sentry`.
     fn label(&self) -> &str;
 
+    /// Whether agents reach git repositories through it.
+    fn is_git(&self) -> bool {
+        false
+    }
+
     /// Step types only this integration provides. They are offered, and a
     /// workflow using them can be saved, only while the integration is active
     /// and by whoever may manage it.

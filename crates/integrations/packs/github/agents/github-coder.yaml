@@ -1,3 +1,6 @@
+# Shipped before carrier had built-in agents (docs/agents.md). New setups use those;
+# this one stays for the workflows that were installed with it.
+#
 # Writes code for the workflows of the GitHub integration. Created once if
 # absent and never overwritten: choose its runtime and model as you like. It
 # only works when nobody else on this carrier has the role `coder`.
