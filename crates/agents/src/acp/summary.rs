@@ -12,33 +12,41 @@ use crate::text::{clip, one_line, pattern};
 const PATH_KEYS: [&str; 6] = ["file_path", "path", "abs_path", "notebook_path", "filePath", "absolute_path"];
 
 const SECRET_NAME: &str = r"[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)[A-Za-z0-9_.-]*";
+/// The quote after a name in JSON, which is escaped when the JSON is in a string
+/// itself.
+const NAME_END: &str = r#"(?:\\?["'])?"#;
+static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{SECRET_NAME}$")));
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(&format!(r#"(\b{SECRET_NAME}\s*[=:]\s*|--{SECRET_NAME}[ =])("[^"]*"|'[^']*'|[^\s"',;&|]+)"#))
+    let value = r#"\\"[^"]*"|"(?:[^"\\]|\\.)*"|"[^"]*"|'[^']*'|[^\s"',;&|]+"#;
+    pattern(&format!(r"(\b{SECRET_NAME}{NAME_END}\s*[=:]\s*|--{SECRET_NAME}[ =])({value})"))
 });
 static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]{8,}"));
 
 /// A quoted value whose closing quote is missing. In prose the quote after a
 /// name mostly ends something, as in `set "password:" to x`, and then a space
 /// or punctuation follows it.
-const OPEN_QUOTE: &str = r#"(?:"[^"\s,.;:)\]}][^"]*|'[^'\s,.;:)\]}][^']*)"#;
+const OPEN_QUOTE: &str =
+    r#"(?:\\"[^"]*|"(?:[^"\\\s,.;:)\]}]|\\.)(?:[^"\\]|\\.)*\\?|"[^"\s,.;:)\]}][^"]*|'[^'\s,.;:)\]}][^']*)"#;
 static BROKEN_OFF: LazyLock<Regex> =
-    LazyLock::new(|| pattern(&format!(r"(\b{SECRET_NAME}\s*[=:]\s*|--{SECRET_NAME}[ =]){OPEN_QUOTE}$")));
+    LazyLock::new(|| pattern(&format!(r"(\b{SECRET_NAME}{NAME_END}\s*[=:]\s*|--{SECRET_NAME}[ =]){OPEN_QUOTE}$")));
 /// The beginnings of what the two patterns above match, at the end of a text.
 static UNFINISHED: LazyLock<Regex> = LazyLock::new(|| {
     let value = format!(r#"(?:{OPEN_QUOTE}|["']|[^\s"',;&|]*)"#);
     pattern(&format!(
-        r"(?:\b{SECRET_NAME}\s*(?:[=:]\s*{value})?|--{SECRET_NAME}[ =]{value}|\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]*|[A-Za-z0-9_.-]+)$"
+        r"(?:\b{SECRET_NAME}(?:\\|{NAME_END}\s*(?:[=:]\s*{value})?)|--{SECRET_NAME}[ =]{value}|\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]*|[A-Za-z0-9_.-]+)$"
     ))
 });
 
+const PLAIN_WORD: &str = r#"[^\s"',;&|`$<>()\\]+"#;
+static IS_PLAIN_WORD: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{PLAIN_WORD}$")));
 /// The credentials of [`redact_named`] in a command, where they cannot be
 /// anything that runs: one word, right where the value of the name has to be,
 /// without a character that means something to a shell. `NAME= x` runs `x`, and
 /// the word after an option may not belong to it.
 static PLAIN_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let word = r#"[^\s"',;&|`$<>()\\]+"#;
+    let word = PLAIN_WORD;
     pattern(&format!(
-        r#"(\bauthorization:[ \t]*(?:bearer|basic|token)[ \t]+|\b{SECRET_NAME}(?:=|[ \t]+=[ \t]*|[ \t]*:[ \t]*))("{word}"|'{word}'|{word})"#
+        r#"(\bauthorization:[ \t]*(?:bearer|basic|token)[ \t]+|\b{SECRET_NAME}(?:=|[ \t]+=[ \t]*|{NAME_END}[ \t]*:[ \t]*))("{word}"|'{word}'|{word})"#
     ))
 });
 /// A parameter of a URL whose value goes on with what a shell may run. The
@@ -65,6 +73,27 @@ pub fn redact(text: &str) -> String {
     redact_named(&mask_text(text))
 }
 
+/// `value` without the texts under a name that says they are secret. For a
+/// request only those [`redact_request`] would hide.
+pub fn redact_fields(value: &Value, is_request: bool) -> Value {
+    fn walk(value: &Value, is_named: bool, is_request: bool) -> Value {
+        match value {
+            Value::String(text) if is_named && !text.is_empty() && (!is_request || IS_PLAIN_WORD.is_match(text)) => {
+                REDACTED.into()
+            }
+            Value::Array(items) => items.iter().map(|item| walk(item, is_named, is_request)).collect(),
+            Value::Object(fields) => {
+                let walked = fields.iter().map(|(name, value)| {
+                    (name.clone(), walk(value, is_named || SECRET_KEY.is_match(name), is_request))
+                });
+                Value::Object(walked.collect())
+            }
+            _ => value.clone(),
+        }
+    }
+    walk(value, false, is_request)
+}
+
 /// [`redact`] for a text that went through the masker already.
 pub fn redact_named(text: &str) -> String {
     let text = AUTH_HEADER.replace_all(text, |c: &Captures<'_>| format!("{} {REDACTED}", &c[1]));
@@ -73,8 +102,8 @@ pub fn redact_named(text: &str) -> String {
 
 /// [`redact_named`] for a text that may stop within a secret.
 pub fn redact_broken_off(text: &str) -> String {
-    let text = redact_named(text);
-    BROKEN_OFF.replace(&text, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1])).into_owned()
+    // First, or the other would take the mere beginning of the value for it.
+    redact_named(&BROKEN_OFF.replace(text, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1])))
 }
 
 /// Up to where [`redact_named`] is certain, whatever follows `text`.
@@ -187,6 +216,31 @@ mod tests {
             assert!(shown.contains(REDACTED) && !shown.contains("hunter2"), "{shown}");
             assert_eq!(shown.contains("ls"), text.contains("ls"), "{shown}");
         }
+    }
+
+    #[test]
+    fn secrets_in_json_are_found_by_their_name() {
+        let name = "access_token";
+        for text in [
+            r#"{"NAME": "hunter2"}"#,
+            r#"{"NAME":"hun\"ter2"}"#,
+            "{'NAME': 'hunter2'}",
+            r#"{"body": "{\"NAME\": \"hunter2\"}"}"#,
+        ] {
+            let text = text.replace("NAME", name);
+            let shown = redact(&text);
+            assert!(shown.contains(REDACTED) && !shown.contains("ter2"), "{shown}");
+            // Wherever it is cut, what is certain shows nothing of it.
+            for (at, _) in text.char_indices() {
+                let certain = redact_named(&text[..certain_len(&text[..at])]);
+                assert!(!certain.contains("hun"), "{at}: {certain}");
+                assert!(!redact_broken_off(&text[..at]).contains("hun"), "{at}");
+            }
+        }
+        let value = json!({name: ["hunter2", "$(reboot)"], "b": {"password": {"c": "hunter2"}}, "d": "e", "tokens": 5});
+        let all = json!({name: [REDACTED, REDACTED], "b": {"password": {"c": REDACTED}}, "d": "e", "tokens": 5});
+        assert_eq!(redact_fields(&value, false), all);
+        assert_eq!(redact_fields(&value, true)[name], json!([REDACTED, "$(reboot)"]));
     }
 
     #[test]

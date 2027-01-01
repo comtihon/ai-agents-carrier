@@ -35,6 +35,8 @@ pub struct Agent {
     pub is_unreachable: bool,
     /// Nobody may use it any more.
     pub is_forbidden: bool,
+    /// Changes with its definition.
+    pub version: u64,
 }
 
 #[derive(Clone)]
@@ -76,8 +78,8 @@ impl Machine {
         self.changed.send_replace(());
     }
 
-    fn link(&self, connection: usize, seen: u64) -> Box<dyn AgentLink> {
-        Box::new(Link { machine: self.clone(), connection, seen })
+    fn link(&self, connection: usize, version: u64, seen: u64) -> Box<dyn AgentLink> {
+        Box::new(Link { machine: self.clone(), connection, version, seen })
     }
 }
 
@@ -119,14 +121,19 @@ impl AgentBackend for Machine {
         let mut agent = self.agent();
         agent.opened.push(place.cloned());
         agent.connections.push(Some(Vec::new()));
-        Ok(Opened { link: self.link(agent.connections.len() - 1, 0), notes: Vec::new() })
+        Ok(Opened { link: self.link(agent.connections.len() - 1, agent.version, 0), notes: Vec::new() })
     }
 
-    async fn resume(&self, _: &Session, _: &Value, connection: &Connection) -> Result<Option<Box<dyn AgentLink>>> {
+    async fn is_current(&self, _: &Session, place: &Value) -> Result<bool> {
+        Ok(place["version"] == self.agent().version)
+    }
+
+    async fn resume(&self, _: &Session, place: &Value, connection: &Connection) -> Result<Option<Box<dyn AgentLink>>> {
+        let version = place["version"].as_u64().unwrap();
         let index: usize = connection.id.parse().unwrap();
         let mut agent = self.agent();
         agent.resumed += 1;
-        Ok(agent.connections[index].is_some().then(|| self.link(index, connection.last_frame / FRAMES)))
+        Ok(agent.connections[index].is_some().then(|| self.link(index, version, connection.last_frame / FRAMES)))
     }
 
     async fn end(&self, place: &Value) -> Result<Option<Value>> {
@@ -143,6 +150,7 @@ impl AgentBackend for Machine {
 struct Link {
     machine: Machine,
     connection: usize,
+    version: u64,
     seen: u64,
 }
 
@@ -153,7 +161,7 @@ impl AgentLink for Link {
     }
 
     fn place(&self) -> Value {
-        json!({"connection": self.connection})
+        json!({"connection": self.connection, "version": self.version})
     }
 
     async fn configure(&mut self, _: &AgentChoice) -> Result<()> {

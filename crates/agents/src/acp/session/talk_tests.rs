@@ -47,7 +47,7 @@ async fn desktop(fake: &Fake) -> Desktop {
 impl Desktop {
     async fn open(&self, earlier: Option<&TalkPlace>) -> Result<(Talk, Vec<String>)> {
         let (bench, job) = (&self.trial.bench, &self.trial.job);
-        Session::new(&bench.desk, job, &self.site, Some(runner())).talk(bench.hub.clone(), earlier).await
+        Session::new(&bench.desk, job, &self.site, Some(runner())).talk(bench.hub.clone(), earlier, "d1".into()).await
     }
 
     async fn resume(&self, place: TalkPlace, last_seq: u64) -> Result<Talk, DialError> {
@@ -116,7 +116,8 @@ async fn turns_follow_one_another_in_one_session() {
 async fn a_later_agent_goes_on_in_the_session() {
     let fake = fake([vec![says("a"), ended()]]);
     let desktop = desktop(&fake).await;
-    let earlier = TalkPlace { session_id: "s0".into(), cwd: "/w/old".into(), ..TalkPlace::default() };
+    let (session_id, cwd, definition) = ("s0".into(), "/w/old".into(), "d1".into());
+    let earlier = TalkPlace { session_id, cwd, definition, ..TalkPlace::default() };
     let (mut talk, notes) = desktop.open(Some(&earlier)).await.unwrap();
     assert_eq!(notes, Vec::<String>::new());
     talk.prompt("go on").await.unwrap();
@@ -124,6 +125,18 @@ async fn a_later_agent_goes_on_in_the_session() {
     assert_eq!(texts(&turn(&mut talk).await.0), [(5, "a")]);
     assert_eq!(fake.prompts(), ["go on"]);
     assert_eq!((place(&talk).cwd.as_str(), place(&talk).session_id.as_str()), ("/w/old", "s0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_goes_on_is_told_a_new_role() {
+    let fake = fake([vec![ended()]]);
+    let desktop = desktop(&fake).await;
+    let earlier = TalkPlace { session_id: "s0".into(), definition: "d0".into(), ..TalkPlace::default() };
+    let (mut talk, _) = desktop.open(Some(&earlier)).await.unwrap();
+    assert_eq!((place(&talk).session_id.as_str(), place(&talk).definition.as_str()), ("s0", "d1"));
+    talk.prompt("go on").await.unwrap();
+    turn(&mut talk).await;
+    assert_eq!(fake.prompts(), ["## Your instructions\nBe kind.\n\n## Your task\ngo on"]);
 }
 
 #[tokio::test(start_paused = true)]

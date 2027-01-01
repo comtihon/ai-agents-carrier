@@ -2,10 +2,11 @@
 //! the same machines, slots, quota, credentials and policies, but every update
 //! goes to whoever follows the session.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::model::{AgentDefinition, AgentProtocol, RuntimeKind};
+use carrier_core::model::{AgentDefinition, AgentProtocol, Ownership, RuntimeKind};
 use carrier_core::ports::AgentTask;
 use carrier_core::{json, Error, Object, Result, Value};
 use chrono::{DateTime, Utc};
@@ -16,7 +17,7 @@ use crate::acp::session::talk::{revoke, Subject, TalkPlace};
 pub use crate::acp::session::talk::{Ended, Heard, Said, Talk};
 use crate::acp::session::Session;
 use crate::acp::site::Site;
-pub use crate::acp::summary::{certain_len, redact, redact_broken_off, redact_named, redact_request};
+pub use crate::acp::summary::{certain_len, redact, redact_broken_off, redact_fields, redact_named, redact_request};
 use crate::acp::DialError;
 use crate::concurrency::{acp_agent, Entry, Slot};
 use crate::model::Runner;
@@ -67,6 +68,15 @@ fn read(place: &Value) -> Result<TalkPlace> {
 
 fn is_at(place: &TalkPlace, agent: &AgentDefinition, runner: &Runner) -> bool {
     place.runner_id == runner.id && place.acp_agent == agent.acp_agent
+}
+
+/// Changes with everything a definition says about how the agent works.
+fn fingerprint(agent: &AgentDefinition) -> String {
+    let agent =
+        AgentDefinition { ownership: Ownership::default(), created_at: None, updated_at: None, ..agent.clone() };
+    let mut hasher = DefaultHasher::new();
+    json!(agent).to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// Runner and directory of the place a [`Talk`] gave.
@@ -149,6 +159,7 @@ impl Conversations {
         place: Option<&Value>,
     ) -> Result<(Talk, Vec<String>)> {
         let (mut agent, runner) = self.agent(agent_id).await?;
+        let definition = fingerprint(&agent);
         if let Some(model) = model {
             choose_model(&mut agent.agent_input, model);
         }
@@ -169,7 +180,15 @@ impl Conversations {
         let site = self.runtime.machine(&job).await?;
         let machine = site.machine().await?;
         let session = Session::new(&self.executor.desk, &job, &site, machine);
-        session.talk(Arc::clone(&self.executor.hub), earlier.as_ref()).await
+        session.talk(Arc::clone(&self.executor.hub), earlier.as_ref(), definition).await
+    }
+
+    /// Whether the agent at `place` was started with the definition of now, on
+    /// the machine that one names.
+    pub async fn is_current(&self, agent_id: &str, place: &Value) -> Result<bool> {
+        let (agent, runner) = self.agent(agent_id).await?;
+        let place = read(place)?;
+        Ok(is_at(&place, &agent, &runner) && place.definition == fingerprint(&agent))
     }
 
     /// Take up the connection at `place`, which has the prompt sent there,

@@ -70,6 +70,8 @@ impl AgentBackend for MachineAgents {
         let caller = match user {
             Some(id) => {
                 let subject = self.directory.absent(id).await.map_err(masked)?;
+                let subject =
+                    subject.ok_or_else(|| Error::Forbidden("carrier does not know the user any more".into()))?;
                 Caller::User { subject, permissions: BTreeSet::new() }
             }
             None => Caller::System,
@@ -92,6 +94,10 @@ impl AgentBackend for MachineAgents {
         let opened = self.conversations.open(&session.id, &agent.id, agent.model.as_deref(), place).await;
         let (talk, notes) = opened.map_err(masked)?;
         Ok(Opened { link: Box::new(Link::new(talk)), notes: notes.iter().map(|note| redact(note)).collect() })
+    }
+
+    async fn is_current(&self, session: &Session, place: &Value) -> Result<bool> {
+        self.conversations.is_current(&session.agent.id, place).await.map_err(masked)
     }
 
     async fn resume(

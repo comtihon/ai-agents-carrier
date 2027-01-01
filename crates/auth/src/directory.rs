@@ -226,10 +226,9 @@ impl Directory {
     }
 
     /// Somebody who is not here to show a token: in their team of now, with the
-    /// roles of their last request. One who is not known has neither.
-    pub async fn absent(&self, sub: &str) -> Result<Subject> {
-        let user = self.user(sub).await?;
-        Ok(user.unwrap_or_else(|| User { sub: sub.to_owned(), ..User::default() }).into_subject())
+    /// roles of their last request. `None` for one who is not known.
+    pub async fn absent(&self, sub: &str) -> Result<Option<Subject>> {
+        Ok(self.user(sub).await?.map(User::into_subject))
     }
 
     /// Forget a user, membership included; whether they were known.

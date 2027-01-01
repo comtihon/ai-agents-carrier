@@ -97,6 +97,7 @@ fn chat_sessions_take_a_listed_role() {
         assert!(!may(&["STAFF", "AUTHOR", "OWNER", "DEV", "CLIENT"]));
         for lacking in [["STAFF", "AUTHOR", "DEV"], ["STAFF", "OWNER", "DEV"]] {
             assert_eq!(may(&lacking), !enforce, "a shell can write and delete");
+            assert!(!policy.evaluate(&roles(&lacking)).strict.contains(&Permission::ChatSessions));
         }
         assert_eq!(may(&["DEV"]), !enforce, "without access there is nothing");
         assert!(!policy.api_key_caller().has(Permission::ChatSessions));

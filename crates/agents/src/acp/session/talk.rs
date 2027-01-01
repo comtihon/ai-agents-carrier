@@ -30,6 +30,9 @@ pub(crate) struct TalkPlace {
     /// The session option that chooses the model.
     pub model_option: Option<String>,
     pub model: Option<String>,
+    /// Which definition the agent was started with.
+    #[serde(default)]
+    pub definition: String,
 }
 
 /// What the agent said, with the number of its frame on the connection.
@@ -99,11 +102,12 @@ pub struct Talk {
 
 impl Session<'_> {
     /// Open a session, or the one of `earlier`, and what the person should
-    /// know about that.
+    /// know about that. `definition` names the one the agent has now.
     pub(crate) async fn talk(
         mut self,
         hub: Arc<RunnerHub>,
         earlier: Option<&TalkPlace>,
+        definition: String,
     ) -> Result<(Talk, Vec<String>)> {
         let is_resumed = match self.prepare_talk(earlier).await {
             Ok(is_resumed) => is_resumed,
@@ -115,10 +119,10 @@ impl Session<'_> {
                 return Err(error);
             }
         };
-        let (notes, role) = match is_resumed {
-            true => (Vec::new(), String::new()),
-            false => (self.view.notes.recent().await.0, self.with_role(String::new())),
-        };
+        let notes = if is_resumed { Vec::new() } else { self.view.notes.recent().await.0 };
+        // The history of the session has the role, but maybe an older one.
+        let is_told = is_resumed && earlier.is_some_and(|place| place.definition == definition);
+        let role = if is_told { String::new() } else { self.with_role(String::new()) };
         let (Some(link), Some(runner)) = (self.link.take(), self.machine.take()) else {
             return Err(Error::internal("a chat session has no connection to a machine"));
         };
@@ -133,6 +137,7 @@ impl Session<'_> {
             scope: self.job.options.task_id.clone(),
             model_option: self.model_option,
             model: self.job.input("model").and_then(Value::as_str).map(str::to_owned),
+            definition,
         };
         let about = Subject { desk: self.desk.clone(), hub, runner, place, permissions: self.view.permissions };
         let received = connection.received();

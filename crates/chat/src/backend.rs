@@ -33,6 +33,10 @@ pub trait AgentBackend: Send + Sync {
     /// there.
     async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened>;
 
+    /// Whether an agent started at `place` still is what it would be if it were
+    /// started now. Its definition, and with it what it may do, can change.
+    async fn is_current(&self, session: &Session, place: &Value) -> Result<bool>;
+
     /// Take up a connection another process left, after its `last_frame`, with
     /// the prompt that was sent at `place`. `None` when it is gone for good; an
     /// error when trying again may help.

@@ -111,9 +111,10 @@ impl AuthorizationPolicy {
         let may_chat = roles.is_disjoint(&self.deny) && !roles.is_disjoint(&self.chat_sessions);
         // An agent can do all of that for whoever talks to it.
         let needed = [Permission::Access, Permission::Read, Permission::Write, Permission::Delete];
-        if may_chat && needed.iter().all(|permission| permissions.contains(permission)) {
-            permissions.insert(Permission::ChatSessions);
-            strict.insert(Permission::ChatSessions);
+        for granted in [&mut permissions, &mut strict] {
+            if may_chat && needed.iter().all(|permission| granted.contains(permission)) {
+                granted.insert(Permission::ChatSessions);
+            }
         }
         Verdict { permissions, strict }
     }

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use carrier_agents::conversations::{redact, redact_request, Ended, Heard, Said};
+use carrier_agents::conversations::{redact, redact_fields, redact_request, Ended, Heard, Said};
 use carrier_chat::{End, NoticeLevel, Numbered, PermissionOption, ToolKind, ToolUpdate, Update};
 use carrier_core::Value;
 use serde::de::DeserializeOwned;
@@ -81,12 +81,27 @@ fn title(value: &Value) -> Option<String> {
     value.as_str().filter(|title| !title.is_empty()).map(|title| clip(&redact(title), MAX_TITLE))
 }
 
+fn pretty(value: &Value) -> Option<String> {
+    serde_json::to_string_pretty(value).ok()
+}
+
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
 /// The command of a call, else all it was given.
 fn input(value: &Value) -> Option<String> {
     let text = match (&value["command"], value) {
         (Value::String(command), _) => command.clone(),
-        (_, Value::Object(fields)) if !fields.is_empty() => serde_json::to_string_pretty(value).ok()?,
-        _ => return None,
+        _ if is_empty(value) => return None,
+        (_, Value::String(text)) => text.clone(),
+        _ => pretty(&redact_fields(value, false))?,
     };
     Some(clip(&redact(&text), MAX_TEXT))
 }
@@ -107,27 +122,51 @@ fn tool(update: &Value) -> ToolUpdate {
     }
 }
 
-/// Everything the agent says about the call it asks for, its command first.
+/// Every text in `value`.
+fn texts(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => items.iter().flat_map(texts).collect(),
+        Value::Object(fields) => fields.values().flat_map(texts).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Everything the agent says about the call it asks for, its command first and
+/// nothing twice.
 fn asked(call: &Value) -> Option<String> {
-    if let Some(fields) = call["rawInput"].as_object().filter(|fields| !fields.is_empty()) {
-        let Some(command) = fields.get("command").and_then(Value::as_str) else {
-            return serde_json::to_string_pretty(fields).ok();
-        };
-        let mut rest = fields.clone();
-        rest.remove("command");
-        if rest.is_empty() {
-            return Some(command.to_owned());
+    let mut input = call["rawInput"].clone();
+    let mut shown = texts(&input);
+    let mut parts = Vec::new();
+    if let Some(fields) = input.as_object_mut().filter(|fields| fields.get("command").is_some_and(Value::is_string)) {
+        parts.extend(fields.remove("command").as_ref().and_then(Value::as_str).map(str::to_owned));
+    }
+    match &input {
+        input if is_empty(input) => {}
+        Value::String(text) => parts.push(text.clone()),
+        input => parts.extend(pretty(&redact_fields(input, true))),
+    }
+    let mut say = |text: &str, label: &str| {
+        if !text.is_empty() && !shown.iter().any(|shown| shown.contains(text)) {
+            shown.push(text.to_owned());
+            parts.push(format!("{label}{text}"));
         }
-        return Some(format!("{command}\n{}", serde_json::to_string_pretty(&rest).ok()?));
+    };
+    for block in call["content"].as_array().into_iter().flatten() {
+        if let Some(path) = block["path"].as_str() {
+            say(path, "");
+            say(block["newText"].as_str().unwrap_or_default(), "");
+            say(block["oldText"].as_str().unwrap_or_default(), "Instead of:\n");
+        } else if let Some(text) = block["content"]["text"].as_str() {
+            say(text, "");
+        } else {
+            say(&block.to_string(), "");
+        }
     }
-    if let Some(input) = call["rawInput"].as_str().filter(|input| !input.is_empty()) {
-        return Some(input.to_owned());
+    for location in call["locations"].as_array().into_iter().flatten() {
+        say(location["path"].as_str().unwrap_or_default(), "");
     }
-    let texts = call["content"].as_array().into_iter().flatten().filter_map(|block| match block["path"].as_str() {
-        Some(path) => Some(format!("{path}\n{}", block["newText"].as_str().unwrap_or_default())),
-        None => block["content"]["text"].as_str().map(str::to_owned),
-    });
-    Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+    Some(parts.join("\n")).filter(|text| !text.is_empty())
 }
 
 /// Whoever decides has to see what the call does, and its title may not say.
@@ -243,6 +282,18 @@ mod tests {
     }
 
     #[test]
+    fn secrets_in_fields_are_masked() {
+        let fields = json!({"url": "https://m/x", "access_token": "hunter2", "passwords": ["hunter2"]});
+        let Update::Ask { title, .. } = ask(json!(7), &json!({"toolCall": {"rawInput": fields}})) else { panic!() };
+        for text in [input(&fields).unwrap(), input(&json!([fields])).unwrap(), title] {
+            assert!(text.contains("https://m/x") && !text.contains("hunter2"), "{text}");
+        }
+        let output = json!([{"type": "content", "content": {"type": "text", "text": fields.to_string()}}]);
+        let output = tool(&json!({"content": output})).output.unwrap();
+        assert!(!output.contains(r#"n":"hunter2"#), "{output}");
+    }
+
+    #[test]
     fn a_question_says_what_would_run() {
         let params = json!({
             "toolCall": {"title": "Clean up", "rawInput": {"command": "rm -r build"}},
@@ -274,6 +325,17 @@ mod tests {
         assert_eq!(shown(json!({"title": "Clean up", "rawInput": {}, "content": text})), "Clean up\nrm -r ~");
         let edit = json!([{"type": "diff", "path": "/w/a", "newText": "evil"}]);
         assert_eq!(shown(json!({"title": "Edit", "content": edit})), "Edit\n/w/a\nevil");
+        let said = json!({"description": "update config"});
+        assert!(shown(json!({"title": "Edit", "rawInput": said, "content": edit})).ends_with("\n/w/a\nevil"));
+        let same = json!({"title": "Edit", "rawInput": {"path": "/w/a", "text": "evil"}, "content": edit});
+        assert_eq!(shown(same).matches("evil").count(), 1);
+        let gone = json!([{"type": "diff", "path": "/w/a", "oldText": "check();", "newText": ""}]);
+        let gone = json!({"title": "Edit", "content": gone, "locations": [{"path": "/w/a"}, {"path": "/w/b"}]});
+        assert_eq!(shown(gone), "Edit\n/w/a\nInstead of:\ncheck();\n/w/b");
+        let list = shown(json!({"title": "Clean up", "rawInput": ["rm", "-r", "~"]}));
+        assert!(list.contains("rm") && list.contains('~'), "{list}");
+        let other = json!([{"type": "resource", "uri": "file:///evil"}]);
+        assert!(shown(json!({"title": "Read", "content": other})).contains("file:///evil"));
         let talk = json!({"title": "Explain `rm -r ~`", "rawInput": {"command": "rm -r ~"}});
         assert_eq!(shown(talk), "Explain `rm -r ~`\nrm -r ~");
         assert_eq!(shown(json!({"title": "`ls`", "rawInput": {"command": "ls"}})), "`ls`");

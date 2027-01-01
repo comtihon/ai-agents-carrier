@@ -254,6 +254,13 @@ impl Follower {
     /// Have an agent as the session wants it. The inner error is the
     /// backend's, for the person to read.
     async fn prepare(&mut self, stored: &StoredSession) -> Result<Result<()>> {
+        if let Some(place) = self.live.as_ref().map(|live| live.link.place()) {
+            match self.backend.is_current(&stored.session, &place).await {
+                Ok(true) => {}
+                Ok(false) => self.hang_up().await,
+                Err(error) => return Ok(Err(error)),
+            }
+        }
         if self.live.is_none() {
             let Opened { link, notes } = match self.backend.open(&stored.session, stored.place()).await {
                 Ok(opened) => opened,

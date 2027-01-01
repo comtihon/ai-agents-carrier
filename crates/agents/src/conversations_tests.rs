@@ -153,3 +153,23 @@ async fn an_agent_at_another_place_is_ended_and_not_taken_up() {
         assert_eq!(bench.grants.revoked.lock().unwrap()[1], "s1");
     }
 }
+
+#[tokio::test]
+async fn a_changed_definition_makes_a_running_agent_outdated() {
+    let bench = Bench::new().await;
+    let conversations = conversations(&bench, on_m()).await;
+    let (agent, _) = conversations.agent("a").await.unwrap();
+    let place = json!(TalkPlace { definition: fingerprint(&agent), ..working() });
+    assert!(conversations.is_current("a", &place).await.unwrap());
+    let mut moved = place.clone();
+    moved["runner_id"] = "old".into();
+    assert!(!conversations.is_current("a", &moved).await.unwrap());
+
+    let mut agent = bench.agents.get("a").await.unwrap().unwrap();
+    (agent.updated_at, agent.ownership.owner_id) = (Some(Utc::now()), Some("ben".into()));
+    bench.agents.put(&agent).await.unwrap();
+    assert!(conversations.is_current("a", &place).await.unwrap(), "it works as before");
+    agent.agent_input.insert("blocked_commands".into(), json!(["gh"]));
+    bench.agents.put(&agent).await.unwrap();
+    assert!(!conversations.is_current("a", &place).await.unwrap());
+}
