@@ -43,7 +43,7 @@ use sides::{commit_checked, Sides};
 use tree::{Conflict, Resolutions};
 
 pub(crate) use access::AgentAccess;
-pub(super) use change::{Answer, Kind, Policy, Review, Task};
+pub(super) use change::{Answer, Approval, Kind, Policy, Review, Task};
 pub(super) use forward::forward;
 #[cfg(test)]
 pub(super) use git::Entry;

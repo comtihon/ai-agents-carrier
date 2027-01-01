@@ -59,7 +59,7 @@ async fn a_base_branch_that_never_rests_ends_with_a_person_and_not_with_a_failur
             turned_down(&head)
         });
     }
-    assert_eq!(world.run().await.status, RunStatus::Completed);
+    assert_eq!(world.run().await.status, world.left_to_a_person());
     assert_eq!(world.labels().await, ["carrier-needs-human"]);
     let why = "The branch conflicts with staging.\n\nstaging moved on during the work, and this pull request \
                conflicts with it now.";
@@ -102,7 +102,7 @@ async fn checks_that_run_again_in_every_try_do_not_fail_the_run() {
             });
         }
         let run = world.run().await;
-        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.state.get("error"));
+        assert_eq!(run.status, world.left_to_a_person(), "{:?}", run.state.get("error"));
         assert_eq!((world.labels().await, world.retries().await), (vec!["carrier-needs-human".to_owned()], 3));
         let asked = "carrier needs a person for this pull request. Which version do you want?\n\nstaging moved on \
                      during the work, and this pull request has failing checks and lacks its new commits now.";
@@ -133,7 +133,7 @@ async fn checks_of_the_coders_commits_that_run_again_leave_both_tries() {
             });
         }
         let run = world.run().await;
-        assert_eq!((run.status, world.retries().await), (RunStatus::Completed, 3));
+        assert_eq!((run.status, world.retries().await), (world.left_to_a_person(), 3));
         world.asked("Which version do you want?").await;
     }
 }
@@ -152,7 +152,7 @@ async fn it_never_runs_into_the_limit_of_the_sync() {
         moved(hub, "tip", "four", "tip2");
         answer(false, json!({"qa": qa("unclear")}))
     });
-    assert_eq!(world.run().await.status, RunStatus::Completed);
+    assert_eq!(world.run().await.status, world.left_to_a_person());
     world.asked("Which version do you want?").await;
 }
 

@@ -320,3 +320,15 @@ async fn conclusions_count_without_waiting_for_all_checks_too() {
         assert_eq!(removed(&hub, "a", 1).await, expected);
     }
 }
+
+/// Taking the label away is an answer, too.
+#[tokio::test]
+async fn a_run_that_asks_a_person_makes_room_for_the_new_one() {
+    let hub = decided().await;
+    ended(&hub, RunStatus::WaitingApproval);
+    assert_eq!(removed(&hub, "a", 1).await, refused("fix", "duplicate"), "it waits for something else");
+    let card = json!({"type": "stuck", "head_sha": "abc123"}).as_object().cloned().unwrap();
+    hub.starter.cards.lock().unwrap().insert("run-1".into(), card);
+    assert_eq!(removed(&hub, "b", 2).await, ran("fix", "run-2"));
+    assert_eq!(hub.starter.runs.0.lock().unwrap()[0].status, RunStatus::Cancelled);
+}

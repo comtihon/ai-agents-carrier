@@ -23,8 +23,10 @@ use chrono::{DateTime, Utc};
 use crate::config::DynamicConfig;
 use crate::ledger::{Account, Used};
 use crate::record::{
-    AttemptReason, AttemptStatus, Decision, DynamicRecord, DynamicStatus, Job, JobStatus, Situation, SituationKind,
+    AttemptReason, AttemptStatus, Decision, DecisionKind, DynamicRecord, DynamicStatus, Job, JobStatus, Rejection,
+    Situation, SituationKind,
 };
+use crate::solution;
 use crate::text::clip;
 
 pub(crate) use apply::kind_of;
@@ -41,6 +43,8 @@ pub(crate) struct Scope {
     /// Whom the tokens are counted for.
     pub account: Account,
     pub config: DynamicConfig,
+    /// Somebody does something with a `proposed_solution`.
+    pub wants_solution: bool,
     pub request: String,
     pub roster: String,
     /// Agent → the quota it shares with others.
@@ -148,6 +152,61 @@ impl<'a> Dag<'a> {
         self.record.meta_rests(self.now)
     }
 
+    /// The work cannot go on without a person. With `ask_when_stuck` it waits
+    /// for them, and then `jobs` go on; else the step ends.
+    pub(crate) fn stuck(&mut self, question: &str, solution: Option<Value>, jobs: &[String]) {
+        if !self.scope.config.ask_when_stuck {
+            self.record.needs_human_solution = solution;
+            return self.needs_human(question);
+        }
+        for id in jobs {
+            self.stop(id);
+            self.set_status(id, JobStatus::Waiting);
+        }
+        self.ask_person(question, [("solution", json!(solution)), ("job_ids", json!(jobs))]);
+    }
+
+    fn ask_person<const N: usize>(&mut self, question: &str, more: [(&str, Value); N]) {
+        let mut payload = Object::from_iter([("question".to_owned(), question.into())]);
+        payload.extend(more.map(|(key, value)| (key.to_owned(), value)));
+        self.record.decisions.push(Decision::new(DecisionKind::Stuck, question, payload));
+        self.record.log("stuck", None, question);
+    }
+
+    /// A person decided what the step was stuck on.
+    pub(crate) fn unstuck(&mut self, asked: &Decision, approved: bool, reason: Option<&str>) {
+        let question = asked.payload.get("question").and_then(Value::as_str).unwrap_or(&asked.summary);
+        let solution = asked.payload.get("solution").filter(|solution| !solution.is_null());
+        if !approved {
+            self.record.budget_exceeded = asked.tokens_wanted().is_some();
+            self.record.needs_human_solution = solution.cloned();
+            let why = reason.map(str::trim).filter(|why| !why.is_empty());
+            let why = why.map(|why| format!("\n\nA person rejected the solution: {why}")).unwrap_or_default();
+            return self.needs_human(&format!("{question}{why}"));
+        }
+        if asked.tokens_wanted().is_some() {
+            return;
+        }
+        let stored = asked.payload.get("rejections").cloned().unwrap_or_default();
+        let rejections: Vec<Rejection> = serde_json::from_value(stored).unwrap_or_default();
+        if self.review_again(rejections, reason) {
+            return;
+        }
+        let told = solution::approved(solution, reason);
+        let jobs = asked.payload.get("job_ids").and_then(Value::as_array).into_iter().flatten();
+        let jobs: Vec<&str> = jobs.filter_map(Value::as_str).collect();
+        for id in &jobs {
+            if self.record.job(id).is_some_and(|job| job.status == JobStatus::Waiting) {
+                self.note(id, "human", &told);
+                self.queue(id, AttemptReason::Message);
+            }
+        }
+        if jobs.is_empty() {
+            let detail = [("question".to_owned(), question.into()), ("answer".to_owned(), told.into())];
+            self.situation(SituationKind::HumanAnswer, None, detail.into_iter().collect());
+        }
+    }
+
     /// End the step without failing it: a person must act, and the workflow
     /// can route on that.
     pub(crate) fn needs_human(&mut self, question: &str) {
@@ -171,9 +230,25 @@ impl<'a> Dag<'a> {
     /// The subject has used its token budget: whether to spend more is a
     /// person's decision, in every mode.
     pub(crate) fn out_of_tokens(&mut self, used: &Used, budget: u64) {
-        self.record.budget_exceeded = true;
         let account = &self.scope.account;
-        let what = if account.subject == account.run_id { "this run" } else { account.subject.as_str() };
+        let what = if account.subject == account.run_id { "this run" } else { account.subject.as_str() }.to_owned();
+        if self.scope.config.asks_for_tokens() {
+            let total = used.tokens.total();
+            // At least half as much again, and enough to go on with.
+            let more = (budget / 2).max(1) + total.saturating_sub(budget);
+            for id in self.ids(|j| j.status == JobStatus::Running) {
+                self.stop(&id);
+                self.queue(&id, AttemptReason::Restart);
+            }
+            let question = format!("The agents used {total} tokens for {what}, of {budget} they may use.");
+            let solution = json!({
+                "do_first": "",
+                "solution": format!("Allow {more} tokens more for {what}, once."),
+                "then": "The agents go on where they stopped.",
+            });
+            return self.ask_person(&question, [("solution", solution), ("tokens", more.into())]);
+        }
+        self.record.budget_exceeded = true;
         self.needs_human(&format!(
             "The agents used {} tokens for {what}, and limits.token_budget allows {budget}. Do you want to raise the \
              budget and retry, or finish the work without them?",

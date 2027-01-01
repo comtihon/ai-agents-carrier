@@ -10,6 +10,7 @@ use super::admission::Turn;
 use super::document::{fail_step, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
+use crate::on_finish::SUBJECT_GONE;
 
 impl RunService {
     /// Continue a failed run at the step that failed; finished steps are kept.
@@ -147,6 +148,38 @@ impl RunService {
             }
         }
         self.deps().runs.get(run_id).await?.ok_or_else(unknown_run)
+    }
+
+    /// Cancel a run that waits for a person's decision. `false` when somebody
+    /// decided, or anything else happened to it, meanwhile.
+    pub(super) async fn cancel_waiting(&self, run_id: &str, reason: &str) -> Result<bool> {
+        let waits = |run: &Run| run.status == RunStatus::WaitingApproval;
+        if !self.deps().runs.get(run_id).await?.as_ref().is_some_and(waits) {
+            return Ok(false);
+        }
+        // Not by force: whoever holds it is about to go on with it.
+        let Some(run) = self.claim(run_id, false).await? else { return Ok(false) };
+        let writer = RunWriter::new(Arc::clone(&self.deps().runs), &run);
+        if !waits(&run) || !self.0.mailbox.all(run_id).await?.is_empty() {
+            self.release(&writer, true).await;
+            return Ok(false);
+        }
+        self.close_children(run_id, reason).await;
+        let cancel = |run: &mut Run| {
+            let open: Vec<String> =
+                run.step_statuses.iter().filter(|(_, s)| is_open(**s)).map(|(step, _)| step.clone()).collect();
+            for step in open {
+                run.step_statuses.insert(step, StepStatus::Skipped);
+            }
+            show_ended(run, RunStatus::Cancelled, Some(reason));
+            run.state.insert(SUBJECT_GONE.into(), true.into());
+        };
+        writer.edit(cancel).await?;
+        match self.definition_of(&run).await? {
+            Some(workflow) => self.finalise(&writer, &workflow, None).await?,
+            None => self.release(&writer, false).await,
+        }
+        Ok(true)
     }
 
     /// Delete a run and everything stored for it, stopping it first.

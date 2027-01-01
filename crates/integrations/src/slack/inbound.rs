@@ -50,6 +50,8 @@ pub struct Click {
     pub action: ClickAction,
     /// Run id or case id.
     pub target: String,
+    /// Which request of the run the message showed.
+    pub request: Option<String>,
     /// Who clicked: display name and Slack id.
     pub user_name: String,
     /// Slack id of who clicked.
@@ -120,6 +122,11 @@ impl SlackInbound {
         Self { signing_secret, has_bot }
     }
 
+    /// Whether a request that passed [`Self::verify`] is known to be Slack's.
+    pub fn is_signed(&self) -> bool {
+        !self.signing_secret.is_empty()
+    }
+
     /// Refuse what cannot come from Slack because carrier never wrote there.
     fn expect_bot(&self) -> Result<()> {
         if self.has_bot || !self.signing_secret.is_empty() {
@@ -153,7 +160,11 @@ impl SlackInbound {
         if !button.is_object() {
             return Ok(None);
         }
-        let target = text(&button["value"]);
+        let value = text(&button["value"]);
+        let (target, request) = match value.split_once('#') {
+            Some((target, request)) => (target.to_owned(), Some(request.to_owned())),
+            None => (value, None),
+        };
         if target.is_empty() {
             return Err(Error::BadRequest("Missing run/case id in action value".into()));
         }
@@ -168,6 +179,7 @@ impl SlackInbound {
         Ok(Some(Click {
             action,
             target,
+            request,
             user_name: first_text([&payload["user"]["name"], &json!("someone")]),
             user_id: text(&payload["user"]["id"]),
             channel: text(&payload["channel"]["id"]),

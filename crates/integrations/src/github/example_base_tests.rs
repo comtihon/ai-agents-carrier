@@ -240,7 +240,7 @@ fn own(earlier: &str) -> &'static str {
         }
     }
     for step in steps.iter_mut().filter(|step| step["id"] == "validate" || step["id"] == "repair") {
-        step["limits"] = json!({"max_review_rounds": 2, "token_budget": 30_000_000});
+        step["limits"] = json!({"max_review_rounds": 2, "token_budget": 45_000_000, "ask_for_tokens": true});
         if step["id"] == "repair" {
             step["agent_pool"][0]["mcp_access"] = coder_access();
         }
@@ -253,6 +253,20 @@ fn own(earlier: &str) -> &'static str {
     Box::leak(serde_norway::to_string(&workflow).unwrap().into_boxed_str())
 }
 
+/// The shipped workflow as it ended before it asked people in Approvals, with a
+/// comment and a label. That part is no recipe, see `example_ask_tests`.
+fn without_asking(mut steps: HashMap<String, Value>) -> HashMap<String, Value> {
+    let asking = ["ask_person", "ask_workflow", "look", "which", "needs_approval", "approvable", "resume"];
+    let claims = ["claim_commit", "resume_commit", "unclaim", "unclaim_workflow"];
+    steps.retain(|id, _| !asking.contains(&id.as_str()) && !claims.contains(&id.as_str()));
+    for step in steps.values_mut().filter(|step| step["output_key"] == "told") {
+        step.as_object_mut().unwrap().shift_remove("output_key");
+        step["next"] = json!("needs_human");
+    }
+    steps.get_mut("needs_human").unwrap()["next"] = json!("END");
+    steps
+}
+
 /// Followed to the letter it gives the shipped workflow, but for what is about
 /// forks. (Texts for people and agents may differ.)
 #[test]
@@ -262,7 +276,7 @@ fn the_recipes_give_the_shipped_workflow() {
         let steps = workflow["steps"].as_array().unwrap().clone();
         steps.into_iter().map(|step| (step["id"].as_str().unwrap().to_owned(), step)).collect()
     };
-    let shipped = steps(EXAMPLE);
+    let shipped = without_asking(steps(EXAMPLE));
     // Version 6 changed a route of it, and the limits, which are compared below.
     let unsolved = |step: &Value| step["id"] == "unsolved";
     let plain = |step: &Value| with(step.clone(), json!({"text": null, "max_loops": null}));
@@ -270,6 +284,17 @@ fn the_recipes_give_the_shipped_workflow() {
     for step in recipe().0.into_iter().chain(recipe_4()).chain(recipe_6().0).chain(approval()).chain(red_branch().0) {
         assert_eq!(plain(&step), plain(&shipped[step["id"].as_str().unwrap()]));
     }
+    // What docs/github.md says about an edit that a person approves.
+    let [asks] = documented("**What the rules refuse** can still");
+    let all = steps(EXAMPLE);
+    let asked = &all["ask_workflow"];
+    for field in ["type", "login_required", "about", "output_key"] {
+        assert_eq!(asks[0][field], asked[field], "{field}");
+    }
+    for field in ["type", "repository", "head_sha", "diff"] {
+        assert_eq!(asks[0]["interrupt_payload"][field], asked["interrupt_payload"][field], "{field}");
+    }
+    assert_eq!(all["commit_workflow"]["approved_by"], asks[0]["id"]);
     let made = steps(own(EARLIER[1]));
     let mut lacks: Vec<&str> = shipped.keys().filter(|id| !made.contains_key(*id)).map(String::as_str).collect();
     lacks.sort_unstable();
@@ -651,3 +676,6 @@ async fn a_repair_of_a_workflow_file_is_committed_with_the_second_app() {
         assert!(world.hub.api.calls(OPEN).await.is_empty());
     }
 }
+
+#[path = "example_withdrawn_tests.rs"]
+mod withdrawn;

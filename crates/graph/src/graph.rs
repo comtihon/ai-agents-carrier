@@ -106,12 +106,15 @@ pub struct NodeSpec {
     pub edges: Edges,
     /// How often the step may start in one run; `None` = unlimited.
     pub max_visits: Option<u32>,
+    /// Visits of all nodes count from zero once this one succeeded after it
+    /// waited: somebody outside decided that the loop goes on.
+    pub grants_visits: bool,
     pub retry: RetryPolicy,
 }
 
 impl NodeSpec {
     pub fn task(node: Arc<dyn Node>, edges: Edges) -> Self {
-        Self { node, kind: NodeKind::Task, edges, max_visits: None, retry: RetryPolicy::NONE }
+        Self { node, kind: NodeKind::Task, edges, max_visits: None, grants_visits: false, retry: RetryPolicy::NONE }
     }
 }
 

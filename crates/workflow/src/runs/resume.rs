@@ -7,6 +7,7 @@ use carrier_core::ports::RunResumer;
 use carrier_core::{Error, Result, Value};
 use carrier_graph::{Command, ResumeError};
 use carrier_net::mask::masker;
+use carrier_steps::notify::request_id;
 use chrono::{SecondsFormat, Utc};
 
 use super::admission::Turn;
@@ -29,6 +30,15 @@ pub struct OpenDecision {
     pub step: String,
     /// Whether it is the caller's to make.
     pub theirs: bool,
+    /// Whether approving it takes somebody carrier knows.
+    pub needs_login: bool,
+}
+
+/// A suspended step, and what an answer calls its request.
+pub(super) struct Pending {
+    pub step: String,
+    pub waiting: Waiting,
+    pub request: Option<String>,
 }
 
 impl RunService {
@@ -56,12 +66,13 @@ impl RunService {
     /// than they check: hand the step to [`Self::decide_at`], since another
     /// one may be next by then.
     pub async fn open_decision(&self, caller: &Caller, run: &Run) -> Result<Option<OpenDecision>> {
-        let Some((step, waiting)) = self.asked(run, None).await? else { return Ok(None) };
+        let Some(Pending { step, waiting, .. }) = self.asked(run, None).await? else { return Ok(None) };
+        let needs_login = waiting.needs_login();
         let theirs = match waiting {
             Waiting::Approval { .. } => self.is_approver(caller, run, &step).await?,
             _ => true,
         };
-        Ok(Some(OpenDecision { step, theirs }))
+        Ok(Some(OpenDecision { step, theirs, needs_login }))
     }
 
     /// Approve or reject what `step` waits for, and nothing else.
@@ -71,15 +82,15 @@ impl RunService {
 
     /// What people are asked next, or what `at` asks them. While a run queues
     /// to go on, some of it may be answered already: that comes last.
-    async fn asked(&self, run: &Run, at: Option<&str>) -> Result<Option<(String, Waiting)>> {
-        let waiting = self.waiting(run).await?;
-        let mut open: Vec<_> = waiting.into_iter().filter(|(_, waiting)| is_for_people(waiting)).collect();
+    async fn asked(&self, run: &Run, at: Option<&str>) -> Result<Option<Pending>> {
+        let mut open = self.pending(run).await?;
+        open.retain(|pending| is_for_people(&pending.waiting));
         if let Some(at) = at {
-            open.retain(|(step, _)| step == at);
+            open.retain(|pending| pending.step == at);
         }
         if open.len() > 1 {
             let mail = self.0.mailbox.all(&run.id).await?;
-            open.sort_by_key(|(step, _)| mail.iter().any(|(answered, _)| answered == step));
+            open.sort_by_key(|pending| mail.iter().any(|(answered, _)| *answered == pending.step));
         }
         Ok(open.into_iter().next())
     }
@@ -95,16 +106,24 @@ impl RunService {
     async fn decide(&self, caller: &Caller, run_id: &str, at: Option<&str>, mut decision: Decision) -> Result<Run> {
         require_control(caller)?;
         let run = self.get(caller, run_id).await?;
-        let (step, waiting) = self.asked(&run, at).await?.ok_or_else(|| match at {
+        let Pending { step, waiting, request } = self.asked(&run, at).await?.ok_or_else(|| match at {
             Some(step) => already_answered(step),
             None => not_awaiting_approval(run.status),
         })?;
         if matches!(waiting, Waiting::Approval { .. }) && !self.is_approver(caller, &run, &step).await? {
             return Err(Error::Forbidden("You may not decide this approval".into()));
         }
+        match decision.request.take() {
+            Some(answered) if Some(&answered) != request.as_ref() => return Err(another_request()),
+            None if decision.approved && decision.verified && waiting.needs_login() => return Err(unnamed_request()),
+            _ => {}
+        }
         decision.decided_at.get_or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
         let approved = decision.approved;
         let (resume, continues) = match waiting {
+            Waiting::Approval { .. } if waiting.lacks_login(&Resume::Decision(decision.clone())) => {
+                return Err(needs_login());
+            }
             Waiting::Questions(_) => (Resume::Answers { answers: decision.corrections }, false),
             Waiting::Approval { rejection_continues, .. } => (Resume::Decision(decision), rejection_continues),
             Waiting::Agent { .. } | Waiting::Quota(_) => return Err(not_awaiting_approval(run.status)),
@@ -125,15 +144,29 @@ impl RunService {
 
     /// The suspended steps of an unfinished run and what each waits for.
     pub(super) async fn waiting(&self, run: &Run) -> Result<Vec<(String, Waiting)>> {
+        Ok(self.pending(run).await?.into_iter().map(|pending| (pending.step, pending.waiting)).collect())
+    }
+
+    async fn pending(&self, run: &Run) -> Result<Vec<Pending>> {
         if run.status.is_terminal() {
             return Ok(Vec::new());
         }
         match self.deps().checkpoints.load(&run.id).await.map_err(Error::internal)? {
             Some(checkpoint) => checkpoint
                 .suspended()
-                .map(|(token, interrupt)| Ok((token.node.clone(), Waiting::from_interrupt(interrupt)?)))
+                .map(|(token, interrupt)| {
+                    let waiting = Waiting::from_interrupt(interrupt)?;
+                    let request = match &waiting {
+                        Waiting::Approval { payload, .. } => Some(request_id(token.id, payload)),
+                        _ => None,
+                    };
+                    Ok(Pending { step: token.node.clone(), waiting, request })
+                })
                 .collect(),
-            None => Ok(seed::waiting_from_document(run).into_iter().collect()),
+            None => {
+                let stored = seed::waiting_from_document(run).into_iter();
+                Ok(stored.map(|(step, waiting)| Pending { step, waiting, request: None }).collect())
+            }
         }
     }
 
@@ -209,6 +242,29 @@ impl RunService {
     }
 }
 
+fn needs_login() -> Error {
+    Error::Forbidden(
+        "This approval takes somebody carrier knows: sign in to carrier and answer there, or use the buttons in Slack \
+         (SLACK_SIGNING_SECRET has to be set)"
+            .into(),
+    )
+}
+
+fn another_request() -> Error {
+    Error::Conflict(
+        "This is not what the run asks now, so nothing was decided: open the run in carrier and answer what it shows"
+            .into(),
+    )
+}
+
+fn unnamed_request() -> Error {
+    Error::Conflict(
+        "This approval does not say which request it is about, so nothing was decided: open the run in carrier and \
+         answer there (with the API, send the `approval_request` of the run as `request`)"
+            .into(),
+    )
+}
+
 fn already_answered(step: &str) -> Error {
     Error::Conflict(format!("Step '{step}' was already answered"))
 }
@@ -230,6 +286,7 @@ impl RunResumer for RunService {
         let waiting = self.waiting(&run).await?;
         let mut suited = waiting.iter().filter(|(step, w)| step_id.is_none_or(|id| id == step) && w.accepts(&value));
         let step = match (suited.next(), suited.next()) {
+            (Some((_, waiting)), None) if waiting.lacks_login(&value) => return Err(needs_login()),
             (Some((step, _)), None) => step.clone(),
             (Some(_), Some(_)) => {
                 return Err(Error::Conflict(format!("Several steps of run '{run_id}' wait for this; name the step")));

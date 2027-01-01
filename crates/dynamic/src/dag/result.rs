@@ -144,6 +144,9 @@ pub(crate) fn result_of(record: &DynamicRecord) -> Object {
     if record.needs_human {
         result.insert("needs_human".into(), true.into());
         result.insert("needs_human_question".into(), json!(record.needs_human_question.as_deref().unwrap_or_default()));
+        if let Some(solution) = &record.needs_human_solution {
+            result.insert("needs_human_solution".into(), solution.clone());
+        }
     }
     result
 }

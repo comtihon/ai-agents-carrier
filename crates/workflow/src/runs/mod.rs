@@ -23,12 +23,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::concurrency::SlotTiming;
+use carrier_core::interrupt::Waiting;
 use carrier_core::model::{Caller, Permission, Run, RunStatus, WorkflowDefinition};
 use carrier_core::ports::{
     AccessPolicy, AgentChoice, AgentRuntime, KeyValueStore, LeaseStore, Repository, RunListener, RunStarter, RunStore,
     StartRun,
 };
-use carrier_core::{json, Error, Result, Value};
+use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Checkpointer, Command, RunHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -246,6 +247,19 @@ impl RunStarter for RunService {
 
     async fn check(&self, workflow_id: &str) -> Result<()> {
         ensure_enabled(&self.workflow(workflow_id).await?)
+    }
+
+    async fn card(&self, run_id: &str) -> Result<Option<Object>> {
+        let Some(run) = self.deps().runs.get(run_id).await? else { return Ok(None) };
+        let waiting = self.waiting(&run).await?;
+        Ok(waiting.into_iter().find_map(|(_, waiting)| match waiting {
+            Waiting::Approval { payload, .. } => Some(payload),
+            _ => None,
+        }))
+    }
+
+    async fn withdraw(&self, run_id: &str, reason: &str) -> Result<bool> {
+        self.cancel_waiting(run_id, reason).await
     }
 }
 

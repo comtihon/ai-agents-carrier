@@ -223,7 +223,7 @@ async fn a_guard_that_is_never_content_ends_with_a_person() {
         world.guard_wants("still not complete", json!(["coder"]));
     }
     let run = world.run().await;
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::WaitingApproval);
     world.asked("still not complete").await;
     assert!(world.commits().await.is_empty());
 }
@@ -290,7 +290,7 @@ async fn edits_for_new_commits_are_no_corrections() {
         }
         world.proposes("node-version: 22", "node-version: 24");
         world.guard("fail", |_| ());
-        assert_eq!(world.run().await.status, RunStatus::Completed);
+        assert_eq!(world.run().await.status, world.left_to_a_person());
         world.asked("node 24 is not needed").await;
         assert!(world.commits().await.is_empty());
     }

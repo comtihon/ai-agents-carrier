@@ -1,5 +1,6 @@
 //! `check_base`, `retry_checks` and `fix_base`.
 
+use carrier_core::interrupt::APPROVAL_HISTORY;
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::Step;
 use carrier_core::{json, Error, Object, Result};
@@ -8,7 +9,7 @@ use carrier_graph::NodeContext;
 use super::{Done, GitHubNode, Operation, Subject, Waiting};
 use crate::github::api::{Installation, Repo};
 use crate::github::base::{Answer, Blocked, Look, Patient};
-use crate::shared::json::text;
+use crate::shared::json::{items, text};
 use crate::shared::steps::render;
 
 /// How conditions and templates read `base_fix` of the event.
@@ -37,6 +38,12 @@ fn rule_of(state: &Object) -> String {
     state.get("trigger_info").map(|info| text(&info["rule"])).unwrap_or_default()
 }
 
+/// How many requests of the run a person agreed to.
+fn approvals(state: &Object) -> usize {
+    let history = state.get(APPROVAL_HISTORY).map(items).unwrap_or_default();
+    history.iter().filter(|entry| entry["approved"] == json!(true)).count()
+}
+
 impl GitHubNode {
     pub(super) async fn base(
         &self,
@@ -47,8 +54,15 @@ impl GitHubNode {
     ) -> Result<Done> {
         let config = self.github.config().await?;
         let own_slug = config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default();
-        let patient =
-            Patient { github: &self.github, client, repo, number: waiting.number, own_slug, run_id: &ctx.run_id };
+        let patient = Patient {
+            github: &self.github,
+            client,
+            repo,
+            number: waiting.number,
+            own_slug,
+            run_id: &ctx.run_id,
+            approvals: approvals(&ctx.state),
+        };
         match self.config.operation {
             Operation::FixBase => self.fix_base(ctx, patient, waiting).await,
             _ => self.look_at_checks(&ctx.state, patient, waiting).await,
@@ -88,8 +102,15 @@ impl GitHubNode {
         let client = self.github.client_for(&subject.installation, repo.as_str()).await?;
         let config = self.github.config().await?;
         let own_slug = config.as_ref().map(|c| c.app_slug.as_str()).unwrap_or_default();
-        let patient =
-            Patient { github: &self.github, client: &client, repo: &repo, number: 0, own_slug, run_id: &ctx.run_id };
+        let patient = Patient {
+            github: &self.github,
+            client: &client,
+            repo: &repo,
+            number: 0,
+            own_slug,
+            run_id: &ctx.run_id,
+            approvals: approvals(&ctx.state),
+        };
         Ok(match self.blocked(&ctx.state, patient, &subject.installation).fix_branch(&branch, &sha).await? {
             Answer::Over(reason) => Done::Cancel(reason),
             Answer::Done(result) => Done::Result(result),

@@ -1,6 +1,7 @@
 //! Coders and validators: a `fail` verdict sends the work back without asking
 //! the meta-agent, within a budget and only while the coder makes progress.
 
+use carrier_core::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Dag;
@@ -220,12 +221,49 @@ impl Dag<'_> {
     fn turn_to_others(&mut self, rejections: &[Rejection], problem: impl Fn(&str, &str) -> String) {
         if self.scope.config.bypass() {
             let names: Vec<String> = rejections.iter().map(|r| format!("'{}'", r.validator)).collect();
-            return self.needs_human(&problem(&names.join(", "), &together(rejections)));
+            let question = problem(&names.join(", "), &together(rejections));
+            return self.stuck_in_review(&question, rejections);
         }
         for rejection in rejections {
             let problem = problem(&format!("'{}'", rejection.validator), &rejection.feedback);
             self.give_up_on(&rejection.validator, rejection.attempt, &problem);
         }
+    }
+
+    /// Another try costs a person's yes, and starts the count again.
+    fn stuck_in_review(&mut self, question: &str, rejections: &[Rejection]) {
+        let more = json!({
+            "do_first": "",
+            "solution": "Let the agents try again with this feedback, and with what you add.",
+            "then": "The validators check the result again.",
+        });
+        let validators: Vec<String> = rejections.iter().map(|r| r.validator.clone()).collect();
+        let open = self.record.decisions.len();
+        self.stuck(question, self.scope.config.ask_when_stuck.then_some(more), &validators);
+        if let Some(asked) = self.record.decisions.get_mut(open) {
+            asked.payload.insert("rejections".into(), json!(rejections));
+        }
+    }
+
+    /// Send the work back once more, as a person agreed to. `false`: there is
+    /// nobody to send it to.
+    pub(super) fn review_again(&mut self, rejections: Vec<Rejection>, reason: Option<&str>) -> bool {
+        let mut sent = false;
+        for rejection in rejections {
+            let targets = self.handback_targets(&rejection.validator, &rejection.handback);
+            if targets.is_empty() {
+                continue;
+            }
+            sent = true;
+            for target in &targets {
+                self.record.review_rounds.remove(target);
+                if let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+                    self.note(target, "human", reason);
+                }
+            }
+            self.record.rejections.push(rejection);
+        }
+        sent
     }
 
     fn rework(&mut self, sent: &[(Vec<String>, Rejection)], rounds: &BTreeMap<String, u32>, budget: u32) {

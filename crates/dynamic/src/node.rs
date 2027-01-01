@@ -12,7 +12,7 @@ use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
 use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting, APPROVAL_HISTORY};
 use carrier_core::model::{Run, RunPause};
-use carrier_core::ports::{ChatAddon, Suspension};
+use carrier_core::ports::{ChatAddon, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError, NodeOutcome};
 use carrier_net::mask::masker;
@@ -39,6 +39,7 @@ pub(crate) struct DynamicNode {
     pub request_template: Option<String>,
     pub chat: ChatAddon,
     pub config: DynamicConfig,
+    pub wants_solution: bool,
     pub workflow: WorkflowScope,
     pub owner_id: Option<String>,
 }
@@ -66,6 +67,10 @@ impl Node for DynamicNode {
             }
         }
         let run = self.deps.runs.get(&ctx.run_id).await?.ok_or_else(|| Error::not_found("run", &ctx.run_id))?;
+        if run.epoch != ctx.lease {
+            // Its new owner may have ended the jobs already: they are not lost.
+            return Err(taken_over(&ctx).into());
+        }
         let (mut record, leftover) = self.record(&ctx, &run)?;
         let scope = match self.scope(&ctx, &run, &mut record.cast).await? {
             Ok(scope) => scope,
@@ -83,6 +88,10 @@ impl Node for DynamicNode {
 fn failed(mut update: Object, error: String) -> NodeOutcome {
     update.insert("error".into(), error.clone().into());
     NodeOutcome::Failed { update, error }
+}
+
+fn taken_over(ctx: &NodeContext) -> Error {
+    Error::Conflict(format!("step '{}': run '{}' was taken over by another execution", ctx.node, ctx.run_id))
 }
 
 impl DynamicNode {
@@ -191,7 +200,7 @@ impl<'a> Execution<'a> {
             quota,
             attached,
             taken_over,
-            epoch: run.epoch,
+            epoch: ctx.lease,
         }
     }
 
@@ -323,8 +332,7 @@ impl<'a> Execution<'a> {
         let id = &self.ctx.run_id;
         let run = self.node.deps.runs.get(id).await?.ok_or_else(|| Error::not_found("run", id))?;
         if run.epoch != self.epoch {
-            let step = &self.ctx.node;
-            return Err(Error::Conflict(format!("step '{step}': run '{id}' was taken over by another execution")));
+            return Err(taken_over(self.ctx));
         }
         Ok(run)
     }
@@ -411,13 +419,17 @@ impl<'a> Execution<'a> {
             "decisions": open,
             "plan": plan.join("\n"),
         });
-        let payload = masker().mask_known(payload).as_object().cloned().unwrap_or_default();
+        let mut payload = masker().mask_known(payload).as_object().cloned().unwrap_or_default();
         let decisions: Vec<String> = open.iter().map(|d| d.id.clone()).collect();
         // Every gate of a visit is a message of its own, and a gate shown
         // again after a crash is not: so its decisions name it.
         let gate = decisions.first().and_then(|id| u32::from_str_radix(id.get(..8)?, 16).ok());
         let at = Suspension { visit: gate.unwrap_or(self.ctx.visit), replayed: true, ..Suspension::of(self.ctx) };
-        update.extend(self.node.deps.notifier.decisions(at, &self.node.chat, &payload).await);
+        let mut told = self.node.deps.notifier.decisions(at, &self.node.chat, &payload).await;
+        if let Some(problem) = told.shift_remove(NOT_SENT) {
+            payload.insert(NOT_SENT.into(), problem);
+        }
+        update.extend(told);
         self.attached.stay = true;
         Waiting::Approval { payload, rejection_continues: true }
             .suspend_with(update, Some(json!(Scratch { decisions, watching: false })))

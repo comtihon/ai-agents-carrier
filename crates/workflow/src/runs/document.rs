@@ -18,6 +18,7 @@ use crate::definition::END_MARKER;
 use crate::on_finish;
 use crate::outputs::input_snapshot;
 use crate::trace::{self, Tracer};
+use carrier_steps::notify::request_id;
 
 /// Pseudo step in `step_outputs` with what a paused run waits for.
 pub(super) const INTERRUPT: &str = "__interrupt__";
@@ -140,8 +141,16 @@ impl Projection {
         let since = std::mem::replace(&mut *self.counted.lock().unwrap_or_else(PoisonError::into_inner), now);
         trace::add_latency(&mut run.trace_data, since, now);
         show_passed(run, checkpoint);
-        let waiting = checkpoint.suspended().filter_map(|(_, i)| Waiting::from_interrupt(i).ok());
-        let interrupts: Vec<Value> = waiting.map(|w| json!({ "value": w.payload() })).collect();
+        let waiting =
+            checkpoint.suspended().filter_map(|(token, i)| Some((token.id, Waiting::from_interrupt(i).ok()?)));
+        // With its name, so that an answer can say which one it is about.
+        let shown = |(token, waiting): (u64, Waiting)| match &waiting {
+            Waiting::Approval { payload, .. } => {
+                json!({ "value": waiting.payload(), "request": request_id(token, payload) })
+            }
+            _ => json!({ "value": waiting.payload() }),
+        };
+        let interrupts: Vec<Value> = waiting.map(shown).collect();
         if interrupts.is_empty() {
             run.step_outputs.remove(INTERRUPT);
         } else {

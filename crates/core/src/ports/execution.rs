@@ -46,6 +46,20 @@ pub trait RunStarter: Send + Sync {
         let _ = workflow_id;
         Ok(())
     }
+
+    /// What the run shows the person it waits for; `None` when it waits for
+    /// nobody.
+    async fn card(&self, run_id: &str) -> Result<Option<Object>> {
+        let _ = run_id;
+        Ok(None)
+    }
+
+    /// Cancel a run that waits for a person, because nobody has to answer any
+    /// more. `false`: it went on or ended meanwhile.
+    async fn withdraw(&self, run_id: &str, reason: &str) -> Result<bool> {
+        let _ = (run_id, reason);
+        Ok(false)
+    }
 }
 
 pub struct ScriptRequest {

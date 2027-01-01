@@ -105,13 +105,14 @@ fn title(id: &str) -> String {
 }
 
 /// What the run waits for, as the step that waits rendered it.
-fn interrupt_payload(run: &Run) -> Value {
+/// What a person is shown, and what an answer calls it.
+fn interrupt_payload(run: &Run) -> (Value, Option<Value>) {
     if !matches!(run.status, RunStatus::WaitingApproval | RunStatus::WaitingAgent) {
-        return json!({});
+        return (json!({}), None);
     }
     let interrupts = run.step_outputs.get("__interrupt__").and_then(Value::as_array);
-    let payload = interrupts.and_then(|all| all.iter().map(|one| &one["value"]).find(|value| value.is_object()));
-    payload.cloned().unwrap_or_else(|| json!({}))
+    let shown = interrupts.and_then(|all| all.iter().find(|one| one["value"].is_object()));
+    shown.map_or_else(|| (json!({}), None), |one| (one["value"].clone(), one.get("request").cloned()))
 }
 
 /// `partial` marks a row of a list: inputs, outputs and state were not read.
@@ -133,7 +134,8 @@ pub fn run_view(run: &Run, partial: bool) -> Value {
     let pause = run.pause.as_ref().filter(|_| matches!(run.status, RunStatus::Running | RunStatus::WaitingQuota));
     let mut state = run.state.clone();
     state.shift_remove(REJECTED);
-    json!({
+    let (payload, request) = interrupt_payload(run);
+    let mut view = json!({
         "id": run.id,
         "workflow_id": run.graph_id,
         "workflow_name": name,
@@ -153,7 +155,7 @@ pub fn run_view(run: &Run, partial: bool) -> Value {
         "action_results": [],
         "execution_results": [],
         "intermediate_outputs": state,
-        "interrupt_payload": interrupt_payload(run),
+        "interrupt_payload": payload,
         "pending_question": run.state.get("_pending_question"),
         "waiting_transition": run.waiting_transition,
         "pause": pause,
@@ -168,7 +170,11 @@ pub fn run_view(run: &Run, partial: bool) -> Value {
         "parent_run_id": run.parent_run_id,
         "dynamic": run.dynamic,
         "dynamic_jobs": {},
-    })
+    });
+    if let Some(request) = request {
+        view["approval_request"] = request;
+    }
+    view
 }
 
 /// [`run_view`] with stored outputs read back, as far as the display budget

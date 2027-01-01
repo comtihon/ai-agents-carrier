@@ -136,8 +136,8 @@ impl Dag<'_> {
             }
             // No retry and no other plan grants a permission; working around
             // it would hide what is missing.
-            let why = self.reason_for_a_person(job_id, outcome);
-            return self.needs_human(&format!("job {job_id}: {why}"));
+            let question = format!("job {job_id}: {}", self.reason_for_a_person(job_id, outcome));
+            return self.stuck(&question, outcome.proposed_solution(), &[job_id.to_owned()]);
         }
         if self.may_retry(job_id) {
             self.queue(job_id, AttemptReason::Retry);

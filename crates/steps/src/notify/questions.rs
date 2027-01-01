@@ -1,6 +1,9 @@
-use carrier_core::ports::{ChatAddon, Messaging, Suspension};
+use std::collections::BTreeMap;
+
+use carrier_core::ports::{ChatAddon, Messaging, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
-use carrier_net::mask::mask_value;
+use carrier_net::jws::{encode, sha256};
+use carrier_net::mask::{mask_value, masker};
 
 use super::text::{numbered, render_payload, truncate, BLOCK_TEXT_LIMIT};
 use super::SuspensionNotifier;
@@ -9,6 +12,12 @@ use crate::template;
 /// Run state that remembers the thread questions of the run are asked in; the
 /// chat webhook finds the waiting run by it.
 const THREAD: &str = "_slack_ask_context_ts";
+/// Leaves room in the message for the solution.
+const QUESTION_LIMIT: usize = 1500;
+/// Blocks for what is decided. Slack also refuses a message whose blocks are too
+/// long together.
+const MAX_SECTIONS: usize = 4;
+const IS_CUT: &str = ":warning: *This is not all of it.* Open the run in carrier and read the rest before you approve.";
 const CHANNEL: &str = "_slack_ask_context_channel";
 
 /// Post questions: with the add-on's own template, into the run's thread, or
@@ -50,7 +59,8 @@ pub(super) async fn decide(
     payload: &Object,
 ) -> Result<Object> {
     let Some((chat, channel)) = target(notifier, addon) else { return Ok(Object::new()) };
-    let plan = payload.get("plan").map(as_text).unwrap_or_default();
+    let stuck = stuck_text(payload);
+    let plan = stuck.or_else(|| payload.get("plan").map(as_text)).unwrap_or_default();
     if let Some(template) = filled(&addon.slack_payload) {
         post_template(notifier, at, addon, chat, &channel, template, &[("plan", &plan), ("questions", "")]).await?;
         return Ok(Object::new());
@@ -60,7 +70,9 @@ pub(super) async fn decide(
     let names: Vec<String> = names.map(Option::unwrap_or_default).collect();
     let text = format!("Decision needed for run {}: {}", at.run_id, names.join("; "));
     let blocks = decision_blocks(notifier, at, payload, &plan, decisions);
-    chat.post(&channel, None, json!({ "text": truncate(&text, BLOCK_TEXT_LIMIT), "blocks": blocks })).await?;
+    // The request of the run is not from the payload.
+    let body = masker().mask_known(json!({ "text": truncate(&text, BLOCK_TEXT_LIMIT), "blocks": blocks }));
+    chat.post(&channel, None, body).await?;
     Ok(Object::new())
 }
 
@@ -122,18 +134,82 @@ fn decision_blocks(
     }
     let lines = decisions.iter().flat_map(decision_lines).collect::<Vec<_>>().join("\n");
     let body = [lines.as_str(), plan, "(no details)"].into_iter().find(|text| !text.is_empty()).unwrap_or_default();
-    let section = |text: &str| json!({ "type": "section", "text": { "type": "mrkdwn", "text": truncate(text, BLOCK_TEXT_LIMIT) } });
-    let mut blocks = vec![section(&head), section(body)];
+    // Before it is split: half a secret would not be recognised.
+    let body = as_text(&masker().mask_known(body.into()));
+    let mut blocks = vec![section(&truncate(&head, BLOCK_TEXT_LIMIT))];
+    blocks.extend(sections(&body));
     if let Some(link) = notifier.run_link(at.run_id) {
         blocks.push(
             json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": format!("<{link}|Open the run>") }] }),
         );
     }
+    let about = format!("{}#{}", at.run_id, request_id(at.token, payload));
     blocks.push(json!({ "type": "actions", "elements": [
-        button("approve", "Approve", "primary", at.run_id),
-        button("reject", "Reject", "danger", at.run_id),
+        button("approve", yes(payload, decisions), "primary", &about),
+        button("reject", "Reject", "danger", &about),
     ] }));
     Value::Array(blocks)
+}
+
+fn section(text: &str) -> Value {
+    json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } })
+}
+
+/// All of `text`, in as many blocks as it takes, or a last one that says that
+/// something is missing: nobody is to approve what they were not shown.
+fn sections(text: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while !rest.trim().is_empty() {
+        if blocks.len() == MAX_SECTIONS {
+            blocks.push(section(IS_CUT));
+            break;
+        }
+        let end = rest.char_indices().nth(BLOCK_TEXT_LIMIT).map_or(rest.len(), |(at, _)| at);
+        // At the end of a line, unless that leaves most of the block empty.
+        let line = rest[..end].rfind('\n').filter(|at| end < rest.len() && *at > end / 2);
+        let (block, more) = rest.split_at(line.unwrap_or(end));
+        blocks.push(section(block));
+        rest = more.trim_start_matches('\n');
+    }
+    blocks
+}
+
+/// Names what a person is asked: the visit of the step, and all they are
+/// shown. An answer that names another request is about something else.
+pub fn request_id(token: u64, payload: &Object) -> String {
+    let shown: BTreeMap<&String, &Value> = payload.iter().filter(|(key, _)| *key != NOT_SENT).collect();
+    let digest = sha256(json!([token, sorted(&json!(shown))]).to_string());
+    encode(&digest[..12])
+}
+
+/// The same for any order of keys: a store may change it.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields: BTreeMap<&String, Value> = fields.iter().map(|(key, value)| (key, sorted(value))).collect();
+            fields.into_iter().map(|(key, value)| (key.clone(), value)).collect::<Object>().into()
+        }
+        Value::Array(all) => all.iter().map(sorted).collect(),
+        other => other.clone(),
+    }
+}
+
+/// What the button that agrees says; the same as in the UI.
+fn yes(payload: &Object, decisions: &[Value]) -> &'static str {
+    let card = Value::Object(payload.clone());
+    let solutions: Vec<&Value> = match card["type"].as_str() {
+        Some("stuck") => vec![&card["solution"]],
+        _ if !decisions.is_empty() && decisions.iter().all(|open| open["kind"] == "stuck") => {
+            decisions.iter().map(|open| &open["payload"]["solution"]["solution"]).collect()
+        }
+        _ => return "Approve",
+    };
+    if solutions.iter().all(|solution| !as_text(solution).is_empty()) {
+        "Apply"
+    } else {
+        "Try again"
+    }
 }
 
 /// A chat button; the callback route tells buttons apart by `action`.
@@ -153,6 +229,7 @@ fn decision_lines(decision: &Value) -> Vec<String> {
     if !question.is_empty() {
         lines.push(format!("> {question}"));
     }
+    lines.extend(solution_lines(&body["solution"]));
     for action in body["actions"].as_array().into_iter().flatten() {
         let text = as_text(&action["text"]);
         match action["kind"].as_str().unwrap_or_default() {
@@ -172,6 +249,32 @@ fn decision_lines(decision: &Value) -> Vec<String> {
         }
     }
     lines
+}
+
+/// A request to agree to a solution, of a `human_approval` step.
+fn stuck_text(payload: &Object) -> Option<String> {
+    if payload.get("type")?.as_str()? != "stuck" {
+        return None;
+    }
+    let question = payload.get("question").map(as_text).unwrap_or_default();
+    let mut lines = Vec::new();
+    // Shown in the UI: a diff cut short would look like all of it. First,
+    // because the end of a long text can be missing.
+    if payload.get("diff").is_some_and(|diff| !as_text(diff).is_empty()) {
+        lines.push("_Open the run to see the exact change before you approve it._".into());
+    }
+    lines.push(truncate(&question, QUESTION_LIMIT));
+    lines.extend(solution_lines(&Value::Object(payload.clone())));
+    Some(lines.join("\n"))
+}
+
+fn solution_lines(solution: &Value) -> Vec<String> {
+    let named = [("do_first", "Do this first"), ("solution", "Proposed solution"), ("then", "After you approve")];
+    let line = |(key, label): (&str, &str)| {
+        let text = as_text(&solution[key]);
+        (!text.is_empty()).then(|| format!("*{label}:* {text}"))
+    };
+    named.into_iter().filter_map(line).collect()
 }
 
 fn job_line(job: &Value) -> String {

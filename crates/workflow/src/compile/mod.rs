@@ -97,6 +97,7 @@ impl Compiler {
             // The engine counts before `when` is looked at; the step node
             // counts only visits that do something.
             max_visits: None,
+            grants_visits: step.config.get("restart_loops") == Some(&true.into()),
             retry: step.retry.as_ref().map_or(RetryPolicy::NONE, retry_policy),
         })
     }
