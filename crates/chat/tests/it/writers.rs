@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use carrier_chat::{Author, Change, Frame};
 use futures::future::join_all;
 
-use crate::support::{begin, inserts, op, says, world, writes};
+use crate::support::{anna, begin, inserts, op, says, world, writes};
 
 /// Each writer is a process of its own, so only the stored versions keep them
 /// apart.
@@ -20,7 +20,7 @@ async fn processes_that_write_at_the_same_time_lose_nothing() {
         async move {
             let chat = world.reopen(chat).await;
             for n in 0..20 {
-                chat.add(&op(format!("{person}-{n}")), says(format!("{person}-{n}"))).await.unwrap();
+                chat.add(&anna(), &op(format!("{person}-{n}")), says(format!("{person}-{n}"))).await.unwrap();
                 if n % 10 == 0 {
                     chat.update_plan(&[begin("Item")], Author::User(person.to_string())).await.unwrap();
                 }

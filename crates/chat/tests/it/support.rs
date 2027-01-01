@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use carrier_chat::{
-    AgentChoice, Chat, ChatStores, Delivery, EntryKind, Frame, NewItem, NewSession, OpId, PermissionOption, PlanOp,
-    ToolCall, ToolKind, ToolStatus,
+    AgentChoice, Author, Chat, ChatStores, Delivery, EntryKind, Frame, NewItem, NewSession, OpId, PermissionOption,
+    PlanOp, ToolCall, ToolKind, ToolStatus,
 };
 use carrier_core::model::Document;
-use carrier_core::ports::{Repository, Versioned};
+use carrier_core::ports::{BlobStore, ByteStream, Repository, Versioned};
 use carrier_core::{Error, Object, Result, Value};
 use carrier_store::memory::MemoryBlobStore;
 use carrier_store::Store;
+use chrono::{DateTime, Utc};
+use futures::{stream, StreamExt, TryStreamExt};
 
 /// What happens to the documents of a world.
 pub struct Traffic {
@@ -20,12 +22,18 @@ pub struct Traffic {
     writes_left: AtomicUsize,
     /// The write it dies at is done, but its answer is lost.
     last_one_lands: AtomicBool,
+    blob_bytes: AtomicU64,
 }
 
 impl Traffic {
     /// Reads of `T` since the last call.
     pub fn reads<T: Document>(&self) -> usize {
         self.reads.lock().unwrap().remove(T::COLLECTION).unwrap_or_default()
+    }
+
+    /// Written to and read from blobs so far.
+    pub fn blob_bytes(&self) -> u64 {
+        self.blob_bytes.load(Ordering::SeqCst)
     }
 
     pub fn die_after(&self, writes: usize, last_one_lands: bool) {
@@ -99,6 +107,34 @@ impl<T: Document> Repository<T> for Watched<T> {
     }
 }
 
+struct WatchedBlobs {
+    inner: MemoryBlobStore,
+    traffic: Arc<Traffic>,
+}
+
+#[async_trait]
+impl BlobStore for WatchedBlobs {
+    async fn write(&self, key: &str, content: ByteStream) -> Result<(String, u64)> {
+        let written = self.inner.write(key, content).await?;
+        self.traffic.blob_bytes.fetch_add(written.1, Ordering::SeqCst);
+        Ok(written)
+    }
+    async fn read(&self, key: &str) -> Result<ByteStream> {
+        let content = self.inner.read(key).await?.try_concat().await?;
+        self.traffic.blob_bytes.fetch_add(content.len() as u64, Ordering::SeqCst);
+        Ok(stream::iter([Ok(content)]).boxed())
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete_prefix(&self, prefix: &str) -> Result<()> {
+        self.inner.delete_prefix(prefix).await
+    }
+    async fn delete_older(&self, prefix: &str, before: DateTime<Utc>) -> Result<u64> {
+        self.inner.delete_older(prefix, before).await
+    }
+}
+
 pub struct World {
     pub store: Store,
     pub blobs: MemoryBlobStore,
@@ -113,6 +149,7 @@ pub fn world() -> World {
         reads: Mutex::default(),
         writes_left: AtomicUsize::new(usize::MAX),
         last_one_lands: AtomicBool::new(false),
+        blob_bytes: AtomicU64::new(0),
     });
     fn watched<T: Document>(store: &Store, traffic: &Arc<Traffic>) -> Arc<dyn Repository<T>> {
         Arc::new(Watched { inner: store.repository(), traffic: Arc::clone(traffic) })
@@ -121,7 +158,7 @@ pub fn world() -> World {
         sessions: watched(&store, &traffic),
         plans: watched(&store, &traffic),
         pages: watched(&store, &traffic),
-        blobs: Arc::new(blobs.clone()),
+        blobs: Arc::new(WatchedBlobs { inner: blobs.clone(), traffic: Arc::clone(&traffic) }),
     };
     World { store, blobs, stores, traffic }
 }
@@ -137,6 +174,10 @@ impl World {
     pub async fn reopen(&self, chat: &Chat) -> Chat {
         Chat::open(self.stores.clone(), chat.id()).await.unwrap()
     }
+}
+
+pub fn anna() -> Author {
+    Author::User("anna".into())
 }
 
 pub fn op(id: impl std::fmt::Display) -> OpId {

@@ -4,7 +4,7 @@ use super::*;
 use crate::event::Append;
 
 fn change(n: u64) -> Event {
-    Event::Append(Append { entry: "1-f1.1.0".into(), offset: n, text: "x".into() })
+    Event::Append(Append { entry: "1-f1.1.0".into(), rev: n + 2, offset: n, text: "x".into() })
 }
 
 #[tokio::test]

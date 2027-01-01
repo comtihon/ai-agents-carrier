@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use carrier_core::ports::{BlobStore, Repository};
@@ -6,15 +8,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::changes::{Change, Frame};
+use crate::changes::Frame;
 use crate::edit::{edit, now};
-use crate::entry::{Entry, EntryKind};
+use crate::entry::{Entry, EntryKind, NoticeLevel};
 use crate::event::{entry_changed, Cursor, Event};
 use crate::live::LiveLog;
 use crate::long_text::LongTexts;
 use crate::once::OpId;
 use crate::origin::{FrameId, Origin};
-use crate::pages::{page_of, EntryPage, Transcript};
+use crate::pages::{page_of, EntryPage, Step, Transcript};
 use crate::plan::{Author, Occasion, Plan, PlanOp};
 use crate::session::{AgentChoice, Connection, Session, SessionState, SessionView, StoredSession};
 
@@ -67,6 +69,23 @@ pub struct Chat {
     /// Held while something is stored and published, so that the log has the
     /// changes in the order they were stored in.
     writing: Mutex<()>,
+    /// Something may have been stored that the log does not have.
+    is_log_behind: AtomicBool,
+}
+
+/// See [`Chat::telling`].
+struct Telling<'a> {
+    chat: &'a Chat,
+    is_told: bool,
+}
+
+impl Drop for Telling<'_> {
+    fn drop(&mut self) {
+        if !self.is_told {
+            self.chat.is_log_behind.store(true, Ordering::Relaxed);
+            self.chat.log.publish(Event::Reset);
+        }
+    }
 }
 
 impl Chat {
@@ -101,7 +120,32 @@ impl Chat {
     fn new(stores: ChatStores, id: String) -> Self {
         let texts = LongTexts { blobs: Arc::clone(&stores.blobs) };
         let transcript = Transcript { session: id.clone(), pages: Arc::clone(&stores.pages), texts };
-        Self { id, stores, transcript, log: LiveLog::default(), writing: Mutex::default() }
+        Self {
+            id,
+            stores,
+            transcript,
+            log: LiveLog::default(),
+            writing: Mutex::default(),
+            is_log_behind: AtomicBool::new(false),
+        }
+    }
+
+    /// Everything that stores a change and publishes it runs in here.
+    ///
+    /// When `work` fails or is dropped halfway, its write may have landed, and
+    /// a repeat finds nothing left to change or publish. So the readers load
+    /// the stored state, and do so again after the next success: the write may
+    /// have landed after they looked.
+    async fn telling<T>(&self, work: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        let mut telling = Telling { chat: self, is_told: false };
+        let result = work.await;
+        // These refuse a change before anything is written.
+        let is_refused = matches!(result, Err(Error::Invalid(_) | Error::Conflict(_) | Error::NotFound(_)));
+        telling.is_told = result.is_ok() || is_refused;
+        if result.is_ok() && self.is_log_behind.swap(false, Ordering::Relaxed) {
+            self.log.publish(Event::Reset);
+        }
+        result
     }
 
     pub fn id(&self) -> &str {
@@ -167,11 +211,11 @@ impl Chat {
     }
 
     /// Add what does not come from the agent: a message of the user, a notice.
-    /// The same `op` adds it once.
-    pub async fn add(&self, op: &OpId, kind: EntryKind) -> Result<Entry> {
+    /// The same `op` of the same sender adds it once.
+    pub async fn add(&self, by: &Author, op: &OpId, kind: EntryKind) -> Result<Entry> {
         let _writing = self.writing.lock().await;
         let hint = self.stored().await?.last_page;
-        let entry = self.insert(hint, Origin::Operation(op), kind).await?;
+        let entry = self.insert(hint, Origin::Operation(by, op), kind).await?;
         self.settle(std::slice::from_ref(&entry), None).await?;
         Ok(entry)
     }
@@ -198,6 +242,11 @@ impl Chat {
     /// received; after an error, or when the process dies in it, send them
     /// again, alone or with others.
     ///
+    /// Frames must follow `last_frame` without a gap: one that changes nothing
+    /// is passed as well, empty. A change its entry cannot take would fail
+    /// again with every replay, so it is left out, and a notice in the
+    /// transcript says so. The notices are not among the entries returned.
+    ///
     /// Several documents change, and any two writes can be the last ones:
     ///
     /// 1. The entries. Each carries its own proof of what it has seen, written
@@ -212,29 +261,57 @@ impl Chat {
         let _writing = self.writing.lock().await;
         let stored = self.stored().await?;
         let current = self.current_connection(&stored, connection)?;
-        let new: Vec<_> = frames.iter().filter(|frame| frame.number > current.last_frame).collect();
-        let Some(last) = new.iter().map(|frame| frame.number).max() else { return Ok(Vec::new()) };
+        let mut last = current.last_frame;
+        let mut new = Vec::new();
+        for frame in frames.iter().filter(|frame| frame.number > current.last_frame) {
+            if frame.number > last + 1 {
+                let (missing, got) = (last + 1, frame.number);
+                return Err(Error::Conflict(format!("frame {got} came without frame {missing}; send them from there")));
+            }
+            if frame.number == last + 1 {
+                new.push(frame);
+                last += 1;
+            }
+        }
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let id_of = |frame: &Frame| FrameId { connection, frame: frame.number };
-        let mut updates: Vec<(&str, Vec<(FrameId, &Change)>)> = Vec::new();
+        let mut updates: Vec<(&str, Vec<Step<'_>>)> = Vec::new();
         for frame in &new {
-            for (entry, change) in &frame.updates {
+            for (n, (entry, change)) in frame.updates.iter().enumerate() {
+                // The place of its notice: behind the inserts, should it be refused.
+                let step = (id_of(frame), frame.inserts.len() + n, change);
                 match updates.iter_mut().find(|(id, _)| id == entry) {
-                    Some((_, changes)) => changes.push((id_of(frame), change)),
-                    None => updates.push((entry, vec![(id_of(frame), change)])),
+                    Some((_, steps)) => steps.push(step),
+                    None => updates.push((entry, vec![step])),
                 }
             }
         }
-        for (entry, changes) in updates {
-            if let Some(changed) = self.transcript.update(entry, &changes).await? {
-                self.log.publish(entry_changed(&changed.before, changed.after));
-            }
+        let mut refused = Vec::new();
+        for (entry, steps) in updates {
+            let update = async {
+                let updated = self.transcript.update(entry, &steps).await?;
+                if let Some(changed) = updated.changed {
+                    self.log.publish(entry_changed(&changed.before, changed.after));
+                }
+                Ok(updated.refused)
+            };
+            refused.extend(self.telling(update).await?);
         }
+        refused.sort_by_key(|(frame, n, _)| (*frame, *n));
         let mut inserted: Vec<Entry> = Vec::new();
         for frame in &new {
             for (n, kind) in frame.inserts.iter().enumerate() {
                 let hint = inserted.last().map_or(stored.last_page, |entry| page_of(entry.pos));
                 inserted.push(self.insert(hint, Origin::Frame(id_of(frame), n), kind.clone()).await?);
+            }
+            for (id, n, error) in refused.iter().filter(|(id, ..)| *id == id_of(frame)) {
+                tracing::error!(session = self.id, frame = id.frame, %error, "left out a change of a chat transcript");
+                let text = format!("A change the agent made here could not be stored and was left out: {error}");
+                let notice = EntryKind::Notice { level: NoticeLevel::Warning, text };
+                self.insert(stored.last_page, Origin::Frame(*id, *n), notice).await?;
             }
         }
         self.settle(&inserted, Some((connection, last))).await?;
@@ -249,10 +326,13 @@ impl Chat {
     }
 
     async fn insert(&self, hint: u64, origin: Origin<'_>, kind: EntryKind) -> Result<Entry> {
-        let plan_item = self.plan().await?.current().map(|item| item.id.clone());
-        let entry = self.transcript.insert(hint, origin, kind, plan_item).await?;
-        self.log.publish(Event::Entry(entry.clone()));
-        Ok(entry)
+        self.telling(async {
+            let plan_item = self.plan().await?.current().map(|item| item.id.clone());
+            let entry = self.transcript.insert(hint, origin, kind, plan_item).await?;
+            self.log.publish(Event::Entry(entry.clone()));
+            Ok(entry)
+        })
+        .await
     }
 
     /// Bring plan and session in line with entries that were just stored; steps
@@ -310,23 +390,33 @@ impl Chat {
             })
             .await?;
         }
-        let changed = self.transcript.change(entry, |kind| answer.fill(kind, by)).await?;
-        let answered = changed.map_or(asked, |changed| changed.after);
-        self.log.publish(Event::Entry(answered.clone()));
-        Ok(answered)
+        self.telling(async {
+            let changed = self.transcript.change(entry, |kind| answer.fill(kind, by)).await?;
+            let answered = changed.map_or(asked, |changed| changed.after);
+            self.log.publish(Event::Entry(answered.clone()));
+            Ok(answered)
+        })
+        .await
     }
 
     async fn edit_plan(&self, change: impl FnMut(&mut Plan) -> Result<()> + Send) -> Result<Plan> {
-        let (plan, changed) = edit(&*self.stores.plans, &self.id, change).await?;
-        if changed {
-            self.log.publish(Event::Plan(plan.clone()));
-            // Goal and progress are part of the session as clients see it.
-            self.log.publish(Event::Session(SessionView::new(self.stored().await?.session, &plan)));
-        }
-        Ok(plan)
+        self.telling(async {
+            let (plan, changed) = edit(&*self.stores.plans, &self.id, change).await?;
+            if changed {
+                self.log.publish(Event::Plan(plan.clone()));
+                // Goal and progress are part of the session as clients see it.
+                self.log.publish(Event::Session(SessionView::new(self.stored().await?.session, &plan)));
+            }
+            Ok(plan)
+        })
+        .await
     }
 
-    async fn edit_session(
+    async fn edit_session(&self, change: impl FnMut(&mut StoredSession) -> Result<()> + Send) -> Result<StoredSession> {
+        self.telling(self.edit_session_untold(change)).await
+    }
+
+    async fn edit_session_untold(
         &self,
         mut change: impl FnMut(&mut StoredSession) -> Result<()> + Send,
     ) -> Result<StoredSession> {

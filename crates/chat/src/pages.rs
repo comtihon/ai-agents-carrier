@@ -7,11 +7,13 @@ use carrier_core::ports::{Repository, Versioned};
 use carrier_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::changes::Change;
+use crate::changes::{Change, ToolUpdate};
 use crate::edit::{now, too_many_races, MAX_RACES};
 use crate::entry::{Entry, EntryKind};
-use crate::long_text::LongTexts;
+use crate::long_text::{LongText, LongTexts};
+use crate::once::REMEMBERED;
 use crate::origin::{frame_of, origin_of, pos_of, FrameId, Origin};
+use crate::plan::Author;
 
 pub(crate) const PAGE: usize = 50;
 /// The most entries one read returns.
@@ -33,6 +35,37 @@ struct StoredEntry {
     entry: Entry,
     /// The last frame that changed it.
     frame: Option<FrameId>,
+    /// Who sent the operation that made it.
+    sender: Option<Author>,
+    #[serde(default)]
+    long: LongText,
+}
+
+impl StoredEntry {
+    fn is_from(&self, origin: Origin<'_>) -> bool {
+        match origin {
+            Origin::Frame(frame, n) => frame_of(&self.entry.id) == Some((frame, n)),
+            Origin::Operation(by, op) => {
+                self.sender.as_ref() == Some(by) && origin_of(&self.entry.id).strip_prefix('o') == Some(op.as_str())
+            }
+        }
+    }
+
+    /// Changes nothing when it refuses.
+    fn apply(&mut self, change: &Change) -> Result<()> {
+        if let (Change::Append(more), Some(blob)) = (change, &mut self.entry.blob) {
+            blob.size += more.len() as u64;
+            self.long.tail.push_str(more);
+            return Ok(());
+        }
+        change.apply(&mut self.entry.kind)?;
+        if matches!(change, Change::Tool(ToolUpdate { output: Some(_), .. })) {
+            // Another text, which may be short.
+            self.entry.blob = None;
+            self.long = LongText::default();
+        }
+        Ok(())
+    }
 }
 
 impl Document for EntryPage {
@@ -63,7 +96,7 @@ impl EntryPage {
         }
     }
 
-    fn into_entries(self) -> impl DoubleEndedIterator<Item = Entry> {
+    fn into_entries(self) -> impl Iterator<Item = Entry> {
         self.entries.into_iter().map(|stored| stored.entry)
     }
 }
@@ -85,6 +118,16 @@ pub(crate) struct Transcript {
 pub(crate) struct Changed {
     pub before: Entry,
     pub after: Entry,
+}
+
+/// One change of a frame, and its place among all the frame does.
+pub(crate) type Step<'a> = (FrameId, usize, &'a Change);
+
+pub(crate) struct Updated {
+    /// `None`: all was applied before, or changes nothing.
+    pub changed: Option<Changed>,
+    /// The steps the entry cannot take, and why. A replay gives the same ones.
+    pub refused: Vec<(FrameId, usize, Error)>,
 }
 
 impl Transcript {
@@ -152,11 +195,15 @@ impl Transcript {
     }
 
     pub async fn entry(&self, id: &str) -> Result<Entry> {
+        self.stored(id).await.map(|stored| stored.entry)
+    }
+
+    async fn stored(&self, id: &str) -> Result<StoredEntry> {
         let page = match pos_of(id) {
             Some(pos) => self.page(page_of(pos)).await?,
             None => None,
         };
-        let found = page.and_then(|page| page.into_entries().find(|entry| entry.id == id));
+        let found = page.and_then(|page| page.entries.into_iter().find(|stored| stored.entry.id == id));
         found.ok_or_else(|| Error::not_found(KIND, id))
     }
 
@@ -164,9 +211,10 @@ impl Transcript {
     pub async fn whole_text(&self, id: &str) -> Result<String> {
         let mut races = 0;
         loop {
-            // A change replaces the blob, so it can be gone although the entry
-            // is not.
-            match self.texts.whole(&self.entry(id).await?).await {
+            // Another text replaces the blob, so it can be gone although the
+            // entry is not.
+            let StoredEntry { entry, long, .. } = self.stored(id).await?;
+            match self.texts.whole(&entry, &long).await {
                 Err(Error::NotFound(_)) if races < MAX_RACES => races += 1,
                 result => return result,
             }
@@ -182,11 +230,12 @@ impl Transcript {
         plan_item: Option<String>,
     ) -> Result<Entry> {
         let mut entry = Entry { id: String::new(), pos: 0, at: now(), rev: 1, plan_item, blob: None, kind };
-        self.texts.shorten(&self.session, &mut entry).await?;
+        let mut long = LongText::default();
+        let written_blob = self.texts.shorten(&self.session, &mut entry, &mut long).await?;
         for _ in 0..MAX_RACES {
             let Tail { number, page } = self.tail(hint).await?;
             if let Some(known) = self.made_by(origin, number, page.as_ref()).await? {
-                self.texts.discard(entry.blob).await;
+                self.texts.discard(written_blob).await;
                 return Ok(known);
             }
             let (number, mut page, version) = match page {
@@ -198,11 +247,11 @@ impl Transcript {
             };
             entry.pos = first_pos(number) + page.entries.len() as u64;
             entry.id = format!("{}-{origin}", entry.pos);
-            let frame = match origin {
-                Origin::Frame(frame, _) => Some(frame),
-                Origin::Operation(_) => None,
+            let (frame, sender) = match origin {
+                Origin::Frame(frame, _) => (Some(frame), None),
+                Origin::Operation(by, _) => (None, Some(by.clone())),
             };
-            page.put(StoredEntry { entry: entry.clone(), frame });
+            page.put(StoredEntry { entry: entry.clone(), frame, sender, long: long.clone() });
             // The page is written as a whole, so a position is never taken
             // twice and never left out.
             let written = match version {
@@ -226,22 +275,24 @@ impl Transcript {
         mut number: u64,
         tail: Option<&Versioned<EntryPage>>,
     ) -> Result<Option<Entry>> {
-        let last = number;
+        let forgotten = now() - REMEMBERED;
         let mut page = tail.map(|tail| tail.item.clone());
         while let Some(current) = page {
-            for entry in current.into_entries().rev() {
-                if origin_of(&entry.id) == origin.to_string() {
-                    return Ok(Some(entry));
+            for stored in current.entries.into_iter().rev() {
+                if stored.is_from(origin) {
+                    return Ok(Some(stored.entry));
                 }
-                // Frames come in order, so an older one ends the search.
-                if let (Origin::Frame(frame, n), Some(found)) = (origin, frame_of(&entry.id)) {
-                    if found < (frame, n) {
-                        return Ok(None);
-                    }
+                let is_too_old = match origin {
+                    // Frames come in order.
+                    Origin::Frame(frame, n) => frame_of(&stored.entry.id).is_some_and(|found| found < (frame, n)),
+                    // No repeat comes later than that.
+                    Origin::Operation(..) => stored.entry.at < forgotten,
+                };
+                if is_too_old {
+                    return Ok(None);
                 }
             }
-            // A repeated operation follows soon after the first try.
-            if number == 1 || (matches!(origin, Origin::Operation(_)) && number < last) {
+            if number == 1 {
                 break;
             }
             number -= 1;
@@ -250,26 +301,44 @@ impl Transcript {
         Ok(None)
     }
 
-    /// Apply those `changes` of frames that `id` has not seen. `None`: all of
-    /// them were applied before, or change nothing.
-    pub async fn update(&self, id: &str, changes: &[(FrameId, &Change)]) -> Result<Option<Changed>> {
-        self.edit(id, |stored| {
-            let seen = stored.frame;
-            let new = changes.iter().filter(|(frame, _)| seen.is_none_or(|seen| *frame > seen));
-            let kind = stored.entry.kind.clone();
-            for (frame, change) in new {
-                change.apply(&mut stored.entry.kind)?;
-                stored.frame = Some(*frame);
+    /// Apply those `steps` of frames that `id` has not seen.
+    pub async fn update(&self, id: &str, steps: &[Step<'_>]) -> Result<Updated> {
+        let mut is_there = false;
+        let mut refused = Vec::new();
+        let edited = self.edit(id, |stored| {
+            is_there = true;
+            refused.clear();
+            let before = stored.clone();
+            for (frame, n, change) in steps {
+                let is_new = before.frame.is_none_or(|seen| *frame > seen);
+                let applied = match is_new {
+                    true => stored.apply(change),
+                    false => change.apply(&mut stored.entry.kind.clone()),
+                };
+                match applied {
+                    Err(error) => refused.push((*frame, *n, error)),
+                    Ok(()) if is_new => stored.frame = Some(*frame),
+                    Ok(()) => {}
+                }
             }
-            if stored.entry.kind == kind {
-                stored.frame = seen;
+            if stored.entry == before.entry && stored.long == before.long {
+                stored.frame = before.frame;
             }
             Ok(())
-        })
-        .await
+        });
+        let edited = edited.await;
+        let changed = match edited {
+            Err(error @ Error::NotFound(_)) if !is_there => {
+                refused = steps.iter().map(|(frame, n, _)| (*frame, *n, error.clone())).collect();
+                None
+            }
+            changed => changed?,
+        };
+        Ok(Updated { changed, refused })
     }
 
-    /// Change an entry for a person or carrier.
+    /// Change an entry for a person or carrier, all but its text: `change`
+    /// sees only the beginning of a long one.
     pub async fn change(
         &self,
         id: &str,
@@ -278,7 +347,7 @@ impl Transcript {
         self.edit(id, |stored| change(&mut stored.entry.kind)).await
     }
 
-    /// `change` sees the whole text and runs again when someone was faster.
+    /// `change` runs again when someone was faster.
     async fn edit(
         &self,
         id: &str,
@@ -289,34 +358,24 @@ impl Transcript {
         for _ in 0..MAX_RACES {
             let Versioned { item: mut page, version } =
                 self.pages.get_versioned(&page_id).await?.ok_or_else(missing)?;
-            let stored = page.entries.iter().find(|stored| stored.entry.id == id).ok_or_else(missing)?;
-            let before = stored.entry.clone();
-            let mut whole = stored.clone();
-            if before.blob.is_some() {
-                let text = match self.texts.whole(&before).await {
-                    // Replaced since the page was read.
-                    Err(Error::NotFound(_)) => continue,
-                    text => text?,
-                };
-                if let Some(short) = whole.entry.kind.text_mut() {
-                    *short = text;
-                }
-            }
-            let mut after = whole.clone();
+            let before = page.entries.iter().find(|stored| stored.entry.id == id).ok_or_else(missing)?.clone();
+            let mut after = before.clone();
             change(&mut after)?;
-            if after == whole {
+            if after == before {
                 return Ok(None);
             }
             after.entry.rev += 1;
-            self.texts.shorten(&self.session, &mut after.entry).await?;
+            let written_blob = self.texts.shorten(&self.session, &mut after.entry, &mut after.long).await?;
             page.put(after.clone());
-            // After an error it is unknown whether the page was written, so
-            // both blobs stay.
+            let (before, after) = (before.entry, after.entry);
+            // After an error it is unknown whether the page was written, so all
+            // blobs stay.
             if self.pages.replace_version(&page, &version).await? {
-                self.texts.discard(before.blob.clone()).await;
-                return Ok(Some(Changed { before, after: after.entry }));
+                let key = |entry: &Entry| entry.blob.as_ref().map(|blob| blob.key.clone());
+                self.texts.discard(key(&before).filter(|old| key(&after).as_ref() != Some(old))).await;
+                return Ok(Some(Changed { before, after }));
             }
-            self.texts.discard(after.entry.blob).await;
+            self.texts.discard(written_blob).await;
         }
         Err(too_many_races(KIND, id))
     }
@@ -347,6 +406,8 @@ mod tests {
                 kind: EntryKind::Agent { text: text.into(), is_open: true },
             },
             frame: None,
+            sender: None,
+            long: LongText::default(),
         };
         let mut page = EntryPage { id: "s:1".into(), entries: Vec::new() };
         for (rev, text) in [(1, "a"), (3, "abc"), (2, "ab"), (3, "other")] {

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 const NAMESPACE: &str = "chat_operations";
 /// How long a repeat still gets the first result.
-const REMEMBERED: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const REMEMBERED: Duration = Duration::from_secs(24 * 60 * 60);
 /// A claim outlives the work it protects: when the process dies, a repeat may
 /// try again after it, and never while the first one is still at work.
 const CLAIMED: Duration = Duration::from_secs(60);
@@ -29,6 +29,10 @@ impl OpId {
             return Err(Error::Invalid("op_id must be 1 to 64 letters, digits, '-' or '_'".into()));
         }
         Ok(Self(text.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 

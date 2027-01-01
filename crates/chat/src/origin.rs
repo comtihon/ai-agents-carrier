@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::once::OpId;
+use crate::plan::Author;
 
 /// A frame of one session. A later connection counts from 1 again, so the
 /// connection comes first in the order.
@@ -18,14 +19,16 @@ pub(crate) struct FrameId {
 pub(crate) enum Origin<'a> {
     /// The n-th entry a frame inserts.
     Frame(FrameId, usize),
-    Operation(&'a OpId),
+    /// Clients choose their ids apart from each other, so only the sender makes
+    /// one unique.
+    Operation(&'a Author, &'a OpId),
 }
 
 impl fmt::Display for Origin<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Frame(id, n) => write!(f, "f{}.{}.{n}", id.connection, id.frame),
-            Self::Operation(op) => write!(f, "o{op}"),
+            Self::Operation(_, op) => write!(f, "o{op}"),
         }
     }
 }

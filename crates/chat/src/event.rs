@@ -27,6 +27,9 @@ pub enum Event {
 pub struct Append {
     /// Its id.
     pub entry: String,
+    /// Of the entry with this text. It fits only an entry with the `rev` before:
+    /// one whose text was replaced meanwhile may have the right length as well.
+    pub rev: u64,
     /// Where `text` belongs, in UTF-16 code units: that is what `length` of a
     /// JavaScript string counts.
     pub offset: u64,
@@ -44,7 +47,12 @@ pub(crate) fn entry_changed(before: &Entry, after: Entry) -> Event {
             text.push_str(more);
             if before.blob.is_none() && same == after.kind {
                 let offset = old.encode_utf16().count() as u64;
-                return Event::Append(Append { entry: after.id.clone(), offset, text: more.to_owned() });
+                return Event::Append(Append {
+                    entry: after.id.clone(),
+                    rev: after.rev,
+                    offset,
+                    text: more.to_owned(),
+                });
             }
         }
     }

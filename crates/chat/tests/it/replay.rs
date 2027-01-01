@@ -4,7 +4,7 @@
 use carrier_chat::{Author, Change, Chat, Entry, EntryKind, Frame, ItemStatus, SessionState, ToolStatus, ToolUpdate};
 use carrier_core::{Error, Result};
 
-use crate::support::{asks, begin, inserts, op, runs, says, world, writes, World};
+use crate::support::{anna, asks, begin, inserts, op, runs, says, world, writes, World};
 
 const FRAMES: u64 = 5;
 
@@ -36,7 +36,7 @@ async fn frame(chat: &Chat, number: u64) -> Result<Frame> {
 }
 
 /// Send what is missing, as the proxy does after a connection is taken up.
-async fn play(chat: &Chat) -> Result<()> {
+pub async fn play(chat: &Chat) -> Result<()> {
     let connection = chat.connect("c").await?;
     for number in connection.last_frame + 1..=FRAMES {
         chat.apply(connection.number, &[frame(chat, number).await?]).await?;
@@ -48,7 +48,7 @@ async fn prepared(world: &World) -> Chat {
     let chat = world.chat().await;
     chat.update_plan(&[begin("Build")], Author::Agent).await.unwrap();
     for n in 1..=48 {
-        chat.add(&op(n), says("x")).await.unwrap();
+        chat.add(&anna(), &op(n), says("x")).await.unwrap();
     }
     chat
 }

@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use carrier_chat::{OpId, Operations};
+use carrier_chat::{Author, OpId, Operations};
 use carrier_core::{json, Error, Result};
 
-use crate::support::{op, says, world};
+use crate::support::{anna, op, says, world};
 
 #[tokio::test(start_paused = true)]
 async fn an_operation_is_done_once() {
@@ -47,11 +47,24 @@ async fn an_operation_that_failed_or_hung_may_be_repeated() {
 async fn a_message_sent_again_is_there_once() {
     let world = world();
     let chat = world.chat().await;
-    let first = chat.add(&op("m"), says("Hello")).await.unwrap();
-    for n in 0..60 {
-        chat.add(&op(n), says("x")).await.unwrap();
+    let first = chat.add(&anna(), &op("m"), says("Hello")).await.unwrap();
+    // An agent can write that much before the client tries again.
+    for n in 0..120 {
+        chat.add(&anna(), &op(n), says("x")).await.unwrap();
     }
-    assert_eq!(chat.add(&op("m"), says("Hello")).await.unwrap(), first);
+    assert_eq!(chat.add(&anna(), &op("m"), says("Hello")).await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn two_people_may_use_the_same_op_id() {
+    let world = world();
+    let chat = world.chat().await;
+    let ben = Author::User("ben".into());
+    let first = chat.add(&anna(), &op(1), says("hi")).await.unwrap();
+    let second = chat.add(&ben, &op(1), says("yo")).await.unwrap();
+    assert_eq!((second.pos, &second.kind), (2, &says("yo")));
+    assert_eq!(chat.add(&anna(), &op(1), says("hi")).await.unwrap(), first);
+    assert_eq!(chat.add(&ben, &op(1), says("yo")).await.unwrap(), second);
 }
 
 #[test]
