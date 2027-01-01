@@ -332,6 +332,9 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   `Authorization: …`), are masked in everything the agent says before it is stored, in errors too. Text that
   could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in
   part. What the user writes is kept and sent to the agent as it is.
+- A permission request shows everything the agent says about the call, and says so when it is cut (at 16384
+  characters). There a value is hidden by its name only if it cannot be anything that runs, so
+  `token="$(…)"` and `--api-key …` stay visible: nobody should allow what they cannot see.
 
 ## Settings
 

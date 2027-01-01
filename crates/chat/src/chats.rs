@@ -246,9 +246,6 @@ impl Chats {
 
     pub async fn answer(&self, caller: &Caller, id: &str, op: &OpId, entry: &str, answer: Answer) -> Result<Entry> {
         let (open, stored) = self.of(caller, id).await?;
-        if stored.is_closed() {
-            return Err(Error::Conflict("this session is closed".into()));
-        }
         let body = json!(["answer", entry, answer]);
         if body.to_string().len() > MAX_ANSWERS {
             return Err(Error::Invalid(format!("the answer is longer than {MAX_ANSWERS} bytes")));
@@ -256,7 +253,13 @@ impl Chats {
         // To allow something is as much as to ask for it.
         self.backend.check(caller, &stored.session.agent).await?;
         let by = name_of(caller);
-        let give = open.chat.answer(entry, &answer, &by);
+        // A repeat gets its first result, also when the session is closed now.
+        let give = async {
+            if stored.is_closed() {
+                return Err(Error::Conflict("this session is closed".into()));
+            }
+            open.chat.answer(entry, &answer, &by).await
+        };
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, give).await?;
         self.tell(&open);
         Ok(entry)

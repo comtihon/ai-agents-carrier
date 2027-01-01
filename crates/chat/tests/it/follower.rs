@@ -188,6 +188,12 @@ async fn a_question_can_be_answered_after_a_restart() {
     machine.says(Update::Ended(End::Done));
     second.reaches(&id, SessionState::Idle).await;
     assert_eq!(machine.agent().answers, [(json!(7), Some("allow".into()))]);
+
+    second.chats.close(&user("anna"), &id).await.unwrap();
+    let repeated = second.chats.answer(&user("anna"), &id, &op("yes"), &question.id, allow.clone()).await;
+    assert_eq!(repeated.unwrap().id, question.id);
+    let new = second.chats.answer(&user("anna"), &id, &op("again"), &question.id, allow).await;
+    assert!(matches!(new, Err(Error::Conflict(_))), "{new:?}");
 }
 
 #[tokio::test(start_paused = true)]

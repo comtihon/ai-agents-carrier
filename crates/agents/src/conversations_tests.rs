@@ -119,6 +119,16 @@ async fn an_agent_is_ended_when_its_machine_is_here() {
     assert_eq!(conversations.end(&json!(working())).await.unwrap(), None, "there is no such machine any more");
 }
 
+#[tokio::test(start_paused = true)]
+async fn no_second_agent_starts_beside_one_that_may_still_work() {
+    let bench = Bench::new().await;
+    let conversations = conversations(&bench, on_m()).await;
+    let Err(Error::Unavailable(why)) = conversations.open("1", "a", None, Some(&json!(working()))).await else {
+        panic!("the machine confirmed nothing")
+    };
+    assert!(why.contains("has not ended"), "{why}");
+}
+
 /// The definition names another machine or agent now.
 #[tokio::test(start_paused = true)]
 async fn an_agent_at_another_place_is_ended_and_not_taken_up() {

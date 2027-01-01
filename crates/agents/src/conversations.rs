@@ -16,7 +16,7 @@ use crate::acp::session::talk::{revoke, Subject, TalkPlace};
 pub use crate::acp::session::talk::{Ended, Heard, Said, Talk};
 use crate::acp::session::Session;
 use crate::acp::site::Site;
-pub use crate::acp::summary::{certain_len, redact, redact_broken_off, redact_named};
+pub use crate::acp::summary::{certain_len, redact, redact_broken_off, redact_named, redact_request};
 use crate::acp::DialError;
 use crate::concurrency::{acp_agent, Entry, Slot};
 use crate::model::Runner;
@@ -156,7 +156,12 @@ impl Conversations {
         if let Some(place) = &earlier {
             // An agent left behind by a process that ended, or by a change of
             // the definition.
-            self.stop(place).await?;
+            let is_gone = self.stop(place).await?;
+            if !is_gone && is_at(place, &agent, &runner) {
+                // Two agents must not work in one directory.
+                let what = "the machine has not ended the agent of the last turn yet, try again";
+                return Err(Error::Unavailable(what.into()));
+            }
         }
         // An agent moved to another machine has neither files nor session there.
         let earlier = earlier.filter(|place| is_at(place, &agent, &runner));
