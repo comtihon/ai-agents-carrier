@@ -1331,7 +1331,7 @@ requests too), `installation_id` to the event's, else the installation
 connected for the repository. `app` (not a template) names an
 [additional App](#additional-apps) that writes instead of the main one, for
 `comment`, labels, `merge`, `sync_branch`, `forward_base`, `submit_review`, `dismiss_reviews`
-and the operations on changes. All
+and the operations on changes; for `read_change` it is the App whose reviews count. All
 others are `{key}` templates; set `repo` and
 `number` in a workflow not started by a rule. The result is under
 `output_key` (default the step id) as `{ok, operation, repo, number,
@@ -1688,6 +1688,88 @@ a person. It changes nothing:
 The result also has `base_sha`, `reason` (a sentence for a person, empty when `current`) and
 `rounds_left`, how often this step may still run in this run: go back to `sync_branch` only while it is
 above 0, because a step that exceeds its `max_loops` fails the run.
+
+**`operation: read_change`**{#github-steps-read-change} reads a pull request once, without an agent, so
+that the agents of a later step get it in their first prompt and need not clone, diff and ask GitHub
+themselves. It changes nothing:
+
+```yaml
+- id: change
+  type: github
+  operation: read_change
+  expected_head_sha: "{look.result.head_sha}"       # optional
+  expected_base_branch: "{look.result.base_branch}" # optional
+  max_chars: 100000                                 # of each text; default 100000, 5000 to 500000
+  # app: approvals                                  # the App of your submit_review steps
+  # wait_seconds: 300                               # how long to try again; default 300, at most 7200
+  # poll_seconds: 15                                # default 15
+```
+
+Put `{change.result.text}` into the prompt or the `request_template` of the agents.
+
+```json
+{"status": "read", "reason": null, "head_sha": "…", "base_branch": "staging",
+ "title": "…", "description": "…",
+ "files": [{"path": "src/a.rs", "status": "modified", "added": 10, "removed": 2, "diff": "full", "reason": null},
+           {"path": "Cargo.lock", "status": "modified", "added": 90, "removed": 88, "diff": "none", "reason": "lock_file"}],
+ "complete": true, "only_locks_or_versions": false,
+ "text": "…",
+ "previous": {"commit": "…", "verdict": "request_changes", "dismissed": false, "text": "…"},
+ "since": {"reason": null, "files": [], "text": "…"}}
+```
+
+- `text` has the title, the description, carrier's last review if there is one, the list of files and
+  the diff. What a file's `diff` is: `full`, `part` or `none`, with a `reason` unless it is `full`:
+
+| `reason` | Meaning |
+|---|---|
+| `lock_file` | Known by its exact name, such as `Cargo.lock`. |
+| `vendored` | In `vendor` or `third_party` at the root, in `vendor/<host>/`, `node_modules` or `bower_components`. |
+| `generated` | By its name, such as `*.min.js`, `*.pb.go` or `*.generated.*`. What a file says about itself does not count. |
+| `binary`, `no_text` | GitHub shows no changed text: a picture, or a file that is empty, was only moved or got another mode. |
+| `too_large` | GitHub does not show the diff, or cut it off. |
+| `limit` | It did not fit into `max_chars`. |
+
+- A diff is cut only between files and between hunks. As many files as possible are whole, the smallest
+  first; of the others come the hunks that fit. The text says at its beginning how many diffs are
+  missing, in the list which and why, and that the agent has to read them itself. A description, an
+  earlier review and a list of files that are longer than a fifth of `max_chars` are cut, and the text
+  says so; `description` and `files` in the result are whole.
+- `complete` is `false` when a diff is missing because of its size, or GitHub did not list all files (it
+  lists 3000). Lock, generated, vendored and binary files leave it `true`.
+- `only_locks_or_versions` is `true` only when every changed file is a lock file that was changed in
+  place. A changed manifest makes it `false`, whatever changed in it. It does not say that the lock file
+  is harmless: nobody compared it with its manifest.
+- `previous` is the last review with a text by the App that `app` names, else by the main one; of nobody
+  else, and `null` when somebody else edited it. `verdict` is that of `submit_review`, also after the
+  review was taken back (`dismissed`). Everything that writes as this App counts as carrier, an agent's
+  review too: another reason to give reviews as an [additional App](#additional-apps).
+- `since.text` is for a second review: title, description, that review, and the files and the diff from
+  its commit to the head. It is empty unless that is certainly all that is new. Then `since.reason` says
+  why, and the whole change has to be reviewed:
+
+| `since.reason` | Meaning |
+|---|---|
+| `no_review` | The App has not reviewed it. |
+| `edited` | Somebody else edited the review. |
+| `same_commit` | The review is about this very commit. |
+| `rebased` | The reviewed commit is not in the branch any more. |
+| `base_changed` | The pull request got another base branch, even if it has the old one again. |
+| `base_merged` | There is a merge commit since, of the base branch or another one. |
+| `too_large` | 300 files, more than 250 commits, or a diff that does not fit. |
+| `unknown` | GitHub did not say what it takes to know. |
+
+- The result is about exactly one commit and base branch. They are looked at before and after the rest;
+  if something changed, title and description included, everything is read again, until `wait_seconds`
+  are over and the step fails. When the pull request is not at `expected_head_sha` or
+  `expected_base_branch`, `status` is `outdated` with a `reason`, and nothing else is read: route on it.
+  An expected value that renders to nothing never matches.
+- **All of it was written by others.** In `text` and `since.text` every line of carrier begins with a mark
+  that is made up for each text and is not in the content, so no description and no file can end its
+  section or pass for carrier. The other fields have no such mark: use them in conditions, not in prompts.
+  Secrets carrier knows are masked.
+- The App needs what `check_mergeable` needs too: **Pull requests** and **Contents: read**. A closed pull
+  request ends the run like `check_pr_open`.
 
 **`operation: check_base`** says whether the red checks of a pull request fail on
 its base branch, too ([why](#broken-base)). It waits for them (`wait_seconds`,

@@ -771,7 +771,8 @@ Acts as the connected GitHub App, without an agent: `get_issue` (default),
 (no conflicts, the expected head, and what its checks say), `check_base` (do the
 red checks fail on the base branch, too?), `retry_checks` (run those again that
 failed because of the runner), `check_moved` (did the base branch move on during
-the work and do harm?) or `fix_base` (one pull request that repairs it). Fields and output
+the work and do harm?), `read_change` (description, files and diff as one text for the
+prompts of agents) or `fix_base` (one pull request that repairs it). Fields and output
 are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 ```yaml
@@ -784,7 +785,7 @@ are documented in [GitHub: the `github` step](github.md#the-github-step).
 
 **Writes:** `{ok, operation, repo, number, result}` under `output_key` (default
 the step id). **Failure:** a GitHub error fails the run unless `ignore_errors`
-is set. `merge`, `sync_branch`, `check_mergeable`, `check_base`, `retry_checks`, `check_moved` and `fix_base` may
+is set. `merge`, `sync_branch`, `check_mergeable`, `check_base`, `retry_checks`, `check_moved`, `read_change` and `fix_base` may
 wait; the run survives a restart meanwhile. They and `check_pr_open` end the run as cancelled when
 the pull request is closed, except that `merge` fails.
 
