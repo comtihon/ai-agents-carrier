@@ -39,8 +39,8 @@ pub struct RunUsage {
 
 fn outcome(run: &Run) -> Option<&'static str> {
     Some(match run.outcome()? {
-        RunOutcome::Succeeded => "succeeded",
-        RunOutcome::CompletedWithErrors | RunOutcome::Failed => "failed",
+        RunOutcome::Succeeded | RunOutcome::CompletedWithErrors => "succeeded",
+        RunOutcome::Failed => "failed",
         RunOutcome::Cancelled => "cancelled",
         RunOutcome::Rejected => "rejected",
     })

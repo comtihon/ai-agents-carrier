@@ -38,6 +38,11 @@ all of the `days`. The preview says how many are kept for that. A use that could
 not be written to the statistics is missing there, so an item may look older
 than it is; pin what must not go.
 
+`successful` means every run that succeeded, also one with ignored failures
+(`completed_with_errors`, see [Run status and
+outcome](workflows.md#run-status-and-outcome)); `failed` means runs that ended
+`failed`. Cancelled and rejected runs are neither.
+
 Runs are deleted when every condition that is set holds (`and`), or one of them
 (`or`). `keep_latest` counts ended runs per workflow. Those are kept whatever
 else holds, also with `or`.

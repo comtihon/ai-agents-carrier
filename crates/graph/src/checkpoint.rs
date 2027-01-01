@@ -31,12 +31,22 @@ pub struct Fork {
     pub node: String,
 }
 
-/// A first-wins fan-in that another branch passed first. The branch ends when
+/// A fan-in that the run passed without this branch. The branch ends when
 /// it gets there, unless it goes through `fan_out` again: that is a new race.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LostRace {
     pub fan_in: String,
     pub fan_out: String,
+}
+
+/// A failure of a step that a fan-in let the run go past.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tolerated {
+    pub error: String,
+    /// What the step's branch does not reach any more, should it run again:
+    /// the run went on from there without it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub lost: BTreeSet<LostRace>,
 }
 
 /// One active branch of a run: the node it stands at and how far it got.
@@ -90,6 +100,9 @@ pub struct Checkpoint {
     /// Why a step cancelled the run ([`crate::NodeError::CancelRun`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled: Option<String>,
+    /// The steps whose last result is a failure the run went past.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tolerated: BTreeMap<String, Tolerated>,
     pub next_id: u64,
     pub updated_at: DateTime<Utc>,
 }
@@ -104,6 +117,7 @@ impl Checkpoint {
             tokens: Vec::new(),
             visits: BTreeMap::new(),
             cancelled: None,
+            tolerated: BTreeMap::new(),
             next_id: 1,
             updated_at: Utc::now(),
         };
@@ -133,6 +147,14 @@ impl Checkpoint {
             token.scratch = None;
             token.recovered = false;
         }
+    }
+
+    /// Add a branch that runs the failed step `node` once more. If the run went
+    /// past the failure at a fan-in, the branch ends there: what comes after is
+    /// done already.
+    pub fn run_again(&mut self, node: &str) {
+        let lost = self.tolerated.get(node).map(|failure| failure.lost.clone()).unwrap_or_default();
+        self.spawn(node).lost = lost;
     }
 
     /// Whether a branch ever stood at `node`, since the run was last moved.

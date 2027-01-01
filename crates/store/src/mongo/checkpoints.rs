@@ -101,6 +101,7 @@ impl Checkpointer for MongoCheckpointer {
             tokens: checkpoint.tokens.clone(),
             visits: checkpoint.visits.clone(),
             cancelled: checkpoint.cancelled.clone(),
+            tolerated: checkpoint.tolerated.clone(),
             next_id: checkpoint.next_id,
             updated_at: checkpoint.updated_at,
         };

@@ -29,11 +29,11 @@ pub(super) fn is_wanted_gone(rule: &RunRule, run: &Run, newer: usize, now: DateT
         return false;
     }
     let outcome = run.outcome();
-    let failed = matches!(outcome, Some(RunOutcome::Failed | RunOutcome::CompletedWithErrors));
+    let successful = matches!(outcome, Some(RunOutcome::Succeeded | RunOutcome::CompletedWithErrors));
     let conditions = [
         beyond,
-        rule.successful.then_some(outcome == Some(RunOutcome::Succeeded)),
-        rule.failed.then_some(failed),
+        rule.successful.then_some(successful),
+        rule.failed.then_some(outcome == Some(RunOutcome::Failed)),
         rule.older_than.map(|age| run.updated_at < age.before(now)),
     ];
     let mut set = conditions.into_iter().flatten().peekable();
@@ -275,7 +275,8 @@ mod tests {
         let only = |field: &str| json!({"enabled": true, field: true});
         let mut errors = run(RunStatus::Completed, 1);
         errors.step_statuses.insert("s".into(), StepStatus::Failed);
-        assert!(gone(only("failed"), &errors, 0) && !gone(only("successful"), &errors, 0));
+        // Its author chose to ignore that failure.
+        assert!(gone(only("successful"), &errors, 0) && !gone(only("failed"), &errors, 0));
         for status in [RunStatus::Cancelled, RunStatus::Rejected] {
             assert!(!gone(only("failed"), &run(status, 1), 0) && !gone(only("successful"), &run(status, 1), 0));
         }

@@ -41,6 +41,22 @@ async fn the_steps_see_how_the_run_ended() {
 }
 
 #[tokio::test]
+async fn the_steps_see_a_failure_that_did_not_stop_the_run() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "a", "type": "work", "record_fail": "boom", "next": "in"},
+        {"id": "in", "type": "join", "failure_policy": "or"},
+    ]);
+    let run = run(&world, steps, json!([{"id": "tell", "type": "notify"}])).await;
+    assert_eq!(run.state["_on_finish"]["status"], "failed");
+    let seen = world.script.seen("tell");
+    assert_eq!(
+        (&seen["run_status"], &seen["run_error"], &seen["failed_step"]),
+        (&json!("failed"), &json!("step 'a' failed: boom"), &json!("a"))
+    );
+}
+
+#[tokio::test]
 async fn a_failing_step_neither_stops_the_next_nor_changes_the_status() {
     let world = World::new();
     let finish = json!([

@@ -7,13 +7,14 @@ use carrier_core::{Error, Object, Result};
 use carrier_graph::{Checkpoint, Command};
 
 use super::admission::Turn;
-use super::document::{fail_step, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
+use super::document::{fail_step, failures, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
 use crate::on_finish::SUBJECT_GONE;
 
 impl RunService {
     /// Continue a failed run at the step that failed; finished steps are kept.
+    /// One that came to its end past a failure runs only the failed steps again.
     pub async fn retry(&self, caller: &Caller, run_id: &str) -> Result<Run> {
         require_control(caller)?;
         let run = self.get(caller, run_id).await?;
@@ -32,9 +33,14 @@ impl RunService {
             // An answer to a question that is going to be asked again.
             self.0.mailbox.clear(run_id).await?;
             let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
-            let Some(checkpoint) = stored.or(seed::checkpoint(&run, &workflow.steps, graph.as_ref())) else {
+            let Some(mut checkpoint) = stored.or(seed::checkpoint(&run, &workflow.steps, graph.as_ref())) else {
                 return Ok(Command::Start(seed::rebuilt_state(&run, &workflow.steps)));
             };
+            if checkpoint.tokens.is_empty() {
+                let mut ended = run.clone();
+                show_passed(&mut ended, &checkpoint);
+                failures(&ended).iter().for_each(|(step, _)| checkpoint.run_again(step));
+            }
             checkpoints.commit(&seed::rewind(checkpoint.clone())).await.map_err(Error::internal)?;
             stood = Some(checkpoint);
             Ok(Command::Recover)

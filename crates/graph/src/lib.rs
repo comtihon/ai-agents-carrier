@@ -29,7 +29,7 @@ mod memory;
 mod node;
 mod replay;
 
-pub use checkpoint::{Checkpoint, Checkpointer, Fork, LostRace, StoreError, Token, TokenStatus};
+pub use checkpoint::{Checkpoint, Checkpointer, Fork, LostRace, StoreError, Token, TokenStatus, Tolerated};
 pub use control::{control, Inbox, ResumeError, RunHandle};
 pub use engine::{Command, Engine, Event, NullObserver, Observer, Progress, StepResult, Suspended};
 pub use error::{EngineError, StepFailure};

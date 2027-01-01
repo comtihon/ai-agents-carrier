@@ -6,7 +6,7 @@ use std::sync::Arc;
 use carrier_auth::access::Catalog;
 use carrier_auth::directory::{Directory, Team, User};
 use carrier_core::model::{
-    AgentDefinition, Caller, Permission, Run, RunKind, RunStatus, Subject, TeamRole, WorkflowDefinition,
+    AgentDefinition, Caller, Permission, Run, RunKind, RunStatus, StepStatus, Subject, TeamRole, WorkflowDefinition,
 };
 use carrier_core::ports::{MaintenanceJob, RunListener, UsageCount, UsageKey, UsageKind, UsageLog, UsageRecord};
 use carrier_core::{json, Error, Object, Value};
@@ -182,6 +182,27 @@ async fn a_run_counts_once_with_its_last_outcome() {
     let day = Question { period: Period::Day, ..WEEK };
     let answer = world.statistics.runs(&anna(), day, 10, &[]).await.unwrap();
     assert_eq!((&answer["bucket"], seen(&answer)), (&json!("hour"), (json!(1), json!(0))));
+}
+
+/// Ignored failures were counted as failures once: such a run, run again, is
+/// taken back from where it was counted.
+#[tokio::test]
+async fn a_run_with_ignored_failures_succeeded() {
+    let world = world().await;
+    let counts = RunUsage::new(Arc::clone(&world.ledger));
+    let mut ignored = run("1", "open", RunStatus::Completed, 5);
+    ignored.step_statuses.insert("s".into(), StepStatus::Failed);
+    let seen = async || {
+        let answer = world.statistics.runs(&admin(), WEEK, 10, &[]).await.unwrap();
+        (answer["totals"]["succeeded"].clone(), answer["totals"]["failed"].clone())
+    };
+    counts.ended(&ignored).await.unwrap();
+    assert_eq!(seen().await, (json!(1), json!(0)));
+
+    counts.ended(&run("2", "open", RunStatus::Failed, 5)).await.unwrap();
+    assert_eq!(seen().await, (json!(1), json!(1)));
+    counts.ended(&Run { id: "2".into(), ..ignored }).await.unwrap();
+    assert_eq!(seen().await, (json!(2), json!(0)));
 }
 
 #[tokio::test]

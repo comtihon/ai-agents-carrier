@@ -138,6 +138,38 @@ async fn a_retry_keeps_how_the_steps_before_it_ended() {
     assert_eq!((run.status, run.step_statuses["slow"]), (RunStatus::Completed, StepStatus::Finished));
 }
 
+#[tokio::test]
+async fn a_failure_a_fan_in_let_pass_is_known_after_a_crash() {
+    let steps = json!([
+        {"id": "bad", "type": "work", "record_fail": "boom", "next": "in"},
+        {"id": "in", "type": "join", "failure_policy": "or", "next": "tail"},
+        {"id": "tail", "type": "work"},
+    ]);
+    let world = World::new();
+    let ended = world.run(steps).await;
+    assert_eq!(ended.status, RunStatus::Failed);
+    // The process died after the last commit, and after one whose events never
+    // reached the document.
+    for unseen in [false, true] {
+        world.store.runs().transition(&ended.id, &[RunStatus::Failed], RunStatus::Running).await.unwrap();
+        world.store.runs().unset_state(&ended.id, &["error".to_owned()]).await.unwrap();
+        if unseen {
+            let read = world.get(&ended.id).await;
+            let mut lost = read.clone();
+            lost.step_statuses.insert("bad".into(), StepStatus::Running);
+            lost.step_outputs.shift_remove("bad");
+            world.store.runs().update_changed(&read, &lost).await.unwrap();
+        }
+        abandon(&world, &ended).await;
+        world.runs.take_over_abandoned().await.unwrap();
+        let run = world.settled(&ended.id).await;
+        assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &ended.state["error"]), "{unseen}");
+        assert_eq!(run.step_statuses, ended.step_statuses);
+        assert_eq!(run.step_outputs["bad"], ended.step_outputs["bad"]);
+    }
+    assert_eq!(world.script.count("tail"), 1);
+}
+
 /// A step that starts a run may die before it learns that the run exists.
 #[tokio::test]
 async fn a_run_with_a_given_id_is_started_once() {

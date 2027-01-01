@@ -364,7 +364,7 @@ agent, which runs again with it.
 skipped, and a run whose last step failed ends `failed`. `ignore_errors: true`
 turns them into `{"error": "...", "ok": false}` under `output_key` (the step id
 when unset) and the run goes on; the step is still marked `failed` and the run
-ends `completed` with `outcome: completed_with_errors` (see
+succeeds with `outcome: completed_with_errors`, also if it was the last step (see
 [Run status and outcome](workflows.md#run-status-and-outcome)). Cancelling the
 run still stops it.
 
@@ -1124,7 +1124,7 @@ An AND fan-in: runs once, after all incoming branches.
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `failure_policy` | no | `and` | `and`: a failed branch fails the join. `or`: carry on past a failed branch. |
+| `failure_policy` | no | `and` | `and`: a failed branch fails the join. `or`: carry on past a failed branch; the run still ends `failed`, unless the failed step ignores its errors. |
 | `max_timeout` | no | — | Accepted, but not enforced at the moment. |
 
 **Writes:** nothing on success.
@@ -1141,7 +1141,8 @@ routed to the end, so the steps after it run exactly once.
 ```
 
 - A failure that arrives before any branch won fails the run.
-- A failure that arrives after a branch won is discarded.
+- A failure that arrives after a branch won does not stop the steps after it, but
+  the run ends `failed`, unless the failed step ignores its errors.
 - A step that records its error in state instead of failing (an `llm` or
   `python` step, for example) counts as a normal arrival and can win. Check its
   output downstream if that matters.
