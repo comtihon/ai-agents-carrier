@@ -96,6 +96,9 @@ pub enum Vacant {
 /// Who takes each of `places`, in their order and nobody twice, and none of
 /// `taken`.
 ///
+/// A place whose fallback is a built-in agent goes to that one before another
+/// shipped agent: what an integration shipped earlier may still be there.
+///
 /// What an agent for a closed place knows is not wanted there, so it takes no
 /// other place either.
 pub fn fill<'a>(
@@ -112,7 +115,12 @@ pub fn fill<'a>(
         if place.closed {
             return Err(Vacant::Nobody);
         }
-        let agent = match choose(agents, Wanted { roles: place.roles, owner_id }, &taken) {
+        let is_builtin = |agent: &&AgentDefinition| {
+            agent.is_configurable() && place.fallback == Some(agent.id.as_str()) && !taken.contains(&agent.id)
+        };
+        let builtin = agents.iter().find(is_builtin);
+        let chosen = choose(agents, Wanted { roles: place.roles, owner_id }, &taken);
+        let agent = match chosen.filter(|agent| builtin.is_none() || !agent.is_shipped()).or(builtin) {
             Some(agent) => agent,
             None => {
                 let id = place.fallback.filter(|id| !taken.contains(*id)).ok_or(Vacant::Nobody)?;
@@ -227,6 +235,28 @@ mod tests {
             let agents: Vec<AgentDefinition> = vec![serde_json::from_value(fields).unwrap()];
             let filled = fill(&agents, &[place], Some("ada"), BTreeSet::new()).remove(0);
             assert_eq!(filled.map(|agent| agent.id.clone()), *expected, "{agent}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_fallback_comes_before_an_agent_shipped_earlier_and_after_those_of_people() {
+        let roles = vec!["coder".to_owned()];
+        let shipped = json!({"id": "github-coder", "roles": ["coder"], "managed_by": "integration:github"});
+        let builtin =
+            json!({"id": "carrier-coder", "roles": ["coder"], "managed_by": "integration:git", "builtin": true});
+        let own = json!({"id": "mine", "roles": ["coder"], "owner_id": "ada"});
+        let taker = |agents: &[&Value], fallback: &str| {
+            let read = |agent: &&Value| serde_json::from_value((*agent).clone()).unwrap();
+            let agents: Vec<AgentDefinition> = agents.iter().map(read).collect();
+            let place = Place { roles: &roles, fallback: Some(fallback), closed: false };
+            fill(&agents, &[place], Some("ada"), BTreeSet::new()).remove(0).map(|agent| agent.id.clone())
+        };
+        assert_eq!(taker(&[&shipped, &builtin], "carrier-coder").unwrap(), "carrier-coder");
+        // What was installed before names the other one, and keeps it.
+        assert_eq!(taker(&[&shipped, &builtin], "github-coder").unwrap(), "github-coder");
+        assert!(taker(&[&builtin], "github-coder").is_err());
+        for fallback in ["carrier-coder", "github-coder"] {
+            assert_eq!(taker(&[&shipped, &builtin, &own], fallback).unwrap(), "mine");
         }
     }
 
