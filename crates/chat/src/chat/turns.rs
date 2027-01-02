@@ -56,7 +56,7 @@ impl Chat {
             if stored.session.title.is_empty() {
                 stored.session.title.clone_from(&title);
             }
-            work.queue.insert(at, Queued { entry: entry.id.clone(), at: entry.at });
+            work.queue.insert(at, Queued { entry: entry.id.clone(), at: entry.at, run: None });
             if let Some(turn) = work.turn.as_mut().filter(|_| now) {
                 turn.interrupted.get_or_insert_with(edit::now);
             }
@@ -88,12 +88,17 @@ impl Chat {
             stored.work.must_end = !stored.work.place.is_null();
             Ok(())
         };
-        let queue = self.edit_session(close).await?.work.queue;
-        for queued in &queue {
+        let stored = self.edit_session(close).await?;
+        for queued in &stored.work.queue {
             self.deliver(&queued.entry, Delivery::Failed).await?;
+        }
+        for ask in stored.runs.iter().flat_map(|run| &run.asks) {
+            self.change(&ask.entry, call_off_question).await?;
         }
         let clear = |stored: &mut StoredSession| {
             stored.work.queue.clear();
+            let asks = stored.runs.iter().flat_map(|run| &run.asks);
+            stored.session.open_entries.retain(|open| asks.clone().all(|ask| ask.entry != *open));
             Ok(())
         };
         self.edit_session(clear).await.map(drop)
@@ -110,8 +115,8 @@ impl Chat {
             begun = stored.wants_turn() && stored.work.queue.first().is_some_and(|next| next.entry == entry);
             if begun {
                 let work = &mut stored.work;
-                work.queue.remove(0);
-                work.turn = Some(Turn { entry: entry.to_owned(), is_sent: false, interrupted: None });
+                let run = work.queue.remove(0).run;
+                work.turn = Some(Turn { entry: entry.to_owned(), run, is_sent: false, interrupted: None });
                 work.turns += 1;
                 work.threads = Threads::default();
                 work.place.clone_from(place);
@@ -196,7 +201,9 @@ impl Chat {
             self.plan_goes_on(stored.last_page).await?;
         }
         self.settle(&inserted, received, |_, stored| {
-            stored.session.open_entries.clear();
+            // What a run asks stays open.
+            let asks = stored.runs.iter().flat_map(|run| &run.asks);
+            stored.session.open_entries.retain(|open| asks.clone().any(|ask| ask.entry == *open));
             let work = &mut stored.work;
             (work.turn, work.asks, work.threads) = (None, Vec::new(), Threads::default());
             work.must_end |= end.must_end;
@@ -275,7 +282,11 @@ impl Chat {
         .await
     }
 
-    async fn change(&self, entry: &str, change: impl FnMut(&mut EntryKind) -> Result<()> + Send) -> Result<()> {
+    pub(super) async fn change(
+        &self,
+        entry: &str,
+        change: impl FnMut(&mut EntryKind) -> Result<()> + Send,
+    ) -> Result<()> {
         self.telling(async {
             if let Some(changed) = self.transcript.change(entry, change).await? {
                 self.log.publish(entry_changed(&changed.before, changed.after));
@@ -298,7 +309,7 @@ impl Chat {
 }
 
 /// `answered_by` stays empty: nobody chose.
-fn call_off_question(kind: &mut EntryKind) -> Result<()> {
+pub(super) fn call_off_question(kind: &mut EntryKind) -> Result<()> {
     match kind {
         EntryKind::Permission { answer: answer @ None, .. } => *answer = Some("cancelled".into()),
         EntryKind::Question { answers: answers @ None, .. } => *answers = Some(Vec::new()),

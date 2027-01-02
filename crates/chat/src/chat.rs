@@ -21,6 +21,7 @@ use crate::pages::{page_of, EntryPage, Step, Transcript};
 use crate::plan::{Author, Occasion, Plan, PlanOp};
 use crate::session::{AgentChoice, Connection, Session, SessionState, SessionView, StoredSession, Work};
 
+mod runs;
 mod turns;
 
 pub(crate) use turns::TurnEnd;
@@ -113,6 +114,7 @@ impl Chat {
             has_messages: false,
             connection: None,
             work: Work::default(),
+            runs: Vec::new(),
             has_work: false,
         };
         stores.sessions.insert(&stored).await?;
@@ -199,7 +201,7 @@ impl Chat {
         let stored = self.stored().await?;
         let plan = self.plan().await?;
         let entries = self.transcript.newest(stored.last_page).await?;
-        Ok(Snapshot { session: SessionView::new(stored.session, &plan), plan, entries, cursor })
+        Ok(Snapshot { session: SessionView::new(stored, &plan), plan, entries, cursor })
     }
 
     /// Up to `limit` entries (at most 100) before position `pos`, oldest first:
@@ -385,7 +387,9 @@ impl Chat {
 
     async fn insert(&self, hint: u64, origin: Origin<'_>, kind: EntryKind) -> Result<Entry> {
         self.telling(async {
-            let plan_item = self.plan().await?.current().map(|item| item.id.clone());
+            // The assistant works beside its runs, not on them.
+            let plan = self.plan().await?;
+            let plan_item = plan.current().filter(|item| item.run_id.is_none()).map(|item| item.id.clone());
             let entry = self.transcript.insert(hint, origin, kind, plan_item).await?;
             self.log.publish(Event::Entry(entry.clone()));
             Ok(entry)
@@ -472,7 +476,7 @@ impl Chat {
             if changed {
                 self.log.publish(Event::Plan(plan.clone()));
                 // Goal and progress are part of the session as clients see it.
-                self.log.publish(Event::Session(SessionView::new(self.stored().await?.session, &plan)));
+                self.log.publish(Event::Session(SessionView::new(self.stored().await?, &plan)));
             }
             Ok(plan)
         })
@@ -491,17 +495,25 @@ impl Chat {
         let mut found = None;
         let (stored, _) = edit(&*self.stores.sessions, &self.id, |stored| {
             found = Some(stored.clone());
-            let before = stored.session.clone();
+            let (before, work) = (stored.session.clone(), stored.work_view());
             change(stored)?;
             stored.session.state = match stored.session.state {
                 SessionState::Idle | SessionState::Working if !stored.session.open_entries.is_empty() => {
                     SessionState::NeedsYou
                 }
-                SessionState::NeedsYou if stored.session.open_entries.is_empty() => SessionState::Working,
+                // Only a run asks between two turns.
+                SessionState::NeedsYou if stored.session.open_entries.is_empty() => {
+                    let is_between = stored.work.turn.is_none() && !stored.runs.is_empty();
+                    if is_between {
+                        SessionState::Idle
+                    } else {
+                        SessionState::Working
+                    }
+                }
                 state => state,
             };
             stored.has_work = stored.needs_follower();
-            visible = stored.session != before;
+            visible = stored.session != before || stored.work_view() != work;
             if visible {
                 stored.session.rev = before.rev + 1;
                 // Having been read is no news.
@@ -516,7 +528,7 @@ impl Chat {
             self.saw(found, &stored);
         }
         if visible {
-            self.log.publish(Event::Session(SessionView::new(stored.session.clone(), &self.plan().await?)));
+            self.log.publish(Event::Session(SessionView::new(stored.clone(), &self.plan().await?)));
         }
         Ok(stored)
     }

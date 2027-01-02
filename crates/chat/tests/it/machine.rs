@@ -1,13 +1,14 @@
 //! A machine whose agent says what the test tells it to. It outlives the
 //! carrier processes that talk to it.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Entry, Message, NewChat,
-    Numbered, Opened, Page, Session, SessionState, Snapshot, TurnSlot, Update,
+    Numbered, Opened, Page, RunReport, Session, SessionRun, SessionState, Snapshot, TurnSlot, Update,
 };
 use carrier_core::model::{Caller, Subject};
 use carrier_core::{json, Error, Result, Value};
@@ -45,6 +46,10 @@ pub struct Agent {
     pub is_forbidden: bool,
     /// Changes with its definition.
     pub version: u64,
+    /// What became of the runs, by id.
+    pub runs: BTreeMap<String, RunReport>,
+    /// What was answered to them.
+    pub run_answers: Vec<(String, String, Answer)>,
 }
 
 #[derive(Clone)]
@@ -171,6 +176,15 @@ impl AgentBackend for Machine {
         let index = usize::try_from(place["connection"].as_u64().unwrap()).unwrap();
         agent.connections[index] = None;
         Ok(None)
+    }
+
+    async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
+        Ok(self.agent().runs.get(&run.run_id).filter(|report| report.mark != run.mark).cloned())
+    }
+
+    async fn answer_run(&self, _: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        self.agent().run_answers.push((run_id.into(), request.into(), answer.clone()));
+        Ok(())
     }
 }
 

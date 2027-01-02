@@ -12,6 +12,16 @@ fn unsupported<T>(operation: &str) -> Result<T> {
     Err(Error::Unavailable(format!("{operation} is not supported by this store")))
 }
 
+fn picked(value: &Value, path: &str) -> Value {
+    if let Value::Array(all) = value {
+        return all.iter().map(|one| picked(one, path)).collect();
+    }
+    match path.split_once('.') {
+        Some((first, rest)) => value.get(first).map_or(Value::Null, |inner| picked(inner, rest)),
+        None => value.get(path).cloned().unwrap_or_default(),
+    }
+}
+
 /// A stored item with the mark of the version that was read.
 #[derive(Debug, Clone)]
 pub struct Versioned<T> {
@@ -128,6 +138,15 @@ pub trait RunStore: Send + Sync {
     /// Set single fields (dotted paths) without touching the others.
     async fn patch(&self, id: &str, fields: Object) -> Result<()>;
     async fn delete(&self, id: &str) -> Result<bool>;
+    /// A text that changes whenever one of `fields` does, and `None` without
+    /// the run: for whoever looks often and reads the run only then. Dotted
+    /// paths, which also lead into every entry of a list.
+    async fn mark_of(&self, id: &str, fields: &[&str]) -> Result<Option<String>> {
+        let Some(run) = self.get(id).await? else { return Ok(None) };
+        let run = serde_json::to_value(run).map_err(Error::internal)?;
+        let picked: Value = fields.iter().map(|path| picked(&run, path)).collect();
+        Ok(Some(picked.to_string()))
+    }
 
     /// Newest first, with the total count.
     async fn list(&self, filter: &RunFilter) -> Result<(Vec<RunSummary>, u64)>;

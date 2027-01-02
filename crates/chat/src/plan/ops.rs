@@ -5,7 +5,7 @@ use super::{size_of, ItemStatus, Occasion, Plan, PlanItem};
 
 /// Of goal and items, in bytes: with the history they are one document, which
 /// the database limits, and every change sends them to the clients.
-const MAX_SIZE: usize = 1024 * 1024;
+pub(super) const MAX_SIZE: usize = 1024 * 1024;
 
 /// One operation of the tool `update_plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

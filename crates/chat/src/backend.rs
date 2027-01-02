@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use carrier_core::model::Caller;
-use carrier_core::{Result, Value};
+use carrier_core::{Error, Result, Value};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::Answer;
 use crate::changes::ToolUpdate;
 use crate::entry::{NoticeLevel, PermissionOption, Question};
+use crate::run::{RunReport, SessionRun};
 use crate::session::{AgentChoice, Connection, Session};
 
 /// Reaches what answers in a session: a coding agent, or the assistant where no
@@ -87,6 +88,20 @@ pub trait AgentBackend: Send + Sync {
     /// once both are done, or need not be; until then the place to call this
     /// with again, here or in a process that reaches the machine.
     async fn end(&self, session: &Session, place: &Value) -> Result<Option<Value>>;
+
+    /// What became of a run of a session since [`SessionRun::mark`]; `None` when
+    /// nothing changed. Asked about once a second, so it has to be cheap then.
+    async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
+        let _ = run;
+        Ok(None)
+    }
+
+    /// Give a run the answer of `caller` to its question `request`.
+    /// [`Error::Conflict`] when it does not wait for one any more.
+    async fn answer_run(&self, caller: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        let _ = (caller, request, answer);
+        Err(Error::not_found("run", run_id))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +150,9 @@ pub struct Message<'a> {
     pub text: &'a str,
     /// Who wrote it, by id; see [`AgentBackend::check_absent`].
     pub user: Option<&'a str>,
+    /// Nobody wrote it: the run with this id ended, and the agent has to tell
+    /// what came of it.
+    pub run: Option<&'a str>,
 }
 
 /// A live connection to an agent. Dropping it leaves the agent at work, for a

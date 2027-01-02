@@ -23,8 +23,8 @@ enum Role {
 
 impl Follower {
     /// Store what the agent says until the session has to be looked at.
-    pub(super) async fn listen(&mut self) -> Result<()> {
-        let look_at = Instant::now() + LOOK_EVERY;
+    pub(super) async fn listen(&mut self, look_in: Duration) -> Result<()> {
+        let look_at = Instant::now() + look_in;
         loop {
             let (store_at, stop_by) = (self.store_at, self.stop_by);
             let heard = tokio::select! {
