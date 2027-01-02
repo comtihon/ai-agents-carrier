@@ -71,7 +71,7 @@ impl Session<'_> {
         let Err(error) = self.call("session/set_config_option", params, minutes(2)).await else { return Ok(()) };
         let pooled = self.job.task.agent.pool_id.as_ref().is_some_and(|id| !id.is_empty());
         if strict && kind != Kind::Unknown && !pooled {
-            return Err(self.job.error(format!("the agent refused the model '{model}' (agent_input.model): {error}")));
+            return Err(self.refused(format!("the agent refused the model '{model}' (agent_input.model)"), error));
         }
         self.note(format!("the agent did not take the model '{model}' as a session option: {error}")).await;
         Ok(())

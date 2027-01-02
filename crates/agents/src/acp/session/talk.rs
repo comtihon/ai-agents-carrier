@@ -244,7 +244,11 @@ impl Talk {
             }
         };
         meanwhile.into_iter().for_each(|arrived| self.take(arrived));
-        answer.map_err(|error| Error::Upstream(format!("the agent refused the model '{model}': {error}")))?;
+        answer.map_err(|error| match error {
+            AcpError::Method { .. } => Error::Upstream(format!("the agent refused the model '{model}': {error}")),
+            // No answer is no refusal: the machine may be back soon.
+            _ => error.into(),
+        })?;
         self.about.place.model = Some(model.to_owned());
         Ok(())
     }

@@ -248,6 +248,43 @@ async fn the_model_changes_between_turns() {
     assert_eq!((&chosen[0]["params"]["configId"], &chosen[0]["params"]["value"]), (&json!("llm"), &json!("big")));
 }
 
+/// `fake`, with `answers` to one of the methods.
+fn answering(fake: Fake, method: &'static str, answers: Vec<Value>) -> Fake {
+    let others = Arc::clone(&fake.script);
+    let script = move |asked: &str, params: &Value| match asked == method {
+        true => answers.clone(),
+        false => others(asked, params),
+    };
+    Fake { script: Arc::new(script), ..fake }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_does_not_answer_refused_nothing() {
+    let refused = || vec![json!({"error": {"code": -32602, "message": "no"}})];
+    // The machine is gone, and the agent does not answer in time.
+    for (answers, is_refusal) in [(refused(), true), (vec![json!(HANGS_UP)], false), (Vec::new(), false)] {
+        let is_expected = |error: Error| match is_refusal {
+            true => matches!(error, Error::Upstream(_)),
+            false => matches!(error, Error::Unavailable(_)),
+        };
+        let option = "session/set_config_option";
+        let between = desktop(&answering(fake([]), option, answers.clone())).await;
+        let (mut talk, _) = between.open(None).await.unwrap();
+        assert!(is_expected(talk.set_model("big").await.unwrap_err()), "{answers:?}");
+
+        for (input, method) in [
+            (json!({"model": "big"}), option),
+            (json!({"acp_config_options": {"effort": "high"}}), option),
+            (json!({"acp_session_mode": "plan"}), "session/set_mode"),
+        ] {
+            let mut opening = desktop(&answering(fake([]), method, answers.clone())).await;
+            opening.trial.job.task.agent.agent_input = input.as_object().unwrap().clone();
+            let error = opening.open(None).await.err().unwrap();
+            assert!(is_expected(error), "{input} {answers:?}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn nothing_waits_long_for_a_machine_that_is_away() {
     let fake = fake([vec![says("a"), json!(HANGS_UP)]]);
