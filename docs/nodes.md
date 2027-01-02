@@ -264,6 +264,7 @@ in [Agents and runners](agents.md); add-ons in [Add-ons](add-ons.md).
 | `addons` | no | agent's own | Add-ons for this use. Replace the agent's add-ons of the same type; data source add-ons merge by `source_id`. |
 | `env_vars` | no | — | Extra env vars: `[{name, value}]` or `[{name, from_config}]`. `from_config` only reads keys listed in `AGENT_FORWARDED_CONFIG_KEYS`. |
 | `github_repositories` | no | all the app can reach | Narrow the GitHub App token the agent gets to these repos. |
+| `github_read_only` | no | `false` | The agent can only read on git hosts. See [below](#dynamic-github-read-only). |
 | `github_fallback_app` | no | — | GitHub App that commits the agent's [merges with workflow files](github.md#merges-with-workflow-files) in these repos. No template. |
 | `mcp_access` | no | — | `{server: level \| null}`: narrow the agent's MCP servers for this step (`tools`, `permissions`, `git_read`; `null` denies the server). Can only restrict. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `compression_level` | no | agent's, else `none` | `none`, `lite`, `full` or `ultra`: tell the agent to answer tersely. |
@@ -415,6 +416,7 @@ it when the work does not have a fixed shape.
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
 | `shared_volume` | no | — | `{mount_point, ttl}`: one volume every job mounts (k8s). |
 | `github_repositories` | no | `[]` | `owner/name` repositories every job may work on, as on an agent step: they scope the jobs' GitHub App tokens and read-only git credentials (`git_read`). May be templates, such as `{github_event.repo}`; one that names no repository fails the step. |
+| `github_read_only` | no | `false` | No job can write on a git host, whatever its place in the pool says. See [below](#dynamic-github-read-only). |
 | `github_fallback_app` | no | — | GitHub App that commits the jobs' [merges with workflow files](github.md#merges-with-workflow-files), as on an agent step. |
 | `mcp_access` | no | `{}` | `{server: level \| null}` for every job, as on an agent step; a pool entry's `mcp_access` narrows further. See [Add-ons → Access levels](add-ons.md#access-levels). |
 | `dispatcher_provider`, `dispatcher_model`, `dispatcher_instructions` | no | `META_LLM_*` | Meta-agent model and extra instructions. |
@@ -624,6 +626,24 @@ for (see [roles](#dynamic-roles)) always ends the step.
   number is higher then. ACP adapters report usage with the end of a turn, if
   at all; HTTP agents with `token_usage` in their final output, or live with
   `__token__:` messages.
+
+#### Only reading on git hosts {#dynamic-github-read-only}
+
+An empty `github_repositories` limits nothing: the agents get what the GitHub App reaches. `github_read_only: true`, on a
+`dynamic` or an agent step, takes every way to change something away that Carrier would give them, with or without
+repositories:
+
+- Tokens of the GitHub App for command-line tools, and the grant for its MCP server, have read permissions only.
+  `github_fallback_app` is ignored. Without `github_repositories` there are no git credentials for cloning either, as ever.
+- A credential for a git host that Carrier did not mint cannot be limited, so it is withheld: variables of `AGENT_TOOLS`,
+  `AGENT_FORWARDED_CONFIG_KEYS` and `env_vars`, and MCP servers that do not sign in as the App or run as a process. They are
+  recognized by name: `github`, `gitlab`, `bitbucket`, `gitea` or `forgejo` in it, or `git`, `gh`, `glab` or `pat` as a word.
+  A tool or server recognized like this gets no credential but the App's.
+- An agent made for git repositories does not start when its MCP server cannot be limited.
+
+It holds for every attempt, for jobs added later and after a restart, and no plan of the meta-agent can change it.
+**What it does not limit:** a credential whose name does not tell what it is for, data sources, other MCP servers, what is
+in the image of the agent, and what a connected machine has itself, such as its own `git` login.
 
 ### `execute` — run a coding task in OpenHands {#execute}
 

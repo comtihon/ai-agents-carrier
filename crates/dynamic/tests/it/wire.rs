@@ -131,7 +131,15 @@ async fn a_job_is_told_where_and_how_to_work() {
     assert_eq!(world.workers.task("test", 1).step.config["success_criteria"], json!({"required": ["verdict"]}));
     assert_eq!((task.mcp_access.len(), task.workflow.id.as_str()), (1, "wf"));
     // It is a step the agents' own crate accepts.
-    carrier_agents::step::AgentConfig::of(&task.step).unwrap();
+    assert!(!carrier_agents::step::AgentConfig::of(&task.step).unwrap().github_read_only);
+}
+
+#[test]
+fn whether_jobs_only_read_is_said_clearly_or_refused() {
+    for unclear in [json!(null), json!("true"), json!([])] {
+        assert!(!problems(json!({ "github_read_only": unclear })).is_empty(), "{unclear}");
+    }
+    assert_eq!(problems(json!({ "github_read_only": true })), Vec::<String>::new());
 }
 
 #[tokio::test]

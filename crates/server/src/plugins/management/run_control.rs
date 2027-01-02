@@ -39,7 +39,24 @@ async fn terminate(ctx: Ctx, args: Which) -> Outcome {
     Ok(format!("Run {} terminated and marked failed.", run.id))
 }
 
+/// The assistant has tools of its own for the work it starts in the chat, which
+/// keep to the rules of that.
+async fn not_chat_work(ctx: &Ctx, run_id: &str, instead: &str) -> Outcome<()> {
+    let run = accepted(ctx.app.runs.get(&ctx.caller, run_id).await)?;
+    if run.is_chat_work() {
+        return say(format!("Error (403): run {run_id} is work of a chat. {instead}"));
+    }
+    Ok(())
+}
+
+const STARTED_BY_USER: &str =
+    "Only the user can start it again, on the page of the run; in the chat new work can go on with it.";
+const DECIDED_BY_USER: &str =
+    "Only the user can approve it, in the chat or on the page of the run. What they answered to a question is passed \
+     on with answer_work, in the chat it belongs to.";
+
 async fn retry(ctx: Ctx, args: Which) -> Outcome {
+    not_chat_work(&ctx, &args.run_id, STARTED_BY_USER).await?;
     let run = accepted(ctx.app.runs.retry(&ctx.caller, &args.run_id).await)?;
     Ok(format!("Run {} retrying from the last completed step.", run.id))
 }
@@ -54,6 +71,7 @@ async fn restart(ctx: Ctx, args: Restart) -> Outcome {
     if args.step_id.is_empty() {
         return say("Error (422): step_id must name a step of the workflow");
     }
+    not_chat_work(&ctx, &args.run_id, STARTED_BY_USER).await?;
     let run = accepted(ctx.app.runs.restart_from(&ctx.caller, &args.run_id, &args.step_id).await)?;
     Ok(format!("Run {} restarting from step '{}'.", run.id, args.step_id))
 }
@@ -82,6 +100,7 @@ struct Approve {
 
 async fn approve(ctx: Ctx, args: Approve) -> Outcome {
     let corrections = parsed_object("corrections_json", &args.corrections_json)?.unwrap_or_default();
+    not_chat_work(&ctx, &args.run_id, DECIDED_BY_USER).await?;
     let decision = Decision { corrections, ..decision(&ctx) };
     let run = accepted(ctx.app.runs.approve(&ctx.caller, &args.run_id, decision).await)?;
     Ok(format!("Run {} approved; resuming.", run.id))

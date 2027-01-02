@@ -10,6 +10,7 @@ use carrier_core::model::AgentDefinition;
 use carrier_core::{Error, Result};
 
 use super::access::EffectiveAccess;
+use super::read_only::may_write_unseen;
 use super::{AgentSetup, Issued, SetupContext, Sources};
 
 impl AgentSetup {
@@ -40,6 +41,9 @@ impl AgentSetup {
                 "the MCP server '{name}' does not sign in as the GitHub App, so nothing would keep the agent to the \
                  repositories it may use; give it `auth: github_app` in MCP_INTEGRATIONS (see docs/github.md)"
             )));
+        }
+        if ctx.github_read_only && may_write_unseen(server) {
+            return Err(cannot(format!("the MCP server '{name}' cannot be limited to reading, as this work is")));
         }
         // Only the broker holds an agent to its access.
         if !from.grants.broker_active() {

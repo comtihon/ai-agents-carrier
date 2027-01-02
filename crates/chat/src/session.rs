@@ -173,8 +173,10 @@ impl StoredSession {
             && !self.is_closed()
     }
 
+    /// Runs to look at. None once it is closed, which is for good: what they ask
+    /// and tell has no place any more, and one may wait for a person forever.
     pub(crate) fn has_open_runs(&self) -> bool {
-        self.runs.iter().any(|run| !run.is_over)
+        !self.is_closed() && self.runs.iter().any(|run| !run.is_over)
     }
 
     /// The run and its name for the question at `entry`.

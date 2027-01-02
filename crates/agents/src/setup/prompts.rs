@@ -69,6 +69,12 @@ pub(super) fn output_protocol(policy: &OutputPolicy) -> String {
     text
 }
 
+/// What an agent that may only read on git hosts should know.
+pub(super) const GIT_READ_ONLY: &str = "\n\n## Git hosts are read-only\n\n\
+     Carrier gives you no access to a git host that can change anything there: no push, pull request, comment or \
+     label. Do not look for a way around it. If the task cannot be done without, say which repository has to be \
+     named for it.";
+
 /// What an agent with read-only git credentials should know.
 pub(super) fn git_access(repositories: &[String]) -> String {
     format!(

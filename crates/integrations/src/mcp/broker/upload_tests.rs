@@ -9,7 +9,7 @@ use carrier_core::ports::KeyValueStore;
 use super::tests::{gate, grants, sender};
 use super::*;
 use crate::github::fixture::{pull, with, Hub, BRANCH_PATH, REPO};
-use crate::mcp::tests::{deps, server};
+use crate::mcp::tests::{deps, server, FakeServer};
 use crate::mcp::{McpServers, McpService};
 use crate::testing::{object, MemoryKv};
 
@@ -362,4 +362,36 @@ async fn an_upload_that_does_not_fit_the_merge_commits_nothing() {
     let error = over.commit(form(&[("file0", b"x")])).await.unwrap_err();
     assert!(matches!(&error, Error::Forbidden(why) if why.contains("is over")), "{error}");
     assert!(bench.moves().await.is_empty());
+}
+
+/// The grant of an agent that only reads: permissions, and no repositories.
+#[tokio::test]
+async fn a_grant_that_only_reads_mints_no_token_that_writes() {
+    let bench = Bench::new().await;
+    let fake = FakeServer::start(&["get_file", "push_files"]).await;
+    let github = McpIntegration { auth: McpAuth::GithubApp, git_read: true, ..server("github", fake.url()) };
+    let servers = McpServers::new(vec![github], deps(Some(&bench.hub)));
+    let broker = McpBroker::new(gate(&bench.grants, false), servers, bench.tickets.clone(), Duration::ZERO);
+    let options = json!({"permissions": {"contents": "read", "pull_requests": "read"}});
+    let grant = AgentGrant {
+        mcp: [("github".to_owned(), vec!["*".to_owned()])].into(),
+        mcp_opts: [("github".to_owned(), object(options.clone()))].into(),
+        ..AgentGrant::default()
+    };
+    let bearer = format!("Bearer {}", bench.grants.mint(grant, None).await.unwrap());
+    let session = broker.admit("github", &sender(&bearer)).await.unwrap();
+    let names: Vec<_> = session.list_tools().await.unwrap().iter().map(|tool| tool["name"].clone()).collect();
+    assert!(!names.iter().any(|name| name == "upload_files" || name == "merge_base_branch"), "{names:?}");
+    // Whether that tool could write is up to the token it is called with.
+    session.call_tool("push_files", object(json!({}))).await.unwrap();
+    let minted = bench.hub.api.bodies("POST /app/installations/42/access_tokens").await;
+    assert!(!minted.is_empty() && minted.iter().all(|body| *body == options), "{minted:?}");
+    for tool in ["upload_files", "merge_base_branch"] {
+        let arguments = json!({"owner": "acme", "repo": "api", "pullNumber": 7, "head_sha": "abc123", "base_sha": "tip",
+                               "message": "fix: lock", "files": [{"path": "lock.json"}]});
+        let refused = session.call_tool(tool, object(arguments)).await;
+        assert!(refused.is_err() || refused.is_ok_and(|answer| answer["isError"] == true), "{tool}");
+    }
+    assert!(bench.moves().await.is_empty());
+    assert!(broker.git_credentials("github", &sender(&bearer)).await.is_err());
 }

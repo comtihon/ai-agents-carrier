@@ -156,6 +156,10 @@ impl RunService {
         if !self.deps().access.can_see(caller, &workflow) {
             return Err(unknown_workflow(&request.workflow_id));
         }
+        if workflow.is_chat_work() {
+            // That has steps and limits of its own: see `start_saved`.
+            return Err(Error::Forbidden("this workflow only has the runs of work started in the chat".into()));
+        }
         request.started_by = caller.subject().map(|subject| subject.id.clone()).filter(|id| !id.is_empty());
         self.start_run(workflow, request).await
     }

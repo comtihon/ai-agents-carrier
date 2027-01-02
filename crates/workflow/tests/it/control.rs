@@ -562,7 +562,8 @@ async fn nothing_but_its_user_starts_what_carrier_keeps_for_the_chat() {
     let unknown = Error::NotFound("Workflow 'chat-work-1' not found".into());
     assert_eq!(world.runs.start(start("chat-work-1")).await, Err(unknown.clone()));
     assert_eq!(world.runs.check("chat-work-1").await, Err(unknown));
-    world.runs.start_as(&user("eve", &[Permission::Write]), start("chat-work-1")).await.unwrap();
+    let by_hand = world.runs.start_as(&user("eve", &[Permission::Write]), start("chat-work-1")).await;
+    assert!(matches!(by_hand, Err(Error::Forbidden(why)) if why.contains("started in the chat")));
 
     // Somebody's own, from before the id was reserved.
     save("chat-work-2", None).await;

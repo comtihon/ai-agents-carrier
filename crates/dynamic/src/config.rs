@@ -368,6 +368,9 @@ pub struct DynamicConfig {
     /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to. May
     /// be templates, such as `{github_event.repo}`.
     pub github_repositories: Vec<String>,
+    /// The jobs can only read on git hosts, also those of a place with
+    /// repositories of its own. No repositories alone limits nothing.
+    pub github_read_only: bool,
     /// GitHub App that commits the jobs' merges which bring workflow files along.
     pub github_fallback_app: Option<String>,
     /// Narrows the MCP servers of every job; `null` denies a server.
@@ -392,6 +395,7 @@ impl Default for DynamicConfig {
             shared_volume: None,
             repo: None,
             github_repositories: Vec::new(),
+            github_read_only: false,
             github_fallback_app: None,
             mcp_access: Object::new(),
         }

@@ -196,7 +196,14 @@ impl Request<'_> {
                 app.runs.start_as(caller, StartRun { workflow_id, user_request, ..StartRun::default() }).await?
             }
             "getGraphRun" => app.runs.get(caller, &text("thread_id")?).await?,
-            "approveGraphRun" => app.runs.approve(caller, &text("thread_id")?, self.decision(None)).await?,
+            "approveGraphRun" => {
+                let id = text("thread_id")?;
+                if app.runs.get(caller, &id).await?.is_chat_work() {
+                    let why = "only the user can approve work of a chat, there or on the page of the run";
+                    return Err(Error::Forbidden(why.into()));
+                }
+                app.runs.approve(caller, &id, self.decision(None)).await?
+            }
             _ => {
                 let reason = arguments["reason"].as_str().filter(|reason| !reason.is_empty());
                 app.runs.reject(caller, &text("thread_id")?, self.decision(reason)).await?

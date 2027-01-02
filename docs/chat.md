@@ -44,19 +44,28 @@ Work is a run of a workflow with one [`dynamic` step](nodes.md#dynamic): that pl
 of all the agents the user may use, or those they name. It is started as the user who wrote the message, with their
 rights at that time, and has the budgets and limits of every run. It belongs to a workflow of
 that user, `chat-work-…`, which Carrier keeps for them: it is private, read-only and cannot be shared, duplicated or
-deleted, and no trigger or other workflow starts it. So only its user and super admins see its runs. What a work is to do is
+deleted, and nothing else starts it: no trigger, no other workflow, and neither the user nor a tool by hand. So only its user and super admins see its runs. What a work is to do is
 in its run, not in the workflow. Ids that begin like this are reserved; a workflow somebody else has there from
 before is replaced with the first work of the user.
+
+The assistant names the **repositories** the work may change. What the agents can do through Carrier's GitHub App is
+limited to those. When none is named, all access to git hosts that Carrier gives them is read-only ([`github_read_only`](nodes.md#dynamic-github-read-only)), for every
+job and for as long as the run exists. This limits nothing else: a data source, an MCP server or a connected machine
+with credentials of its own can do what those allow.
 
 - **The plan** of the session has one item for each work, and its jobs below that. It follows the run about once a second,
   also after a restart.
 - **Questions and approvals** of the run come up in the chat, and the run waits. They can be answered there, on the page
   of the run or wherever else Carrier asks; one answer settles all of them. The user can go on writing meanwhile.
+  The assistant can pass on an answer to the question it was shown, and that the user refuses something. It cannot
+  approve: that takes the user, in the chat or on the page of the run.
 - **The result** is told by the assistant as soon as it is free, once, also when Carrier restarts in between. While it
   tells it, it can only look at runs: what agents wrote can start nothing.
 - **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It
-  cannot be changed otherwise. More on finished work is a new run, which is given the earlier result.
-- **Closing the session** does not stop its runs, but they ask and tell nothing there any more. Nor does a session follow a run that
+  cannot be changed otherwise. More on finished work is a new run, which is given the earlier result. Only the user can
+  start a run again, on its page: the assistant's `retry_run` and `restart_from_step` refuse work, as `approve_run` does.
+- **Closing the session** does not stop its runs, but they ask and tell nothing there any more, and its
+  plan stays as it was: a run that waits for an answer is answered or ended on its page. Nor does a session follow a run that
   is started again on its page after it ended.
 
 `work` in the settings of the chat:

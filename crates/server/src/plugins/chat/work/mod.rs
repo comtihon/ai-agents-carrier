@@ -31,6 +31,9 @@ const ANSWER: &str = "answer_work";
 
 const PROMPT: &str = include_str!("prompt.md");
 
+const ONLY_THEY_APPROVE: &str =
+    "only the user can approve this, with the buttons in the chat or on the page of the run; ask them to";
+
 const TITLE_CHARS: usize = 120;
 const REQUEST_CHARS: usize = 50_000;
 
@@ -57,7 +60,12 @@ static SPECS: LazyLock<[ToolSpec; 3]> = LazyLock::new(|| {
                     "The whole task. The agents do not see this chat: name the goal, the repository, files, links and \
                      limits the user gave, and what the result should be.",
                 ),
-                "repositories": texts("The repositories of the work, as owner/name. Agents can change only these; without any they can only read."),
+                "repositories": texts(
+                    "The repositories of the work, as owner/name. Name every one in which something is to be changed: \
+                     the access of the agents through carrier's GitHub App is limited to these. Without any, all access \
+                     to git hosts that carrier gives them is read-only. Neither limits other tools that have \
+                     credentials of their own.",
+                ),
                 "agents": texts(
                     "Ids of the only agents to use. Leave it out unless the user names agents: the best ones are \
                      picked for each job.",
@@ -75,13 +83,15 @@ static SPECS: LazyLock<[ToolSpec; 3]> = LazyLock::new(|| {
         spec(
             ANSWER,
             "Pass on what the user answered to the question of a work of this chat. Only what they really said: never \
-             answer or approve for them.",
+             answer for them. Without `request` you get what the work asks now, and nothing is answered. You cannot \
+             approve anything: only the user can, with the buttons in the chat or on the page of the run.",
             json!({
                 "run_id": run_id,
+                "request": text("The id of the question that the user answered, as this tool gave it to you."),
                 "answer": text("The answer of the user, or what they want changed."),
                 "approve": {
                     "type": "boolean",
-                    "description": "When the work waits for an approval: whether the user gives it.",
+                    "description": "Only false: the user turns down what the work wants approved, or wants it changed as `answer` says.",
                 },
             }),
             json!(["run_id", "answer"]),
@@ -126,6 +136,8 @@ struct Which {
 #[derive(Deserialize)]
 struct Answered {
     run_id: String,
+    #[serde(default)]
+    request: Option<String>,
     answer: String,
     #[serde(default)]
     approve: Option<bool>,
@@ -255,9 +267,24 @@ impl Work {
 
     async fn answer(&self, ctx: &Ctx, args: Answered) -> Result<String> {
         let run = self.run(&args.run_id, false).await?;
+        let gate = Gate::of(&ctx.app.runs.get(&ctx.caller, &run.run_id).await?);
+        let gate = gate.ok_or_else(|| Error::Conflict("the work waits for no answer now".into()))?;
+        // The plan is the assistant's own doing.
+        if !gate.is_question() && args.approve == Some(true) {
+            return Err(Error::Forbidden(ONLY_THEY_APPROVE.into()));
+        }
+        // By the time of an answer the work may ask something else.
+        let request = args.request.as_deref().map(str::trim).filter(|request| !request.is_empty());
+        let Some(request) = request else { return Ok(gate.shown()) };
+        if request != gate.name() {
+            return Err(Error::Conflict(format!("the work does not ask this any more. {}", gate.shown())));
+        }
+        if !gate.is_question() && args.approve.is_none() {
+            return Err(Error::Invalid(format!("with `approve: false` you pass on a refusal; {ONLY_THEY_APPROVE}")));
+        }
         let text = Some(clean(&args.answer, REQUEST_CHARS)).filter(|text| !text.is_empty());
         let said = Said { approved: args.approve, texts: text.into_iter().collect(), is_by_person: false };
-        answer(&ctx.app, &ctx.caller, &run.run_id, None, said).await?;
+        answer(&ctx.app, &ctx.caller, &run.run_id, request, said).await?;
         Ok(format!("The work {} goes on with this answer.", json!(run.title)))
     }
 }
@@ -323,16 +350,10 @@ impl From<&Answer> for Said {
     }
 }
 
-/// Answer what the run asks now. `request`: only if it still asks that.
-pub async fn answer(
-    services: &Services,
-    caller: &Caller,
-    run_id: &str,
-    request: Option<&str>,
-    said: Said,
-) -> Result<()> {
+/// Answer what the run asks, if that is still `request`.
+pub async fn answer(services: &Services, caller: &Caller, run_id: &str, request: &str, said: Said) -> Result<()> {
     let run = services.runs.get(caller, run_id).await?;
-    let gate = Gate::of(&run).filter(|gate| request.is_none_or(|request| gate.name() == request));
+    let gate = Gate::of(&run).filter(|gate| gate.name() == request);
     let gate = gate.ok_or_else(|| Error::Conflict("the work does not wait for this answer any more".into()))?;
     let approved = match (gate.is_question(), said.approved) {
         (true, _) => true,

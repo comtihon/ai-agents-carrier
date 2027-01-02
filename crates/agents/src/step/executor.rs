@@ -374,6 +374,7 @@ impl AgentExecutor {
             env_vars: config.env_vars.clone(),
             mcp_access: config.access()?.into_iter().chain(call.mcp_access.iter().cloned()).collect(),
             github_repositories: config.github_repositories.clone(),
+            github_read_only: config.github_read_only,
             github_fallback_app: config.github_fallback_app.clone(),
             workflow: workflow.reference.clone(),
             data_sources: call.data_sources.clone(),

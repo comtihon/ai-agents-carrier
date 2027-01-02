@@ -171,6 +171,9 @@ impl Follower {
     /// did. Neither a run that cannot be looked at now nor one that keeps being
     /// reported as it is known holds up anything else.
     async fn look_at_runs(&mut self, stored: &StoredSession) -> Result<bool> {
+        if !stored.has_open_runs() {
+            return Ok(false);
+        }
         let mut has_changed = false;
         for run in stored.runs.iter().filter(|run| !run.is_over) {
             match self.backend.look_at_run(run).await {

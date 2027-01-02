@@ -1,4 +1,4 @@
-use carrier_core::integrations::LlmIntegration;
+use carrier_core::integrations::{LlmIntegration, McpIntegration};
 use carrier_core::json;
 
 use super::*;
@@ -377,4 +377,98 @@ async fn in_a_conversation_an_agent_keeps_its_git_tools() {
     let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
     assert_eq!(servers(&issued), ["github"]);
     assert_eq!(json!(setup.broker)["mcp_layers"]["github"], json!([["write_*"]]));
+}
+
+fn only_reading(repositories: &[&str]) -> SetupContext {
+    SetupContext {
+        github_read_only: true,
+        github_repositories: repositories.iter().map(|name| (*name).to_owned()).collect(),
+        github_fallback_app: Some("workflows".into()),
+        ..SetupContext::default()
+    }
+}
+
+/// Whatever the tool, the agent and the step ask for, and whoever holds the token.
+#[tokio::test]
+async fn no_token_that_can_write_is_handed_to_an_agent_that_only_reads() {
+    let mut registry = registry();
+    registry.tools = serde_json::from_value(json!({"gh": {"command": "gh", "env": {
+        "ALL": {"github_app": true},
+        "SOME": {"github_app": true, "permissions": {"contents": "write", "workflows": "write"}},
+        "GH_TOKEN": {"from_config": "HUB_TOKEN"},
+        "MINE": {"from_config": "JIRA_KEY"},
+        "FIXED": {"value": "token"},
+    }}, "jira": {"command": "jira", "env": {
+        "KEY": {"from_config": "JIRA_KEY"}, "CODE": {"from_config": "GH_TOKEN"}, "GITLAB_TOKEN": {"value": "token"},
+    }}}))
+    .unwrap();
+    registry.forwarded_keys = vec!["GH_TOKEN".into(), "HUB_TOKEN".into()];
+    let fields = json!({"addons": [{"type": "tools", "tools": {"gh": true, "jira": true}}]});
+    let env_vars = json!([
+        {"name": "GITHUB_PAT", "from_config": "HUB_TOKEN"}, {"name": "OTHER", "from_config": "GH_TOKEN"},
+        {"name": "X", "value": 1},
+    ]);
+    let grants = Granting::default();
+    for (repositories, scope) in [(&[][..], "null"), (&["o/r"][..], "[\"o/r\"]")] {
+        let ctx =
+            SetupContext { env_vars: serde_json::from_value(env_vars.clone()).unwrap(), ..only_reading(repositories) };
+        let setup = build_git_with(&registry, fields.clone(), &ctx, &grants, &GitHub).await.unwrap();
+        assert!(setup.system_prompt.contains("Git hosts are read-only"));
+        assert_eq!(json!(setup.env_vars), json!({"X": "1"}));
+        let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
+        let env = issued.config["tools"][0]["env"].as_object().unwrap();
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["ALL", "SOME"]);
+        assert_eq!(issued.config["tools"][1]["env"], json!({"KEY": "jira-token"}));
+        let all = env["ALL"].as_str().unwrap();
+        assert!(all.contains(scope) && all.contains("\"contents\":\"read\"") && !all.contains("write"), "{all}");
+        assert!(env["SOME"].as_str().unwrap().ends_with("{\"contents\":\"read\"}"), "{env:?}");
+        assert_eq!(issued.config["credentials"].get("GH_TOKEN"), None);
+    }
+}
+
+#[tokio::test]
+async fn the_grant_of_an_agent_that_only_reads_cannot_write() {
+    let mut registry = registry();
+    let more = json!([
+        {"name": "hub", "url": "http://hub/mcp", "api_key_env": "GH_TOKEN", "broker": "proxy"},
+        {"name": "local", "transport": "stdio", "command": "x", "auth": "github_app"},
+    ]);
+    registry.mcp.extend(serde_json::from_value::<Vec<McpIntegration>>(more).unwrap());
+    let servers_on = json!({"github": {"permissions": {"issues": "write"}}, "hub": true, "local": true, "wiki": true});
+    let by_addon = json!({"addons": [{"type": "mcp", "servers": servers_on}]});
+    let open = json!({"addons": [{"type": "mcp", "servers": {"github": true, "wiki": true}}]});
+    let by_capability =
+        json!({"capabilities": {"git": "write"}, "addons": [{"type": "mcp", "servers": {"wiki": true}}]});
+    for (fields, permission) in [(by_addon, "issues"), (open, "contents"), (by_capability, "contents")] {
+        let grants = brokered();
+        let setup = build_git_with(&registry, fields, &only_reading(&[]), &grants, &GitHub).await.unwrap();
+        let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
+        let mut names = servers(&issued);
+        names.sort_unstable();
+        assert_eq!(names, ["github", "wiki"]);
+        assert!(!Value::Object(issued.config.clone()).to_string().contains("git_credentials"));
+        let options = grants.minted.lock().unwrap()[0].1["mcp_opts"]["github"].clone();
+        let levels = options["permissions"].as_object().unwrap();
+        assert!(levels.contains_key(permission) && levels.values().all(|level| level == "read"), "{options}");
+        assert_eq!(options.get("fallback_app"), None);
+    }
+
+    // Repositories of its own make no difference.
+    let grants = brokered();
+    let fields = json!({"capabilities": {"git": "write"}});
+    build_git(fields.clone(), &only_reading(&["o/r"]), &grants, &GitHub)
+        .await
+        .unwrap()
+        .issue(&grants, &audience(Binding::Bearer))
+        .await;
+    let options = grants.minted.lock().unwrap()[0].1["mcp_opts"]["github"].clone();
+    assert_eq!((&options["permissions"], options.get("fallback_app")), (&json!({"contents": "read"}), None));
+
+    // What cannot be limited is no git server for it.
+    registry.mcp = serde_json::from_value(json!([
+        {"name": "github", "transport": "stdio", "command": "x", "auth": "github_app"},
+    ]))
+    .unwrap();
+    let refused = build_git_with(&registry, fields, &only_reading(&[]), &brokered(), &GitHub).await.err().unwrap();
+    assert!(refused.to_string().contains("cannot be limited to reading"), "{refused}");
 }

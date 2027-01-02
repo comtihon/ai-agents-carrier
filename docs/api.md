@@ -362,10 +362,12 @@ Sessions with the assistant:
 
 [Work](chat.md#work) is a run, with its page and routes as any other. In the session:
 
-- `work` is `[{run_id, title, status}]`, the latest last, at most 50; `status` is that of the run.
+- `work` is `[{run_id, title, status}]`, the latest last, at most 50; `status` is that of the run. In a closed session
+  it and the plan stay as they were at the end: ask the run.
 - `workflow_id` of the run is `chat-work-…`, a workflow with `readonly: true` and `managed_by: "chat"` (`workflow_managed_by`
   of the run) and without details of the work; those are in the run.
-  `POST /workflows` refuses ids that are `chat-work` or begin with `chat-work-` with a 422.
+  `POST /workflows` refuses ids that are `chat-work` or begin with `chat-work-` with a 422, and `POST /workflows/runs` a
+  run of this workflow with a 403.
 - `plan.items` has one item for each work at the top, `{id, title, status, run_id}`, and one for each job of it:
   `{id, parent, title, status, agent: {id, name}, run_id, job_id}`. `run_id` is the run of the work in both. `status` is
   `pending`, `in_progress`, `needs_human` (with `question`), `done` (with `result`) or `cancelled` (with `reason`, which begins with

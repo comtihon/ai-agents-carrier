@@ -6,11 +6,12 @@ use carrier_core::integrations::{ApiStyle, LlmAuth, LlmIntegration};
 use carrier_core::model::{AgentAddon, AgentDefinition};
 use carrier_core::{json, Result};
 
+use super::read_only::{is_of_git_host, reading};
 use super::registry::{lookup, ToolEnv};
 use super::{AgentSetup, EnvVar, LlmVariable, SetupContext, Sources};
 
 impl AgentSetup {
-    pub(super) async fn add_credentials(&mut self, from: Sources<'_>) -> Result<()> {
+    pub(super) async fn add_credentials(&mut self, ctx: &SetupContext, from: Sources<'_>) -> Result<()> {
         let brokered = from.grants.broker_active();
         for llm in &from.registry.llms {
             let key = match llm.auth {
@@ -27,7 +28,7 @@ impl AgentSetup {
                 self.credentials.insert(llm.api_key_name(), LlmVariable::Value(key));
             }
         }
-        for name in &from.registry.forwarded_keys {
+        for name in from.registry.forwarded_keys.iter().filter(|name| !ctx.withholds(name)) {
             if !self.credentials.contains_key(name) {
                 self.credentials
                     .extend(lookup(from.secrets, name).await?.map(|v| (name.clone(), LlmVariable::Value(v))));
@@ -61,10 +62,17 @@ impl AgentSetup {
                 continue;
             }
             granted.extend(spec.command.clone());
+            // Any variable of such a tool may hold its credential.
+            let names = [Some(name), spec.command.as_ref(), spec.bash_match.as_ref()];
+            let is_withheld = names.into_iter().flatten().any(|name| ctx.withholds(name));
             let mut env: BTreeMap<&str, String> = BTreeMap::new();
             for (variable, source) in &spec.env {
                 let value = match source {
                     ToolEnv { github_app: true, permissions, .. } => {
+                        let permissions = match permissions {
+                            wanted if ctx.github_read_only => Some(reading(wanted.as_ref())),
+                            wanted => wanted.clone(),
+                        };
                         let key = json!(permissions).to_string();
                         if !tokens.contains_key(&key) {
                             let repositories = Some(ctx.github_repositories.as_slice()).filter(|r| !r.is_empty());
@@ -76,6 +84,19 @@ impl AgentSetup {
                             tokens.insert(key.clone(), token);
                         }
                         tokens.get(&key).cloned().flatten()
+                    }
+                    ToolEnv { from_config, .. }
+                        if is_withheld
+                            || ctx.withholds(variable)
+                            || from_config.as_ref().is_some_and(|key| ctx.withholds(key)) =>
+                    {
+                        tracing::info!(
+                            agent = agent.id,
+                            tool = name,
+                            variable,
+                            "withheld: it could write to a git host"
+                        );
+                        None
                     }
                     ToolEnv { value: Some(value), .. } => Some(value.clone()),
                     ToolEnv { from_config: Some(key), .. } => lookup(from.secrets, key).await?,
@@ -111,6 +132,11 @@ impl AgentSetup {
             let name = entry.name.trim();
             let value = match entry {
                 _ if name.is_empty() => continue,
+                EnvVar { from_config, .. }
+                    if ctx.withholds(name) || from_config.as_ref().is_some_and(|key| ctx.withholds(key)) =>
+                {
+                    continue
+                }
                 EnvVar { from_config: Some(key), .. } if from.registry.forwarded_keys.contains(key) => {
                     lookup(from.secrets, key).await?
                 }
@@ -135,6 +161,14 @@ impl AgentSetup {
             }
         }
         Ok(())
+    }
+}
+
+impl SetupContext {
+    /// Whether the variable or secret `name` is a credential for a git host that
+    /// carrier cannot limit to reading.
+    fn withholds(&self, name: &str) -> bool {
+        self.github_read_only && is_of_git_host(name)
     }
 }
 

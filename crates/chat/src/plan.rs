@@ -160,7 +160,8 @@ impl Plan {
     }
 
     /// The item being worked on: the first active one none of whose children
-    /// is.
+    /// is. Also one of a run, such as a job an agent is at: clients show what
+    /// happens, whoever does it.
     pub fn current(&self) -> Option<&PlanItem> {
         self.innermost(|_| true)
     }

@@ -91,6 +91,8 @@ async fn each_run_is_an_item_of_the_plan_with_its_jobs_below() {
     ];
     assert_eq!(shown, expected);
     assert_eq!(items[1]["agent"], json!({ "id": "coder", "name": "Coder" }));
+    // What is being worked on, whoever does it.
+    assert_eq!(seen["session"]["plan_summary"]["current"]["title"], "Do a");
     let revision = seen["plan"]["rev"].clone();
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(view(&process, &id).await["plan"]["rev"], revision, "nothing changed");
@@ -222,13 +224,17 @@ async fn a_closed_session_hears_nothing_of_its_runs() {
     becomes(&machine, "one", asking("1"));
     process.reaches(&id, SessionState::NeedsYou).await;
     process.chats.close(&anna, &id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Nobody looks at it any more, however long it waits for a person.
+    let looks = machine.agent().looks;
     becomes(&machine, "one", ended("2"));
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(machine.agent().looks, looks);
     assert_eq!(told(&process, &id).await, ["question Some([])"]);
     let seen = view(&process, &id).await;
     assert_eq!(
         (&seen["session"]["work"][0]["status"], &seen["session"]["state"]),
-        (&json!("completed"), &json!("closed"))
+        (&json!("waiting_approval"), &json!("closed"))
     );
     assert!(machine.agent().prompts.is_empty());
 }

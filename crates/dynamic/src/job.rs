@@ -90,6 +90,9 @@ impl JobTask {
             step["github_repositories"] = json!(config.github_repositories);
             step["github_fallback_app"] = json!(config.github_fallback_app);
         }
+        if config.github_read_only {
+            step["github_read_only"] = true.into();
+        }
         if let Some(agent) = config.agent(&job.agent_id) {
             step["runtime"] = json!(agent.runtime);
             step["addons"] = json!(agent.addons);

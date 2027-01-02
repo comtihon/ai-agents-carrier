@@ -207,7 +207,7 @@ impl AgentBackend for Assistant {
         let mut said = Said::from(answer);
         said.is_by_person = matches!(caller, Caller::User { .. });
         let services = &self.process()?.services;
-        work::answer(services, caller, run_id, Some(request), said).await.map_err(masked)
+        work::answer(services, caller, run_id, request, said).await.map_err(masked)
     }
 }
 

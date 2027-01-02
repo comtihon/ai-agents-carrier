@@ -216,6 +216,21 @@ async fn questions_of_the_work_are_answered_in_the_chat_or_elsewhere() {
     assert_eq!(works(&process, &session).await[0]["status"], "waiting_approval");
     assert_eq!(process.get("ann", &session).await["plan"]["items"][0]["question"], "Which color?");
 
+    // The assistant first has to see what is asked.
+    let run_id = run_of(&process, &session).await.rsplit('/').next().unwrap().to_owned();
+    let passes_on = |op: &'static str, request: Value, then: &[&str]| {
+        let said = json!({ "run_id": run_id, "answer": "shop", "request": request });
+        let then = then.iter().map(|line| text(line));
+        world.script.next(std::iter::once(calls("", &[("answer_work", said)])).chain(then).collect());
+        process.send("ann", &session, op, "Call it shop")
+    };
+    let request_in = |result: &str| result.split("Its request is \"").nth(1).unwrap()[..24].to_owned();
+    passes_on("m2", Value::Null, &["Which color, then?"]).await;
+    until("the color", async || world.script.results().last().is_some_and(|r| r.contains("Which color?"))).await;
+    let of_color = request_in(world.script.results().last().unwrap());
+    until("its end", async || process.told("ann", &session).await.contains(&"agent Which color, then?".into())).await;
+    assert_eq!(works(&process, &session).await[0]["status"], "waiting_approval");
+
     // In the chat.
     let answer = json!({ "op_id": "a1", "entry": asks["id"], "answers": ["blue"] });
     process.call("ann", "POST", &format!("{session}/answers"), answer, 200).await;
@@ -236,11 +251,13 @@ async fn questions_of_the_work_are_answered_in_the_chat_or_elsewhere() {
     process.call("ann", "POST", &format!("{path}/approve"), json!({ "reason": "8080" }), 200).await;
     asks_for("Which name?").await;
 
-    // By the assistant, who was told.
-    let run_id = path.rsplit('/').next().unwrap();
-    let said = ("answer_work", json!({ "run_id": run_id, "answer": "shop" }));
-    world.script.next(vec![calls("", &[said]), text("Passed on."), text("All done.")]);
-    process.send("ann", &session, "m2", "Call it shop").await;
+    // By the assistant, who was told, and for no other question than it knows.
+    passes_on("m3", of_color.into(), &["Something else."]).await;
+    until("the refusal", async || process.told("ann", &session).await.contains(&"agent Something else.".into())).await;
+    let refused = world.script.results().last().unwrap().clone();
+    assert!(refused.contains("does not ask this any more") && refused.contains("Which name?"), "{refused}");
+    assert_eq!(works(&process, &session).await[0]["status"], "waiting_approval");
+    passes_on("m4", request_in(&refused).into(), &["Passed on.", "All done."]).await;
     says_last(&process, &session, "agent All done.").await;
     let told = process.told("ann", &session).await;
     let asked: Vec<&String> = told.iter().filter(|line| line.starts_with("asks")).collect();

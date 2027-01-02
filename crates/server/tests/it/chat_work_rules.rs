@@ -174,3 +174,107 @@ async fn a_cap_of_messages_holds_back_no_result_but_a_budget_does() {
         process.stop().await;
     }
 }
+
+/// An empty list means everything to a `dynamic` step, so that is not enough.
+#[tokio::test]
+async fn work_without_a_repository_is_read_only_in_its_run() {
+    let (world, crew) = world();
+    crew.holds(true);
+    let named = [
+        json!({}),
+        json!({ "repositories": null }),
+        json!({ "repositories": [] }),
+        json!({ "repositories": ["", "  "] }),
+        json!({ "repositories": ["owner/shop"], "github_read_only": true }),
+    ];
+    crew.plans(named.iter().map(|_| one_job()));
+    let (process, session) = begun(&world).await;
+    process.set(json!({ "work": { "max_running": 5 } })).await;
+    let starts: Vec<_> = named.into_iter().map(start).collect();
+    world.script.next(vec![calls("", &starts), text("They began.")]);
+    process.send("ann", &session, "m1", "Do it").await;
+    says_last(&process, &session, "agent They began.").await;
+    let works = works(&process, &session).await;
+    assert_eq!(works.as_array().unwrap().len(), 5, "{:?}", world.script.results());
+    for (at, work) in works.as_array().unwrap().iter().enumerate() {
+        let run = world.store.runs().get(work["run_id"].as_str().unwrap()).await.unwrap().unwrap();
+        let step = run.workflow_definition.unwrap()["steps"][0].clone();
+        let (only_reads, repositories) = if at < 4 { (true, json!([])) } else { (false, json!(["owner/shop"])) };
+        assert_eq!((&step["github_read_only"], &step["github_repositories"]), (&json!(only_reads), &repositories));
+    }
+    process.stop().await;
+}
+
+/// The assistant plans the work, so it is not who agrees to the plan, whichever
+/// of its tools it takes. Nor does it start work past its own limits.
+#[tokio::test]
+async fn the_assistant_neither_approves_nor_starts_its_work_another_way() {
+    let (world, crew) = world();
+    crew.plans([one_job(), one_job(), finish()]);
+    let (process, session) = begun(&world).await;
+    process.set(json!({ "work": { "approve_plan": true } })).await;
+    begins(&world, &process, "ann", &session).await;
+    process.reaches("ann", &session, "needs_you").await;
+    let path = run_of(&process, &session).await;
+    let run = process.get("ann", &path).await;
+    let (id, place) = (run["id"].clone(), run["workflow_id"].clone());
+
+    let answers = |more: Value| {
+        let mut arguments = json!({ "run_id": id, "answer": "yes" });
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("answer_work", arguments)
+    };
+    let tries = [
+        answers(json!({ "approve": true })),
+        ("approve_run", json!({ "run_id": id, "corrections_json": "" })),
+        ("retry_run", json!({ "run_id": id })),
+        ("restart_from_step", json!({ "run_id": id, "step_id": "work" })),
+        ("run_workflow", json!({ "workflow_id": place, "request": "more" })),
+        answers(json!({})),
+    ];
+    world.script.next(vec![calls("", &tries), text("I cannot.")]);
+    process.send("ann", &session, "m2", "Yes, go on").await;
+    until("the refusals", async || process.told("ann", &session).await.contains(&"agent I cannot.".into())).await;
+    let results = world.script.results();
+    for (result, why) in results.iter().zip([
+        "only the user can approve this",
+        "Only the user can approve it",
+        "Only the user can start it again",
+        "Only the user can start it again",
+        "started in the chat",
+        "Only the user can approve it",
+    ]) {
+        assert!(result.contains(why), "{why}: {results:?}");
+    }
+    let request = results[5].split("Its request is \"").nth(1).unwrap()[..24].to_owned();
+
+    let start = json!({ "workflow_id": place, "user_request": "more" });
+    process.call("ann", "POST", "/api/v1/workflows/runs", start, 403).await;
+    let action = |name: &str| format!("/copilotkit/action/{name}");
+    let arguments = json!({ "arguments": { "graph_id": place, "thread_id": id, "request": "more" } });
+    for (name, why) in [("approveGraphRun", "only the user can approve"), ("startGraphRun", "started in the chat")] {
+        let answered = process.call("ann", "POST", &action(name), arguments.clone(), 200).await;
+        assert!(answered["result"]["error"].as_str().is_some_and(|error| error.contains(why)), "{answered}");
+    }
+    assert_eq!(process.get("ann", &path).await["status"], "waiting_approval");
+    assert_eq!(process.get("ann", "/api/v1/workflows/runs").await["total"], json!(1));
+
+    // That the user refuses it can pass on.
+    let refuses = answers(json!({ "approve": false, "answer": "smaller", "request": request }));
+    world.script.next(vec![calls("", &[refuses]), text("Passed on.")]);
+    process.send("ann", &session, "m3", "No, smaller").await;
+    let open = async || process.get("ann", &session).await["session"]["open_entries"][0].clone();
+    let before = open().await;
+    until("another plan", async || {
+        let now = open().await;
+        now.is_string() && now != before
+    })
+    .await;
+    until("its turn is over", async || process.told("ann", &session).await.contains(&"agent Passed on.".into())).await;
+    world.script.next(vec![text("All done.")]);
+    let yes = json!({ "op_id": "a1", "entry": open().await, "answer": "approve" });
+    process.call("ann", "POST", &format!("{session}/answers"), yes, 200).await;
+    says_last(&process, &session, "agent All done.").await;
+    assert_eq!(process.get("ann", &path).await["status"], "completed");
+    process.stop().await;
+}
