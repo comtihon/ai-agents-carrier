@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Entry, Message, NewChat,
-    Numbered, Opened, Page, RunReport, Session, SessionRun, SessionState, Snapshot, TurnSlot, Update,
+    Numbered, Opened, Page, RunReport, Session, SessionRun, SessionState, Snapshot, TurnKind, TurnSlot, Update,
 };
 use carrier_core::model::{Caller, Subject};
 use carrier_core::{json, Error, Result, Value};
@@ -50,6 +50,10 @@ pub struct Agent {
     pub runs: BTreeMap<String, RunReport>,
     /// What was answered to them.
     pub run_answers: Vec<(String, String, Answer)>,
+    /// How often it was asked about a run.
+    pub looks: usize,
+    /// Nobody may write more messages for now.
+    pub is_capped: bool,
 }
 
 #[derive(Clone)]
@@ -130,8 +134,11 @@ impl AgentBackend for Machine {
         text.replace(SECRET, "****")
     }
 
-    async fn admit(&self, _: &Session, _: Option<&str>, _: DateTime<Utc>, _: bool) -> Result<Admission> {
+    async fn admit(&self, _: &Session, _: Option<&str>, _: DateTime<Utc>, kind: TurnKind) -> Result<Admission> {
         let mut agent = self.agent();
+        if agent.is_capped && kind == TurnKind::Message {
+            return Ok(Admission::OutOfQuota("Too many messages".into()));
+        }
         if agent.is_unreachable || self.is_elsewhere {
             return Ok(Admission::Unreachable);
         }
@@ -179,7 +186,12 @@ impl AgentBackend for Machine {
     }
 
     async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
-        Ok(self.agent().runs.get(&run.run_id).filter(|report| report.mark != run.mark).cloned())
+        let mut agent = self.agent();
+        agent.looks += 1;
+        // Without an end a follower that never rests would hang the test.
+        let may_repeat = agent.looks < 5_000;
+        let is_news = |report: &&RunReport| report.mark != run.mark || (report.mark.is_empty() && may_repeat);
+        Ok(agent.runs.get(&run.run_id).filter(is_news).cloned())
     }
 
     async fn answer_run(&self, _: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {

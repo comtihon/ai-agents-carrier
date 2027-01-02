@@ -55,14 +55,13 @@ pub trait AgentBackend: Send + Sync {
     }
 
     /// Ask for a place among those who use the agent, for one turn of `user`
-    /// (see [`Self::check_absent`]). `since` orders the queue. `is_running`: the
-    /// turn is going on already, so it gets one over the limit.
+    /// (see [`Self::check_absent`]). `since` orders the queue.
     async fn admit(
         &self,
         session: &Session,
         user: Option<&str>,
         since: DateTime<Utc>,
-        is_running: bool,
+        kind: TurnKind,
     ) -> Result<Admission>;
 
     /// Start the agent. With the `place` of an earlier link it goes on from
@@ -121,6 +120,17 @@ pub struct ModelOffer {
     pub name: String,
 }
 
+/// What a place is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    /// Somebody wrote a message.
+    Message,
+    /// Nobody did: a run ended, and the agent has to tell what came of it.
+    Result,
+    /// The turn is going on already, so it gets a place over the limit.
+    Running,
+}
+
 pub enum Admission {
     Granted(Box<dyn TurnSlot>),
     /// Others are before it: ask again soon, or the place in the queue is lost.
@@ -142,13 +152,15 @@ pub struct Opened {
     pub notes: Vec<String>,
 }
 
-/// What a person wrote, for the agent.
+/// What the agent has to answer: what a person wrote, or that a run ended.
 #[derive(Debug, Clone, Copy)]
 pub struct Message<'a> {
     /// Its entry in the transcript, which no other message has.
     pub entry: &'a str,
     pub text: &'a str,
-    /// Who wrote it, by id; see [`AgentBackend::check_absent`].
+    /// For whom the agent works in this turn, by id; see
+    /// [`AgentBackend::check_absent`]. They wrote the message, or are told what
+    /// came of the run.
     pub user: Option<&'a str>,
     /// Nobody wrote it: the run with this id ended, and the agent has to tell
     /// what came of it.

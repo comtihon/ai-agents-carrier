@@ -3,14 +3,14 @@
 use std::time::Duration;
 
 use carrier_chat::{
-    Answer, End, EntryKind, GivenAnswer, ItemAgent, ItemStatus, NewAsk, NoticeLevel, Question, RunJob, RunReport,
-    SessionState, Update,
+    Answer, Author, Chat, End, EntryKind, GivenAnswer, ItemAgent, ItemStatus, NewAsk, NoticeLevel, Question, RunJob,
+    RunReport, SessionState, Update,
 };
 use carrier_core::model::RunStatus;
 use carrier_core::{json, Error, Value};
 
 use crate::machine::{until, user, Machine, Process};
-use crate::support::{op, world};
+use crate::support::{begin, op, world};
 
 fn report(mark: &str, status: RunStatus) -> RunReport {
     let job = |id: &str, status| RunJob {
@@ -231,4 +231,80 @@ async fn a_closed_session_hears_nothing_of_its_runs() {
         (&json!("completed"), &json!("closed"))
     );
     assert!(machine.agent().prompts.is_empty());
+}
+
+/// It waits for a person, and its question is not there yet.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_is_reported_again_and_again_holds_up_nothing() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.assistant().await;
+    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    becomes(&machine, "one", report("", RunStatus::WaitingApproval));
+    process.send(&id, "hello", false).await;
+    until(&machine, "prompt", |agent| agent.prompts == ["hello"]).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let looks = machine.agent().looks;
+    assert!((30..=70).contains(&looks), "{looks} in a minute");
+}
+
+/// Decisions can go missing from a run, or change.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_does_not_fit_the_question_does_not_end_the_following() {
+    let two = Answer::Question { answers: vec!["80".into(), "81".into()] };
+    for answer in [two, Answer::Permission { answer: "approve".into() }] {
+        let (world, machine) = (world(), Machine::default());
+        let process = Process::start(&world, &machine);
+        let id = process.assistant().await;
+        process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+        becomes(&machine, "one", asking("1"));
+        process.reaches(&id, SessionState::NeedsYou).await;
+        let entry = process.entries(&id).await.remove(0).id;
+        let answers = vec![GivenAnswer { entry, answer, by: "bob".into() }];
+        becomes(&machine, "one", RunReport { answers, ..ended("2") });
+        until(&machine, "the result", |agent| agent.prompts == ["It is done."]).await;
+        assert_eq!(told(&process, &id).await, ["question Some([])", "notice It is done."]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_told_while_messages_wait_for_the_end_of_a_cap() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.assistant().await;
+    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    machine.agent().is_capped = true;
+    process.send(&id, "hello", false).await;
+    process.reaches(&id, SessionState::OutOfQuota).await;
+    becomes(&machine, "one", ended("1"));
+    until(&machine, "the result", |agent| agent.prompts == ["It is done."]).await;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::OutOfQuota).await;
+    assert_eq!(machine.agent().prompts.len(), 1);
+
+    machine.agent().is_capped = false;
+    process.send(&id, "again", false).await;
+    until(&machine, "the message", |agent| agent.prompts == ["It is done.", "hello"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_assistant_does_itself_is_found_beside_its_runs() {
+    let (world, machine) = (world(), Machine::default());
+    let process = Process::start(&world, &machine);
+    let id = process.assistant().await;
+    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    becomes(&machine, "one", report("1", RunStatus::Running));
+    until(&machine, "a look", |agent| agent.looks > 1).await;
+    let chat = Chat::open(world.stores.clone(), &id).await.unwrap();
+    chat.update_plan(&[begin("Read")], Author::Agent).await.unwrap();
+
+    process.send(&id, "hello", false).await;
+    until(&machine, "prompt", |agent| agent.prompts == ["hello"]).await;
+    let questions = vec![Question { question: "Which one?".into(), options: Vec::new() }];
+    machine.says(Update::Question { request: json!("q1"), questions });
+    process.reaches(&id, SessionState::NeedsYou).await;
+    let question = process.entries(&id).await.remove(1);
+    assert_eq!(question.plan_item.as_deref(), Some("4"));
+    let item = view(&process, &id).await["plan"]["items"][3].clone();
+    assert_eq!((&item["status"], &item["question"]), (&json!("needs_human"), &json!("Which one?")));
 }

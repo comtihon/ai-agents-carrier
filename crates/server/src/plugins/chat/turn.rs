@@ -178,7 +178,7 @@ impl<L: Listener> Turn<L> {
     async fn prompt(&self) -> Result<ChatMessage> {
         let mut workflows = self.tools.ctx.app.workflows.list(self.caller()).await?;
         // Only a place for what `start_work` starts.
-        workflows.retain(|workflow| !work::is_its_workflow(&workflow.id));
+        workflows.retain(|workflow| !workflow.is_chat_work());
         let mut text = PROMPT.trim().to_owned();
         if !workflows.is_empty() {
             text.push_str("\n\nAvailable workflows:");

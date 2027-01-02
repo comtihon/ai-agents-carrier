@@ -1,13 +1,13 @@
 //! The workflow that runs the work a user starts in the chat.
 
-use carrier_core::model::{AgentDefinition, Caller, WorkflowDefinition};
+use carrier_core::model::{AgentDefinition, Caller, WorkflowDefinition, CHAT_ORIGIN, CHAT_WORK};
+use carrier_core::step::Step;
 use carrier_core::{json, Error, Result, Value};
 use carrier_net::jws::sha256;
 
 /// Its one step.
 pub const STEP: &str = "work";
 
-const ID: &str = "chat-work";
 /// Jobs one agent may have at once; its own limits hold as well.
 const INSTANCES: u32 = 4;
 
@@ -19,17 +19,24 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Each user has one of their own, so that nobody else sees what is asked in
-/// it. It is written anew with every work.
-fn id_of(caller: &Caller) -> String {
-    match caller.subject() {
-        Some(subject) => format!("{ID}-{}", hex(&sha256(&subject.id)[..8])),
-        None => ID.to_owned(),
-    }
-}
-
-pub fn is_its_workflow(id: &str) -> bool {
-    id.strip_prefix(ID).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+/// What the runs of a user's work belong to. Each has one of their own, since
+/// whoever sees a workflow sees its runs. It says nothing about any work, is
+/// always the same and cannot be changed: a run brings its own steps.
+pub fn place(caller: &Caller) -> Result<WorkflowDefinition> {
+    let id = match caller.subject() {
+        Some(subject) => format!("{CHAT_WORK}-{}", hex(&sha256(&subject.id)[..8])),
+        None => CHAT_WORK.to_owned(),
+    };
+    let definition = json!({
+        "id": id,
+        "name": "Chat work",
+        "description": "Has the runs of the work you start in the chat. Carrier keeps it for you; it cannot be changed \
+                        or shared.",
+        "readonly": true,
+        "managed_by": CHAT_ORIGIN,
+        "steps": [{ "id": STEP, "type": "dynamic", "name": "Work", "output_key": STEP, "default_agent": true }],
+    });
+    serde_json::from_value(definition).map_err(Error::internal)
 }
 
 /// The agents for a work out of `all` the user may use: those `wanted`, by id or
@@ -53,13 +60,8 @@ pub fn pool(all: &[AgentDefinition], wanted: &[String]) -> Result<Vec<String>> {
     Ok(pool)
 }
 
-pub fn workflow(
-    caller: &Caller,
-    title: &str,
-    pool: &[String],
-    repositories: &[String],
-    waits_for_approval: bool,
-) -> Result<WorkflowDefinition> {
+/// The steps of the run that does one work.
+pub fn steps(title: &str, pool: &[String], repositories: &[String], waits_for_approval: bool) -> Result<Vec<Step>> {
     // What has braces would be a template.
     let is_plain =
         |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
@@ -69,28 +71,25 @@ pub fn workflow(
         return Err(Error::Invalid(format!("'{wrong}' is not a repository: write owner/name")));
     }
     let pool: Value = pool.iter().map(|id| json!({ "agent_id": id, "max_instances": INSTANCES })).collect();
-    let definition = json!({
-        "id": id_of(caller),
-        "name": "Chat work",
-        "description": "Runs the work you start in the chat. Carrier writes it anew each time.",
-        "steps": [{
-            "id": STEP,
-            "type": "dynamic",
-            "name": title,
-            "output_key": STEP,
-            "agent_pool": pool,
-            // Carrier's own agent, for users who have none.
-            "default_agent": pool.as_array().is_none_or(Vec::is_empty),
-            "automation": if waits_for_approval { "plan" } else { "auto" },
-            "github_repositories": repositories,
-            "dispatcher_instructions": INSTRUCTIONS,
-        }],
-    });
-    serde_json::from_value(definition).map_err(Error::internal)
+    let steps = json!([{
+        "id": STEP,
+        "type": "dynamic",
+        "name": title,
+        "output_key": STEP,
+        "agent_pool": pool,
+        // Carrier's own agent, for users who have none.
+        "default_agent": pool.as_array().is_none_or(Vec::is_empty),
+        "automation": if waits_for_approval { "plan" } else { "auto" },
+        "github_repositories": repositories,
+        "dispatcher_instructions": INSTRUCTIONS,
+    }]);
+    serde_json::from_value(steps).map_err(Error::internal)
 }
 
 #[cfg(test)]
 mod tests {
+    use carrier_core::model::Owned;
+
     use super::*;
 
     #[test]
@@ -107,7 +106,7 @@ mod tests {
 
     #[test]
     fn repositories_are_names_and_no_templates() {
-        let made = |name: &str| workflow(&Caller::System, "Title", &[], &[name.to_owned()], false);
+        let made = |name: &str| steps("Title", &[], &[name.to_owned()], false);
         assert!(made("owner/my.shop-1").is_ok());
         for name in ["", "shop", "owner/", "a/b/c", "{state.owner}/shop"] {
             assert!(made(name).is_err(), "{name}");
@@ -115,8 +114,8 @@ mod tests {
     }
 
     #[test]
-    fn only_its_own_workflows_are_its() {
-        assert!(is_its_workflow(&id_of(&Caller::System)) && is_its_workflow("chat-work-0011223344556677"));
-        assert!(!is_its_workflow("chat-workshop") && !is_its_workflow("other"));
+    fn its_place_is_one_nobody_else_can_make() {
+        let place = place(&Caller::System).unwrap();
+        assert!(place.is_chat_work() && place.check_new_id().is_err());
     }
 }

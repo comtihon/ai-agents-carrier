@@ -86,7 +86,11 @@ impl Chat {
             let given = report.answers.iter().find(|given| given.entry == ask.entry);
             let settle = |kind: &mut EntryKind| match given {
                 // It may have been answered here.
-                Some(given) if kind.open_question().is_some() => given.answer.fill(kind, &given.by),
+                Some(given) if kind.open_question().is_some() => given.answer.fill(kind, &given.by).or_else(|error| {
+                    // It would not fit the next time either, and the run goes on.
+                    tracing::warn!(session = self.id, run = run_id, %error, "an answer to a run is not shown");
+                    call_off_question(kind)
+                }),
                 Some(_) => Ok(()),
                 None => call_off_question(kind),
             };
@@ -120,7 +124,14 @@ impl Chat {
             (run.status, run.is_over) = (report.status, report.end.is_some());
             run.mark.clone_from(&report.mark);
             // Together with `is_over`, so it is told once.
-            stored.work.queue.extend(told.clone().filter(|_| !is_closed));
+            let Some(told) = told.clone().filter(|_| !is_closed) else { return };
+            if stored.session.state == SessionState::OutOfQuota {
+                // What waits is a message, and there may be room for a result.
+                stored.session.state = SessionState::Idle;
+                stored.work.queue.insert(0, told);
+            } else {
+                stored.work.queue.push(told);
+            }
         })
         .await
     }

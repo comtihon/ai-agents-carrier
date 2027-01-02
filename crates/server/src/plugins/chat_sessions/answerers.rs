@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Connection, Opened, RunReport, Session,
-    SessionRun,
+    SessionRun, TurnKind,
 };
 use carrier_core::model::{Caller, Permission};
 use carrier_core::{Error, Result, Value};
@@ -74,9 +74,9 @@ impl AgentBackend for Answerers {
         session: &Session,
         user: Option<&str>,
         since: DateTime<Utc>,
-        is_running: bool,
+        kind: TurnKind,
     ) -> Result<Admission> {
-        self.for_session(session)?.admit(session, user, since, is_running).await
+        self.for_session(session)?.admit(session, user, since, kind).await
     }
 
     async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened> {

@@ -66,6 +66,17 @@ async fn existing_items_are_never_taken_over() {
     assert_eq!(world.agent("reviewer").unwrap().name, "mine");
 }
 
+/// Each belongs to a user, who would work in a workflow of the repository.
+#[tokio::test]
+async fn the_ids_of_chat_work_are_not_for_repositories() {
+    let (world, origin) = (World::new().await, Origin::new());
+    origin.write("workflows/work.yaml", &with(review(), "id", json!("chat-work-0011223344556677"))).push();
+    let status = world.connect(&origin, json!({})).await;
+    let error = &status.problems[0].error;
+    assert!(error.starts_with("refused: The id 'chat-work-0011223344556677' is reserved"), "{error}");
+    assert!(world.workflow("chat-work-0011223344556677").is_none());
+}
+
 #[tokio::test]
 async fn the_ids_of_built_in_agents_are_not_for_repositories() {
     let (world, origin) = (World::new().await, Origin::new());

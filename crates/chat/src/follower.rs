@@ -12,7 +12,7 @@ use carrier_core::{Error, Result};
 use chrono::{TimeDelta, Utc};
 use tokio::time::Instant;
 
-use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnSlot, Update};
+use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnKind, TurnSlot, Update};
 use crate::changes::Frame;
 use crate::chat::{Chat, TurnEnd};
 use crate::chats::OpenChat;
@@ -168,14 +168,15 @@ impl Follower {
     }
 
     /// Take over what became of the runs of the session. True when something
-    /// did. A run that cannot be looked at now holds up nothing else.
+    /// did. Neither a run that cannot be looked at now nor one that keeps being
+    /// reported as it is known holds up anything else.
     async fn look_at_runs(&mut self, stored: &StoredSession) -> Result<bool> {
         let mut has_changed = false;
         for run in stored.runs.iter().filter(|run| !run.is_over) {
             match self.backend.look_at_run(run).await {
                 Ok(Some(report)) => {
                     self.chat().follow_run(&run.run_id, &report).await?;
-                    has_changed = true;
+                    has_changed |= report.mark != run.mark;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -203,7 +204,7 @@ impl Follower {
         // Later the turn ends without, and the agent when it can be reached.
         let over_for = turn.interrupted.and_then(|since| (Utc::now() - since).to_std().ok());
         let is_over = over_for.is_some_and(|time| time >= CANCEL_GRACE);
-        match self.backend.admit(&stored.session, stored.user(), Utc::now(), true).await {
+        match self.backend.admit(&stored.session, stored.user(), Utc::now(), TurnKind::Running).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Err(error) if !is_over => return Err(error),
             Ok(_) if !is_over => return Ok(Next::Leave),
@@ -251,7 +252,8 @@ impl Follower {
             // Not known now: the message waits.
             Err(error) => return Err(error),
         }
-        match self.backend.admit(&stored.session, stored.user(), next.at, false).await {
+        let kind = if next.run.is_some() { TurnKind::Result } else { TurnKind::Message };
+        match self.backend.admit(&stored.session, stored.user(), next.at, kind).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Ok(Admission::Queued) => return Ok(Next::Listen),
             Ok(Admission::Unreachable) => return Ok(Next::Leave),

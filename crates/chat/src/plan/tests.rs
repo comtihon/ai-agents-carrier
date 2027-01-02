@@ -1,7 +1,9 @@
 use carrier_core::json;
+use carrier_core::model::RunStatus;
 
 use super::*;
 use crate::edit::now;
+use crate::run::{RunJob, RunReport};
 
 fn at(pos: u64) -> Occasion {
     Occasion { by: Author::Agent, at: now(), pos }
@@ -124,4 +126,68 @@ fn a_plan_stays_small_and_says_what_its_history_lost() {
     let error = message(send(&mut plan, 5, json!([{"op": "update", "id": "1", "details": long.repeat(5)}])));
     assert!(error.contains("shorten"), "{error}");
     assert_eq!(plan, before);
+}
+
+/// With a run that goes on, which is noted before anything else.
+fn beside_a_run() -> Plan {
+    let run = serde_json::from_value(json!({
+        "run_id": "r", "title": "Build", "status": "running", "at": "2027-01-02T10:00:00Z",
+    }));
+    let job = RunJob {
+        id: "a".into(),
+        title: "Do a".into(),
+        agent: ItemAgent { id: "coder".into(), name: "Coder".into() },
+        status: ItemStatus::InProgress,
+        result: None,
+        question: None,
+    };
+    let report = RunReport {
+        mark: "1".into(),
+        status: RunStatus::Running,
+        jobs: vec![job],
+        result: None,
+        asks: Vec::new(),
+        answers: Vec::new(),
+        end: None,
+    };
+    let mut plan = Plan::new("s", String::new());
+    assert!(plan.follow(&run.unwrap(), &report, &at(1)));
+    plan
+}
+
+#[test]
+fn what_the_assistant_works_on_is_found_beside_its_runs() {
+    let mut plan = beside_a_run();
+    assert!(plan.current_of_assistant().is_none());
+    let before = plan.clone();
+    plan.ask("Which log?", &at(2));
+    assert_eq!(plan, before, "nobody asked for the run");
+
+    let ops = json!([
+        {"op": "add", "title": "Read", "status": "in_progress"},
+        {"op": "add", "title": "Read the log", "parent": "3", "status": "in_progress"},
+    ]);
+    send(&mut plan, 3, ops).unwrap();
+    assert_eq!(plan.current_of_assistant().unwrap().id, "4");
+    plan.ask("Which log?", &at(4));
+    let statuses: Vec<_> = plan.items.iter().map(|item| item.status).collect();
+    let working = ItemStatus::InProgress;
+    assert_eq!(statuses, [working, working, working, ItemStatus::NeedsHuman]);
+}
+
+#[test]
+fn only_a_run_changes_its_items() {
+    let mut plan = beside_a_run();
+    let before = plan.clone();
+    for id in ["1", "2"] {
+        for op in [
+            json!({"op": "update", "id": id, "status": "done"}),
+            json!({"op": "update", "id": id, "title": "Mine"}),
+            json!({"op": "cancel", "id": id, "reason": "Enough"}),
+        ] {
+            let error = message(send(&mut plan, 2, json!([op])));
+            assert!(error.contains("only that work changes it"), "{error}");
+            assert_eq!(plan, before);
+        }
+    }
 }

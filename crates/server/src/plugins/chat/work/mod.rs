@@ -9,17 +9,16 @@ mod follow;
 
 use std::sync::{Arc, LazyLock};
 
-use carrier_auth::access::ScopeRequest;
+use carrier_auth::access::Resource;
 use carrier_chat::{Answer, Chats, SessionRun};
 use carrier_core::interrupt::Decision;
-use carrier_core::model::{Caller, Permission, RunStatus, Visibility};
+use carrier_core::model::{AgentDefinition, Caller, Permission, ResourceKind, Run, RunStatus, WorkflowDefinition};
 use carrier_core::ports::{RunStarter, StartRun, ToolCall, ToolSpec};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_net::mask::masker;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-pub use self::definition::is_its_workflow;
 pub use self::follow::Follow;
 use self::follow::{result_of, Gate, APPROVE};
 use crate::app::{reviewer, Services};
@@ -202,16 +201,18 @@ impl Work {
                 json!(earlier.title)
             ));
         }
-        let agents = definition::pool(&app.agents.list(caller).await?, &args.agents.unwrap_or_default())?;
-        let repositories = args.repositories.unwrap_or_default();
-        let mut workflow = definition::workflow(caller, &title, &agents, &repositories, self.rules.approve_plan)?;
-
-        // Saved like a workflow somebody writes, with every check of their
-        // access; and only they can see it, so only they can see its runs.
-        app.definitions.prepare(caller, &mut workflow).await?;
-        let scope = ScopeRequest { visibility: Some(Visibility::Private), team_id: None };
-        let workflow = app.workflows.create(caller, workflow, &scope).await?;
+        // Only they can see it, so only they can see its runs.
+        let mut place = definition::place(caller)?;
+        app.definitions.prepare(caller, &mut place).await?;
+        let place = app.workflows.keep_for(caller, place).await?;
         app.scheduler.workflows_changed();
+
+        let agents = definition::pool(&usable_agents(app, caller, &place).await?, &args.agents.unwrap_or_default())?;
+        let repositories = args.repositories.unwrap_or_default();
+        let steps = definition::steps(&title, &agents, &repositories, self.rules.approve_plan)?;
+        // With every check of a workflow somebody writes.
+        let mut workflow = WorkflowDefinition { steps, ..place };
+        app.definitions.prepare(caller, &mut workflow).await?;
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let most = usize::try_from(self.rules.max_running).unwrap_or(usize::MAX);
@@ -223,9 +224,12 @@ impl Work {
             ..StartRun::default()
         };
         if let Err(error) = app.runs.start_saved(caller, workflow, wanted).await {
-            // It may have got as far as being stored, and goes on then.
-            if matches!(app.run_store.get(&run_id).await, Ok(None)) {
+            let stored = app.run_store.get(&run_id).await;
+            // While that is not known the run stays noted: whoever follows it finds out.
+            if matches!(stored, Ok(None)) {
                 self.chats.forget_run(&self.session, &run_id).await?;
+            }
+            if let Some(error) = failure(&title, error, &stored) {
                 return Err(error);
             }
         }
@@ -255,6 +259,34 @@ impl Work {
         let said = Said { approved: args.approve, texts: text.into_iter().collect(), is_by_person: false };
         answer(&ctx.app, &ctx.caller, &run.run_id, None, said).await?;
         Ok(format!("The work {} goes on with this answer.", json!(run.title)))
+    }
+}
+
+/// The agents `caller` may use in runs of `place`. Super admins also see what is
+/// private to others, which no run of theirs gets.
+async fn usable_agents(app: &Services, caller: &Caller, place: &WorkflowDefinition) -> Result<Vec<AgentDefinition>> {
+    let (place, mut usable) = (Resource::of(place), Vec::new());
+    for agent in app.agents.list(caller).await? {
+        match app.catalog.check_use(caller, &place, ResourceKind::Agent, &agent.id, None).await {
+            Ok(()) => usable.push(agent),
+            Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(usable)
+}
+
+/// What to say of a start that ended with `error`. `None`: the run got as far as
+/// being `stored`, and goes on.
+fn failure(title: &str, error: Error, stored: &Result<Option<Run>>) -> Option<Error> {
+    match stored {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(error),
+        Err(_) => Some(Error::Unavailable(format!(
+            "it is not known whether the work {} began ({error}). Do not start it again: tell the user that the plan \
+             of this chat will show in a few minutes whether it goes on",
+            json!(title)
+        ))),
     }
 }
 
@@ -330,4 +362,19 @@ pub async fn answer(
         ..Decision::default()
     };
     services.runs.decide_at(caller, run_id, definition::STEP, decision).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_nobody_knows_the_end_of_is_no_success() {
+        let broken = || Error::Unavailable("the database is away".into());
+        let run = Run::new("r", "chat-work", "go");
+        assert_eq!(failure("Login", broken(), &Ok(Some(run))), None);
+        assert_eq!(failure("Login", broken(), &Ok(None)), Some(broken()));
+        let unknown = failure("Login", broken(), &Err(broken())).unwrap().to_string();
+        assert!(unknown.contains("not known whether the work \"Login\" began (the database is away)"), "{unknown}");
+    }
 }

@@ -41,7 +41,7 @@ in their own workflows; only the pack's workflows carry `integration: sentry`.
 | Field | Meaning |
 |---|---|
 | `integration` | `"gbrain"`, `"sentry"` or `null`. Set on a default workflow, on any workflow saved with that integration's step types, and kept by copies. Such a workflow is listed, readable and editable only by users who may modify the integration (super admins) — for everyone else it does not exist (404), whatever its visibility or grants. |
-| `managed_by` | `"integration:gbrain"` / `"integration:sentry"` on a default workflow, else `null`. Only these are touched by *recreate*. |
+| `managed_by` | `"integration:gbrain"` / `"integration:sentry"` on a default workflow, `"chat"` on the one that has the [work](chat.md#work) a user starts in the chat, else `null`. Only default workflows are touched by *recreate*. |
 | `default_key` | The pack entry it came from. |
 | `pack_version` | The pack version it was created or last recreated from. |
 

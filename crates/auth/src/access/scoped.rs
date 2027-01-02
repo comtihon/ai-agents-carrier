@@ -409,7 +409,7 @@ fn granted_to<T: Owned>(item: &T, workflow_id: &str) -> bool {
 
 /// Whether two versions differ in nothing but who sees them and when they were
 /// saved.
-fn same_content<T: Owned>(stored: &T, item: &T) -> Result<bool> {
+pub(super) fn same_content<T: Owned>(stored: &T, item: &T) -> Result<bool> {
     let content = |item: &T| -> Result<Value> {
         let mut fields = serde_json::to_value(item).map_err(Error::internal)?;
         if let Some(fields) = fields.as_object_mut() {

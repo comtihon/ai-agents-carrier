@@ -127,6 +127,9 @@ pub struct Standing {
     pub used: Value,
     /// Of the cap that is nearest to its end; 1 is all of it.
     pub part: f64,
+    /// [`Self::part`] without the cap of messages.
+    #[serde(skip)]
+    budget: f64,
     /// `ok`, `warning`, `blocked`.
     pub state: &'static str,
 }
@@ -164,6 +167,11 @@ impl Standing {
 pub fn blocked(standings: &[Standing]) -> Option<&Standing> {
     // Whoever has two waits for the later one.
     standings.iter().filter(|standing| standing.is_blocked()).max_by_key(|standing| standing.resets_at)
+}
+
+/// The same for a turn nobody wrote a message for.
+pub fn overspent(standings: &[Standing]) -> Option<&Standing> {
+    standings.iter().filter(|standing| standing.budget >= 1.0).max_by_key(|standing| standing.resets_at)
 }
 
 #[derive(Clone)]
@@ -258,12 +266,8 @@ impl Meter {
         let used = self.used.get(&document_id(&spender, period, start)).await?;
         let used = used.unwrap_or_else(|| nothing(&spender, period, start));
         let limits = caps.unwrap_or_default();
-        let parts = [
-            part(number(tokens), limits.tokens.map(number)),
-            part(used.cost_usd, limits.cost_usd),
-            part(number(used.messages), limits.messages.map(number)),
-        ];
-        let part = parts.into_iter().fold(0.0, f64::max);
+        let budget = part(number(tokens), limits.tokens.map(number)).max(part(used.cost_usd, limits.cost_usd));
+        let part = budget.max(part(number(used.messages), limits.messages.map(number)));
         let state = match part {
             part if part >= 1.0 => "blocked",
             part if part >= WARN_AT => "warning",
@@ -283,6 +287,7 @@ impl Meter {
                 "cost_incomplete": used.unpriced,
             }),
             part,
+            budget,
             state,
         })
     }

@@ -104,6 +104,12 @@ pub struct WorkflowDefinition {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The workflows with this id, or with more after a `-`, are carrier's: each
+/// user has one, which the work they start in the chat belongs to.
+pub const CHAT_WORK: &str = "chat-work";
+/// `managed_by` of these workflows. Nobody but carrier can set it.
+pub const CHAT_ORIGIN: &str = "chat";
+
 /// Which workflow is meant, for what outlives it: its id can be taken again
 /// once it is deleted, by anybody who creates workflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +142,19 @@ impl From<&WorkflowDefinition> for WorkflowRef {
 }
 
 impl WorkflowDefinition {
+    /// Whether `id` is one of [`CHAT_WORK`], however it is spelled: a store may
+    /// keep definitions as files whose names do not tell cases apart.
+    pub(super) fn is_chat_work_id(id: &str) -> bool {
+        let (start, rest) = id.split_at_checked(CHAT_WORK.len()).unwrap_or_default();
+        start.eq_ignore_ascii_case(CHAT_WORK) && (rest.is_empty() || rest.starts_with('-'))
+    }
+
+    /// Whether carrier keeps it for [`CHAT_WORK`]. Somebody's own workflow may
+    /// have such an id from before they were reserved.
+    pub fn is_chat_work(&self) -> bool {
+        self.managed_by.as_deref() == Some(CHAT_ORIGIN)
+    }
+
     pub fn step(&self, id: &str) -> Option<&Step> {
         self.steps.iter().find(|s| s.id == id)
     }

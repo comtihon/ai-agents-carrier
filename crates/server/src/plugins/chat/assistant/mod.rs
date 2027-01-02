@@ -15,7 +15,7 @@ use carrier_auth::directory::Directory;
 use carrier_auth::policy::AuthorizationPolicy;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Opened, RunReport, Session,
-    SessionRun, SessionState, TurnSlot,
+    SessionRun, SessionState, TurnKind, TurnSlot,
 };
 use carrier_core::model::{Caller, Permission};
 use carrier_core::{json, Error, Result, Value};
@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use self::link::Link;
 use self::teller::Teller;
 use super::allowed::Allowed;
-use super::meter::{blocked, Meter, Standing};
+use super::meter::{blocked, overspent, Meter, Standing};
 use super::thread::Threads;
 use super::tools::{Purpose, Tools};
 use super::turn::Turn;
@@ -80,11 +80,16 @@ impl Assistant {
         absent_caller(&self.directory, &self.policy, user, Permission::Write).await
     }
 
-    /// Why `caller` may write nothing now, if a cap is used up.
-    async fn refusal(&self, caller: &Caller) -> Result<Option<String>> {
+    /// Why there is no turn of `kind` for `caller` now, if a cap is used up.
+    async fn refusal(&self, caller: &Caller, kind: TurnKind) -> Result<Option<String>> {
         let settings = self.process()?.services.admin_settings.get::<ChatSettings>().await?;
         let standings = self.meter.standings(&settings, caller.subject()).await?;
-        Ok(blocked(&standings).map(Standing::refusal))
+        let cap = match kind {
+            TurnKind::Message => blocked(&standings),
+            TurnKind::Result => overspent(&standings),
+            TurnKind::Running => None,
+        };
+        Ok(cap.map(Standing::refusal))
     }
 
     /// A turn of `session` for a message of `user`, with the settings and
@@ -140,7 +145,7 @@ impl AgentBackend for Assistant {
 
     /// Not a 429: trying again at once is of no use.
     async fn check_message(&self, caller: &Caller, _: Option<&AgentChoice>) -> Result<()> {
-        self.refusal(caller).await?.map_or(Ok(()), |why| Err(Error::Conflict(why)))
+        self.refusal(caller, TurnKind::Message).await?.map_or(Ok(()), |why| Err(Error::Conflict(why)))
     }
 
     fn written(&self, _: Option<&AgentChoice>, text: String) -> String {
@@ -148,14 +153,16 @@ impl AgentBackend for Assistant {
     }
 
     /// Caps also hold up a message that waited, but not an answer that is going
-    /// on.
-    async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, is_running: bool) -> Result<Admission> {
-        if !is_running {
-            let caller = self.writer(user).await.map_err(masked)?;
-            if let Some(why) = self.refusal(&caller).await.map_err(masked)? {
-                let why = format!("{why}. Your message waits, and is sent when you write again after that.");
-                return Ok(Admission::OutOfQuota(why));
-            }
+    /// on. Nobody wrote a message for a result.
+    async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, kind: TurnKind) -> Result<Admission> {
+        let waits = match kind {
+            TurnKind::Message => "Your message waits, and is sent",
+            TurnKind::Result => "What came of the work waits, and is told",
+            TurnKind::Running => return Ok(Admission::Granted(Box::new(Place))),
+        };
+        let caller = self.writer(user).await.map_err(masked)?;
+        if let Some(why) = self.refusal(&caller, kind).await.map_err(masked)? {
+            return Ok(Admission::OutOfQuota(format!("{why}. {waits} when you write again after that.")));
         }
         Ok(Admission::Granted(Box::new(Place)))
     }

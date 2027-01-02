@@ -426,6 +426,10 @@ async fn a_duplicate_is_the_callers_own_and_off() {
     let copy = setup.service.duplicate(&writer(), "plain", Some(" Better ")).await.unwrap();
     assert_eq!((copy.name.as_str(), copy.integration), ("Better", None));
     assert_eq!((copy.max_concurrency, copy.approvers), (Some(2), vec!["ann".to_owned()]));
+
+    setup.world.save(json!({"id": "chat-work-1", "readonly": true})).await;
+    let refused = setup.service.duplicate(&writer(), "chat-work-1", None).await.unwrap_err().to_string();
+    assert!(refused.contains("is reserved"), "{refused}");
 }
 
 #[tokio::test]

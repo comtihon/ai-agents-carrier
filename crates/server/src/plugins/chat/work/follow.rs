@@ -1,5 +1,6 @@
 //! What a session is told about its runs.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use carrier_chat::{
@@ -30,6 +31,11 @@ const LOOKED_AT: [&str; 7] = [
     "dynamic.work.decisions.id",
     "dynamic.work.decisions.resolved",
 ];
+
+/// Ends the mark of a run that waits for a person and does not say for what: the
+/// question may come a moment after the status, and changes nothing of the
+/// above. So such a run is read again each time, but reported once.
+const UNASKED: &str = "-unasked";
 
 /// A run that was noted and is not there by then never started: carrier was
 /// interrupted in between.
@@ -71,30 +77,51 @@ impl Follow {
         if mark == known.mark {
             return Ok(None);
         }
+        let unasked = format!("{mark}{UNASKED}");
         let Some(run) = self.runs.get(&known.run_id).await? else { return Ok(Some(gone(known))) };
         let (record, gate) = (record_of(&run), Gate::of(&run));
-        let waits = run.status == RunStatus::WaitingApproval;
-        let asks: Vec<NewAsk> = gate.iter().map(|gate| gate.ask(&known.title)).collect();
+        let is_unasked = run.status == RunStatus::WaitingApproval && gate.is_none();
+        if is_unasked && known.mark == unasked {
+            return Ok(None);
+        }
+        let asks: Vec<NewAsk> = match &gate {
+            Some(gate) => vec![gate.ask(&known.title, &self.names(gate).await?)],
+            None => Vec::new(),
+        };
         let answers = known.asks.iter().filter(|ask| asks.iter().all(|now| now.request != ask.request));
         let answers = answers.filter_map(|ask| given(&run, &record, &ask.entry, &ask.about)).collect();
         let outcome = run.outcome();
         Ok(Some(RunReport {
-            // The question may come a moment after the status.
-            mark: if waits && gate.is_none() { String::new() } else { mark },
+            mark: if is_unasked { unasked } else { mark },
             status: run.status,
             jobs: self.jobs(&record, outcome.is_some()).await?,
-            result: outcome.and_then(|_| why(&run, &record)).map(|text| clean(&text, SHOWN_CHARS)),
+            result: outcome.and_then(|outcome| reason(known, outcome, why(&run, &record))),
             asks,
             answers,
             end: outcome.map(|outcome| told(known, outcome, &run, &record)),
         }))
     }
 
+    async fn name_of(&self, agent: &str) -> Result<String> {
+        let name = self.agents.get(agent).await?.map(|agent| agent.name).filter(|name| !name.is_empty());
+        Ok(name.unwrap_or_else(|| agent.to_owned()))
+    }
+
+    /// The names of the agents for the jobs that `gate` is about, by id.
+    async fn names(&self, gate: &Gate) -> Result<BTreeMap<String, String>> {
+        let mut names = BTreeMap::new();
+        for id in gate.decisions.iter().flat_map(planned).filter_map(|job| job["agent_id"].as_str()) {
+            if !names.contains_key(id) {
+                names.insert(id.to_owned(), self.name_of(id).await?);
+            }
+        }
+        Ok(names)
+    }
+
     async fn jobs(&self, record: &DynamicRecord, is_over: bool) -> Result<Vec<RunJob>> {
         let mut jobs = Vec::new();
         for job in &record.jobs {
-            let agent = self.agents.get(&job.agent_id).await?.map(|agent| agent.name).unwrap_or_default();
-            let name = if agent.is_empty() { job.agent_id.clone() } else { agent };
+            let name = self.name_of(&job.agent_id).await?;
             let asks = record.open_decisions().find(|d| d.payload.get("job_id") == Some(&json!(job.id)));
             let question = asks.filter(|_| !is_over).map(|decision| clean(&question(decision), SHOWN_CHARS));
             let (status, result) = shown(job, question.is_some(), is_over);
@@ -134,7 +161,7 @@ fn gone(known: &SessionRun) -> RunReport {
         mark: "gone".into(),
         status: RunStatus::Failed,
         jobs: Vec::new(),
-        result: Some(format!("It {why}.")),
+        result: Some(format!("failed: it {why}.")),
         asks: Vec::new(),
         answers: Vec::new(),
         end: Some((NoticeLevel::Error, format!("The work \"{}\" {why}.", known.title))),
@@ -171,6 +198,15 @@ fn why(run: &Run, record: &DynamicRecord) -> Option<String> {
         _ => record.error.clone().or_else(error).or_else(|| record.summary.clone()),
     };
     text.filter(|text| !text.trim().is_empty())
+}
+
+/// [`why`], for the plan. What failed says so first, like a job.
+fn reason(known: &SessionRun, outcome: RunOutcome, why: Option<String>) -> Option<String> {
+    let text = match outcome {
+        RunOutcome::Failed if !known.is_stopped => Some(format!("failed: {}", why.unwrap_or_default())),
+        _ => why,
+    };
+    text.map(|text| clean(&text, SHOWN_CHARS))
 }
 
 fn told(known: &SessionRun, outcome: RunOutcome, run: &Run, record: &DynamicRecord) -> (NoticeLevel, String) {
@@ -239,7 +275,8 @@ impl Gate {
         self.decisions.iter().map(question).collect()
     }
 
-    fn ask(&self, title: &str) -> NewAsk {
+    /// `names` of the agents, by id.
+    fn ask(&self, title: &str, names: &BTreeMap<String, String>) -> NewAsk {
         let about = self.decisions.iter().map(|decision| decision.id.clone()).collect();
         let kind = if self.is_question() {
             let asked = self.questions().into_iter();
@@ -251,7 +288,7 @@ impl Gate {
                 name: name.into(),
                 kind: kind.into(),
             };
-            let asked: Vec<String> = self.decisions.iter().map(wish).collect();
+            let asked: Vec<String> = self.decisions.iter().map(|decision| wish(decision, names)).collect();
             EntryKind::Permission {
                 title: clean(&format!("{title}\n\n{}", asked.join("\n\n")), ASK_CHARS),
                 options: vec![option(APPROVE, "Approve", "allow_once"), option(REJECT, "Reject", "reject_once")],
@@ -263,13 +300,19 @@ impl Gate {
     }
 }
 
-/// What is to be approved, with the jobs it would add.
-fn wish(decision: &Decision) -> String {
-    let mut text = question(decision);
+/// The jobs a decision would add.
+fn planned(decision: &Decision) -> impl Iterator<Item = &Value> {
     let actions = decision.payload.get("actions").and_then(Value::as_array).into_iter().flatten();
-    for job in actions.filter_map(|action| action["jobs"].as_array()).flatten() {
+    actions.filter_map(|action| action["jobs"].as_array()).flatten()
+}
+
+/// What is to be approved, with the jobs it would add.
+fn wish(decision: &Decision, names: &BTreeMap<String, String>) -> String {
+    let mut text = question(decision);
+    for job in planned(decision) {
         let named = ["title", "id"].iter().filter_map(|key| job[*key].as_str()).find(|text| !text.is_empty());
-        let agent = job["agent_id"].as_str().unwrap_or_default();
+        let id = job["agent_id"].as_str().unwrap_or_default();
+        let agent = names.get(id).map_or(id, String::as_str);
         text.push_str(&format!("\n- {} ({agent})", named.unwrap_or_default()));
     }
     text
@@ -294,4 +337,51 @@ fn given(run: &Run, record: &DynamicRecord, entry: &str, about: &Value) -> Optio
         Answer::Permission { answer: if approved { APPROVE } else { REJECT }.into() }
     };
     Some(GivenAnswer { entry: entry.to_owned(), answer, by: by.to_owned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use carrier_store::MemoryStore;
+
+    use super::*;
+
+    #[test]
+    fn only_what_failed_by_itself_says_so() {
+        let known = |is_stopped: bool| -> SessionRun {
+            let run = json!({
+                "run_id": "r", "title": "Login", "status": "running", "at": Utc::now(), "is_stopped": is_stopped,
+            });
+            serde_json::from_value(run).unwrap()
+        };
+        let reason = |is_stopped, outcome| reason(&known(is_stopped), outcome, Some("no room".into())).unwrap();
+        assert_eq!(reason(false, RunOutcome::Failed), "failed: no room");
+        assert_eq!(reason(true, RunOutcome::Failed), "no room");
+        assert_eq!(reason(false, RunOutcome::Cancelled), "no room");
+        assert_eq!(reason(false, RunOutcome::Succeeded), "no room");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_waits_without_a_question_is_reported_once_until_there_is_one() {
+        let store = MemoryStore::new();
+        let follow = Follow { runs: Arc::new(store.runs()), agents: Arc::new(store.repository()) };
+        let mut run = Run::new("r", "chat-work", "go");
+        run.status = RunStatus::WaitingApproval;
+        follow.runs.create(&run).await.unwrap();
+        let known = json!({ "run_id": "r", "title": "Login", "status": "running", "at": Utc::now() });
+        let mut known: SessionRun = serde_json::from_value(known).unwrap();
+        let first = follow.look(&known).await.unwrap().unwrap();
+        assert!(first.asks.is_empty() && !first.mark.is_empty());
+        known.mark = first.mark;
+        assert!(follow.look(&known).await.unwrap().is_none());
+
+        let decision = json!({ "id": "d", "kind": "question", "summary": "Which port?" });
+        let asks = json!([{ "value": { "decisions": [decision] }, "request": "q" }]);
+        run.step_outputs.insert("__interrupt__".into(), asks);
+        follow.runs.delete("r").await.unwrap();
+        follow.runs.create(&run).await.unwrap();
+        let asking = follow.look(&known).await.unwrap().unwrap();
+        assert_eq!(asking.asks.len(), 1);
+        known.mark = asking.mark;
+        assert!(follow.look(&known).await.unwrap().is_none());
+    }
 }

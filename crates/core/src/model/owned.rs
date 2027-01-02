@@ -231,6 +231,16 @@ impl Owned for WorkflowDefinition {
         self.readonly
     }
 
+    fn check_new_id(&self) -> Result<()> {
+        if Self::is_chat_work_id(&self.id) {
+            return Err(Error::Invalid(format!(
+                "The id '{}' is reserved for the work people start in the chat; choose another",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
     /// An integration's workflow stays one, and so visible to its
     /// administrators only, when its integration steps are edited out.
     fn keep_origin(&mut self, stored: Option<&Self>, written_back: bool) {
@@ -352,6 +362,15 @@ mod tests {
             ]
         );
         assert_eq!(found[2].operations, ["list", "write"].map(str::to_owned).into());
+    }
+
+    #[test]
+    fn the_ids_of_chat_work_are_reserved() {
+        let refusal = |id: &str| {
+            serde_json::from_value::<WorkflowDefinition>(json!({ "id": id })).unwrap().check_new_id().is_err()
+        };
+        assert!(["chat-work", "chat-work-0011223344556677", "Chat-Work-x"].into_iter().all(refusal));
+        assert!(!["chat-workshop", "my-chat-work", "chat", ""].into_iter().any(refusal));
     }
 
     #[test]

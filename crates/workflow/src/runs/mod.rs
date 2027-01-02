@@ -178,6 +178,17 @@ impl RunService {
         self.deps().workflows.get(id).await?.ok_or_else(|| unknown_workflow(id))
     }
 
+    /// The workflow `id` for a trigger or another workflow. Nobody is asked there
+    /// whether they see it, so for them what people start in the chat does not
+    /// exist.
+    async fn startable(&self, id: &str) -> Result<WorkflowDefinition> {
+        let workflow = self.workflow(id).await?;
+        if workflow.is_chat_work() {
+            return Err(unknown_workflow(id));
+        }
+        Ok(workflow)
+    }
+
     async fn start_run(&self, mut workflow: WorkflowDefinition, request: StartRun) -> Result<Run> {
         if let Some(id) = &request.run_id {
             if let Some(started) = self.deps().runs.get(id).await? {
@@ -255,12 +266,12 @@ impl RunService {
 #[async_trait]
 impl RunStarter for RunService {
     async fn start(&self, request: StartRun) -> Result<String> {
-        let workflow = self.workflow(&request.workflow_id).await?;
+        let workflow = self.startable(&request.workflow_id).await?;
         self.start_run(workflow, request).await.map(|run| run.id)
     }
 
     async fn check(&self, workflow_id: &str) -> Result<()> {
-        ensure_enabled(&self.workflow(workflow_id).await?)
+        ensure_enabled(&self.startable(workflow_id).await?)
     }
 
     async fn card(&self, run_id: &str) -> Result<Option<Object>> {

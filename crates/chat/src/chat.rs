@@ -387,9 +387,8 @@ impl Chat {
 
     async fn insert(&self, hint: u64, origin: Origin<'_>, kind: EntryKind) -> Result<Entry> {
         self.telling(async {
-            // The assistant works beside its runs, not on them.
             let plan = self.plan().await?;
-            let plan_item = plan.current().filter(|item| item.run_id.is_none()).map(|item| item.id.clone());
+            let plan_item = plan.current_of_assistant().map(|item| item.id.clone());
             let entry = self.transcript.insert(hint, origin, kind, plan_item).await?;
             self.log.publish(Event::Entry(entry.clone()));
             Ok(entry)

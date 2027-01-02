@@ -30,11 +30,11 @@ impl Crew {
         plugins(self.planner.clone(), Arc::new(self.clone()))
     }
 
-    fn plans(&self, answers: impl IntoIterator<Item = Value>) {
+    pub fn plans(&self, answers: impl IntoIterator<Item = Value>) {
         self.planner.0.lock().unwrap().extend(answers);
     }
 
-    fn holds(&self, is_held: bool) {
+    pub fn holds(&self, is_held: bool) {
         self.is_held.store(is_held, Ordering::SeqCst);
     }
 }
@@ -63,7 +63,7 @@ impl AgentRuntime for Crew {
     }
 }
 
-fn one_job() -> Value {
+pub fn one_job() -> Value {
     let job = json!({
         "id": "code", "category": "execution", "agent_id": "coder", "title": "Write it", "prompt": "do it",
         "depends_on": [],
@@ -71,7 +71,7 @@ fn one_job() -> Value {
     json!({ "summary": "one job", "actions": [{ "kind": "add_jobs", "jobs": [job] }] })
 }
 
-fn finish() -> Value {
+pub fn finish() -> Value {
     json!({ "summary": "done", "actions": [{ "kind": "finish", "text": "The page is there" }] })
 }
 
@@ -79,19 +79,19 @@ fn ask(text: &str) -> Value {
     json!({ "summary": "a question", "actions": [{ "kind": "ask_human", "text": text }] })
 }
 
-fn start(extra: Value) -> (&'static str, Value) {
+pub fn start(extra: Value) -> (&'static str, Value) {
     let mut arguments = json!({ "title": "Login page", "request": "Add a login page to owner/shop" });
     arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     ("start_work", arguments)
 }
 
-fn world() -> (World, Crew) {
+pub fn world() -> (World, Crew) {
     let crew = Crew::default();
     (World { crew: Some(crew.clone()), ..World::new() }, crew)
 }
 
 /// With an agent everybody may use, and one only bob may.
-async fn begun(world: &World) -> (Process, String) {
+pub async fn begun(world: &World) -> (Process, String) {
     let process = world.start().await;
     for (who, id, visibility) in [("ada", "coder", "public"), ("bob", "secret-agent", "private")] {
         let agent =
@@ -102,17 +102,17 @@ async fn begun(world: &World) -> (Process, String) {
     (process, session)
 }
 
-async fn works(process: &Process, session: &str) -> Value {
+pub async fn works(process: &Process, session: &str) -> Value {
     process.get("ann", session).await["session"]["work"].clone()
 }
 
 /// The path of the latest run of the session.
-async fn run_of(process: &Process, session: &str) -> String {
+pub async fn run_of(process: &Process, session: &str) -> String {
     let works = works(process, session).await;
     format!("/api/v1/workflows/runs/{}", works.as_array().unwrap().last().unwrap()["run_id"].as_str().unwrap())
 }
 
-async fn says_last(process: &Process, session: &str, line: &str) {
+pub async fn says_last(process: &Process, session: &str, line: &str) {
     until(line, async || process.told("ann", session).await.last().is_some_and(|last| last == line)).await;
 }
 
@@ -164,8 +164,7 @@ async fn work_is_planned_followed_over_a_restart_and_told_once() {
     assert_eq!(run["status"], "running");
     let stored = world.store.runs().get(&run_id).await.unwrap().unwrap();
     assert_eq!(stored.started_by.as_deref(), Some("ann"));
-    let workflow = format!("/api/v1/workflows/{}", run["workflow_id"].as_str().unwrap());
-    let step = first.get("ann", &workflow).await["steps"][0].clone();
+    let step = stored.workflow_definition.unwrap()["steps"][0].clone();
     let pool: Vec<&Value> = step["agent_pool"].as_array().unwrap().iter().map(|agent| &agent["agent_id"]).collect();
     assert_eq!(pool, ["carrier-default", "coder"], "not the one of bob");
     assert_eq!((&step["type"], &step["automation"]), (&json!("dynamic"), &json!("auto")));
@@ -262,7 +261,7 @@ async fn a_plan_waits_for_approval_when_that_is_set() {
     world.script.next(vec![calls("", &[start(json!({}))]), text("It began."), text("All done.")]);
     process.send("ann", &session, "m1", "Add a login page").await;
     let first = open_entry(&process, &session).await;
-    assert_eq!(first["title"], "Login page\n\none job\n- Write it (coder)");
+    assert_eq!(first["title"], "Login page\n\none job\n- Write it (Coder)");
     let options: Vec<&Value> = first["options"].as_array().unwrap().iter().map(|option| &option["id"]).collect();
     assert_eq!(options, ["approve", "reject"]);
     let answer = async |op: &str, entry: &Value, answer: &str| {

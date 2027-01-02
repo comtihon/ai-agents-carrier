@@ -33,7 +33,8 @@ mod session;
 
 pub use answer::Answer;
 pub use backend::{
-    Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnSlot, Update,
+    Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnKind, TurnSlot,
+    Update,
 };
 pub use changes::{Change, Frame, ToolUpdate};
 pub use chat::{Chat, ChatStores, NewSession, Snapshot};

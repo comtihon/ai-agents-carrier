@@ -42,8 +42,11 @@ cannot tell, it asks. Nobody has to choose an agent.
 
 Work is a run of a workflow with one [`dynamic` step](nodes.md#dynamic): that plans the jobs and picks an agent for each, out
 of all the agents the user may use, or those they name. It is started as the user who wrote the message, with their
-rights at that time, and has the budgets and limits of every run. Each user has one private workflow for it, `chat-work-…`, which Carrier
-writes anew with every work, so a change of it does not last. Only its user and admins see its runs.
+rights at that time, and has the budgets and limits of every run. It belongs to a workflow of
+that user, `chat-work-…`, which Carrier keeps for them: it is private, read-only and cannot be shared, duplicated or
+deleted, and no trigger or other workflow starts it. So only its user and super admins see its runs. What a work is to do is
+in its run, not in the workflow. Ids that begin like this are reserved; a workflow somebody else has there from
+before is replaced with the first work of the user.
 
 - **The plan** of the session has one item for each work, and its jobs below that. It follows the run about once a second,
   also after a restart.
@@ -107,7 +110,8 @@ when the model asks for it anyway.
 left out is not limited. The caps of the user and of their team both apply. From 80% on the chat warns;
 at 100% it finishes the answer it is at and takes no new message before the period ends. In a session the warning
 is a notice, once per period when 80% is reached. A message that was accepted and waited while the cap was
-used up is kept, and sent when its user writes again after the period ended.
+used up is kept, and sent when its user writes again after the period ended. The result of [work](#work) is no message: a cap of
+`messages` does not hold it back, one of `tokens` or `cost_usd` does, in the same way.
 
 Cost is what the API of the model reports, else an estimate from `prices` (US dollars per million
 tokens). A model in neither counts no cost, which `GET /api/v1/chat/usage/all` marks as `cost_incomplete`. For

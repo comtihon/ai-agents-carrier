@@ -162,16 +162,23 @@ impl Plan {
     /// The item being worked on: the first active one none of whose children
     /// is.
     pub fn current(&self) -> Option<&PlanItem> {
-        let has_active_child =
-            |id: &str| self.items.iter().any(|i| i.status.is_active() && i.parent.as_deref() == Some(id));
-        self.items.iter().find(|item| item.status.is_active() && !has_active_child(&item.id))
+        self.innermost(|_| true)
     }
 
-    /// The current item waits for the answer to `question`. Not one of a run:
-    /// what that waits for, its own questions say.
+    /// [`Self::current`] of what the assistant does itself: it works beside its
+    /// runs, not on them, and what those wait for their own questions say.
+    pub(crate) fn current_of_assistant(&self) -> Option<&PlanItem> {
+        self.innermost(|item| item.run_id.is_none())
+    }
+
+    fn innermost(&self, counts: impl Fn(&PlanItem) -> bool) -> Option<&PlanItem> {
+        let active = || self.items.iter().filter(|item| item.status.is_active() && counts(item));
+        active().find(|item| active().all(|other| other.parent.as_ref() != Some(&item.id)))
+    }
+
+    /// What the assistant works on waits for the answer to `question`.
     pub(crate) fn ask(&mut self, question: &str, occasion: &Occasion) {
-        let current = self.current().filter(|item| item.run_id.is_none());
-        let Some(id) = current.map(|item| item.id.clone()) else { return };
+        let Some(id) = self.current_of_assistant().map(|item| item.id.clone()) else { return };
         let mut next = self.clone();
         for item in next.items.iter_mut().filter(|i| i.id == id && i.status == ItemStatus::InProgress) {
             item.status = ItemStatus::NeedsHuman;
