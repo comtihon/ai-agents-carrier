@@ -135,7 +135,17 @@ async fn a_name_is_one_short_line() {
 fn an_address_is_no_name() {
     let Caller::User { mut subject, permissions } = people().writer("anna") else { unreachable!() };
     subject.email = Some("anna@example.com".into());
-    for (name, shown) in [(None, "anna"), (Some("anna@example.com"), "anna"), (Some("Anna @ Work"), "Anna @ Work")] {
+    let names = [
+        (None, "anna"),
+        (Some("anna@example.com"), "anna"),
+        (Some("anna@example.com (Anna)"), "anna"),
+        (Some("Anna <anna@example.com>"), "anna"),
+        (Some("Anna\tanna@example.com"), "anna"),
+        (Some("Anna @anna@example.com"), "anna"),
+        (Some("Anna @ Work"), "Anna @ Work"),
+        (Some("Anna (@anna)"), "Anna (@anna)"),
+    ];
+    for (name, shown) in names {
         subject.name = name.map(Into::into);
         let caller = Caller::User { subject: subject.clone(), permissions: permissions.clone() };
         assert_eq!(carrier_chat::Person::of(&caller).unwrap().name, shown);

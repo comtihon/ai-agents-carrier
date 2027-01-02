@@ -40,9 +40,10 @@ impl Person {
     }
 
     /// Everybody in a session reads the name, and so does the model. So an
-    /// address, which carrier calls people by who have no name, is none here.
+    /// address, which carrier calls people by who have no name, is none here,
+    /// nor is a name with one in it.
     pub fn named(id: &str, name: Option<&str>) -> Self {
-        let name = name.map(clean).filter(|name| !name.is_empty() && !is_address(name));
+        let name = name.map(clean).filter(|name| !name.is_empty() && !name.split(' ').any(is_address));
         Self { id: id.to_owned(), name: name.unwrap_or_else(|| id.to_owned()) }
     }
 
@@ -52,8 +53,9 @@ impl Person {
     }
 }
 
-fn is_address(name: &str) -> bool {
-    name.contains('@') && !name.contains(' ')
+/// Something on both sides of an `@`, whatever signs are around it.
+fn is_address(word: &str) -> bool {
+    word.trim_matches(|c: char| !c.is_alphanumeric()).contains('@')
 }
 
 /// People choose their name themselves, and it is shown on one line.
