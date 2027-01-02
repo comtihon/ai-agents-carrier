@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use super::catalog::{Catalog, Resource};
-use crate::directory::TeamNames;
+use crate::directory::{Directory, TeamNames};
 use crate::visibility::{
     breadth, caller_grant, can_change_visibility, can_edit, can_manage, can_manage_integration, can_see, granted,
     team_of,
@@ -336,7 +336,11 @@ impl<T: Owned> Scoped<T> {
             next.owner_name.clone_from(&subject.name);
         }
         next.team_id = match next.visibility {
-            Visibility::Team => Some(self.team_for(caller, scope, before).await?),
+            Visibility::Team => {
+                let directory = self.catalog.directory().map(Arc::as_ref);
+                let stored = before.and_then(team_of);
+                Some(team_to_share(directory, caller, scope.team_id.as_deref(), stored).await?)
+            }
             _ => None,
         };
 
@@ -370,37 +374,40 @@ impl<T: Owned> Scoped<T> {
         }
         Ok(item)
     }
+}
 
-    /// The team something saved as `team` belongs to: the stored one, a super
-    /// admin's choice, or the caller's own.
-    async fn team_for(&self, caller: &Caller, scope: &ScopeRequest, before: Option<&Ownership>) -> Result<String> {
-        let requested = scope.team_id.as_deref().filter(|t| !t.is_empty());
-        let stored = before.and_then(team_of);
-        if let Some(stored) = stored.filter(|_| requested.is_none() || requested == stored) {
-            return Ok(stored.to_owned());
-        }
-        let own = caller.subject().and_then(|s| s.team.as_ref()).map(|(team, _)| team.as_str());
-        let chooses = match caller {
-            Caller::System => true,
-            Caller::ApiKey { .. } => false,
-            Caller::User { subject, .. } => subject.is_super_admin,
-        };
-        if chooses {
-            let team = requested.or(own);
-            let team = team.ok_or_else(|| Error::Invalid("team_id required: say which team to share with".into()))?;
-            if let Some(directory) = self.catalog.directory() {
-                if directory.team(team).await?.is_none() {
-                    return Err(Error::Invalid(format!("Team '{team}' not found")));
-                }
-            }
-            return Ok(team.to_owned());
-        }
-        if requested.is_some() && requested != own {
-            return Err(Error::Forbidden("You can only share with your own team".into()));
-        }
-        own.map(str::to_owned)
-            .ok_or_else(|| Error::Invalid("You are not in a team, so you cannot share with one".into()))
+/// The team something saved as `team` belongs to: the `stored` one, a super
+/// admin's choice, or the caller's own.
+pub async fn team_to_share(
+    directory: Option<&Directory>,
+    caller: &Caller,
+    requested: Option<&str>,
+    stored: Option<&str>,
+) -> Result<String> {
+    let requested = requested.filter(|t| !t.is_empty());
+    if let Some(stored) = stored.filter(|_| requested.is_none() || requested == stored) {
+        return Ok(stored.to_owned());
     }
+    let own = caller.subject().and_then(|s| s.team.as_ref()).map(|(team, _)| team.as_str());
+    let chooses = match caller {
+        Caller::System => true,
+        Caller::ApiKey { .. } => false,
+        Caller::User { subject, .. } => subject.is_super_admin,
+    };
+    if chooses {
+        let team = requested.or(own);
+        let team = team.ok_or_else(|| Error::Invalid("team_id required: say which team to share with".into()))?;
+        if let Some(directory) = directory {
+            if directory.team(team).await?.is_none() {
+                return Err(Error::Invalid(format!("Team '{team}' not found")));
+            }
+        }
+        return Ok(team.to_owned());
+    }
+    if requested.is_some() && requested != own {
+        return Err(Error::Forbidden("You can only share with your own team".into()));
+    }
+    own.map(str::to_owned).ok_or_else(|| Error::Invalid("You are not in a team, so you cannot share with one".into()))
 }
 
 fn granted_to<T: Owned>(item: &T, workflow_id: &str) -> bool {

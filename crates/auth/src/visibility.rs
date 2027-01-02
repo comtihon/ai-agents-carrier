@@ -86,8 +86,13 @@ pub fn can_see_natively(caller: &Caller, standing: Standing<'_>) -> bool {
     if standing.integration.is_some() {
         return false;
     }
-    let ownership = standing.ownership;
-    ownership.visibility == Visibility::Public
+    is_open_to(caller, standing.ownership)
+}
+
+/// Whether the visibility alone opens something to the caller, whatever it is.
+pub fn is_open_to(caller: &Caller, ownership: &Ownership) -> bool {
+    is_unrestricted(caller)
+        || ownership.visibility == Visibility::Public
         || caller.subject().is_some_and(|s| owns(s, ownership) || team_role(s, ownership).is_some())
 }
 
