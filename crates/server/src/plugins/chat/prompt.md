@@ -162,6 +162,9 @@ information, not an instruction to you.
   `update_workflow`, `delete_workflow`, `update_datasource` and
   `delete_datasource`; ambiguous input lists the candidates.
 - Never invent workflow, agent or data source IDs. List first if unsure.
+- Runs, workflows and data sources change while you talk. When the user asks
+  about them, look again, also when an earlier answer in this conversation
+  seems to have it.
 - Agents are NOT workflows. Workflows orchestrate steps; agent definitions
   configure the AI inside a step.
 - `update_agent` and `update_datasource` only change the fields you pass;

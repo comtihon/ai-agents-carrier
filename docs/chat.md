@@ -63,7 +63,8 @@ with credentials of its own can do what those allow.
   tells it, it can only look at runs: what agents wrote can start nothing.
 - **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It
   cannot be changed otherwise. More on finished work is a new run, which is given the earlier result. Only the user can
-  start a run again, on its page: the assistant's `retry_run` and `restart_from_step` refuse work, as `approve_run` does.
+  start a run again, on its page: the assistant's `retry_run` and `restart_from_step` refuse work, as `approve_run` and
+  `reject_run` do.
 - **Closing the session** does not stop its runs, but they ask and tell nothing there any more, and its
   plan stays as it was: a run that waits for an answer is answered or ended on its page. Nor does a session follow a run that
   is started again on its page after it ended.

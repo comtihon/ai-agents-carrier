@@ -227,6 +227,7 @@ async fn the_assistant_neither_approves_nor_starts_its_work_another_way() {
     let tries = [
         answers(json!({ "approve": true })),
         ("approve_run", json!({ "run_id": id, "corrections_json": "" })),
+        ("reject_run", json!({ "run_id": id, "reason": "" })),
         ("retry_run", json!({ "run_id": id })),
         ("restart_from_step", json!({ "run_id": id, "step_id": "work" })),
         ("run_workflow", json!({ "workflow_id": place, "request": "more" })),
@@ -239,6 +240,7 @@ async fn the_assistant_neither_approves_nor_starts_its_work_another_way() {
     for (result, why) in results.iter().zip([
         "only the user can approve this",
         "Only the user can approve it",
+        "Only the user can approve it",
         "Only the user can start it again",
         "Only the user can start it again",
         "started in the chat",
@@ -246,7 +248,7 @@ async fn the_assistant_neither_approves_nor_starts_its_work_another_way() {
     ]) {
         assert!(result.contains(why), "{why}: {results:?}");
     }
-    let request = results[5].split("Its request is \"").nth(1).unwrap()[..24].to_owned();
+    let request = results[6].split("Its request is \"").nth(1).unwrap()[..24].to_owned();
 
     let start = json!({ "workflow_id": place, "user_request": "more" });
     process.call("ann", "POST", "/api/v1/workflows/runs", start, 403).await;

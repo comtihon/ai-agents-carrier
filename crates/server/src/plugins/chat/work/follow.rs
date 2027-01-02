@@ -14,7 +14,7 @@ use carrier_core::{json, Object, Result, Value};
 use carrier_dynamic::record::{Decision, DecisionKind, DynamicRecord, Job, JobStatus};
 use carrier_expr::python_str;
 use carrier_net::jws::sha256;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 
 use super::definition::{hex, STEP};
@@ -32,10 +32,13 @@ const LOOKED_AT: [&str; 7] = [
     "dynamic.work.decisions.resolved",
 ];
 
-/// Ends the mark of a run that waits for a person and does not say for what: the
-/// question may come a moment after the status, and changes nothing of the
-/// above. So such a run is read again each time, but reported once.
-const UNASKED: &str = "-unasked";
+/// Ends the mark of a run that does not say yet what it asks a person, or what
+/// they decided: that may come a moment after the status, and changes nothing of
+/// the above. So such a run is read again each time, but reported once.
+const UNCLEAR: &str = "-unclear";
+
+/// How far the clocks of two processes may differ.
+const CLOCKS_DIFFER: TimeDelta = TimeDelta::minutes(1);
 
 /// A run that was noted and is not there by then never started: carrier was
 /// interrupted in between.
@@ -77,22 +80,37 @@ impl Follow {
         if mark == known.mark {
             return Ok(None);
         }
-        let unasked = format!("{mark}{UNASKED}");
+        let unclear = format!("{mark}{UNCLEAR}");
         let Some(run) = self.runs.get(&known.run_id).await? else { return Ok(Some(gone(known))) };
         let (record, gate) = (record_of(&run), Gate::of(&run));
-        let is_unasked = run.status == RunStatus::WaitingApproval && gate.is_none();
-        if is_unasked && known.mark == unasked {
-            return Ok(None);
-        }
-        let asks: Vec<NewAsk> = match &gate {
+        let outcome = run.outcome();
+        let mut is_unclear = run.status == RunStatus::WaitingApproval && gate.is_none();
+        let mut asks: Vec<NewAsk> = match &gate {
             Some(gate) => vec![gate.ask(&known.title, &self.names(gate).await?)],
             None => Vec::new(),
         };
-        let answers = known.asks.iter().filter(|ask| asks.iter().all(|now| now.request != ask.request));
-        let answers = answers.filter_map(|ask| given(&run, &record, &ask.entry, &ask.about)).collect();
-        let outcome = run.outcome();
+        let mut answers = Vec::new();
+        for ask in &known.asks {
+            if asks.iter().any(|now| now.request == ask.request) {
+                continue;
+            }
+            let decisions = asked(&record, &ask.about);
+            let is_decided = decisions.iter().any(|decision| decision.resolved);
+            let answer = given(&run, &decisions, &ask.entry);
+            if answer.is_none() && gate.is_none() && outcome.is_none() && !decisions.is_empty() {
+                // It was answered, and the run has not got to it, or not
+                // written down by whom.
+                is_unclear |= is_decided;
+                let kept = Gate { request: None, decisions }.ask(&known.title, &BTreeMap::new());
+                asks.push(NewAsk { request: ask.request.clone(), ..kept });
+            }
+            answers.extend(answer);
+        }
+        if is_unclear && known.mark == unclear {
+            return Ok(None);
+        }
         Ok(Some(RunReport {
-            mark: if is_unasked { unasked } else { mark },
+            mark: if is_unclear { unclear } else { mark },
             status: run.status,
             jobs: self.jobs(&record, outcome.is_some()).await?,
             result: outcome.and_then(|outcome| reason(known, outcome, why(&run, &record))),
@@ -332,17 +350,26 @@ fn wish(decision: &Decision, names: &BTreeMap<String, String>) -> String {
     text
 }
 
-/// What was answered to the question with the decisions `about`, here or
-/// elsewhere. `None` when nobody did.
-fn given(run: &Run, record: &DynamicRecord, entry: &str, about: &Value) -> Option<GivenAnswer> {
-    let ids: Vec<&str> = about.as_array()?.iter().filter_map(Value::as_str).collect();
-    let asked: Vec<&Decision> = record.decisions.iter().filter(|d| ids.contains(&d.id.as_str())).collect();
-    let approved = asked.iter().find(|d| d.resolved)?.approved?;
-    let history = run.state.get(APPROVAL_HISTORY).and_then(Value::as_array);
-    let last = history.and_then(|all| all.last()).cloned().unwrap_or_default();
+/// The decisions a question was `about`.
+fn asked(record: &DynamicRecord, about: &Value) -> Vec<Decision> {
+    let ids: Vec<&str> = about.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    record.decisions.iter().filter(|decision| ids.contains(&decision.id.as_str())).cloned().collect()
+}
+
+/// What was answered to the question with the decisions `asked`, here or
+/// elsewhere. `None` when nobody did, or the run does not say yet who.
+fn given(run: &Run, asked: &[Decision], entry: &str) -> Option<GivenAnswer> {
+    let decided = asked.iter().find(|d| d.resolved)?;
+    let approved = decided.approved?;
+    let last = run.state.get(APPROVAL_HISTORY)?.as_array()?.last()?;
+    let at = DateTime::parse_from_rfc3339(last["decided_at"].as_str()?).ok()?;
+    if last["approved"] != approved || at + CLOCKS_DIFFER < decided.created_at {
+        // That was about something else, before this was asked.
+        return None;
+    }
     let by = ["approver_name", "approver_id"].iter().filter_map(|key| last[*key].as_str()).next().unwrap_or("system");
     let answer = if asked.iter().all(|d| d.kind == DecisionKind::Question) {
-        let text = |d: &&Decision| {
+        let text = |d: &Decision| {
             let own = last["corrections"]["answers"].get(question(d)).map(python_str);
             clean(&own.or_else(|| d.reason.clone()).unwrap_or_default(), ASK_CHARS)
         };
@@ -397,5 +424,62 @@ mod tests {
         assert_eq!(asking.asks.len(), 1);
         known.mark = asking.mark;
         assert!(follow.look(&known).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_stays_open_until_the_run_says_who_answered_what() {
+        let store = MemoryStore::new();
+        let follow = Follow { runs: Arc::new(store.runs()), agents: Arc::new(store.repository()) };
+        let about = Gate { request: None, decisions: vec![Decision::deserialize(decision(false)).unwrap()] };
+        let request = about.name();
+        let ask = json!({ "entry": "e", "request": request, "about": ["d"] });
+        let known =
+            json!({ "run_id": "r", "title": "Login", "status": "waiting_approval", "at": Utc::now(), "asks": [ask] });
+        let mut known: SessionRun = serde_json::from_value(known).unwrap();
+        let becomes = async |status: RunStatus, is_resolved: bool, history: Value| {
+            let mut run = Run::new("r", "chat-work", "go");
+            run.status = status;
+            run.dynamic.insert(STEP.into(), json!({ "decisions": [decision(is_resolved)] }));
+            run.state.insert(APPROVAL_HISTORY.into(), history);
+            follow.runs.delete("r").await.unwrap();
+            follow.runs.create(&run).await.unwrap();
+        };
+        let verdict = |by: &str, after: TimeDelta| {
+            let at = (Utc::now() + after).to_rfc3339();
+            json!({ "approved": true, "approver_name": by, "reason": "8080", "decided_at": at })
+        };
+        let before = verdict("Bo", -TimeDelta::hours(1));
+
+        // It goes on, and its step has not got to the answer.
+        becomes(RunStatus::Running, false, json!([before])).await;
+        let report = follow.look(&known).await.unwrap().unwrap();
+        assert_eq!((report.asks.len(), report.answers.len()), (1, 0));
+        assert_eq!(report.asks[0].request, request);
+        known.mark = report.mark;
+        assert!(follow.look(&known).await.unwrap().is_none());
+
+        // The step has, and the run does not say by whom it was.
+        becomes(RunStatus::Running, true, json!([before])).await;
+        let report = follow.look(&known).await.unwrap().unwrap();
+        assert_eq!((report.asks.len(), report.answers.len()), (1, 0));
+        known.mark = report.mark;
+        assert!(follow.look(&known).await.unwrap().is_none());
+
+        becomes(RunStatus::Running, true, json!([before, verdict("Ann", TimeDelta::zero())])).await;
+        let report = follow.look(&known).await.unwrap().unwrap();
+        assert!(report.asks.is_empty());
+        let answer = Answer::Question { answers: vec!["8080".into()] };
+        assert_eq!((&report.answers[0].answer, report.answers[0].by.as_str()), (&answer, "Ann"));
+
+        // Nobody answered before it ended.
+        becomes(RunStatus::Failed, true, json!([before])).await;
+        let report = follow.look(&known).await.unwrap().unwrap();
+        assert!(report.asks.is_empty() && report.answers.is_empty() && report.end.is_some());
+    }
+
+    fn decision(is_resolved: bool) -> Value {
+        let approved = is_resolved.then_some(true);
+        json!({ "id": "d", "kind": "question", "summary": "Which port?", "resolved": is_resolved, "approved": approved,
+                "reason": "8080" })
     }
 }

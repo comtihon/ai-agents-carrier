@@ -52,8 +52,8 @@ async fn not_chat_work(ctx: &Ctx, run_id: &str, instead: &str) -> Outcome<()> {
 const STARTED_BY_USER: &str =
     "Only the user can start it again, on the page of the run; in the chat new work can go on with it.";
 const DECIDED_BY_USER: &str =
-    "Only the user can approve it, in the chat or on the page of the run. What they answered to a question is passed \
-     on with answer_work, in the chat it belongs to.";
+    "Only the user can approve it, in the chat or on the page of the run. What they answered to a question, or that they \
+     refuse, is passed on with answer_work, in the chat it belongs to.";
 
 async fn retry(ctx: Ctx, args: Which) -> Outcome {
     not_chat_work(&ctx, &args.run_id, STARTED_BY_USER).await?;
@@ -113,6 +113,7 @@ struct Reject {
 }
 
 async fn reject(ctx: Ctx, args: Reject) -> Outcome {
+    not_chat_work(&ctx, &args.run_id, DECIDED_BY_USER).await?;
     let decision = Decision { reason: Some(args.reason).filter(|reason| !reason.is_empty()), ..decision(&ctx) };
     let run = accepted(ctx.app.runs.reject(&ctx.caller, &args.run_id, decision).await)?;
     Ok(format!("Run {} rejected.", run.id))
