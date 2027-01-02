@@ -79,8 +79,24 @@ that; in shadow mode every authenticated caller has those three.
 The static API key never has it. Without authentication (`OAUTH_ENABLED=false`) everybody does, once the
 setting is on.
 
-A session belongs to the user who began it. For anybody else, super admins included, it does not exist
-(404). A user can open one with every agent they see, and the agent has the tools there that it has in a
+A session belongs to the user who began it, and is private unless it says otherwise. For anybody else, super admins
+included, a private one does not exist (404). The owner can share it with their team or make it public, with the meaning
+these words have for [everything else](#ownership-and-visibility), except that there are no grants:
+
+| | Sees it, writes notes | Has the assistant or agent act | Changes title and visibility, closes it |
+|---|---|---|---|
+| Owner | yes | with the permission | yes |
+| Member of the team (`team`), anybody signed in (`public`) | yes | with the permission | no |
+| Super admin | once it is shared | with the permission | once it is shared |
+
+"The permission" is READ and WRITE for the assistant, and for an agent on a machine CHAT_SESSIONS with the rest below and
+the right to use that agent. It is always that of **the person who writes, answers or interrupts**, never the owner's. In a
+shared session on a machine the others read without CHAT_SESSIONS. They all see and change the same files there.
+Access is checked with every request, and about every two seconds for an open stream and for a turn that is going on for
+somebody in a shared session: who lost it is cut off. Every change of the visibility, and who wrote, answered and
+interrupted, is a `chat_audit` line in the log, without what was written.
+
+A user can open one with every agent they see, and the agent has the tools there that it has in a
 workflow: whoever may chat with an agent that writes to git repositories can have it do so.
 A session names no `github_repositories`, and like a workflow step that names none it is not limited to some:
 through a GitHub App the agent reaches **every repository the App's installation covers**, with the permissions
@@ -88,7 +104,7 @@ the agent has. Before you give somebody the role, limit the installation, or the
 Access is checked again with each message and each answer to a question, and once more when a message that
 waited is sent. The user is not there then, so visibility, grants, team and what the settings say about roles are those of that moment, but which roles the
 user has is known from their last request: one that was taken away or given since does not stop a message
-that waits already. A turn that is going on is not ended either. What the agent's
+that waits already. A turn that is going on in a session that is private and always was is not ended either. What the agent's
 own policy forbids (`blocked_commands`, `reject_tool_kinds`) is refused without asking, everything else the
 agent asks for is the user's decision.
 

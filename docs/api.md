@@ -85,17 +85,17 @@ POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live on
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
 # Chat sessions (see "Chat sessions" below); 503 unless CHAT_ENABLED is set; on a machine: permission CHAT_SESSIONS
-GET    /api/v1/chat2/capabilities             {user_id, features, visibility}; also while the chat is off; what is not listed does not exist
+GET    /api/v1/chat2/capabilities             {user_id, features, visibility, teams}; also while the chat is off; what is not listed does not exist
 GET    /api/v1/chat2/agents                   agents on machines the caller may use, their models, whether each can start now; empty without the permission
-GET    /api/v1/chat2/sessions                 the caller's sessions, those that need them first
-POST   /api/v1/chat2/sessions                 body {op_id, title?, goal?, project?, visibility?, agent?: {id, model?}}; without agent: the assistant
+GET    /api/v1/chat2/sessions                 the sessions the caller sees, those that need them first; scope=mine or shared for a part
+POST   /api/v1/chat2/sessions                 body {op_id, title?, goal?, project?, visibility?, team_id?, agent?: {id, model?}}; without agent: the assistant
 GET    /api/v1/chat2/sessions/{id}            {session, plan, entries, cursor}; the newest entries
-PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?}; model only with an agent
+PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?, visibility?, team_id?}; model only with an agent
 DELETE /api/v1/chat2/sessions/{id}            close it: the agent ends, what was written stays readable
 GET    /api/v1/chat2/sessions/{id}/entries    a page in order: before=<pos> or after=<pos>, limit (at most 100); the newest without either
 GET    /api/v1/chat2/sessions/{id}/entries/{entry}/output  the whole of a long text, as text/plain
 GET    /api/v1/chat2/sessions/{id}/events     live changes after cursor=<cursor>, a stream
-POST   /api/v1/chat2/sessions/{id}/messages   body {op_id, text, mode?}; mode queue (default) or now
+POST   /api/v1/chat2/sessions/{id}/messages   body {op_id, text, mode?, note?}; mode queue (default) or now; note: true is for the people only
 POST   /api/v1/chat2/sessions/{id}/interrupt  body {op_id}; end the turn
 POST   /api/v1/chat2/sessions/{id}/answers    body {op_id, entry, answer} to a permission, by the id of an option; {op_id, entry, answers: ["..."]} to a question
 POST   /api/v1/chat2/sessions/{id}/seen       body {op_id, pos, plan_rev}; how far the caller has read
@@ -323,7 +323,8 @@ The work in a session goes on whether somebody looks or not, and over a restart.
   unless `CHAT_SESSIONS_ENABLED` is set as well (503, and not listed);
   [Access control](access-control.md#chat-sessions) says who may use them.
 
-`visibility` can only be `private` so far, as `capabilities` says; `team` and `public` are a 422. `work` of a session
+`visibility` is `private` (default), `team` or `public`; `capabilities` has those the caller may choose, and `teams`
+their team as `{id, name}`. `team_id` can be left out: it is the caller's own. See [below](#shared-chats). `work` of a session
 has the runs the assistant started in it, see [below](#chat-work).
 
 `features` is what works for the caller:
@@ -338,6 +339,21 @@ has the runs the assistant started in it, see [below](#chat-work).
 | `permissions` | Entries of the kind `permission` |
 | `model` | The model of such an agent can be chosen |
 | `interrupt`, `queue` | For every kind of session |
+| `notes` | Messages with `note: true` |
+| `authors` | `author` and `answered_by` of entries |
+
+### Shared sessions {#shared-chats}
+
+- Every session has `owner: {id, name}` and `can: {act, act_reason?, note, manage}`, which is about the caller. `act`: messages,
+  answers and interrupt; `act_reason` says why not. `note`: notes. `manage`: `PATCH` and `DELETE`, for the owner, and for super
+  admins once it is shared. Interrupting is allowed with `act` or `manage`. Without it these are a 403.
+- A session the caller may not see is a 404 on every route, and an open stream of it ends.
+- `author` of an entry `user` and `answered_by` of a `permission` or `question` are `{id, name}`, from the token of whoever
+  wrote or answered. What a body says about them is ignored. Without authentication they are `null`.
+- A note is an entry `user` with `delivery: "note"`. It can be written in every state but `closed`.
+- The first answer counts: another is a 409, `Mira has already answered`. A question of the assistant is answered by the
+  person it works for, one of its work by who may decide about the run; 403 for others.
+- `drafts`, `last_seen` and the event `draft` are the caller's own.
 
 Sessions with the assistant:
 
@@ -375,8 +391,8 @@ Sessions with the assistant:
 - What the run asks is an entry with the id of the work's item as `plan_item`, and is in `open_entries`. Only questions: the kind
   `question`, one for each. Anything to approve: the kind `permission`, the options `approve` and `reject`, and the jobs in its `title`,
   with the names of their agents. Answer
-  with `/answers`; a 409 says the run does not wait for it any more. An answer given elsewhere appears in the entry, an approval
-  with who gave it in `answered_by`. Neither a message nor an interrupt calls these off.
+  with `/answers`; a 409 says the run does not wait for it any more. An answer given elsewhere appears in the entry, with
+  who gave it in `answered_by`. Neither a message nor an interrupt calls these off.
 - When the run ended, there is a `notice` with the `plan_item`, and then a turn in which the assistant tells the result. Nobody wrote a
   message for it, and no cap on `messages` counts it or holds it back; while another cap is used up it waits as a message does, and the
   session is `out_of_quota`. There is none after `stop_work`, unless the work was done before.
