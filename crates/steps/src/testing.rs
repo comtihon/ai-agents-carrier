@@ -78,6 +78,14 @@ pub async fn failed(kind: &dyn StepType, fields: Value, state: Value) -> (Value,
     }
 }
 
+/// The update and message of a step that must fail without failing the run.
+pub async fn ignored(kind: &dyn StepType, fields: Value, state: Value) -> (Value, String) {
+    match run(kind, fields, state).await.unwrap() {
+        NodeOutcome::SoftFailed { update, error } => (update.into(), error),
+        other => panic!("expected SoftFailed, got {other:?}"),
+    }
+}
+
 pub fn effects() -> Effects {
     Effects::new(Arc::new(MemoryStore::new().key_values()))
 }

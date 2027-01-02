@@ -53,6 +53,7 @@ steps:
       Title: {incident.title}
       Service: {incident.service}
       Description: {incident.description}
+    ignore_errors: true                # no rating counts as medium
     output_key: severity_raw
     next: triaged
 
@@ -75,6 +76,7 @@ steps:
     method: GET
     url: "https://backstage.example.com/api/catalog/entities/by-name/component/default/{incident.service}"
     ignore_http_errors: true           # an unknown service is not a reason to stop triage
+    ignore_errors: true                # nor is a catalog that is down
     output_key: owner_response
     next: triaged
 
@@ -137,6 +139,7 @@ steps:
       Service: {triage.service} (owner {triage.owner.team}, {triage.owner.slack})
       Started: {triage.started_at}
       Link: {triage.url}
+    ignore_errors: true                # the summary is posted all the same, with the error
     output_key: war_room
     next: summary
 
@@ -148,5 +151,5 @@ steps:
       Triage: *{triage.severity}* - {triage.title} ({triage.service})
       Owner: {triage.owner.team}
       {triage.url}
-      War room run: {war_room.child_run_id}
+      War room run: {war_room.child_run_id}{war_room.error}
     output_key: slack_message

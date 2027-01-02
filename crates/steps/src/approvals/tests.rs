@@ -179,7 +179,7 @@ async fn an_interrupted_delete_is_not_repeated() {
     let key = EffectKey::of(&ctx, &format!("call:{}", f.only_case().await.id));
     let effects = Effects::new(Arc::new(f.store.key_values()) as Arc<dyn KeyValueStore>);
     effects.record(&key, json!({"done": false})).await.unwrap();
-    let NodeOutcome::Done(update) = run(&kind, ctx).await else { panic!() };
+    let NodeOutcome::Failed { update, .. } = run(&kind, ctx).await else { panic!() };
     assert!(update["out"]["error"].as_str().unwrap().contains("may already have taken effect"));
     assert!(sources.params().is_empty());
 }

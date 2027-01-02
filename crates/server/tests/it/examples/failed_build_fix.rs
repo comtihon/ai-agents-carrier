@@ -60,6 +60,17 @@ async fn a_failed_build_gets_a_pull_request_and_a_message() {
 }
 
 #[tokio::test]
+async fn jobs_that_cannot_be_read_do_not_stop_the_fix() {
+    let world = World::new().await;
+    world.on(JOBS, 403, json!({ "message": "API rate limit exceeded" }));
+    world.agent("build-fixer", Ok(json!({ "pr_url": PR, "root_cause": "a race" })));
+    let run = run(&world, &event("completed", json!("failure"), "main")).await;
+    ended(&run, RunStatus::Completed, &["task", "fix", "announce_fix"], &["failed_jobs"]);
+    let tasks = world.tasks();
+    assert!(tasks[0].1["task"].as_str().unwrap().contains("could not be read"), "{tasks:?}");
+}
+
+#[tokio::test]
 async fn other_builds_end_quietly() {
     for event in [
         event("completed", json!("success"), "main"),

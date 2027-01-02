@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::ports::{RunStarter, StartRun};
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo};
 use carrier_core::{json, Error, Result, Value};
 use carrier_graph::{Node, NodeContext};
 use serde::Deserialize;
@@ -25,17 +25,28 @@ impl SubWorkflow {
     }
 }
 
+fn default_key(step: &Step) -> String {
+    format!("{}_result", step.id)
+}
+
 #[derive(Debug, Deserialize)]
 struct Config {
     workflow_id: String,
     #[serde(default, deserialize_with = "fields::text")]
     input_template: Option<String>,
+    #[serde(default, deserialize_with = "fields::flag")]
+    ignore_errors: bool,
 }
 
 #[async_trait]
 impl StepType for SubWorkflow {
     fn info(&self) -> StepTypeInfo {
         StepTypeInfo { name: "workflow", label: "Sub-Workflow", integration: None, trigger: false }
+    }
+
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let config: Config = step.parse().ok()?;
+        (!config.ignore_errors).then(|| Output::or(step, default_key(step)).error_ends_run())
     }
 
     fn implicit_reads(&self, _: &Step, _: &WorkflowDefinition) -> Option<Vec<String>> {
@@ -48,7 +59,7 @@ impl StepType for SubWorkflow {
             return Err(Error::Invalid(format!("step '{}' (type=workflow): needs a `workflow_id`", step.id)));
         }
         Ok(Arc::new(SubWorkflowNode {
-            output: Output::or(step, format!("{}_result", step.id)),
+            output: Output::or(step, default_key(step)),
             config,
             runs: Arc::clone(&self.runs),
             effects: self.effects.clone(),
@@ -68,7 +79,7 @@ impl Node for SubWorkflowNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match self.effects.once(&EffectKey::of(&ctx, "start"), self.start(&ctx)).await {
             Ok(started) => self.output.done(started),
-            Err(error) => self.output.recorded(&ctx, error),
+            Err(error) => self.output.failed_unless(self.config.ignore_errors, &ctx, error),
         }
     }
 }

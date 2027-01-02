@@ -1,5 +1,5 @@
 //! Which steps read a field of another step's output that this version does
-//! not store. Only the report on stored definitions uses this.
+//! not store, or only in some cases. Only the report on stored definitions uses this.
 
 use carrier_core::model::WorkflowDefinition;
 use carrier_core::step::{MovedOutput, Step};
@@ -12,7 +12,7 @@ pub(super) fn readers<'a>(workflow: &'a WorkflowDefinition, output: &MovedOutput
         let texts = texts(step);
         let read = output.fields.iter().filter(|field| texts.iter().any(|text| reads(text, &output.key, field)));
         let read: Vec<String> = read.map(|field| format!("{}.{field}", output.key)).collect();
-        let message = format!("reads {}, which is not stored any more: {}", read.join(", "), output.instead);
+        let message = format!("reads {}, {}", read.join(", "), output.note);
         (!read.is_empty()).then_some((step.id.as_str(), message))
     });
     read.collect()

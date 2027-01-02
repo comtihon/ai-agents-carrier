@@ -158,8 +158,8 @@ pub trait StepType: Send + Sync {
         None
     }
 
-    /// What carrier 1.x stored for `step` in another shape than this version.
-    /// Definitions that still read it are reported before a migration.
+    /// What an earlier version stored for `step` in another shape or in more
+    /// cases than this one. `carrier check` reports definitions that read it.
     fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
         let _ = step;
         None
@@ -173,14 +173,14 @@ pub trait StepType: Send + Sync {
     }
 }
 
-/// Fields of a step's output that no longer exist.
+/// Fields of a step's output that no longer exist, or not for every reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedOutput {
     /// The state key the step writes.
     pub key: String,
     pub fields: &'static [&'static str],
-    /// What to write in their place.
-    pub instead: String,
+    /// What is different, and what to write. Follows "reads <fields>, ".
+    pub note: String,
 }
 
 /// Whether an earlier execution of this visit may have left effects behind: it

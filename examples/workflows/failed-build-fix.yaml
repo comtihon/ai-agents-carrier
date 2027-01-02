@@ -60,6 +60,7 @@ steps:
       repo: "{build.repository.name}"
       run_id: "{build.workflow_run.id}"
     result_mode: ram                   # a short list; keep it inline for the task
+    ignore_errors: true                # without the list the agent starts from the run page
     output_key: failed_jobs
 
   - id: task

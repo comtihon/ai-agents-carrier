@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_core::ports::ServiceIdentity;
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeError};
 use carrier_net::mask::mask_text;
@@ -81,14 +81,23 @@ struct Config {
     auth: Auth,
     #[serde(default, deserialize_with = "fields::text")]
     auth_identity: Option<String>,
+    /// An answer of 400 or more is a result like any other.
     #[serde(default, deserialize_with = "fields::flag")]
     ignore_http_errors: bool,
+    /// Every failure, such an answer included.
+    #[serde(default, deserialize_with = "fields::flag")]
+    ignore_errors: bool,
 }
 
 #[async_trait]
 impl StepType for HttpCall {
     fn info(&self) -> StepTypeInfo {
         StepTypeInfo { name: "http_call", label: "HTTP Call", integration: None, trigger: false }
+    }
+
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let config: Config = step.parse().ok()?;
+        (!config.ignore_errors).then(|| Output::of(step).error_ends_run())
     }
 
     fn traits(&self) -> Traits {
@@ -126,15 +135,14 @@ impl Node for HttpCallNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match self.call(&ctx.state).await {
             Ok(response) => self.output.done(response),
-            // An answered request, or one that was refused, fails the run.
-            // One that got no answer leaves the error to later steps.
-            Err(error @ (Error::Upstream(_) | Error::Forbidden(_) | Error::Invalid(_) | Error::BadRequest(_))) => {
+            // An answer that is an error, or a request that was refused, ends
+            // the run at once, not only its branch.
+            Err(error @ (Error::Upstream(_) | Error::Forbidden(_) | Error::Invalid(_) | Error::BadRequest(_)))
+                if !self.config.ignore_errors =>
+            {
                 Err(NodeError::Fatal(error.to_string()))
             }
-            Err(error) => {
-                let value = json!({ "error": error.to_string() });
-                self.output.soft_failed(&ctx, error, value)
-            }
+            Err(error) => self.output.failed_unless(self.config.ignore_errors, &ctx, error),
         }
     }
 }

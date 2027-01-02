@@ -70,8 +70,8 @@ started by hand (`POST /api/v1/workflows/runs` with `workflow_id` and
 One rule decides, for the status, filters, [statistics](statistics.md) and
 [autoclean](autoclean.md) alike:
 
-- A failure that is ignored (`ignore_errors: true`, or an `http_call` that got no
-  answer) never fails the run, also not the last step's. The run is `completed`,
+- A failure that is ignored (`ignore_errors: true` on the step) never fails the
+  run, also not the last step's. The run is `completed`,
   with the outcome `completed_with_errors`.
 - Any other failed step fails the run, whatever else succeeded. If a `join` or
   `proceed_or` let the other branches go on, the steps after it still run, and
@@ -86,9 +86,8 @@ Each entry of `steps` has `status`: `pending` (never reached), `running`,
 plus `error` (failed steps) and `status_reason`: why a step failed (its
 error) or was skipped (`skipped: when 'x' was falsy`); `null` for a clean
 finish. A step that ran but stored nothing is never `finished` with a hidden
-failure: a captured error (`ignore_errors` on agent, `sentry`, `slack`,
-`pubsub_publish` steps, and an `http_call` that got no answer) marks it
-`failed`.
+failure: an error that `ignore_errors` lets the run go on after marks it
+`failed`, too.
 
 A step without `output_key` stores its result under its step id (as `sentry`,
 `http_call`, `pubsub_publish` and `slack` document); that key is now always
@@ -227,7 +226,8 @@ references a step needs before it runs. Templates, `when`, route conditions and
 
 ## Failure handling
 
-Steps fail in one of three ways. Which one applies is listed per node in the
+A step that fails fails the run, unless it says `ignore_errors: true`. Steps fail
+in one of three ways. Which one applies is listed per node in the
 [node reference](nodes.md).
 
 1. **The step raises.** The run fails at once and the step is marked `failed`.
@@ -235,18 +235,33 @@ Steps fail in one of three ways. Which one applies is listed per node in the
    fails, a router with no matching route.
 2. **The step records a failure.** It writes the error under its output key and
    the run fails at this step, with that error; no later step starts. Examples:
-   `mcp`, `execute`, `storage`, `slack`, `pubsub_publish`,
+   `llm`, `python`, `data_source`, `workflow`, an `http_call` that gets no
+   answer, `mcp`, `execute`, `storage`, `slack`, `pubsub_publish`,
    `combined_datasource` and agent steps.
-3. **The step records an error and the run goes on.** It writes
-   `{"error": "..."}` under its output key and the next step runs normally. A
-   later step or route can check for it. Examples: `llm`, `python`,
-   `data_source`, `workflow`.
+3. **The step fails and the run goes on**, because its author chose that with
+   `ignore_errors: true`. It writes `{"error": "..."}` under its output key and
+   the next step runs normally. A later step or route can check for it.
 
 `ignore_errors: true` turns case 1 or 2 into case 3 on the steps that support
-it: `slack`, `pubsub_publish`, `git`, `sentry` and agent steps. The step is still
-marked `failed`, and the run succeeds with `outcome: completed_with_errors` (see
-[Run status and outcome](#run-status-and-outcome)). `http_call` has
-`ignore_http_errors`. `execute` has the opposite switch, `stop_on_failure`.
+it: `llm`, `python`, `data_source`, `workflow`, `http_call`, `slack`,
+`pubsub_publish`, `sentry`, `github`, `git`, `gbrain_call`, `gbrain_maintenance` and
+agent steps. The step is still marked `failed`, and the run succeeds with
+`outcome: completed_with_errors` (see
+[Run status and outcome](#run-status-and-outcome)). With `retry`, the step is
+tried again first; only the last error is ignored. `execute` has a switch for
+case 1 instead of 2, `stop_on_failure`.
+
+```yaml
+- id: rows
+  type: data_source
+  source: crm
+  operation: list
+  ignore_errors: true               # the report says what is missing
+- id: report
+  type: llm
+  stream: rows
+  user_template: "Write the report. Error, if the rows could not be read: {rows.error}"
+```
 
 A `join` or `proceed_or` right after a step of case 2 decides itself whether the
 steps after it run although the branch failed. The run ends `failed` all the
@@ -268,6 +283,28 @@ time. To give them the new result, restart from the failed step. A step that
 failed stays failed when the run is restarted from a later one; once that run has
 come to its end, a retry goes from the failed step up to the steps that ran since
 the restart.
+
+#### Upgrading: steps that went on after an error {#upgrade-step-errors}
+
+Earlier versions let the run go on after an error of these steps, with
+`{"error": "..."}` as their result, although nobody had chosen that: `llm`,
+`data_source`, `workflow`, `python` without `fail_on_error: true`, and an
+`http_call` that got no answer. **Now they fail the run**, like every other step.
+Carrier does not change stored workflows. In yours, look at each step of these types in `steps`:
+
+- Is the run to go on without the result? Set `ignore_errors: true`; then it
+  behaves as before, except that the step is shown as `failed` and the run as
+  `completed_with_errors`. Signs of it: a later step or a route reads
+  `<output_key>.error` or checks the type of the result, or the step is a
+  notification nothing depends on. (`on_finish` runs either way.)
+- Otherwise leave it: what used to be a completed run with a hole in it now
+  fails and says why.
+- `python` with `fail_on_error: true` needs no change, and the field can go. With
+  `fail_on_error: false` written down, the run goes on as before.
+
+`carrier check` prints a notice for each step that reads `<output_key>.error` of
+such a step without the option. It does not look into scripts of the script
+library, and does not see other ways to check for an error.
 
 ### `on_finish`: clean-up when a run ends
 

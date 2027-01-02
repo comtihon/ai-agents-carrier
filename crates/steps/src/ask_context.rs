@@ -52,11 +52,11 @@ impl StepType for AskContext {
 
     fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
         let key = output(step).key;
-        let instead = format!(
-            "'{key}' holds only the answers, by the index of their question: write {key}['0'] in a condition or \
-             script and {{{key}.0}} in a template. Who answered is not stored"
+        let note = format!(
+            "which is not stored any more: '{key}' holds only the answers, by the index of their question: write \
+             {key}['0'] in a condition or script and {{{key}.0}} in a template. Who answered is not stored"
         );
-        Some(MovedOutput { key, fields: &MOVED, instead })
+        Some(MovedOutput { key, fields: &MOVED, note })
     }
 
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {

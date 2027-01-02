@@ -86,6 +86,28 @@ async fn a_minor_incident_asks_nobody() {
 }
 
 #[tokio::test]
+async fn a_model_that_is_down_does_not_stop_the_triage() {
+    let world = World::new().await;
+    world.on(CATALOG, 200, payments().unwrap());
+    // No answer is prepared for the model.
+    let run = world.delivered("parallel-triage", "x-webhook-signature", &incident()).await;
+    ended(&run, RunStatus::Completed, &["summary"], &["classify", "confirm_escalation"]);
+    assert_eq!(run.state["triage"]["severity"], "medium");
+}
+
+#[tokio::test]
+async fn a_war_room_that_cannot_be_opened_is_in_the_summary() {
+    let world = World::new().await;
+    let run = triage(&world, "high", payments()).await;
+    let gone = world.api.call("DELETE", "/api/v1/workflows/incident-war-room", None).await;
+    assert!(gone.status.is_success(), "{}", gone.json());
+    let run = world.decide(&run, "approve", json!({})).await;
+    ended(&run, RunStatus::Completed, &["summary"], &["war_room"]);
+    let posts = posts(&world).await;
+    assert!(posts.len() == 1 && posts[0].1.contains("incident-war-room"), "{posts:?}");
+}
+
+#[tokio::test]
 async fn an_unknown_service_and_a_vague_answer_do_not_stop_the_triage() {
     let world = World::new().await;
     let run = triage(&world, "Probably fine?", None).await;

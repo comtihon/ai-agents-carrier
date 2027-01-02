@@ -51,6 +51,7 @@ steps:
     operation: search_pull_requests
     params:
       query: "{window.query}"
+    ignore_errors: true                # the digest says that GitHub could not be read
     output_key: merged_prs
 
   - id: digest

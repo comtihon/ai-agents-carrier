@@ -152,3 +152,20 @@ async fn readers_of_the_old_shape_of_answers_are_listed() {
     assert_eq!(steps, ["old", "gate"], "{notices:?}");
     assert!(notices[0].message.contains("answers.corrections") && notices[0].message.contains("answers['0']"));
 }
+
+#[tokio::test]
+async fn readers_of_an_error_that_ends_the_run_are_listed() {
+    let world = World::new(Database::Memory(Store::memory())).await;
+    let steps = |fields: Value| {
+        let mut ask = json!({"id": "ask", "type": "python", "code": "output = 1", "output_key": "answer"});
+        ask.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        json!([ask, {"id": "tell", "type": "slack", "channel": "C", "text": "{answer.error}"}])
+    };
+    world.save(json!({"id": "ends", "steps": steps(json!({}))})).await;
+    world.save(json!({"id": "goes-on", "steps": steps(json!({"ignore_errors": true}))})).await;
+    world.save(json!({"id": "older", "steps": steps(json!({"fail_on_error": false}))})).await;
+    let notices = world.definitions.check_stored(&*world.store.repository()).await.unwrap();
+    let found: Vec<_> = notices.iter().map(|n| (n.workflow_id.as_str(), n.step_id.as_deref().unwrap())).collect();
+    assert_eq!(found, [("ends", "tell")], "{notices:?}");
+    assert!(notices[0].message.contains("answer.error") && notices[0].message.contains("when step 'ask' fails"));
+}

@@ -184,6 +184,7 @@ With the carrier GitHub App integration, a `github_trigger` step replaces the
       repo: "{build.repository.name}"
       run_id: "{build.workflow_run.id}"
     result_mode: ram
+    ignore_errors: true                # without the list the agent starts from the run page
     output_key: failed_jobs
 ```
 
@@ -191,7 +192,8 @@ With the carrier GitHub App integration, a `github_trigger` step replaces the
 API with the bound token, keeps only the failed job and step, hands the agent
 a task naming them, and posts the PR; a green build, another branch and an
 unfinished run end after the switch with no API call, agent or message; an
-agent that gives up is announced with its reason.
+agent that gives up is announced with its reason; a jobs list that cannot be read
+does not stop the fix.
 
 ## Jira ticket to pull request
 
@@ -258,7 +260,7 @@ the team in the loop.
   stream, not a value in state.
 - `digest` (`llm` with `stream: merged_prs`, `sample_records: 100`): the model
   gets the records, grouped into a digest. If GitHub could not be read, the
-  error is in the prompt and the digest says so.
+  error is in the prompt and the digest says so (`ignore_errors` on `merged_prs`).
 - `post` (`slack`): to the team channel.
 
 **Configure.** The `github` data source; your repository in the query; the
@@ -295,10 +297,10 @@ before opening a war room.
 - `trigger` (`http`): the alerting system's webhook (HMAC with
   `WEBHOOK_SECRET`, or `auth_mode: bearer`).
 - `fan_out` (`parallel`) starts three branches at once:
-    - `classify` (`llm`): high, medium or low.
+    - `classify` (`llm`): high, medium or low; no answer counts as medium.
     - `extract` (`python`): title, service, link, start time.
     - `owner_lookup` (`http_call`): the service's owner in the catalog;
-      a 404 is kept, not fatal.
+      a 404 is kept, and a catalog that is down is ignored.
 - `triaged` (`join`), then `assemble` (`python`): one `triage` record, with
   defaults for an unknown owner or an off-format severity.
 - `route` (`switch`): high goes to `confirm_escalation`; anything else to
@@ -309,7 +311,7 @@ before opening a war room.
       the war-room channel (`slack`).
     - rejected: straight to `summary`.
 - `summary` (`slack`): severity, owner, link, and the war-room run id when
-  there is one.
+  there is one, or why it could not be started.
 
 **Configure.** The alerting webhook; your catalog URL (internal hosts need
 `EGRESS_ALLOWED_INTERNAL_HOSTS`); `SLACK_BOT_TOKEN`,
@@ -330,6 +332,7 @@ before opening a war room.
     input_template: |
       {triage.severity} incident: {triage.title}
       Service: {triage.service} (owner {triage.owner.team}, {triage.owner.slack})
+    ignore_errors: true                # the summary is posted all the same, with the error
     output_key: war_room
 ```
 
@@ -340,4 +343,5 @@ A child run receives only its `request`, so everything it needs goes into
 branches, joins them into one record, asks in Slack, and after approval starts
 the war-room run, which completes and posts its brief; a rejection posts only
 the summary; low severity skips the approval; an unknown service and a vague
-model answer fall back to "unassigned" and "medium".
+model answer fall back to "unassigned" and "medium", and so does a model that is
+down; a war room that cannot be opened is named in the summary.
