@@ -53,6 +53,12 @@ pub fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(carrier_expr::truthy(&Value::deserialize(d)?))
 }
 
+/// A switch that tells "off" from "not set".
+pub fn choice<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok((!value.is_null() && value != "").then(|| carrier_expr::truthy(&value)))
+}
+
 /// `null` reads as the empty object.
 pub fn object<'de, D: Deserializer<'de>>(d: D) -> Result<Object, D::Error> {
     Ok(Option::<Object>::deserialize(d)?.unwrap_or_default())

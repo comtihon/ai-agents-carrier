@@ -1,7 +1,7 @@
-//! Turning a step's result into a [`NodeOutcome`]: one place for the four ways
-//! a step can report a failure.
+//! Turning a step's result into a [`NodeOutcome`]: one place for the ways a
+//! step can report a failure.
 
-use carrier_core::step::Step;
+use carrier_core::step::{MovedOutput, Step};
 use carrier_core::{json, Error, Object, Value};
 use carrier_graph::{NodeContext, NodeError, NodeOutcome};
 
@@ -35,12 +35,24 @@ impl Output {
         Ok(NodeOutcome::Done(self.update(value)))
     }
 
-    /// The error is data for later steps; the run goes on and the step counts
-    /// as finished.
-    pub fn recorded(&self, ctx: &NodeContext, error: Error) -> Outcome {
-        self.retry(ctx, &error)?;
-        tracing::warn!(run = ctx.run_id, step = self.step, %error, "step recorded an error");
-        self.done(json!({ "error": error.to_string() }))
+    /// The step failed. Later steps find the error under its key either way,
+    /// if the author `ignored` errors or a fan-in lets them run.
+    pub fn failed_unless(&self, ignored: bool, ctx: &NodeContext, error: Error) -> Outcome {
+        if !ignored {
+            return self.failed(ctx, error);
+        }
+        let value = json!({ "error": error.to_string() });
+        self.soft_failed(ctx, error, value)
+    }
+
+    /// For a step that used to go on after any error: who reads that error may
+    /// count on it still.
+    pub fn error_ends_run(&self) -> MovedOutput {
+        let note = format!(
+            "but when step '{}' fails, the run ends there. Set `ignore_errors: true` on it if the run is to go on",
+            self.step
+        );
+        MovedOutput { key: self.key.clone(), fields: &["error"], note }
     }
 
     /// The step failed: the run stops unless a fan-in tolerates it.

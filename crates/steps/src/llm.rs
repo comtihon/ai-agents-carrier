@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_core::model::{DataRef, DataShape, WorkflowDefinition};
 use carrier_core::ports::{ChatMessage, ChatRequest, ChatRole, DataStreams, LlmProvider};
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_datasources::records;
 use carrier_graph::{Node, NodeContext};
@@ -72,12 +72,19 @@ struct Config {
     chunk_template: Option<String>,
     #[serde(default, deserialize_with = "fields::text")]
     reduce_template: Option<String>,
+    #[serde(default, deserialize_with = "fields::flag")]
+    ignore_errors: bool,
 }
 
 #[async_trait]
 impl StepType for Llm {
     fn info(&self) -> StepTypeInfo {
         StepTypeInfo { name: "llm", label: "LLM", integration: None, trigger: false }
+    }
+
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let config: Config = step.parse().ok()?;
+        (!config.ignore_errors).then(|| Output::of(step).error_ends_run())
     }
 
     fn traits(&self) -> Traits {
@@ -112,7 +119,7 @@ impl Node for LlmNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match self.answer(&ctx.state).await {
             Ok(text) => self.output.done(text),
-            Err(error) => self.output.recorded(&ctx, error),
+            Err(error) => self.output.failed_unless(self.config.ignore_errors, &ctx, error),
         }
     }
 }

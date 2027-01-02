@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use carrier_core::model::DataRef;
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo, Traits};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo, Traits};
 use carrier_core::{Error, Object, Result};
 use carrier_graph::{Node, NodeContext, NodeOutcome};
 use serde::Deserialize;
@@ -26,14 +26,28 @@ impl Python {
 /// rules for errors.
 #[derive(Debug, Deserialize)]
 struct Config {
-    #[serde(default, deserialize_with = "fields::flag")]
-    fail_on_error: bool,
+    #[serde(default, deserialize_with = "fields::choice")]
+    ignore_errors: Option<bool>,
+    /// The older spelling: `false`, written down, chose to go on.
+    #[serde(default, deserialize_with = "fields::choice")]
+    fail_on_error: Option<bool>,
+}
+
+impl Config {
+    fn goes_on(&self) -> bool {
+        self.ignore_errors.unwrap_or(self.fail_on_error == Some(false))
+    }
 }
 
 #[async_trait]
 impl StepType for Python {
     fn info(&self) -> StepTypeInfo {
         StepTypeInfo { name: "python", label: "Python", integration: None, trigger: false }
+    }
+
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let config: Config = step.parse().ok()?;
+        (!config.goes_on()).then(|| Output::of(step).error_ends_run())
     }
 
     fn traits(&self) -> Traits {
@@ -43,8 +57,8 @@ impl StepType for Python {
     fn build(&self, step: &Step, _: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
         let spec: PythonSpec = step.parse()?;
         spec.validate().map_err(|e| Error::Invalid(format!("step '{}': {e}", step.id)))?;
-        let Config { fail_on_error } = step.parse()?;
-        Ok(Arc::new(PythonNode { output: Output::of(step), spec, fail_on_error, runner: self.runner.clone() }))
+        let ignore_errors = step.parse::<Config>()?.goes_on();
+        Ok(Arc::new(PythonNode { output: Output::of(step), spec, ignore_errors, runner: self.runner.clone() }))
     }
 
     fn admin_only(&self, step: &Step) -> Option<String> {
@@ -65,7 +79,7 @@ impl StepType for Python {
 struct PythonNode {
     output: Output,
     spec: PythonSpec,
-    fail_on_error: bool,
+    ignore_errors: bool,
     runner: PythonRunner,
 }
 
@@ -74,8 +88,7 @@ impl Node for PythonNode {
     async fn run(&self, ctx: NodeContext) -> Outcome {
         match self.execute(&ctx).await {
             Ok(update) => Ok(NodeOutcome::Done(update)),
-            Err(error) if self.fail_on_error => self.output.failed(&ctx, error),
-            Err(error) => self.output.recorded(&ctx, error),
+            Err(error) => self.output.failed_unless(self.ignore_errors, &ctx, error),
         }
     }
 }

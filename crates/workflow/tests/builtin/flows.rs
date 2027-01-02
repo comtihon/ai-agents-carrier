@@ -203,14 +203,19 @@ async fn a_failed_run_is_cleaned_up_after_and_retried(database: Database) {
 async fn a_transient_failure_is_retried_by_policy(database: Database) {
     let world = World::new(database).await;
     world.outside().answers.lock().unwrap().push(("hello", "hi"));
-    let steps = json!([
-        {"id": "ask", "type": "llm", "user_template": "hello",
-         "retry": {"max_attempts": 3, "initial_seconds": 0}},
-    ]);
-    for (outages, left, answer) in [(2, 0, json!("hi")), (4, 1, json!({"error": "overloaded"}))] {
+    let overloaded = json!({"error": "overloaded"});
+    for (outages, left, ignore, status, answer) in [
+        (2, 0, false, RunStatus::Completed, &json!("hi")),
+        (4, 1, false, RunStatus::Failed, &overloaded),
+        (4, 1, true, RunStatus::Completed, &overloaded),
+    ] {
         *world.outside().outages.lock().unwrap() = outages;
-        let run = world.run(steps.clone()).await;
-        assert_eq!((run.status, &run.state["ask"]), (RunStatus::Completed, &answer), "{outages} outages");
+        let steps = json!([
+            {"id": "ask", "type": "llm", "user_template": "hello", "ignore_errors": ignore,
+             "retry": {"max_attempts": 3, "initial_seconds": 0}},
+        ]);
+        let run = world.run(steps).await;
+        assert_eq!((run.status, &run.state["ask"]), (status, answer), "{outages} outages, {ignore}");
         assert_eq!(*world.outside().outages.lock().unwrap(), left);
     }
 }

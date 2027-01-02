@@ -115,11 +115,7 @@ impl Node for PublishNode {
         let publish = self.publisher.publish(&self.config.spec, &ctx.state);
         match self.effects.once(&EffectKey::of(&ctx, "publish"), publish).await {
             Ok(sent) => self.output.done(sent),
-            Err(error) if self.config.ignore_errors => {
-                let value = json!({ "error": error.to_string() });
-                self.output.soft_failed(&ctx, error, value)
-            }
-            Err(error) => self.output.failed(&ctx, error),
+            Err(error) => self.output.failed_unless(self.config.ignore_errors, &ctx, error),
         }
     }
 }

@@ -198,6 +198,12 @@ condition or script. Who answered is not stored.
 `carrier check` prints a notice for each step concerned. It does not look into
 scripts of the script library.
 
+### Steps that went on after an error
+
+A failed `llm`, `data_source`, `workflow`, `python` or `http_call` step fails the
+run unless it has `ignore_errors: true`. The Python version, and the first 2.0
+versions, stored the error and went on. [What to change](workflows.md#upgrade-step-errors).
+
 ### Scripts
 
 - `python` steps with `sandbox: false` run in a child process with the

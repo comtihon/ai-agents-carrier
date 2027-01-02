@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_core::interrupt::{Resume, Waiting};
 use carrier_core::ports::{DataSourceCall, DataSources};
-use carrier_core::step::{BuildContext, Step, StepType, StepTypeInfo};
+use carrier_core::step::{BuildContext, MovedOutput, Step, StepType, StepTypeInfo};
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_graph::{Node, NodeContext, NodeOutcome};
 use chrono::Utc;
@@ -56,12 +56,19 @@ struct Config {
     limit: Option<u64>,
     #[serde(default, deserialize_with = "fields::keyword")]
     result_mode: ResultMode,
+    #[serde(default, deserialize_with = "fields::flag")]
+    ignore_errors: bool,
 }
 
 #[async_trait]
 impl StepType for DataSource {
     fn info(&self) -> StepTypeInfo {
         StepTypeInfo { name: "data_source", label: "Data Source", integration: None, trigger: false }
+    }
+
+    fn moved_output(&self, step: &Step) -> Option<MovedOutput> {
+        let config: Config = step.parse().ok()?;
+        (!config.ignore_errors).then(|| Output::of(step).error_ends_run())
     }
 
     fn build(&self, step: &Step, ctx: &BuildContext<'_>) -> Result<Arc<dyn Node>> {
@@ -104,7 +111,7 @@ impl Node for DataSourceNode {
         let resume = Resume::of(&ctx)?;
         match self.step(&ctx, resume).await {
             Ok(outcome) => Ok(outcome),
-            Err(error) => self.output.recorded(&ctx, error),
+            Err(error) => self.output.failed_unless(self.config.ignore_errors, &ctx, error),
         }
     }
 }

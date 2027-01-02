@@ -14,7 +14,7 @@ use carrier_store::MemoryStore;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::testing::{build, context, done, effects, failed, run, step};
+use crate::testing::{build, context, done, effects, failed, ignored, run, step};
 use crate::triggers::{CronConfig, HttpAuthMode, HttpTriggerConfig, Misfire, PubsubConfig, CRON, HTTP, PUBSUB};
 use crate::{ConversationCleanup, Execute, HttpCall, Mcp, PubsubPublish, Storage, SubWorkflow, TopicPublisher};
 
@@ -89,8 +89,9 @@ async fn http_call_failures() {
 
     let foreign = json!({"url": format!("{}/foreign", server.uri()), "auth": "service_identity"});
     assert!(matches!(run(&http_call(), foreign, json!({})).await, Err(NodeError::Fatal(_))));
-    let nobody = run(&http_call(), json!({"url": "http://127.0.0.1:1/"}), json!({})).await.unwrap();
-    assert!(matches!(nobody, NodeOutcome::SoftFailed { update, .. } if update["s"]["error"].is_string()));
+    let nobody = json!({"url": "http://127.0.0.1:1/", "ignore_http_errors": true});
+    let (update, error) = failed(&http_call(), nobody, json!({})).await;
+    assert_eq!(update, json!({"s": {"error": error}}));
     assert!(build(&http_call(), json!({"url": "x", "auth": "oauth"})).is_err());
     let kind = http_call();
     assert!(kind.admin_only(&step(&kind, json!({}))).unwrap().contains("require admin permission"));
@@ -98,6 +99,32 @@ async fn http_call_failures() {
     let guarded = HttpCall::new(HttpClient::new(Default::default()).unwrap(), None);
     let metadata = json!({"url": "http://169.254.169.254/latest"});
     assert!(matches!(run(&guarded, metadata, json!({})).await, Err(NodeError::Fatal(_))));
+}
+
+#[tokio::test]
+async fn an_http_call_that_ignores_errors_goes_on_after_each() {
+    let server = MockServer::start().await;
+    Mock::given(path("/bad")).respond_with(ResponseTemplate::new(503)).mount(&server).await;
+    for url in [format!("{}/bad", server.uri()), format!("{}/foreign", server.uri()), "http://127.0.0.1:1/".into()] {
+        let fields = json!({"url": url, "auth": "service_identity", "ignore_errors": true});
+        let (update, error) = ignored(&http_call(), fields, json!({})).await;
+        assert_eq!(update, json!({"s": {"error": error}}), "{url}");
+    }
+    // What is no error for the step is none to ignore.
+    let both = json!({"url": format!("{}/bad", server.uri()), "ignore_errors": true, "ignore_http_errors": true});
+    assert_eq!(done(&http_call(), both, json!({})).await["s"]["status"], 503);
+}
+
+#[tokio::test]
+async fn an_unanswered_http_call_is_retried_first() {
+    for ignore in [false, true] {
+        let fields = json!({"url": "http://127.0.0.1:1/", "ignore_errors": ignore, "retry": {"max_attempts": 2}});
+        let node = build(&http_call(), fields).unwrap();
+        assert!(matches!(node.run(context(json!({}))).await, Err(NodeError::Transient(_))));
+        let last = NodeContext { attempt: 2, ..context(json!({})) };
+        let outcome = node.run(last).await.unwrap();
+        assert_eq!(matches!(outcome, NodeOutcome::SoftFailed { .. }), ignore, "{outcome:?}");
+    }
 }
 
 struct Tools;
@@ -208,8 +235,10 @@ async fn a_sub_workflow_is_started_once_and_not_waited_for() {
     let again = starts.0.lock().unwrap().pop().unwrap();
     assert_ne!(again.trigger_message_id, started[0].trigger_message_id);
     let kind = SubWorkflow::new(starts, effects());
-    let update = done(&kind, json!({"workflow_id": "gone"}), json!({})).await;
-    assert_eq!(update["s_result"]["error"], "workflow 'gone' not found");
+    let expected = json!({"s_result": {"error": "workflow 'gone' not found"}});
+    assert_eq!(failed(&kind, json!({"workflow_id": "gone"}), json!({})).await.0, expected);
+    let fields = json!({"workflow_id": "gone", "ignore_errors": true});
+    assert_eq!(ignored(&kind, fields, json!({})).await.0, expected);
 }
 
 #[derive(Default)]

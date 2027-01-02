@@ -9,7 +9,7 @@ use carrier_datasources::LibraryScript;
 use carrier_store::MemoryStore;
 
 use crate::scripts::{slugify, ScriptDefinition};
-use crate::testing::{build, done, failed, library, python, step, workflow, FakeScripts, FakeStreams};
+use crate::testing::{build, done, failed, ignored, library, python, run, step, workflow, FakeScripts, FakeStreams};
 use crate::Python;
 
 /// Scripts that return what they were given.
@@ -49,7 +49,7 @@ async fn code_comes_from_the_library_or_the_step() {
     assert_eq!(update["s"]["timeout"], 5);
 
     let missing = json!({"script_id": "gone"});
-    let update = done(&kind, missing.clone(), json!({})).await;
+    let (update, _) = failed(&kind, missing.clone(), json!({})).await;
     assert_eq!(update["s"]["error"], "Script 'gone' not found in the library");
     let workflow = workflow(json!({}));
     let problems = kind.check_references(&step(&kind, missing), &BuildContext { workflow: &workflow }).await.unwrap();
@@ -71,7 +71,7 @@ async fn only_scripts_of_the_library_that_exist_are_counted() {
     let (store, used) = (store_with("lib", "output = 1").await, Arc::new(Used::default()));
     let kind = Python::new(python(&store, Arc::default(), echo()).counted_by(used.clone()));
     for fields in [json!({"code": "inline"}), json!({"script_id": "gone"}), json!({"script_id": "lib"})] {
-        done(&kind, fields, json!({})).await;
+        run(&kind, fields, json!({})).await.unwrap();
     }
     assert_eq!(*used.0.lock().unwrap(), [Some("lib".to_owned())]);
 }
@@ -83,7 +83,7 @@ async fn a_stream_is_handed_over_as_records() {
     let state = json!({"rows": streams.put(json!([{"a": 1}, {"a": 2}])).await.to_state(), "x": 1});
     let update = done(&kind, json!({"code": "c", "stream": "rows"}), state.clone()).await;
     assert_eq!((&update["s"]["records"], &update["s"]["count"]), (&json!([{"a": 1}, {"a": 2}]), &json!(2)));
-    let update = done(&kind, json!({"code": "c", "over": "x"}), state).await;
+    let (update, _) = failed(&kind, json!({"code": "c", "over": "x"}), state).await;
     assert!(update["s"]["error"].as_str().unwrap().contains("does not hold a data source result reference"));
 }
 
@@ -112,25 +112,30 @@ async fn leaving_the_sandbox_needs_an_administrator() {
 }
 
 #[tokio::test]
-async fn a_failing_script_is_recorded() {
-    let (store, streams) = (MemoryStore::new(), Arc::default());
-    let kind = kind(&store, &streams, FakeScripts::new(|_, _| Err(Error::Upstream("exited with code 1: boom".into()))));
-    assert_eq!(done(&kind, json!({"code": "x"}), json!({})).await, json!({"s": {"error": "exited with code 1: boom"}}));
-}
-
-#[tokio::test]
-async fn a_failing_script_fails_its_step_when_asked_to() {
+async fn a_failing_script_fails_its_step_unless_ignored() {
     let (store, streams) = (MemoryStore::new(), Arc::default());
     let broken = FakeScripts::new(|_, _| Err(Error::Upstream("exited with code 1: boom".into())));
     let kind = kind(&store, &streams, broken);
     let recorded = json!({"s": {"error": "exited with code 1: boom"}});
-    let (update, error) = failed(&kind, json!({"code": "x", "fail_on_error": true}), json!({})).await;
-    assert_eq!((&update, error.as_str()), (&recorded, "exited with code 1: boom"));
-    for off in [json!(false), json!(null)] {
-        assert_eq!(done(&kind, json!({"code": "x", "fail_on_error": off}), json!({})).await, recorded);
+    for fields in [
+        json!({"code": "x"}),
+        json!({"code": "x", "fail_on_error": true}),
+        // An emptied field of the editor is none that somebody set.
+        json!({"code": "x", "fail_on_error": null, "ignore_errors": ""}),
+        json!({"code": "x", "fail_on_error": false, "ignore_errors": false}),
+    ] {
+        let (update, error) = failed(&kind, fields.clone(), json!({})).await;
+        assert_eq!((&update, error.as_str()), (&recorded, "exited with code 1: boom"), "{fields}");
+    }
+    for fields in [
+        json!({"code": "x", "ignore_errors": true}),
+        json!({"code": "x", "fail_on_error": false}),
+        json!({"code": "x", "fail_on_error": true, "ignore_errors": true}),
+    ] {
+        assert_eq!(ignored(&kind, fields.clone(), json!({})).await.0, recorded, "{fields}");
     }
     // A script that is not there is an error like any other.
-    let (_, error) = failed(&kind, json!({"script_id": "gone", "fail_on_error": true}), json!({})).await;
+    let (_, error) = failed(&kind, json!({"script_id": "gone"}), json!({})).await;
     assert_eq!(error, "Script 'gone' not found in the library");
 }
 

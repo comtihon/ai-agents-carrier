@@ -4,7 +4,7 @@ use carrier_core::{json, Error, Value};
 use carrier_graph::NodeContext;
 
 use crate::data_source::DataSource;
-use crate::testing::{build, context, done, effects, FakeLlm, FakeSources, FakeStreams};
+use crate::testing::{build, context, done, effects, failed, ignored, FakeLlm, FakeSources, FakeStreams};
 use crate::{Llm, StreamLimits};
 
 fn llm(answers: &[&str], streams: &Arc<FakeStreams>) -> (Llm, FakeLlm) {
@@ -19,9 +19,10 @@ async fn an_llm_answers_the_rendered_prompt() {
     let fields = json!({"output_key": "o", "user_template": "Say {word}", "system_prompt": "Be nice"});
     assert_eq!(done(&kind, fields, json!({"word": "hi"})).await, json!({"o": "hello"}));
     assert_eq!(fake.prompts(), ["Say hi"]);
-    // No answer is left: recorded as data, the run goes on.
-    let update = done(&kind, json!({}), json!({"request": "r"})).await;
-    assert_eq!(update["s"], json!({"error": "no more answers"}));
+    // No answer is left.
+    let expected = json!({"s": {"error": "no more answers"}});
+    assert_eq!(failed(&kind, json!({}), json!({"request": "r"})).await.0, expected);
+    assert_eq!(ignored(&kind, json!({"ignore_errors": true}), json!({"request": "r"})).await.0, expected);
 }
 
 #[tokio::test]
@@ -77,11 +78,14 @@ async fn a_data_source_result_is_kept_as_it_comes() {
 }
 
 #[tokio::test]
-async fn a_data_source_error_is_recorded() {
+async fn a_data_source_error_fails_the_step_unless_ignored() {
     let sources = FakeSources::new(|_| Err(Error::Upstream("HTTP 500".into())));
     let kind = DataSource::new(Arc::new(sources), None, effects());
-    let fields = json!({"source": "crm", "operation": "list"});
-    assert_eq!(done(&kind, fields, json!({})).await, json!({"s": {"error": "HTTP 500"}}));
+    let mut fields = json!({"source": "crm", "operation": "list"});
+    let expected = json!({"s": {"error": "HTTP 500"}});
+    assert_eq!(failed(&kind, fields.clone(), json!({})).await.0, expected);
+    fields["ignore_errors"] = json!(true);
+    assert_eq!(ignored(&kind, fields, json!({})).await.0, expected);
 }
 
 #[tokio::test]

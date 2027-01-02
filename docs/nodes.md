@@ -212,12 +212,14 @@ text between other steps.
 | `chunk_items`, `chunk_bytes`, `max_chunks` | no | `STREAM_CHUNK_ITEMS`, `STREAM_CHUNK_BYTES`, `STREAM_MAX_CHUNKS` | Chunking in `map_reduce` mode. |
 | `chunk_template` | no | built-in | Per-chunk prompt; gets `{chunk}`, `{chunk_index}`, `{total_items}` and state. |
 | `reduce_template` | no | built-in | Combining prompt; gets `{parts}`, `{total_items}` and state. |
+| `ignore_errors` | no | `false` | `true`: the run goes on after an error. |
 | `output_key` | no | step id | Where the answer goes. |
 
 **Writes:** the model's text under `output_key`.
 
-**Failure:** an error is stored as `{"error": "..."}` under `output_key` and the
-run continues.
+**Failure:** an error is stored as `{"error": "..."}` under `output_key` and
+fails the run. With `ignore_errors: true` the run goes on, and later steps can
+read it; see [Failure handling](workflows.md#failure-handling).
 
 **Gotchas:** the answer is a string, even if you ask for JSON. Parse it in a
 `python` step, or use an agent step with `output_mapping` when you need fields.
@@ -710,17 +712,24 @@ an agent step or a `data_source`.
 | `body` | no | — | JSON body, templated deeply. Not sent for `GET`, `DELETE`, `HEAD`. |
 | `auth` | no | — | `service_identity`: add the service's own OAuth2 bearer token. Only sent to hosts allowed for it. |
 | `auth_identity` | no | default identity | Which configured service identity to use. |
-| `ignore_http_errors` | no | `false` | `true`: keep a 4xx/5xx response instead of failing. |
+| `ignore_http_errors` | no | `false` | `true`: a 4xx/5xx response is a result like any other; the step succeeds. |
+| `ignore_errors` | no | `false` | `true`: the run goes on after any error. |
 | `output_key` | no | step id | Where the response goes. |
 
 **Writes:** `{status, body}` under `output_key`; `body` is the response text with
 secrets redacted.
 
 **Failure:** an HTTP status of 400 or more fails the run, unless
-`ignore_http_errors` is set. A blocked target (metadata server, private
-address not in `EGRESS_ALLOWED_INTERNAL_HOSTS`) fails the run. Other errors
-(connection refused, timeout) are stored as `{"error": "..."}` and the run goes
-on.
+`ignore_http_errors` is set. So does a blocked target (metadata server, private
+address not in `EGRESS_ALLOWED_INTERNAL_HOSTS`), and a request that gets no answer
+(connection refused, timeout), whose error is stored as `{"error": "..."}`. Only
+the latter is tried again with `retry`.
+
+With `ignore_errors: true` the run goes on after each of these, a 4xx/5xx
+included: the step is marked `failed` and stores `{"error": "..."}`. To read the
+`status` and `body` of a 4xx/5xx, set `ignore_http_errors`. Both can be set: then
+such a response is a result, and only the other errors are failures, which are
+ignored.
 
 **Gotchas:** the timeout is 60 seconds. Explicit `headers` win over the
 injected service token. Do not put tokens in a workflow definition; use a
@@ -1016,6 +1025,7 @@ params.
 | `params` | no | `{}` | Operation inputs. Templated deeply. |
 | `limit` | no | all | Cap on records. Unset walks every page. |
 | `result_mode` | no | `auto` | `auto`: leave a stream reference in state. `ram`: load the records into state; fails past `STREAM_READ_ALL_MAX_BYTES`. |
+| `ignore_errors` | no | `false` | `true`: the run goes on after an error. |
 | `output_key` | no | step id | Where the result goes. |
 
 **Writes:** a reference to the result stream (record count, size, a preview),
@@ -1033,8 +1043,9 @@ previewed first and held for approval. The run waits at `waiting_approval`. See
 [Deletion approvals](data-sources.md#deletion-approvals). A refused deletion
 writes `{skipped: true, reason, approval_case_id, affected_rows}`.
 
-**Failure:** errors (including "not found" and "not permitted") are stored as
-`{"error": "..."}` and the run goes on. Check for it in a route or a later step.
+**Failure:** an error (including "not found" and "not permitted") is stored as
+`{"error": "..."}` and fails the run. With `ignore_errors: true` the run goes on;
+check for the error in a route or a later step. A refused deletion is no error.
 
 ### `combined_datasource` — fetch and filter in one step {#combined_datasource}
 
@@ -1117,19 +1128,18 @@ both are present the library copy wins. See
 | `sandbox_runtime` | no | `local` | `local`, `docker` or `k8s`. |
 | `sandbox_image` | no | `SCRIPT_SANDBOX_IMAGE` | Image for `docker` / `k8s`. |
 | `timeout_seconds` | no | `SCRIPT_SANDBOX_TIMEOUT` | Wall-clock limit. |
-| `fail_on_error` | no | `false` | `true`: an error fails the step and stops the run. |
+| `ignore_errors` | no | `false` | `true`: the run goes on after an error. |
+| `fail_on_error` | no | — | Older spelling: `false` means `ignore_errors: true`, and `true` is the default. `ignore_errors` wins. |
 | `workspace` | no | — | `{bucket, path, exclude}`: restore the run's workspace archive (the one agents' `s3` add-on uses) into the sandbox and upload it again if a file changed. `docker` / `k8s` only. |
 | `output_key` | no | step id | Where `output` goes. |
 
 **Writes:** the value of `output` under `output_key`. With `workspace`, a report
 under `_workspace_<step id>`.
 
-**Failure:** an exception (or a timeout) is stored as `{"error": "..."}` and the
-run goes on. The run then ends `completed`, as if nothing had happened, unless a
-later step looks at the error. With `fail_on_error: true` the step fails and the
-run stops there with status `failed`: the steps after it do not run, so put it
-on a step whose successors must not run without its result. Either way the script
-has to let the exception through; one it catches is not an error.
+**Failure:** an exception (or a timeout) is stored as `{"error": "..."}` and fails
+the run: the steps after it do not run. With `ignore_errors: true` the run goes
+on, and a later step can look at the error. Either way the script has to let the
+exception through; one it catches is not an error.
 
 **Sandbox.** The script gets `state` as JSON and returns `output` as JSON, so
 both must be JSON-serialisable. It has no network, no environment, no installed
@@ -1282,9 +1292,8 @@ routed to the end, so the steps after it run exactly once.
 - A failure that arrives before any branch won fails the run.
 - A failure that arrives after a branch won does not stop the steps after it, but
   the run ends `failed`, unless the failed step ignores its errors.
-- A step that records its error in state instead of failing (an `llm` or
-  `python` step, for example) counts as a normal arrival and can win. Check its
-  output downstream if that matters.
+- A failed step with `ignore_errors: true` counts as a normal arrival and can
+  win. Check its output downstream if that matters.
 - The steps after it start at once, while other branches may still be busy.
   Those are not stopped; the run ends when all of them have.
 
@@ -1304,12 +1313,14 @@ Starts a run of another workflow and goes on without waiting for it.
 |---|---|---|---|
 | `workflow_id` | yes | — | The workflow to start. |
 | `input_template` | no | `{request}` | The child's `request`. Templated. |
+| `ignore_errors` | no | `false` | `true`: the run goes on after an error. |
 | `output_key` | no | `<id>_result` | Where the result goes. |
 
 **Writes:** `{child_run_id, workflow_id, status: "started"}`.
 
-**Failure:** an unknown or disabled child workflow is stored as
-`{"error": "..."}` and the run goes on.
+**Failure:** a child that cannot be started (unknown or disabled, for example) is
+stored as `{"error": "..."}` and fails the run, unless `ignore_errors: true` is
+set. How the child's run ends does not matter to this one.
 
 **Gotchas:** the child gets only `request`, not the parent's state, and the
 parent does not see the child's result. Pass data through the request, or use
