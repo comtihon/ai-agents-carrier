@@ -108,6 +108,9 @@ impl Dag<'_> {
         };
         let when_stuck = if self.scope.wants_solution { WHEN_STUCK } else { "" };
         add("instructions", (instructions(job.category).to_owned() + when_stuck + extra).into());
+        if let Some(context) = self.scope.contexts.get(job_id) {
+            add("context", json!(context));
+        }
         let upstream: Object = job
             .depends_on
             .iter()

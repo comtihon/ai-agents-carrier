@@ -510,6 +510,18 @@ anything. One `fail` is enough to request changes, with what both found. Without
 `pass` of both there is no approval: a review without a verdict becomes a comment, and one that did
 not happen is repeated.
 
+**What the bug spotter reads.**{#bug-spotter-reads} The step `change` of the workflow reads the pull
+request once, without a model, and the bug spotter gets it in its prompt: title, description, and
+the diff without lock, generated and binary files, in at most 80,000 characters. The text says what
+is missing, and the bug spotter reads that itself; the built-in one skips lock and generated files,
+as before. After a push it gets only what is new, with carrier's last review and the question whether
+the bugs in it are solved. It gets the whole change again after a rebase, a merge of the base branch
+or a new one, when somebody edited the review, or when nobody had looked for bugs in it. When carrier
+cannot read the pull request, the bug spotter does so itself; the review neither fails nor passes
+because of it. You can change `max_chars` and `skip_diffs` of the step. If you remove it, with the
+switch after it, the bug spotter reads everything itself. The validator always reads the whole change
+itself.
+
 **What is reviewed.** Forks and drafts are left out. So are Dependabot's pull requests
 in repositories with *Keep dependencies up to date*, which validates them itself. When
 you switch off or delete its rule `carrier: dependency updates`, they are reviewed

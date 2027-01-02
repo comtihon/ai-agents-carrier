@@ -405,7 +405,7 @@ it when the work does not have a fixed shape.
 | `independent_of` | no | `[]` | Dynamic steps whose workers must not work in this one. See [roles](#dynamic-roles). |
 | `default_agent` | no | `true` | Offer the built-in `carrier-default` agent as the lowest-priority fallback for jobs no pool agent fits; with it on, `agent_pool` may be empty. See [the built-in default agent](agents.md#the-built-in-default-agent). |
 | `jobs` | no | planning 0–5, execution 0–8, validation 0–4, integration 0–1 | `{category: {min, max}}` job slots per category. |
-| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs)). When set, the meta-agent does not plan; it only reacts to events. |
+| `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs), [`context`](#dynamic-job-context)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `ask_when_stuck` | no | `false` | When only a person can remove what stops the agents, wait for them instead of ending with `needs_human`. See [asking when stuck](#dynamic-stuck). |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
@@ -497,6 +497,26 @@ plan:
   the reason in `missing`. Waiting for quota is no failure.
 - Neither is allowed on a validation job: a check that did not happen must not look like
   one that passed.
+
+**What only one job gets:**{#dynamic-job-context} all jobs get the same request. `context` of a job in the
+`plan` is a text for this job alone, in its prompt under `context`:
+
+```yaml
+plan:
+  - id: bugs
+    category: validation
+    agent_id: bug-spotter
+    prompt: Look for bugs in the change in `context`.
+    context:
+      - {when: "change['ok']", text: "{change.result.text}"}
+      - {text: "carrier could not read the change. Read it yourself."}
+```
+
+It is one template, or a list of `{when, text}`, of which the first entry counts whose
+[condition](workflows.md#routing-routes-and-switch) holds for the state at the start of the step. An entry without
+`when` always fits, and one whose condition cannot be evaluated is passed over. When none fits, or the
+text is empty, the job gets no `context`. `prompt` is no template. Text others wrote needs a fence it
+cannot end, as the one of [`git`](#git) is.
 
 **Asking another agent:**{#dynamic-helper} a job of the `plan` with `helper: <agent_id or role>` can
 answer once with `delegate: "<what to look up>"`. The helper gets the request as a job

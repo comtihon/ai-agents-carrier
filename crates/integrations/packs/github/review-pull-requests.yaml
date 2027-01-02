@@ -7,10 +7,14 @@
 # What it does
 #   Two agents look at the pull request at the same time, and can only read: a
 #   validator judges the change as a whole, and a bug spotter looks for bugs in
-#   the lines that changed. Each answers with a verdict. When the description
-#   names a ticket or something else outside the repository, the validator asks an
-#   agent with the role `researcher`. Without one the review goes on and says what
-#   could not be looked up.
+#   the lines that changed. Each answers with a verdict. carrier reads the change
+#   once, without a model, and gives it to the bug spotter in its prompt: all of
+#   it, or what is new since the last review together with what that one said.
+#   When carrier cannot read it, the bug spotter does so itself. The validator
+#   always looks at the whole change itself. When the description names a ticket or
+#   something else outside the repository, the validator asks an agent with the
+#   role `researcher`. Without one the review goes on and says what could not be
+#   looked up.
 #
 #   carrier approves only when both verdicts are pass, the checks are green (or
 #   there are none), GitHub can merge the pull request, and its head and base
@@ -30,8 +34,9 @@
 #   - The GitHub App (docs/github.md) with Pull requests: write and Contents,
 #     Checks and Commit statuses: read.
 #   - For pull requests carrier itself opened: another App, set as `app:` in every
-#     `submit_review` and `dismiss_reviews`. GitHub lets no App approve or request
-#     changes on its own pull request, so such a review becomes a comment.
+#     `submit_review` and `dismiss_reviews`, and in the step `change`, which looks
+#     for the last review. GitHub lets no App approve or request changes on its
+#     own pull request, so such a review becomes a comment.
 #   - The MCP server `github` that acts as the App, behind carrier's credential
 #     broker (MCP_BROKER_ENABLED).
 #   - An agent with the role `reviewer`, `validator` or `tester`, and another one
@@ -49,7 +54,7 @@
 #     says reaches agents that can read your tickets.
 id: review-pull-requests
 default_key: review-pull-requests
-pack_version: "3"
+pack_version: "4"
 # An installed earlier version stays until somebody recreates the workflow.
 keeps_earlier: true
 name: "Review pull requests"
@@ -67,6 +72,25 @@ steps:
   - {id: take_back, type: github, operation: dismiss_reviews, all: true, max_loops: 3}
   # The commit and the base branch the review is about.
   - {id: look, type: github, operation: check_mergeable, output_key: look}
+
+  # The change in one text, for the bug spotter. Without this step, or when it
+  # fails, the bug spotter reads the change itself.
+  - id: change
+    type: git
+    operation: read_change
+    expected_head_sha: "{look.result.head_sha}"
+    expected_base_branch: "{look.result.base_branch}"
+    # About 25,000 tokens. Some models, such as Haiku, cost a multiple per token
+    # once a prompt is over 100,000: what an agent starts with, thinks and reads
+    # besides has to fit below that, too.
+    max_chars: 80000
+    ignore_errors: true
+  - id: still_there
+    type: switch
+    routes:
+      # Pushed or moved to another base branch since `look`.
+      - {when: "change['ok'] and change['result']['status'] == 'outdated'", next: take_back}
+      - {next: review}
 
   - id: review
     type: dynamic
@@ -115,10 +139,39 @@ steps:
         title: Look for bugs in the diff
         prompt: >-
           Look for bugs in the diff of the pull request in the request, at exactly the head commit named
-          there. Somebody else judges purpose, tests and checks. Verdict fail only if the change adds a bug
-          that has to be fixed before it is merged, else pass. In feedback list these bugs, one line each:
-          file and line, severity, what goes wrong and the fix. In summary say in one sentence what you looked
-          at, and list smaller risks and questions. Change nothing.
+          there. `context` has what carrier read of it and says what to look at. Somebody else judges purpose,
+          tests and checks. Verdict fail only if the change adds a bug that has to be fixed before it is merged,
+          else pass. In feedback list these bugs, one line each: file and line, severity, what goes wrong and
+          the fix. In summary say in one sentence what you looked at, and list smaller risks and questions.
+          Change nothing.
+        # The first that fits. The job runs for every change, also when only lock
+        # files changed: those can point a dependency to another source.
+        context:
+          # What is new, if that is certainly all that is new and the bug spotter
+          # gave a verdict on the rest. The first line of the last review says so,
+          # see `approve`.
+          - when: >-
+              change['ok'] and change['result']['since']['reason'] is None and
+              change['result']['previous']['text'].startswith((
+              '<!-- carrier:reviewed bugs=pass -->', '<!-- carrier:reviewed bugs=fail -->'))
+            text: |
+              This pull request was reviewed before. Below are that review and the diff of what is new since; do
+              not fetch them again. Look for bugs in what is new, also where it meets the rest of the change. Then
+              check each bug the review names: is it solved? One that is not counts as a bug of this change: list
+              it again, because the next review sees only this one. If the review says that something was not
+              looked at, look at it now. Read with your tools the code around a change, and, unless your instructions skip
+              such files, each diff that the text says is missing or cut.
+
+              {change.result.since.text}
+          - when: "change['ok']"
+            text: |
+              Below is the change as carrier read it; do not fetch its diff again. Look at all of it. If there is an
+              earlier review in it, also check whether the bugs that names are solved. Read with your tools the
+              code around a change, and, unless your instructions skip such files, each diff that the text says is
+              missing or cut.
+
+              {change.result.text}
+          - text: carrier could not read the change. Read the whole diff yourself.
     request_template: |
       Pull request {github_event.pr_url} by {github_event.pr_author} in {github_event.repo},
       branch {github_event.head_branch} into {look.result.base_branch}.
@@ -160,6 +213,8 @@ steps:
         next: approve
       - {next: hold}
 
+  # The first line of each review is not shown on GitHub. It says whether the bug
+  # spotter gave a verdict, so that the next review knows if it may start here.
   - id: approve
     type: github
     operation: submit_review
@@ -167,6 +222,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
       {review.jobs.review.output.summary}
 
       {review.jobs.bugs.output.summary}
@@ -179,6 +235,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
       {review.jobs.review.output.feedback}
 
       {review.jobs.bugs.output.feedback}
@@ -191,7 +248,9 @@ steps:
     verdict: comment
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
-    text: "{review.jobs.review.output.feedback}"
+    text: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      {review.jobs.review.output.feedback}
     output_key: given
     next: again
   - id: comment_bugs
@@ -200,7 +259,9 @@ steps:
     verdict: comment
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
-    text: "{review.jobs.bugs.output.feedback}"
+    text: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      {review.jobs.bugs.output.feedback}
     output_key: given
     next: again
   - id: hold
@@ -211,10 +272,12 @@ steps:
     expected_base_branch: "{look.result.base_branch}"
     # This commit needs no other review, only its checks.
     approve_when_ready: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
       {review.jobs.review.output.summary}
 
       {review.jobs.bugs.output.summary}
     text: |
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
       The review found no problem, but carrier does not approve the pull request yet. Checks: {ready.result.checks.state}. {ready.result.reason}
 
       carrier approves this commit by itself within a week, once its checks are green and it can be merged. After a push it reviews the new commit.

@@ -85,6 +85,11 @@ impl Automation {
     }
 }
 
+/// Whether `when` holds. What cannot be told does not.
+fn surely_holds(when: &str, state: &Object) -> bool {
+    Condition::parse(when).is_ok_and(|when| when.try_eval(state, Missing::Fallback).unwrap_or(false))
+}
+
 /// An agent the meta-agent may give jobs to.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -121,10 +126,7 @@ impl PoolAgent {
     /// Whether nobody may take the place now. What cannot be told is no
     /// permission.
     pub(crate) fn is_closed(&self, state: &Object) -> bool {
-        let holds = |when: &String| {
-            Condition::parse(when).is_ok_and(|when| when.try_eval(state, Missing::Fallback).unwrap_or(false))
-        };
-        !self.when.as_ref().is_none_or(holds)
+        !self.when.as_ref().is_none_or(|when| surely_holds(when, state))
     }
 
     /// Carrier's own agent as it is offered when the author did not list it.
@@ -271,6 +273,26 @@ impl RepoConfig {
     }
 }
 
+/// A text for one job alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobContext {
+    /// It is passed over unless this holds for the state, also when that
+    /// cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// A template.
+    pub text: String,
+}
+
+/// One text, or a list to choose from.
+fn contexts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<JobContext>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::String(text) => Ok(vec![JobContext { when: None, text }]),
+        list => serde_json::from_value(list).map_err(serde::de::Error::custom),
+    }
+}
+
 /// One job as planned, by the meta-agent or by the author.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -301,6 +323,10 @@ pub struct JobSpec {
     /// for the state. What cannot be told leaves it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Of an authored job: what it gets to read and the other jobs do not. The
+    /// first entry that fits counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "contexts")]
+    pub context: Vec<JobContext>,
 }
 
 impl JobSpec {
@@ -544,6 +570,11 @@ impl DynamicConfig {
             if let Some(Err(error)) = job.when.as_ref().map(|when| Condition::parse(when)) {
                 found.push(format!("plan: job '{}': when: {error}", job.id));
             }
+            for when in job.context.iter().filter_map(|context| context.when.as_ref()) {
+                if let Err(error) = Condition::parse(when) {
+                    found.push(format!("plan: job '{}': context: when: {error}", job.id));
+                }
+            }
         }
         if self.plan.as_ref().is_some_and(Vec::is_empty) {
             found.push("plan is empty: list the jobs, or leave plan out to let the meta-agent plan".into());
@@ -596,6 +627,15 @@ impl DynamicConfig {
             return Err("plan: no job is left, `when` holds for none".into());
         }
         Ok(())
+    }
+
+    /// Job id → the `context` it gets in this state. Jobs without one are left
+    /// out.
+    pub fn contexts(&self, state: &Object) -> BTreeMap<String, String> {
+        let fits = |context: &&JobContext| context.when.as_ref().is_none_or(|when| surely_holds(when, state));
+        let of =
+            |job: &JobSpec| Some((job.id.clone(), carrier_expr::render(&job.context.iter().find(fits)?.text, state)));
+        self.plan.iter().flatten().filter_map(of).filter(|(_, text)| !text.trim().is_empty()).collect()
     }
 
     /// Add the built-in agent, unless the author listed it or forbade it;

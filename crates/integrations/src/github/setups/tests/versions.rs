@@ -49,6 +49,26 @@ async fn the_first_version_of_the_workflow_that_fixes_is_replaced() {
     assert_eq!(recreated.pack_version.as_deref(), Some("8"));
 }
 
+/// The bug spotter gets the change in its prompt only in a workflow that is
+/// recreated, and then the same agents work.
+#[tokio::test]
+async fn an_installed_review_reads_the_change_itself_until_it_is_recreated() {
+    let world = World::new().await;
+    world.apply(&["review"], false).await.unwrap();
+    let third =
+        EARLIER.into_iter().find(|text| text.contains("\ndefault_key: review-pull-requests\npack_version: \"3\""));
+    put_back(&world, "github-review-pull-requests", third.unwrap(), json!({})).await;
+    world.service.seed().await;
+    world.apply(&["review"], false).await.unwrap();
+    let workflows: Arc<dyn Repository<WorkflowDefinition>> = world.store.repository();
+    let installed = async || workflows.get("github-review-pull-requests").await.unwrap().unwrap();
+    assert_eq!(installed().await.pack_version.as_deref(), Some("3"));
+    world.service.recreate(&Caller::System, "github", None).await.unwrap();
+    let recreated = installed().await;
+    assert_eq!(recreated.pack_version.as_deref(), Some("4"));
+    assert!(recreated.steps.iter().any(|step| step.kind == "git"));
+}
+
 /// A second reviewer costs tokens, so nobody gets one unasked.
 #[tokio::test]
 async fn an_installed_review_keeps_its_one_reviewer_until_it_is_recreated() {

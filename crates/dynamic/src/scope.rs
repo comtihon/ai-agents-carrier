@@ -88,6 +88,7 @@ impl DynamicNode {
             run_id: ctx.run_id.clone(),
             account: Account::of(run, &self.step_id),
             roster: roster(&config, &agents),
+            contexts: config.contexts(&ctx.state),
             config,
             wants_solution: self.wants_solution,
             request,

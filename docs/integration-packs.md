@@ -164,8 +164,8 @@ so with `needs_targets`, which counts the setups it includes as well.
 
 ### Moving from `github-coder` and `github-reviewer` {#move-to-built-in}
 
-Version 3 of `review-pull-requests`, version 8 of `fix-pull-requests` and version 2 of
-`check-fork-update` use the [built-in agents](agents.md#the-built-in-agents). An update of
+From version 3 of `review-pull-requests`, version 8 of `fix-pull-requests` and version 2 of
+`check-fork-update` on, the shipped workflows use the [built-in agents](agents.md#the-built-in-agents). An update of
 carrier changes nothing by itself: installed workflows keep their version and their agents,
 and `github-coder` and `github-reviewer` are neither changed nor deleted. The built-in agents
 appear in the list of agents, and no installed workflow starts them.
@@ -185,6 +185,16 @@ A workflow of your own, or a copy of a shipped one, goes on with the agents it n
 yours with a fitting [role](agents.md#roles) come first, as before. For a bug spotter of your
 own, give an agent the role `bug-spotter`; if that is missing in your list of roles, a super admin
 adds it in the settings.
+
+### Version 4 of `review-pull-requests` {#review-4}
+
+carrier reads the pull request once and gives it to the bug spotter in its prompt; after a push only
+what is new ([how](github-setup.md#bug-spotter-reads)). The agents and what becomes of their verdicts are
+as in version 3. An installed version 3 keeps working as it is. To change to version 4, *recreate* the
+workflows of the integration, as [above](#move-to-built-in). If yours names an additional App in `app`, set
+it again, now in the step `change`, too: else carrier does not find its last review, and the bug spotter
+always gets the whole change. The first review after that looks at the whole change, because earlier ones do
+not say whether somebody looked for bugs.
 
 ### Without the wizard: created, but switched off {#switched-off}
 

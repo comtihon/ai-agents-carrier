@@ -53,6 +53,7 @@ impl Dag<'_> {
                 helper: None,
                 optional: false,
                 when: None,
+                context: Vec::new(),
             },
             CreatedBy::Delegation,
         );
