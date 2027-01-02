@@ -11,6 +11,9 @@ const PROMPT: &str = "system_prompt";
 /// `managed_by` of the built-in agents that work on repositories: like what an
 /// integration ships, they are seen by administrators only.
 pub const GIT_ORIGIN: &str = "integration:git";
+/// The ids of these agents. Nobody else can create an agent with one, or
+/// carrier could not create its own.
+pub const BUILTIN_AGENT_IDS: [&str; 3] = ["carrier-coder", "carrier-validator", "carrier-bug-spotter"];
 
 impl AgentDefinition {
     /// Whether it is a built-in agent whose runtime, model and the like an

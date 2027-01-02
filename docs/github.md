@@ -1872,6 +1872,7 @@ special about it on GitHub:
 - GitHub lists at most 3000 files of a pull request; with more, `complete` is `false`. It does not show
   the diff of very large files (`too_large`).
 - `since` is `too_large` with 300 files or more than 250 commits since the review.
+- `since` is `unknown` with more than 1000 reviews when carrier's is not among the newest (about 900).
 
 ### Security: issue text is untrusted
 

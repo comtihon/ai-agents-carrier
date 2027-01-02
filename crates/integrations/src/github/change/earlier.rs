@@ -19,6 +19,8 @@ const PAGE: usize = 100;
 /// GitHub lists no more files of a comparison.
 const MAX_FILES: usize = 300;
 const MAX_COMMITS: usize = 250;
+/// How many pages of reviews are read, the first and the newest ones.
+const MAX_REVIEW_PAGES: usize = 10;
 /// Between carrier's look at the base branch and its review.
 const MARGIN: Duration = Duration::minutes(1);
 
@@ -67,11 +69,42 @@ fn unless_limited<T>(answer: ApiResult<T>) -> ApiResult<Option<T>> {
     }
 }
 
+/// The newest review of `slug` that says something. A step that waits looks
+/// again and again, so this reads from the newest page back, not all of them.
+async fn newest(pull: &Pull<'_>, slug: &str) -> ApiResult<Result<Value, Gap>> {
+    let said = |review: &Value| review["state"] != "PENDING" && !text(&review["body"]).trim().is_empty();
+    let slugs = [slug.to_owned()];
+    // Only an answer tells how many pages there are.
+    let first = reviews::page_of(pull, &slugs, 1).await?;
+    let last = match first.last {
+        Some(last) => last,
+        // Just as many as fit, or something on the way took the header out.
+        None if first.is_full => {
+            let all = reviews::all_own(pull, &slugs).await?;
+            return Ok(all.into_iter().rfind(said).ok_or(Gap::NoReview));
+        }
+        None => 1,
+    };
+    for page in (2..=last).rev().take(MAX_REVIEW_PAGES - 1) {
+        let listed = reviews::page_of(pull, &slugs, page).await?;
+        if let Some(review) = listed.own.into_iter().rfind(said) {
+            return Ok(Ok(review));
+        }
+    }
+    if last > MAX_REVIEW_PAGES {
+        // One on the pages between would be newer than one on the first.
+        tracing::warn!(repo = pull.repo.as_str(), number = pull.number, pages = last, "too many reviews to read all");
+        return Ok(Err(Gap::Unknown));
+    }
+    Ok(first.own.into_iter().rfind(said).ok_or(Gap::NoReview))
+}
+
 /// `slug` is the App whose reviews count.
 pub(super) async fn last_review(pull: &Pull<'_>, slug: &str) -> ApiResult<Result<Review, Gap>> {
-    let said = |review: &Value| review["state"] != "PENDING" && !text(&review["body"]).trim().is_empty();
-    let reviews = reviews::all_own(pull, &[slug.to_owned()]).await?;
-    let Some(review) = reviews.into_iter().rfind(said) else { return Ok(Err(Gap::NoReview)) };
+    let review = match newest(pull, slug).await? {
+        Ok(review) => review,
+        Err(gap) => return Ok(Err(gap)),
+    };
     let Some(history) = history(pull, slug, &review).await? else { return Ok(Err(Gap::Unknown)) };
     if history.is_edited {
         return Ok(Err(Gap::Edited));

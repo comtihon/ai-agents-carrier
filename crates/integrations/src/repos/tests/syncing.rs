@@ -67,6 +67,28 @@ async fn existing_items_are_never_taken_over() {
 }
 
 #[tokio::test]
+async fn the_ids_of_built_in_agents_are_not_for_repositories() {
+    let (world, origin) = (World::new().await, Origin::new());
+    let named = |name: &str| with(with(reviewer(), "id", json!("carrier-coder")), "name", json!(name));
+    origin.write("agents/coder.yaml", &named("Ours")).push();
+    let status = world.connect(&origin, json!({})).await;
+    let error = &status.problems[0].error;
+    assert!(error.starts_with("refused: The id 'carrier-coder' is reserved"), "{error}");
+    assert!(world.agent("carrier-coder").is_none());
+
+    // One it brought before goes on following its file.
+    origin.write("agents/coder.yaml", &with(named("Ours"), "id", json!("coder"))).push();
+    world.sync().await;
+    let mut before = world.agent("coder").unwrap();
+    before.id = "carrier-coder".into();
+    world.agents.put(&before).await.unwrap();
+    origin.write("agents/coder.yaml", &named("Newer")).push();
+    let status = world.sync().await;
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+    assert_eq!(world.agent("carrier-coder").unwrap().name, "Newer");
+}
+
+#[tokio::test]
 async fn workflows_may_use_each_other_in_any_order() {
     let (world, origin) = (World::new().await, Origin::new());
     let calls = |id: &str, other: &str| json!({"id": id, "name": id, "steps": [{"id": "s", "type": "llm", "workflow_id": other}]});

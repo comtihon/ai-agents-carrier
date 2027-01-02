@@ -70,8 +70,9 @@ Three agents for work on code come with carrier. They know no particular git hos
 **When they are there.** Carrier creates them as soon as a git integration (today: the GitHub
 App) is configured, and when a [setup](integration-packs.md#setups) needs them. A super admin can
 do it without an integration: `POST /api/v1/agents/builtin/open`. They do nothing until a workflow
-uses them. Carrier never touches an agent of yours that has one of these ids, and then says so
-instead of creating its own.
+uses them. Nobody can create an agent with one of these ids, by whatever way (422). One you made
+before they were reserved stays yours, to use, change and delete; carrier then does not create its
+own, and says so in the log.
 
 **Who sees them.** Super admins only, like everything an
 [integration ships](integration-packs.md#who-sees-it). The workflows of an integration's pack may
@@ -90,7 +91,8 @@ agents cannot be deleted.
 [tools and permissions](github.md#agent-access-levels) the agents shipped before had. A step's
 `mcp_access` narrows them, and an add-on for the same server does not widen them. Without a
 configured App, without that server in `MCP_INTEGRATIONS`, without `MCP_BROKER_ENABLED=true`, or when
-the step denies the server, the agent does not start, and the step says what is missing.
+the step denies the server, the agent does not start, and the step says what is missing. The same goes
+for a server `github` without `auth: github_app`: the repositories a step allows limit only the App.
 
 Without a runtime of its own such an agent runs on the workflow owner's runtime in a dynamic step,
 like the default agent.

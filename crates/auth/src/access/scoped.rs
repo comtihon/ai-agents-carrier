@@ -148,6 +148,7 @@ impl<T: Owned> Scoped<T> {
         let id = item.id().to_owned();
         let taken = || Error::Conflict(format!("The id '{id}' is already taken; choose another"));
         let Some(stored) = self.stored.get_versioned(&id).await? else {
+            item.check_new_id()?;
             Self::keep_origin(caller, &mut item, None);
             let item = self.prepared(caller, item, None, scope).await?;
             return match self.stored.insert(&item).await {

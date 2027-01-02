@@ -1,3 +1,5 @@
+use carrier_core::model::BUILTIN_AGENT_IDS;
+
 use super::*;
 use Visibility::{Private, Public, Team};
 
@@ -61,6 +63,26 @@ async fn hidden_definitions_do_not_exist() {
     assert!(s.catalog.hidden_ids(&Caller::System, ResourceKind::Agent).await.unwrap().is_empty());
     assert!(!s.catalog.visible(&eve(), ResourceKind::Agent, "private").await.unwrap());
     assert!(s.catalog.visible(&eve(), ResourceKind::Agent, "deleted").await.unwrap());
+}
+
+#[tokio::test]
+async fn nobody_creates_an_agent_with_the_id_of_a_built_in_one() {
+    let s = setup().await;
+    for id in BUILTIN_AGENT_IDS {
+        for caller in [ann(), super_admin("sue"), api_key(), Caller::System] {
+            let refused = s.agents.create(&caller, agent(id), &UNSAID).await;
+            assert_refused(refused, &format!("422 The id '{id}' is reserved"));
+        }
+        // One from before stays its owner's.
+        let mut before = agent(id);
+        before.ownership.owner_id = Some("ann".into());
+        before.ownership.visibility = Private;
+        s.store.repository::<AgentDefinition>().insert(&before).await.unwrap();
+        let renamed = AgentDefinition { name: "Mine".into(), ..before };
+        assert_eq!(s.agents.update(&ann(), renamed, &UNSAID).await.unwrap().name, "Mine");
+        s.agents.delete(&ann(), id).await.unwrap();
+    }
+    s.workflows.create(&ann(), workflow(BUILTIN_AGENT_IDS[0], json!([])), &UNSAID).await.unwrap();
 }
 
 #[tokio::test]

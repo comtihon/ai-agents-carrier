@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 
-use super::{AgentAddon, AgentDefinition, Document, Ownership, RuntimeKind, WorkflowDefinition};
+use super::{AgentAddon, AgentDefinition, Document, Ownership, RuntimeKind, WorkflowDefinition, BUILTIN_AGENT_IDS};
 use crate::step::Step;
-use crate::{Object, Value};
+use crate::{Error, Object, Result, Value};
 
 /// The kinds of definition that belong to someone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +104,12 @@ pub trait Owned: Document {
     /// Comes from a file or a repository and cannot be changed here.
     fn readonly(&self) -> bool {
         false
+    }
+
+    /// Refuse an id that carrier keeps for itself. Only for a definition that
+    /// is not stored yet: one that has such an id already stays usable.
+    fn check_new_id(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Take over from `stored` what says where the definition comes from:
@@ -266,6 +272,16 @@ impl Owned for AgentDefinition {
 
     fn builtin(&self) -> bool {
         self.builtin && !self.is_configurable()
+    }
+
+    fn check_new_id(&self) -> Result<()> {
+        if BUILTIN_AGENT_IDS.contains(&self.id.as_str()) {
+            return Err(Error::Invalid(format!(
+                "The id '{}' is reserved for an agent that comes with carrier; choose another",
+                self.id
+            )));
+        }
+        Ok(())
     }
 
     /// What an integration ships is up to its administrators, like its

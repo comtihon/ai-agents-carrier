@@ -333,6 +333,7 @@ async fn an_item_that_cannot_be_read_is_not_a_deletion() {
 async fn restores_from_a_backup_on_demand_only() {
     let (origin, world) = (Origin::new(), World::new().await);
     world.put_agent("reviewer", "reviews", team_of(Some("t1"))).await;
+    world.put_agent("carrier-coder", "from before the id was reserved", team_of(None)).await;
     world.put_script("tidy", "x = 1\n", team_of(None)).await;
     world.put_workflow("review", true).await;
     world.connect(&origin, takes("carrier")).await;
@@ -347,6 +348,7 @@ async fn restores_from_a_backup_on_demand_only() {
     let preview = service.restore_preview(&admin(), "market").await.unwrap();
     let action = |id: &str| preview.items.iter().find(|item| item.id == id).unwrap().action;
     assert_eq!(action("reviewer"), RestoreAction::Create);
+    assert_eq!(action("carrier-coder"), RestoreAction::Blocked);
     assert_eq!(action("tidy"), RestoreAction::Replace);
     let request = |commit: &str, items: &[&str]| RestoreRequest {
         commit: commit.into(),

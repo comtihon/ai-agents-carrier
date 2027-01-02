@@ -214,20 +214,35 @@ async fn own_reviews(pull: &Pull<'_>, slugs: &[String], state: &str) -> Result<V
     Ok(wanted.filter_map(|review| Some((review["id"].as_u64()?, text(&review["commit_id"])))).collect())
 }
 
+/// One page of the reviews of a pull request, which GitHub lists oldest first.
+pub(super) struct Page {
+    /// Those carrier's Apps gave.
+    pub own: Vec<Value>,
+    /// Others may follow.
+    pub is_full: bool,
+    /// The number of the last page, if GitHub names a later one.
+    pub last: Option<usize>,
+}
+
+pub(super) async fn page_of(pull: &Pull<'_>, slugs: &[String], page: usize) -> ApiResult<Page> {
+    let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
+    let (listed, last) = pull.client.get_page(&path, "listing the reviews").await?;
+    let is_ours = |review: &&Value| {
+        let login = text(&review["user"]["login"]);
+        slugs.iter().any(|slug| login.eq_ignore_ascii_case(&format!("{slug}[bot]")))
+    };
+    let own = items(&listed).iter().filter(is_ours).cloned().collect();
+    Ok(Page { own, is_full: items(&listed).len() >= PAGE, last })
+}
+
 /// The reviews `slugs` gave, the oldest first.
 pub(super) async fn all_own(pull: &Pull<'_>, slugs: &[String]) -> ApiResult<Vec<Value>> {
-    let own: Vec<String> = slugs.iter().map(|slug| format!("{slug}[bot]")).collect();
     let mut found = Vec::new();
     // All of them: the last ones count most, and GitHub lists them last.
     for page in 1.. {
-        let path = format!("{}?per_page={PAGE}&page={page}", pull.path());
-        let listed = pull.client.get(&path, "listing the reviews").await?;
-        let is_ours = |review: &&Value| {
-            let login = text(&review["user"]["login"]);
-            own.iter().any(|own| login.eq_ignore_ascii_case(own))
-        };
-        found.extend(items(&listed).iter().filter(is_ours).cloned());
-        if items(&listed).len() < PAGE {
+        let listed = page_of(pull, slugs, page).await?;
+        found.extend(listed.own);
+        if !listed.is_full {
             break;
         }
     }
