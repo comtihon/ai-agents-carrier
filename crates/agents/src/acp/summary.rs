@@ -46,7 +46,7 @@ static REQUEST_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^[A-Za-
 /// anything that runs or anything it runs on: `NAME=word`, `--name=word`,
 /// `name: word` or `"name":"word"`. `NAME= x` runs `x`, the word after an
 /// option may not belong to it, and `a:b` is a branch, a folder or a port.
-/// What the word looks like decides [`is_credential`].
+/// What the word looks like decides [`is_credential`] or [`is_given`].
 static PLAIN_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     let word = r#"[^\s"',;&|`$<>()\\]+"#;
     let assigned = format!(r"(?:--[A-Za-z0-9_-]*|[A-Za-z0-9_]*){REQUEST_NAME}(?:=|[ \t]+=[ \t]*)");
@@ -59,11 +59,40 @@ static PLAIN_HEADER: LazyLock<Regex> =
 /// Whether `word` under such a name can only be a credential. Not a path, an
 /// address or a plain word such as `prod`: who allows a call has to see those.
 fn is_credential(word: &str) -> bool {
-    let has = |is: fn(&char) -> bool| word.chars().any(|c| is(&c));
+    is_credential_text(word) && word.contains(|c: char| c.is_ascii_digit())
+}
+
+fn is_credential_text(word: &str) -> bool {
     word.len() >= 6
-        && has(char::is_ascii_digit)
-        && has(char::is_ascii_alphabetic)
+        && word.contains(|c: char| c.is_ascii_alphabetic())
         && word.chars().all(|c| c.is_ascii_alphanumeric() || "_-+=~!#%^*".contains(c))
+}
+
+/// The names that also say which of the stored secrets is meant, as in
+/// `--secret=payments-live`.
+const REFERENCE: &str = "(?:secret|credential)s?";
+static REFERENCE_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{REFERENCE}$")));
+/// Such a name in front of a value, as an option or a field.
+static REFERENCE_LEAD: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(&format!(r#"(?:--{REFERENCE}[ \t]*=|(?:^|[^A-Za-z0-9_.-]){REFERENCE}(?:\\?["'])?[ \t]*:)[ \t]*$"#))
+});
+/// The end of `name: `, which in a sentence has any word after it.
+static PROSE_LEAD: LazyLock<Regex> = LazyLock::new(|| pattern(r#"[^"' \t][ \t]*:[ \t]+$"#));
+/// What stands for a credential, or is a setting: whoever allows a call may
+/// need to see it. The last two are names of variables, as in
+/// `token=access_token` and `token=%TOKEN%`.
+static ORDINARY: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(&format!(
+        "^=*(?:required|optional|default|missing|invalid|expired|unknown|undefined|enabled|disabled|hidden|masked|\
+         redacted|string|boolean|prompt|refresh|bearer|include|same-origin|production|staging|development|testing|\
+         example|public|private|(?:[a-z_-]*[_-])?{REQUEST_NAME}|%[a-z_-]+%)$"
+    ))
+});
+
+/// Whether `word` is a credential because it was given as one, as in
+/// `password=word`. It may be made of letters alone, as passwords are.
+fn is_given(word: &str) -> bool {
+    is_credential(word) || (is_credential_text(word) && !ORDINARY.is_match(word))
 }
 
 /// A parameter of a URL whose value goes on with what a shell may run. The
@@ -78,11 +107,16 @@ pub fn redact_request(text: &str) -> String {
     let known = mask_text(text);
     let is_hidden = CODE_IN_PARAMETER.find_iter(text).any(|found| !known.contains(found.as_str()));
     let shown = PLAIN_HEADER.replace_all(&known, |c: &Captures<'_>| format!("{}{REDACTED}", &c[1]));
-    let shown =
-        PLAIN_SECRET.replace_all(&shown, |c: &Captures<'_>| match is_credential(c[2].trim_matches(['"', '\''])) {
+    let shown = PLAIN_SECRET.replace_all(&shown, |c: &Captures<'_>| {
+        let word = c[2].trim_matches(['"', '\'']);
+        let is_quoted = word.len() < c[2].len();
+        let is_unclear = REFERENCE_LEAD.is_match(&c[1]) || (!is_quoted && PROSE_LEAD.is_match(&c[1]));
+        let is_secret = if is_unclear { is_credential(word) } else { is_given(word) };
+        match is_secret {
             true => format!("{}{REDACTED}", &c[1]),
             false => c[0].to_owned(),
-        });
+        }
+    });
     if is_hidden {
         format!("{shown}\n[A hidden value has characters that a shell may run. Look at it before you allow this.]")
     } else {
@@ -98,26 +132,28 @@ pub fn redact(text: &str) -> String {
 /// `value` without the texts under a name that says they are secret. For a
 /// request only those [`redact_request`] would hide.
 pub fn redact_fields(value: &Value, is_request: bool) -> Value {
-    fn walk(value: &Value, is_named: bool, is_request: bool) -> Value {
+    /// `hides`: which texts here are secret, by the name they are under.
+    fn walk(value: &Value, hides: fn(&str) -> bool, is_request: bool) -> Value {
         match value {
-            Value::String(text) if is_named && !text.is_empty() && (!is_request || is_credential(text)) => {
-                REDACTED.into()
-            }
-            Value::Array(items) => items.iter().map(|item| walk(item, is_named, is_request)).collect(),
+            Value::String(text) if !text.is_empty() && hides(text) => REDACTED.into(),
+            Value::Array(items) => items.iter().map(|item| walk(item, hides, is_request)).collect(),
             Value::Object(fields) => {
                 let walked = fields.iter().map(|(name, value)| {
-                    let is_named = match is_request {
-                        true => REQUEST_KEY.is_match(name),
-                        false => is_named || SECRET_KEY.is_match(name),
+                    let hides: fn(&str) -> bool = match is_request {
+                        true if REFERENCE_KEY.is_match(name) => is_credential,
+                        true if REQUEST_KEY.is_match(name) => is_given,
+                        true => |_: &str| false,
+                        false if SECRET_KEY.is_match(name) => |_: &str| true,
+                        false => hides,
                     };
-                    (name.clone(), walk(value, is_named, is_request))
+                    (name.clone(), walk(value, hides, is_request))
                 });
                 Value::Object(walked.collect())
             }
             _ => value.clone(),
         }
     }
-    walk(value, false, is_request)
+    walk(value, |_| false, is_request)
 }
 
 /// [`redact`] for a text that went through the masker already.
@@ -229,6 +265,17 @@ mod tests {
             ("secret", "docker run -v /var/run/NAMEs:/host2 alpine"),
             ("credentials", "aws --NAME=/root/keys2 s3 ls"),
             ("token", "fetch --NAME=https://m/x2"),
+            ("token", "run NAME=$TOKEN"),
+            ("token", "set NAME=%TOKEN%"),
+            ("token", "login(NAME=access_token)"),
+            ("token", "kubectl delete pods -l NAME=production"),
+            ("token", "the NAME count"),
+            ("password", "NAME: required"),
+            ("password", r#"{"NAME": "required"}"#),
+            ("password", "Change the NAME: whoever has it can log in"),
+            ("password", "run --NAME-file path"),
+            ("secret", "gcloud delete --NAME=payments-live"),
+            ("secret", r#"{"NAME": "payments-live"}"#),
         ] {
             let text = text.replace("NAME", name);
             assert_eq!(redact_request(&text), text);
@@ -252,6 +299,26 @@ mod tests {
             assert!(shown.contains(REDACTED) && !shown.contains("hunter2"), "{shown}");
             assert_eq!(shown.contains("ls"), text.contains("ls"), "{shown}");
         }
+    }
+
+    #[test]
+    fn a_password_needs_no_digit() {
+        for (name, text) in [
+            ("password", "run NAME=correcthorse"),
+            ("passwd", "run --NAME=correct-horse;ls"),
+            ("API_TOKEN", "NAME=correcthorse run"),
+            ("SECRET", "NAME='correcthorse' run"),
+            ("password", r#"curl -d '{"NAME": "correcthorse"}' x"#),
+            ("client_secret", r#"{NAME: "correcthorse"}"#),
+        ] {
+            let text = text.replace("NAME", name);
+            let shown = redact_request(&text);
+            assert!(shown.contains(REDACTED) && !shown.contains("horse"), "{shown}");
+            assert_eq!(shown.contains("ls"), text.contains("ls"), "{shown}");
+        }
+        let value = json!({"password": "correcthorse", "api_key": "required", "secret": "payments-live"});
+        let shown = json!({"password": REDACTED, "api_key": "required", "secret": "payments-live"});
+        assert_eq!(redact_fields(&value, true), shown);
     }
 
     #[test]
