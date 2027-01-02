@@ -14,6 +14,7 @@ mod stream;
 mod thread;
 mod tools;
 mod turn;
+mod work;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use self::heads::Heads;
 use self::meter::Meter;
 use self::stream::{Client, Events, Input, Streamed};
 use self::thread::Threads;
-use self::tools::Tools;
+use self::tools::{Purpose, Tools};
 use self::turn::Turn;
 use super::management::{Ctx, Surface, Toolbox};
 use super::python_json::dumps;
@@ -159,7 +160,7 @@ async fn stream(chat: Chat, ctx: Ctx, thread: String, input: Input) -> ApiResult
         threads: chat.threads,
         meter: chat.meter,
         settings,
-        tools: Tools { toolbox: chat.toolbox, ctx, allowed },
+        tools: Tools { toolbox: chat.toolbox, ctx, allowed, purpose: Purpose::Page },
         listener: Client { heads: chat.heads, events: Events(sender) },
     };
     let work = Streamed(turn).run(thread, input).into_stream().filter_map(|()| std::future::ready(None));

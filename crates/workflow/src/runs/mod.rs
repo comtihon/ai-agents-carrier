@@ -160,6 +160,20 @@ impl RunService {
         self.start_run(workflow, request).await
     }
 
+    /// [`Self::start_as`] with exactly this definition, which the caller just
+    /// saved: whatever that checks holds for it. Another save meanwhile does not
+    /// change the run.
+    pub async fn start_saved(
+        &self,
+        caller: &Caller,
+        workflow: WorkflowDefinition,
+        mut request: StartRun,
+    ) -> Result<Run> {
+        caller.require(Permission::Write)?;
+        request.started_by = caller.subject().map(|subject| subject.id.clone()).filter(|id| !id.is_empty());
+        self.start_run(workflow, request).await
+    }
+
     async fn workflow(&self, id: &str) -> Result<WorkflowDefinition> {
         self.deps().workflows.get(id).await?.ok_or_else(|| unknown_workflow(id))
     }

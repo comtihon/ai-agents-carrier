@@ -34,6 +34,38 @@ An interrupt ends the answer. A tool that runs at that moment goes on to its end
 A question of the assistant waits for as long as it takes, also over restarts. Another message instead of an answer
 calls it off.
 
+## Work
+
+The assistant decides with each message what it is. A question it answers itself, with its reading tools if it needs
+them. When something is to be made, changed or researched at length, it has agents do it (`start_work`). When it
+cannot tell, it asks. Nobody has to choose an agent.
+
+Work is a run of a workflow with one [`dynamic` step](nodes.md#dynamic): that plans the jobs and picks an agent for each, out
+of all the agents the user may use, or those they name. It is started as the user who wrote the message, with their
+rights at that time, and has the budgets and limits of every run. Each user has one private workflow for it, `chat-work-…`, which Carrier
+writes anew with every work, so a change of it does not last. Only its user and admins see its runs.
+
+- **The plan** of the session has one item for each work, and its jobs below that. It follows the run about once a second,
+  also after a restart.
+- **Questions and approvals** of the run come up in the chat, and the run waits. They can be answered there, on the page
+  of the run or wherever else Carrier asks; one answer settles all of them. The user can go on writing meanwhile.
+- **The result** is told by the assistant as soon as it is free, once, also when Carrier restarts in between. While it
+  tells it, it can only look at runs: what agents wrote can start nothing.
+- **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It
+  cannot be changed otherwise. More on finished work is a new run, which is given the earlier result.
+- **Closing the session** does not stop its runs, but they ask and tell nothing there any more. Nor does a session follow a run that
+  is started again on its page after it ended.
+
+`work` in the settings of the chat:
+
+| Field | Default | Means |
+|---|---|---|
+| `max_running` | 3 | Works of one session at the same time, at most 20. 0: the assistant starts none. |
+| `approve_plan` | `false` | The plan waits until the user approves it, and so does every change of it (`automation: plan`). |
+
+Work needs the permission WRITE and, if there is a list of [allowed tools](#allowed-tools), the group `runs`. It is there
+in sessions only, not in `/chat`.
+
 ## What answers
 
 | `engine` | Answers |

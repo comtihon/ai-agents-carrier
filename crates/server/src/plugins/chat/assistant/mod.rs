@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use carrier_auth::directory::Directory;
 use carrier_auth::policy::AuthorizationPolicy;
 use carrier_chat::{
-    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, Opened, Session, SessionState, TurnSlot,
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Opened, RunReport, Session,
+    SessionRun, SessionState, TurnSlot,
 };
 use carrier_core::model::{Caller, Permission};
 use carrier_core::{json, Error, Result, Value};
@@ -26,8 +27,9 @@ use self::teller::Teller;
 use super::allowed::Allowed;
 use super::meter::{blocked, Meter, Standing};
 use super::thread::Threads;
-use super::tools::Tools;
+use super::tools::{Purpose, Tools};
 use super::turn::Turn;
+use super::work::{self, Follow, Said, Work};
 use crate::app::{Base, Process};
 use crate::plugins::management::{Ctx, Surface, Toolbox};
 use crate::plugins::{absent_caller, Links};
@@ -48,6 +50,9 @@ pub struct Assistant {
     policy: Arc<AuthorizationPolicy>,
     /// Set once the process is built.
     process: Arc<OnceLock<Weak<Process>>>,
+    /// The sessions it answers in. Set once they are built, with it.
+    pub chats: Arc<OnceLock<Weak<Chats>>>,
+    follow: Follow,
 }
 
 impl Assistant {
@@ -60,6 +65,8 @@ impl Assistant {
             directory: Arc::clone(&base.directory),
             policy: Arc::clone(&base.policy),
             process,
+            chats: Arc::default(),
+            follow: Follow { runs: base.store.runs(), agents: Arc::clone(&base.agents) },
         }
     }
 
@@ -80,9 +87,9 @@ impl Assistant {
         Ok(blocked(&standings).map(Standing::refusal))
     }
 
-    /// A turn for a message of `user`, with the settings and permissions of
-    /// now.
-    async fn turn(&self, user: Option<&str>, teller: Teller) -> Result<Turn<Teller>> {
+    /// A turn of `session` for a message of `user`, with the settings and
+    /// permissions of now. `run`: to tell what came of it.
+    async fn turn(&self, session: &str, user: Option<&str>, run: Option<&str>, teller: Teller) -> Result<Turn<Teller>> {
         let (process, caller) = (self.process()?, self.writer(user).await?);
         let settings = process.services.admin_settings.get::<ChatSettings>().await?;
         let allowed = Allowed::new(settings.tools_for(caller.subject()));
@@ -93,11 +100,17 @@ impl Assistant {
             caller,
             surface: Surface::Chat,
         };
+        let chats = self.chats.get().and_then(Weak::upgrade);
+        let chats = chats.ok_or_else(|| Error::Unavailable("carrier is stopping".into()))?;
+        let purpose = match run {
+            Some(_) => Purpose::Telling,
+            None => Purpose::Session(Work { chats, session: session.to_owned(), rules: settings.work }),
+        };
         Ok(Turn {
             threads: self.threads.clone(),
             meter: self.meter.clone(),
             settings,
-            tools: Tools { toolbox: Arc::clone(&self.toolbox), ctx, allowed },
+            tools: Tools { toolbox: Arc::clone(&self.toolbox), ctx, allowed, purpose },
             listener: teller,
         })
     }
@@ -176,6 +189,18 @@ impl AgentBackend for Assistant {
             self.threads.0.delete(&session.id).await?;
         }
         Ok(None)
+    }
+
+    async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
+        self.follow.look(run).await
+    }
+
+    async fn answer_run(&self, caller: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        // By the login token of whoever answers, as on the page of the run.
+        let mut said = Said::from(answer);
+        said.is_by_person = matches!(caller, Caller::User { .. });
+        let services = &self.process()?.services;
+        work::answer(services, caller, run_id, Some(request), said).await.map_err(masked)
     }
 }
 

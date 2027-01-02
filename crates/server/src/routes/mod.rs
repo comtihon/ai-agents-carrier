@@ -13,7 +13,7 @@ pub(crate) mod managed;
 pub(crate) mod mcp;
 mod people;
 mod run_data;
-mod run_view;
+pub(crate) mod run_view;
 mod runs;
 mod scripts;
 mod settings;

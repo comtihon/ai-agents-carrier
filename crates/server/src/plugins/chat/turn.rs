@@ -15,7 +15,8 @@ use futures::StreamExt;
 use super::engine::{answering, Answering};
 use super::meter::{Meter, Standing};
 use super::thread::{Asked, Thread, Threads};
-use super::tools::{questions, Called, Tools, ASK_USER};
+use super::tools::{questions, Called, Purpose, Tools, ASK_USER};
+use super::work;
 use crate::sections::ChatSettings;
 use crate::spending::answered;
 
@@ -175,7 +176,9 @@ impl<L: Listener> Turn<L> {
 
     /// With the workflows the caller may know of.
     async fn prompt(&self) -> Result<ChatMessage> {
-        let workflows = self.tools.ctx.app.workflows.list(self.caller()).await?;
+        let mut workflows = self.tools.ctx.app.workflows.list(self.caller()).await?;
+        // Only a place for what `start_work` starts.
+        workflows.retain(|workflow| !work::is_its_workflow(&workflow.id));
         let mut text = PROMPT.trim().to_owned();
         if !workflows.is_empty() {
             text.push_str("\n\nAvailable workflows:");
@@ -188,6 +191,10 @@ impl<L: Listener> Turn<L> {
         if !drafts.is_empty() {
             let ids: Vec<&str> = drafts.iter().map(|draft| draft.workflow_id.as_str()).collect();
             text.push_str(&format!("\n\nDrafts the user has not published: {}", ids.join(", ")));
+        }
+        match &self.tools.purpose {
+            Purpose::Session(work) if self.tools.may(work::START) => text.push_str(&work.prompt().await?),
+            _ => {}
         }
         Ok(ChatMessage::new(ChatRole::System, text))
     }

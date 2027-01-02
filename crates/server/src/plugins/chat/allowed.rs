@@ -9,6 +9,7 @@ use carrier_core::{json, Value};
 use carrier_integrations::gbrain::reads_memory;
 
 use super::tools::{ASK_USER, SOURCE_TOOLS};
+use super::work;
 use crate::plugins::management::group_of;
 
 /// The operations of data sources.
@@ -28,6 +29,9 @@ pub struct Allowed(Option<Arc<BTreeSet<String>>>);
 fn group(tool: &str, mcp: &dyn McpTools) -> Option<String> {
     if let Some(group) = group_of(tool) {
         return Some(group.to_owned());
+    }
+    if work::is_tool(tool) {
+        return group_of("run_workflow").map(str::to_owned);
     }
     if tool.starts_with(SOURCE_TOOLS) {
         return Some(SOURCES.to_owned());

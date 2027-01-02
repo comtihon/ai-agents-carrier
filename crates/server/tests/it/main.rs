@@ -19,6 +19,7 @@ mod chat_assistant;
 mod chat_assistant_secrets;
 mod chat_rules;
 mod chat_sessions;
+mod chat_work;
 mod chat_world;
 mod concurrency;
 mod dynamic;

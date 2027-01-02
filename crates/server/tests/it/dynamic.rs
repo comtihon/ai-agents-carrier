@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use crate::support::Api;
 
 /// A planner that answers in order.
-#[derive(Clone)]
-struct Script(Arc<Mutex<VecDeque<Value>>>);
+#[derive(Clone, Default)]
+pub struct Script(pub Arc<Mutex<VecDeque<Value>>>);
 
 #[async_trait]
 impl Llm for Script {
@@ -69,35 +69,41 @@ impl AgentRuntime for Quick {
     }
 }
 
-/// Hands the parts of the agents plugin on, with [`Quick`] agents.
-struct WithQuickAgents {
+/// Hands the parts of the agents plugin on, with agents of its own.
+struct WithAgents {
+    runtime: Arc<dyn AgentRuntime>,
     from: Arc<Links>,
     to: Arc<Links>,
 }
 
 #[async_trait]
-impl Plugin for WithQuickAgents {
+impl Plugin for WithAgents {
     async fn extend(&self, _: &Base) -> Result<Extensions> {
         let mut parts = self.from.agents.get().unwrap().clone();
-        parts.executor.agents.runtimes = Runtimes::new(vec![Arc::new(Quick)]);
+        parts.executor.agents.runtimes = Runtimes::new(vec![Arc::clone(&self.runtime)]);
         assert!(self.to.agents.set(parts).is_ok());
         Ok(Extensions::default())
     }
 }
 
-async fn api(answers: Vec<Value>) -> Api {
-    let llms: Arc<dyn LlmProvider> = Arc::new(Script(Arc::new(Mutex::new(answers.into()))));
+/// Dynamic steps whose agents work on `runtime`, for docker.
+pub fn plugins(planner: Script, runtime: Arc<dyn AgentRuntime>) -> Vec<Box<dyn Plugin>> {
+    let llms: Arc<dyn LlmProvider> = Arc::new(planner);
     // The model that judges the agents' answers is not the planner.
     let (from, to) = (Arc::new(Links::default()), Arc::new(Links::default()));
     assert!(to.support.set(AgentSupport { llms: Some(llms), ..AgentSupport::default() }).is_ok());
     let quick = Duration::from_millis(5);
     let pace = Pace { look: quick, step: quick, ..Pace::default() };
-    let plugins: Vec<Box<dyn Plugin>> = vec![
+    vec![
         Box::new(AgentsPlugin::new(Arc::clone(&from))),
-        Box::new(WithQuickAgents { from, to: Arc::clone(&to) }),
+        Box::new(WithAgents { runtime, from, to: Arc::clone(&to) }),
         Box::new(DynamicPlugin::paced(to, pace)),
-    ];
-    Api::from(Foundation::memory(&[]).unwrap(), plugins).await
+    ]
+}
+
+async fn api(answers: Vec<Value>) -> Api {
+    let planner = Script(Arc::new(Mutex::new(answers.into())));
+    Api::from(Foundation::memory(&[]).unwrap(), plugins(planner, Arc::new(Quick))).await
 }
 
 #[tokio::test]

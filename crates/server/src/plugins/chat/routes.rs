@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use super::allowed::{choices, Allowed};
 use super::heads::{title_of, Head};
-use super::tools::Tools;
+use super::tools::{Purpose, Tools};
+use super::work;
 use super::Chat;
 use crate::http::{ApiResult, App, InProcess, Json, Param, Routes, User};
 use crate::plugins::management::{Ctx, Surface};
@@ -139,8 +140,10 @@ async fn tools(
         caller,
         surface: Surface::Chat,
     };
-    let tools = Tools { toolbox: chat.toolbox, ctx, allowed: Allowed::default() };
-    let groups = choices(&tools.specs().await?, &*app.mcp, programs.unwrap_or_default().into_iter());
+    let tools = Tools { toolbox: chat.toolbox, ctx, allowed: Allowed::default(), purpose: Purpose::Page };
+    let mut specs = tools.specs().await?;
+    specs.extend(work::specs());
+    let groups = choices(&specs, &*app.mcp, programs.unwrap_or_default().into_iter());
     Ok(axum::Json(json!({ "groups": groups })))
 }
 

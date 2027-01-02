@@ -324,7 +324,7 @@ The work in a session goes on whether somebody looks or not, and over a restart.
   [Access control](access-control.md#chat-sessions) says who may use them.
 
 `visibility` can only be `private` so far, as `capabilities` says; `team` and `public` are a 422. `work` of a session
-is for the runs that work for it, and is always empty yet.
+has the runs the assistant started in it, see [below](#chat-work).
 
 `features` is what works for the caller:
 
@@ -333,6 +333,7 @@ is for the runs that work for it, and is always empty yet.
 | `assistant` | Sessions without an `agent` |
 | `questions` | Entries of the kind `question`, and `answers` to them |
 | `drafts` | The event `draft`, and `drafts` of a session |
+| `work` | The assistant can have agents [work](#chat-work): `work`, and entries of the kind `permission` and `question` of runs |
 | `agents` | Sessions with an agent on a machine; `GET /chat2/agents` |
 | `permissions` | Entries of the kind `permission` |
 | `model` | The model of such an agent can be chosen |
@@ -357,7 +358,25 @@ Sessions with the assistant:
   The tool itself gets its arguments as the model wrote them. So does the model with its next request: its
   conversation, which no route shows, keeps them until the session is closed.
 
-All sessions; what is said of a machine is for those with an agent:
+### Work of a session {#chat-work}
+
+[Work](chat.md#work) is a run, with its page and routes as any other. In the session:
+
+- `work` is `[{run_id, title, status}]`, the latest last, at most 50; `status` is that of the run.
+- `plan.items` has one item for each work at the top, `{id, title, status, run_id}`, and one for each job of it:
+  `{id, parent, title, status, agent: {id, name}, run_id, job_id}`. `run_id` is the run of the work in both. `status` is
+  `pending`, `in_progress`, `needs_human` (with `question`), `done` (with `result`) or `cancelled` (with `reason`, which begins with
+  `failed:` for a job that failed). `result` and `reason` are cut at 400 characters. A job the run took out of its plan is `cancelled`.
+- What the run asks is an entry with the id of the work's item as `plan_item`, and is in `open_entries`. Only questions: the kind
+  `question`, one for each. Anything to approve: the kind `permission`, the options `approve` and `reject`, and the jobs in its `title`. Answer
+  with `/answers`; a 409 says the run does not wait for it any more. An answer given elsewhere appears in the entry, an approval
+  with who gave it in `answered_by`. Neither a message nor an interrupt calls these off.
+- When the run ended, there is a `notice` with the `plan_item`, and then a turn in which the assistant tells the result. Nobody wrote a
+  message for it, and no cap on `messages` counts it. There is none after `stop_work`, unless the work was done before.
+
+### All sessions
+
+What is said of a machine is for those with an agent:
 
 - Every POST carries an `op_id` its client made: 1 to 64 letters, digits, `-` or `_`. Repeating a request
   answers with the first result; the same `op_id` with another body is a 409.
