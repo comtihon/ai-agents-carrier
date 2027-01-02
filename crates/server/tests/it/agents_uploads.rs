@@ -31,7 +31,7 @@ thread_local! {
 
 /// Keeps what is logged on the threads that ask for it. A test and its server
 /// share one.
-struct Log;
+pub struct Log;
 
 impl Write for Log {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -47,13 +47,16 @@ impl Write for Log {
 impl Log {
     /// For the whole process: with a subscriber of one thread, `tracing` may
     /// decide on another that nobody listens.
-    fn start() {
-        let lines = tracing_subscriber::fmt().with_max_level(LevelFilter::TRACE).with_ansi(false);
-        tracing::subscriber::set_global_default(lines.with_writer(|| Self).finish()).unwrap();
+    pub fn start() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let lines = tracing_subscriber::fmt().with_max_level(LevelFilter::TRACE).with_ansi(false);
+            tracing::subscriber::set_global_default(lines.with_writer(|| Self).finish()).unwrap();
+        });
         LOGGED.set(Some(Vec::new()));
     }
 
-    fn text() -> String {
+    pub fn text() -> String {
         String::from_utf8(LOGGED.take().unwrap()).unwrap()
     }
 }

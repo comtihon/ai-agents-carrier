@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use super::teller::{name_of, request_of, Teller};
 use super::{masked, place, Assistant};
+use crate::plugins::chat::authors::From;
 use crate::plugins::chat::meter::Standing;
 use crate::plugins::chat::thread::{Progress, Thread, INTERRUPTED};
 use crate::plugins::chat::tools::ASK_USER;
@@ -128,10 +129,11 @@ impl Link {
             Some(thread) => thread,
             None => self.assistant.threads.begin_session(&self.session).await?,
         };
-        thread.say(match message.run {
-            Some(run) => self.assistant.follow.ended(run, message.text).await?,
-            None => message.text.to_owned(),
-        });
+        let (from, text) = match message.run {
+            Some(run) => (From::Carrier, self.assistant.follow.ended(run, message.text).await?),
+            None => (From::person(message.author), message.text.to_owned()),
+        };
+        thread.say_from(from, message.owner, text);
         thread.progress = Some(Progress {
             entry: message.entry.to_owned(),
             user: message.user.map(str::to_owned),

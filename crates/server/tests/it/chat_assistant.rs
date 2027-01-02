@@ -374,6 +374,6 @@ async fn nothing_of_the_chat_works_while_it_is_off() {
         off.call(None, method, path, body).await.expect(401);
     }
     let can = off.call(Some(&ann), "GET", "/api/v1/chat2/capabilities", Value::Null).await.expect(200);
-    assert_eq!(can, json!({ "user_id": "ann", "features": [], "visibility": ["private"] }));
+    assert_eq!(can, json!({ "user_id": "ann", "features": [], "visibility": ["private"], "teams": [] }));
     assert_eq!(script.asked(), 0);
 }

@@ -8,11 +8,11 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use carrier_chat::{
-    owner_of, AgentOffer, Answer, Cursor, Entry, Event, NewChat, OpId, Page, Seen, SessionChange, SessionView,
+    owner_of, AgentOffer, Answer, Cursor, Entry, Event, NewChat, OpId, Page, Scope, Seen, SessionChange, SessionView,
     Snapshot, Watch,
 };
 use carrier_core::model::{Caller, Permission, Visibility};
-use carrier_core::{json, Result, Value};
+use carrier_core::{json, Error, Result, Value};
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
 
@@ -32,6 +32,8 @@ const MAX_PAGE: u64 = 100;
 const SHARED: [&str; 2] = ["interrupt", "queue"];
 /// What sessions with the assistant have besides.
 const ASSISTANT: &[&str] = &["assistant", "questions", "drafts", "work"];
+/// What there is where people sign in.
+const PEOPLE: [&str; 2] = ["notes", "authors"];
 /// What sessions with an agent on a machine have besides.
 const MACHINES: &[&str] = &["agents", "permissions", "model"];
 
@@ -72,6 +74,9 @@ struct Message {
     text: String,
     #[serde(default)]
     mode: Mode,
+    /// For the other people only. `mode` does not count then.
+    #[serde(default)]
+    note: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -96,7 +101,7 @@ type Chats = Extension<Service>;
 
 /// What works for the caller. Anything a client does not find here does not
 /// exist.
-async fn capabilities(User(caller): User, Extension(service): Chats) -> axum::Json<Value> {
+async fn capabilities(State(app): App, User(caller): User, Extension(service): Chats) -> ApiResult<axum::Json<Value>> {
     let user = match &caller {
         Caller::User { subject, .. } => Some(&subject.id),
         Caller::System | Caller::ApiKey { .. } => None,
@@ -108,10 +113,20 @@ async fn capabilities(User(caller): User, Extension(service): Chats) -> axum::Js
     ];
     let mut features: Vec<&str> =
         parts.into_iter().filter(|(is_on, _)| *is_on).flat_map(|(_, names)| names).copied().collect();
+    let mut visibility = vec![Visibility::Private];
+    let mut teams = Vec::new();
+    if let Some((team, _)) = caller.subject().and_then(|subject| subject.team.as_ref()) {
+        teams.extend(app.directory.team(team).await?.map(|team| json!({ "id": team.id, "name": team.name })));
+    }
     if !features.is_empty() {
         features.extend(SHARED);
+        if user.is_some() {
+            features.extend(PEOPLE);
+            visibility.extend((!teams.is_empty()).then_some(Visibility::Team));
+            visibility.push(Visibility::Public);
+        }
     }
-    axum::Json(json!({ "user_id": user, "features": features, "visibility": [Visibility::Private] }))
+    Ok(axum::Json(json!({ "user_id": user, "features": features, "visibility": visibility, "teams": teams })))
 }
 
 async fn agents(User(caller): User, Extension(service): Chats) -> ApiResult<axum::Json<Vec<AgentOffer>>> {
@@ -134,8 +149,15 @@ async fn list(
     State(app): App,
     User(caller): User,
     Extension(service): Chats,
+    params: Params,
 ) -> ApiResult<axum::Json<Vec<SessionView>>> {
-    let mut views = service.get()?.list(&caller).await?;
+    let scope = match params.text("scope") {
+        None => Scope::All,
+        Some("mine") => Scope::Mine,
+        Some("shared") => Scope::Shared,
+        Some(_) => return Err(Error::Invalid("scope must be 'mine' or 'shared'".into()).into()),
+    };
+    let mut views = service.get()?.list(&caller, scope).await?;
     drop_old_drafts(&app, &caller, &mut views.iter_mut().collect::<Vec<_>>()).await?;
     Ok(axum::Json(views))
 }
@@ -209,7 +231,11 @@ async fn send(
 ) -> ApiResult<axum::Json<Entry>> {
     let now = matches!(body.mode, Mode::Now);
     let op = OpId::parse(&op_id)?;
-    Ok(axum::Json(service.get()?.send(&caller, &id, &op, body.text, now).await?))
+    let chats = service.get()?;
+    if body.note {
+        return Ok(axum::Json(chats.note(&caller, &id, &op, body.text).await?));
+    }
+    Ok(axum::Json(chats.send(&caller, &id, &op, body.text, now).await?))
 }
 
 async fn interrupt(

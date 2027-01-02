@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 
 use super::updates::Translator;
 use crate::plugins::absent_caller;
+use crate::plugins::chat::authors::introduced;
 
 const MAX_MODEL: usize = 200;
 
@@ -169,7 +170,8 @@ impl AgentLink for Link {
     }
 
     async fn prompt(&mut self, message: &Message<'_>) -> Result<()> {
-        self.talk.prompt(message.text).await.map_err(masked)
+        let introduced = message.author.filter(|_| message.has_guests).map(|author| introduced(author, message.text));
+        self.talk.prompt(introduced.as_deref().unwrap_or(message.text)).await.map_err(masked)
     }
 
     async fn interrupt(&mut self) -> Result<()> {

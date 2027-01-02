@@ -8,6 +8,7 @@
 
 mod answerers;
 mod backend;
+mod people;
 mod routes;
 mod text;
 mod updates;
@@ -24,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::answerers::Answerers;
 use self::backend::MachineAgents;
+use self::people::People;
 use super::chat::assistant::Assistant;
 use super::chat::SWITCHED_OFF;
 use super::management::Toolbox;
@@ -86,7 +88,9 @@ impl Plugin for ChatSessionsPlugin {
             let assistant = Assistant::new(base, toolbox, links, Arc::clone(&self.process));
             let known = Arc::clone(&assistant.chats);
             let backend = Answerers { assistant, machines };
-            let chats = Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend));
+            let people = People { directory: Arc::clone(&base.directory), policy: Arc::clone(&base.policy) };
+            let (values, leases) = (base.store.key_values(), base.store.leases());
+            let chats = Chats::new(stores, values, leases, Arc::new(backend), Arc::new(people));
             let chats = Arc::new(chats);
             let _ = known.set(Arc::downgrade(&chats));
             chats

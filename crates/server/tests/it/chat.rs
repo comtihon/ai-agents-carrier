@@ -85,6 +85,11 @@ impl Script {
         self.asked.lock().unwrap().len()
     }
 
+    /// Everything the model was ever asked.
+    pub fn requests(&self) -> Vec<ChatRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+
     pub fn last(&self) -> ChatRequest {
         self.asked.lock().unwrap().last().unwrap().clone()
     }
