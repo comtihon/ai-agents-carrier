@@ -356,3 +356,43 @@ async fn the_last_of_very_many_reviews_counts() {
     }
     assert_eq!(read(&hub, json!({})).await["previous"]["text"], "The last one.");
 }
+
+/// Carrier's reviews are on the pages `own` of `pages`. Returns what the step
+/// found, and the pages it read.
+async fn looked_at(pages: usize, own: &[usize]) -> (Value, Vec<usize>) {
+    let hub = reviewed().await;
+    let call = |page: usize| format!("GET {REPO}/pulls/7/reviews?per_page=100&page={page}");
+    for page in 1..=pages {
+        let mut listed = vec![review("someone", "COMMENTED", "Hm."); if page < pages { 100 } else { 3 }];
+        if own.contains(&page) {
+            listed[1] = review("carrier-test[bot]", "CHANGES_REQUESTED", &format!("On page {page}."));
+            // Only comments on lines: it says nothing by itself.
+            listed[2] = review("carrier-test[bot]", "COMMENTED", "");
+        }
+        hub.api.on(&call(page), 200, json!(listed));
+    }
+    let to = |page: usize, rel: &str| {
+        format!("<https://api.github.com/repositories/1/pulls/7/reviews?per_page=100&page={page}>; rel=\"{rel}\"")
+    };
+    hub.api.link(&call(1), &format!("{}, {}", to(2, "next"), to(pages, "last")));
+    let result = read(&hub, json!({})).await;
+    let read = hub.api.requests().await.into_iter().filter(|request| request.url.path().ends_with("/reviews"));
+    let page = |request: wiremock::Request| request.url.query()?.rsplit_once("page=")?.1.parse().ok();
+    (result, read.filter_map(page).collect())
+}
+
+#[tokio::test]
+async fn reviews_are_read_from_the_newest_back() {
+    for (pages, own, found, read) in [
+        (12, &[1, 3, 12][..], "On page 12.", &[1, 12][..]),
+        (12, &[3, 10], "On page 10.", &[1, 12, 11, 10]),
+        (3, &[1], "On page 1.", &[1, 3, 2]),
+    ] {
+        let (result, looked) = looked_at(pages, own).await;
+        assert_eq!((&result["previous"]["text"], looked.as_slice()), (&json!(found), read));
+    }
+    assert_eq!(looked_at(3, &[]).await.0["since"]["reason"], "no_review");
+    // Carrier may have said more on the pages it did not read.
+    let (result, looked) = looked_at(12, &[1, 3]).await;
+    assert_eq!((&result["since"]["reason"], looked.len()), (&json!("unknown"), 10));
+}

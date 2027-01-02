@@ -68,9 +68,7 @@ pub(super) struct Rest {
 }
 
 impl Rest {
-    /// The JSON of a 2xx answer. A refusal reports GitHub's short `message` and
-    /// what it says about single fields, never the body. An empty `token` sends
-    /// none.
+    /// The JSON of a 2xx answer; see [`Self::send`].
     pub async fn call(
         &self,
         method: Method,
@@ -79,6 +77,19 @@ impl Rest {
         what: &str,
         body: Option<&Value>,
     ) -> ApiResult<Value> {
+        Ok(self.send(method, path, token, what, body).await?.json())
+    }
+
+    /// A 2xx answer. A refusal reports GitHub's short `message` and what it
+    /// says about single fields, never the body. An empty `token` sends none.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        what: &str,
+        body: Option<&Value>,
+    ) -> ApiResult<Reply> {
         let mut request = self.request(method, path, token);
         let mut timeout = self.timeout;
         if let Some(body) = body {
@@ -89,7 +100,7 @@ impl Rest {
         let reply = exchange(&self.http, request, timeout).await;
         let reply = reply.map_err(|e| context(&format!("GitHub {what} failed"), e))?;
         if reply.is_success() {
-            return Ok(reply.json());
+            return Ok(reply);
         }
         Err(refusal(&reply, what))
     }
@@ -232,13 +243,17 @@ impl Installation {
     }
 
     pub(super) async fn call(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Value> {
+        Ok(self.send(method, path, what, body).await?.json())
+    }
+
+    async fn send(&self, method: Method, path: &str, what: &str, body: Option<Value>) -> ApiResult<Reply> {
         let token = self.token().await?;
-        let first = self.tokens.rest().call(method.clone(), path, &token, what, body.as_ref()).await;
+        let first = self.tokens.rest().send(method.clone(), path, &token, what, body.as_ref()).await;
         match first {
             Err(error) if error.is(401) => {
                 self.forget_token().await;
                 let token = self.token().await?;
-                self.tokens.rest().call(method, path, &token, what, body.as_ref()).await
+                self.tokens.rest().send(method, path, &token, what, body.as_ref()).await
             }
             other => other,
         }
@@ -246,6 +261,12 @@ impl Installation {
 
     pub(super) async fn get(&self, path: &str, what: &str) -> ApiResult<Value> {
         self.call(Method::GET, path, what, None).await
+    }
+
+    /// With the number of the last page, if GitHub names a later one.
+    pub(super) async fn get_page(&self, path: &str, what: &str) -> ApiResult<(Value, Option<usize>)> {
+        let reply = self.send(Method::GET, path, what, None).await?;
+        Ok((reply.json(), reply.last_page))
     }
 
     /// The repositories the installation covers.

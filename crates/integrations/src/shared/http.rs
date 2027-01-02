@@ -8,6 +8,7 @@ use carrier_net::HttpClient;
 use futures::StreamExt;
 use reqwest::{RequestBuilder, Response};
 use serde::Serialize;
+use url::Url;
 
 use super::json::cut;
 
@@ -72,6 +73,9 @@ pub struct Reply {
     /// When requests count anew, in seconds since 1970, if none is left until
     /// then (`X-RateLimit-Remaining` and `X-RateLimit-Reset`).
     pub exhausted_until: Option<i64>,
+    /// Of a list in pages: the number of the last one, when that is a later one
+    /// (`Link`).
+    pub last_page: Option<usize>,
     /// The whole body.
     pub body: Vec<u8>,
 }
@@ -105,6 +109,7 @@ pub async fn read_reply(response: Response) -> Result<Reply, Error> {
     let retry_after = number("retry-after").map(|seconds| Duration::from_secs(seconds.into()));
     let is_exhausted = number("x-ratelimit-remaining") == Some(0);
     let exhausted_until = number("x-ratelimit-reset").filter(|_| is_exhausted).map(i64::from);
+    let last_page = response.headers().get("link").and_then(|link| last_page(link.to_str().ok()?));
     let mut body = Vec::new();
     let mut chunks = response.bytes_stream();
     while let Some(chunk) = chunks.next().await {
@@ -117,7 +122,16 @@ pub async fn read_reply(response: Response) -> Result<Reply, Error> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(Reply { status, retry_after, exhausted_until, body })
+    Ok(Reply { status, retry_after, exhausted_until, last_page, body })
+}
+
+/// From a `Link` header such as `<https://…?page=2>; rel="next", <…>; rel="last"`.
+fn last_page(link: &str) -> Option<usize> {
+    let last = link.split(',').find(|part| part.contains("rel=\"last\""))?;
+    let (url, _) = last.split_once('<')?.1.split_once('>')?;
+    let url = Url::parse(url).ok()?;
+    let (_, page) = url.query_pairs().find(|(name, _)| name == "page")?;
+    page.parse().ok()
 }
 
 /// Prefix the text of `error`, keeping its kind.

@@ -305,6 +305,8 @@ pub fn fatal(outcome: Result<NodeOutcome, NodeError>) -> String {
 }
 
 type Answers = Arc<Mutex<HashMap<String, Vec<(u16, Value)>>>>;
+/// Call → the `Link` header of its answers.
+type Links = Arc<Mutex<HashMap<String, String>>>;
 /// Request → the answer it changes, once.
 type Changes = Arc<Mutex<HashMap<String, (String, u16, Value)>>>;
 /// Answers what it knows, before the script is asked.
@@ -314,6 +316,7 @@ type Service = Box<dyn FnMut(&wiremock::Request) -> Option<(u16, Value)> + Send>
 pub struct Api {
     pub server: wiremock::MockServer,
     answers: Answers,
+    links: Links,
     changes: Changes,
     service: Arc<Mutex<Option<Service>>>,
 }
@@ -323,6 +326,8 @@ impl Api {
         let server = wiremock::MockServer::start().await;
         let answers = Answers::default();
         let script = Arc::clone(&answers);
+        let links = Links::default();
+        let linked = Arc::clone(&links);
         let changes = Changes::default();
         let changing = Arc::clone(&changes);
         let service = Arc::<Mutex<Option<Service>>>::default();
@@ -341,12 +346,16 @@ impl Api {
             let key = [format!("{method} {path}{query}"), format!("{method} {path}")]
                 .into_iter()
                 .find(|key| script.contains_key(key));
+            let link = key.as_ref().and_then(|key| linked.lock().unwrap().get(key).cloned());
             let Some(queue) = key.and_then(|key| script.get_mut(&key)) else {
                 return wiremock::ResponseTemplate::new(404)
                     .set_body_json(carrier_core::json!({"message": "Not Found"}));
             };
             let (status, body) = if queue.len() > 1 { queue.remove(0) } else { queue[0].clone() };
-            let template = wiremock::ResponseTemplate::new(status);
+            let mut template = wiremock::ResponseTemplate::new(status);
+            if let Some(link) = link {
+                template = template.insert_header("link", link);
+            }
             match body {
                 Value::Null => template,
                 // Raw text, with its content type in front.
@@ -358,7 +367,7 @@ impl Api {
             }
         };
         wiremock::Mock::given(wiremock::matchers::any()).respond_with(respond).mount(&server).await;
-        Self { server, answers, changes, service }
+        Self { server, answers, links, changes, service }
     }
 
     pub fn url(&self) -> String {
@@ -379,6 +388,12 @@ impl Api {
     /// Answer so once the earlier answers are used up.
     pub fn then(&self, call: &str, status: u16, body: Value) -> &Self {
         self.answers.lock().unwrap().entry(call.to_owned()).or_default().push((status, body));
+        self
+    }
+
+    /// Send this `Link` header with the answers to `call`.
+    pub fn link(&self, call: &str, link: &str) -> &Self {
+        self.links.lock().unwrap().insert(call.to_owned(), link.to_owned());
         self
     }
 
