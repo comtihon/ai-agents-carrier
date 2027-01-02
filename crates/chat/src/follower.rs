@@ -12,13 +12,14 @@ use carrier_core::{Error, Result};
 use chrono::{TimeDelta, Utc};
 use tokio::time::Instant;
 
+use crate::access::Rules;
 use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnKind, TurnSlot, Update};
 use crate::changes::Frame;
 use crate::chat::{Chat, TurnEnd};
 use crate::chats::OpenChat;
-use crate::entry::NoticeLevel;
+use crate::entry::{EntryKind, NoticeLevel};
 use crate::lease::Lease;
-use crate::session::{SessionState, StoredSession, Threads, Turn, Work};
+use crate::session::{Queued, SessionState, StoredSession, Threads, Turn};
 
 mod hearing;
 
@@ -42,6 +43,7 @@ const START_WITHIN: TimeDelta = TimeDelta::minutes(10);
 const LOST: &str = "The connection to the agent was lost, and with it the rest of this turn. Write again to go on.";
 const UNSENT: &str = "Carrier was interrupted while it sent this message. Send it again.";
 const DENIED: &str = "This message was not sent, because you may not use the agent now";
+const ENDED: &str = "This turn was ended, because whoever it was for may not use this chat any more.";
 const OUTSIDE: &str = "Between two turns the agent asked for a permission, and carrier refused it";
 const STUBBORN: &str = "The agent did not stop when asked, so it was ended.";
 
@@ -63,7 +65,10 @@ enum Next {
 pub(crate) struct Follower {
     open: Arc<OpenChat>,
     backend: Arc<dyn AgentBackend>,
+    rules: Rules,
     lease: Lease,
+    /// Whose message the turn answers, by id.
+    writer: Option<String>,
     live: Option<Live>,
     /// Held for exactly as long as a turn goes on.
     slot: Option<Box<dyn TurnSlot>>,
@@ -77,11 +82,13 @@ pub(crate) struct Follower {
 }
 
 impl Follower {
-    pub fn new(open: Arc<OpenChat>, backend: Arc<dyn AgentBackend>, lease: Lease) -> Self {
+    pub fn new(open: Arc<OpenChat>, rules: Rules, lease: Lease) -> Self {
         Self {
             open,
-            backend,
+            backend: Arc::clone(&rules.backend),
+            rules,
             lease,
+            writer: None,
             live: None,
             slot: None,
             threads: Threads::default(),
@@ -147,6 +154,10 @@ impl Follower {
             }
             return Ok(if stored.has_open_runs() { Next::Listen } else { Next::Leave });
         };
+        if turn.interrupted.is_none() && !self.may_go_on(stored, turn).await? {
+            self.cut(SessionState::Idle, Some((NoticeLevel::Warning, ENDED)), !turn.is_sent).await?;
+            return Ok(Next::Look);
+        }
         if self.live.is_none() {
             return self.take_up(stored, turn).await;
         }
@@ -157,7 +168,7 @@ impl Follower {
             return Ok(Next::Leave);
         }
         let is_interrupted = turn.interrupted.is_some();
-        self.pass_answers(&stored.work, is_interrupted).await?;
+        self.pass_answers(stored, is_interrupted).await?;
         if let Some(live) = self.live.as_mut().filter(|_| is_interrupted && self.stop_by.is_none()) {
             self.stop_by = Some(Instant::now() + CANCEL_GRACE);
             if let Err(error) = live.link.interrupt().await {
@@ -165,6 +176,23 @@ impl Follower {
             }
         }
         Ok(Next::Listen)
+    }
+
+    /// Whether the one a turn of a shared session is for may still have it.
+    /// Asked all the time it takes, here and after a restart.
+    async fn may_go_on(&mut self, stored: &StoredSession, turn: &Turn) -> Result<bool> {
+        let writer = stored.writer(&turn.by);
+        if !stored.is_shared() && writer == stored.user() {
+            return Ok(true);
+        }
+        match self.rules.check_writer(writer, stored).await {
+            Ok(()) => Ok(true),
+            Err(error) if is_refusal(&error) => {
+                tracing::info!(session = self.chat().id(), %error, "ended a turn of somebody who lost their access");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Take over what became of the runs of the session. True when something
@@ -202,12 +230,14 @@ impl Follower {
 
     /// Go on with a turn that an earlier follower left.
     async fn take_up(&mut self, stored: &StoredSession, turn: &Turn) -> Result<Next> {
+        let writer = stored.writer(&turn.by);
+        self.writer = writer.map(str::to_owned);
         // An agent that has to stop is told so if it can be reached: by another
         // process perhaps, or here once its machine is back from a restart.
         // Later the turn ends without, and the agent when it can be reached.
         let over_for = turn.interrupted.and_then(|since| (Utc::now() - since).to_std().ok());
         let is_over = over_for.is_some_and(|time| time >= CANCEL_GRACE);
-        match self.backend.admit(&stored.session, stored.user(), Utc::now(), TurnKind::Running).await {
+        match self.backend.admit(&stored.session, writer, Utc::now(), TurnKind::Running).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Err(error) if !is_over => return Err(error),
             Ok(_) if !is_over => return Ok(Next::Leave),
@@ -231,7 +261,7 @@ impl Follower {
         self.threads = stored.work.threads.clone();
         let knows_messages = self.live.as_ref().is_some_and(|live| live.link.knows_messages());
         if !turn.is_sent && knows_messages && !is_over {
-            self.say(stored.user(), &turn.entry, turn.run.as_deref()).await?;
+            self.say(stored, writer, &turn.entry, turn.run.as_deref()).await?;
         } else if !turn.is_sent {
             // Whether the agent has it cannot be told, and it must not do the
             // work twice. Ending the agent is the one way to be sure.
@@ -245,30 +275,31 @@ impl Follower {
     /// Send the next message.
     async fn begin(&mut self, stored: &StoredSession) -> Result<Next> {
         let Some(next) = stored.work.queue.first() else { return Ok(Next::Look) };
+        let writer = stored.writer(&next.by);
         // It may have waited for days.
-        match self.backend.check_absent(stored.user(), stored.session.agent.as_ref()).await {
+        match self.rules.check_writer(writer, stored).await {
             Ok(()) => {}
-            Err(error @ (Error::NotFound(_) | Error::Forbidden(_) | Error::Invalid(_))) => {
-                self.chat().hold(SessionState::Failed, NoticeLevel::Error, format!("{DENIED}: {error}")).await?;
-                return Ok(Next::Look);
+            Err(error) if is_refusal(&error) => {
+                if writer != stored.user() {
+                    let why = self.unsent(next, "they may not use this chat any more").await?;
+                    self.chat().give_up(&next.entry, why).await?;
+                    return Ok(Next::Look);
+                }
+                return self.hold(stored, next, SessionState::Failed, format!("{DENIED}: {error}")).await;
             }
             // Not known now: the message waits.
             Err(error) => return Err(error),
         }
         let kind = if next.run.is_some() { TurnKind::Result } else { TurnKind::Message };
-        match self.backend.admit(&stored.session, stored.user(), next.at, kind).await {
+        match self.backend.admit(&stored.session, writer, next.at, kind).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Ok(Admission::Queued) => return Ok(Next::Listen),
             Ok(Admission::Unreachable) => return Ok(Next::Leave),
             Ok(Admission::OutOfQuota(why)) => {
-                self.chat().hold(SessionState::OutOfQuota, NoticeLevel::Warning, why).await?;
-                return Ok(Next::Look);
+                return self.hold(stored, next, SessionState::OutOfQuota, why).await;
             }
             Err(error) if error.is_transient() => return Err(error),
-            Err(error) => {
-                self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
-                return Ok(Next::Look);
-            }
+            Err(error) => return self.hold(stored, next, SessionState::Failed, shown(&error)).await,
         }
         self.store().await?;
         if let Err(error) = self.prepare(stored).await? {
@@ -277,8 +308,7 @@ impl Follower {
             if error.is_transient() && Utc::now() - next.at < START_WITHIN {
                 return Err(error);
             }
-            self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
-            return Ok(Next::Look);
+            return self.hold(stored, next, SessionState::Failed, shown(&error)).await;
         }
         let Some(place) = self.live.as_ref().map(|live| live.link.place()) else { return Ok(Next::Look) };
         if !self.chat().begin_turn(&next.entry, &place).await? {
@@ -286,15 +316,49 @@ impl Follower {
             return Ok(Next::Look);
         }
         self.threads = Threads::default();
-        self.say(stored.user(), &next.entry, next.run.as_deref()).await?;
+        self.writer = writer.map(str::to_owned);
+        self.say(stored, writer, &next.entry, next.run.as_deref()).await?;
         Ok(Next::Look)
     }
 
-    /// Give the agent the message `entry`.
-    async fn say(&mut self, user: Option<&str>, entry: &str, run: Option<&str>) -> Result<()> {
+    /// The first message cannot be sent now. It waits until somebody writes
+    /// again, as `state` says, unless it would hold up what others wrote.
+    async fn hold(&mut self, stored: &StoredSession, next: &Queued, state: SessionState, why: String) -> Result<Next> {
+        if stored.holds_up_others(stored.writer(&next.by)) {
+            let why = self.unsent(next, &why).await?;
+            self.chat().give_up(&next.entry, why).await?;
+            return Ok(Next::Look);
+        }
+        let level = match state {
+            SessionState::OutOfQuota => NoticeLevel::Warning,
+            _ => NoticeLevel::Error,
+        };
+        self.chat().hold(state, level, why).await?;
+        Ok(Next::Look)
+    }
+
+    /// What people read about a message that was given up.
+    async fn unsent(&mut self, next: &Queued, why: &str) -> Result<String> {
+        Ok(match self.chat().entry(&next.entry).await?.kind {
+            EntryKind::User { author: Some(author), .. } => {
+                format!("The message of {} was not sent: {why}", author.name)
+            }
+            EntryKind::User { .. } => format!("A message was not sent: {why}"),
+            _ => format!("The assistant does not tell what came of the work: {why}"),
+        })
+    }
+
+    /// Give the agent the message `entry` of `user`.
+    async fn say(&mut self, stored: &StoredSession, user: Option<&str>, entry: &str, run: Option<&str>) -> Result<()> {
         let text = self.chat().whole_text(entry).await?;
+        let owner = stored.owner_person();
+        let author = match self.chat().entry(entry).await?.kind {
+            EntryKind::User { author, .. } => author.or_else(|| owner.clone()),
+            _ => None,
+        };
         let Some(live) = &mut self.live else { return Ok(()) };
-        match live.link.prompt(&Message { entry, text: &text, user, run }).await {
+        let (author, owner, has_guests) = (author.as_ref(), owner.as_ref(), stored.has_guests);
+        match live.link.prompt(&Message { entry, text: &text, user, author, owner, has_guests, run }).await {
             Ok(()) => self.chat().sent(entry).await,
             Err(error) => self.cut(SessionState::Failed, Some((NoticeLevel::Error, &shown(&error))), true).await,
         }
@@ -329,10 +393,10 @@ impl Follower {
 
     /// Give the agent the answers it waits for. In a turn that is to end,
     /// questions without one are called off, as the protocol asks for. Another
-    /// message is no answer to a question, but says that none will come.
-    async fn pass_answers(&mut self, work: &Work, call_off: bool) -> Result<()> {
-        for ask in &work.asks {
-            let call_off = call_off || (ask.is_question && work.has_message());
+    /// message of who was asked is no answer, but says that none will come.
+    async fn pass_answers(&mut self, stored: &StoredSession, call_off: bool) -> Result<()> {
+        for ask in &stored.work.asks {
+            let call_off = call_off || (ask.is_question && stored.gives_no_answer());
             let Some(answer) = self.chat().answer_to(ask, call_off).await? else { continue };
             let Some(live) = &mut self.live else { return Ok(()) };
             match live.link.answer(&ask.request, answer.as_ref()).await {
@@ -400,6 +464,11 @@ impl From<End> for TurnEnd {
         let must_end = state == SessionState::Failed;
         Self { state, notice, is_undelivered: false, must_end }
     }
+}
+
+/// Somebody may not do something, as opposed to: that is not known now.
+fn is_refusal(error: &Error) -> bool {
+    matches!(error, Error::NotFound(_) | Error::Forbidden(_) | Error::Invalid(_))
 }
 
 /// An internal error is for the log, not for the transcript.

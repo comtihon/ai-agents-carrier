@@ -11,7 +11,7 @@ use crate::session::Queued;
 const MAX_RUNS: usize = 50;
 
 impl Chat {
-    pub(crate) async fn add_run(&self, run_id: &str, title: &str, most: usize) -> Result<()> {
+    pub(crate) async fn add_run(&self, by: Option<&str>, run_id: &str, title: &str, most: usize) -> Result<()> {
         let _writing = self.writing.lock().await;
         self.edit_session(|stored| {
             if stored.is_closed() {
@@ -24,6 +24,7 @@ impl Chat {
             stored.runs.push(SessionRun {
                 run_id: run_id.to_owned(),
                 title: title.to_owned(),
+                by: by.map(str::to_owned),
                 status: RunStatus::Running,
                 at: now(),
                 mark: String::new(),
@@ -112,7 +113,12 @@ impl Chat {
         if let Some((level, text)) = report.end.clone().filter(|_| !stored.is_closed()) {
             let op = OpId::parse(&format!("{run_id}-end"))?;
             let entry = self.insert_for(hint, &op, EntryKind::Notice { level, text }, its_item).await?;
-            told = is_told.then(|| Queued { entry: entry.id.clone(), at: entry.at, run: Some(run_id.to_owned()) });
+            told = is_told.then(|| Queued {
+                entry: entry.id.clone(),
+                at: entry.at,
+                run: Some(run_id.to_owned()),
+                by: run.by.clone(),
+            });
             inserted.push(entry);
         }
         self.settle(&inserted, None, |_, stored| {
@@ -134,16 +140,6 @@ impl Chat {
             }
         })
         .await
-    }
-
-    /// Refuse an answer that does not fit. The entry, when this very answer was
-    /// given before.
-    pub(crate) async fn check_answer(&self, entry: &str, answer: &Answer, by: &str) -> Result<Option<Entry>> {
-        let mut asked = self.transcript.entry(entry).await?;
-        if answer.is_given(&asked.kind, by) {
-            return Ok(Some(asked));
-        }
-        answer.fill(&mut asked.kind, by).map(|()| None)
     }
 
     pub(crate) async fn entry(&self, entry: &str) -> Result<Entry> {

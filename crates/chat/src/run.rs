@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::answer::Answer;
 use crate::entry::{EntryKind, NoticeLevel};
+use crate::person::Person;
 use crate::plan::{ItemAgent, ItemStatus};
 
 /// A run as clients see it in a session.
@@ -23,6 +24,9 @@ pub struct WorkView {
 pub struct SessionRun {
     pub run_id: String,
     pub title: String,
+    /// Who asked for it, by id. `None`: the owner of the session.
+    #[serde(default)]
+    pub by: Option<String>,
     pub status: RunStatus,
     /// When it was noted here, which is before it starts.
     pub at: DateTime<Utc>,
@@ -99,5 +103,5 @@ pub struct NewAsk {
 pub struct GivenAnswer {
     pub entry: String,
     pub answer: Answer,
-    pub by: String,
+    pub by: Person,
 }

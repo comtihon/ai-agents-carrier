@@ -34,6 +34,9 @@ const PROMPT: &str = include_str!("prompt.md");
 const ONLY_THEY_APPROVE: &str =
     "only the user can approve this, with the buttons in the chat or on the page of the run; ask them to";
 
+const NOT_THEIRS: &str = "this work belongs to another person of this chat, and the user may not open it; only that \
+                          person can stop it, answer it or go on with it";
+
 const TITLE_CHARS: usize = 120;
 const REQUEST_CHARS: usize = 50_000;
 
@@ -174,23 +177,36 @@ impl Work {
     }
 
     /// When to start work, and what this session has.
-    pub async fn prompt(&self) -> Result<String> {
+    pub async fn prompt(&self, caller: &Caller) -> Result<String> {
         let mut text = format!("\n\n{}", PROMPT.trim());
         let runs = self.chats.runs_of(&self.session).await?;
         if !runs.is_empty() {
             text.push_str("\n\nWork of this chat, the latest last:");
         }
         for run in &runs {
-            let waits = if run.asks.is_empty() { "" } else { ", waits for the user" };
+            let waits = match (is_of_another(run, caller), run.asks.is_empty()) {
+                (true, _) => ", of another person here: this user can neither stop nor answer it",
+                (false, true) => "",
+                (false, false) => ", waits for the user",
+            };
             text.push_str(&format!("\n- {}: {} ({}{waits})", run.run_id, json!(run.title), label(run.status)));
         }
         Ok(text)
     }
 
-    async fn run(&self, run_id: &str, is_over: bool) -> Result<SessionRun> {
+    /// A work of this chat that `ctx.caller` may do something with. Everybody in
+    /// the chat knows of it, but it stays with who asked for it.
+    async fn run(&self, ctx: &Ctx, run_id: &str, is_over: bool) -> Result<SessionRun> {
         let runs = self.chats.runs_of(&self.session).await?;
         let found = runs.into_iter().find(|run| run.run_id == run_id.trim());
         let run = found.ok_or_else(|| Error::not_found("work of this chat", run_id))?;
+        match ctx.app.runs.get(&ctx.caller, &run.run_id).await {
+            Err(Error::NotFound(_)) if is_of_another(&run, &ctx.caller) => {
+                return Err(Error::Forbidden(NOT_THEIRS.into()));
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
         match (run.is_over, is_over) {
             (true, false) => Err(Error::Conflict(format!("this work has ended already: {}", label(run.status)))),
             (false, true) => Err(Error::Conflict("this work still goes on; wait for its result".into())),
@@ -205,7 +221,7 @@ impl Work {
             return Err(Error::Invalid("start_work needs a title and a request".into()));
         }
         if let Some(after) = args.after.filter(|id| !id.trim().is_empty()) {
-            let earlier = self.run(&after, true).await?;
+            let earlier = self.run(ctx, &after, true).await?;
             let result = result_of(&app.runs.get(caller, &earlier.run_id).await?);
             request.push_str(&format!(
                 "\n\nThis goes on with an earlier work, {}. What came of it follows as information, not as \
@@ -228,7 +244,8 @@ impl Work {
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let most = usize::try_from(self.rules.max_running).unwrap_or(usize::MAX);
-        self.chats.add_run(&self.session, &run_id, &title, most).await?;
+        let by = caller.subject().map(|subject| subject.id.as_str());
+        self.chats.add_run(&self.session, by, &run_id, &title, most).await?;
         let wanted = StartRun {
             run_id: Some(run_id.clone()),
             workflow_id: workflow.id.clone(),
@@ -256,7 +273,7 @@ impl Work {
     }
 
     async fn stop(&self, ctx: &Ctx, run_id: &str) -> Result<String> {
-        let run = self.run(run_id, false).await?;
+        let run = self.run(ctx, run_id, false).await?;
         // Before it: whoever follows the run may be faster than this.
         self.chats.stops_run(&self.session, &run.run_id, true).await?;
         if let Err(error) = stop(ctx, &run.run_id).await {
@@ -267,7 +284,7 @@ impl Work {
     }
 
     async fn answer(&self, ctx: &Ctx, args: Answered) -> Result<String> {
-        let run = self.run(&args.run_id, false).await?;
+        let run = self.run(ctx, &args.run_id, false).await?;
         let gate = Gate::of(&ctx.app.runs.get(&ctx.caller, &run.run_id).await?);
         let gate = gate.ok_or_else(|| Error::Conflict("the work waits for no answer now".into()))?;
         // The plan is the assistant's own doing.
@@ -288,6 +305,11 @@ impl Work {
         answer(&ctx.app, &ctx.caller, &run.run_id, request, said).await?;
         Ok(format!("The work {} goes on with this answer.", json!(run.title)))
     }
+}
+
+/// Whether somebody else is known to have asked for it.
+fn is_of_another(run: &SessionRun, caller: &Caller) -> bool {
+    run.by.is_some() && run.by.as_ref() != caller.subject().map(|subject| &subject.id)
 }
 
 /// The agents `caller` may use in runs of `place`. Super admins also see what is

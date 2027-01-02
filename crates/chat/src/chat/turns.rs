@@ -8,7 +8,7 @@ use super::*;
 use crate::changes::{Change, ToolUpdate};
 use crate::edit;
 use crate::entry::{Delivery, NoticeLevel, ToolStatus};
-use crate::session::{title_of, Ask, Queued, Threads, Turn};
+use crate::session::{title_of, Ask, Queued, Threads, Turn, EVERYBODY};
 
 /// Messages that may wait for the agent.
 const MAX_QUEUE: usize = 20;
@@ -24,6 +24,25 @@ pub(crate) struct TurnEnd {
     pub must_end: bool,
 }
 
+/// Who writes in a session; `None` without authentication.
+#[derive(Debug, Clone)]
+pub(crate) struct Writer(pub Option<Person>);
+
+impl Writer {
+    fn id(&self) -> Option<&str> {
+        self.0.as_ref().map(|person| person.id.as_str())
+    }
+
+    /// As the sender of an operation.
+    fn author(&self) -> Author {
+        Author::User(self.id().unwrap_or(EVERYBODY).to_owned())
+    }
+
+    fn says(&self, text: String, delivery: Delivery) -> EntryKind {
+        EntryKind::User { text, attachments: Vec::new(), delivery, author: self.0.clone() }
+    }
+}
+
 fn notice((level, text): (NoticeLevel, String)) -> EntryKind {
     EntryKind::Notice { level, text }
 }
@@ -31,7 +50,7 @@ fn notice((level, text): (NoticeLevel, String)) -> EntryKind {
 impl Chat {
     /// Add a message for the agent: behind the others, or with `now` before
     /// them and instead of the turn that is going on.
-    pub(crate) async fn queue(&self, by: &Author, op: &OpId, text: String, now: bool) -> Result<Entry> {
+    pub(crate) async fn queue(&self, by: &Writer, op: &OpId, text: String, now: bool) -> Result<Entry> {
         let _writing = self.writing.lock().await;
         let stored = self.stored().await?;
         if stored.is_closed() {
@@ -41,11 +60,11 @@ impl Chat {
             return Err(Error::Conflict(format!("{MAX_QUEUE} messages are waiting already")));
         }
         let title = title_of(&text);
-        let kind = EntryKind::User { text, attachments: Vec::new(), delivery: Delivery::Queued };
-        let entry = self.insert(stored.last_page, Origin::Operation(by, op), kind).await?;
+        let entry =
+            self.insert(stored.last_page, Origin::Operation(&by.author(), op), by.says(text, Delivery::Queued)).await?;
         let is_new = matches!(entry.kind, EntryKind::User { delivery: Delivery::Queued, .. });
         self.settle(std::slice::from_ref(&entry), None, |_, stored| {
-            let work = &mut stored.work;
+            let work = &stored.work;
             let is_known = work.queue.iter().any(|queued| queued.entry == entry.id)
                 || work.turn.as_ref().is_some_and(|turn| turn.entry == entry.id);
             if !is_new || is_known {
@@ -53,10 +72,13 @@ impl Chat {
             }
             let at = if now { 0 } else { work.queue.len() };
             stored.has_messages = true;
+            stored.has_guests |= by.id() != stored.user();
             if stored.session.title.is_empty() {
                 stored.session.title.clone_from(&title);
             }
-            work.queue.insert(at, Queued { entry: entry.id.clone(), at: entry.at, run: None });
+            let work = &mut stored.work;
+            let writer = by.id().map(str::to_owned);
+            work.queue.insert(at, Queued { entry: entry.id.clone(), at: entry.at, run: None, by: writer });
             if let Some(turn) = work.turn.as_mut().filter(|_| now) {
                 turn.interrupted.get_or_insert_with(edit::now);
             }
@@ -66,6 +88,33 @@ impl Chat {
         })
         .await?;
         Ok(entry)
+    }
+
+    /// Add what is for the other people only. Nothing else comes of it: it is
+    /// in no queue and no title, which is where an agent gets its texts from.
+    pub(crate) async fn note(&self, by: &Writer, op: &OpId, text: String) -> Result<Entry> {
+        let _writing = self.writing.lock().await;
+        let stored = self.stored().await?;
+        if stored.is_closed() {
+            return Err(Error::Conflict("this session is closed".into()));
+        }
+        let origin = Origin::Operation(&by.author(), op);
+        let entry = self.insert(stored.last_page, origin, by.says(text, Delivery::Note)).await?;
+        self.settle(std::slice::from_ref(&entry), None, |_, stored| {
+            stored.has_messages = true;
+            stored.session.updated_at = entry.at;
+        })
+        .await?;
+        Ok(entry)
+    }
+
+    /// Give up the message `entry` that waits, and say why: the messages of
+    /// others behind it must not wait for its author.
+    pub(crate) async fn give_up(&self, entry: &str, why: String) -> Result<()> {
+        let _writing = self.writing.lock().await;
+        self.deliver(entry, Delivery::Failed).await?;
+        let notice = self.remark(NoticeLevel::Warning, why).await?;
+        self.settle(&[notice], None, |_, stored| stored.work.queue.retain(|queued| queued.entry != entry)).await
     }
 
     /// Ask for the end of the turn; the follower sees to it.
@@ -115,8 +164,8 @@ impl Chat {
             begun = stored.wants_turn() && stored.work.queue.first().is_some_and(|next| next.entry == entry);
             if begun {
                 let work = &mut stored.work;
-                let run = work.queue.remove(0).run;
-                work.turn = Some(Turn { entry: entry.to_owned(), run, is_sent: false, interrupted: None });
+                let Queued { run, by, .. } = work.queue.remove(0);
+                work.turn = Some(Turn { entry: entry.to_owned(), run, by, is_sent: false, interrupted: None });
                 work.turns += 1;
                 work.threads = Threads::default();
                 work.place.clone_from(place);
@@ -204,11 +253,16 @@ impl Chat {
             // What a run asks stays open.
             let asks = stored.runs.iter().flat_map(|run| &run.asks);
             stored.session.open_entries.retain(|open| asks.clone().any(|ask| ask.entry == *open));
+            let writer = stored.work.turn.as_ref().and_then(|turn| stored.writer(&turn.by));
+            let holds_up_others = stored.holds_up_others(writer);
             let work = &mut stored.work;
             (work.turn, work.asks, work.threads) = (None, Vec::new(), Threads::default());
             work.must_end |= end.must_end;
             if !stored.is_closed() {
-                stored.session.state = end.state;
+                let is_stuck = matches!(end.state, SessionState::Failed | SessionState::OutOfQuota);
+                // Nobody has to write again because of what became of another
+                // one's message.
+                stored.session.state = if is_stuck && holds_up_others { SessionState::Idle } else { end.state };
             }
         })
         .await

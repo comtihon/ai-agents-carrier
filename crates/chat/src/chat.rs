@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
+use carrier_core::model::Visibility;
 use carrier_core::ports::{BlobStore, Repository};
 use carrier_core::{Error, Result, Value};
 use serde::{Deserialize, Serialize};
@@ -18,13 +19,15 @@ use crate::long_text::LongTexts;
 use crate::once::OpId;
 use crate::origin::{FrameId, Origin};
 use crate::pages::{page_of, EntryPage, Step, Transcript};
+use crate::person::Person;
 use crate::plan::{Author, Occasion, Plan, PlanOp};
 use crate::session::{AgentChoice, Connection, Session, SessionState, SessionView, StoredSession, Work};
 
+mod answers;
 mod runs;
 mod turns;
 
-pub(crate) use turns::TurnEnd;
+pub(crate) use turns::{TurnEnd, Writer};
 
 /// Where chats are stored.
 #[derive(Clone)]
@@ -39,6 +42,10 @@ pub struct ChatStores {
 pub struct NewSession {
     /// Whose it is, as [`crate::owner_of`] names them.
     pub owner: String,
+    pub owner_name: Option<String>,
+    pub visibility: Visibility,
+    /// With [`Visibility::Team`].
+    pub team_id: Option<String>,
     pub title: String,
     pub goal: String,
     pub project: Option<String>,
@@ -110,6 +117,11 @@ impl Chat {
         let stored = StoredSession {
             session,
             owner: new.owner,
+            owner_name: new.owner_name,
+            visibility: new.visibility,
+            team_id: new.team_id,
+            has_guests: false,
+            guest_drafts: Vec::new(),
             last_page: 1,
             has_messages: false,
             connection: None,
@@ -168,7 +180,7 @@ impl Chat {
         &self.log
     }
 
-    async fn stored(&self) -> Result<StoredSession> {
+    pub(crate) async fn stored(&self) -> Result<StoredSession> {
         let found = self.stores.sessions.get(&self.id).await?;
         found.ok_or_else(|| Error::not_found("chat session", &self.id))
     }
@@ -223,9 +235,14 @@ impl Chat {
 
     /// Change what the session says about itself: title, agent, state, seen.
     pub async fn update_session(&self, mut change: impl FnMut(&mut Session) + Send) -> Result<()> {
+        self.update_stored(|stored| change(&mut stored.session)).await
+    }
+
+    /// [`Self::update_session`], with what clients do not see as well.
+    pub(crate) async fn update_stored(&self, mut change: impl FnMut(&mut StoredSession) + Send) -> Result<()> {
         let _writing = self.writing.lock().await;
         self.edit_session(|stored| {
-            change(&mut stored.session);
+            change(stored);
             Ok(())
         })
         .await
@@ -435,47 +452,13 @@ impl Chat {
         .map(drop)
     }
 
-    /// Answer a permission or a question, once.
-    pub async fn answer(&self, entry: &str, answer: &Answer, by: &str) -> Result<Entry> {
-        let _writing = self.writing.lock().await;
-        let mut asked = self.transcript.entry(entry).await?;
-        if answer.is_given(&asked.kind, by) {
-            return Ok(asked);
-        }
-        answer.fill(&mut asked.kind, by)?;
-        // The entry comes last. Should the process die before it, the question
-        // is still open and can be answered again; the other way round it would
-        // be answered, and the session would wait forever.
-        let stored = self
-            .edit_session(|stored| {
-                stored.session.open_entries.retain(|open| open != entry);
-                Ok(())
-            })
-            .await?;
-        if stored.session.open_entries.is_empty() {
-            let occasion = Occasion { by: Author::Carrier, at: now(), pos: asked.pos };
-            self.edit_plan(|plan| {
-                plan.answered(&occasion);
-                Ok(())
-            })
-            .await?;
-        }
-        self.telling(async {
-            let changed = self.transcript.change(entry, |kind| answer.fill(kind, by)).await?;
-            let answered = changed.map_or(asked, |changed| changed.after);
-            self.log.publish(Event::Entry(answered.clone()));
-            Ok(answered)
-        })
-        .await
-    }
-
     async fn edit_plan(&self, change: impl FnMut(&mut Plan) -> Result<()> + Send) -> Result<Plan> {
         self.telling(async {
             let (plan, changed) = edit(&*self.stores.plans, &self.id, change).await?;
             if changed {
                 self.log.publish(Event::Plan(plan.clone()));
                 // Goal and progress are part of the session as clients see it.
-                self.log.publish(Event::Session(SessionView::new(self.stored().await?, &plan)));
+                self.log.publish(Event::Session(Box::new(SessionView::new(self.stored().await?, &plan))));
             }
             Ok(plan)
         })
@@ -494,7 +477,7 @@ impl Chat {
         let mut found = None;
         let (stored, _) = edit(&*self.stores.sessions, &self.id, |stored| {
             found = Some(stored.clone());
-            let (before, work) = (stored.session.clone(), stored.work_view());
+            let before = stored.clone();
             change(stored)?;
             stored.session.state = match stored.session.state {
                 SessionState::Idle | SessionState::Working if !stored.session.open_entries.is_empty() => {
@@ -512,11 +495,11 @@ impl Chat {
                 state => state,
             };
             stored.has_work = stored.needs_follower();
-            visible = stored.session != before || stored.work_view() != work;
+            visible = !stored.looks_like(&before);
             if visible {
-                stored.session.rev = before.rev + 1;
+                stored.session.rev = before.session.rev + 1;
                 // Having been read is no news.
-                if stored.session.last_seen == before.last_seen {
+                if stored.session.last_seen == before.session.last_seen {
                     stored.session.updated_at = now();
                 }
             }
@@ -527,7 +510,7 @@ impl Chat {
             self.saw(found, &stored);
         }
         if visible {
-            self.log.publish(Event::Session(SessionView::new(stored.clone(), &self.plan().await?)));
+            self.log.publish(Event::Session(Box::new(SessionView::new(stored.clone(), &self.plan().await?))));
         }
         Ok(stored)
     }

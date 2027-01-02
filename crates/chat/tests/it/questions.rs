@@ -1,7 +1,7 @@
 use carrier_chat::{Answer, Author, Event, ItemStatus, SessionState};
 use carrier_core::Error;
 
-use crate::support::{asks, begin, inserts, world};
+use crate::support::{asks, begin, inserts, person, world};
 
 fn allow() -> Answer {
     Answer::Permission { answer: "allow".into() }
@@ -20,16 +20,16 @@ async fn work_goes_on_when_the_last_question_is_answered() {
         (now.session.session.state, now.plan.items[0].status)
     };
 
-    let wrong = chat.answer(&asked[0].id, &Answer::Permission { answer: "maybe".into() }, "anna").await;
+    let wrong = chat.answer(&asked[0].id, &Answer::Permission { answer: "maybe".into() }, &person("anna")).await;
     assert!(matches!(wrong, Err(Error::Invalid(_))));
-    chat.answer(&asked[0].id, &allow(), "anna").await.unwrap();
+    chat.answer(&asked[0].id, &allow(), &person("anna")).await.unwrap();
     assert_eq!(state().await, (SessionState::NeedsYou, ItemStatus::NeedsHuman));
-    chat.answer(&asked[1].id, &allow(), "anna").await.unwrap();
+    chat.answer(&asked[1].id, &allow(), &person("anna")).await.unwrap();
     assert_eq!(state().await, (SessionState::Working, ItemStatus::InProgress));
     // She sends it again when she never heard that it arrived.
-    let repeated = chat.answer(&asked[1].id, &allow(), "anna").await.unwrap();
+    let repeated = chat.answer(&asked[1].id, &allow(), &person("anna")).await.unwrap();
     assert_eq!(repeated, chat.snapshot().await.unwrap().entries[1]);
-    let again = chat.answer(&asked[1].id, &allow(), "ben").await;
+    let again = chat.answer(&asked[1].id, &allow(), &person("ben")).await;
     assert!(matches!(again, Err(Error::Conflict(_))));
 }
 
@@ -42,10 +42,10 @@ async fn dying_while_answering_leaves_a_question_that_can_be_answered() {
         let connection = chat.connect("c").await.unwrap().number;
         let asked = chat.apply(connection, &[inserts(1, vec![asks("a?")])]).await.unwrap().remove(0);
         world.traffic.die_after(writes, false);
-        chat.answer(&asked.id, &allow(), "anna").await.unwrap_err();
+        chat.answer(&asked.id, &allow(), &person("anna")).await.unwrap_err();
         world.traffic.revive();
         let chat = world.reopen(&chat).await;
-        chat.answer(&asked.id, &allow(), "anna").await.unwrap();
+        chat.answer(&asked.id, &allow(), &person("anna")).await.unwrap();
         let now = chat.snapshot().await.unwrap();
         let states = (now.session.session.state, now.plan.items[0].status);
         assert_eq!(states, (SessionState::Working, ItemStatus::InProgress), "died at write {writes}");

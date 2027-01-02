@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use carrier_chat::{
-    Answer, EntryKind, GivenAnswer, ItemAgent, ItemStatus, NewAsk, NoticeLevel, PermissionOption, Question, RunJob,
-    RunReport, SessionRun,
+    Answer, EntryKind, GivenAnswer, ItemAgent, ItemStatus, NewAsk, NoticeLevel, PermissionOption, Person, Question,
+    RunJob, RunReport, SessionRun,
 };
 use carrier_core::interrupt::APPROVAL_HISTORY;
 use carrier_core::model::{AgentDefinition, Run, RunOutcome, RunStatus};
@@ -337,7 +337,7 @@ impl Gate {
         let kind = if self.is_question() {
             let asked = self.questions().into_iter();
             let asked = asked.map(|text| Question { question: clean(&text, ASK_CHARS), options: Vec::new() });
-            EntryKind::Question { questions: asked.collect(), answers: None }
+            EntryKind::Question { questions: asked.collect(), answers: None, answered_by: None }
         } else {
             let option = |id: &str, name: &str, kind: &str| PermissionOption {
                 id: id.into(),
@@ -391,7 +391,7 @@ fn given(run: &Run, asked: &[Decision], entry: &str) -> Option<GivenAnswer> {
         // That was about something else, before this was asked.
         return None;
     }
-    let by = ["approver_name", "approver_id"].iter().filter_map(|key| last[*key].as_str()).next().unwrap_or("system");
+    let by = Person::named(last["approver_id"].as_str().unwrap_or("system"), last["approver_name"].as_str());
     let answer = if asked.iter().all(|d| d.kind == DecisionKind::Question) {
         let text = |d: &Decision| {
             let own = last["corrections"]["answers"].get(question(d)).map(python_str);
@@ -401,7 +401,7 @@ fn given(run: &Run, asked: &[Decision], entry: &str) -> Option<GivenAnswer> {
     } else {
         Answer::Permission { answer: if approved { APPROVE } else { REJECT }.into() }
     };
-    Some(GivenAnswer { entry: entry.to_owned(), answer, by: by.to_owned() })
+    Some(GivenAnswer { entry: entry.to_owned(), answer, by })
 }
 
 #[cfg(test)]
@@ -493,7 +493,7 @@ mod tests {
         let report = follow.look(&known).await.unwrap().unwrap();
         assert!(report.asks.is_empty());
         let answer = Answer::Question { answers: vec!["8080".into()] };
-        assert_eq!((&report.answers[0].answer, report.answers[0].by.as_str()), (&answer, "Ann"));
+        assert_eq!((&report.answers[0].answer, report.answers[0].by.name.as_str()), (&answer, "Ann"));
 
         // Nobody answered before it ended.
         becomes(RunStatus::Failed, true, json!([before])).await;

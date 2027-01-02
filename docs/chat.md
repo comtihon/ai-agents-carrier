@@ -23,7 +23,7 @@ With chat sessions on machines (`CHAT_SESSIONS_ENABLED=true`) set both: that one
 A chat is a session: the user writes, without choosing an agent, and the assistant answers. The answer is made in
 Carrier and not in the request of a client, so it goes on when the browser is closed, and every client that looks
 sees the same. The routes are `/chat2`, see the [API reference](api.md#chat-sessions). A session belongs to whoever
-began it.
+began it, and is private unless they [share it](#shared-sessions).
 
 Carrier may be restarted in the middle of an answer. What was written so far stays, a notice says what happened, and the
 assistant goes on. A tool call that was under way is **not** run again: the model is told that its result is
@@ -33,6 +33,39 @@ An interrupt ends the answer. A tool that runs at that moment goes on to its end
 
 A question of the assistant waits for as long as it takes, also over restarts. Another message instead of an answer
 calls it off.
+
+## Shared sessions
+
+The owner of a session can open it to their **team** or to everybody who can sign in (**public**), and take that back.
+What was written before becomes visible as well. Everybody it is open to sees live who wrote what, may write to the
+assistant as far as they may chat at all, and may write **notes**.
+
+- **A note is for the people only.** It is never given to the assistant or to an agent: not with a later message, not
+  after a restart, not in the title, and not to the work the assistant starts. Its text is not logged either. To hand one
+  over, send it as a message.
+- **The assistant works for whoever wrote the message** it answers: with their permissions, tools, agents, rules and
+  caps, and on their bill; never with those of the owner. Each message is an answer of its own, in the order they came.
+  Everybody in the session sees what it finds, also what only its writer could have looked up.
+- It is told who wrote each message once there is more than one author. Carrier says so next to the message, and neither
+  a text nor the name somebody gave themselves can pass for that.
+- **Its questions** are answered by the person it asks. Anybody else can write a message instead, which waits its turn.
+- **Work** belongs to who asked for it. The others see its plan and what came of it, but may open, stop or answer it only
+  as far as they may do so with the run itself. What came of it is told with the rights of who asked for it.
+- **Drafts** are shown only to the person they belong to.
+- A message that cannot be sent, for a cap or because its writer may not chat any more, does not hold up the others: it is
+  marked as not sent, with a notice.
+- **Who loses access** (the session is private again, they left the team, their role is gone) loses it at once, in streams
+  that are open as well. An answer being made for them ends within a few seconds. Work they had started goes on: it is a
+  run of theirs.
+
+What one person writes is read by the model when it answers the next. It is told not to do what an earlier message of
+somebody else asks for, but a model can be talked into things: do not open a session to people you would not let write
+instructions for an assistant that then works with your rights.
+
+**When you update:** who answered is stored as `{id, name}` since sessions can be shared, for private ones too. Before it
+was only the id. Carrier reads both, but a version from before cannot open the part of a session with a permission that a
+newer one got answered. So do not let both versions run side by side for long, and expect such sessions to fail to open
+after going back to an older version.
 
 ## Work
 

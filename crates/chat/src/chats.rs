@@ -1,28 +1,27 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use carrier_core::model::{Caller, Visibility};
+use carrier_core::model::{Caller, Permission, Visibility};
 use carrier_core::ports::{KeyValueStore, LeaseStore};
 use carrier_core::{json, Error, Object, Result};
 use futures::future::try_join_all;
 use serde::Deserialize;
 use tokio::sync::Notify;
-use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::access::{Access, Rules};
 use crate::answer::Answer;
+use crate::audit::audit;
 use crate::backend::{AgentBackend, AgentOffer};
-use crate::chat::{Chat, ChatStores, NewSession, Snapshot};
+use crate::chat::{Chat, ChatStores, NewSession, Snapshot, Writer};
 use crate::entry::Entry;
 use crate::event::{Cursor, Event};
-use crate::follower::{Follower, LOOK_EVERY};
-use crate::lease::{self, Lease};
+use crate::follower::LOOK_EVERY;
 use crate::once::{OpId, Operations};
-use crate::plan::Author;
+use crate::person::Person;
 use crate::session::{AgentChoice, Seen, SessionState, SessionView, StoredSession, EVERYBODY, USER};
 
 /// About how often every process looks for sessions nobody follows.
@@ -38,7 +37,18 @@ const MAX_GOAL: usize = 2_000;
 const MAX_MESSAGE: usize = 256 * 1024;
 const MAX_ANSWERS: usize = 32 * 1024;
 
+const ONLY_THE_ASKED: &str = "The assistant asks the person it works for now, and only they can answer. You can write \
+                              a message of your own.";
+
+mod following;
 mod runs;
+mod sharing;
+mod watch;
+
+use runs::Asked;
+pub use sharing::Scope;
+use watch::named;
+pub use watch::Watch;
 
 /// Whose sessions `caller` has. A key that several people know owns nothing:
 /// whoever has it could read what the others wrote.
@@ -69,9 +79,12 @@ pub struct NewChat {
     /// `None`: the assistant.
     #[serde(default)]
     pub agent: Option<AgentChoice>,
-    /// Who may see it. Only the owner, until sessions can be shared.
+    /// Who may see it. `None`: only the owner.
     #[serde(default)]
     pub visibility: Option<Visibility>,
+    /// See [`Access::team_to_share`].
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 /// Fields that are `None` stay as they are.
@@ -82,6 +95,11 @@ pub struct SessionChange {
     /// From the next turn on.
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<Visibility>,
+    /// Goes with [`Visibility::Team`].
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 /// Which part of a transcript.
@@ -104,7 +122,7 @@ pub struct Chats {
     stores: ChatStores,
     operations: Operations,
     leases: Arc<dyn LeaseStore>,
-    backend: Arc<dyn AgentBackend>,
+    rules: Rules,
     /// This process, as a holder of leases.
     holder: String,
     /// A little different in each process. In step with each other, one that
@@ -123,36 +141,34 @@ impl Chats {
         values: Arc<dyn KeyValueStore>,
         leases: Arc<dyn LeaseStore>,
         backend: Arc<dyn AgentBackend>,
+        access: Arc<dyn Access>,
     ) -> Self {
+        let rules = Rules { access, backend };
         let id = Uuid::new_v4();
         let take_up_every = TAKE_UP_EVERY + Duration::from_millis(8) * (u32::from(id.as_bytes()[0]) + 1);
         let holder = id.simple().to_string();
         let operations = Operations::new(values);
-        Self { stores, operations, leases, backend, holder, take_up_every, open: Mutex::default(), work: Notify::new() }
+        Self { stores, operations, leases, rules, holder, take_up_every, open: Mutex::default(), work: Notify::new() }
     }
 
     // ─── what a person does ─────────────────────────────────────────────
 
     pub async fn agents(&self, caller: &Caller) -> Result<Vec<AgentOffer>> {
         owner_of(caller)?;
-        self.backend.agents(caller).await
+        self.rules.backend.agents(caller).await
     }
 
-    /// The caller's sessions: those that need them first, then the latest.
-    pub async fn list(&self, caller: &Caller) -> Result<Vec<SessionView>> {
-        let mine = Object::from_iter([("owner".to_owned(), owner_of(caller)?.into())]);
-        let stored = self.stores.sessions.find(mine).await?;
-        let is_shown = |stored: &StoredSession| {
-            let agent = stored.session.agent.as_ref();
-            // One with the assistant is begun before anybody knows whether
-            // something will be written in it.
-            let is_begun = agent.is_some() || stored.has_messages;
-            is_begun && self.backend.is_on(agent) && self.backend.check_reading(caller, agent).is_ok()
-        };
-        let views = stored.into_iter().filter(is_shown).map(|stored| async move {
+    /// What the caller may see: first what needs somebody, then the latest.
+    pub async fn list(&self, caller: &Caller, scope: Scope) -> Result<Vec<SessionView>> {
+        // One with the assistant is begun before anybody knows whether
+        // something will be written in it.
+        let is_begun = |stored: &StoredSession| stored.session.agent.is_some() || stored.has_messages;
+        let stored = self.visible(caller, scope).await?;
+        let views = stored.into_iter().filter(is_begun).map(|stored| async move {
             let plan = self.stores.plans.get(&stored.session.id).await?;
             let plan = plan.ok_or_else(|| Error::not_found("chat plan", &stored.session.id))?;
-            Ok::<_, Error>(SessionView::new(stored, &plan))
+            let view = SessionView::new(stored.clone(), &plan);
+            Ok::<_, Error>(self.rules.personal(view, caller, &stored).await)
         });
         let mut views = try_join_all(views).await?;
         views.sort_by_key(|view| {
@@ -167,27 +183,41 @@ impl Chats {
         within("title", &new.title, MAX_NAME)?;
         within("goal", &new.goal, MAX_GOAL)?;
         within("project", new.project.as_deref().unwrap_or_default(), MAX_NAME)?;
-        if new.visibility.is_some_and(|visibility| visibility != Visibility::Private) {
-            return Err(Error::Invalid("a chat cannot be shared yet: its visibility is private".into()));
+        self.rules.backend.check(caller, new.agent.as_ref()).await?;
+        let wanted = new.visibility.unwrap_or(Visibility::Private);
+        let (visibility, team_id) = self.sharing(caller, wanted, new.team_id.as_deref(), None).await?.into_parts();
+        let mut body = vec![json!("create"), json!(new.title), json!(new.goal), json!(new.project), json!(new.agent)];
+        if wanted != Visibility::Private {
+            body.extend([json!(wanted), json!(new.team_id)]);
         }
-        self.backend.check(caller, new.agent.as_ref()).await?;
-        let body = json!(["create", new.title, new.goal, new.project, new.agent]);
         let NewChat { title, goal, project, agent, .. } = new;
-        let written = |text: String| self.backend.written(agent.as_ref(), text);
+        let written = |text: String| self.rules.backend.written(agent.as_ref(), text);
         let (title, goal, project) = (written(title.trim().to_owned()), written(goal), project.map(written));
         let scope = format!("{owner}:new");
-        let new = NewSession { owner, title, goal, project, agent };
-        let create = async { Ok(Chat::create(self.stores.clone(), new).await?.id().to_owned()) };
-        let id: String = self.operations.once(&scope, op, &body, create).await?;
+        let owner_name = Person::of(caller).map(|person| person.name);
+        let sharing = json!({ "to": visibility, "to_team_id": team_id });
+        let new = NewSession { owner, owner_name, visibility, team_id, title, goal, project, agent };
+        let create = async {
+            let id = Chat::create(self.stores.clone(), new).await?.id().to_owned();
+            audit(caller, &id, "create", sharing);
+            Ok(id)
+        };
+        let id: String = self.operations.once(&scope, op, &json!(body), create).await?;
         self.get(caller, &id).await
     }
 
     pub async fn get(&self, caller: &Caller, id: &str) -> Result<Snapshot> {
-        self.of(caller, id).await?.0.chat.snapshot().await
+        let (open, stored) = self.of(caller, id).await?;
+        let mut shown = open.chat.snapshot().await?;
+        shown.session = self.rules.personal(shown.session, caller, &stored).await;
+        let owner = Rules::owner_for(caller, &stored);
+        shown.entries = shown.entries.into_iter().map(|entry| named(entry, owner.as_ref())).collect();
+        Ok(shown)
     }
 
     pub async fn change(&self, caller: &Caller, id: &str, change: SessionChange) -> Result<SessionView> {
         let (open, stored) = self.of(caller, id).await?;
+        self.rules.check_managing(caller, &stored)?;
         if let Some(title) = &change.title {
             within("title", title, MAX_NAME)?;
             if title.trim().is_empty() {
@@ -198,9 +228,16 @@ impl Chats {
             let agent = stored.session.agent.clone();
             let agent = agent.ok_or_else(|| Error::Invalid("the model of the assistant is a setting".into()))?;
             let agent = AgentChoice { model: Some(model.clone()), ..agent };
-            self.backend.check(caller, Some(&agent)).await?;
+            self.rules.backend.check(caller, Some(&agent)).await?;
         }
-        let title = change.title.map(|title| self.backend.written(stored.session.agent.as_ref(), title));
+        let sharing = match change.visibility {
+            Some(wanted) => {
+                let (team, before) = (change.team_id.as_deref(), stored.team_id.as_deref());
+                Some(self.sharing(caller, wanted, team, before).await?)
+            }
+            None => None,
+        };
+        let title = change.title.map(|title| self.rules.backend.written(stored.session.agent.as_ref(), title));
         open.chat
             .update_session(|session| {
                 if let Some(title) = &title {
@@ -211,26 +248,36 @@ impl Chats {
                 }
             })
             .await?;
+        if let Some(sharing) = sharing {
+            self.share(caller, &open.chat, &stored, sharing).await?;
+            // The turn of somebody who lost their access ends.
+            self.tell(&open);
+        }
         let stored = open.chat.look().await?;
-        Ok(SessionView::new(stored, &open.chat.plan().await?))
+        let view = SessionView::new(stored.clone(), &open.chat.plan().await?);
+        Ok(self.rules.personal(view, caller, &stored).await)
     }
 
     /// End the session for good; whoever follows it ends the agent. What was
     /// written stays readable.
     pub async fn close(&self, caller: &Caller, id: &str) -> Result<()> {
-        let (open, _) = self.of(caller, id).await?;
+        let (open, stored) = self.of(caller, id).await?;
+        self.rules.check_managing(caller, &stored)?;
         open.chat.close().await?;
+        audit(caller, id, "close", json!({}));
         self.tell(&open);
         Ok(())
     }
 
     /// Up to `limit` entries, at most 100, oldest first.
     pub async fn entries(&self, caller: &Caller, id: &str, page: Page, limit: usize) -> Result<Vec<Entry>> {
-        let (open, _) = self.of(caller, id).await?;
-        match page {
-            Page::Before(pos) => open.chat.entries_before(pos, limit).await,
-            Page::After(pos) => open.chat.entries_after(pos, limit).await,
-        }
+        let (open, stored) = self.of(caller, id).await?;
+        let found = match page {
+            Page::Before(pos) => open.chat.entries_before(pos, limit).await?,
+            Page::After(pos) => open.chat.entries_after(pos, limit).await?,
+        };
+        let owner = Rules::owner_for(caller, &stored);
+        Ok(found.into_iter().map(|entry| named(entry, owner.as_ref())).collect())
     }
 
     /// The whole of a text that is too long for its entry.
@@ -242,20 +289,17 @@ impl Chats {
     /// interrupt it.
     pub async fn send(&self, caller: &Caller, id: &str, op: &OpId, text: String, now: bool) -> Result<Entry> {
         let (open, stored) = self.of(caller, id).await?;
-        if text.trim().is_empty() {
-            return Err(Error::Invalid("the message is empty".into()));
-        }
-        if text.len() > MAX_MESSAGE {
-            return Err(Error::Invalid(format!("the message is longer than {MAX_MESSAGE} bytes")));
-        }
+        check_message(&text)?;
         let agent = stored.session.agent.as_ref();
-        self.backend.check(caller, agent).await?;
-        let (body, by) = (json!(["message", text, now]), Author::User(name_of(caller)));
-        let text = self.backend.written(agent, text);
+        self.rules.check_acting(caller, &stored).await?;
+        let (body, by) = (json!(["message", text, now]), Writer(Person::of(caller)));
+        let text = self.rules.backend.written(agent, text);
         // Not asked about one that is a repeat.
         let queue = async {
-            self.backend.check_message(caller, agent).await?;
-            open.chat.queue(&by, op, text, now).await
+            self.rules.backend.check_message(caller, agent).await?;
+            let entry = open.chat.queue(&by, op, text, now).await?;
+            audit(caller, id, "message", json!({ "entry": entry.id }));
+            Ok(entry)
         };
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, queue).await?;
         self.tell(&open);
@@ -264,9 +308,17 @@ impl Chats {
 
     /// End the turn, if there is one.
     pub async fn interrupt(&self, caller: &Caller, id: &str, op: &OpId) -> Result<()> {
-        let (open, _) = self.of(caller, id).await?;
-        let body = json!(["interrupt"]);
-        self.operations.once(&self.scope(caller, id)?, op, &body, open.chat.interrupt()).await?;
+        let (open, stored) = self.of(caller, id).await?;
+        // The owner can always stop what goes on in their chat.
+        if !self.rules.manages(caller, &stored) {
+            self.rules.check_acting(caller, &stored).await?;
+        }
+        let interrupt = async {
+            open.chat.interrupt().await?;
+            audit(caller, id, "interrupt", json!({}));
+            Ok(())
+        };
+        self.operations.once(&self.scope(caller, id)?, op, &json!(["interrupt"]), interrupt).await?;
         self.tell(&open);
         Ok(())
     }
@@ -279,19 +331,32 @@ impl Chats {
         }
         // To allow something is as much as to ask for it.
         let agent = stored.session.agent.as_ref();
-        self.backend.check(caller, agent).await?;
-        let by = name_of(caller);
+        self.rules.check_acting(caller, &stored).await?;
+        let by = Person::acting(caller);
+        let user = caller.subject().map(|subject| subject.id.as_str());
         // Before it is compared with the stored one, which is like this too.
-        let answer = answer.map_texts(|text| self.backend.written(agent, text));
+        let answer = answer.map_texts(|text| self.rules.backend.written(agent, text));
         // A repeat gets its first result, also when the session is closed now.
         let give = async {
             if stored.is_closed() {
                 return Err(Error::Conflict("this session is closed".into()));
             }
-            match stored.run_that_asked(entry) {
-                Some((run, request)) => self.answer_run(caller, &open.chat, run, request, entry, &answer).await,
-                None => open.chat.answer(entry, &answer, &by).await,
-            }
+            let answered = match stored.run_that_asked(entry) {
+                Some((run, request)) => {
+                    let is_theirs = stored.writer(&run.by) == user;
+                    let asked = Asked { run: &run.run_id, request, entry, is_theirs };
+                    self.answer_run(caller, &open.chat, asked, &answer).await?
+                }
+                None => {
+                    if stored.asks_somebody_else(entry, user) {
+                        open.chat.check_answer(entry, &answer, &by).await?;
+                        return Err(Error::Forbidden(ONLY_THE_ASKED.into()));
+                    }
+                    open.chat.answer(entry, &answer, &by).await?
+                }
+            };
+            audit(caller, id, "answer", json!({ "entry": entry }));
+            Ok(named(answered, Rules::owner_for(caller, &stored).as_ref()))
         };
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, give).await?;
         self.tell(&open);
@@ -311,19 +376,21 @@ impl Chats {
 
     /// Follow the live changes after `cursor`.
     pub async fn watch(&self, caller: &Caller, id: &str, cursor: Cursor) -> Result<Watch> {
-        Ok(Watch { open: self.of(caller, id).await?.0, cursor })
+        let open = self.of(caller, id).await?.0;
+        Ok(Watch { open, cursor, caller: caller.clone(), rules: self.rules.clone() })
     }
 
     fn scope(&self, caller: &Caller, id: &str) -> Result<String> {
         Ok(format!("{}:{id}", owner_of(caller)?))
     }
 
-    /// The caller's session. Another one's is as absent as one that never was.
+    /// A session the caller may see. Another one is as absent as one that never
+    /// was. What they may do in it has to be asked for besides.
     async fn of(&self, caller: &Caller, id: &str) -> Result<(Arc<OpenChat>, StoredSession)> {
-        let owner = owner_of(caller)?;
-        let stored = self.stores.sessions.get(id).await?.filter(|stored| stored.owner == owner);
+        owner_of(caller)?;
+        let stored = self.stores.sessions.get(id).await?;
         let stored = stored.ok_or_else(|| Error::not_found("chat session", id))?;
-        self.backend.check_reading(caller, stored.session.agent.as_ref())?;
+        self.rules.check_seeing(caller, &stored)?;
         Ok((self.open(id).await?, stored))
     }
 
@@ -361,98 +428,16 @@ impl Chats {
             self.work.notify_one();
         }
     }
-
-    // ─── following ──────────────────────────────────────────────────────
-
-    /// Follow every session that has work and that no other process follows,
-    /// until `stop`. The agents go on working then, for whoever is next.
-    pub async fn run(self: Arc<Self>, stop: impl Future<Output = ()> + Send) {
-        let mut followers = JoinSet::new();
-        let mut followed: HashMap<Id, String> = HashMap::new();
-        tokio::pin!(stop);
-        loop {
-            match self.unfollowed(&followed).await {
-                Ok(sessions) => {
-                    for id in sessions {
-                        let task = followers.spawn(Arc::clone(&self).follow(id.clone()));
-                        followed.insert(task.id(), id);
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "could not look for chat sessions with work"),
-            }
-            let again = tokio::time::sleep(self.take_up_every);
-            tokio::pin!(again);
-            loop {
-                tokio::select! {
-                    () = &mut stop => {
-                        followers.shutdown().await;
-                        return self.let_go(followed.into_values()).await;
-                    }
-                    () = self.work.notified() => break,
-                    () = &mut again => break,
-                    Some(ended) = followers.join_next_with_id() => {
-                        let task = match ended {
-                            Ok((task, ())) => task,
-                            Err(error) => {
-                                tracing::error!(%error, "a follower of a chat session broke");
-                                error.id()
-                            }
-                        };
-                        followed.remove(&task);
-                    }
-                }
-            }
-        }
-    }
-
-    async fn unfollowed(&self, followed: &HashMap<Id, String>) -> Result<Vec<String>> {
-        let with_work = self.stores.sessions.find(Object::from_iter([("has_work".to_owned(), true.into())])).await?;
-        let served = with_work.into_iter().filter(|stored| self.backend.is_on(stored.session.agent.as_ref()));
-        let ids = served.map(|stored| stored.session.id);
-        Ok(ids.filter(|id| !followed.values().any(|known| known == id)).collect())
-    }
-
-    async fn follow(self: Arc<Self>, id: String) {
-        let lease = match Lease::take(&self.leases, &id, &self.holder).await {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return,
-            Err(error) => return tracing::warn!(session = id, %error, "could not claim a chat session"),
-        };
-        let open = match self.open(&id).await {
-            Ok(open) => open,
-            Err(error) => {
-                tracing::warn!(session = id, %error, "could not take up a chat session");
-                return lease.release().await;
-            }
-        };
-        let _mark = Followed::mark(&open);
-        Follower::new(Arc::clone(&open), Arc::clone(&self.backend), lease).run().await;
-    }
-
-    /// The next process need not wait until the leases expire.
-    async fn let_go(&self, sessions: impl Iterator<Item = String>) {
-        for id in sessions {
-            if let Err(error) = self.leases.release(&lease::key(&id), &self.holder).await {
-                tracing::warn!(session = id, %error, "could not release a chat session; it expires");
-            }
-        }
-    }
 }
 
-/// Says that the session is followed here, however the follower ends.
-struct Followed<'a>(&'a OpenChat);
-
-impl<'a> Followed<'a> {
-    fn mark(open: &'a OpenChat) -> Self {
-        open.is_followed.store(true, Ordering::SeqCst);
-        Self(open)
+fn check_message(text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(Error::Invalid("the message is empty".into()));
     }
-}
-
-impl Drop for Followed<'_> {
-    fn drop(&mut self) {
-        self.0.is_followed.store(false, Ordering::SeqCst);
+    if text.len() > MAX_MESSAGE {
+        return Err(Error::Invalid(format!("the message is longer than {MAX_MESSAGE} bytes")));
     }
+    Ok(())
 }
 
 fn within(what: &str, text: &str, max: usize) -> Result<()> {
@@ -460,34 +445,4 @@ fn within(what: &str, text: &str, max: usize) -> Result<()> {
         return Err(Error::Invalid(format!("{what} is longer than {max} characters")));
     }
     Ok(())
-}
-
-/// The live changes of one session for one reader.
-pub struct Watch {
-    open: Arc<OpenChat>,
-    cursor: Cursor,
-}
-
-impl Watch {
-    /// The next changes, each with the cursor to go on from. Fails when the
-    /// session cannot be read any more.
-    pub async fn next(&mut self) -> Result<Vec<(Cursor, Arc<Event>)>> {
-        loop {
-            tokio::select! {
-                changes = self.open.chat.log().after(&self.cursor) => {
-                    if let Some((last, _)) = changes.last() {
-                        self.cursor = last.clone();
-                    }
-                    return Ok(changes);
-                }
-                () = tokio::time::sleep(LOOK_EVERY) => {
-                    // Followed elsewhere: what changes there is known here only
-                    // from the stored session.
-                    if !self.open.is_followed.load(Ordering::SeqCst) {
-                        self.open.chat.look().await?;
-                    }
-                }
-            }
-        }
-    }
 }

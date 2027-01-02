@@ -1,7 +1,8 @@
 //! Persistent development chat sessions: the transcript, the plan and the live
 //! changes of a conversation with a coding agent (chat protocol v1).
 //!
-//! [`Chats`] is what routes call: it knows whose a session is, and has every
+//! [`Chats`] is what routes call: it knows who may see a session and who may do
+//! what in it, with the help of [`Access`], and has every
 //! session with work followed by one process. [`Chat`] is one session as the
 //! process that follows its agent sees it. What is stored goes through the
 //! ports of `carrier-core`, and of carrier's crates this one depends on nothing
@@ -12,7 +13,9 @@
 //! The serde form of the types here **is** the wire format. [`Session`] is
 //! stored without its goal and progress: both come from the [`Plan`].
 
+mod access;
 mod answer;
+mod audit;
 mod backend;
 mod changes;
 mod chat;
@@ -27,10 +30,12 @@ mod long_text;
 mod once;
 mod origin;
 mod pages;
+mod person;
 mod plan;
 mod run;
 mod session;
 
+pub use access::{Access, Rights};
 pub use answer::Answer;
 pub use backend::{
     Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnKind, TurnSlot,
@@ -38,15 +43,16 @@ pub use backend::{
 };
 pub use changes::{Change, Frame, ToolUpdate};
 pub use chat::{Chat, ChatStores, NewSession, Snapshot};
-pub use chats::{owner_of, Chats, NewChat, Page, SessionChange, Watch};
+pub use chats::{owner_of, Chats, NewChat, Page, Scope, SessionChange, Watch};
 pub use entry::{
     Attachment, Blob, Delivery, Entry, EntryKind, NoticeLevel, PermissionOption, Question, ToolCall, ToolKind,
     ToolStatus,
 };
-pub use event::{Append, Cursor, Event};
+pub use event::{Append, Cursor, DraftNews, Event};
 pub use live::LiveLog;
 pub use once::{OpId, Operations};
 pub use pages::EntryPage;
+pub use person::Person;
 pub use plan::{
     Author, CurrentItem, ItemAgent, ItemStatus, ItemUpdate, NewItem, Plan, PlanChange, PlanItem, PlanOp, PlanSummary,
 };

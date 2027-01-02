@@ -4,9 +4,8 @@
 use std::time::Duration;
 
 use carrier_chat::{
-    AgentChoice, Answer, End, EntryKind, Event, NewChat, Question, SessionChange, SessionState, Update,
+    AgentChoice, Answer, End, EntryKind, Event, NewChat, Question, Scope, SessionChange, SessionState, Update,
 };
-use carrier_core::model::Visibility;
 use carrier_core::{json, Error, Value};
 
 use crate::machine::{until, user, Machine, Process, SECRET};
@@ -33,30 +32,17 @@ async fn the_first_message_gives_the_title() {
     let empty = json!(process.snapshot(&id).await.session);
     assert_eq!((&empty["title"], &empty["assistant"], &empty["agent"]), (&json!(""), &json!(true), &Value::Null));
     assert_eq!((&empty["visibility"], &empty["work"]), (&json!("private"), &json!([])));
-    assert!(process.chats.list(&user("anna")).await.unwrap().is_empty(), "nobody wrote anything in it");
+    assert!(process.chats.list(&user("anna"), Scope::All).await.unwrap().is_empty(), "nobody wrote anything in it");
 
     let long = format!("\n  {}\nmore", "é".repeat(81));
     process.chats.send(&user("anna"), &id, &op("long"), long, false).await.unwrap();
     process.send(&id, "second", false).await;
-    assert_eq!(process.chats.list(&user("anna")).await.unwrap().len(), 1);
+    assert_eq!(process.chats.list(&user("anna"), Scope::All).await.unwrap().len(), 1);
     assert_eq!(process.snapshot(&id).await.session.session.title, format!("{}…", "é".repeat(80)));
 
     let process = Process::start(&elsewhere, &machine);
     let on_machine = json!(process.snapshot(&process.session().await).await.session);
     assert_eq!((&on_machine["assistant"], &on_machine["agent"]["id"]), (&json!(false), &json!("claude")));
-}
-
-#[tokio::test]
-async fn a_session_cannot_be_shared_yet() {
-    let (world, machine) = (world(), Machine::default());
-    let process = Process::start(&world, &machine);
-    for (visibility, is_accepted) in
-        [(Visibility::Team, false), (Visibility::Public, false), (Visibility::Private, true)]
-    {
-        let new = NewChat { visibility: Some(visibility), ..NewChat::default() };
-        let made = process.chats.create(&user("anna"), &op("create"), new).await;
-        assert!(if is_accepted { made.is_ok() } else { matches!(made, Err(Error::Invalid(_))) }, "{visibility:?}");
-    }
 }
 
 /// The answer may take days, and nobody has to hold the session so long.
@@ -118,12 +104,12 @@ async fn what_a_session_is_about_is_written_as_the_backend_wants_it() {
         let world = world();
         let process = Process::start(&world, &machine);
         let text = || SECRET.to_owned();
-        let new = NewChat { title: text(), goal: text(), project: Some(text()), agent, visibility: None };
+        let new = NewChat { title: text(), goal: text(), project: Some(text()), agent, ..NewChat::default() };
         let made = process.chats.create(&anna, &op("create"), new).await.unwrap();
         let session = &made.session.session;
         let shown = (session.title.as_str(), made.plan.goal.as_str(), session.project.as_deref());
         assert_eq!(shown, (kept, kept, Some(kept)));
-        let change = SessionChange { title: Some(format!("no {SECRET}")), model: None };
+        let change = SessionChange { title: Some(format!("no {SECRET}")), ..SessionChange::default() };
         let renamed = process.chats.change(&anna, &session.id, change).await.unwrap();
         assert_eq!(renamed.session.title, format!("no {kept}"));
     }
@@ -177,8 +163,8 @@ async fn a_draft_is_told_live_and_named_by_the_session() {
     let mut told = Vec::new();
     while told.len() < 3 {
         for change in watch.next().await.unwrap().iter() {
-            if let Event::Draft(data) = &*change.1 {
-                told.push((data["workflow_id"].clone(), data["revision"].clone()));
+            if let Event::Draft(news) = &*change.1 {
+                told.push((news.data["workflow_id"].clone(), news.data["revision"].clone()));
             }
         }
     }

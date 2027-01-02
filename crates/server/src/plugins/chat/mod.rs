@@ -5,6 +5,7 @@
 
 mod allowed;
 pub(super) mod assistant;
+pub(super) mod authors;
 mod copilotkit;
 mod engine;
 mod heads;

@@ -1,16 +1,17 @@
 //! A machine whose agent says what the test tells it to. It outlives the
 //! carrier processes that talk to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_chat::{
-    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Entry, Message, NewChat,
-    Numbered, Opened, Page, RunReport, Session, SessionRun, SessionState, Snapshot, TurnKind, TurnSlot, Update,
+    Access, Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Entry, Message,
+    NewChat, Numbered, Opened, Page, RunReport, Session, SessionRun, SessionState, Snapshot, TurnKind, TurnSlot,
+    Update,
 };
-use carrier_core::model::{Caller, Subject};
+use carrier_core::model::{Caller, Ownership, Permission, Subject, TeamRole, Visibility};
 use carrier_core::{json, Error, Result, Value};
 use chrono::{DateTime, Utc};
 use tokio::sync::{oneshot, watch};
@@ -28,6 +29,10 @@ pub struct Agent {
     /// What was said over each connection; `None` once it is gone.
     pub connections: Vec<Option<Vec<Update>>>,
     pub prompts: Vec<String>,
+    /// For whom each of them was, by id, with the name of its author.
+    pub writers: Vec<(Option<String>, Option<String>)>,
+    /// Whether it was told that others than the owner write, for each.
+    pub with_guests: Vec<bool>,
     pub answers: Vec<(Value, Option<String>)>,
     pub interrupts: usize,
     /// The place each opening started from.
@@ -44,6 +49,17 @@ pub struct Agent {
     pub failing_starts: usize,
     /// Nobody may use it any more.
     pub is_forbidden: bool,
+    /// By id: who of the others may not use it, and who used up their cap.
+    pub denied: BTreeSet<String>,
+    pub capped: BTreeSet<String>,
+    /// The team of who is in one.
+    pub teams: BTreeMap<String, String>,
+    /// Whoever is not known any more.
+    pub gone: BTreeSet<String>,
+    /// The run belongs to them, and is not there for others.
+    pub run_owner: Option<String>,
+    /// The runs do not wait for an answer any more.
+    pub is_answered: bool,
     /// Changes with its definition.
     pub version: u64,
     /// What became of the runs, by id.
@@ -95,6 +111,19 @@ impl Machine {
         self.changed.send_replace(());
     }
 
+    /// Somebody who may write, in their team of now.
+    pub fn writer(&self, id: &str) -> Caller {
+        let Caller::User { mut subject, .. } = user(id) else { unreachable!() };
+        subject.name = Some(format!("{}{}", id[..1].to_uppercase(), &id[1..]));
+        subject.team = self.agent().teams.get(id).map(|team| (team.clone(), TeamRole::Member));
+        Caller::User { subject, permissions: [Permission::Read, Permission::Write].into() }
+    }
+
+    /// Put somebody in a team.
+    pub fn joins(&self, id: &str, team: &str) {
+        self.agent().teams.insert(id.into(), team.into());
+    }
+
     fn link(&self, connection: usize, version: u64, seen: u64) -> Box<dyn AgentLink> {
         Box::new(Link { machine: self.clone(), connection, version, seen })
     }
@@ -115,15 +144,17 @@ impl AgentBackend for Machine {
         Ok(Vec::new())
     }
 
-    async fn check(&self, _: &Caller, agent: Option<&AgentChoice>) -> Result<()> {
+    async fn check(&self, caller: &Caller, agent: Option<&AgentChoice>) -> Result<()> {
+        if caller.subject().is_some_and(|subject| self.agent().denied.contains(&subject.id)) {
+            return Err(Error::Forbidden("the permission 'chat_sessions' is missing".into()));
+        }
         let id = agent.map_or("claude", |agent| &agent.id);
         let is_found = id == "claude" && !self.agent().is_forbidden;
         is_found.then_some(()).ok_or_else(|| Error::not_found("agent", id))
     }
 
     async fn check_absent(&self, id: Option<&str>, agent: Option<&AgentChoice>) -> Result<()> {
-        assert_eq!(id, Some("anna"));
-        self.check(&user("anna"), agent).await
+        self.check(&user(id.expect("everybody in these tests is known")), agent).await
     }
 
     /// The assistant must not see [`SECRET`].
@@ -134,9 +165,10 @@ impl AgentBackend for Machine {
         text.replace(SECRET, "****")
     }
 
-    async fn admit(&self, _: &Session, _: Option<&str>, _: DateTime<Utc>, kind: TurnKind) -> Result<Admission> {
+    async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, kind: TurnKind) -> Result<Admission> {
         let mut agent = self.agent();
-        if agent.is_capped && kind == TurnKind::Message {
+        let is_capped = agent.is_capped || user.is_some_and(|user| agent.capped.contains(user));
+        if is_capped && kind == TurnKind::Message {
             return Ok(Admission::OutOfQuota("Too many messages".into()));
         }
         if agent.is_unreachable || self.is_elsewhere {
@@ -194,9 +226,46 @@ impl AgentBackend for Machine {
         Ok(agent.runs.get(&run.run_id).filter(is_news).cloned())
     }
 
-    async fn answer_run(&self, _: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+    async fn answer_run(&self, caller: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        let owner = self.agent().run_owner.clone();
+        if owner.is_some_and(|owner| caller.subject().is_none_or(|subject| subject.id != owner)) {
+            return Err(Error::not_found("run", run_id));
+        }
+        if self.agent().is_answered {
+            return Err(Error::Conflict("the work does not wait for this answer any more".into()));
+        }
         self.agent().run_answers.push((run_id.into(), request.into(), answer.clone()));
         Ok(())
+    }
+}
+
+/// The rules of carrier in short.
+#[async_trait]
+impl Access for Machine {
+    async fn person(&self, id: &str) -> Result<Caller> {
+        if self.agent().gone.contains(id) {
+            return Err(Error::Forbidden("nobody knows them".into()));
+        }
+        Ok(self.writer(id))
+    }
+
+    fn can_see(&self, caller: &Caller, ownership: &Ownership) -> bool {
+        let team = || caller.subject().and_then(|subject| subject.team.as_ref()).map(|(team, _)| team);
+        match ownership.visibility {
+            Visibility::Public => true,
+            Visibility::Team => team().is_some() && team() == ownership.team_id.as_ref(),
+            Visibility::Private => panic!("a private session is nobody's business"),
+        }
+    }
+
+    fn can_manage(&self, caller: &Caller, _: &Ownership) -> bool {
+        caller.has(Permission::SuperAdmin)
+    }
+
+    async fn team_to_share(&self, caller: &Caller, requested: Option<&str>, _: Option<&str>) -> Result<String> {
+        let own = caller.subject().and_then(|subject| subject.team.as_ref()).map(|(team, _)| team.clone());
+        let team = requested.map(str::to_owned).or(own);
+        team.ok_or_else(|| Error::Invalid("they are in no team".into()))
     }
 }
 
@@ -233,6 +302,8 @@ impl AgentLink for Link {
             known.push(message.entry.into());
         }
         agent.prompts.push(message.text.into());
+        agent.with_guests.push(message.has_guests);
+        agent.writers.push((message.user.map(Into::into), message.author.map(|author| author.name.clone())));
         Ok(())
     }
 
@@ -301,7 +372,8 @@ pub struct Process {
 impl Process {
     pub fn start(world: &World, machine: &Machine) -> Self {
         let (values, leases) = (world.store.key_values(), world.store.leases());
-        let chats = Arc::new(Chats::new(world.stores.clone(), values, leases, Arc::new(machine.clone())));
+        let (backend, access) = (Arc::new(machine.clone()), Arc::new(machine.clone()));
+        let chats = Arc::new(Chats::new(world.stores.clone(), values, leases, backend, access));
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(Arc::clone(&chats).run(async move {
             let _ = stopped.await;

@@ -12,6 +12,7 @@ use carrier_core::{json, Error, Result};
 use carrier_net::mask::masker;
 use futures::StreamExt;
 
+use super::authors;
 use super::engine::{answering, Answering};
 use super::meter::{Meter, Standing};
 use super::thread::{Asked, Thread, Threads};
@@ -81,8 +82,8 @@ impl<L: Listener> Turn<L> {
         let engine = self.settings.engine_for(self.caller().subject());
         let llm = answering(&self.tools.ctx, engine, self.tools.allowed.clone()).await?;
         for _ in 0..MAX_ROUNDS {
-            let mut messages = vec![self.prompt().await?];
-            messages.extend(thread.messages.iter().cloned());
+            let mut messages = vec![self.prompt(thread).await?];
+            messages.extend(thread.for_model());
             let tools = self.tools.specs().await?;
             let request = ChatRequest { model: llm.model.clone(), messages, tools, ..ChatRequest::default() };
             let message = self.answer(thread, &llm, request).await?;
@@ -175,7 +176,7 @@ impl<L: Listener> Turn<L> {
     }
 
     /// With the workflows the caller may know of.
-    async fn prompt(&self) -> Result<ChatMessage> {
+    async fn prompt(&self, thread: &Thread) -> Result<ChatMessage> {
         let mut workflows = self.tools.ctx.app.workflows.list(self.caller()).await?;
         // Only a place for what `start_work` starts.
         workflows.retain(|workflow| !workflow.is_chat_work());
@@ -193,8 +194,11 @@ impl<L: Listener> Turn<L> {
             text.push_str(&format!("\n\nDrafts the user has not published: {}", ids.join(", ")));
         }
         match &self.tools.purpose {
-            Purpose::Session(work) if self.tools.may(work::START) => text.push_str(&work.prompt().await?),
+            Purpose::Session(work) if self.tools.may(work::START) => text.push_str(&work.prompt(self.caller()).await?),
             _ => {}
+        }
+        if thread.has_several_writers() {
+            text.push_str(authors::PROMPT);
         }
         Ok(ChatMessage::new(ChatRole::System, text))
     }

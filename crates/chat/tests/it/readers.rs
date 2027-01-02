@@ -36,7 +36,7 @@ async fn follow((client, cursor): &mut (Client, Cursor), chat: &Chat) {
                 return;
             }
             Event::Draft(_) => {}
-            Event::Session(session) => client.session = session.clone(),
+            Event::Session(session) => client.session = (**session).clone(),
             Event::Plan(plan) => client.plan = plan.clone(),
             Event::Entry(entry) => drop(client.entries.insert(entry.id.clone(), entry.clone())),
             Event::Append(append) => {

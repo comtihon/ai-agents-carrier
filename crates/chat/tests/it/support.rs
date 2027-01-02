@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use carrier_chat::{
     AgentChoice, Author, Chat, ChatStores, Delivery, EntryKind, Frame, NewItem, NewSession, OpId, PermissionOption,
-    PlanOp, ToolCall, ToolKind, ToolStatus,
+    Person, PlanOp, ToolCall, ToolKind, ToolStatus,
 };
-use carrier_core::model::Document;
+use carrier_core::model::{Document, Visibility};
 use carrier_core::ports::{BlobStore, ByteStream, Repository, Versioned};
 use carrier_core::{Error, Object, Result, Value};
 use carrier_store::memory::MemoryBlobStore;
@@ -167,7 +167,16 @@ impl World {
     pub async fn chat(&self) -> Chat {
         let agent = AgentChoice { id: "claude".into(), model: None, effort: None };
         let (title, goal) = ("Start-up".into(), "Start faster".into());
-        let new = NewSession { owner: "user:anna".into(), title, goal, project: None, agent: Some(agent) };
+        let new = NewSession {
+            owner: "user:anna".into(),
+            owner_name: None,
+            visibility: Visibility::Private,
+            team_id: None,
+            title,
+            goal,
+            project: None,
+            agent: Some(agent),
+        };
         Chat::create(self.stores.clone(), new).await.unwrap()
     }
 
@@ -181,12 +190,16 @@ pub fn anna() -> Author {
     Author::User("anna".into())
 }
 
+pub fn person(id: &str) -> Person {
+    Person { id: id.into(), name: id.into() }
+}
+
 pub fn op(id: impl std::fmt::Display) -> OpId {
     OpId::parse(&id.to_string()).unwrap()
 }
 
 pub fn says(text: impl Into<String>) -> EntryKind {
-    EntryKind::User { text: text.into(), attachments: Vec::new(), delivery: Delivery::Queued }
+    EntryKind::User { text: text.into(), attachments: Vec::new(), delivery: Delivery::Queued, author: None }
 }
 
 pub fn writes(text: &str) -> EntryKind {
