@@ -345,8 +345,9 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   that is assigned (`password=…`) or quoted (`"password": "…"`). What stays visible, and is **stored like that**:
   `token="$(…)"`, paths, addresses, branches, shorter values, words such as `required` or `production`, names of
   variables (`token=access_token`), and the value after an option and a space (`--api-key …`). Without a digit
-  in it, so does the unquoted word in `password: word`, which may be a sentence, and the value of `--secret=`
-  and of a field `secret` or `credentials`, which may say which stored secret is meant. An edit is always shown as a whole.
+  in it, so does an unquoted word that may be a sentence or code (`password: word`, `password = word`,
+  `token=getpass()`, `login(token=header)`, `password==word`), and the value of `--secret=` and of a field `secret`
+  or `credentials`, which may say which stored secret is meant. An edit is always shown as a whole.
 - A permission the agent asks for between two turns is refused, and a notice says so: nobody may be there, and
   the next message must not wait for it.
 

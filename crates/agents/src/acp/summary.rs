@@ -76,8 +76,9 @@ static REFERENCE_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("^{REF
 static REFERENCE_LEAD: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(r#"(?:--{REFERENCE}[ \t]*=|(?:^|[^A-Za-z0-9_.-]){REFERENCE}(?:\\?["'])?[ \t]*:)[ \t]*$"#))
 });
-/// The end of `name: `, which in a sentence has any word after it.
-static PROSE_LEAD: LazyLock<Regex> = LazyLock::new(|| pattern(r#"[^"' \t][ \t]*:[ \t]+$"#));
+/// The end of `name: `, which in a sentence has any word after it, and of
+/// `name = `, which in code has the name of a variable or a function.
+static LOOSE_LEAD: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(?:[^"' \t][ \t]*:[ \t]+|[ \t]=[ \t]*)$"#));
 /// What stands for a credential, or is a setting: whoever allows a call may
 /// need to see it. The last two are names of variables, as in
 /// `token=access_token` and `token=%TOKEN%`.
@@ -85,7 +86,7 @@ static ORDINARY: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
         "^=*(?:required|optional|default|missing|invalid|expired|unknown|undefined|enabled|disabled|hidden|masked|\
          redacted|string|boolean|prompt|refresh|bearer|include|same-origin|production|staging|development|testing|\
-         example|public|private|(?:[a-z_-]*[_-])?{REQUEST_NAME}|%[a-z_-]+%)$"
+         example|public|private|(?:[a-z_]*_)?{REQUEST_NAME}|%[a-z_-]+%)$"
     ))
 });
 
@@ -110,7 +111,9 @@ pub fn redact_request(text: &str) -> String {
     let shown = PLAIN_SECRET.replace_all(&shown, |c: &Captures<'_>| {
         let word = c[2].trim_matches(['"', '\'']);
         let is_quoted = word.len() < c[2].len();
-        let is_unclear = REFERENCE_LEAD.is_match(&c[1]) || (!is_quoted && PROSE_LEAD.is_match(&c[1]));
+        // As in `token=getpass()`, `login(token=header)` and `password==repeated`.
+        let is_code = || word.starts_with('=') || shown[c.get_match().end()..].starts_with(['(', ')']);
+        let is_unclear = REFERENCE_LEAD.is_match(&c[1]) || (!is_quoted && (LOOSE_LEAD.is_match(&c[1]) || is_code()));
         let is_secret = if is_unclear { is_credential(word) } else { is_given(word) };
         match is_secret {
             true => format!("{}{REDACTED}", &c[1]),
@@ -274,6 +277,13 @@ mod tests {
             ("password", r#"{"NAME": "required"}"#),
             ("password", "Change the NAME: whoever has it can log in"),
             ("password", "run --NAME-file path"),
+            ("credential", "NAME = destroyEverything()"),
+            ("token", "const NAME = generateToken(user);"),
+            ("token", "const NAME = authHeader;"),
+            ("password", "connect(NAME=getpass())"),
+            ("token", "login(user, NAME=header)"),
+            ("password", "if (NAME==confirmation) {"),
+            ("password", "if (NAME == confirmation) {"),
             ("secret", "gcloud delete --NAME=payments-live"),
             ("secret", r#"{"NAME": "payments-live"}"#),
         ] {
@@ -308,6 +318,9 @@ mod tests {
             ("passwd", "run --NAME=correct-horse;ls"),
             ("API_TOKEN", "NAME=correcthorse run"),
             ("SECRET", "NAME='correcthorse' run"),
+            ("password", "run --NAME=correct-horse-password"),
+            ("password", r#"NAME = "correcthorse";"#),
+            ("password", r#"login(NAME="correcthorse")"#),
             ("password", r#"curl -d '{"NAME": "correcthorse"}' x"#),
             ("client_secret", r#"{NAME: "correcthorse"}"#),
         ] {
