@@ -10,6 +10,7 @@ description = "Persistent development chat sessions: transcript, plan and live c
 # Of carrier's crates only carrier-core, so that the chat can move into a server
 # or repository of its own; tests/it/dependencies.rs checks it.
 [dependencies]
+async-trait.workspace = true
 carrier-core.workspace = true
 chrono.workspace = true
 futures.workspace = true
@@ -21,7 +22,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 carrier-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -56,16 +56,7 @@ impl Session<'_> {
         self.desk.announce(self.job).await?;
         self.address = self.site.start(self.job).await?;
         self.connect().await?;
-        let (binding, base_url) = self.site.audience(self.job);
-        self.issued = self.desk.issue(self.job, binding, &base_url).await?;
-        if !self.issued.withheld.is_empty() {
-            let names = self.issued.withheld.join(", ");
-            self.note(format!(
-                "MCP servers that need a carrier credential are not offered to a runner (enable MCP_BROKER_ENABLED to \
-                 broker them): {names}"
-            ))
-            .await;
-        }
+        self.take_grants().await?;
         let earlier = self.checkpoint.clone();
         if let Some(checkpoint) = &earlier {
             if let Some(session_id) = &checkpoint.session_id {
@@ -81,6 +72,20 @@ impl Session<'_> {
             text = format!("{text}\n\n{}", checkpoint.note());
         }
         self.prompt(text).await
+    }
+
+    pub(super) async fn take_grants(&mut self) -> Result<()> {
+        let (binding, base_url) = self.site.audience(self.job);
+        self.issued = self.desk.issue(self.job, binding, &base_url).await?;
+        if !self.issued.withheld.is_empty() {
+            let names = self.issued.withheld.join(", ");
+            self.note(format!(
+                "MCP servers that need a carrier credential are not offered to a runner (enable MCP_BROKER_ENABLED to \
+                 broker them): {names}"
+            ))
+            .await;
+        }
+        Ok(())
     }
 
     /// Say on the run that the step waits for its machine.

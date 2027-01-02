@@ -84,6 +84,22 @@ GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and
 POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
+# Chat sessions (see "Chat sessions" below); permission CHAT_SESSIONS
+GET    /api/v1/chat2/capabilities             {user_id, features}; what is not listed does not exist
+GET    /api/v1/chat2/agents                   agents the caller may use, their models, whether each can start now
+GET    /api/v1/chat2/sessions                 the caller's sessions, those that need them first
+POST   /api/v1/chat2/sessions                 body {op_id, title, goal?, project?, agent: {id, model?}}
+GET    /api/v1/chat2/sessions/{id}            {session, plan, entries, cursor}; the newest entries
+PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?}
+DELETE /api/v1/chat2/sessions/{id}            close it: the agent ends, what was written stays readable
+GET    /api/v1/chat2/sessions/{id}/entries    a page in order: before=<pos> or after=<pos>, limit (at most 100); the newest without either
+GET    /api/v1/chat2/sessions/{id}/entries/{entry}/output  the whole of a long text, as text/plain
+GET    /api/v1/chat2/sessions/{id}/events     live changes after cursor=<cursor>, a stream
+POST   /api/v1/chat2/sessions/{id}/messages   body {op_id, text, mode?}; mode queue (default) or now
+POST   /api/v1/chat2/sessions/{id}/interrupt  body {op_id}; end the turn
+POST   /api/v1/chat2/sessions/{id}/answers    body {op_id, entry, answer}; to a permission, by the id of an option
+POST   /api/v1/chat2/sessions/{id}/seen       body {op_id, pos, plan_rev}; how far the caller has read
+
 # Data-source deletion approvals
 GET    /api/v1/approvals                      list cases (status / workflow / datasource / run filters)
 GET    /api/v1/approvals/pending/count        what the caller can answer: {count, runs}, cases and waiting runs
@@ -294,6 +310,40 @@ restart. Closing the connection ends the turn. Lines that begin with `:` keep th
 carry nothing.
 
 [Chat](chat.md) describes the settings, caps and drafts.
+
+## Chat sessions
+
+Long work with one agent on a connected machine (`default_runtime: runner`, ACP). The session, its
+messages and its directory on the machine stay until it is closed; the agent's concurrency slot is held
+only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no features in `capabilities`);
+[Access control](access-control.md#chat-sessions) says who may use them.
+
+- Every POST carries an `op_id` its client made: 1 to 64 letters, digits, `-` or `_`. Repeating a request
+  answers with the first result; the same `op_id` with another body is a 409.
+- Messages wait in the order they came, at most 20. `mode: now` puts one first and interrupts the turn.
+  After a failure or a spent quota the queue waits until the user writes again. So it does when the user
+  may not use the agent any more by the time a message is to be sent; a notice says so.
+- When the agent cannot be started right now, because its machine is busy or answers late, that is tried again
+  for ten minutes from when the message was written; then the session fails with a notice.
+- `open_entries` of a session are the questions that wait for the user. An interrupt calls them off.
+- `events` is `text/event-stream`. Each event is `id: <cursor>` and `data: {"event", "data"}` with the
+  event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment
+  `: ping` comes after 15 s of silence. The stream ends after 15 minutes: connect again with the last cursor.
+- Closing a session takes the agent's grants at once. When its machine is offline or connected to another
+  process, the agent is ended once it can be reached; until then its directory stays. With the
+  next message an agent whose definition changed is started anew, in the same session if it still is on the
+  same machine. One that moved loses its grants then, but when its old machine is offline, it ends only by the
+  idle time of acp-web-proxy.
+- Secrets carrier knows, and what looks like one by its format or its name (`API_TOKEN=…`, `password: …`,
+  `"token": "…"`, `Authorization: …`), are masked in everything the agent says before it is stored, in errors too. Text that
+  could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in
+  part. What the user writes is kept and sent to the agent as it is.
+- A permission request shows everything the agent says about the call, and says so when it is cut (at 16384
+  characters). There a value is hidden by its name only if it can be nothing but a credential:
+  `token="$(…)"`, `--api-key …`, paths, addresses, branches and plain words stay visible, because nobody should
+  allow what they cannot see. An edit is always shown as a whole.
+- A permission the agent asks for between two turns is refused, and a notice says so: nobody may be there, and
+  the next message must not wait for it.
 
 ## Settings
 

@@ -206,6 +206,11 @@ fn presence_key(runner_id: &str) -> String {
     format!("runner-online:{runner_id}")
 }
 
+/// Whether a machine refused because it does not have the connection any more.
+fn is_gone(refusal: &str) -> bool {
+    refusal.contains("unknown connection") || refusal.contains("has ended")
+}
+
 impl RunnerHub {
     /// `replica` names this process.
     pub fn new(replica: &str, runners: Arc<dyn Repository<Runner>>, leases: Arc<dyn LeaseStore>) -> Self {
@@ -294,6 +299,30 @@ impl RunnerHub {
         }
     }
 
+    /// Pretend the machine connected and does all it is asked. Returns that.
+    #[cfg(test)]
+    pub(crate) fn set_obedient(&self, runner_id: &str) -> Arc<Mutex<Vec<Value>>> {
+        self.set_answering(runner_id, json!({ "result": {} }))
+    }
+
+    /// The same for one that says `answer` to everything.
+    #[cfg(test)]
+    pub(crate) fn set_answering(&self, runner_id: &str, answer: Value) -> Arc<Mutex<Vec<Value>>> {
+        let (session, mut orders) = Session::new(runner_id);
+        assert!(self.attach(&session));
+        let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(message) = orders.messages.recv().await {
+                let mut answer = answer.clone();
+                answer["id"] = message["id"].clone();
+                session.answered(&answer);
+                lock(&log).push(message);
+            }
+        });
+        asked
+    }
+
     pub(super) async fn announce(&self, runner_id: &str) -> Result<()> {
         // Two replicas may both think they have it for a moment: no limit.
         self.leases.acquire(&presence_key(runner_id), &self.replica, u32::MAX, PRESENCE_TTL, Utc::now()).await.map(drop)
@@ -370,9 +399,7 @@ impl RunnerHub {
                 .ok()
                 .and_then(Result::ok)
                 .ok_or_else(|| DialError::Retry(format!("runner {runner_id} did not open the data socket"))),
-            Err(CallError::Refused(why)) if why.contains("unknown connection") || why.contains("has ended") => {
-                Err(DialError::Lost(format!("runner {runner_id}: {why}")))
-            }
+            Err(CallError::Refused(why)) if is_gone(&why) => Err(DialError::Lost(format!("runner {runner_id}: {why}"))),
             Err(error) => Err(DialError::Retry(format!("runner {runner_id}: {error}"))),
         };
         Ok(Opened { connection_id: Some(connection_id), socket: socket? })
@@ -388,10 +415,17 @@ impl RunnerHub {
         waiting.send(Box::new(socket.take_until(Box::pin(trust.cancelled_owned()))))
     }
 
-    /// Stop an agent on a machine. A machine that is gone stops it by itself.
-    pub async fn close_connection(&self, runner_id: &str, connection_id: &str) {
-        if let Err(error) = self.call(runner_id, "_proxy/close", json!({ "connection_id": connection_id })).await {
+    /// Stop an agent on a machine, if it has not ended already. False when the machine did not confirm it: it
+    /// may be gone, or connected to another process.
+    pub async fn close_connection(&self, runner_id: &str, connection_id: &str) -> bool {
+        let closed = self.call(runner_id, "_proxy/close", json!({ "connection_id": connection_id })).await;
+        if let Err(error) = &closed {
             tracing::debug!(runner_id, connection_id, %error, "could not close an agent connection");
+        }
+        match closed {
+            Ok(_) => true,
+            Err(CallError::Refused(why)) => is_gone(&why),
+            Err(_) => false,
         }
     }
 

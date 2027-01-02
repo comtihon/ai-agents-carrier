@@ -148,6 +148,8 @@ writableDirs:
 #   AUTH_ADMIN_ROLES: '["ops"]'            # unsandboxed python steps
 #   AUTH_SUPER_ADMIN_ROLES: '["platform"]' # see/manage everything + teams;
 #                                          # empty falls back to AUTH_ADMIN_ROLES
+#   AUTH_CHAT_SESSION_ROLES: '["dev"]'     # open chat sessions (a shell on the
+#                                          # agent's machine); empty: nobody
 #   AUTH_DENY_ROLES: '["customer"]'        # denies everything, even with an
 #                                          # allowed role; default: AFP's
 #                                          # customer roles, '[]' disables

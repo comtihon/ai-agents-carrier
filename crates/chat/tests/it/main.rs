@@ -2,7 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod dependencies;
+mod follower;
+mod machine;
 mod operations;
+mod owners;
 mod questions;
 mod readers;
 mod refusals;

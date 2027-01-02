@@ -16,6 +16,8 @@ use crate::testing::{agent_with, Bench};
 mod resume_tests;
 #[path = "session/role_tests.rs"]
 mod role_tests;
+#[path = "session/talk_tests.rs"]
+mod talk_tests;
 
 /// Instead of a message: the connection is gone.
 const HANGS_UP: &str = "hangs up";

@@ -47,6 +47,7 @@
 | `AUTH_DELETE_ROLES` | `[]` | Roles granted DELETE (`DELETE`, and the `delete_*` tools) |
 | `AUTH_ADMIN_ROLES` | `[]` | Roles granted ADMIN — `python` steps with `sandbox: false`, which run with the backend's environment and rights. Keep this narrowest |
 | `AUTH_SUPER_ADMIN_ROLES` | `[]` → `AUTH_ADMIN_ROLES` | Roles granted SUPER_ADMIN — system-wide visibility (every private and team resource, every run) and team management. Empty falls back to `AUTH_ADMIN_ROLES`; set it when ADMIN is a broad operations role |
+| `AUTH_CHAT_SESSION_ROLES` | `[]` | Roles that may open [chat sessions](access-control.md#chat-sessions), which are as good as a shell on the machine of the agent. Empty = nobody, also with `AUTH_ENFORCE_PERMISSIONS=false`; no other role includes it |
 | `AUTH_DENY_ROLES` | `["CLIENT", "CLIENT_ADMIN", "CLIENT_PROJECT_MANAGER", "CLIENT_VIEWER", "ORG_USER_MANAGER"]` | Roles that deny everything, even alongside an allowed role — the customer roles of an identity provider shared with staff. Checked before the lists above, and against the token's roles even when a login script replaces them. `[]` disables it |
 | `AUTH_LOGIN_SCRIPT` | — | JavaScript run when a user logs in, to derive their roles, profile and team from the token (see [Login script](access-control.md#login-script)) |
 | `AUTH_LOGIN_SCRIPT_PATH` | — | Path to a file holding the login script, e.g. a mounted ConfigMap. Set this or `AUTH_LOGIN_SCRIPT`, not both: startup fails if both are set |
@@ -113,6 +114,12 @@
 | `USAGE_LIMIT_RESUME_MARGIN_SECONDS` | `120` | Added to the reset time before the quota queue resumes a parked run |
 | `QUOTA_RETRY_SECONDS` | `3600` | A runtime out of quota that gave no reset time (or out of credits) is tried again after this long, and again after each failed try |
 | `QUOTA_QUEUE_TICK_SECONDS` | `30` | How often the quota queue looks for locks that are due (min 5) |
+
+## Chat sessions
+
+| Variable | Default | Description |
+|---|---|---|
+| `CHAT_SESSIONS_ENABLED` | `false` | Let people work with agents on connected machines in [chat sessions](api.md#chat-sessions). Each is as good as a shell on the machine, so a role of `AUTH_CHAT_SESSION_ROLES` is needed as well |
 
 ## Templates
 

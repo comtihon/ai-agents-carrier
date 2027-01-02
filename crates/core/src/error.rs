@@ -45,6 +45,24 @@ impl Error {
         Self::NotFound(format!("{kind} '{id}' not found"))
     }
 
+    /// The same refusal in other words.
+    #[must_use]
+    pub fn map_text(self, change: impl FnOnce(&str) -> String) -> Self {
+        let text = change(&self.to_string());
+        match self {
+            Self::BadRequest(_) => Self::BadRequest(text),
+            Self::Unauthorized(_) => Self::Unauthorized(text),
+            Self::Forbidden(_) => Self::Forbidden(text),
+            Self::NotFound(_) => Self::NotFound(text),
+            Self::Conflict(_) => Self::Conflict(text),
+            Self::Invalid(_) => Self::Invalid(text),
+            Self::Exhausted(_) => Self::Exhausted(text),
+            Self::Unavailable(_) => Self::Unavailable(text),
+            Self::Upstream(_) => Self::Upstream(text),
+            Self::Internal(_) => Self::Internal(text),
+        }
+    }
+
     pub fn is_transient(&self) -> bool {
         matches!(self, Self::Unavailable(_))
     }
