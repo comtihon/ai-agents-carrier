@@ -1,8 +1,10 @@
 //! Who answers what an agent asks in a session of several people.
 
+use std::time::Duration;
+
 use carrier_chat::{
-    AgentChoice, Answer, EntryKind, GivenAnswer, NewAsk, NewChat, PermissionOption, Question, RunReport, SessionState,
-    Update,
+    AgentChoice, Answer, End, EntryKind, GivenAnswer, NewAsk, NewChat, PermissionOption, Question, RunReport,
+    SessionState, Update,
 };
 use carrier_core::model::{Caller, RunStatus, Visibility};
 use carrier_core::{json, Error, Value};
@@ -28,6 +30,49 @@ async fn only_the_person_it_works_for_answers_the_assistant() {
     until(&machine, "answer", |agent| agent.answers == [(json!("q1"), Some("this".into()))]).await;
     let late = process.chats.answer(&anna, &id, &op("c"), &entry, answer("this")).await;
     assert!(matches!(&late, Err(Error::Conflict(text)) if text == "Ben has already answered"), "{late:?}");
+}
+
+/// Who may not answer cannot make it go away either.
+#[tokio::test(start_paused = true)]
+async fn a_question_waits_for_who_was_asked_whatever_others_write() {
+    let (world, machine) = (world(), people());
+    let process = Process::start(&world, &machine);
+    let id = begun(&process, &machine, Visibility::Team).await;
+    let asked = async |text: &str, sent: usize| {
+        says(&process, &machine, "ben", &id, text).await;
+        until(&machine, "prompt", |agent| agent.prompts.len() == sent).await;
+        question(&process, &machine, &id).await
+    };
+    let some_time = || tokio::time::sleep(Duration::from_secs(60));
+
+    let entry = asked("one", 1).await;
+    says(&process, &machine, "anna", &id, "two").await;
+    some_time().await;
+    assert!(machine.agent().answers.is_empty(), "{:?}", machine.agent().answers);
+    let given = process.chats.answer(&machine.writer("ben"), &id, &op("b"), &entry, answer("this")).await;
+    assert_eq!(json!(given.unwrap())["answers"], json!(["this"]));
+    until(&machine, "answer", |agent| agent.answers == [(json!("q1"), Some("this".into()))]).await;
+    machine.says(Update::Ended(End::Done));
+    until(&machine, "what waited", |agent| agent.prompts == ["one", "two"]).await;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::Idle).await;
+
+    // Their own message says that they will not answer.
+    asked("three", 3).await;
+    says(&process, &machine, "ben", &id, "never-mind").await;
+    until(&machine, "no answer", |agent| agent.answers.last() == Some(&(json!("q1"), None))).await;
+    machine.says(Update::Ended(End::Done));
+    until(&machine, "their message", |agent| agent.prompts.len() == 4).await;
+    machine.says(Update::Ended(End::Done));
+    process.reaches(&id, SessionState::Idle).await;
+
+    // Nobody waits for an answer that cannot come.
+    asked("four", 5).await;
+    says(&process, &machine, "anna", &id, "five").await;
+    some_time().await;
+    assert_eq!(machine.agent().prompts.len(), 5);
+    machine.agent().gone.insert("ben".into());
+    until(&machine, "what waited", |agent| agent.prompts.last().is_some_and(|last| last == "five")).await;
 }
 
 /// The agent on a machine has its own rights, so this takes no more than the

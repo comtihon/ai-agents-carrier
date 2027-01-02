@@ -362,7 +362,7 @@ Sessions with the assistant:
 - A tool call is an entry of the kind `tool`: its name as `title`, the arguments as `input`, the result as `output`.
 - A question is an entry `{kind: "question", questions: [{question, options}], answers}`. Answer with one text for each, in
   their order. `answers` is `null` while it waits and `[]` when it was called off: by an interrupt, or by another message
-  instead of an answer.
+  of the person who was asked, instead of an answer. What others write waits until then.
 - The event `draft` has `{workflow_id, is_new, revision, message, changes, definition}`, as `workflow_draft` of `/chat`.
   After a restart it may come twice. `drafts` of a session are the ids of the workflows drafted in it, the latest last,
   without those published or discarded since; the drafts themselves are at `/drafts/workflows/{id}`. Secrets are masked

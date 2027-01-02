@@ -196,6 +196,14 @@ impl StoredSession {
             && !self.is_closed()
     }
 
+    /// Whether the one the turn is for wrote something else instead of answering
+    /// its questions. What others write waits behind them.
+    pub(crate) fn gives_no_answer(&self) -> bool {
+        let Some(turn) = &self.work.turn else { return false };
+        let mut messages = self.work.queue.iter().filter(|queued| queued.run.is_none());
+        messages.any(|queued| self.writer(&queued.by) == self.writer(&turn.by))
+    }
+
     /// Runs to look at. None once it is closed, which is for good: what they ask
     /// and tell has no place any more, and one may wait for a person forever.
     pub(crate) fn has_open_runs(&self) -> bool {

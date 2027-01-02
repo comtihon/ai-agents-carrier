@@ -19,7 +19,7 @@ use crate::chat::{Chat, TurnEnd};
 use crate::chats::OpenChat;
 use crate::entry::{EntryKind, NoticeLevel};
 use crate::lease::Lease;
-use crate::session::{Queued, SessionState, StoredSession, Threads, Turn, Work};
+use crate::session::{Queued, SessionState, StoredSession, Threads, Turn};
 
 mod hearing;
 
@@ -168,7 +168,7 @@ impl Follower {
             return Ok(Next::Leave);
         }
         let is_interrupted = turn.interrupted.is_some();
-        self.pass_answers(&stored.work, is_interrupted).await?;
+        self.pass_answers(stored, is_interrupted).await?;
         if let Some(live) = self.live.as_mut().filter(|_| is_interrupted && self.stop_by.is_none()) {
             self.stop_by = Some(Instant::now() + CANCEL_GRACE);
             if let Err(error) = live.link.interrupt().await {
@@ -393,10 +393,10 @@ impl Follower {
 
     /// Give the agent the answers it waits for. In a turn that is to end,
     /// questions without one are called off, as the protocol asks for. Another
-    /// message is no answer to a question, but says that none will come.
-    async fn pass_answers(&mut self, work: &Work, call_off: bool) -> Result<()> {
-        for ask in &work.asks {
-            let call_off = call_off || (ask.is_question && work.has_message());
+    /// message of who was asked is no answer, but says that none will come.
+    async fn pass_answers(&mut self, stored: &StoredSession, call_off: bool) -> Result<()> {
+        for ask in &stored.work.asks {
+            let call_off = call_off || (ask.is_question && stored.gives_no_answer());
             let Some(answer) = self.chat().answer_to(ask, call_off).await? else { continue };
             let Some(live) = &mut self.live else { return Ok(()) };
             match live.link.answer(&ask.request, answer.as_ref()).await {
