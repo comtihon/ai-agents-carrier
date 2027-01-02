@@ -46,6 +46,8 @@ pub(crate) struct Scope {
     /// Somebody does something with a `proposed_solution`.
     pub wants_solution: bool,
     pub request: String,
+    /// Job → what only it gets. Not in the record: it can be long.
+    pub contexts: BTreeMap<String, String>,
     pub roster: String,
     /// Agent → the quota it shares with others.
     pub keys: BTreeMap<String, String>,

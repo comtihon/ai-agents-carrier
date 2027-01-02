@@ -132,6 +132,47 @@ async fn a_researcher_that_fails_does_not_stop_the_review() {
     }
 }
 
+/// A validator next to it must not be influenced by what only the other got.
+#[tokio::test]
+async fn a_job_alone_gets_its_context() {
+    let plan = |context: Value| {
+        let job = |id: &str| json!({"id": id, "category": "validation", "agent_id": "tester", "prompt": "Check {it}."});
+        json!({"automation": "bypass", "plan": [with(job("bugs"), json!({"context": context})), job("review")]})
+    };
+    let chosen = json!([
+        // Cannot be told: there is no such key.
+        {"when": "trigger_payload['none']['x'] == 1", "text": "unknown"},
+        {"when": "trigger_payload['old'] == True", "text": "old"},
+        {"when": "trigger_payload['old'] == False", "text": "new: {trigger_payload.diff}"},
+        {"text": "nothing"},
+    ]);
+    for (context, diff, expected) in [
+        (chosen.clone(), json!("+{trigger_payload.old}"), json!("new: +{trigger_payload.old}")),
+        (json!("{trigger_payload.diff}"), json!("+1"), json!("+1")),
+        (json!("{trigger_payload.diff}"), json!(""), Value::Null),
+        (json!(null), json!("+1"), Value::Null),
+    ] {
+        let world = World::new().await;
+        ["bugs", "review"].iter().for_each(|job| world.workers.will(job, passes()));
+        let trigger = json!({"old": false, "diff": diff});
+        let id = world.start_with(json!([step(plan(context))]), json!({}), trigger).await;
+        let run = world.settled(&id).await;
+        completed(&run);
+        let input = world.workers.input("bugs", 1);
+        assert_eq!((&input["context"], &input["task"]), (&expected, &json!("Check {it}.")));
+        // The agent gets only the input that its step names.
+        let mapping = &world.workers.task("bugs", 1).step.config["input_mapping"];
+        assert_eq!(mapping.get("context").is_some(), !expected.is_null());
+        assert!(world.workers.input("review", 1).get("context").is_none());
+        assert!(!json!(record(&run)).to_string().contains("new: +"));
+    }
+
+    let refused = carrier_dynamic::DynamicConfig::of(
+        &serde_json::from_value(step(plan(json!([{"when": "a ==", "text": "x"}])))).unwrap(),
+    );
+    assert!(refused.unwrap_err().to_string().contains("plan: job 'bugs': context: when: "));
+}
+
 #[tokio::test]
 async fn repositories_come_from_the_event_or_the_step_fails() {
     let world = shipped().await;
