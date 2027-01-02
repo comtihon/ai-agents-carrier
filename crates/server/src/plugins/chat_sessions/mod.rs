@@ -84,8 +84,12 @@ impl Plugin for ChatSessionsPlugin {
             };
             let (toolbox, links) = (Arc::clone(&self.toolbox), Arc::clone(&self.links));
             let assistant = Assistant::new(base, toolbox, links, Arc::clone(&self.process));
+            let known = Arc::clone(&assistant.chats);
             let backend = Answerers { assistant, machines };
-            Arc::new(Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend)))
+            let chats = Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend));
+            let chats = Arc::new(chats);
+            let _ = known.set(Arc::downgrade(&chats));
+            chats
         });
         let background = chats.iter().map(|chats| Arc::new(Following(Arc::clone(chats))) as _).collect();
         let routes = routes::routes().under(&settings.app.api_prefix).provide(Service { chats, has_machines });

@@ -549,3 +549,23 @@ async fn an_answer_counts_only_for_the_request_it_was_given_on() {
     world.runs.approve(&SYSTEM, &run.id, on(shown(&run))).await.unwrap();
     assert_eq!(world.settled(&run.id).await.status, RunStatus::Completed);
 }
+
+#[tokio::test]
+async fn nothing_but_its_user_starts_what_carrier_keeps_for_the_chat() {
+    let world = World::new();
+    let save = async |id: &str, managed_by: Option<&str>| {
+        let steps = json!([{"id": "ok", "type": "human_approval"}]);
+        world.save(json!({"id": id, "managed_by": managed_by, "owner_id": "eve", "steps": steps})).await;
+    };
+    let start = |id: &str| StartRun { workflow_id: id.into(), ..StartRun::default() };
+    save("chat-work-1", Some("chat")).await;
+    let unknown = Error::NotFound("Workflow 'chat-work-1' not found".into());
+    assert_eq!(world.runs.start(start("chat-work-1")).await, Err(unknown.clone()));
+    assert_eq!(world.runs.check("chat-work-1").await, Err(unknown));
+    let by_hand = world.runs.start_as(&user("eve", &[Permission::Write]), start("chat-work-1")).await;
+    assert!(matches!(by_hand, Err(Error::Forbidden(why)) if why.contains("started in the chat")));
+
+    // Somebody's own, from before the id was reserved.
+    save("chat-work-2", None).await;
+    world.runs.start(start("chat-work-2")).await.unwrap();
+}

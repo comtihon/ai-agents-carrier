@@ -35,6 +35,9 @@ pub struct AgentConfig {
     pub env_vars: Vec<EnvVar>,
     #[serde(deserialize_with = "or_default")]
     pub github_repositories: Vec<String>,
+    /// See [`crate::setup::SetupContext::github_read_only`]. Nothing but a
+    /// boolean is taken: what cannot be read must not mean "no".
+    pub github_read_only: bool,
     /// GitHub App that commits merges which bring workflow files along.
     #[serde(deserialize_with = "text")]
     pub github_fallback_app: Option<String>,

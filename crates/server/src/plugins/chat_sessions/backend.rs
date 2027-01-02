@@ -8,7 +8,7 @@ use carrier_auth::policy::AuthorizationPolicy;
 use carrier_auth::visibility::can_see;
 use carrier_chat::{
     Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Connection, Message, ModelOffer, Numbered,
-    Opened, Session, TurnSlot,
+    Opened, Session, TurnKind, TurnSlot,
 };
 use carrier_core::model::{AgentDefinition, Caller, Owned, Permission};
 use carrier_core::ports::Repository;
@@ -90,9 +90,10 @@ impl AgentBackend for MachineAgents {
         session: &Session,
         _: Option<&str>,
         since: DateTime<Utc>,
-        is_running: bool,
+        kind: TurnKind,
     ) -> Result<Admission> {
         let agent = chosen(session.agent.as_ref())?;
+        let is_running = kind == TurnKind::Running;
         let turn = self.conversations.turn(&session.id, &agent.id, since, is_running).await.map_err(masked)?;
         Ok(match turn {
             Turn::Granted(slot) => Admission::Granted(Box::new(Held(slot))),

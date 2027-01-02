@@ -14,6 +14,7 @@ use carrier_net::mask::masker;
 use carrier_steps::mcp_result_text;
 
 use super::allowed::Allowed;
+use super::work::{self, Work};
 use crate::drafts::{changes, Draft};
 use crate::plugins::management::{Ctx, Toolbox};
 
@@ -48,12 +49,27 @@ static ASK: LazyLock<ToolSpec> = LazyLock::new(|| ToolSpec {
     }),
 });
 
+/// What the tools are used for.
+#[derive(Clone)]
+pub enum Purpose {
+    /// The chat without sessions.
+    Page,
+    Session(Work),
+    /// To tell what came of a work. Nobody wrote anything, and what agents say
+    /// must not make the assistant do something: it can only read on.
+    Telling,
+}
+
+/// What it can use for [`Purpose::Telling`].
+const READING: [&str; 2] = ["get_run", "list_runs"];
+
 /// The tools of one turn, each run with the permissions of the caller.
 #[derive(Clone)]
 pub struct Tools {
     pub toolbox: Arc<Toolbox>,
     pub ctx: Ctx,
     pub allowed: Allowed,
+    pub purpose: Purpose,
 }
 
 /// The tools that change a draft, see [`crate::drafts`].
@@ -133,6 +149,7 @@ impl Tools {
             add_message(spec);
         }
         specs.push(ASK.clone());
+        specs.extend(work::specs());
         specs.extend(self.ctx.app.source_tools.list(Some(&self.grant().await?)).await?);
         specs.extend(self.memory_specs().await?);
         let connected = self.ctx.app.mcp.list().await.unwrap_or_else(|error| {
@@ -148,8 +165,13 @@ impl Tools {
         Ok(specs)
     }
 
-    fn may(&self, tool: &str) -> bool {
-        self.allowed.tool(tool, &*self.ctx.app.mcp)
+    pub(super) fn may(&self, tool: &str) -> bool {
+        let fits = match &self.purpose {
+            Purpose::Page => !work::is_tool(tool),
+            Purpose::Session(work) => !work::is_tool(tool) || work.may(&self.ctx.caller, tool),
+            Purpose::Telling => READING.contains(&tool),
+        };
+        fits && self.allowed.tool(tool, &*self.ctx.app.mcp)
     }
 
     /// Run a call. Whatever goes wrong is told to the model, which can try
@@ -157,8 +179,17 @@ impl Tools {
     pub async fn call(&self, call: &ToolCall) -> Called {
         // Models call tools they were not told about, too.
         if !self.may(&call.name) {
-            let why = format!("an administrator does not allow {} in the chat of this user", call.name);
+            let why = match self.purpose {
+                Purpose::Telling => "tell the user what came of the work; they say what happens next".to_owned(),
+                _ => format!("an administrator does not allow {} in the chat of this user", call.name),
+            };
             return Called::failed(&why);
+        }
+        if let (Purpose::Session(work), true) = (&self.purpose, work::is_tool(&call.name)) {
+            return match work.call(&self.ctx, call).await {
+                Ok(text) => Called { text, is_failed: false, drafted: None },
+                Err(error) => Called::failed(&error.to_string()),
+            };
         }
         if !EDITING.contains(&call.name.as_str()) {
             return self.run(call).await;

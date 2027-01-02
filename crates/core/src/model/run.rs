@@ -174,6 +174,12 @@ pub struct Run {
 }
 
 impl Run {
+    /// Started in the chat: see [`super::WorkflowDefinition::is_chat_work`].
+    pub fn is_chat_work(&self) -> bool {
+        let definition = self.workflow_definition.as_ref();
+        definition.and_then(|definition| definition["managed_by"].as_str()) == Some(super::CHAT_ORIGIN)
+    }
+
     pub fn new(id: impl Into<String>, graph_id: impl Into<String>, user_request: impl Into<String>) -> Self {
         let now = Utc::now();
         Self {

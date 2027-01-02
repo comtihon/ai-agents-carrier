@@ -38,6 +38,8 @@ const MAX_GOAL: usize = 2_000;
 const MAX_MESSAGE: usize = 256 * 1024;
 const MAX_ANSWERS: usize = 32 * 1024;
 
+mod runs;
+
 /// Whose sessions `caller` has. A key that several people know owns nothing:
 /// whoever has it could read what the others wrote.
 pub fn owner_of(caller: &Caller) -> Result<String> {
@@ -150,7 +152,7 @@ impl Chats {
         let views = stored.into_iter().filter(is_shown).map(|stored| async move {
             let plan = self.stores.plans.get(&stored.session.id).await?;
             let plan = plan.ok_or_else(|| Error::not_found("chat plan", &stored.session.id))?;
-            Ok::<_, Error>(SessionView::new(stored.session, &plan))
+            Ok::<_, Error>(SessionView::new(stored, &plan))
         });
         let mut views = try_join_all(views).await?;
         views.sort_by_key(|view| {
@@ -210,7 +212,7 @@ impl Chats {
             })
             .await?;
         let stored = open.chat.look().await?;
-        Ok(SessionView::new(stored.session, &open.chat.plan().await?))
+        Ok(SessionView::new(stored, &open.chat.plan().await?))
     }
 
     /// End the session for good; whoever follows it ends the agent. What was
@@ -286,7 +288,10 @@ impl Chats {
             if stored.is_closed() {
                 return Err(Error::Conflict("this session is closed".into()));
             }
-            open.chat.answer(entry, &answer, &by).await
+            match stored.run_that_asked(entry) {
+                Some((run, request)) => self.answer_run(caller, &open.chat, run, request, entry, &answer).await,
+                None => open.chat.answer(entry, &answer, &by).await,
+            }
         };
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, give).await?;
         self.tell(&open);

@@ -26,6 +26,7 @@ conformance!(
     abandoned_runs_are_found,
     recoveries_are_counted,
     patch_changes_single_fields,
+    a_mark_changes_with_the_fields_it_is_of,
     workspaces_are_kept_apart_from_updates,
     lists_filter_page_and_count,
     lists_leave_out_heavy_fields,
@@ -294,6 +295,23 @@ async fn recoveries_are_counted(store: Store) {
     assert_eq!(runs.count_recovery("r").await.unwrap(), 2);
     assert!(runs.get("r").await.unwrap().unwrap().last_recovery_at.is_some());
     assert!(matches!(runs.count_recovery("none").await, Err(Error::NotFound(_))));
+}
+
+async fn a_mark_changes_with_the_fields_it_is_of(store: Store) {
+    const FIELDS: [&str; 2] = ["status", "dynamic.work.jobs.status"];
+    let runs = store.runs();
+    runs.create(&run("r", "w", RunStatus::Running, 0)).await.unwrap();
+    let mark = async || runs.mark_of("r", &FIELDS).await.unwrap().unwrap();
+    let job = |status: &str, title: &str| {
+        object(json!({ "dynamic.work": { "jobs": [{ "status": status, "title": title }] } }))
+    };
+    runs.patch("r", job("running", "a")).await.unwrap();
+    let first = mark().await;
+    runs.patch("r", job("running", "b")).await.unwrap();
+    assert_eq!(mark().await, first);
+    runs.patch("r", job("finished", "b")).await.unwrap();
+    assert_ne!(mark().await, first);
+    assert_eq!(runs.mark_of("none", &FIELDS).await.unwrap(), None);
 }
 
 async fn patch_changes_single_fields(store: Store) {

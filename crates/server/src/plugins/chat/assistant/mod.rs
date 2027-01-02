@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use carrier_auth::directory::Directory;
 use carrier_auth::policy::AuthorizationPolicy;
 use carrier_chat::{
-    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, Opened, Session, SessionState, TurnSlot,
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Opened, RunReport, Session,
+    SessionRun, SessionState, TurnKind, TurnSlot,
 };
 use carrier_core::model::{Caller, Permission};
 use carrier_core::{json, Error, Result, Value};
@@ -24,10 +25,11 @@ use chrono::{DateTime, Utc};
 use self::link::Link;
 use self::teller::Teller;
 use super::allowed::Allowed;
-use super::meter::{blocked, Meter, Standing};
+use super::meter::{blocked, overspent, Meter, Standing};
 use super::thread::Threads;
-use super::tools::Tools;
+use super::tools::{Purpose, Tools};
 use super::turn::Turn;
+use super::work::{self, Follow, Said, Work};
 use crate::app::{Base, Process};
 use crate::plugins::management::{Ctx, Surface, Toolbox};
 use crate::plugins::{absent_caller, Links};
@@ -48,6 +50,9 @@ pub struct Assistant {
     policy: Arc<AuthorizationPolicy>,
     /// Set once the process is built.
     process: Arc<OnceLock<Weak<Process>>>,
+    /// The sessions it answers in. Set once they are built, with it.
+    pub chats: Arc<OnceLock<Weak<Chats>>>,
+    follow: Follow,
 }
 
 impl Assistant {
@@ -60,6 +65,8 @@ impl Assistant {
             directory: Arc::clone(&base.directory),
             policy: Arc::clone(&base.policy),
             process,
+            chats: Arc::default(),
+            follow: Follow { runs: base.store.runs(), agents: Arc::clone(&base.agents) },
         }
     }
 
@@ -73,16 +80,21 @@ impl Assistant {
         absent_caller(&self.directory, &self.policy, user, Permission::Write).await
     }
 
-    /// Why `caller` may write nothing now, if a cap is used up.
-    async fn refusal(&self, caller: &Caller) -> Result<Option<String>> {
+    /// Why there is no turn of `kind` for `caller` now, if a cap is used up.
+    async fn refusal(&self, caller: &Caller, kind: TurnKind) -> Result<Option<String>> {
         let settings = self.process()?.services.admin_settings.get::<ChatSettings>().await?;
         let standings = self.meter.standings(&settings, caller.subject()).await?;
-        Ok(blocked(&standings).map(Standing::refusal))
+        let cap = match kind {
+            TurnKind::Message => blocked(&standings),
+            TurnKind::Result => overspent(&standings),
+            TurnKind::Running => None,
+        };
+        Ok(cap.map(Standing::refusal))
     }
 
-    /// A turn for a message of `user`, with the settings and permissions of
-    /// now.
-    async fn turn(&self, user: Option<&str>, teller: Teller) -> Result<Turn<Teller>> {
+    /// A turn of `session` for a message of `user`, with the settings and
+    /// permissions of now. `run`: to tell what came of it.
+    async fn turn(&self, session: &str, user: Option<&str>, run: Option<&str>, teller: Teller) -> Result<Turn<Teller>> {
         let (process, caller) = (self.process()?, self.writer(user).await?);
         let settings = process.services.admin_settings.get::<ChatSettings>().await?;
         let allowed = Allowed::new(settings.tools_for(caller.subject()));
@@ -93,11 +105,17 @@ impl Assistant {
             caller,
             surface: Surface::Chat,
         };
+        let chats = self.chats.get().and_then(Weak::upgrade);
+        let chats = chats.ok_or_else(|| Error::Unavailable("carrier is stopping".into()))?;
+        let purpose = match run {
+            Some(_) => Purpose::Telling,
+            None => Purpose::Session(Work { chats, session: session.to_owned(), rules: settings.work }),
+        };
         Ok(Turn {
             threads: self.threads.clone(),
             meter: self.meter.clone(),
             settings,
-            tools: Tools { toolbox: Arc::clone(&self.toolbox), ctx, allowed },
+            tools: Tools { toolbox: Arc::clone(&self.toolbox), ctx, allowed, purpose },
             listener: teller,
         })
     }
@@ -127,7 +145,7 @@ impl AgentBackend for Assistant {
 
     /// Not a 429: trying again at once is of no use.
     async fn check_message(&self, caller: &Caller, _: Option<&AgentChoice>) -> Result<()> {
-        self.refusal(caller).await?.map_or(Ok(()), |why| Err(Error::Conflict(why)))
+        self.refusal(caller, TurnKind::Message).await?.map_or(Ok(()), |why| Err(Error::Conflict(why)))
     }
 
     fn written(&self, _: Option<&AgentChoice>, text: String) -> String {
@@ -135,14 +153,16 @@ impl AgentBackend for Assistant {
     }
 
     /// Caps also hold up a message that waited, but not an answer that is going
-    /// on.
-    async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, is_running: bool) -> Result<Admission> {
-        if !is_running {
-            let caller = self.writer(user).await.map_err(masked)?;
-            if let Some(why) = self.refusal(&caller).await.map_err(masked)? {
-                let why = format!("{why}. Your message waits, and is sent when you write again after that.");
-                return Ok(Admission::OutOfQuota(why));
-            }
+    /// on. Nobody wrote a message for a result.
+    async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, kind: TurnKind) -> Result<Admission> {
+        let waits = match kind {
+            TurnKind::Message => "Your message waits, and is sent",
+            TurnKind::Result => "What came of the work waits, and is told",
+            TurnKind::Running => return Ok(Admission::Granted(Box::new(Place))),
+        };
+        let caller = self.writer(user).await.map_err(masked)?;
+        if let Some(why) = self.refusal(&caller, kind).await.map_err(masked)? {
+            return Ok(Admission::OutOfQuota(format!("{why}. {waits} when you write again after that.")));
         }
         Ok(Admission::Granted(Box::new(Place)))
     }
@@ -176,6 +196,18 @@ impl AgentBackend for Assistant {
             self.threads.0.delete(&session.id).await?;
         }
         Ok(None)
+    }
+
+    async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
+        self.follow.look(run).await
+    }
+
+    async fn answer_run(&self, caller: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        // By the login token of whoever answers, as on the page of the run.
+        let mut said = Said::from(answer);
+        said.is_by_person = matches!(caller, Caller::User { .. });
+        let services = &self.process()?.services;
+        work::answer(services, caller, run_id, request, said).await.map_err(masked)
     }
 }
 

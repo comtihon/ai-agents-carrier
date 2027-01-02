@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 mod ops;
+mod runs;
 
 pub use ops::{ItemUpdate, NewItem, PlanOp};
 
@@ -72,10 +73,22 @@ pub struct PlanItem {
     pub question: Option<String>,
     pub files: Vec<String>,
     pub commits: Vec<String>,
+    /// Who does it, when it is a job of a run.
+    pub agent: Option<ItemAgent>,
+    /// The item is this run, or a job of it. Carrier keeps it as the run is.
+    pub run_id: Option<String>,
+    /// Which job of the run; `None`: all of it.
+    pub job_id: Option<String>,
     /// The end of the transcript when work on it began…
     pub first_pos: Option<u64>,
     /// …and when it ended.
     pub last_pos: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemAgent {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,16 +160,26 @@ impl Plan {
     }
 
     /// The item being worked on: the first active one none of whose children
-    /// is.
+    /// is. Also one of a run, such as a job an agent is at: clients show what
+    /// happens, whoever does it.
     pub fn current(&self) -> Option<&PlanItem> {
-        let has_active_child =
-            |id: &str| self.items.iter().any(|i| i.status.is_active() && i.parent.as_deref() == Some(id));
-        self.items.iter().find(|item| item.status.is_active() && !has_active_child(&item.id))
+        self.innermost(|_| true)
     }
 
-    /// The current item waits for the answer to `question`.
+    /// [`Self::current`] of what the assistant does itself: it works beside its
+    /// runs, not on them, and what those wait for their own questions say.
+    pub(crate) fn current_of_assistant(&self) -> Option<&PlanItem> {
+        self.innermost(|item| item.run_id.is_none())
+    }
+
+    fn innermost(&self, counts: impl Fn(&PlanItem) -> bool) -> Option<&PlanItem> {
+        let active = || self.items.iter().filter(|item| item.status.is_active() && counts(item));
+        active().find(|item| active().all(|other| other.parent.as_ref() != Some(&item.id)))
+    }
+
+    /// What the assistant works on waits for the answer to `question`.
     pub(crate) fn ask(&mut self, question: &str, occasion: &Occasion) {
-        let Some(id) = self.current().map(|item| item.id.clone()) else { return };
+        let Some(id) = self.current_of_assistant().map(|item| item.id.clone()) else { return };
         let mut next = self.clone();
         for item in next.items.iter_mut().filter(|i| i.id == id && i.status == ItemStatus::InProgress) {
             item.status = ItemStatus::NeedsHuman;
@@ -168,7 +191,7 @@ impl Plan {
     /// Nothing is open any more: work goes on.
     pub(crate) fn answered(&mut self, occasion: &Occasion) {
         let mut next = self.clone();
-        for item in next.items.iter_mut().filter(|i| i.status == ItemStatus::NeedsHuman) {
+        for item in next.items.iter_mut().filter(|i| i.status == ItemStatus::NeedsHuman && i.run_id.is_none()) {
             item.status = ItemStatus::InProgress;
             item.question = None;
         }

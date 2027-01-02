@@ -28,11 +28,13 @@ mod once;
 mod origin;
 mod pages;
 mod plan;
+mod run;
 mod session;
 
 pub use answer::Answer;
 pub use backend::{
-    Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnSlot, Update,
+    Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnKind, TurnSlot,
+    Update,
 };
 pub use changes::{Change, Frame, ToolUpdate};
 pub use chat::{Chat, ChatStores, NewSession, Snapshot};
@@ -45,5 +47,8 @@ pub use event::{Append, Cursor, Event};
 pub use live::LiveLog;
 pub use once::{OpId, Operations};
 pub use pages::EntryPage;
-pub use plan::{Author, CurrentItem, ItemStatus, ItemUpdate, NewItem, Plan, PlanChange, PlanItem, PlanOp, PlanSummary};
+pub use plan::{
+    Author, CurrentItem, ItemAgent, ItemStatus, ItemUpdate, NewItem, Plan, PlanChange, PlanItem, PlanOp, PlanSummary,
+};
+pub use run::{GivenAnswer, NewAsk, RunAsk, RunJob, RunReport, SessionRun, WorkView};
 pub use session::{AgentChoice, Connection, Seen, Session, SessionState, SessionView, StoredSession};

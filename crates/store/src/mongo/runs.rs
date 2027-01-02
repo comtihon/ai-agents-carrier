@@ -170,6 +170,12 @@ impl RunStore for MongoRunStore {
         Ok(result.deleted_count == 1)
     }
 
+    async fn mark_of(&self, id: &str, fields: &[&str]) -> Result<Option<String>> {
+        let only: Document = fields.iter().map(|field| ((*field).to_owned(), Bson::Int32(1))).collect();
+        let found = self.runs.find_one(doc! {"_id": id}).projection(only).await.map_err(fault(&what(id)))?;
+        Ok(found.map(|Row(found)| found.to_string()))
+    }
+
     async fn list(&self, filter: &RunFilter) -> Result<(Vec<RunSummary>, u64)> {
         let query = to_filter(filter)?;
         let page = self

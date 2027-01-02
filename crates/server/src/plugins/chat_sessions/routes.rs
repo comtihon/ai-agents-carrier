@@ -31,9 +31,9 @@ const MAX_PAGE: u64 = 100;
 /// What both kinds of session can do.
 const SHARED: [&str; 2] = ["interrupt", "queue"];
 /// What sessions with the assistant have besides.
-const ASSISTANT: [&str; 3] = ["assistant", "questions", "drafts"];
+const ASSISTANT: &[&str] = &["assistant", "questions", "drafts", "work"];
 /// What sessions with an agent on a machine have besides.
-const MACHINES: [&str; 3] = ["agents", "permissions", "model"];
+const MACHINES: &[&str] = &["agents", "permissions", "model"];
 
 /// Who may read and write is what it is everywhere. A session on a machine
 /// takes more, which its backend checks.
@@ -103,8 +103,8 @@ async fn capabilities(User(caller): User, Extension(service): Chats) -> axum::Js
     };
     let may_chat = service.chats.is_some() && owner_of(&caller).is_ok();
     let parts = [
-        (may_chat && caller.has(Permission::Write), &ASSISTANT),
-        (may_chat && service.has_machines && caller.has(Permission::ChatSessions), &MACHINES),
+        (may_chat && caller.has(Permission::Write), ASSISTANT),
+        (may_chat && service.has_machines && caller.has(Permission::ChatSessions), MACHINES),
     ];
     let mut features: Vec<&str> =
         parts.into_iter().filter(|(is_on, _)| *is_on).flat_map(|(_, names)| names).copied().collect();

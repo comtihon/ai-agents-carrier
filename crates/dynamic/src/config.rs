@@ -358,6 +358,9 @@ pub struct DynamicConfig {
     /// What only a person can settle waits for them as an approval, instead of
     /// ending the step as `needs_human`. A rejection ends it that way.
     pub ask_when_stuck: bool,
+    /// Only somebody carrier knows approves what waits for a person; an open
+    /// link or a tool does not. Questions can be answered by any of them.
+    pub login_required: bool,
     pub limits: Limits,
     /// The meta-agent's LLM; `None` = the deployment's meta-LLM.
     pub dispatcher_provider: Option<String>,
@@ -368,6 +371,9 @@ pub struct DynamicConfig {
     /// Repositories (`owner/name`) the jobs' GitHub tokens are limited to. May
     /// be templates, such as `{github_event.repo}`.
     pub github_repositories: Vec<String>,
+    /// The jobs can only read on git hosts, also those of a place with
+    /// repositories of its own. No repositories alone limits nothing.
+    pub github_read_only: bool,
     /// GitHub App that commits the jobs' merges which bring workflow files along.
     pub github_fallback_app: Option<String>,
     /// Narrows the MCP servers of every job; `null` denies a server.
@@ -385,6 +391,7 @@ impl Default for DynamicConfig {
             datasources: Vec::new(),
             automation: Automation::default(),
             ask_when_stuck: false,
+            login_required: false,
             limits: Limits::default(),
             dispatcher_provider: None,
             dispatcher_model: None,
@@ -392,6 +399,7 @@ impl Default for DynamicConfig {
             shared_volume: None,
             repo: None,
             github_repositories: Vec::new(),
+            github_read_only: false,
             github_fallback_app: None,
             mcp_access: Object::new(),
         }

@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use carrier_chat::{Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, Opened, Session};
+use carrier_chat::{
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Connection, Opened, RunReport, Session,
+    SessionRun, TurnKind,
+};
 use carrier_core::model::{Caller, Permission};
 use carrier_core::{Error, Result, Value};
 use chrono::{DateTime, Utc};
@@ -71,9 +74,9 @@ impl AgentBackend for Answerers {
         session: &Session,
         user: Option<&str>,
         since: DateTime<Utc>,
-        is_running: bool,
+        kind: TurnKind,
     ) -> Result<Admission> {
-        self.for_session(session)?.admit(session, user, since, is_running).await
+        self.for_session(session)?.admit(session, user, since, kind).await
     }
 
     async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened> {
@@ -96,5 +99,14 @@ impl AgentBackend for Answerers {
 
     async fn end(&self, session: &Session, place: &Value) -> Result<Option<Value>> {
         self.for_session(session)?.end(session, place).await
+    }
+
+    /// Only the assistant starts runs.
+    async fn look_at_run(&self, run: &SessionRun) -> Result<Option<RunReport>> {
+        self.assistant.look_at_run(run).await
+    }
+
+    async fn answer_run(&self, caller: &Caller, run_id: &str, request: &str, answer: &Answer) -> Result<()> {
+        self.assistant.answer_run(caller, run_id, request, answer).await
     }
 }

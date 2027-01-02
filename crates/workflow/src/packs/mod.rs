@@ -17,7 +17,7 @@ mod system;
 
 use std::sync::Arc;
 
-use carrier_core::model::{AgentDefinition, Caller, Permission, Visibility, WorkflowDefinition};
+use carrier_core::model::{AgentDefinition, Caller, Owned, Permission, Visibility, WorkflowDefinition};
 use carrier_core::ports::{AccessPolicy, KeyValueStore, Repository};
 use carrier_core::{json, Error, Result};
 use chrono::Utc;
@@ -389,7 +389,7 @@ impl IntegrationWorkflows {
         let Some(place) = self.deps.workflows.place().await? else { return Ok(Marks::default()) };
         let mut known = self.deps.values.get(SEEDED, &place).await?;
         if known.is_none() {
-            let adopted = self.deps.workflows.list().await?.iter().any(|w| w.managed_by.is_some());
+            let adopted = self.deps.workflows.list().await?.iter().any(|w| w.managed_by.is_some() && !w.is_chat_work());
             self.deps.values.set_once(SEEDED, &place, json!({ "adopted": adopted, "at": Utc::now() }), None).await?;
             known = self.deps.values.get(SEEDED, &place).await?;
         }
@@ -499,6 +499,8 @@ impl IntegrationWorkflows {
         copy.ownership.grants.clear();
         copy.ownership.owner_id = caller.subject().map(|s| s.id.clone());
         copy.ownership.owner_name = caller.subject().and_then(|s| s.name.clone());
+        // It begins with the id of the original, which carrier may keep for itself.
+        copy.check_new_id()?;
         self.deps.workflows.insert(&copy).await?;
         let from = self.integrations.iter().find(|i| copy.integration.as_deref() == Some(i.scopes.name()));
         if let Some(pack) = from.and_then(|integration| integration.pack.as_ref()) {

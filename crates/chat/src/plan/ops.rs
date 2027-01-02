@@ -5,7 +5,7 @@ use super::{size_of, ItemStatus, Occasion, Plan, PlanItem};
 
 /// Of goal and items, in bytes: with the history they are one document, which
 /// the database limits, and every change sends them to the clients.
-const MAX_SIZE: usize = 1024 * 1024;
+pub(super) const MAX_SIZE: usize = 1024 * 1024;
 
 /// One operation of the tool `update_plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +54,7 @@ impl Plan {
                 PlanOp::Update(update) => next.update_item(update)?,
                 PlanOp::Cancel { id, reason } => {
                     let reason = required("reason for cancelling an item", reason)?;
-                    let at = next.position(id)?;
+                    let at = next.own_position(id)?;
                     next.items[at].set_status(ItemStatus::Cancelled)?;
                     next.items[at].reason = Some(reason);
                 }
@@ -85,7 +85,7 @@ impl Plan {
     }
 
     fn update_item(&mut self, update: &ItemUpdate) -> Result<()> {
-        let at = self.position(&update.id)?;
+        let at = self.own_position(&update.id)?;
         if let Some(parent) = &update.parent {
             let parent = Some(parent.clone()).filter(|parent| !parent.is_empty());
             self.check_parent(&update.id, parent.as_deref())?;
@@ -112,6 +112,15 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    /// Where an item is that may be changed. Those of a run are as the run is.
+    fn own_position(&self, id: &str) -> Result<usize> {
+        let at = self.position(id)?;
+        if self.items[at].run_id.is_some() {
+            return Err(Error::Invalid(format!("item '{id}' shows work that agents do; only that work changes it")));
+        }
+        Ok(at)
     }
 
     /// Stored items have no cycle, so going up from `parent` ends.

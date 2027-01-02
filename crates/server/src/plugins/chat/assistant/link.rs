@@ -110,8 +110,9 @@ impl Link {
     /// A turn for whoever wrote the message that `thread` answers. `None` when
     /// they may not chat any more; then the turn is over.
     async fn prepare(&self, thread: &Thread) -> Result<Option<Turn<Teller>>> {
-        let user = thread.progress.as_ref().and_then(|progress| progress.user.as_deref());
-        match self.assistant.turn(user, self.teller.clone()).await {
+        let progress = thread.progress.as_ref();
+        let (user, run) = (progress.and_then(|p| p.user.as_deref()), progress.and_then(|p| p.run.as_deref()));
+        match self.assistant.turn(&self.session, user, run, self.teller.clone()).await {
             Ok(turn) => Ok(Some(turn)),
             Err(error @ (Error::Forbidden(_) | Error::NotFound(_))) => {
                 self.teller.end(ending(error));
@@ -127,10 +128,14 @@ impl Link {
             Some(thread) => thread,
             None => self.assistant.threads.begin_session(&self.session).await?,
         };
-        thread.say(message.text.to_owned());
+        thread.say(match message.run {
+            Some(run) => self.assistant.follow.ended(run, message.text).await?,
+            None => message.text.to_owned(),
+        });
         thread.progress = Some(Progress {
             entry: message.entry.to_owned(),
             user: message.user.map(str::to_owned),
+            run: message.run.map(str::to_owned),
             connection: self.connection.clone(),
             ..Progress::default()
         });
@@ -171,7 +176,7 @@ impl Link {
     /// Begin the answer to `message`.
     async fn begin(&mut self, message: &Message<'_>) -> Result<()> {
         self.stop().await;
-        let turn = self.assistant.turn(message.user, self.teller.clone()).await?;
+        let turn = self.assistant.turn(&self.session, message.user, message.run, self.teller.clone()).await?;
         let mut races = 0;
         let thread = loop {
             match self.take(&turn, message).await {
@@ -183,8 +188,10 @@ impl Link {
         self.is_lost = false;
         // Before this message counts.
         let was_near = nearest(&turn).await.is_some();
-        if let Err(error) = turn.meter.message(turn.caller().subject()).await {
-            tracing::error!(%error, "a message in the chat is not counted");
+        if message.run.is_none() {
+            if let Err(error) = turn.meter.message(turn.caller().subject()).await {
+                tracing::error!(%error, "a message in the chat is not counted");
+            }
         }
         self.teller.open();
         self.start(turn, thread, was_near);

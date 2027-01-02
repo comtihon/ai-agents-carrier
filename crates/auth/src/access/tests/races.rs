@@ -7,6 +7,7 @@ use carrier_core::ports::Versioned;
 use carrier_core::Object;
 use futures::future::BoxFuture;
 
+use super::kept::kept;
 use super::*;
 use GrantAccess::{Read, ReadWrite};
 use GranteeType::User;
@@ -41,6 +42,7 @@ impl<T: Document> Repository<T> for Contested<T> {
         self.stored.find(filter).await
     }
     async fn insert(&self, item: &T) -> Result<()> {
+        self.overtake().await;
         self.stored.insert(item).await
     }
     async fn put(&self, item: &T) -> Result<()> {
@@ -299,4 +301,18 @@ async fn an_outdated_change_is_not_stored() {
     let change = s.agents.check_change(&ann(), named, read, &UNSAID).await.unwrap();
     assert_eq!(s.agents.store_change(change).await.unwrap(), None);
     assert_eq!(s.agents.get(&ann(), "a").await.unwrap().name, "a");
+}
+
+/// Two chats of one user that both start their first work.
+#[tokio::test]
+async fn what_carrier_keeps_for_a_user_is_there_for_both_who_need_it() {
+    let s = setup().await;
+    let workflows = s.workflows.clone();
+    let other: Rival = Box::pin(async move {
+        workflows.keep_for(&ann(), kept()).await.unwrap();
+    });
+    let stored = Arc::new(s.store.repository::<WorkflowDefinition>());
+    let contested = Arc::new(Contested { stored, rivals: Mutex::new(vec![other]) });
+    let late = Scoped::new(contested, s.catalog.clone()).keep_for(&ann(), kept()).await.unwrap();
+    assert_eq!(late, s.workflows.get(&ann(), &late.id).await.unwrap());
 }

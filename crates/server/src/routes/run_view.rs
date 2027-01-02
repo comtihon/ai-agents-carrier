@@ -106,7 +106,7 @@ fn title(id: &str) -> String {
 
 /// What the run waits for, as the step that waits rendered it.
 /// What a person is shown, and what an answer calls it.
-fn interrupt_payload(run: &Run) -> (Value, Option<Value>) {
+pub(crate) fn interrupt_payload(run: &Run) -> (Value, Option<Value>) {
     if !matches!(run.status, RunStatus::WaitingApproval | RunStatus::WaitingAgent) {
         return (json!({}), None);
     }

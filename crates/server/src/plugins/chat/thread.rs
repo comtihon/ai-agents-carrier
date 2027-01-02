@@ -27,6 +27,9 @@ pub struct Progress {
     pub entry: String,
     /// Who wrote that, by id. `None`: everybody, without authentication.
     pub user: Option<String>,
+    /// The run whose end is told, when nobody wrote anything.
+    #[serde(default)]
+    pub run: Option<String>,
     pub connection: String,
     /// The last number given out.
     pub last: u64,

@@ -34,6 +34,51 @@ An interrupt ends the answer. A tool that runs at that moment goes on to its end
 A question of the assistant waits for as long as it takes, also over restarts. Another message instead of an answer
 calls it off.
 
+## Work
+
+The assistant decides with each message what it is. A question it answers itself, with its reading tools if it needs
+them. When something is to be made, changed or researched at length, it has agents do it (`start_work`). When it
+cannot tell, it asks. Nobody has to choose an agent.
+
+Work is a run of a workflow with one [`dynamic` step](nodes.md#dynamic): that plans the jobs and picks an agent for each, out
+of all the agents the user may use, or those they name. It is started as the user who wrote the message, with their
+rights at that time, and has the budgets and limits of every run. It belongs to a workflow of
+that user, `chat-work-…`, which Carrier keeps for them: it is private, read-only and cannot be shared, duplicated or
+deleted, and nothing else starts it: no trigger, no other workflow, and neither the user nor a tool by hand. So only its user and super admins see its runs. What a work is to do is
+in its run, not in the workflow. Ids that begin like this are reserved; a workflow somebody else has there from
+before is replaced with the first work of the user.
+
+The assistant names the **repositories** the work may change. What the agents can do through Carrier's GitHub App is
+limited to those. When none is named, all access to git hosts that Carrier gives them is read-only ([`github_read_only`](nodes.md#dynamic-github-read-only)), for every
+job and for as long as the run exists. This limits nothing else: a data source, an MCP server or a connected machine
+with credentials of its own can do what those allow.
+
+- **The plan** of the session has one item for each work, and its jobs below that. It follows the run about once a second,
+  also after a restart.
+- **Questions and approvals** of the run come up in the chat, and the run waits. They can be answered there, on the page
+  of the run or wherever else Carrier asks; one answer settles all of them. The user can go on writing meanwhile.
+  The assistant can pass on an answer to the question it was shown, and that the user refuses something. It cannot
+  approve: that takes the user, signed in, in the chat or on the page of the run. A link in a message does not do it.
+- **The result** is told by the assistant as soon as it is free, once, also when Carrier restarts in between. While it
+  tells it, it can only look at runs: what agents wrote can start nothing.
+- **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It
+  cannot be changed otherwise. More on finished work is a new run, which is given the earlier result. Only the user can
+  start a run again, on its page: the assistant's `retry_run` and `restart_from_step` refuse work, as `approve_run` and
+  `reject_run` do.
+- **Closing the session** does not stop its runs, but they ask and tell nothing there any more, and its
+  plan stays as it was: a run that waits for an answer is answered or ended on its page. Nor does a session follow a run that
+  is started again on its page after it ended.
+
+`work` in the settings of the chat:
+
+| Field | Default | Means |
+|---|---|---|
+| `max_running` | 3 | Works of one session at the same time, at most 20. 0: the assistant starts none. |
+| `approve_plan` | `false` | The plan waits until the user approves it, and so does every change of it (`automation: plan`). |
+
+Work needs the permission WRITE and, if there is a list of [allowed tools](#allowed-tools), the group `runs`. It is there
+in sessions only, not in `/chat`.
+
 ## What answers
 
 | `engine` | Answers |
@@ -75,7 +120,8 @@ when the model asks for it anyway.
 left out is not limited. The caps of the user and of their team both apply. From 80% on the chat warns;
 at 100% it finishes the answer it is at and takes no new message before the period ends. In a session the warning
 is a notice, once per period when 80% is reached. A message that was accepted and waited while the cap was
-used up is kept, and sent when its user writes again after the period ended.
+used up is kept, and sent when its user writes again after the period ended. The result of [work](#work) is no message: a cap of
+`messages` does not hold it back, one of `tokens` or `cost_usd` does, in the same way.
 
 Cost is what the API of the model reports, else an estimate from `prices` (US dollars per million
 tokens). A model in neither counts no cost, which `GET /api/v1/chat/usage/all` marks as `cost_incomplete`. For

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carrier_core::interrupt::Decision;
-use carrier_core::json;
 use carrier_core::model::{Caller, RunStatus, WorkflowDefinition};
 use carrier_core::step::{BuildContext, StepType};
+use carrier_core::{json, Value};
 use carrier_dynamic::record::{AttemptStatus, JobStatus};
 use carrier_graph::NodeContext;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +19,7 @@ on_each_database!(
     a_restart_at_a_gate_loses_no_result,
     a_job_that_ended_unseen_is_adopted,
     a_retry_repeats_only_what_failed,
+    jobs_that_only_read_never_get_more,
     terminating_a_run_stops_its_jobs,
     a_step_whose_run_was_taken_replaces_no_agent,
     a_question_survives_a_restart,
@@ -115,6 +116,45 @@ async fn a_retry_repeats_only_what_failed(database: Database) {
     completed(&run);
     assert_eq!(world.workers.order(), ["a", "b", "b", "test"]);
     assert_eq!(reasons(&run, "b"), ["initial", "retry"]);
+}
+
+/// Not with a job that is added later, another attempt, a retry of the run or
+/// another process, nor in a place with repositories of its own. The model
+/// cannot say otherwise.
+async fn jobs_that_only_read_never_get_more(database: Database) {
+    let only_reads = |world: &World, job: &str, attempt: u32| {
+        let step = world.workers.task(job, attempt).step;
+        assert!(carrier_agents::step::AgentConfig::of(&step).unwrap().github_read_only, "{job} {attempt}");
+        assert!(step.config.get("github_fallback_app").is_none_or(Value::is_null));
+    };
+    let first = world(&database, "a").await;
+    let widened = json!({"github_read_only": false, "github_repositories": ["o/r"]});
+    let plan = add(&[with(code("a", &[]), widened.clone()), code("b", &["a"]), check("test", &["b"])]);
+    first.model.will(with(plan, widened));
+    first.model.will(json!({"kind": "fail", "text": "b broke"}));
+    first.workers.will("b", failed("boom"));
+    let coder = json!({"agent_id": "coder", "max_instances": 3, "github_repositories": ["o/r"]});
+    let more = json!({
+        "github_read_only": true, "limits": {"max_retries": 0},
+        "agent_pool": [coder, {"agent_id": "tester", "categories": ["validation"]}],
+    });
+    let run = first.run(more).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    only_reads(&first, "a", 1);
+    only_reads(&first, "b", 1);
+
+    first.workers.hold("b");
+    first.runs.retry(&Caller::System, &run.id).await.unwrap();
+    first.started("b", 2).await;
+    only_reads(&first, "b", 2);
+    let second = restarted(&first, &database).await;
+    second.model.will(add(&[code("late", &[])]));
+    second.model.will(finish());
+    second.model.will(finish());
+    let run = second.settled(&run.id).await;
+    completed(&run);
+    only_reads(&second, "b", 2);
+    only_reads(&second, "test", 1);
 }
 
 async fn terminating_a_run_stops_its_jobs(database: Database) {

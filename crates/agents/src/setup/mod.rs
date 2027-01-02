@@ -11,6 +11,7 @@ mod capabilities;
 mod credentials;
 mod issue;
 mod prompts;
+mod read_only;
 mod registry;
 mod servers;
 
@@ -59,6 +60,9 @@ pub struct SetupContext {
     pub mcp_access: Vec<AccessMap>,
     /// `owner/name` or `name`; empty = whatever the installation covers.
     pub github_repositories: Vec<String>,
+    /// The agent can only read on git hosts, whatever `github_repositories` and
+    /// its own definition say. Unlike no repositories, which limits nothing.
+    pub github_read_only: bool,
     /// GitHub App that carrier commits an agent's merges with when they bring
     /// workflow files along. Only the broker learns of it, through the grant.
     pub github_fallback_app: Option<String>,
@@ -184,9 +188,12 @@ impl AgentSetup {
         setup.add_mcp_servers(agent, ctx, from).await?;
         setup.add_data_sources(agent, ctx, from.registry);
         setup.add_brain(agent, ctx, from).await?;
-        setup.add_credentials(from).await?;
+        setup.add_credentials(ctx, from).await?;
         setup.add_tools(agent, ctx, from).await?;
         setup.add_env_vars(agent, ctx, from).await?;
+        if ctx.github_read_only {
+            setup.tell(prompts::GIT_READ_ONLY);
+        }
         setup.system_prompt = setup.system_prompt.trim_start().to_owned();
         Ok(setup)
     }

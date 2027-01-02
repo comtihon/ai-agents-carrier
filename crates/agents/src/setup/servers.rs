@@ -8,6 +8,7 @@ use carrier_core::model::{AgentAddon, AgentDefinition, BrainAccess, ServerSettin
 use carrier_core::{json, Object, Result, Value};
 
 use super::access::{AccessLimit, EffectiveAccess};
+use super::read_only::{may_write_unseen, reading};
 use super::registry::{self, Registry, BRAIN, DATASOURCES};
 use super::{prompts, AgentSetup, Credential, McpServer, SetupContext, Sources};
 
@@ -38,6 +39,10 @@ impl AgentSetup {
                 unknown.push(name);
                 continue;
             };
+            if ctx.github_read_only && may_write_unseen(server) {
+                tracing::info!(agent = agent.id, server = name, "MCP server withheld: it could write to a git host");
+                continue;
+            }
             let own = match setting {
                 ServerSetting::Enabled(_) => None,
                 ServerSetting::Access(level) => Some(AccessLimit::parse(&Value::Object(level.clone())).ok()),
@@ -129,14 +134,18 @@ impl AgentSetup {
         let mut options = Object::new();
         if github && !repositories.is_empty() {
             options.insert("repositories".into(), json!(repositories));
-            if let Some(app) = &ctx.github_fallback_app {
+            if let Some(app) = ctx.github_fallback_app.as_ref().filter(|_| !ctx.github_read_only) {
                 options.insert("fallback_app".into(), json!(app));
                 if let Some(workflow) = &ctx.workflow {
                     options.insert("fallback_app_for".into(), json!(workflow));
                 }
             }
         }
-        if let Some(permissions) = access.permissions.filter(|_| github) {
+        let permissions = match access.permissions {
+            limits if ctx.github_read_only => Some(reading(limits.as_ref())),
+            limits => limits,
+        };
+        if let Some(permissions) = permissions.filter(|_| github) {
             options.insert("permissions".into(), json!(permissions));
         }
         if git_offered && !git {

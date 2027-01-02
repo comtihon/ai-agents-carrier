@@ -156,12 +156,41 @@ impl RunService {
         if !self.deps().access.can_see(caller, &workflow) {
             return Err(unknown_workflow(&request.workflow_id));
         }
+        if workflow.is_chat_work() {
+            // That has steps and limits of its own: see `start_saved`.
+            return Err(Error::Forbidden("this workflow only has the runs of work started in the chat".into()));
+        }
+        request.started_by = caller.subject().map(|subject| subject.id.clone()).filter(|id| !id.is_empty());
+        self.start_run(workflow, request).await
+    }
+
+    /// [`Self::start_as`] with exactly this definition, which the caller just
+    /// saved: whatever that checks holds for it. Another save meanwhile does not
+    /// change the run.
+    pub async fn start_saved(
+        &self,
+        caller: &Caller,
+        workflow: WorkflowDefinition,
+        mut request: StartRun,
+    ) -> Result<Run> {
+        caller.require(Permission::Write)?;
         request.started_by = caller.subject().map(|subject| subject.id.clone()).filter(|id| !id.is_empty());
         self.start_run(workflow, request).await
     }
 
     async fn workflow(&self, id: &str) -> Result<WorkflowDefinition> {
         self.deps().workflows.get(id).await?.ok_or_else(|| unknown_workflow(id))
+    }
+
+    /// The workflow `id` for a trigger or another workflow. Nobody is asked there
+    /// whether they see it, so for them what people start in the chat does not
+    /// exist.
+    async fn startable(&self, id: &str) -> Result<WorkflowDefinition> {
+        let workflow = self.workflow(id).await?;
+        if workflow.is_chat_work() {
+            return Err(unknown_workflow(id));
+        }
+        Ok(workflow)
     }
 
     async fn start_run(&self, mut workflow: WorkflowDefinition, request: StartRun) -> Result<Run> {
@@ -241,12 +270,12 @@ impl RunService {
 #[async_trait]
 impl RunStarter for RunService {
     async fn start(&self, request: StartRun) -> Result<String> {
-        let workflow = self.workflow(&request.workflow_id).await?;
+        let workflow = self.startable(&request.workflow_id).await?;
         self.start_run(workflow, request).await.map(|run| run.id)
     }
 
     async fn check(&self, workflow_id: &str) -> Result<()> {
-        ensure_enabled(&self.workflow(workflow_id).await?)
+        ensure_enabled(&self.startable(workflow_id).await?)
     }
 
     async fn card(&self, run_id: &str) -> Result<Option<Object>> {

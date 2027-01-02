@@ -12,7 +12,7 @@ use carrier_core::{Error, Result};
 use chrono::{TimeDelta, Utc};
 use tokio::time::Instant;
 
-use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnSlot, Update};
+use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnKind, TurnSlot, Update};
 use crate::changes::Frame;
 use crate::chat::{Chat, TurnEnd};
 use crate::chats::OpenChat;
@@ -26,6 +26,8 @@ mod hearing;
 const STORE_EVERY: Duration = Duration::from_millis(500);
 /// How soon a request made in another process is noticed.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How soon a change of a run is noticed.
+const LOOK_AT_RUNS_EVERY: Duration = Duration::from_secs(1);
 /// An agent nobody writes to is ended, and started again when needed.
 const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How long an agent may take to end a turn it was asked to end.
@@ -112,9 +114,15 @@ impl Follower {
     async fn follow(&mut self) -> Result<()> {
         loop {
             let stored = self.chat().look().await?;
+            if self.look_at_runs(&stored).await? {
+                continue;
+            }
             match self.act(&stored).await? {
                 Next::Look => {}
-                Next::Listen => self.listen().await?,
+                Next::Listen => {
+                    let look_in = if stored.has_open_runs() { LOOK_AT_RUNS_EVERY } else { LOOK_EVERY };
+                    self.listen(look_in).await?;
+                }
                 Next::Leave => return Ok(()),
             }
         }
@@ -137,12 +145,12 @@ impl Follower {
             if stored.work.must_end {
                 return self.end_agent(stored).await;
             }
-            return Ok(Next::Leave);
+            return Ok(if stored.has_open_runs() { Next::Listen } else { Next::Leave });
         };
         if self.live.is_none() {
             return self.take_up(stored, turn).await;
         }
-        if stored.waits_for_person() {
+        if stored.waits_for_person() && !stored.has_open_runs() {
             // What the person does is stored, and then the session is taken up.
             self.store().await?;
             self.live = None;
@@ -157,6 +165,29 @@ impl Follower {
             }
         }
         Ok(Next::Listen)
+    }
+
+    /// Take over what became of the runs of the session. True when something
+    /// did. Neither a run that cannot be looked at now nor one that keeps being
+    /// reported as it is known holds up anything else.
+    async fn look_at_runs(&mut self, stored: &StoredSession) -> Result<bool> {
+        if !stored.has_open_runs() {
+            return Ok(false);
+        }
+        let mut has_changed = false;
+        for run in stored.runs.iter().filter(|run| !run.is_over) {
+            match self.backend.look_at_run(run).await {
+                Ok(Some(report)) => {
+                    self.chat().follow_run(&run.run_id, &report).await?;
+                    has_changed |= report.mark != run.mark;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(session = self.chat().id(), run = run.run_id, %error, "could not look at a run");
+                }
+            }
+        }
+        Ok(has_changed)
     }
 
     /// End an agent that no follower holds. The machine may be connected to
@@ -176,7 +207,7 @@ impl Follower {
         // Later the turn ends without, and the agent when it can be reached.
         let over_for = turn.interrupted.and_then(|since| (Utc::now() - since).to_std().ok());
         let is_over = over_for.is_some_and(|time| time >= CANCEL_GRACE);
-        match self.backend.admit(&stored.session, stored.user(), Utc::now(), true).await {
+        match self.backend.admit(&stored.session, stored.user(), Utc::now(), TurnKind::Running).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Err(error) if !is_over => return Err(error),
             Ok(_) if !is_over => return Ok(Next::Leave),
@@ -200,7 +231,7 @@ impl Follower {
         self.threads = stored.work.threads.clone();
         let knows_messages = self.live.as_ref().is_some_and(|live| live.link.knows_messages());
         if !turn.is_sent && knows_messages && !is_over {
-            self.say(stored.user(), &turn.entry).await?;
+            self.say(stored.user(), &turn.entry, turn.run.as_deref()).await?;
         } else if !turn.is_sent {
             // Whether the agent has it cannot be told, and it must not do the
             // work twice. Ending the agent is the one way to be sure.
@@ -224,7 +255,8 @@ impl Follower {
             // Not known now: the message waits.
             Err(error) => return Err(error),
         }
-        match self.backend.admit(&stored.session, stored.user(), next.at, false).await {
+        let kind = if next.run.is_some() { TurnKind::Result } else { TurnKind::Message };
+        match self.backend.admit(&stored.session, stored.user(), next.at, kind).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Ok(Admission::Queued) => return Ok(Next::Listen),
             Ok(Admission::Unreachable) => return Ok(Next::Leave),
@@ -254,15 +286,15 @@ impl Follower {
             return Ok(Next::Look);
         }
         self.threads = Threads::default();
-        self.say(stored.user(), &next.entry).await?;
+        self.say(stored.user(), &next.entry, next.run.as_deref()).await?;
         Ok(Next::Look)
     }
 
     /// Give the agent the message `entry`.
-    async fn say(&mut self, user: Option<&str>, entry: &str) -> Result<()> {
+    async fn say(&mut self, user: Option<&str>, entry: &str, run: Option<&str>) -> Result<()> {
         let text = self.chat().whole_text(entry).await?;
         let Some(live) = &mut self.live else { return Ok(()) };
-        match live.link.prompt(&Message { entry, text: &text, user }).await {
+        match live.link.prompt(&Message { entry, text: &text, user, run }).await {
             Ok(()) => self.chat().sent(entry).await,
             Err(error) => self.cut(SessionState::Failed, Some((NoticeLevel::Error, &shown(&error))), true).await,
         }
@@ -300,7 +332,7 @@ impl Follower {
     /// message is no answer to a question, but says that none will come.
     async fn pass_answers(&mut self, work: &Work, call_off: bool) -> Result<()> {
         for ask in &work.asks {
-            let call_off = call_off || (ask.is_question && !work.queue.is_empty());
+            let call_off = call_off || (ask.is_question && work.has_message());
             let Some(answer) = self.chat().answer_to(ask, call_off).await? else { continue };
             let Some(live) = &mut self.live else { return Ok(()) };
             match live.link.answer(&ask.request, answer.as_ref()).await {

@@ -99,6 +99,24 @@ pub struct Price {
     pub output: f64,
 }
 
+/// What the assistant may have agents do in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkRules {
+    /// At the same time, in one session. 0: it starts none.
+    pub max_running: u32,
+    /// The plan waits until the user approved it.
+    pub approve_plan: bool,
+}
+
+impl Default for WorkRules {
+    fn default() -> Self {
+        Self { max_running: 3, approve_plan: false }
+    }
+}
+
+const MOST_RUNNING: u32 = 20;
+
 /// The section `chat`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -107,6 +125,7 @@ pub struct ChatSettings {
     pub teams: Vec<TeamRules>,
     pub users: Vec<UserRules>,
     pub prices: Vec<Price>,
+    pub work: WorkRules,
 }
 
 impl ChatSettings {
@@ -156,6 +175,9 @@ impl SettingsSection for ChatSettings {
     const NAME: &'static str = "chat";
 
     fn check(&self) -> Result<()> {
+        if self.work.max_running > MOST_RUNNING {
+            return Err(Error::Invalid(format!("work.max_running: at most {MOST_RUNNING}")));
+        }
         unique("teams", self.teams.iter().map(|rules| &rules.team_id))?;
         unique("users", self.users.iter().map(|rules| &rules.user_id))?;
         unique("prices", self.prices.iter().map(|price| &price.model))?;

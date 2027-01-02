@@ -262,13 +262,13 @@ async fn live_changes_are_server_sent_events() {
 async fn what_works_is_told_and_switched_off_by_default() {
     let world = world().await;
     let can = world.call(&world.anna, "GET", "/api/v1/chat2/capabilities", Value::Null, 200).await;
-    let features = ["assistant", "questions", "drafts", "agents", "permissions", "model", "interrupt", "queue"];
+    let features = ["assistant", "questions", "drafts", "work", "agents", "permissions", "model", "interrupt", "queue"];
     assert_eq!(can, json!({ "user_id": "anna", "features": features, "visibility": ["private"] }));
 
     let off = Guarded::with(&ON[1..], plugins::all()).await;
     let anna = off.token("anna", "DEV");
     let can = off.call(Some(&anna), "GET", "/api/v1/chat2/capabilities", Value::Null).await.expect(200);
-    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "interrupt", "queue"]));
+    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "work", "interrupt", "queue"]));
     off.call(Some(&anna), "POST", SESSIONS, new("s1", "coder")).await.expect(503);
     assert_eq!(off.call(Some(&anna), "GET", "/api/v1/chat2/agents", Value::Null).await.expect(200), json!([]));
 }
@@ -279,7 +279,7 @@ async fn a_session_on_a_machine_takes_its_own_role() {
     let world = world().await;
     let admin = world.guarded.token("root", "ADMIN");
     let can = world.call(&admin, "GET", "/api/v1/chat2/capabilities", Value::Null, 200).await;
-    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "interrupt", "queue"]));
+    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "work", "interrupt", "queue"]));
     assert_eq!(world.call(&admin, "GET", "/api/v1/chat2/agents", Value::Null, 200).await, json!([]));
     world.call(&admin, "POST", SESSIONS, new("s1", "coder"), 403).await;
 

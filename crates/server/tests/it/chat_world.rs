@@ -15,6 +15,7 @@ use tower::ServiceExt;
 
 use crate::access::{Guarded, ADMINS_WRITE};
 use crate::chat::{plugins, Script, CHAT_ON};
+use crate::chat_work::Crew;
 
 pub const SESSIONS: &str = "/api/v1/chat2/sessions";
 
@@ -66,6 +67,8 @@ pub struct World {
     pub script: Script,
     pub store: Store,
     pub slow: Slow,
+    /// Without them there are no dynamic steps.
+    pub crew: Option<Crew>,
 }
 
 pub struct Process {
@@ -75,7 +78,7 @@ pub struct Process {
 
 impl World {
     pub fn new() -> Self {
-        Self { script: Script::default(), store: Store::memory(), slow: Slow::default() }
+        Self { script: Script::default(), store: Store::memory(), slow: Slow::default(), crew: None }
     }
 
     /// With a tool that comes back.
@@ -91,6 +94,7 @@ impl World {
         foundation.store = self.store.clone();
         let mut parts: Vec<Box<dyn Plugin>> = vec![Box::new(self.slow.clone())];
         parts.extend(plugins(&self.script));
+        parts.extend(self.crew.iter().flat_map(Crew::plugins));
         Process { guarded: Guarded::on(foundation, parts).await, running: None }
     }
 

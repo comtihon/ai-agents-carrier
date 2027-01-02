@@ -1,6 +1,7 @@
 //! Access to stored definitions: scoped storage, reference checks, grants.
 
 mod catalog;
+mod kept;
 mod scoped;
 mod sharing;
 mod written_back;

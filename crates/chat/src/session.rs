@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::plan::{Plan, PlanSummary};
+use crate::run::{SessionRun, WorkView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,22 +69,24 @@ pub struct SessionView {
     pub assistant: bool,
     #[serde(default = "private")]
     pub visibility: Visibility,
-    /// Runs that were started for it. None yet.
+    /// Runs that were started for it, the latest last.
     #[serde(default)]
-    pub work: Vec<Value>,
+    pub work: Vec<WorkView>,
     pub goal: String,
     pub plan_summary: PlanSummary,
 }
 
 impl SessionView {
-    pub fn new(mut session: Session, plan: &Plan) -> Self {
+    pub(crate) fn new(stored: StoredSession, plan: &Plan) -> Self {
+        let work = stored.work_view();
+        let mut session = stored.session;
         // The view also changes with the plan, and must then look newer.
         session.rev += plan.rev;
         Self {
             assistant: session.agent.is_none(),
             session,
             visibility: private(),
-            work: Vec::new(),
+            work,
             goal: plan.goal.clone(),
             plan_summary: plan.summary(),
         }
@@ -136,6 +139,9 @@ pub struct StoredSession {
     pub(crate) connection: Option<Connection>,
     #[serde(default)]
     pub(crate) work: Work,
+    /// Clients know them as `work`.
+    #[serde(default)]
+    pub(crate) runs: Vec<SessionRun>,
     /// Somebody wrote something in it. Only set since there are sessions with
     /// the assistant, and only asked of those.
     #[serde(default)]
@@ -147,9 +153,11 @@ pub struct StoredSession {
 
 impl StoredSession {
     /// A message can be sent now. One that failed or met a spent quota holds
-    /// up those behind it until the person writes again.
+    /// up those behind it until the person writes again. Between two turns only
+    /// a run can need the person, and that does not keep them from writing.
     pub(crate) fn wants_turn(&self) -> bool {
-        let is_ready = matches!(self.session.state, SessionState::Idle | SessionState::Working);
+        let is_ready =
+            matches!(self.session.state, SessionState::Idle | SessionState::Working | SessionState::NeedsYou);
         self.work.turn.is_none() && !self.work.queue.is_empty() && is_ready
     }
 
@@ -161,13 +169,29 @@ impl StoredSession {
         self.work.turn.as_ref().is_some_and(|turn| turn.is_sent && turn.interrupted.is_none())
             && !self.work.asks.is_empty()
             && self.work.asks.iter().all(is_open)
-            && self.work.queue.is_empty()
+            && !self.work.has_message()
             && !self.is_closed()
+    }
+
+    /// Runs to look at. None once it is closed, which is for good: what they ask
+    /// and tell has no place any more, and one may wait for a person forever.
+    pub(crate) fn has_open_runs(&self) -> bool {
+        !self.is_closed() && self.runs.iter().any(|run| !run.is_over)
+    }
+
+    /// The run and its name for the question at `entry`.
+    pub(crate) fn run_that_asked(&self, entry: &str) -> Option<(&str, &str)> {
+        let asks = self.runs.iter().flat_map(|run| run.asks.iter().map(move |ask| (run, ask)));
+        asks.filter(|(_, ask)| ask.entry == entry).map(|(run, ask)| (&*run.run_id, &*ask.request)).next()
+    }
+
+    pub(crate) fn work_view(&self) -> Vec<WorkView> {
+        self.runs.iter().map(SessionRun::view).collect()
     }
 
     pub(crate) fn needs_follower(&self) -> bool {
         let is_at_work = self.work.turn.is_some() && !self.waits_for_person();
-        is_at_work || self.wants_turn() || self.work.must_end
+        is_at_work || self.wants_turn() || self.work.must_end || self.has_open_runs()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -208,16 +232,29 @@ pub(crate) struct Work {
     pub must_end: bool,
 }
 
+impl Work {
+    /// A person's message waits. The result of a run may wait as well.
+    pub fn has_message(&self) -> bool {
+        self.queue.iter().any(|queued| queued.run.is_none())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Queued {
     pub entry: String,
     pub at: DateTime<Utc>,
+    /// Not a message: the run with this id ended, which the entry says.
+    #[serde(default)]
+    pub run: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
     /// The message it answers.
     pub entry: String,
+    /// See [`Queued::run`].
+    #[serde(default)]
+    pub run: Option<String>,
     /// The message is on its way for certain.
     pub is_sent: bool,
     /// When the person asked for its end.

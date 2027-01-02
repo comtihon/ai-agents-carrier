@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carrier_agents::limits::llm_quota_key;
 use carrier_agents::step::WorkflowScope;
-use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting, APPROVAL_HISTORY};
+use carrier_core::interrupt::{Decision as Verdict, Resume, Waiting, APPROVAL_HISTORY, LOGIN_REQUIRED};
 use carrier_core::model::{Run, RunPause};
 use carrier_core::ports::{ChatAddon, Suspension, NOT_SENT};
 use carrier_core::{json, Error, Object, Result, Value};
@@ -27,7 +27,7 @@ use crate::meta::LlmMetaAgent;
 use crate::outcome::{JobEvent, News};
 use crate::pass::{Next, Pass, Resolution};
 use crate::quota::{Entry, StepQuota};
-use crate::record::{AttemptStatus, DynamicRecord, DynamicStatus};
+use crate::record::{AttemptStatus, DecisionKind, DynamicRecord, DynamicStatus};
 use crate::step::{approval_entry, DynamicDeps};
 
 pub(crate) struct DynamicNode {
@@ -412,6 +412,7 @@ impl<'a> Execution<'a> {
         let record = &self.dag.record;
         let open: Vec<_> = record.open_decisions().collect();
         let plan: Vec<String> = open.iter().map(|d| format!("[{}] {}", d.kind.name(), d.summary)).collect();
+        let needs_login = self.dag.scope.config.login_required && open.iter().any(|d| d.kind != DecisionKind::Question);
         let payload = json!({
             "type": "dynamic_approval",
             "step_id": self.ctx.node,
@@ -420,6 +421,9 @@ impl<'a> Execution<'a> {
             "plan": plan.join("\n"),
         });
         let mut payload = masker().mask_known(payload).as_object().cloned().unwrap_or_default();
+        if needs_login {
+            payload.insert(LOGIN_REQUIRED.into(), true.into());
+        }
         let decisions: Vec<String> = open.iter().map(|d| d.id.clone()).collect();
         // Every gate of a visit is a message of its own, and a gate shown
         // again after a crash is not: so its decisions name it.

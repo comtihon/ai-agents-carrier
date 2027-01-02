@@ -431,6 +431,21 @@ async fn a_stopped_run_fails_nothing() {
 }
 
 #[tokio::test]
+async fn a_step_that_only_reads_sets_its_agent_up_like_that() {
+    for only_reads in [true, false] {
+        let trial = trial([finished(json!({}))]).await;
+        let env_vars = json!([{"name": "GITHUB_TOKEN", "value": "t"}, {"name": "X", "value": "1"}]);
+        let node = trial.node(json!({"github_read_only": only_reads, "env_vars": env_vars}));
+        node.run(context(json!({}))).await.unwrap();
+        let task = trial.runtime.tasks.lock().unwrap()[0].clone();
+        assert_eq!(
+            (task.env.len(), task.system_prompt.contains("read-only")),
+            (if only_reads { 1 } else { 2 }, only_reads)
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_agent_is_named() {
     let trial = trial([]).await;
     let outcome = trial.node(json!({"agent_id": "ghost"})).run(context(json!({}))).await.unwrap();
