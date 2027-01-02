@@ -358,6 +358,9 @@ pub struct DynamicConfig {
     /// What only a person can settle waits for them as an approval, instead of
     /// ending the step as `needs_human`. A rejection ends it that way.
     pub ask_when_stuck: bool,
+    /// Only somebody carrier knows approves what waits for a person; an open
+    /// link or a tool does not. Questions can be answered by any of them.
+    pub login_required: bool,
     pub limits: Limits,
     /// The meta-agent's LLM; `None` = the deployment's meta-LLM.
     pub dispatcher_provider: Option<String>,
@@ -388,6 +391,7 @@ impl Default for DynamicConfig {
             datasources: Vec::new(),
             automation: Automation::default(),
             ask_when_stuck: false,
+            login_required: false,
             limits: Limits::default(),
             dispatcher_provider: None,
             dispatcher_model: None,

@@ -58,7 +58,7 @@ with credentials of its own can do what those allow.
 - **Questions and approvals** of the run come up in the chat, and the run waits. They can be answered there, on the page
   of the run or wherever else Carrier asks; one answer settles all of them. The user can go on writing meanwhile.
   The assistant can pass on an answer to the question it was shown, and that the user refuses something. It cannot
-  approve: that takes the user, in the chat or on the page of the run.
+  approve: that takes the user, signed in, in the chat or on the page of the run. A link in a message does not do it.
 - **The result** is told by the assistant as soon as it is free, once, also when Carrier restarts in between. While it
   tells it, it can only look at runs: what agents wrote can start nothing.
 - **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It

@@ -2,7 +2,7 @@
 
 use carrier_core::interrupt::Decision;
 use carrier_core::json;
-use carrier_core::model::{RunStatus, StepStatus};
+use carrier_core::model::{Run, RunStatus, StepStatus};
 use carrier_dynamic::record::CreatedBy;
 
 use crate::support::*;
@@ -42,6 +42,22 @@ async fn a_plan_waits_for_approval_and_a_rejection_is_an_instruction() {
     assert_eq!(json!(seen), json!([[STEP, false, "split it"], [STEP, true, "fine"]]));
     // Each gate is a message of its own.
     assert_eq!(world.chat.posted.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn only_an_approval_takes_a_login() {
+    let needs_login = |run: &Run| run.step_outputs["__interrupt__"][0]["value"].get("login_required").cloned();
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(act("ask_human", "a", "Which customer is this for?"));
+    world.workers.will("a", asks("which customer?"));
+    let run = world.run(json!({"login_required": true})).await;
+    assert_eq!((run.status, needs_login(&run)), (RunStatus::WaitingApproval, None));
+
+    let world = World::new().await;
+    world.model.will(add(&[code("a", &[])]));
+    let run = world.run(json!({"automation": "plan", "login_required": true})).await;
+    assert_eq!((run.status, needs_login(&run)), (RunStatus::WaitingApproval, Some(json!(true))));
 }
 
 #[tokio::test]

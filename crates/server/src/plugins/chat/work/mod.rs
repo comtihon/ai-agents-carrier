@@ -221,7 +221,7 @@ impl Work {
 
         let agents = definition::pool(&usable_agents(app, caller, &place).await?, &args.agents.unwrap_or_default())?;
         let repositories = args.repositories.unwrap_or_default();
-        let steps = definition::steps(&title, &agents, &repositories, self.rules.approve_plan)?;
+        let steps = definition::steps(caller, &title, &agents, &repositories, self.rules.approve_plan)?;
         // With every check of a workflow somebody writes.
         let mut workflow = WorkflowDefinition { steps, ..place };
         app.definitions.prepare(caller, &mut workflow).await?;

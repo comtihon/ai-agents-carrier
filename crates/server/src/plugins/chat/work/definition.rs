@@ -70,7 +70,13 @@ pub fn pool(all: &[AgentDefinition], wanted: &[String]) -> Result<Vec<String>> {
 /// The steps of the run that does one work. Without `repositories` its agents
 /// can only read on git hosts: to a `dynamic` step an empty list alone means
 /// whatever the GitHub App reaches.
-pub fn steps(title: &str, pool: &[String], repositories: &[String], waits_for_approval: bool) -> Result<Vec<Step>> {
+pub fn steps(
+    caller: &Caller,
+    title: &str,
+    pool: &[String],
+    repositories: &[String],
+    waits_for_approval: bool,
+) -> Result<Vec<Step>> {
     // What has braces would be a template.
     let is_plain =
         |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
@@ -92,6 +98,9 @@ pub fn steps(title: &str, pool: &[String], repositories: &[String], waits_for_ap
         // Carrier's own agent, for users who have none.
         "default_agent": pool.as_array().is_none_or(Vec::is_empty),
         "automation": if waits_for_approval { "plan" } else { "auto" },
+        // The assistant knows the run, and with it the link that approves
+        // without a login. Without authentication nobody could approve.
+        "login_required": matches!(caller, Caller::User { .. }),
         "github_repositories": repositories,
         "github_read_only": repositories.is_empty(),
         "dispatcher_instructions": instructions,
@@ -119,7 +128,7 @@ mod tests {
 
     #[test]
     fn repositories_are_names_and_no_templates() {
-        let made = |name: &str| steps("Title", &[], &[name.to_owned()], false);
+        let made = |name: &str| steps(&Caller::System, "Title", &[], &[name.to_owned()], false);
         assert!(made("owner/my.shop-1").is_ok());
         for name in ["shop", "owner/", "a/b/c", "{state.owner}/shop"] {
             assert!(made(name).is_err(), "{name}");
@@ -130,7 +139,7 @@ mod tests {
     fn work_without_a_repository_only_reads() {
         let step = |names: &[&str]| {
             let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
-            json!(steps("Title", &[], &names, false).unwrap())[0].clone()
+            json!(steps(&Caller::System, "Title", &[], &names, false).unwrap())[0].clone()
         };
         for none in [&[][..], &[""], &[" ", "\n"]] {
             let step = step(none);

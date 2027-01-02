@@ -256,6 +256,9 @@ async fn the_assistant_neither_approves_nor_starts_its_work_another_way() {
         let answered = process.call("ann", "POST", &action(name), arguments.clone(), 200).await;
         assert!(answered["result"]["error"].as_str().is_some_and(|error| error.contains(why)), "{answered}");
     }
+    // Nor does the link that takes no login: the assistant knows the run.
+    let link = format!("/api/v1/callbacks/{}/approve", id.as_str().unwrap());
+    process.call("ann", "GET", &link, Value::Null, 403).await;
     assert_eq!(process.get("ann", &path).await["status"], "waiting_approval");
     assert_eq!(process.get("ann", "/api/v1/workflows/runs").await["total"], json!(1));
 

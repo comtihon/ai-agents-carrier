@@ -27,7 +27,9 @@ pub struct Crew {
 
 impl Crew {
     pub fn plugins(&self) -> Vec<Box<dyn Plugin>> {
-        plugins(self.planner.clone(), Arc::new(self.clone()))
+        let mut parts = plugins(self.planner.clone(), Arc::new(self.clone()));
+        parts.extend(crate::integrations::plugins(Default::default()));
+        parts
     }
 
     pub fn plans(&self, answers: impl IntoIterator<Item = Value>) {

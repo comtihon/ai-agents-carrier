@@ -411,6 +411,7 @@ it when the work does not have a fixed shape.
 | `plan` | no | — | An authored job list (`id`, `category`, `agent_id`, `title`, `prompt`, `depends_on`, `owns`, `datasources`, [`helper`](#dynamic-helper), [`optional`, `when`](#dynamic-optional-jobs), [`context`](#dynamic-job-context)). When set, the meta-agent does not plan; it only reacts to events. |
 | `automation` | no | `plan` | Which meta-agent decisions wait for a person. `ask`: plans, rearrangements, questions, escalations. `plan`: the plan, questions and escalations. `auto`: questions and escalations. `bypass`: nothing. |
 | `ask_when_stuck` | no | `false` | When only a person can remove what stops the agents, wait for them instead of ending with `needs_human`. See [asking when stuck](#dynamic-stuck). |
+| `login_required` | no | `false` | Only somebody Carrier knows may approve plans, changes of them and budgets, as with [`human_approval`](#human_approval). Questions of the meta-agent can still be answered without. |
 | `datasources` | no | `[]` | Data sources the meta-agent may hand to jobs: `{source_id, operations, description}`. |
 | `limits` | no | see right | `max_total_jobs` (30), `max_retries` (2), `max_rearrangements` (10), `max_replans` (2), `max_parallel` (4), `max_review_rounds` (3), `token_budget` (none), `ask_for_tokens` (false). See [token budget](#dynamic-token-budget). |
 | `repo` | no | — | `{url, base_branch, verify}`: git conventions for coding jobs; `verify` commands run on the integrated head. |
