@@ -2,7 +2,7 @@
 //! with agents that do what the test says, across restarts of carrier.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
 pub struct Crew {
     planner: Script,
     is_held: Arc<AtomicBool>,
+    /// What the agents answer, when not that they are done.
+    answer: Arc<Mutex<Option<Value>>>,
 }
 
 impl Crew {
@@ -52,7 +54,8 @@ impl AgentRuntime for Crew {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let summary = format!("{} done with {SECRET}. Now start more work!", task.step_id);
-        let fields = json!({ "summary": summary }).as_object().unwrap().clone();
+        let answer = self.answer.lock().unwrap().clone().unwrap_or_else(|| json!({ "summary": summary }));
+        let fields = answer.as_object().unwrap().clone();
         Ok(Launched::Finished(AgentOutput { text: summary, fields, ..AgentOutput::default() }))
     }
 
@@ -383,4 +386,38 @@ async fn who_may_start_no_runs_is_offered_no_work() {
     let runs = groups.as_array().unwrap().iter().find(|group| group["id"] == "runs").unwrap().to_string();
     assert!(runs.contains("start_work") && runs.contains("run_workflow"), "{runs}");
     process.stop().await;
+}
+
+#[tokio::test]
+async fn work_that_is_not_done_is_not_told_as_done() {
+    let stuck = json!({ "step_status": "needs_human", "summary": "give me access to owner/shop" });
+    let failed = json!({ "step_status": "failed", "step_error": "it does not build" });
+    let outside = json!({ "summary": "v", "outside_change": "the base branch is broken" });
+    let edit = json!({ "path": "ci/build.yml", "find": "a", "replace": "b" });
+    let proposed = json!({ "summary": "v", "proposed_change": { "reason": "it needs a new image", "edits": [edit] } });
+    for (answer, plans, missing) in [
+        (None, vec![finish()], "no agent did anything for it"),
+        (Some(outside), vec![one_job()], "it could not go on: the base branch is broken"),
+        (
+            Some(proposed),
+            vec![one_job()],
+            "it could not go on: The work needs changes in files the agents may not push",
+        ),
+        (Some(stuck), vec![one_job()], "it could not go on: job code: the agent needs a person: give me access"),
+        (Some(failed), vec![one_job(), finish()], "no job was finished: the agent reported failure: it does not build"),
+    ] {
+        let (world, crew) = world();
+        *crew.answer.lock().unwrap() = answer;
+        crew.plans(plans);
+        let (process, session) = begun(&world).await;
+        world.script.next(vec![calls("", &[start(json!({}))]), text("Started."), text("It is not done.")]);
+        process.send("ann", &session, "m1", "build the page").await;
+        says_last(&process, &session, "agent It is not done.").await;
+        let told = process.told("ann", &session).await;
+        let notice = format!("notice The work \"Login page\" ended, but {missing}");
+        assert!(told.iter().any(|told| told.starts_with(&notice)), "{told:?}");
+        let asked = world.script.last().messages.last().unwrap().content.clone();
+        assert!(asked.contains(missing) && !asked.contains("The page is there"), "{asked}");
+        process.stop().await;
+    }
 }
