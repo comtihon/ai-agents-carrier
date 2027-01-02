@@ -46,7 +46,8 @@ pub trait AgentBackend: Send + Sync {
         Ok(())
     }
 
-    /// What is stored and sent of a message a person wrote.
+    /// What is stored and sent of a text a person wrote: a message, an answer
+    /// to a question, or the title, goal or project of a session.
     fn written(&self, agent: Option<&AgentChoice>, text: String) -> String {
         let _ = agent;
         text

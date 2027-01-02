@@ -346,10 +346,16 @@ Sessions with the assistant:
   instead of an answer.
 - The event `draft` has `{workflow_id, is_new, revision, message, changes, definition}`, as `workflow_draft` of `/chat`.
   After a restart it may come twice. `drafts` of a session are the ids of the workflows drafted in it, the latest last,
-  without those published or discarded since; the drafts themselves are at `/drafts/workflows/{id}`.
+  without those published or discarded since; the drafts themselves are at `/drafts/workflows/{id}`. Secrets are masked
+  in the event and not in the draft: load the draft to change it, or the mask is saved with it.
 - A message beyond a cap is a 409 that says until when. One that waited already stays in the queue: the session is
   `out_of_quota`, with a notice.
-- What the user writes is stored with the secrets in it masked. That is different on a machine, see below.
+- What the user writes is stored, and given to the model, with the secrets in it masked: messages, answers to questions,
+  title, goal and project. That is different on a machine, see below.
+- What the assistant says, its questions, the results of its tools and its errors have no secrets that Carrier knows
+  or that it finds by their format. In `input` a value is hidden by its name too (`password: …`), and all of `auth_json`.
+  The tool itself gets its arguments as the model wrote them. So does the model with its next request: its
+  conversation, which no route shows, keeps them until the session is closed.
 
 All sessions; what is said of a machine is for those with an agent:
 

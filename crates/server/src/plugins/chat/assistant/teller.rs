@@ -3,10 +3,11 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use carrier_agents::conversations::redact_fields;
+use carrier_agents::conversations::{redact, redact_fields};
 use carrier_chat::{End, Numbered, Question, ToolKind, ToolStatus, ToolUpdate, Update};
 use carrier_core::ports::{ChatRole, ToolCall};
 use carrier_core::{json, Value};
+use carrier_net::mask::{masker, REDACTED};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::plugins::chat::thread::Thread;
@@ -16,6 +17,10 @@ use crate::plugins::chat::turn::{Heard, Listener};
 /// since the conversation was stored and not have arrived: a number must never
 /// mean two things.
 const LEFT_OUT: u64 = 1000;
+
+/// The argument of carrier's own tools that is there to carry a credential,
+/// which has any name in it.
+const CREDENTIAL: &str = "auth_json";
 
 struct State {
     /// The last number given out, and the last one sent.
@@ -37,6 +42,10 @@ impl State {
 
 /// What a tool did is sent once the conversation is stored with it, so that
 /// the transcript shows nothing that the conversation does not know of.
+///
+/// Nothing is told with a secret in it. Texts, results, questions and errors
+/// come here masked; the arguments of calls and the drafts do not, because the
+/// tools and the model need them as they are.
 #[derive(Clone)]
 pub struct Teller {
     state: Arc<Mutex<State>>,
@@ -124,7 +133,7 @@ impl Listener for Teller {
                     if let Value::Object(fields) = &mut data {
                         fields.remove("type");
                     }
-                    self.tell(Update::Draft { workflow_id, data });
+                    self.tell(Update::Draft { workflow_id, data: masker().mask_value(data) });
                 }
             }
             Heard::Asks => {
@@ -161,14 +170,36 @@ pub fn request_of(thread: &Thread) -> Value {
 }
 
 fn begun(call: &ToolCall) -> ToolUpdate {
-    let input = redact_fields(&call.arguments, false);
+    let input = shown(&call.arguments);
     ToolUpdate {
-        title: Some(call.name.clone()),
+        title: Some(masker().mask_text(&call.name)),
         tool_kind: Some(kind_of(&call.name)),
         status: Some(ToolStatus::InProgress),
         input: Some(serde_json::to_string_pretty(&input).unwrap_or_default()),
         ..ToolUpdate::default()
     }
+}
+
+/// The arguments of a call without secrets, whether a field, a format or the
+/// text around them gives them away.
+fn shown(arguments: &Value) -> Value {
+    /// Text by text: in the JSON as a whole the end of a line is no longer one,
+    /// and what follows it would be hidden too.
+    fn walk(value: Value) -> Value {
+        match value {
+            Value::String(text) => redact(&text).into(),
+            Value::Array(items) => items.into_iter().map(walk).collect(),
+            Value::Object(fields) => Value::Object(
+                fields.into_iter().map(|(name, value)| (masker().mask_text(&name), walk(value))).collect(),
+            ),
+            other => other,
+        }
+    }
+    let mut arguments = redact_fields(arguments, false);
+    if let Some(credential) = arguments.get_mut(CREDENTIAL).filter(|value| value.as_str() != Some("")) {
+        *credential = REDACTED.into();
+    }
+    walk(arguments)
 }
 
 /// For the icon only, from how carrier names its tools.

@@ -1,160 +1,12 @@
 //! Sessions of `/chat2` that name no agent, answered by a model that follows a
 //! script, across restarts of carrier.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
-use async_trait::async_trait;
 use carrier_auth::directory::User;
-use carrier_core::ports::{McpTools, ToolSpec};
-use carrier_core::{json, Object, Result, Value};
-use carrier_server::app::{Base, Extensions, Plugin, Running};
-use carrier_store::Store;
-use futures::StreamExt;
-use tower::ServiceExt;
+use carrier_core::{json, Value};
 
 use crate::access::{Guarded, ADMINS_WRITE};
-use crate::chat::{calls, plugins, text, End, Script, CHAT_ON};
-
-const SESSIONS: &str = "/api/v1/chat2/sessions";
-
-/// An MCP server with one tool, which never comes back unless it is quick. It
-/// counts its calls.
-#[derive(Clone, Default)]
-struct Slow(Arc<AtomicUsize>, bool);
-
-#[async_trait]
-impl McpTools for Slow {
-    async fn list(&self) -> Result<Vec<ToolSpec>> {
-        Ok(vec![ToolSpec { name: "deploy".into(), description: "Deploys.".into(), input_schema: json!({}) }])
-    }
-
-    async fn call(&self, _: &str, _: Object) -> Result<Value> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        if self.1 {
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-            }
-            return Ok(json!({ "content": [{ "type": "text", "text": "Deployed" }] }));
-        }
-        std::future::pending().await
-    }
-}
-
-#[async_trait]
-impl Plugin for Slow {
-    async fn extend(&self, _: &Base) -> Result<Extensions> {
-        Ok(Extensions { mcp: Some(Arc::new(self.clone())), ..Extensions::default() })
-    }
-}
-
-/// What outlives the processes.
-struct World {
-    script: Script,
-    store: Store,
-    slow: Slow,
-}
-
-struct Process {
-    guarded: Guarded,
-    running: Option<Running>,
-}
-
-impl World {
-    fn new() -> Self {
-        Self { script: Script::default(), store: Store::memory(), slow: Slow::default() }
-    }
-
-    async fn built(&self) -> Process {
-        let readers =
-            ["AUTH_ACCESS_ROLES", "AUTH_READ_ROLES"].map(|name| (name, "[\"READER\", \"WRITER\", \"ADMIN\"]"));
-        let mut foundation = Guarded::foundation(&[&ADMINS_WRITE[..], &readers, &[CHAT_ON]].concat());
-        foundation.workflows = self.store.repository();
-        foundation.store = self.store.clone();
-        let mut parts: Vec<Box<dyn Plugin>> = vec![Box::new(self.slow.clone())];
-        parts.extend(plugins(&self.script));
-        Process { guarded: Guarded::on(foundation, parts).await, running: None }
-    }
-
-    async fn start(&self) -> Process {
-        let mut process = self.built().await;
-        process.running = Some(process.guarded.api.app.start().await.unwrap());
-        process
-    }
-}
-
-impl Process {
-    async fn stop(self) {
-        self.running.unwrap().stop().await;
-    }
-
-    async fn call(&self, who: &str, method: &str, path: &str, body: Value, status: u16) -> Value {
-        let token = self.guarded.token(who, if who == "ada" { "ADMIN" } else { "WRITER" });
-        self.guarded.call(Some(&token), method, path, body).await.expect(status)
-    }
-
-    async fn get(&self, who: &str, path: &str) -> Value {
-        self.call(who, "GET", path, Value::Null, 200).await
-    }
-
-    /// A new session of `who`, as its path.
-    async fn session(&self, who: &str) -> String {
-        let made = self.call(who, "POST", SESSIONS, json!({ "op_id": "new" }), 201).await;
-        format!("{SESSIONS}/{}", made["session"]["id"].as_str().unwrap())
-    }
-
-    async fn send(&self, who: &str, session: &str, op: &str, text: &str) -> Value {
-        let message = json!({ "op_id": op, "text": text });
-        self.call(who, "POST", &format!("{session}/messages"), message, 200).await
-    }
-
-    async fn state(&self, who: &str, session: &str) -> Value {
-        self.get(who, session).await["session"]["state"].clone()
-    }
-
-    async fn reaches(&self, who: &str, session: &str, state: &str) {
-        let what = format!("the state {state}");
-        // One that waits to be sent leaves the session idle for a moment.
-        let is_waiting =
-            async || state == "idle" && self.told(who, session).await.iter().any(|line| line.ends_with(" queued"));
-        until(&what, async || self.state(who, session).await == state && !is_waiting().await).await;
-    }
-
-    async fn entries(&self, who: &str, session: &str) -> Vec<Value> {
-        self.get(who, &format!("{session}/entries?after=0")).await.as_array().unwrap().clone()
-    }
-
-    /// The transcript in short.
-    async fn told(&self, who: &str, session: &str) -> Vec<String> {
-        let tell = |entry: &Value| {
-            let field = |name: &str| entry[name].as_str().unwrap_or_default();
-            match field("kind") {
-                "user" => format!("user {} {}", field("text"), field("delivery")),
-                "tool" => format!("tool {} {}", field("title"), field("status")),
-                "question" => format!("asks {}", entry["answers"]),
-                kind => format!("{kind} {}", field("text")),
-            }
-        };
-        self.entries(who, session).await.iter().map(tell).collect()
-    }
-
-    async fn set(&self, value: Value) {
-        self.call("ada", "PUT", "/api/v1/settings/chat", json!({ "value": value }), 200).await;
-    }
-}
-
-async fn until(what: &str, is_so: impl AsyncFn() -> bool) {
-    for _ in 0..1_000 {
-        if is_so().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("never: {what}");
-}
-
-const AGAIN: &str = "notice Carrier was interrupted while it worked on this answer, and goes on with it now.";
+use crate::chat::{calls, plugins, text, End, Script};
+use crate::chat_world::{next_draft, until, World, AGAIN, SESSIONS};
 
 #[tokio::test]
 async fn a_question_is_answered_in_a_session_without_an_agent() {
@@ -247,7 +99,7 @@ async fn a_tool_that_was_interrupted_is_not_run_again() {
     let session = first.session("ann").await;
     world.script.next(vec![calls("", &[("deploy", json!({ "to": "production" }))]), text("Look whether it is there.")]);
     first.send("ann", &session, "m1", "Deploy").await;
-    until("the call", async || world.slow.0.load(Ordering::SeqCst) == 1).await;
+    until("the call", async || world.slow.calls().len() == 1).await;
     until("its entry", async || first.told("ann", &session).await.len() == 2).await;
     first.stop().await;
 
@@ -255,9 +107,45 @@ async fn a_tool_that_was_interrupted_is_not_run_again() {
     second.reaches("ann", &session, "idle").await;
     let expected = ["user Deploy sent", "tool deploy failed", AGAIN, "agent Look whether it is there."];
     assert_eq!(second.told("ann", &session).await, expected);
-    assert_eq!(world.slow.0.load(Ordering::SeqCst), 1);
+    assert_eq!(world.slow.calls().len(), 1);
     assert!(world.script.results()[0].contains("was interrupted"), "{:?}", world.script.results());
     second.stop().await;
+}
+
+/// Else an answer that ends carrier itself would do so for ever.
+#[tokio::test]
+async fn an_answer_that_is_interrupted_again_and_again_is_given_up() {
+    const RESTARTS: usize = 5;
+    let world = World::new();
+    let before = world.built().await;
+    let session = before.session("ann").await;
+    before.send("ann", &session, "m1", "Tell me").await;
+    drop(before);
+    for asked in 1..=RESTARTS + 1 {
+        world.script.next(vec![text("Half an answer")]);
+        world.script.speaks(vec!["Half "], End::Silent);
+        let process = world.start().await;
+        until("the model is asked", async || world.script.asked() == asked).await;
+        process.stop().await;
+    }
+
+    world.script.next(vec![text("Hello.")]);
+    let last = world.start().await;
+    last.reaches("ann", &session, "failed").await;
+    let told = last.told("ann", &session).await;
+    let given_up = "notice This answer was interrupted again and again, so carrier gave it up. Write again to go on.";
+    assert_eq!(told.last().unwrap(), given_up, "{told:?}");
+    assert_eq!(told.iter().filter(|line| *line == AGAIN).count(), RESTARTS, "{told:?}");
+    last.stop().await;
+
+    let after = world.start().await;
+    assert_eq!(after.state("ann", &session).await, "failed");
+    assert_eq!(world.script.asked(), RESTARTS + 1, "the model is not asked again");
+    after.send("ann", &session, "m2", "Hi").await;
+    until("an answer", async || after.told("ann", &session).await.last().unwrap() == "agent Hello.").await;
+    after.reaches("ann", &session, "idle").await;
+    assert_eq!(world.script.asked(), RESTARTS + 2);
+    after.stop().await;
 }
 
 /// Wherever it stops: one message, one call at most, and an answer.
@@ -265,7 +153,7 @@ async fn a_tool_that_was_interrupted_is_not_run_again() {
 async fn an_answer_comes_whenever_carrier_is_restarted() {
     let mut restarted = 0;
     for steps in 0..60 {
-        let world = World { slow: Slow(Arc::default(), true), ..World::new() };
+        let world = World::quick();
         let first = world.start().await;
         let session = first.session("ann").await;
         world.script.next(vec![calls("", &[("deploy", json!({}))])]);
@@ -281,7 +169,7 @@ async fn an_answer_comes_whenever_carrier_is_restarted() {
         let told = second.told("ann", &session).await;
         let count = |begin: &str| told.iter().filter(|line| line.starts_with(begin)).count();
         assert_eq!((count("user"), told.last().unwrap().as_str()), (1, "agent Done."), "after {steps}: {told:?}");
-        assert!(count("tool") <= 1 && world.slow.0.load(Ordering::SeqCst) <= 1, "after {steps}: {told:?}");
+        assert!(count("tool") <= 1 && world.slow.calls().len() <= 1, "after {steps}: {told:?}");
         restarted += count(AGAIN);
         second.stop().await;
     }
@@ -422,36 +310,19 @@ async fn a_waiting_message_is_not_answered_for_who_lost_the_role() {
     process.stop().await;
 }
 
-/// The stream is opened by hand: it does not end by itself.
 #[tokio::test]
 async fn a_draft_comes_live_and_can_be_found_later() {
     let world = World::new();
     let process = world.start().await;
     let session = process.session("ann").await;
-    let cursor = process.get("ann", &session).await["cursor"].as_str().unwrap().to_owned();
-    let request = axum::http::Request::builder()
-        .uri(format!("{session}/events?cursor={cursor}"))
-        .header("authorization", format!("Bearer {}", process.guarded.token("ann", "WRITER")))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let mut events = process.guarded.api.app.router().oneshot(request).await.unwrap().into_body().into_data_stream();
+    let mut events = process.events("ann", &session).await;
 
     let steps = json!([{ "id": "a", "type": "human_approval", "message": "Go?" }]).to_string();
     let create =
         json!({ "workflow_id": "new", "name": "New", "description": "", "steps_json": steps, "message": "Begin" });
     world.script.next(vec![calls("", &[("create_workflow", create)]), text("Look at it.")]);
     process.send("ann", &session, "m1", "Draft one").await;
-    let draft = async {
-        loop {
-            let part = String::from_utf8(events.next().await.unwrap().unwrap().to_vec()).unwrap();
-            let data = part.lines().filter_map(|line| line.strip_prefix("data: "));
-            let mut told = data.map(|data| serde_json::from_str::<Value>(data).unwrap());
-            if let Some(draft) = told.find(|event| event["event"] == "draft") {
-                return draft["data"].clone();
-            }
-        }
-    };
-    let draft = tokio::time::timeout(Duration::from_secs(10), draft).await.unwrap();
+    let draft = next_draft(&mut events).await;
     let head = (&draft["workflow_id"], &draft["is_new"], &draft["revision"], &draft["message"]);
     assert_eq!(head, (&json!("new"), &json!(true), &json!(1), &json!("Begin")));
     assert_eq!((draft["definition"]["steps"][0]["id"].as_str(), draft.get("type")), (Some("a"), None));

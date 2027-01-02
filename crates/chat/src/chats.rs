@@ -171,7 +171,8 @@ impl Chats {
         self.backend.check(caller, new.agent.as_ref()).await?;
         let body = json!(["create", new.title, new.goal, new.project, new.agent]);
         let NewChat { title, goal, project, agent, .. } = new;
-        let title = title.trim().to_owned();
+        let written = |text: String| self.backend.written(agent.as_ref(), text);
+        let (title, goal, project) = (written(title.trim().to_owned()), written(goal), project.map(written));
         let scope = format!("{owner}:new");
         let new = NewSession { owner, title, goal, project, agent };
         let create = async { Ok(Chat::create(self.stores.clone(), new).await?.id().to_owned()) };
@@ -197,9 +198,10 @@ impl Chats {
             let agent = AgentChoice { model: Some(model.clone()), ..agent };
             self.backend.check(caller, Some(&agent)).await?;
         }
+        let title = change.title.map(|title| self.backend.written(stored.session.agent.as_ref(), title));
         open.chat
             .update_session(|session| {
-                if let Some(title) = &change.title {
+                if let Some(title) = &title {
                     session.title.clone_from(title);
                 }
                 if let Some(agent) = session.agent.as_mut().filter(|_| change.model.is_some()) {
@@ -274,8 +276,11 @@ impl Chats {
             return Err(Error::Invalid(format!("the answer is longer than {MAX_ANSWERS} bytes")));
         }
         // To allow something is as much as to ask for it.
-        self.backend.check(caller, stored.session.agent.as_ref()).await?;
+        let agent = stored.session.agent.as_ref();
+        self.backend.check(caller, agent).await?;
         let by = name_of(caller);
+        // Before it is compared with the stored one, which is like this too.
+        let answer = answer.map_texts(|text| self.backend.written(agent, text));
         // A repeat gets its first result, also when the session is closed now.
         let give = async {
             if stored.is_closed() {

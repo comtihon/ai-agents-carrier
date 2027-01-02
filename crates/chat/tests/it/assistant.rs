@@ -3,11 +3,13 @@
 
 use std::time::Duration;
 
-use carrier_chat::{Answer, End, EntryKind, Event, NewChat, Question, SessionState, Update};
+use carrier_chat::{
+    AgentChoice, Answer, End, EntryKind, Event, NewChat, Question, SessionChange, SessionState, Update,
+};
 use carrier_core::model::Visibility;
 use carrier_core::{json, Error, Value};
 
-use crate::machine::{until, user, Machine, Process};
+use crate::machine::{until, user, Machine, Process, SECRET};
 use crate::support::{op, world, World};
 
 fn asks() -> Update {
@@ -84,6 +86,47 @@ async fn nobody_follows_a_session_that_waits_for_a_person() {
     machine.says(Update::Ended(End::Done));
     second.reaches(&id, SessionState::Idle).await;
     assert_eq!(machine.agent().prompts.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_kept_and_passed_on_as_the_backend_wants_it_written() {
+    let (world, machine, anna) = (world(), Machine::default(), user("anna"));
+    let process = Process::start(&world, &machine);
+    let id = process.assistant().await;
+    process.send(&id, "deploy", false).await;
+    until(&machine, "prompt", |agent| !agent.prompts.is_empty()).await;
+    machine.says(asks());
+    process.reaches(&id, SessionState::NeedsYou).await;
+    let question = process.entries(&id).await.pop().unwrap();
+    let typed = || answers(&["a", SECRET]);
+    // With `b` from a client that never heard of the first one.
+    for name in ["a", "a", "b"] {
+        let entry = process.chats.answer(&anna, &id, &op(name), &question.id, typed()).await.unwrap();
+        let EntryKind::Question { answers: Some(given), .. } = entry.kind else { panic!("{entry:?}") };
+        assert_eq!(given, ["a", "****"]);
+    }
+    until(&machine, "answer", |agent| agent.answers == [(json!("q1"), Some("a, ****".into()))]).await;
+    let other = process.chats.answer(&anna, &id, &op("c"), &question.id, answers(&["a", "b"])).await;
+    assert!(matches!(other, Err(Error::Conflict(_))), "{other:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_session_is_about_is_written_as_the_backend_wants_it() {
+    let (machine, anna) = (Machine::default(), user("anna"));
+    let claude = AgentChoice { id: "claude".into(), model: None, effort: None };
+    for (agent, kept) in [(None, "****"), (Some(claude), SECRET)] {
+        let world = world();
+        let process = Process::start(&world, &machine);
+        let text = || SECRET.to_owned();
+        let new = NewChat { title: text(), goal: text(), project: Some(text()), agent, visibility: None };
+        let made = process.chats.create(&anna, &op("create"), new).await.unwrap();
+        let session = &made.session.session;
+        let shown = (session.title.as_str(), made.plan.goal.as_str(), session.project.as_deref());
+        assert_eq!(shown, (kept, kept, Some(kept)));
+        let change = SessionChange { title: Some(format!("no {SECRET}")), model: None };
+        let renamed = process.chats.change(&anna, &session.id, change).await.unwrap();
+        assert_eq!(renamed.session.title, format!("no {kept}"));
+    }
 }
 
 #[tokio::test(start_paused = true)]

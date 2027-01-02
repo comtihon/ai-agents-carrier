@@ -20,6 +20,8 @@ use crate::support::{op, World};
 /// Each update is the last of so many frames; the others say nothing.
 pub const FRAMES: u64 = 3;
 
+pub const SECRET: &str = "hunter2";
+
 #[derive(Default)]
 pub struct Agent {
     /// What was said over each connection; `None` once it is gone.
@@ -113,6 +115,14 @@ impl AgentBackend for Machine {
     async fn check_absent(&self, id: Option<&str>, agent: Option<&AgentChoice>) -> Result<()> {
         assert_eq!(id, Some("anna"));
         self.check(&user("anna"), agent).await
+    }
+
+    /// The assistant must not see [`SECRET`].
+    fn written(&self, agent: Option<&AgentChoice>, text: String) -> String {
+        if agent.is_some() {
+            return text;
+        }
+        text.replace(SECRET, "****")
     }
 
     async fn admit(&self, _: &Session, _: Option<&str>, _: DateTime<Utc>, _: bool) -> Result<Admission> {

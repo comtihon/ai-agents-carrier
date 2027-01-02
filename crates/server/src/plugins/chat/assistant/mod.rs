@@ -33,6 +33,11 @@ use crate::plugins::management::{Ctx, Surface, Toolbox};
 use crate::plugins::{absent_caller, Links};
 use crate::sections::ChatSettings;
 
+/// An error can quote what is stored or a server, and is shown.
+fn masked(error: Error) -> Error {
+    error.map_text(|text| masker().mask_text(text))
+}
+
 #[derive(Clone)]
 pub struct Assistant {
     toolbox: Arc<Toolbox>,
@@ -117,7 +122,7 @@ impl AgentBackend for Assistant {
     }
 
     async fn check_absent(&self, user: Option<&str>, _: Option<&AgentChoice>) -> Result<()> {
-        self.writer(user).await.map(drop)
+        self.writer(user).await.map(drop).map_err(masked)
     }
 
     /// Not a 429: trying again at once is of no use.
@@ -133,8 +138,8 @@ impl AgentBackend for Assistant {
     /// on.
     async fn admit(&self, _: &Session, user: Option<&str>, _: DateTime<Utc>, is_running: bool) -> Result<Admission> {
         if !is_running {
-            let caller = self.writer(user).await?;
-            if let Some(why) = self.refusal(&caller).await? {
+            let caller = self.writer(user).await.map_err(masked)?;
+            if let Some(why) = self.refusal(&caller).await.map_err(masked)? {
                 let why = format!("{why}. Your message waits, and is sent when you write again after that.");
                 return Ok(Admission::OutOfQuota(why));
             }
@@ -160,7 +165,7 @@ impl AgentBackend for Assistant {
         connection: &Connection,
         entry: &str,
     ) -> Result<Option<Box<dyn AgentLink>>> {
-        let link = Link::resume(self.clone(), &session.id, connection, entry).await?;
+        let link = Link::resume(self.clone(), &session.id, connection, entry).await.map_err(masked)?;
         Ok(Some(Box::new(link)))
     }
 

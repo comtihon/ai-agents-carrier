@@ -71,8 +71,9 @@ pub struct Called {
 }
 
 impl Called {
+    /// `why` may quote the model or a server.
     pub fn failed(why: &str) -> Self {
-        Self { text: format!("Error: {why}"), is_failed: true, drafted: None }
+        Self { text: format!("Error: {}", masker().mask_text(why)), is_failed: true, drafted: None }
     }
 }
 
@@ -190,7 +191,8 @@ impl Tools {
         };
         let changes = changes(&before, &draft.definition);
         let said = call.arguments[MESSAGE].as_str().map(str::trim).filter(|text| !text.is_empty());
-        let said = said.map(|text| masker().mask_text(&text.chars().take(MESSAGE_CHARS).collect::<String>()));
+        // Masked before it is cut: nobody recognizes half a secret.
+        let said = said.map(|text| masker().mask_text(text).chars().take(MESSAGE_CHARS).collect::<String>());
         let message = said.unwrap_or_else(|| summary(&changes));
         if let Err(error) = self.ctx.app.drafts.note(&draft, message.clone()).await {
             tracing::warn!(%error, "a message about a draft was not kept");
@@ -265,8 +267,9 @@ fn cut(text: String) -> String {
     }
 }
 
-/// The questions of a call of [`ASK_USER`].
+/// The questions of a call of [`ASK_USER`], without secrets: they are shown, and
+/// stored with their answers.
 pub fn questions(call: &ToolCall) -> Option<Vec<String>> {
     let questions: Vec<String> = serde_json::from_value(call.arguments["questions"].clone()).ok()?;
-    (!questions.is_empty()).then_some(questions)
+    (!questions.is_empty()).then(|| questions.iter().map(|text| masker().mask_text(text)).collect())
 }

@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
 use super::teller::{name_of, request_of, Teller};
-use super::{place, Assistant};
+use super::{masked, place, Assistant};
 use crate::plugins::chat::meter::Standing;
 use crate::plugins::chat::thread::{Progress, Thread, INTERRUPTED};
 use crate::plugins::chat::tools::ASK_USER;
@@ -168,6 +168,29 @@ impl Link {
         }
     }
 
+    /// Begin the answer to `message`.
+    async fn begin(&mut self, message: &Message<'_>) -> Result<()> {
+        self.stop().await;
+        let turn = self.assistant.turn(message.user, self.teller.clone()).await?;
+        let mut races = 0;
+        let thread = loop {
+            match self.take(&turn, message).await {
+                // The turn that was stopped was storing something.
+                Err(Error::Conflict(_)) if races < MAX_RACES => races += 1,
+                taken => break taken?,
+            }
+        };
+        self.is_lost = false;
+        // Before this message counts.
+        let was_near = nearest(&turn).await.is_some();
+        if let Err(error) = turn.meter.message(turn.caller().subject()).await {
+            tracing::error!(%error, "a message in the chat is not counted");
+        }
+        self.teller.open();
+        self.start(turn, thread, was_near);
+        Ok(())
+    }
+
     async fn thread(&self) -> Result<Option<Thread>> {
         self.assistant.threads.of_session(&self.session).await
     }
@@ -220,25 +243,7 @@ impl AgentLink for Link {
         if self.resumed.as_deref() == Some(message.entry) {
             return Ok(());
         }
-        self.stop().await;
-        let turn = self.assistant.turn(message.user, self.teller.clone()).await?;
-        let mut races = 0;
-        let thread = loop {
-            match self.take(&turn, message).await {
-                // The turn that was stopped was storing something.
-                Err(Error::Conflict(_)) if races < MAX_RACES => races += 1,
-                taken => break taken?,
-            }
-        };
-        self.is_lost = false;
-        // Before this message counts.
-        let was_near = nearest(&turn).await.is_some();
-        if let Err(error) = turn.meter.message(turn.caller().subject()).await {
-            tracing::error!(%error, "a message in the chat is not counted");
-        }
-        self.teller.open();
-        self.start(turn, thread, was_near);
-        Ok(())
+        self.begin(message).await.map_err(masked)
     }
 
     fn knows_messages(&self) -> bool {
