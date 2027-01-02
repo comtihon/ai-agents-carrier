@@ -69,6 +69,9 @@ pub enum Permission {
     Delete,
     Admin,
     SuperAdmin,
+    /// Work with an agent in a chat session, which is as good as a shell on its
+    /// machine. No other permission includes it.
+    ChatSessions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

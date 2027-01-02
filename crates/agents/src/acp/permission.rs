@@ -43,6 +43,13 @@ impl PermissionPolicy {
         self.blocked_commands.iter().any(|command| runs(&text, command))
     }
 
+    /// The answer to a call that is not allowed, and its title; `None` when
+    /// that is for a person to decide.
+    pub fn refuse(&self, params: &Value) -> Option<(Value, String)> {
+        let (answer, title) = self.answer(params);
+        title.filter(|_| self.rejects(&params["toolCall"])).map(|title| (answer, title))
+    }
+
     /// The answer, and the title of the call when it was refused.
     pub fn answer(&self, params: &Value) -> (Value, Option<String>) {
         let call = &params["toolCall"];
@@ -100,6 +107,15 @@ mod tests {
         ] {
             assert_eq!(answer(input, call.clone(), kinds), expected, "{call}");
         }
+    }
+
+    #[test]
+    fn only_what_is_forbidden_is_kept_from_a_person() {
+        let policy = PermissionPolicy::new(&["gh".into()], &Object::new());
+        let options = json!([{"optionId": "no", "kind": "reject_once"}]);
+        let refused = policy.refuse(&json!({"toolCall": {"title": "gh pr"}, "options": options})).unwrap();
+        assert_eq!((&refused.0["outcome"]["optionId"], refused.1.as_str()), (&json!("no"), "gh pr"));
+        assert_eq!(policy.refuse(&json!({"toolCall": {"title": "rm x"}, "options": options})), None);
     }
 
     #[test]

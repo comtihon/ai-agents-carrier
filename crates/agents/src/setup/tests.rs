@@ -367,3 +367,14 @@ async fn people_add_to_the_prompt_of_a_built_in_agent() {
     // Other agents may use the key for something else.
     assert!(!prompt(false).await.contains("German"));
 }
+
+/// A person who chats with an agent has it work as in a workflow.
+#[tokio::test]
+async fn in_a_conversation_an_agent_keeps_its_git_tools() {
+    let ctx = SetupContext { is_conversation: true, ..SetupContext::default() };
+    let grants = brokered();
+    let setup = build_git(json!({"capabilities": {"git": "write"}}), &ctx, &grants, &GitHub).await.unwrap();
+    let issued = setup.issue(&grants, &audience(Binding::Bearer)).await;
+    assert_eq!(servers(&issued), ["github"]);
+    assert_eq!(json!(setup.broker)["mcp_layers"]["github"], json!([["write_*"]]));
+}

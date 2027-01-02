@@ -128,6 +128,7 @@ async fn base(foundation: &Foundation, plugins: &[Box<dyn Plugin>]) -> Result<Ba
         google: foundation.google.clone(),
         identities: Arc::new(identities(foundation).await?),
         directory,
+        policy: Arc::new(policy(settings)),
         catalog: Arc::new(catalog),
         access: Arc::new(VisibilityRules),
         usage: Arc::new(Ledger::new(store.repository(), store.repository(), store.key_values())),
@@ -168,6 +169,23 @@ async fn identities(foundation: &Foundation) -> Result<ServiceIdentities> {
     Ok(identities)
 }
 
+/// Which roles may do what.
+fn policy(settings: &Settings) -> AuthorizationPolicy {
+    let config = &settings.authorization;
+    AuthorizationPolicy::new(&PolicyConfig {
+        enforce: config.enforce,
+        project_id: config.project_id.clone(),
+        access: config.access_roles.clone(),
+        read: config.read_roles.clone(),
+        write: config.write_roles.clone(),
+        delete: config.delete_roles.clone(),
+        admin: config.admin_roles.clone(),
+        super_admin: config.super_admin_roles.clone(),
+        chat_sessions: config.chat_session_roles.clone(),
+        deny: config.deny_roles.clone(),
+    })
+}
+
 /// Who may call the API.
 struct AccessControl {
     policy: Arc<AuthorizationPolicy>,
@@ -176,18 +194,7 @@ struct AccessControl {
 
 impl AccessControl {
     async fn new(base: &Base, foundation: &Foundation) -> Result<Self> {
-        let config = &base.settings.authorization;
-        let policy = Arc::new(AuthorizationPolicy::new(&PolicyConfig {
-            enforce: config.enforce,
-            project_id: config.project_id.clone(),
-            access: config.access_roles.clone(),
-            read: config.read_roles.clone(),
-            write: config.write_roles.clone(),
-            delete: config.delete_roles.clone(),
-            admin: config.admin_roles.clone(),
-            super_admin: config.super_admin_roles.clone(),
-            deny: config.deny_roles.clone(),
-        }));
+        let policy = Arc::clone(&base.policy);
         if foundation.tokens.is_none() && foundation.login_script.is_some() {
             tracing::warn!("a login script is configured but OAUTH_ENABLED is false; it never runs");
         }

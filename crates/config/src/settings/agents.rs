@@ -40,6 +40,14 @@ settings! {
 }
 
 settings! {
+    /// Development chats with agents on connected machines.
+    ChatSessions {
+        /// A session is as good as a shell on the machine.
+        enabled: bool = flag("CHAT_SESSIONS_ENABLED", false),
+    }
+}
+
+settings! {
     /// Grants handed to agents and the proof of identity they need.
     AgentGrants {
         /// Agents get a run-bound grant instead of MCP tokens and LLM keys.

@@ -38,6 +38,9 @@ settings! {
         admin_roles: Vec<String> = list("AUTH_ADMIN_ROLES", &[]),
         /// Empty: the admin roles.
         super_admin_roles: Vec<String> = list("AUTH_SUPER_ADMIN_ROLES", &[]),
+        /// Who may open chat sessions. Empty: nobody, also while permissions
+        /// are not enforced.
+        chat_session_roles: Vec<String> = list("AUTH_CHAT_SESSION_ROLES", &[]),
         /// Any of these denies everything. `[]` disables the list.
         deny_roles: Vec<String> = list(
             "AUTH_DENY_ROLES",

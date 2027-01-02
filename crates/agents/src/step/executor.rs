@@ -385,16 +385,20 @@ impl AgentExecutor {
             brain_team: config.brain_team(call.state).filter(|_| workflow.is_gbrains),
             workspace_run_id: workspace_run.unwrap_or_else(|| call.run_id.to_owned()),
             project_id: call.state.get("project_id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            is_conversation: false,
         };
-        let sources = Sources {
+        AgentSetup::build(agent, &ctx, call.policy, self.sources()).await
+    }
+
+    pub(crate) fn sources(&self) -> Sources<'_> {
+        Sources {
             registry: &self.provisions.registry,
             secrets: &*self.provisions.secrets,
             grants: &*self.desk.grants,
             github: &*self.provisions.github,
             git: &*self.provisions.git,
             memory: &*self.provisions.memory,
-        };
-        AgentSetup::build(agent, &ctx, call.policy, sources).await
+        }
     }
 
     fn options(call: &AgentCall<'_>, record: &AgentTaskRecord, setup: AgentSetup) -> LaunchOptions {

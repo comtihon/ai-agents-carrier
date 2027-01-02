@@ -17,7 +17,7 @@ use carrier_net::local_key::LocalKey;
 use url::Url;
 
 pub use access::{Authorization, LoginScript, OAuth, SecretsBackend, SecretsConfig, ServiceAuth};
-pub use agents::{AgentGrants, Agents, Mcp, ProxyChannel, Quota, Runners, ScriptSandbox};
+pub use agents::{AgentGrants, Agents, ChatSessions, Mcp, ProxyChannel, Quota, Runners, ScriptSandbox};
 pub use carrier_core::integrations::{
     ApiStyle, LlmAuth, LlmIntegration, McpAuth, McpBroker, McpIntegration, McpTransport, McpUrlFrom,
 };
@@ -76,6 +76,7 @@ groups! {
     service_auth: ServiceAuth,
     secrets: SecretsConfig,
     agents: Agents,
+    chat_sessions: ChatSessions,
     agent_grants: AgentGrants,
     runners: Runners,
     quota: Quota,
