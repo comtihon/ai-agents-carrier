@@ -335,13 +335,19 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   same machine. One that moved loses its grants then, but when its old machine is offline, it ends only by the
   idle time of acp-web-proxy.
 - Secrets carrier knows, and what looks like one by its format or its name (`API_TOKEN=…`, `password: …`,
-  `"token": "…"`, `Authorization: …`), are masked in everything the agent says before it is stored, in errors too. Text that
+  `"token": "…"`, `Authorization: …`), are masked in everything the agent says before it is stored, in errors too; less of it in a
+  permission request, see below. Text that
   could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in
   part. What the user writes is kept and sent to the agent as it is.
 - A permission request shows everything the agent says about the call, and says so when it is cut (at 16384
-  characters). There a value is hidden by its name only if it can be nothing but a credential:
-  `token="$(…)"`, `--api-key …`, paths, addresses, branches and plain words stay visible, because nobody should
-  allow what they cannot see. An edit is always shown as a whole.
+  characters). There a value is hidden by its name only if it can hardly be anything but a credential, because
+  nobody should allow what they cannot see: one of at least six letters, digits and signs such as `-` or `_`
+  that is assigned (`password=…`) or quoted (`"password": "…"`). What stays visible, and is **stored like that**:
+  `token="$(…)"`, paths, addresses, branches, shorter values, words such as `required` or `production`, names of
+  variables (`token=access_token`), and the value after an option and a space (`--api-key …`). Without a digit
+  in it, so does an unquoted word that may be a sentence or code (`password: word`, `password = word`,
+  `token=getpass()`, `login(token=header)`, `password==word`), and the value of `--secret=` and of a field `secret`
+  or `credentials`, which may say which stored secret is meant. An edit is always shown as a whole.
 - A permission the agent asks for between two turns is refused, and a notice says so: nobody may be there, and
   the next message must not wait for it.
 

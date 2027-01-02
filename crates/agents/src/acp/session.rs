@@ -172,6 +172,15 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// The agent said no to what its definition asks for. Without an answer it
+    /// did not: the machine may be back soon.
+    fn refused(&self, what: String, error: AcpError) -> Error {
+        match error {
+            AcpError::Method { .. } => self.job.error(format!("{what}: {error}")),
+            _ => self.failed(error),
+        }
+    }
+
     async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, AcpError> {
         match &mut self.link {
             Some(link) => link.call(&mut self.view, method, params, timeout).await,
@@ -330,8 +339,7 @@ impl<'a> Session<'a> {
         let Some(mode) = self.job.input("acp_session_mode").and_then(Value::as_str) else { return Ok(()) };
         let params = json!({ "sessionId": self.session_id, "modeId": mode });
         self.call("session/set_mode", params, minutes(2)).await.map(drop).map_err(|error| {
-            self.job
-                .error(format!("the agent could not be put in mode '{mode}' (agent_input.acp_session_mode): {error}"))
+            self.refused(format!("the agent could not be put in mode '{mode}' (agent_input.acp_session_mode)"), error)
         })
     }
 
@@ -344,9 +352,8 @@ impl<'a> Session<'a> {
             let Err(error) = self.call("session/set_config_option", params, minutes(2)).await else { continue };
             let shown = value.as_str().map_or_else(|| value.to_string(), |v| format!("'{v}'"));
             if strict {
-                return Err(self.job.error(format!(
-                    "the agent refused session option {id}={shown} (agent_input.acp_config_options): {error}"
-                )));
+                let what = format!("the agent refused session option {id}={shown} (agent_input.acp_config_options)");
+                return Err(self.refused(what, error));
             }
             self.note(format!("session option {id}={shown} not applied: {error}")).await;
         }

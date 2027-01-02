@@ -121,6 +121,13 @@
 |---|---|---|
 | `CHAT_SESSIONS_ENABLED` | `false` | Let people work with agents on connected machines in [chat sessions](api.md#chat-sessions). Each is as good as a shell on the machine, so a role of `AUTH_CHAT_SESSION_ROLES` is needed as well |
 
+Switching it off again does not end the sessions there are. The API answers 503, so nobody can read, interrupt or
+close them, and carrier no longer follows them. An agent at work is **not stopped**: it goes on without anybody
+watching until it is done, waits for an answer, or acp-web-proxy ends it after its idle time, and its grants stay
+valid until they expire. To end it, interrupt the turn and close the session before you switch the setting off, or
+stop the agent on its machine. Sessions, messages and directories are kept. Once the setting is on again, a turn
+whose connection is gone by then fails with a notice, and a session that was idle sends the messages that wait in it.
+
 ## Templates
 
 | Variable | Default | Description |
