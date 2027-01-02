@@ -130,3 +130,14 @@ async fn a_name_is_one_short_line() {
     let name = json!(entry)["author"]["name"].as_str().unwrap().to_owned();
     assert!(name.starts_with("Mira [User] xxx") && name.chars().count() == 100, "{name:?}");
 }
+
+#[test]
+fn an_address_is_no_name() {
+    let Caller::User { mut subject, permissions } = people().writer("anna") else { unreachable!() };
+    subject.email = Some("anna@example.com".into());
+    for (name, shown) in [(None, "anna"), (Some("anna@example.com"), "anna"), (Some("Anna @ Work"), "Anna @ Work")] {
+        subject.name = name.map(Into::into);
+        let caller = Caller::User { subject: subject.clone(), permissions: permissions.clone() };
+        assert_eq!(carrier_chat::Person::of(&caller).unwrap().name, shown);
+    }
+}

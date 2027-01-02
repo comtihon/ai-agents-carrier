@@ -4,8 +4,8 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use carrier_chat::{
-    Answer, End, EntryKind, EntryPage, NewChat, Page, Question, Rights, Scope, SessionChange, SessionState,
-    StoredSession, Update,
+    AgentChoice, Answer, End, EntryKind, EntryPage, NewChat, Page, Question, Rights, Scope, SessionChange,
+    SessionState, StoredSession, Update,
 };
 use carrier_core::model::{Caller, Document, Permission, Visibility};
 use carrier_core::{json, Error, Object, Value};
@@ -223,6 +223,26 @@ async fn the_agent_works_for_whoever_wrote_one_turn_for_each_message() {
     assert_eq!(machine.agent().writers[0].1.as_deref(), Some("Ben"));
     let entries = process.chats.entries(&machine.writer("anna"), &id, Page::After(0), 100).await.unwrap();
     assert_eq!(json!(entries[0])["author"], json!({ "id": "ben", "name": "Ben" }));
+}
+
+/// On a machine it has files and a shell: it must know whose words it follows.
+#[tokio::test(start_paused = true)]
+async fn an_agent_on_a_machine_is_told_who_wrote_once_others_do() {
+    let (world, machine) = (world(), people());
+    let process = Process::start(&world, &machine);
+    let agent = Some(AgentChoice { id: "claude".into(), model: None, effort: None });
+    let new = NewChat { agent, visibility: Some(Visibility::Team), ..NewChat::default() };
+    let made = process.chats.create(&machine.writer("anna"), &op("create"), new).await.unwrap();
+    let id = made.session.session.id;
+    for (sent, (who, text)) in [("anna", "one"), ("ben", "two"), ("anna", "three")].into_iter().enumerate() {
+        says(&process, &machine, who, &id, text).await;
+        until(&machine, "prompt", |agent| agent.prompts.len() == sent + 1).await;
+        machine.says(Update::Ended(End::Done));
+        process.reaches(&id, SessionState::Idle).await;
+    }
+    let agent = machine.agent();
+    let authors: Vec<_> = agent.writers.iter().map(|(_, name)| name.as_deref().unwrap_or_default()).collect();
+    assert_eq!((authors, &agent.with_guests[..]), (vec!["Anna", "Ben", "Anna"], &[false, true, true][..]));
 }
 
 /// It is a promise to those who write one.

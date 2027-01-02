@@ -36,16 +36,24 @@ impl From<Stored> for Person {
 impl Person {
     /// `None` without authentication.
     pub fn of(caller: &Caller) -> Option<Self> {
-        let subject = caller.subject()?;
-        let names = [&subject.name, &subject.email];
-        let name = names.into_iter().flatten().map(|name| clean(name)).find(|name| !name.is_empty());
-        Some(Self { id: subject.id.clone(), name: name.unwrap_or_else(|| subject.id.clone()) })
+        caller.subject().map(|subject| Self::named(&subject.id, subject.name.as_deref()))
+    }
+
+    /// Everybody in a session reads the name, and so does the model. So an
+    /// address, which carrier calls people by who have no name, is none here.
+    pub fn named(id: &str, name: Option<&str>) -> Self {
+        let name = name.map(clean).filter(|name| !name.is_empty() && !is_address(name));
+        Self { id: id.to_owned(), name: name.unwrap_or_else(|| id.to_owned()) }
     }
 
     /// Like [`Self::of`], also when nobody is known.
     pub(crate) fn acting(caller: &Caller) -> Self {
         Self::of(caller).unwrap_or_else(|| Self { id: NOBODY.into(), name: NOBODY.into() })
     }
+}
+
+fn is_address(name: &str) -> bool {
+    name.contains('@') && !name.contains(' ')
 }
 
 /// People choose their name themselves, and it is shown on one line.

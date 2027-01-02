@@ -349,7 +349,7 @@ has the runs the assistant started in it, see [below](#chat-work).
   admins once it is shared. Interrupting is allowed with `act` or `manage`. Without it these are a 403.
 - A session the caller may not see is a 404 on every route, and an open stream of it ends.
 - `author` of an entry `user` and `answered_by` of a `permission` or `question` are `{id, name}`, from the token of whoever
-  wrote or answered. What a body says about them is ignored. Without authentication they are `null`.
+  wrote or answered. Who has no name there is shown with the id, never with the email address. What a body says about them is ignored. Without authentication they are `null`.
 - A note is an entry `user` with `delivery: "note"`. It can be written in every state but `closed`.
 - The first answer counts: another is a 409, `Mira has already answered`. A question of the assistant is answered by the
   person it works for, one of its work by who may decide about the run; 403 for others.

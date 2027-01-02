@@ -62,6 +62,11 @@ What one person writes is read by the model when it answers the next. It is told
 somebody else asks for, but a model can be talked into things: do not open a session to people you would not let write
 instructions for an assistant that then works with your rights.
 
+**When you update:** who answered is stored as `{id, name}` since sessions can be shared, for private ones too. Before it
+was only the id. Carrier reads both, but a version from before cannot open the part of a session with a permission that a
+newer one got answered. So do not let both versions run side by side for long, and expect such sessions to fail to open
+after going back to an older version.
+
 ## Work
 
 The assistant decides with each message what it is. A question it answers itself, with its reading tools if it needs

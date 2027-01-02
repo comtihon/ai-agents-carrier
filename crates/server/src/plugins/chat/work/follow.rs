@@ -367,8 +367,7 @@ fn given(run: &Run, asked: &[Decision], entry: &str) -> Option<GivenAnswer> {
         // That was about something else, before this was asked.
         return None;
     }
-    let named = |keys: [&str; 2]| keys.iter().find_map(|key| last[*key].as_str()).unwrap_or("system").to_owned();
-    let by = Person { id: named(["approver_id", "approver_name"]), name: named(["approver_name", "approver_id"]) };
+    let by = Person::named(last["approver_id"].as_str().unwrap_or("system"), last["approver_name"].as_str());
     let answer = if asked.iter().all(|d| d.kind == DecisionKind::Question) {
         let text = |d: &Decision| {
             let own = last["corrections"]["answers"].get(question(d)).map(python_str);

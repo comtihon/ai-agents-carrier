@@ -31,6 +31,8 @@ pub struct Agent {
     pub prompts: Vec<String>,
     /// For whom each of them was, by id, with the name of its author.
     pub writers: Vec<(Option<String>, Option<String>)>,
+    /// Whether it was told that others than the owner write, for each.
+    pub with_guests: Vec<bool>,
     pub answers: Vec<(Value, Option<String>)>,
     pub interrupts: usize,
     /// The place each opening started from.
@@ -300,6 +302,7 @@ impl AgentLink for Link {
             known.push(message.entry.into());
         }
         agent.prompts.push(message.text.into());
+        agent.with_guests.push(message.has_guests);
         agent.writers.push((message.user.map(Into::into), message.author.map(|author| author.name.clone())));
         Ok(())
     }

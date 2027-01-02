@@ -170,8 +170,7 @@ impl AgentLink for Link {
     }
 
     async fn prompt(&mut self, message: &Message<'_>) -> Result<()> {
-        let introduced = message.author.filter(|_| message.has_guests).map(|author| introduced(author, message.text));
-        self.talk.prompt(introduced.as_deref().unwrap_or(message.text)).await.map_err(masked)
+        self.talk.prompt(&introduced(message)).await.map_err(masked)
     }
 
     async fn interrupt(&mut self) -> Result<()> {
