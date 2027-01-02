@@ -77,6 +77,9 @@ setting is on.
 A session belongs to the user who began it. For anybody else, super admins included, it does not exist
 (404). A user can open one with every agent they see, and the agent has the tools there that it has in a
 workflow: whoever may chat with an agent that writes to git repositories can have it do so.
+A session names no `github_repositories`, and like a workflow step that names none it is not limited to some:
+through a GitHub App the agent reaches **every repository the App's installation covers**, with the permissions
+the agent has. Before you give somebody the role, limit the installation, or the agents they see.
 Access is checked again with each message and each answer to a question, and once more when a message that
 waited is sent. The user is not there then, so visibility, grants, team and what the settings say about roles are those of that moment, but which roles the
 user has is known from their last request: one that was taken away or given since does not stop a message
