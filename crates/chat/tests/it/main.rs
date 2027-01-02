@@ -12,6 +12,8 @@ mod readers;
 mod refusals;
 mod replay;
 mod runs;
+mod shared;
+mod shared_answers;
 mod support;
 mod transcript;
 mod writers;

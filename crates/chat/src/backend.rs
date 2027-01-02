@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::answer::Answer;
 use crate::changes::ToolUpdate;
 use crate::entry::{NoticeLevel, PermissionOption, Question};
+use crate::person::Person;
 use crate::run::{RunReport, SessionRun};
 use crate::session::{AgentChoice, Connection, Session};
 
@@ -162,6 +163,12 @@ pub struct Message<'a> {
     /// [`AgentBackend::check_absent`]. They wrote the message, or are told what
     /// came of the run.
     pub user: Option<&'a str>,
+    /// Who wrote it, as the others see them. `None`: nobody, or nobody knows.
+    pub author: Option<&'a Person>,
+    /// Who wrote all that was sent before sessions could be shared.
+    pub owner: Option<&'a Person>,
+    /// Others than the owner write in this session as well.
+    pub has_guests: bool,
     /// Nobody wrote it: the run with this id ended, and the agent has to tell
     /// what came of it.
     pub run: Option<&'a str>,

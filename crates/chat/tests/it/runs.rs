@@ -10,7 +10,7 @@ use carrier_core::model::RunStatus;
 use carrier_core::{json, Error, Value};
 
 use crate::machine::{until, user, Machine, Process};
-use crate::support::{begin, op, world};
+use crate::support::{begin, op, person, world};
 
 fn report(mark: &str, status: RunStatus) -> RunReport {
     let job = |id: &str, status| RunJob {
@@ -34,7 +34,7 @@ fn report(mark: &str, status: RunStatus) -> RunReport {
 
 fn asking(mark: &str) -> RunReport {
     let questions = vec![Question { question: "Which port?".into(), options: Vec::new() }];
-    let kind = EntryKind::Question { questions, answers: None };
+    let kind = EntryKind::Question { questions, answers: None, answered_by: None };
     let asks = vec![NewAsk { request: "r1".into(), about: json!(["d1"]), kind }];
     RunReport { asks, ..report(mark, RunStatus::WaitingApproval) }
 }
@@ -68,9 +68,9 @@ async fn each_run_is_an_item_of_the_plan_with_its_jobs_below() {
     let (world, machine) = (world(), Machine::default());
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
-    process.chats.add_run(&id, "two", "Test", 2).await.unwrap();
-    let full = process.chats.add_run(&id, "three", "More", 2).await;
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "two", "Test", 2).await.unwrap();
+    let full = process.chats.add_run(&id, None, "three", "More", 2).await;
     assert!(matches!(full, Err(Error::Conflict(_))), "{full:?}");
     becomes(&machine, "one", report("1", RunStatus::Running));
     becomes(&machine, "two", report("1", RunStatus::Running));
@@ -114,7 +114,7 @@ async fn a_question_of_a_run_outlives_the_turns_and_is_answered_once() {
     let (world, machine, anna) = (world(), Machine::default(), user("anna"));
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     becomes(&machine, "one", asking("1"));
     process.reaches(&id, SessionState::NeedsYou).await;
     process.send(&id, "hello", false).await;
@@ -144,11 +144,11 @@ async fn an_answer_from_elsewhere_or_none_at_all_settles_the_question() {
         let (world, machine) = (world(), Machine::default());
         let process = Process::start(&world, &machine);
         let id = process.assistant().await;
-        process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+        process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
         becomes(&machine, "one", asking("1"));
         process.reaches(&id, SessionState::NeedsYou).await;
         let entry = process.entries(&id).await.remove(0).id;
-        let given = GivenAnswer { entry, answer: Answer::Question { answers: vec!["80".into()] }, by: "bob".into() };
+        let given = GivenAnswer { entry, answer: Answer::Question { answers: vec!["80".into()] }, by: person("bob") };
         let answers = if is_answered { vec![given] } else { Vec::new() };
         becomes(&machine, "one", RunReport { answers, ..report("2", RunStatus::Running) });
         process.reaches(&id, SessionState::Idle).await;
@@ -163,7 +163,7 @@ async fn the_end_of_a_run_disturbs_no_turn() {
     let (world, machine, anna) = (world(), Machine::default(), user("anna"));
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     process.send(&id, "hello", false).await;
     until(&machine, "prompt", |agent| agent.prompts == ["hello"]).await;
     let questions = vec![Question { question: "Which one?".into(), options: Vec::new() }];
@@ -190,7 +190,7 @@ async fn a_run_asks_and_ends_once_wherever_carrier_dies() {
             machine.agent().known = Some(Vec::new());
             let first = Process::start(&world, &machine);
             let id = first.assistant().await;
-            first.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+            first.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;
             becomes(&machine, "one", if is_asking { asking("1") } else { ended("1") });
             world.traffic.die_after(writes, writes % 2 == 0);
@@ -220,7 +220,7 @@ async fn a_closed_session_hears_nothing_of_its_runs() {
     let (world, machine, anna) = (world(), Machine::default(), user("anna"));
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     becomes(&machine, "one", asking("1"));
     process.reaches(&id, SessionState::NeedsYou).await;
     process.chats.close(&anna, &id).await.unwrap();
@@ -245,7 +245,7 @@ async fn a_run_that_is_reported_again_and_again_holds_up_nothing() {
     let (world, machine) = (world(), Machine::default());
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     becomes(&machine, "one", report("", RunStatus::WaitingApproval));
     process.send(&id, "hello", false).await;
     until(&machine, "prompt", |agent| agent.prompts == ["hello"]).await;
@@ -262,11 +262,11 @@ async fn an_answer_that_does_not_fit_the_question_does_not_end_the_following() {
         let (world, machine) = (world(), Machine::default());
         let process = Process::start(&world, &machine);
         let id = process.assistant().await;
-        process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+        process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
         becomes(&machine, "one", asking("1"));
         process.reaches(&id, SessionState::NeedsYou).await;
         let entry = process.entries(&id).await.remove(0).id;
-        let answers = vec![GivenAnswer { entry, answer, by: "bob".into() }];
+        let answers = vec![GivenAnswer { entry, answer, by: person("bob") }];
         becomes(&machine, "one", RunReport { answers, ..ended("2") });
         until(&machine, "the result", |agent| agent.prompts == ["It is done."]).await;
         assert_eq!(told(&process, &id).await, ["question Some([])", "notice It is done."]);
@@ -278,7 +278,7 @@ async fn a_result_is_told_while_messages_wait_for_the_end_of_a_cap() {
     let (world, machine) = (world(), Machine::default());
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     machine.agent().is_capped = true;
     process.send(&id, "hello", false).await;
     process.reaches(&id, SessionState::OutOfQuota).await;
@@ -298,7 +298,7 @@ async fn what_the_assistant_does_itself_is_found_beside_its_runs() {
     let (world, machine) = (world(), Machine::default());
     let process = Process::start(&world, &machine);
     let id = process.assistant().await;
-    process.chats.add_run(&id, "one", "Build", 2).await.unwrap();
+    process.chats.add_run(&id, None, "one", "Build", 2).await.unwrap();
     becomes(&machine, "one", report("1", RunStatus::Running));
     until(&machine, "a look", |agent| agent.looks > 1).await;
     let chat = Chat::open(world.stores.clone(), &id).await.unwrap();

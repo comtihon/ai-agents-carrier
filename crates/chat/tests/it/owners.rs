@@ -1,6 +1,6 @@
 //! A session exists for its owner only.
 
-use carrier_chat::{Answer, Page, Seen, SessionChange, SessionState};
+use carrier_chat::{Answer, Page, Scope, Seen, SessionChange, SessionState};
 use carrier_core::model::Caller;
 use carrier_core::Error;
 
@@ -33,8 +33,8 @@ async fn another_user_finds_nothing() {
     for (n, error) in refused.iter().enumerate() {
         assert!(matches!(error, Some(Error::NotFound(_))), "{n}: {error:?}");
     }
-    assert!(chats.list(&ben).await.unwrap().is_empty());
-    assert_eq!(chats.list(&user("anna")).await.unwrap().len(), 1);
+    assert!(chats.list(&ben, Scope::All).await.unwrap().is_empty());
+    assert_eq!(chats.list(&user("anna"), Scope::All).await.unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -58,6 +58,6 @@ async fn what_is_too_big_is_refused() {
     let id = process.session().await;
     let long = process.chats.send(&user("anna"), &id, &op("x"), "x".repeat(300_000), false).await;
     assert!(matches!(long, Err(Error::Invalid(_))));
-    let title = SessionChange { title: Some("x".repeat(201)), model: None };
+    let title = SessionChange { title: Some("x".repeat(201)), ..SessionChange::default() };
     assert!(matches!(process.chats.change(&user("anna"), &id, title).await, Err(Error::Invalid(_))));
 }

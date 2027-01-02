@@ -3,7 +3,7 @@
 use super::*;
 use crate::changes::{Change, Frame, ToolUpdate};
 use crate::entry::{EntryKind, ToolCall, ToolKind, ToolStatus};
-use crate::event::Event;
+use crate::event::{DraftNews, Event};
 use crate::session::{Ask, OpenText, OpenTool};
 
 /// What an inserted entry means for later updates.
@@ -101,13 +101,13 @@ impl Follower {
                 (kind, Role::Ask(Ask { entry: String::new(), request, is_question: false }))
             }
             Update::Question { request, questions } => {
-                let kind = EntryKind::Question { questions, answers: None };
+                let kind = EntryKind::Question { questions, answers: None, answered_by: None };
                 (kind, Role::Ask(Ask { entry: String::new(), request, is_question: true }))
             }
             Update::Draft { workflow_id, data } => {
                 self.take(Frame { number: frame, ..Frame::default() });
                 self.store_with(Role::Draft(workflow_id)).await?;
-                self.chat().log().publish(Event::Draft(data));
+                self.chat().log().publish(Event::Draft(DraftNews { data, by: self.writer.clone() }));
                 return Ok(false);
             }
             Update::Notice { level, text } => (EntryKind::Notice { level, text }, Role::Notice),
@@ -165,18 +165,16 @@ impl Follower {
         self.store_at = None;
         let batch = std::mem::take(&mut self.batch);
         let Some((number, last)) = self.live.as_ref().map(|live| (live.number, live.seen)) else { return Ok(()) };
-        let threads = &self.threads;
+        let (threads, writer) = (&self.threads, self.writer.as_deref());
         let inserted = self
             .chat()
             .apply_and(number, &batch, |inserted, stored| {
-                let work = &mut stored.work;
-                work.threads.clone_from(threads);
+                stored.work.threads.clone_from(threads);
                 if let Role::Draft(workflow) = &role {
-                    let drafts = &mut stored.session.drafts;
-                    drafts.retain(|known| known != workflow);
-                    drafts.push(workflow.clone());
+                    stored.add_draft(workflow, writer);
                 }
                 let Some(entry) = inserted.last() else { return };
+                let work = &mut stored.work;
                 role.take(&mut work.threads, &entry.id);
                 if let Role::Ask(ask) = &role {
                     if !work.asks.iter().any(|ask| ask.entry == entry.id) {

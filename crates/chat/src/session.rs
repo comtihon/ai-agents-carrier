@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use carrier_core::model::{Document, Visibility};
+use carrier_core::model::{Document, Ownership, Visibility};
 use carrier_core::Value;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::access::{private, Rights};
+use crate::person::Person;
 use crate::plan::{Plan, PlanSummary};
 use crate::run::{SessionRun, WorkView};
 
@@ -69,6 +71,16 @@ pub struct SessionView {
     pub assistant: bool,
     #[serde(default = "private")]
     pub visibility: Visibility,
+    /// The team it is shared with.
+    #[serde(default)]
+    pub team_id: Option<String>,
+    /// `None` without authentication.
+    #[serde(default)]
+    pub owner: Option<Person>,
+    /// What the reader may do. Everybody gets their own, so the live changes
+    /// have it only on their way out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can: Option<Rights>,
     /// Runs that were started for it, the latest last.
     #[serde(default)]
     pub work: Vec<WorkView>,
@@ -78,24 +90,22 @@ pub struct SessionView {
 
 impl SessionView {
     pub(crate) fn new(stored: StoredSession, plan: &Plan) -> Self {
-        let work = stored.work_view();
+        let (work, owner) = (stored.work_view(), stored.owner_person());
         let mut session = stored.session;
         // The view also changes with the plan, and must then look newer.
         session.rev += plan.rev;
         Self {
             assistant: session.agent.is_none(),
             session,
-            visibility: private(),
+            visibility: stored.visibility,
+            team_id: stored.team_id,
+            owner,
+            can: None,
             work,
             goal: plan.goal.clone(),
             plan_summary: plan.summary(),
         }
     }
-}
-
-/// Until sessions can be shared.
-fn private() -> Visibility {
-    Visibility::Private
 }
 
 const TITLE_CHARS: usize = 80;
@@ -131,8 +141,21 @@ pub(crate) const USER: &str = "user:";
 pub struct StoredSession {
     #[serde(flatten)]
     pub session: Session,
-    /// Whose it is. For everybody else it does not exist.
+    /// Whose it is. For everybody it is not shared with it does not exist.
     pub(crate) owner: String,
+    /// Known once it was shared.
+    #[serde(default)]
+    pub(crate) owner_name: Option<String>,
+    #[serde(default = "private")]
+    pub(crate) visibility: Visibility,
+    #[serde(default)]
+    pub(crate) team_id: Option<String>,
+    /// Somebody else than the owner wrote to the agent, if only once.
+    #[serde(default)]
+    pub(crate) has_guests: bool,
+    /// Drafts of others than the owner, whose are in the session.
+    #[serde(default)]
+    pub(crate) guest_drafts: Vec<GuestDraft>,
     /// Where to look for the end of the transcript. It may lag behind after a
     /// crash; the pages themselves are right.
     pub(crate) last_page: u64,
@@ -180,9 +203,9 @@ impl StoredSession {
     }
 
     /// The run and its name for the question at `entry`.
-    pub(crate) fn run_that_asked(&self, entry: &str) -> Option<(&str, &str)> {
+    pub(crate) fn run_that_asked(&self, entry: &str) -> Option<(&SessionRun, &str)> {
         let asks = self.runs.iter().flat_map(|run| run.asks.iter().map(move |ask| (run, ask)));
-        asks.filter(|(_, ask)| ask.entry == entry).map(|(run, ask)| (&*run.run_id, &*ask.request)).next()
+        asks.filter(|(_, ask)| ask.entry == entry).map(|(run, ask)| (run, &*ask.request)).next()
     }
 
     pub(crate) fn work_view(&self) -> Vec<WorkView> {
@@ -210,6 +233,82 @@ impl StoredSession {
         let is_everybodys = self.owner == EVERYBODY;
         (!is_everybodys).then(|| self.owner.strip_prefix(USER).unwrap_or(&self.owner))
     }
+
+    /// Whose rights something has that was stored with the id `by`. What is
+    /// from before there were others is the owner's.
+    pub(crate) fn writer<'a>(&'a self, by: &'a Option<String>) -> Option<&'a str> {
+        by.as_deref().or_else(|| self.user())
+    }
+
+    pub(crate) fn owner_person(&self) -> Option<Person> {
+        let id = self.user()?;
+        Some(Person { id: id.to_owned(), name: self.owner_name.clone().unwrap_or_else(|| id.to_owned()) })
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.visibility != Visibility::Private
+    }
+
+    pub(crate) fn ownership(&self) -> Ownership {
+        Ownership {
+            visibility: self.visibility,
+            owner_id: self.user().map(str::to_owned),
+            owner_name: self.owner_name.clone(),
+            team_id: self.team_id.clone(),
+            grants: Vec::new(),
+        }
+    }
+
+    /// Whether the turn is of somebody other than `user`. The assistant acts
+    /// for that one only, so a question it asks is for them.
+    pub(crate) fn asks_somebody_else(&self, entry: &str, user: Option<&str>) -> bool {
+        let is_asked = self.work.asks.iter().any(|ask| ask.entry == entry && ask.is_question);
+        let writer = self.work.turn.as_ref().map(|turn| self.writer(&turn.by));
+        is_asked && writer.is_some_and(|writer| writer != user)
+    }
+
+    /// Whether a message of somebody other than `writer` waits.
+    pub(crate) fn holds_up_others(&self, writer: Option<&str>) -> bool {
+        self.work.queue.iter().any(|queued| self.writer(&queued.by) != writer)
+    }
+
+    pub(crate) fn drafts_of(&self, user: Option<&str>) -> Vec<String> {
+        if user == self.user() {
+            return self.session.drafts.clone();
+        }
+        let theirs = self.guest_drafts.iter().filter(|draft| Some(draft.by.as_str()) == user);
+        theirs.map(|draft| draft.workflow.clone()).collect()
+    }
+
+    pub(crate) fn add_draft(&mut self, workflow: &str, by: Option<&str>) {
+        match by.filter(|_| by != self.user()) {
+            None => {
+                let drafts = &mut self.session.drafts;
+                drafts.retain(|known| known != workflow);
+                drafts.push(workflow.to_owned());
+            }
+            Some(by) => {
+                let draft = GuestDraft { by: by.to_owned(), workflow: workflow.to_owned() };
+                self.guest_drafts.retain(|known| *known != draft);
+                self.guest_drafts.push(draft);
+            }
+        }
+    }
+
+    /// Whether clients see no difference to `before`.
+    pub(crate) fn looks_like(&self, before: &Self) -> bool {
+        let sharing = |of: &Self| (of.visibility, of.team_id.clone(), of.owner_name.clone());
+        self.session == before.session
+            && self.guest_drafts == before.guest_drafts
+            && sharing(self) == sharing(before)
+            && self.work_view() == before.work_view()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GuestDraft {
+    pub by: String,
+    pub workflow: String,
 }
 
 /// What a process that takes the session over has to know. All of it is written
@@ -246,6 +345,10 @@ pub(crate) struct Queued {
     /// Not a message: the run with this id ended, which the entry says.
     #[serde(default)]
     pub run: Option<String>,
+    /// Who wrote it, or asked for the run, by id; see [`StoredSession::writer`].
+    /// The agent works with their rights.
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +358,9 @@ pub(crate) struct Turn {
     /// See [`Queued::run`].
     #[serde(default)]
     pub run: Option<String>,
+    /// See [`Queued::by`].
+    #[serde(default)]
+    pub by: Option<String>,
     /// The message is on its way for certain.
     pub is_sent: bool,
     /// When the person asked for its end.

@@ -16,12 +16,21 @@ pub enum Event {
     /// Insert, or replace when `rev` is higher.
     Entry(Entry),
     Append(Append),
-    Session(SessionView),
+    Session(Box<SessionView>),
     Plan(Plan),
     /// What became of the draft of a workflow, as [`crate::Update::Draft`] has it.
-    Draft(Value),
+    Draft(DraftNews),
     /// The cursor is unknown or too old: load the session again.
     Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DraftNews {
+    pub data: Value,
+    /// Whose draft it is, by id. Nobody else hears of it.
+    #[serde(skip)]
+    pub by: Option<String>,
 }
 
 /// More text of an entry.

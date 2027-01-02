@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::person::Person;
+
 /// One thing in the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -35,6 +37,10 @@ pub enum EntryKind {
         #[serde(default)]
         attachments: Vec<Attachment>,
         delivery: Delivery,
+        /// `None` without authentication, and before sessions could be shared:
+        /// then it was the owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<Person>,
     },
     Agent {
         text: String,
@@ -51,13 +57,15 @@ pub enum EntryKind {
         options: Vec<PermissionOption>,
         /// The id of the option chosen.
         answer: Option<String>,
-        answered_by: Option<String>,
+        answered_by: Option<Person>,
     },
     Question {
         questions: Vec<Question>,
         /// One for each question, in their order. Empty: the question was
         /// called off.
         answers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered_by: Option<Person>,
     },
     Notice {
         level: NoticeLevel,
@@ -70,10 +78,26 @@ impl EntryKind {
     pub(crate) fn open_question(&self) -> Option<String> {
         match self {
             Self::Permission { title, answer: None, .. } => Some(title.clone()),
-            Self::Question { questions, answers: None } => {
+            Self::Question { questions, answers: None, .. } => {
                 Some(questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"))
             }
             _ => None,
+        }
+    }
+
+    /// Say who wrote or answered it where only `owner` can have been.
+    pub(crate) fn name_people(&mut self, owner: &Person) {
+        match self {
+            Self::User { author: author @ None, .. } => *author = Some(owner.clone()),
+            // Nobody answers what was called off.
+            Self::Question { answers: Some(answers), answered_by: by @ None, .. } if !answers.is_empty() => {
+                *by = Some(owner.clone());
+            }
+            // Once it was no more than the id.
+            Self::Permission { answered_by: Some(by), .. } if by.id == owner.id && by.name == by.id => {
+                *by = owner.clone();
+            }
+            _ => {}
         }
     }
 
@@ -114,6 +138,8 @@ pub enum Delivery {
     Queued,
     Sent,
     Failed,
+    /// For the other people only: no agent gets it, now or later.
+    Note,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
