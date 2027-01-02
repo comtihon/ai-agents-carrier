@@ -117,15 +117,20 @@ async fn a_deployment_can_demand_grants_and_proof_of_identity() {
     }
 }
 
-/// An approved machine: its id and its credential.
 async fn connected(api: &Api) -> (String, String) {
+    connected_by(api, None, "private").await
+}
+
+/// A machine that whoever has the token `by` approved: its id and its credential.
+pub async fn connected_by(api: &Api, by: Option<&str>, visibility: &str) -> (String, String) {
     let asked = json!({ "hostname": "box", "agents": ["fake"] });
     let asked = api.post(&format!("{RUNNERS}/enrollments"), asked).await.expect(201);
     let id = asked["enrollment_id"].as_str().unwrap();
     let poll = format!("{RUNNERS}/enrollments/{id}/poll");
     let poll_token = asked["poll_token"].as_str().unwrap();
     assert_eq!(send(api, "GET", &poll, Some(poll_token), Value::Null).await.expect(200)["status"], "pending");
-    api.post(&format!("{RUNNERS}/enrollments/{id}/approve"), json!({ "code": asked["code"] })).await.expect(200);
+    let approval = json!({ "code": asked["code"], "visibility": visibility });
+    send(api, "POST", &format!("{RUNNERS}/enrollments/{id}/approve"), by, approval).await.expect(200);
     let polled = send(api, "GET", &poll, Some(poll_token), Value::Null).await.expect(200);
     assert_eq!(polled["status"], "approved");
     send(api, "GET", &poll, Some(poll_token), Value::Null).await.expect(410);
@@ -201,11 +206,11 @@ pub async fn serve(app: App) -> Served {
     Served { address, stop }
 }
 
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The socket, or the HTTP status it was refused with.
-async fn dial(served: &Served, path: &str, token: &str) -> Result<Socket, u16> {
-    let mut request = format!("ws://{}{RUNNERS}{path}", served.address).into_client_request().unwrap();
+pub async fn dial(address: &str, path: &str, token: &str) -> Result<Socket, u16> {
+    let mut request = format!("ws://{address}{RUNNERS}{path}").into_client_request().unwrap();
     request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
     match tokio_tungstenite::connect_async(request).await {
         Ok((socket, _)) => Ok(socket),
@@ -235,11 +240,11 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     let served = serve(api.app).await;
     // The status that makes a machine stop for good.
     for wrong in ["", "nonsense", &format!("{id}.wrong")] {
-        assert_eq!(dial(&served, "/connect", wrong).await.err(), Some(403), "{wrong}");
-        assert_eq!(dial(&served, "/connect/connections/c", wrong).await.err(), Some(403), "{wrong}");
+        assert_eq!(dial(&served.address, "/connect", wrong).await.err(), Some(403), "{wrong}");
+        assert_eq!(dial(&served.address, "/connect/connections/c", wrong).await.err(), Some(403), "{wrong}");
     }
 
-    let mut control = dial(&served, "/connect", &token).await.unwrap();
+    let mut control = dial(&served.address, "/connect", &token).await.unwrap();
     control.send(Message::text(HELLO)).await.unwrap();
     let reply = loop {
         if let Message::Text(text) = control.next().await.unwrap().unwrap() {
@@ -256,7 +261,7 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     assert_eq!(&pong[..], b"p");
 
     // A connection carrier did not ask for.
-    let mut data = dial(&served, "/connect/connections/unasked", &token).await.unwrap();
+    let mut data = dial(&served.address, "/connect/connections/unasked", &token).await.unwrap();
     assert_eq!(close_code(&mut data).await, 4404);
 
     // Revoked by a person while connected.
@@ -264,7 +269,7 @@ async fn runner_sockets_tell_a_revoked_machine_from_a_busy_carrier() {
     let gone = http.delete(format!("http://{}{RUNNERS}/{id}", served.address)).send().await.unwrap();
     assert_eq!(gone.status().as_u16(), 204);
     assert_eq!(close_code(&mut control).await, 4403);
-    assert_eq!(dial(&served, "/connect", &token).await.err(), Some(403));
+    assert_eq!(dial(&served.address, "/connect", &token).await.err(), Some(403));
 }
 
 #[tokio::test]
@@ -272,7 +277,7 @@ async fn a_message_may_have_32_mebibytes() {
     let api = api(&[]).await;
     let (_, token) = connected(&api).await;
     let served = serve(api.app).await;
-    let mut control = dial(&served, "/connect", &token).await.unwrap();
+    let mut control = dial(&served.address, "/connect", &token).await.unwrap();
     // White space after a JSON document is part of the message only.
     let hello = |bytes: usize| Message::text(format!("{HELLO}{}", " ".repeat(bytes - HELLO.len())));
     control.send(hello(32 << 20)).await.unwrap();

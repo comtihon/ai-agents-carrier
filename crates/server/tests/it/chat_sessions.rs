@@ -13,7 +13,7 @@ use crate::chat::CHAT_ON;
 
 const SESSIONS: &str = "/api/v1/chat2/sessions";
 const ASSISTANT: [&str; 8] = ["assistant", "questions", "drafts", "work", "interrupt", "queue", "notes", "authors"];
-const ON: [(&str, &str); 7] = [
+pub const ON: [(&str, &str); 7] = [
     ("CHAT_SESSIONS_ENABLED", "true"),
     CHAT_ON,
     ("AUTH_ACCESS_ROLES", "[\"DEV\", \"ADMIN\"]"),

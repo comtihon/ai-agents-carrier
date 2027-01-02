@@ -20,6 +20,7 @@ mod chat_assistant_secrets;
 mod chat_rules;
 mod chat_sessions;
 mod chat_shared;
+mod chat_shared_machine;
 mod chat_shared_work;
 mod chat_work;
 mod chat_work_rules;

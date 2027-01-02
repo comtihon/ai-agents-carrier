@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use axum::body::BodyDataStream;
+use carrier_auth::directory::Directory;
 use carrier_core::model::TeamRole;
 use carrier_core::ports::{ChatMessage, ChatRole};
 use carrier_core::{json, Value};
@@ -15,7 +16,10 @@ use crate::chat_world::{next_draft, until, Process, World, SESSIONS};
 
 /// Put each of `who` in the team `name`; its id.
 pub async fn team(process: &Process, name: &str, who: &[&str]) -> String {
-    let directory = &process.guarded.api.app.services.directory;
+    team_in(&process.guarded.api.app.services.directory, name, who).await
+}
+
+pub async fn team_in(directory: &Directory, name: &str, who: &[&str]) -> String {
     let known = directory.teams().await.unwrap().into_iter().find(|team| team.name == name);
     let team = match known {
         Some(team) => team,

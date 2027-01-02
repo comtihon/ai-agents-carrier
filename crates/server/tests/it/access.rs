@@ -64,10 +64,18 @@ impl Guarded {
     }
 
     pub fn token(&self, user: &str, role: &str) -> String {
-        let claims = json!({
+        self.token_of(user, role, None)
+    }
+
+    /// With the name the person has at the provider.
+    pub fn token_of(&self, user: &str, role: &str, name: Option<&str>) -> String {
+        let mut claims = json!({
             "sub": user, "iss": self.provider.url(), "exp": chrono::Utc::now().timestamp() + 300,
             "urn:zitadel:iam:org:project:roles": { role: { "1": "example.com" } },
         });
+        if let Some(name) = name {
+            claims["name"] = name.into();
+        }
         let header = json!({ "kid": "k1" }).as_object().unwrap().clone();
         RsaSigner::from_pem(&rsa().pem).unwrap().sign(header, &claims).unwrap()
     }
