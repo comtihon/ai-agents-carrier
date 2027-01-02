@@ -50,6 +50,7 @@ use self::background::Presence;
 use self::broker::Broker;
 use self::ports::{AppTokens, DeploymentGrants, Memory, ProvenKeys, Rules};
 use self::targets::Targets;
+use super::chat_sessions::SessionDirectories;
 use super::{AgentParts, AgentSupport, Links};
 use crate::app::{Base, Extensions, NoLlms, Plugin, Upgrade};
 
@@ -248,6 +249,8 @@ impl Fleet {
         };
         let (hub, updates) = (|| Arc::clone(&self.hub), || Arc::clone(&self.updates));
         let agents = Arc::clone(&base.agents);
+        let chats = Arc::new(SessionDirectories(base.store.repository()));
+        let workspaces = RunnerWorkspaces::new(hub(), base.store.runs()).with(chats);
         Some(Runners {
             machines: Arc::new(Machines::new(hub(), updates(), agents, Arc::new(Rules), config.enroll_roles.clone())),
             enrollments: Enrollments::new(
@@ -257,7 +260,7 @@ impl Fleet {
                 support.known_machines.clone(),
                 config.enrollment_ttl,
             ),
-            sockets: RunnerSockets::new(hub(), updates(), RunnerWorkspaces::new(hub(), base.store.runs())),
+            sockets: RunnerSockets::new(hub(), updates(), workspaces),
             watch: Arc::new(ReleaseWatch::new(updates(), policy)),
             stored: Arc::clone(&self.runners),
         })

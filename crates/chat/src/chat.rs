@@ -1,13 +1,14 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use carrier_core::ports::{BlobStore, Repository};
-use carrier_core::{Error, Result};
+use carrier_core::{Error, Result, Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::answer::Answer;
 use crate::changes::Frame;
 use crate::edit::{edit, now};
 use crate::entry::{Entry, EntryKind, NoticeLevel};
@@ -18,7 +19,11 @@ use crate::once::OpId;
 use crate::origin::{FrameId, Origin};
 use crate::pages::{page_of, EntryPage, Step, Transcript};
 use crate::plan::{Author, Occasion, Plan, PlanOp};
-use crate::session::{AgentChoice, Connection, Session, SessionState, SessionView, StoredSession};
+use crate::session::{AgentChoice, Connection, Session, SessionState, SessionView, StoredSession, Work};
+
+mod turns;
+
+pub(crate) use turns::TurnEnd;
 
 /// Where chats are stored.
 #[derive(Clone)]
@@ -31,6 +36,8 @@ pub struct ChatStores {
 
 #[derive(Debug, Clone)]
 pub struct NewSession {
+    /// Whose it is, as [`crate::owner_of`] names them.
+    pub owner: String,
     pub title: String,
     pub goal: String,
     pub project: Option<String>,
@@ -47,16 +54,6 @@ pub struct Snapshot {
     pub cursor: Cursor,
 }
 
-/// A person's answer to an entry that asks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Answer {
-    /// The id of an option of a permission.
-    Permission { answer: String },
-    /// One for each question.
-    Question { answers: Vec<String> },
-}
-
 /// One session, in the process that follows its agent.
 ///
 /// Other processes may write to the same session without anything being lost,
@@ -69,6 +66,8 @@ pub struct Chat {
     /// Held while something is stored and published, so that the log has the
     /// changes in the order they were stored in.
     writing: Mutex<()>,
+    /// The session as this process last saw it.
+    known: std::sync::Mutex<Option<StoredSession>>,
     /// Something may have been stored that the log does not have.
     is_log_behind: AtomicBool,
 }
@@ -100,12 +99,20 @@ impl Chat {
             project: new.project,
             agent: new.agent,
             state: SessionState::Idle,
+            open_entries: Vec::new(),
             last_seen: Default::default(),
             created_at,
             updated_at: created_at,
             rev: 1,
         };
-        let stored = StoredSession { session, last_page: 1, connection: None, waiting: Vec::new() };
+        let stored = StoredSession {
+            session,
+            owner: new.owner,
+            last_page: 1,
+            connection: None,
+            work: Work::default(),
+            has_work: false,
+        };
         stores.sessions.insert(&stored).await?;
         Ok(Self::new(stores, id))
     }
@@ -126,6 +133,7 @@ impl Chat {
             transcript,
             log: LiveLog::default(),
             writing: Mutex::default(),
+            known: Default::default(),
             is_log_behind: AtomicBool::new(false),
         }
     }
@@ -161,6 +169,23 @@ impl Chat {
         found.ok_or_else(|| Error::not_found("chat session", &self.id))
     }
 
+    /// The session as it is now. When another process changed it, the readers
+    /// of this log are told to load it again.
+    pub(crate) async fn look(&self) -> Result<StoredSession> {
+        let _writing = self.writing.lock().await;
+        let stored = self.stored().await?;
+        self.saw(&stored, &stored);
+        Ok(stored)
+    }
+
+    fn saw(&self, found: &StoredSession, now: &StoredSession) {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.as_ref().is_some_and(|known| known != found) {
+            self.log.publish(Event::Reset);
+        }
+        *known = Some(now.clone());
+    }
+
     pub async fn plan(&self) -> Result<Plan> {
         self.stores.plans.get(&self.id).await?.ok_or_else(|| Error::not_found("chat plan", &self.id))
     }
@@ -175,9 +200,11 @@ impl Chat {
         Ok(Snapshot { session: SessionView::new(stored.session, &plan), plan, entries, cursor })
     }
 
-    /// Up to `limit` entries (at most 100) before position `pos`, oldest first.
+    /// Up to `limit` entries (at most 100) before position `pos`, oldest first:
+    /// the newest ones when it is behind the end.
     pub async fn entries_before(&self, pos: u64, limit: usize) -> Result<Vec<Entry>> {
-        self.transcript.before(pos, limit).await
+        let last = self.transcript.last_pos(self.stored().await?.last_page).await?;
+        self.transcript.before(pos.min(last + 1), limit).await
     }
 
     /// Up to `limit` entries (at most 100) after position `pos`, oldest first.
@@ -216,21 +243,39 @@ impl Chat {
         let _writing = self.writing.lock().await;
         let hint = self.stored().await?.last_page;
         let entry = self.insert(hint, Origin::Operation(by, op), kind).await?;
-        self.settle(std::slice::from_ref(&entry), None).await?;
+        self.settle(std::slice::from_ref(&entry), None, |_, _| {}).await?;
         Ok(entry)
     }
 
     /// Say which connection the next frames come over, by the proxy's id for
     /// it. Frames after `last_frame` of the answer are still missing here.
     pub async fn connect(&self, connection: &str) -> Result<Connection> {
+        self.connect_at(connection, 0, None).await
+    }
+
+    /// Like [`Self::connect`] when the first `received` frames of a new
+    /// connection say nothing about the session. `place`: see
+    /// [`crate::AgentLink::place`].
+    pub(crate) async fn connect_at(
+        &self,
+        connection: &str,
+        received: u64,
+        place: Option<&Value>,
+    ) -> Result<Connection> {
         let _writing = self.writing.lock().await;
         let stored = self
             .edit_session(|stored| {
+                if let Some(place) = place {
+                    stored.work.place.clone_from(place);
+                    // The one before was ended for it. It may have been closed
+                    // while this one started.
+                    stored.work.must_end = stored.is_closed();
+                }
                 let number = match &stored.connection {
                     Some(current) if current.id == connection => return Ok(()),
                     current => current.as_ref().map_or(0, |current| current.number) + 1,
                 };
-                stored.connection = Some(Connection { id: connection.to_owned(), number, last_frame: 0 });
+                stored.connection = Some(Connection { id: connection.to_owned(), number, last_frame: received });
                 Ok(())
             })
             .await?;
@@ -258,6 +303,17 @@ impl Chat {
     ///    Until then the proxy sends the frames again, so nothing is lost;
     ///    because of 1 and 2 nothing is there twice.
     pub async fn apply(&self, connection: u32, frames: &[Frame]) -> Result<Vec<Entry>> {
+        self.apply_and(connection, frames, |_, _| {}).await
+    }
+
+    /// Like [`Self::apply`]; `also` changes the session in the write of step 3.
+    /// It gets the entries inserted, and may run several times.
+    pub(crate) async fn apply_and(
+        &self,
+        connection: u32,
+        frames: &[Frame],
+        also: impl FnMut(&[Entry], &mut StoredSession) + Send,
+    ) -> Result<Vec<Entry>> {
         let _writing = self.writing.lock().await;
         let stored = self.stored().await?;
         let current = self.current_connection(&stored, connection)?;
@@ -314,7 +370,7 @@ impl Chat {
                 self.insert(stored.last_page, Origin::Frame(*id, *n), notice).await?;
             }
         }
-        self.settle(&inserted, Some((connection, last))).await?;
+        self.settle(&inserted, Some((connection, last)), also).await?;
         Ok(inserted)
     }
 
@@ -338,7 +394,12 @@ impl Chat {
     /// Bring plan and session in line with entries that were just stored; steps
     /// 2 and 3 of [`Self::apply`]. An entry that was answered before a replay
     /// is not open any more.
-    async fn settle(&self, inserted: &[Entry], received: Option<(u32, u64)>) -> Result<()> {
+    async fn settle(
+        &self,
+        inserted: &[Entry],
+        received: Option<(u32, u64)>,
+        mut also: impl FnMut(&[Entry], &mut StoredSession) + Send,
+    ) -> Result<()> {
         let open: Vec<_> = inserted.iter().filter_map(|e| Some((e, e.kind.open_question()?))).collect();
         if let Some((entry, question)) = open.first() {
             let occasion = Occasion { by: Author::Carrier, at: now(), pos: entry.pos };
@@ -358,10 +419,11 @@ impl Chat {
             }
             stored.last_page = stored.last_page.max(page);
             for (entry, _) in &open {
-                if !stored.waiting.contains(&entry.id) {
-                    stored.waiting.push(entry.id.clone());
+                if !stored.session.open_entries.contains(&entry.id) {
+                    stored.session.open_entries.push(entry.id.clone());
                 }
             }
+            also(inserted, stored);
             Ok(())
         })
         .await
@@ -372,17 +434,20 @@ impl Chat {
     pub async fn answer(&self, entry: &str, answer: &Answer, by: &str) -> Result<Entry> {
         let _writing = self.writing.lock().await;
         let mut asked = self.transcript.entry(entry).await?;
+        if answer.is_given(&asked.kind, by) {
+            return Ok(asked);
+        }
         answer.fill(&mut asked.kind, by)?;
         // The entry comes last. Should the process die before it, the question
         // is still open and can be answered again; the other way round it would
         // be answered, and the session would wait forever.
         let stored = self
             .edit_session(|stored| {
-                stored.waiting.retain(|waiting| waiting != entry);
+                stored.session.open_entries.retain(|open| open != entry);
                 Ok(())
             })
             .await?;
-        if stored.waiting.is_empty() {
+        if stored.session.open_entries.is_empty() {
             let occasion = Occasion { by: Author::Carrier, at: now(), pos: asked.pos };
             self.edit_plan(|plan| {
                 plan.answered(&occasion);
@@ -421,56 +486,36 @@ impl Chat {
         mut change: impl FnMut(&mut StoredSession) -> Result<()> + Send,
     ) -> Result<StoredSession> {
         let mut visible = false;
+        let mut found = None;
         let (stored, _) = edit(&*self.stores.sessions, &self.id, |stored| {
+            found = Some(stored.clone());
             let before = stored.session.clone();
             change(stored)?;
             stored.session.state = match stored.session.state {
-                SessionState::Idle | SessionState::Working if !stored.waiting.is_empty() => SessionState::NeedsYou,
-                SessionState::NeedsYou if stored.waiting.is_empty() => SessionState::Working,
+                SessionState::Idle | SessionState::Working if !stored.session.open_entries.is_empty() => {
+                    SessionState::NeedsYou
+                }
+                SessionState::NeedsYou if stored.session.open_entries.is_empty() => SessionState::Working,
                 state => state,
             };
+            stored.has_work = stored.work.turn.is_some() || stored.wants_turn() || stored.work.must_end;
             visible = stored.session != before;
             if visible {
                 stored.session.rev = before.rev + 1;
-                stored.session.updated_at = now();
+                // Having been read is no news.
+                if stored.session.last_seen == before.last_seen {
+                    stored.session.updated_at = now();
+                }
             }
             Ok(())
         })
         .await?;
+        if let Some(found) = &found {
+            self.saw(found, &stored);
+        }
         if visible {
             self.log.publish(Event::Session(SessionView::new(stored.session.clone(), &self.plan().await?)));
         }
         Ok(stored)
-    }
-}
-
-impl Answer {
-    /// Refuses an answer that does not fit, or comes second.
-    fn fill(&self, kind: &mut EntryKind, by: &str) -> Result<()> {
-        match (self, kind) {
-            (
-                Self::Permission { answer: chosen },
-                EntryKind::Permission { options, answer: answer @ None, answered_by, .. },
-            ) => {
-                if !options.iter().any(|option| option.id == *chosen) {
-                    return Err(Error::Invalid(format!("'{chosen}' is not one of the options")));
-                }
-                *answer = Some(chosen.clone());
-                *answered_by = Some(by.to_owned());
-                Ok(())
-            }
-            (Self::Question { answers: given }, EntryKind::Question { questions, answers: answers @ None }) => {
-                if given.len() != questions.len() {
-                    let (asked, got) = (questions.len(), given.len());
-                    return Err(Error::Invalid(format!("{asked} questions need as many answers, not {got}")));
-                }
-                *answers = Some(given.clone());
-                Ok(())
-            }
-            (_, EntryKind::Permission { answer: Some(_), .. } | EntryKind::Question { answers: Some(_), .. }) => {
-                Err(Error::Conflict("this was answered already".into()))
-            }
-            _ => Err(Error::Invalid("the answer does not fit this entry".into())),
-        }
     }
 }

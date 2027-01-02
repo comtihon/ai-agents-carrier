@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use carrier_auth::access::Catalog;
 use carrier_auth::directory::Directory;
 use carrier_auth::identity::SenderCheck;
+use carrier_auth::policy::AuthorizationPolicy;
 use carrier_auth::service_identity::ServiceIdentities;
 use carrier_auth::settings::{AdminSettings, SectionEntry};
 use carrier_config::{Secrets, Settings};
@@ -57,6 +58,8 @@ pub struct Base {
     pub google: Option<Google>,
     pub identities: Arc<ServiceIdentities>,
     pub directory: Arc<Directory>,
+    /// What the roles of a user allow.
+    pub policy: Arc<AuthorizationPolicy>,
     pub catalog: Arc<Catalog>,
     pub access: Arc<dyn AccessPolicy>,
     /// Counts what is used, and adds it up.

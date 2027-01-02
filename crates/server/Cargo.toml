@@ -21,6 +21,7 @@ base64.workspace = true
 carrier-agents.workspace = true
 carrier-dynamic.workspace = true
 carrier-auth.workspace = true
+carrier-chat.workspace = true
 carrier-config.workspace = true
 carrier-core.workspace = true
 carrier-datasources.workspace = true

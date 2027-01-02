@@ -5,7 +5,7 @@
 //! Requests in flight stay pending meanwhile; their answers are replayed.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -81,19 +81,41 @@ pub enum Event {
         method: String,
         params: Value,
     },
+    /// The answer to a request made with [`Connection::follow`].
+    Answer {
+        id: i64,
+        result: Result<Value, AcpError>,
+    },
+}
+
+/// An event with the number of its frame. The frames of a connection are
+/// counted from 1 across its resumptions, answers included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arrived {
+    pub frame: u64,
+    pub event: Event,
 }
 
 /// In the order the agent sent them. Everything sent before the answer to a
 /// request is here by the time that answer is. Bounded: an agent that says
 /// more than is read is slowed down, so keep reading while waiting for it.
-pub type Events = mpsc::Receiver<Event>;
+pub type Events = mpsc::Receiver<Arrived>;
 
 /// The answer to a request.
 pub type Reply = oneshot::Receiver<Result<Value, AcpError>>;
 
+/// Who gets the answer to a request.
+enum Waiter {
+    Reply(oneshot::Sender<Result<Value, AcpError>>),
+    /// The reader of the events, in its place among them.
+    Events,
+}
+
 enum Command {
     Send(Value),
-    Request(i64, Value, oneshot::Sender<Result<Value, AcpError>>),
+    Request(i64, Value, Waiter),
+    /// Tell when nothing is left to be sent.
+    Flush(oneshot::Sender<()>),
     Close,
 }
 
@@ -102,6 +124,7 @@ struct Shared {
     connection_id: Mutex<Option<String>>,
     lost: Mutex<Option<AcpError>>,
     next_id: AtomicI64,
+    received: AtomicU64,
 }
 
 impl Shared {
@@ -135,11 +158,28 @@ impl Connection {
         from: Option<Resumption>,
         first_id: i64,
     ) -> Result<(Self, Events), DialError> {
+        Self::open_with(dial, from, first_id, HashMap::new()).await
+    }
+
+    /// Resume `from` with the request `id` of [`Self::follow`] on its way; the
+    /// next one gets the id after it.
+    pub async fn resume(dial: Arc<dyn Dial>, from: Resumption, id: i64) -> Result<(Self, Events), DialError> {
+        Self::open_with(dial, Some(from), id + 1, HashMap::from([(id, Waiter::Events)])).await
+    }
+
+    async fn open_with(
+        dial: Arc<dyn Dial>,
+        from: Option<Resumption>,
+        first_id: i64,
+        pending: HashMap<i64, Waiter>,
+    ) -> Result<(Self, Events), DialError> {
         let opened = dial.dial(from.as_ref()).await?;
         let shared = Arc::new(Shared { next_id: AtomicI64::new(first_id), ..Shared::default() });
         if let Some(id) = opened.connection_id.or_else(|| from.as_ref().map(|f| f.connection_id.clone())) {
             Shared::set(&shared.connection_id, id);
         }
+        let seen = from.as_ref().map_or(0, |from| from.last_seq);
+        shared.received.store(seen, Ordering::SeqCst);
         let (commands, inbox) = mpsc::unbounded_channel();
         let (events, received) = mpsc::channel(MAX_EVENTS);
         let worker = Worker {
@@ -147,11 +187,12 @@ impl Connection {
             shared: Arc::clone(&shared),
             inbox,
             events,
-            pending: HashMap::new(),
+            pending,
+            flushes: Vec::new(),
             unclaimed: HashMap::new(),
             replays_below: from.as_ref().map_or(0, |_| first_id),
             outbox: VecDeque::new(),
-            received: from.map_or(0, |f| f.last_seq),
+            received: seen,
         };
         let task = tokio::spawn(worker.run(opened.socket));
         Ok((Self { commands, shared, task }, received))
@@ -167,6 +208,11 @@ impl Connection {
         if self.connection_id().is_none() {
             Shared::set(&self.shared.connection_id, id.to_owned());
         }
+    }
+
+    /// How many frames arrived, over every socket.
+    pub fn received(&self) -> u64 {
+        self.shared.received.load(Ordering::SeqCst)
     }
 
     /// Why the connection is gone for good.
@@ -190,14 +236,29 @@ impl Connection {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.command(Command::Request(id, message, tx));
+        self.command(Command::Request(id, message, Waiter::Reply(tx)));
         (id, rx)
+    }
+
+    /// Send a request whose answer comes as an [`Event::Answer`]; its id.
+    pub fn follow(&self, method: &str, params: Value) -> i64 {
+        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.command(Command::Request(id, message, Waiter::Events));
+        id
+    }
+
+    /// Wait until a socket took everything sent so far.
+    pub async fn flushed(&self) -> Result<(), AcpError> {
+        let (tx, rx) = oneshot::channel();
+        self.command(Command::Flush(tx));
+        rx.await.map_err(|_| self.lost().unwrap_or_else(|| AcpError::Lost("connection closed".into())))
     }
 
     /// The answer to a request an earlier connection object sent.
     pub fn expect(&self, id: i64) -> Reply {
         let (tx, rx) = oneshot::channel();
-        self.command(Command::Request(id, Value::Null, tx));
+        self.command(Command::Request(id, Value::Null, Waiter::Reply(tx)));
         rx
     }
 
@@ -250,8 +311,9 @@ struct Worker {
     dial: Arc<dyn Dial>,
     shared: Arc<Shared>,
     inbox: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::Sender<Event>,
-    pending: HashMap<i64, oneshot::Sender<Result<Value, AcpError>>>,
+    events: mpsc::Sender<Arrived>,
+    pending: HashMap<i64, Waiter>,
+    flushes: Vec<oneshot::Sender<()>>,
     /// Answers replayed before [`Connection::expect`] asked for them.
     unclaimed: HashMap<i64, Result<Value, AcpError>>,
     /// Ids below were given out by the connection object this one replaces.
@@ -268,7 +330,7 @@ enum SocketEnd {
 }
 
 /// The next frame, once there is room for the event it may be.
-async fn next_frame(events: &mpsc::Sender<Event>, socket: &mut BoxSocket) -> Option<Frame> {
+async fn next_frame(events: &mpsc::Sender<Arrived>, socket: &mut BoxSocket) -> Option<Frame> {
     // An error means that nobody reads events any more.
     drop(events.reserve().await);
     socket.next().await
@@ -320,8 +382,11 @@ impl Worker {
 
     fn lose(&mut self, why: AcpError) {
         Shared::set(&self.shared.lost, why.clone());
-        for (_, reply) in self.pending.drain() {
-            let _ = reply.send(Err(why.clone()));
+        for (_, waiter) in self.pending.drain() {
+            // The reader of the events sees them end.
+            if let Waiter::Reply(reply) = waiter {
+                let _ = reply.send(Err(why.clone()));
+            }
         }
     }
 
@@ -337,6 +402,9 @@ impl Worker {
                     Err(_) => return SocketEnd::Broken,
                 }
             }
+            for flushed in self.flushes.drain(..) {
+                let _ = flushed.send(());
+            }
             tokio::select! {
                 frame = next_frame(&self.events, socket) => {
                     heard = Instant::now();
@@ -346,12 +414,16 @@ impl Worker {
                 }
                 command = self.inbox.recv() => match command {
                     Some(Command::Send(message)) => self.outbox.push_back(message.to_string()),
-                    Some(Command::Request(id, message, reply)) => {
-                        if let Some(answer) = self.unclaimed.remove(&id) {
-                            let _ = reply.send(answer);
-                            continue;
+                    Some(Command::Flush(flushed)) => self.flushes.push(flushed),
+                    Some(Command::Request(id, message, mut waiter)) => {
+                        if let Waiter::Reply(reply) = waiter {
+                            if let Some(answer) = self.unclaimed.remove(&id) {
+                                let _ = reply.send(answer);
+                                continue;
+                            }
+                            waiter = Waiter::Reply(reply);
                         }
-                        self.pending.insert(id, reply);
+                        self.pending.insert(id, waiter);
                         if !message.is_null() {
                             self.outbox.push_back(message.to_string());
                         }
@@ -399,6 +471,7 @@ impl Worker {
             Some(Frame::Close { .. }) => Some(SocketEnd::Broken),
             Some(Frame::Text(text)) => {
                 self.received += 1;
+                self.shared.received.store(self.received, Ordering::SeqCst);
                 self.dispatch(&text);
                 None
             }
@@ -421,19 +494,24 @@ impl Worker {
                 }),
                 None => Ok(message.remove("result").unwrap_or_default()),
             };
-            if let Some(reply) = self.pending.remove(&id) {
-                let _ = reply.send(result);
-            } else if id < self.replays_below {
-                self.unclaimed.insert(id, result);
+            match self.pending.remove(&id) {
+                Some(Waiter::Reply(reply)) => drop(reply.send(result)),
+                Some(Waiter::Events) => self.tell(Event::Answer { id, result }),
+                None if id < self.replays_below => drop(self.unclaimed.insert(id, result)),
+                None => {}
             }
             return;
         };
         let params = message.remove("params").unwrap_or_else(|| json!({}));
-        // There is room: a frame is only read when there is.
-        let _ = self.events.try_send(match id {
+        self.tell(match id {
             Some(id) => Event::Request { id, method, params },
             None => Event::Notification { method, params },
         });
+    }
+
+    fn tell(&self, event: Event) {
+        // There is room: a frame is only read when there is.
+        let _ = self.events.try_send(Arrived { frame: self.received, event });
     }
 }
 

@@ -51,6 +51,19 @@ impl User {
         Some((team, self.team_role.unwrap_or(TeamRole::Member)))
     }
 
+    /// As they were last seen; only the team is that of now.
+    fn into_subject(self) -> Subject {
+        Subject {
+            team: self.membership().map(|(team, role)| (team.to_owned(), role)),
+            approvals: self.approvals.unwrap_or_default(),
+            is_super_admin: self.is_super_admin.unwrap_or_default(),
+            roles: self.roles.unwrap_or_default().into_iter().collect(),
+            id: self.sub,
+            name: self.name,
+            email: self.email,
+        }
+    }
+
     /// For sorting and display.
     pub(crate) fn label(&self) -> &str {
         let filled = |text: &'_ Option<String>| text.as_ref().is_some_and(|t| !t.is_empty());
@@ -209,15 +222,13 @@ impl Directory {
         let is_theirs = |user: &User| user.email.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(email.trim()));
         let mut found = self.users.list().await?.into_iter().filter(is_theirs);
         let (Some(user), None) = (found.next(), found.next()) else { return Ok(None) };
-        Ok(Some(Subject {
-            team: user.membership().map(|(team, role)| (team.to_owned(), role)),
-            approvals: user.approvals.unwrap_or_default(),
-            is_super_admin: user.is_super_admin.unwrap_or_default(),
-            roles: user.roles.unwrap_or_default().into_iter().collect(),
-            id: user.sub,
-            name: user.name,
-            email: user.email,
-        }))
+        Ok(Some(user.into_subject()))
+    }
+
+    /// Somebody who is not here to show a token: in their team of now, with the
+    /// roles of their last request. `None` for one who is not known.
+    pub async fn absent(&self, sub: &str) -> Result<Option<Subject>> {
+        Ok(self.user(sub).await?.map(User::into_subject))
     }
 
     /// Forget a user, membership included; whether they were known.

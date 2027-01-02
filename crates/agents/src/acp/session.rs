@@ -37,6 +37,7 @@ mod open;
 mod pictures;
 mod resume;
 mod role;
+pub(crate) mod talk;
 
 pub(crate) use gate::look;
 use gate::{gate, give_back};
@@ -88,7 +89,7 @@ pub(crate) async fn run(desk: &Desk, job: &Assignment, site: &dyn Site) -> Resul
     result
 }
 
-struct Session<'a> {
+pub(crate) struct Session<'a> {
     desk: &'a Desk,
     job: &'a Assignment,
     site: &'a dyn Site,
@@ -101,6 +102,8 @@ struct Session<'a> {
     /// What the agent calls itself.
     agent_name: Option<String>,
     session_id: String,
+    /// The session option that chooses the model, as the agent calls it.
+    model_option: Option<String>,
     cwd: Option<String>,
     checkpoint: Option<Checkpoint>,
     issued: Issued,
@@ -114,7 +117,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(desk: &'a Desk, job: &'a Assignment, site: &'a dyn Site, machine: Option<Runner>) -> Self {
+    pub(crate) fn new(desk: &'a Desk, job: &'a Assignment, site: &'a dyn Site, machine: Option<Runner>) -> Self {
         let runner_id = machine.as_ref().map(|m| m.id.as_str());
         let checkpoint = job.checkpoint.clone();
         let checkpoint = checkpoint.and_then(|c| c.usable(&job.task.agent.id, runner_id, site.acp_agent()));
@@ -140,6 +143,7 @@ impl<'a> Session<'a> {
             capabilities: Value::Null,
             agent_name: None,
             session_id: String::new(),
+            model_option: None,
             cwd: None,
             checkpoint,
             issued: Issued::default(),

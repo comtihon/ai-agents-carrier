@@ -53,6 +53,7 @@ impl Session<'_> {
     /// work with another one (`strict`), except in a pool, whose members may
     /// be of different makers.
     pub(super) async fn set_model(&mut self, session: &Value, strict: bool) -> Result<()> {
+        self.model_option = models::option(session).and_then(|option| option["id"].as_str()).map(str::to_owned);
         let Some(model) = self.own_model().map(str::to_owned) else { return Ok(()) };
         let kind = self.kind();
         let option = models::option(session);
@@ -65,7 +66,7 @@ impl Session<'_> {
         if told || current || (named && kind != Kind::Other) {
             return Ok(());
         }
-        let id = option.and_then(|option| option["id"].as_str()).unwrap_or("model");
+        let id = self.model_option.as_deref().unwrap_or("model");
         let params = json!({ "sessionId": self.session_id, "configId": id, "value": model });
         let Err(error) = self.call("session/set_config_option", params, minutes(2)).await else { return Ok(()) };
         let pooled = self.job.task.agent.pool_id.as_ref().is_some_and(|id| !id.is_empty());

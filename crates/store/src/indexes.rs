@@ -99,6 +99,8 @@ pub(crate) const INDEXES: &[Index] = &[
     Index::on("schedules", &[("enabled", 1), ("next_fire_at", 1)]).named("due"),
     Index { sparse: true, ..Index::on("schedules", &[("inflight.until", 1)]).named("inflight_until") },
     Index::on("schedules", &[("workflow_id", 1)]).named("workflow"),
+    Index::on("chat_sessions", &[("owner", 1)]),
+    Index::on("chat_sessions", &[("has_work", 1)]),
     Index::on("teams", &[("name", 1)]).unique(),
     Index::on("users", &[("team_id", 1)]),
     Index::on("integration_pack_markers", &[("integration", 1)]),

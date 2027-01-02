@@ -26,6 +26,9 @@ async fn work_goes_on_when_the_last_question_is_answered() {
     assert_eq!(state().await, (SessionState::NeedsYou, ItemStatus::NeedsHuman));
     chat.answer(&asked[1].id, &allow(), "anna").await.unwrap();
     assert_eq!(state().await, (SessionState::Working, ItemStatus::InProgress));
+    // She sends it again when she never heard that it arrived.
+    let repeated = chat.answer(&asked[1].id, &allow(), "anna").await.unwrap();
+    assert_eq!(repeated, chat.snapshot().await.unwrap().entries[1]);
     let again = chat.answer(&asked[1].id, &allow(), "ben").await;
     assert!(matches!(again, Err(Error::Conflict(_))));
 }
