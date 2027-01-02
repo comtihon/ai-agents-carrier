@@ -166,6 +166,73 @@ async fn a_recorded_failure_shows_and_the_run_goes_on() {
 }
 
 #[tokio::test]
+async fn an_ignored_failure_of_the_last_step_does_not_fail_the_run() {
+    let world = World::new();
+    let run =
+        world.run(json!([{"id": "a", "type": "work"}, {"id": "b", "type": "work", "soft_fail": "no luck"}])).await;
+    assert_eq!((run.status, run.step_statuses["b"]), (RunStatus::Completed, StepStatus::Failed));
+    assert_eq!((json!(run.outcome()), run.state.get("error")), (json!("completed_with_errors"), None));
+}
+
+/// The steps after the fan-in run all the same.
+#[tokio::test]
+async fn a_failure_a_fan_in_lets_pass_fails_the_run_at_its_end() {
+    let join = json!({"id": "in", "type": "join", "failure_policy": "or", "next": "tail"});
+    let first = json!({"id": "in", "type": "proceed_or", "next": "tail"});
+    for fan_in in [join, first] {
+        let world = World::new();
+        let run = world
+            .run(json!([
+                {"id": "fan", "type": "parallel", "targets": ["good", "soft", "slow"]},
+                {"id": "good", "type": "work", "next": "in"},
+                {"id": "soft", "type": "work", "soft_fail": "never mind", "next": "in"},
+                {"id": "slow", "type": "work", "next": "bad"},
+                {"id": "bad", "type": "work", "record_fail": "boom", "next": "in"},
+                fan_in,
+                {"id": "tail", "type": "work"},
+            ]))
+            .await;
+        assert_eq!((run.status, state_error(&run)), (RunStatus::Failed, "step 'bad' failed: boom"));
+        assert_eq!((json!(run.outcome()), run.current_step.as_deref()), (json!("failed"), Some("bad")));
+        assert_eq!((world.script.count("tail"), run.step_statuses["tail"]), (1, StepStatus::Finished));
+        // Everybody who hears of the end hears of the failure.
+        assert_eq!(*world.listener.ended.lock().unwrap(), [(run.id, RunStatus::Failed)]);
+    }
+}
+
+/// The last one to arrive takes the run on, failed or not.
+#[tokio::test]
+async fn a_fan_in_that_lets_failures_pass_goes_on_when_every_branch_failed() {
+    for targets in [json!(["a", "b"]), json!(["a"])] {
+        let world = World::new();
+        let run = world
+            .run(json!([
+                {"id": "fan", "type": "parallel", "targets": targets},
+                {"id": "a", "type": "work", "record_fail": "boom", "next": "in"},
+                {"id": "b", "type": "work", "record_fail": "boom", "next": "in"},
+                {"id": "in", "type": "join", "failure_policy": "or", "next": "tail"},
+                {"id": "tail", "type": "work"},
+            ]))
+            .await;
+        assert_eq!((run.status, world.script.count("tail")), (RunStatus::Failed, 1), "{targets}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_works_after_all_has_not_failed() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "fan", "type": "parallel", "targets": ["ok", "a"]},
+        {"id": "ok", "type": "work", "next": "in"},
+        {"id": "a", "type": "work", "count": "n", "record_fail": "boom", "fail_visits": 2, "next": "in"},
+        {"id": "in", "type": "join", "failure_policy": "or", "next": "gate"},
+        {"id": "gate", "type": "switch", "routes": [{"when": "n < 3", "next": "fan"}, {"next": "END"}]},
+    ]);
+    let run = world.run(steps).await;
+    assert_eq!((json!(run.outcome()), world.script.count("a")), (json!("succeeded"), 3));
+}
+
+#[tokio::test]
 async fn a_delayed_route_is_shown_while_it_waits() {
     let world = World::new();
     let steps = json!([

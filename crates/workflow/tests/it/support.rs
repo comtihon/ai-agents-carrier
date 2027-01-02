@@ -51,7 +51,8 @@ impl Script {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Behaviour {
-    /// Writes `set` and, for `fill`, texts of the given lengths; fails with `fail` or `soft_fail`; waits with `block`.
+    /// Writes `set` and, for `fill`, texts of the given lengths; fails with `fail`, `record_fail` or `soft_fail`;
+    /// waits with `block`.
     Work,
     Approval,
     Questions,
@@ -143,6 +144,9 @@ impl ScriptedNode {
         if runs <= failing {
             if let Some(error) = self.text("fail").map(|error| error + &secret) {
                 return Err(NodeError::Fatal(error));
+            }
+            if let Some(error) = self.text("record_fail") {
+                return Ok(NodeOutcome::Failed { update, error });
             }
             if let Some(error) = self.text("soft_fail") {
                 return Ok(NodeOutcome::SoftFailed { update, error });

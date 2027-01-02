@@ -144,6 +144,7 @@ async fn a_recorded_failure_survives_only_a_loop_back_or_a_tolerant_fan_in() {
     });
     let b = Bench::new(graph("a", Graph::builder().task("a", node, until("a", 3, "a", "END"))));
     assert_eq!(completed(b.start().await), json!({"a": 3}));
+    assert!(b.checkpoint().await.tolerated.is_empty());
 
     // A normal step, or the end, does not follow; the route is not taken.
     for next in ["b", "END"] {
@@ -168,6 +169,38 @@ async fn a_recorded_failure_survives_only_a_loop_back_or_a_tolerant_fan_in() {
         } else {
             assert_eq!(failed(progress), "bad: boom");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_step_run_again_ends_at_the_fan_in_that_went_on_without_it() {
+    for kind in [NodeKind::Join(JoinPolicy::Tolerant), NodeKind::FirstWins] {
+        let late = step(|ctx: NodeContext| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(if ctx.visit < 2 {
+                NodeOutcome::Failed { update: State::new(), error: "boom".into() }
+            } else {
+                bump(&ctx)
+            })
+        });
+        let b = Bench::new(graph(
+            "f",
+            Graph::builder()
+                .task("f", count(), fan(&["ok", "late"]))
+                .task("ok", count(), to("in"))
+                .task("late", late, to("in"))
+                .kind("in", kind, to("tail"))
+                .task("tail", count(), to("END")),
+        ));
+        assert_eq!(completed(b.start().await), json!({"f": 1, "ok": 1, "in": 1, "tail": 1}));
+        let mut checkpoint = b.checkpoint().await;
+        assert_eq!(checkpoint.tolerated["late"].error, "boom");
+        checkpoint.run_again("late");
+        checkpoint.seq += 1;
+        b.store.commit(&checkpoint).await.unwrap();
+        let state = completed(b.run(Command::Recover).await);
+        assert_eq!(state, json!({"f": 1, "ok": 1, "late": 1, "in": 1, "tail": 1}), "{kind:?}");
+        assert!(b.checkpoint().await.tolerated.is_empty());
     }
 }
 

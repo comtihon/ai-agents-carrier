@@ -64,12 +64,22 @@ started by hand (`POST /api/v1/workflows/runs` with `workflow_id` and
 | field | values |
 |---|---|
 | `status` | `running`, `waiting_approval`, `waiting_agent`, `waiting_quota`, `completed`, `failed`, `cancelled`, `rejected` |
-| `outcome` | `succeeded` (completed, no failed step), `completed_with_errors` (completed, but at least one step failed and was carried past with `ignore_errors`), `failed`, `cancelled`, `rejected`; `null` while the run is not finished |
+| `outcome` | `succeeded` (completed, no failed step), `completed_with_errors` (succeeded too, but at least one step failed and its failure is ignored), `failed`, `cancelled`, `rejected`; `null` while the run is not finished |
 | `failed_steps` | ids of the steps whose status is `failed` |
 
-`status` keeps its meaning (`completed` = the graph ran to its end), so
-clients that poll for a terminal status are unaffected; read `outcome` to tell
-a clean success from a run that carried failures.
+One rule decides, for the status, filters, [statistics](statistics.md) and
+[autoclean](autoclean.md) alike:
+
+- A failure that is ignored (`ignore_errors: true`, or an `http_call` that got no
+  answer) never fails the run, also not the last step's. The run is `completed`,
+  with the outcome `completed_with_errors`.
+- Any other failed step fails the run, whatever else succeeded. If a `join` or
+  `proceed_or` let the other branches go on, the steps after it still run, and
+  the run ends `failed` with an error that names the failed steps.
+
+Only the last result of a step counts: one that failed and worked when it ran
+again has not failed. A run somebody cancelled or rejected stays `cancelled` or
+`rejected`.
 
 Each entry of `steps` has `status`: `pending` (never reached), `running`,
 `waiting_clarification`, `waiting_approval`, `finished`, `skipped`, `failed`,
@@ -234,12 +244,13 @@ Steps fail in one of three ways. Which one applies is listed per node in the
 
 `ignore_errors: true` turns case 1 or 2 into case 3 on the steps that support
 it: `slack`, `pubsub_publish`, `git`, `sentry` and agent steps. The step is still
-marked `failed`, and the run ends with `outcome: completed_with_errors` (see
+marked `failed`, and the run succeeds with `outcome: completed_with_errors` (see
 [Run status and outcome](#run-status-and-outcome)). `http_call` has
 `ignore_http_errors`. `execute` has the opposite switch, `stop_on_failure`.
 
-A `join` or `proceed_or` right after such a step decides itself what a failed
-branch means, and a route from the step back to itself tries it again.
+A `join` or `proceed_or` right after a step of case 2 decides itself whether the
+steps after it run although the branch failed. The run ends `failed` all the
+same. A route from the step back to itself tries it again.
 
 Any step can have `retry: {max_attempts: 3, initial_seconds: 5, max_seconds: 300}`
 (5 and 300 are the defaults). It repeats the step after an error that may pass by
@@ -250,6 +261,13 @@ Agent steps have no wall-clock limit; bound long work inside the agent's task.
 
 A failed run can be retried (`POST /api/v1/workflows/runs/{id}/retry`) or
 restarted from a chosen step (`POST /api/v1/workflows/runs/{id}/restart-from-step`).
+A retry goes on at the step the run stopped at. If the run came to its end past
+a failed branch, a retry runs only the failed steps again, up to the `join` or
+`proceed_or` that went on without them; the steps after it do not run a second
+time. To give them the new result, restart from the failed step. A step that
+failed stays failed when the run is restarted from a later one; once that run has
+come to its end, a retry goes from the failed step up to the steps that ran since
+the restart.
 
 ### `on_finish`: clean-up when a run ends
 

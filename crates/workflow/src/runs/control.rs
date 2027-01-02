@@ -7,13 +7,14 @@ use carrier_core::{Error, Object, Result};
 use carrier_graph::{Checkpoint, Command};
 
 use super::admission::Turn;
-use super::document::{fail_step, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
+use super::document::{fail_step, failures, is_open, merged_state, show_ended, show_passed, RunWriter, TERMINATED};
 use super::resume::require_control;
 use super::{ensure_enabled, label, seed, unknown_run, RunService};
 use crate::on_finish::SUBJECT_GONE;
 
 impl RunService {
     /// Continue a failed run at the step that failed; finished steps are kept.
+    /// One that came to its end past a failure runs only the failed steps again.
     pub async fn retry(&self, caller: &Caller, run_id: &str) -> Result<Run> {
         require_control(caller)?;
         let run = self.get(caller, run_id).await?;
@@ -32,9 +33,14 @@ impl RunService {
             // An answer to a question that is going to be asked again.
             self.0.mailbox.clear(run_id).await?;
             let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
-            let Some(checkpoint) = stored.or(seed::checkpoint(&run, &workflow.steps, graph.as_ref())) else {
+            let Some(mut checkpoint) = stored.or(seed::checkpoint(&run, &workflow.steps, graph.as_ref())) else {
                 return Ok(Command::Start(seed::rebuilt_state(&run, &workflow.steps)));
             };
+            if checkpoint.tokens.is_empty() {
+                let mut ended = run.clone();
+                show_passed(&mut ended, &checkpoint);
+                failures(&ended).iter().for_each(|(step, _)| checkpoint.run_again(step));
+            }
             checkpoints.commit(&seed::rewind(checkpoint.clone())).await.map_err(Error::internal)?;
             stood = Some(checkpoint);
             Ok(Command::Recover)
@@ -84,31 +90,37 @@ impl RunService {
         let mut shown = merged_state(&state, &run.state);
         seed::drop_per_attempt(&mut shown);
         let change = |run: &mut Run| {
-            for step in again {
-                run.step_inputs.remove(&step);
-                run.step_outputs.remove(&step);
-                run.dynamic.remove(&step);
-                run.step_statuses.insert(step, StepStatus::Pending);
+            for step in &again {
+                run.step_inputs.remove(step);
+                run.step_outputs.remove(step);
+                run.dynamic.remove(step);
+                run.step_statuses.insert(step.clone(), StepStatus::Pending);
             }
             run.state = shown;
             begin_again(run);
         };
         // Stored before the caller learns that the run starts again: whoever
         // takes the run over from here on goes on at that step.
-        if let Err(error) = self.move_to(run_id, step_id, state).await {
+        if let Err(error) = self.move_to(&run, &again, state).await {
             self.release(&writer, true).await;
             return Err(error);
         }
         self.relaunch(&writer, workflow, Command::Recover, change).await
     }
 
-    async fn move_to(&self, run_id: &str, step_id: &str, state: Object) -> Result<()> {
+    /// Go on at the first of the steps `again`, as if none of them had run. The
+    /// steps before it that failed stay failed.
+    async fn move_to(&self, run: &Run, again: &[String], state: Object) -> Result<()> {
+        let step_id = &again[0];
         let checkpoints = &self.deps().checkpoints;
-        let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
-        let mut moved = match stored {
+        let stored = checkpoints.load(&run.id).await.map_err(Error::internal)?;
+        let mut moved = match &stored {
             Some(stored) => stored.moved_to(step_id, state),
-            None => Checkpoint::at(run_id, Some(step_id), state),
+            None => Checkpoint::at(&*run.id, Some(step_id), state),
         };
+        for (step, error) in failures(run).into_iter().filter(|(step, _)| !again.iter().any(|one| one == step)) {
+            moved.leave_behind(step, error, stored.as_ref(), again);
+        }
         moved.seq += 1;
         checkpoints.commit(&moved).await.map_err(Error::internal)
     }

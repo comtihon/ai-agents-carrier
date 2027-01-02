@@ -206,20 +206,18 @@ impl<'e> Execution<'e> {
             return Admission::Launch;
         }
         match self.engine.graph.node(&token.node).map(|s| s.kind) {
+            Some(_) if self.checkpoint.lost_race(id, &token.node) => {
+                self.checkpoint.remove(id);
+                self.events.push(Event::Superseded { node: token.node });
+                return Admission::Discard;
+            }
             Some(NodeKind::Join(_)) => {
                 if self.checkpoint.join_blocked(&self.engine.graph, &token) {
                     return Admission::Wait;
                 }
                 self.checkpoint.absorb_siblings(id);
             }
-            Some(NodeKind::FirstWins) => {
-                if self.checkpoint.lost_race(id, &token.node) {
-                    self.checkpoint.remove(id);
-                    self.events.push(Event::Superseded { node: token.node });
-                    return Admission::Discard;
-                }
-                self.checkpoint.win_race(id);
-            }
+            Some(NodeKind::FirstWins) => self.checkpoint.win_race(id),
             Some(NodeKind::Task) | None => {}
         }
         Admission::Launch
@@ -360,6 +358,7 @@ impl<'e> Execution<'e> {
     }
 
     fn finished(&mut self, node: &str, result: StepResult, update: State) {
+        self.checkpoint.tolerated.remove(node);
         self.engine.reducer.merge(&mut self.checkpoint.state, update.clone());
         self.events.push(Event::Finished { node: node.to_owned(), result, update });
     }
@@ -389,6 +388,10 @@ impl<'e> Execution<'e> {
         if let Some(failure) = failure {
             if !targets.iter().all(|target| self.survives_failure(id, node, target)) {
                 return Err(failure);
+            }
+            // One that tries again has not failed yet.
+            if !targets.contains(&Target::node(node)) {
+                self.checkpoint.tolerate(id, &targets, failure.error);
             }
         }
         let mut starts_at = None;

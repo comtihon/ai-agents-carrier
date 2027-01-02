@@ -8,7 +8,7 @@ stored apart from the runs, so deleting runs does not change any statistics.
 
 | What | When | Notes |
 |---|---|---|
-| Run | when it ends | one retried later stays one run, with its last outcome; "completed with errors" and a run somebody terminated are failures |
+| Run | when it ends | one retried later stays one run, with its last outcome; one with [ignored failures](workflows.md#run-status-and-outcome) ("completed with errors") succeeded, one somebody terminated failed. Runs with ignored failures that ended before this rule stay counted as failures |
 | Agent step | at the end of every attempt | tokens as the agent reports them, also of a failed attempt; an agent that reports none counts with zero tokens |
 | LLM calls of carrier | with their run | without what the provider's prompt cache answered |
 | AI search of the script library | at once | for the person who asks and their team; not part of the statistics of runs |

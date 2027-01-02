@@ -62,7 +62,7 @@ pub enum Event {
         reason: String,
         starts_at: Option<DateTime<Utc>>,
     },
-    /// A branch arrived at a first-wins fan-in that had already proceeded.
+    /// A branch arrived where the run had already gone on without it.
     Superseded {
         node: String,
     },

@@ -1,5 +1,5 @@
 use carrier_core::{json, Object, Value};
-use carrier_graph::{Checkpoint, StoreError};
+use carrier_graph::{Checkpoint, LostRace, StoreError, Tolerated};
 use carrier_store::Store;
 use futures::FutureExt;
 
@@ -31,6 +31,8 @@ async fn a_checkpoint_survives_the_round_trip(store: Store) {
     let mut original = Checkpoint::at("r", Some("start"), awkward.clone());
     original.seq = 1;
     original.visits.insert("start.with.dots".into(), 3);
+    let lost = [LostRace { fan_in: "in".into(), fan_out: "fan".into() }].into();
+    original.tolerated.insert("failed.with.dots".into(), Tolerated { error: "boom".into(), lost });
     assert!(checkpoints.load("r").await.unwrap().is_none());
     checkpoints.commit(&original).await.unwrap();
     let loaded = checkpoints.load("r").await.unwrap().unwrap();

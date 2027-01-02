@@ -26,6 +26,9 @@ pub(super) const INTERRUPT: &str = "__interrupt__";
 /// Why the open steps of a run that somebody ended have failed.
 pub(super) const TERMINATED: &str = "Terminated by user";
 
+/// In the output of a failed step: its author chose to ignore the failure.
+const IGNORED: &str = "__step_error__";
+
 /// Writes one run on behalf of the execution that holds `epoch`.
 #[derive(Clone)]
 pub(super) struct RunWriter {
@@ -70,10 +73,29 @@ pub(super) fn is_open(status: StepStatus) -> bool {
 /// Record that `step_id` failed with `error`, keeping what it had written.
 pub(super) fn fail_step(run: &mut Run, step_id: &str, error: &str) {
     run.step_statuses.insert(step_id.to_owned(), StepStatus::Failed);
-    let output = run.step_outputs.entry(step_id.to_owned()).or_insert_with(|| json!({}));
+    store_error(&mut run.step_outputs, step_id, error);
+}
+
+fn store_error(outputs: &mut Object, step_id: &str, error: &str) {
+    let output = outputs.entry(step_id.to_owned()).or_insert_with(|| json!({}));
     if let Some(output) = output.as_object_mut() {
+        // That was an earlier failure.
+        output.shift_remove(IGNORED);
         output.insert("error".into(), error.into());
     }
+}
+
+/// The failed steps of `run` whose failure is not ignored, with their errors.
+pub(super) fn failures(run: &Run) -> Vec<(&str, &str)> {
+    let mut failures = Vec::new();
+    for (step, _) in run.step_statuses.iter().filter(|(_, status)| **status == StepStatus::Failed) {
+        let recorded = |key: &str| run.step_outputs.get(step)?.get(key);
+        if recorded(IGNORED).is_none_or(|marker| marker["step"] != *step) {
+            let error = recorded("error").and_then(Value::as_str).unwrap_or("no error was recorded");
+            failures.push((step.as_str(), error));
+        }
+    }
+    failures
 }
 
 /// Where a working agent's question was posted. A step that asks has these in
@@ -103,6 +125,10 @@ pub(super) fn show_passed(run: &mut Run, checkpoint: &Checkpoint) {
         let stopped = *status == StepStatus::Failed && forget_stop(run.step_outputs.get_mut(step));
         if is_open(*status) || unseen || stopped {
             *status = gone;
+            if let Some(failure) = checkpoint.tolerated.get(step) {
+                *status = StepStatus::Failed;
+                store_error(&mut run.step_outputs, step, &failure.error);
+            }
         }
     }
 }
@@ -218,7 +244,7 @@ impl Projection {
                 }
             }
             Event::Superseded { node } => {
-                tracing::debug!(run = %run.id, step = %node, "a later branch ended at the first-wins step");
+                tracing::debug!(run = %run.id, step = %node, "a branch ended where the run had gone on without it");
             }
             Event::Cancelled { node, .. } => {
                 run.step_statuses.insert(node.clone(), StepStatus::Skipped);
@@ -237,7 +263,7 @@ fn finish_step(run: &mut Run, node: &str, result: &StepResult, update: &Object) 
             StepStatus::Failed
         }
         StepResult::SoftFailed(error) => {
-            output.insert("__step_error__".into(), json!({ "step": node, "error": error }));
+            output.insert(IGNORED.into(), json!({ "step": node, "error": error }));
             StepStatus::Failed
         }
     };
@@ -291,6 +317,17 @@ pub(super) fn show_paused(run: &mut Run, waiting: &[(String, Waiting)]) {
         run.status = first.run_status();
         run.current_step = Some(step.clone());
     }
+}
+
+/// Fields of a run whose branches have all come to their end. A fan-in may have
+/// let them go past a failure; unless the step ignores it, the run has failed.
+pub(super) fn show_completed(run: &mut Run) {
+    let failures = failures(run);
+    let Some((first, _)) = failures.first() else { return show_ended(run, RunStatus::Completed, None) };
+    let first = (*first).to_owned();
+    let error: Vec<String> = failures.iter().map(|(step, error)| format!("step '{step}' failed: {error}")).collect();
+    show_ended(run, RunStatus::Failed, Some(&error.join("; ")));
+    run.current_step = Some(first);
 }
 
 /// Fields of a run that is over. A failed one keeps the step it was at.

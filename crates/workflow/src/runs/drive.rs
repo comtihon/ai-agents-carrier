@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::admission::{Admission, Turn};
-use super::document::{self, fail_step, show_ended, show_paused, Projection, RunWriter};
+use super::document::{self, fail_step, show_completed, show_ended, show_paused, Projection, RunWriter};
 use super::{Active, RunConfig, RunService};
 use crate::compile::{StateReducer, REJECTED};
 use crate::on_finish;
@@ -25,6 +25,12 @@ enum End {
     Lost,
     /// Storage failed; a peer, or this process, takes the run up again.
     Interrupted(EngineError),
+}
+
+fn log_failed(run_id: &str, workflow: &WorkflowDefinition, step: Option<&str>, error: &str) {
+    // Error reporting groups by message: one group per place that fails.
+    let place = step.map_or_else(String::new, |step| format!(", step '{step}'"));
+    tracing::error!(run = %run_id, error, "workflow '{}'{place} failed", workflow.id);
 }
 
 impl RunService {
@@ -221,9 +227,18 @@ impl RunService {
         match progress {
             Progress::Completed(state) => {
                 let rejected = state.get(REJECTED).is_some_and(truthy);
-                let status = if rejected { RunStatus::Rejected } else { RunStatus::Completed };
-                writer.edit(|run| show_ended(run, status, None)).await?;
-                self.finalise(writer, workflow, None).await
+                let end = |run: &mut Run| match rejected {
+                    true => show_ended(run, RunStatus::Rejected, None),
+                    false => show_completed(run),
+                };
+                let run = writer.edit(end).await?;
+                // Set only if a step has failed the run.
+                let step = run.current_step.as_deref();
+                if step.is_some() {
+                    let error = run.state.get("error").and_then(Value::as_str).unwrap_or_default();
+                    log_failed(&run.id, workflow, step, error);
+                }
+                self.finalise(writer, workflow, step).await
             }
             Progress::Failed { failure, .. } => {
                 self.end_failed(writer, workflow, Some(&failure.node), &failure.error).await
@@ -275,9 +290,7 @@ impl RunService {
         step: Option<&str>,
         error: &str,
     ) -> Result<()> {
-        // Error reporting groups by message: one group per place that fails.
-        let place = step.map_or_else(String::new, |step| format!(", step '{step}'"));
-        tracing::error!(run = %writer.run_id, error, "workflow '{}'{place} failed", workflow.id);
+        log_failed(&writer.run_id, workflow, step, error);
         let fail = |run: &mut Run| {
             if let Some(step) = step {
                 fail_step(run, step, error);

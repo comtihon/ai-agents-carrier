@@ -198,6 +198,121 @@ async fn retry_repeats_only_the_failed_step() {
     assert_eq!([world.script.count("a"), world.script.count("b"), world.script.count("c")], [1, 2, 1]);
 }
 
+/// What comes after the fan-in has run already, without the failed branch.
+#[tokio::test]
+async fn retry_of_a_run_that_came_to_its_end_repeats_only_what_failed() {
+    let join = json!({"id": "in", "type": "join", "failure_policy": "or", "next": "tail"});
+    let first = json!({"id": "in", "type": "proceed_or", "next": "tail"});
+    for fan_in in [join, first] {
+        let world = World::new();
+        let run = world
+            .run(json!([
+                {"id": "fan", "type": "parallel", "targets": ["good", "slow"]},
+                {"id": "good", "type": "work", "next": "in"},
+                {"id": "slow", "type": "work", "next": "bad"},
+                {"id": "bad", "type": "work", "record_fail": "boom", "fail_visits": 2, "next": "in"},
+                fan_in,
+                {"id": "tail", "type": "work"},
+            ]))
+            .await;
+        let running = world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+        assert_eq!((running.status, running.step_statuses["bad"]), (RunStatus::Running, StepStatus::Pending));
+        assert_eq!((running.step_statuses["tail"], running.state.get("error")), (StepStatus::Finished, None));
+        let run = world.settled(&run.id).await;
+        assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'bad' failed: boom")));
+
+        world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+        let run = world.settled(&run.id).await;
+        assert_eq!((json!(run.outcome()), run.state.get("error")), (json!("succeeded"), None));
+        assert_eq!(["good", "slow", "bad", "tail"].map(|step| world.script.count(step)), [1, 1, 3, 1]);
+    }
+}
+
+/// A branch that was stopped goes on first; the failure it left behind is the
+/// next retry's.
+#[tokio::test]
+async fn retry_goes_on_where_the_run_stopped_before_it_repeats_what_a_fan_in_let_pass() {
+    let world = World::new();
+    let run = world
+        .run(json!([
+            {"id": "fan", "type": "parallel", "targets": ["good", "bad"]},
+            {"id": "good", "type": "work", "next": "in"},
+            {"id": "bad", "type": "work", "record_fail": "boom", "fail_visits": 1, "next": "in"},
+            {"id": "in", "type": "join", "failure_policy": "or", "next": "tail"},
+            {"id": "tail", "type": "work", "fail": "late", "fail_visits": 1},
+        ]))
+        .await;
+    assert_eq!(run.state["error"], "late");
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    let run = world.settled(&run.id).await;
+    assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'bad' failed: boom")));
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+    assert_eq!(["good", "bad", "tail"].map(|step| world.script.count(step)), [1, 2, 2]);
+}
+
+#[tokio::test]
+async fn a_run_restarted_behind_a_failed_step_still_has_it() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "a", "type": "work", "fail": "boom", "fail_visits": 2},
+        {"id": "b", "type": "work"},
+        {"id": "c", "type": "work"},
+    ]);
+    let run = world.run(steps).await;
+    world.runs.restart_from(&SYSTEM, &run.id, "b").await.unwrap();
+    let run = world.settled(&run.id).await;
+    assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'a' failed: boom")));
+    assert_eq!(world.script.count("b"), 1);
+    // What came after the restart is done, however often the step is retried.
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(world.settled(&run.id).await.status, RunStatus::Failed);
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+    assert_eq!(["a", "b", "c"].map(|step| world.script.count(step)), [3, 1, 1]);
+}
+
+/// The step between the failed one and the restart never ran.
+#[tokio::test]
+async fn a_retry_runs_what_a_restart_left_out() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "a", "type": "work", "fail": "boom", "fail_visits": 1},
+        {"id": "b", "type": "work"},
+        {"id": "c", "type": "work"},
+    ]);
+    let run = world.run(steps).await;
+    world.runs.restart_from(&SYSTEM, &run.id, "c").await.unwrap();
+    assert_eq!(world.settled(&run.id).await.status, RunStatus::Failed);
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+    assert_eq!(["a", "b", "c"].map(|step| world.script.count(step)), [2, 1, 1]);
+}
+
+/// The restart is behind the fan-in; the failure is still from before it.
+#[tokio::test]
+async fn after_a_restart_a_retry_still_ends_at_the_fan_in_that_went_on() {
+    let join = json!({"id": "in", "type": "join", "failure_policy": "or", "next": "tail"});
+    let first = json!({"id": "in", "type": "proceed_or", "next": "tail"});
+    for fan_in in [join, first] {
+        let world = World::new();
+        let steps = json!([
+            {"id": "fan", "type": "parallel", "targets": ["good", "bad"]},
+            {"id": "good", "type": "work", "next": "in"},
+            {"id": "bad", "type": "work", "record_fail": "boom", "fail_visits": 1, "next": "in"},
+            fan_in,
+            {"id": "tail", "type": "work"},
+        ]);
+        let run = world.run(steps).await;
+        world.runs.restart_from(&SYSTEM, &run.id, "tail").await.unwrap();
+        let run = world.settled(&run.id).await;
+        assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'bad' failed: boom")));
+        world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+        assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+        assert_eq!(["good", "bad", "tail"].map(|step| world.script.count(step)), [1, 2, 2]);
+    }
+}
+
 #[tokio::test]
 async fn restart_discards_the_step_and_what_follows() {
     let world = World::new();

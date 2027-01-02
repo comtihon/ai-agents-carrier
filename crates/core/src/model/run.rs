@@ -43,6 +43,7 @@ pub enum StepStatus {
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
     Succeeded,
+    /// Succeeded too, but steps failed whose failure is ignored.
     CompletedWithErrors,
     Failed,
     Cancelled,

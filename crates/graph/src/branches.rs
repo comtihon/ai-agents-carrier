@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use crate::{Checkpoint, Fork, Graph, LostRace, NodeKind, Target, Token, TokenStatus};
+use crate::{Checkpoint, Fork, Graph, LostRace, NodeKind, Target, Token, TokenStatus, Tolerated};
 
 impl Checkpoint {
     /// Another branch can still arrive at the join `token` stands at.
@@ -60,6 +60,21 @@ impl Checkpoint {
     /// Whether another branch already carried the run past `fan_in`.
     pub(crate) fn lost_race(&self, id: u64, fan_in: &str) -> bool {
         self.token(id).is_some_and(|t| t.lost.iter().any(|race| race.fan_in == fan_in))
+    }
+
+    /// Remember that the step of token `id` failed and the run goes on at the
+    /// fan-ins `targets`.
+    pub(crate) fn tolerate(&mut self, id: u64, targets: &[Target], error: String) {
+        let Some(token) = self.token(id) else { return };
+        let (node, mut lost) = (token.node.clone(), token.lost.clone());
+        let fan_out = token.forks.last().map(|fork| fork.node.clone()).unwrap_or_default();
+        for target in targets {
+            let Target::Node(fan_in) = target else { continue };
+            if !lost.iter().any(|race| race.fan_in == *fan_in) {
+                lost.insert(LostRace { fan_in: fan_in.clone(), fan_out: fan_out.clone() });
+            }
+        }
+        self.tolerated.insert(node, Tolerated { error, lost });
     }
 
     pub(crate) fn remove(&mut self, id: u64) {
