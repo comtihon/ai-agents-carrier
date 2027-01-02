@@ -200,6 +200,24 @@ async fn a_failure_a_fan_in_lets_pass_fails_the_run_at_its_end() {
     }
 }
 
+/// The last one to arrive takes the run on, failed or not.
+#[tokio::test]
+async fn a_fan_in_that_lets_failures_pass_goes_on_when_every_branch_failed() {
+    for targets in [json!(["a", "b"]), json!(["a"])] {
+        let world = World::new();
+        let run = world
+            .run(json!([
+                {"id": "fan", "type": "parallel", "targets": targets},
+                {"id": "a", "type": "work", "record_fail": "boom", "next": "in"},
+                {"id": "b", "type": "work", "record_fail": "boom", "next": "in"},
+                {"id": "in", "type": "join", "failure_policy": "or", "next": "tail"},
+                {"id": "tail", "type": "work"},
+            ]))
+            .await;
+        assert_eq!((run.status, world.script.count("tail")), (RunStatus::Failed, 1), "{targets}");
+    }
+}
+
 #[tokio::test]
 async fn a_step_that_works_after_all_has_not_failed() {
     let world = World::new();

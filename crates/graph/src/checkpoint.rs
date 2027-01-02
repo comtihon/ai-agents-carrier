@@ -128,9 +128,15 @@ impl Checkpoint {
     }
 
     /// The same run going on at `node` with `state`, whatever it did before.
+    /// Only the failures it went past stay, until their steps run again.
     #[must_use]
     pub fn moved_to(&self, node: &str, state: State) -> Self {
-        let mut moved = Self { seq: self.seq, next_id: self.next_id, ..Self::at(&*self.run_id, None, state) };
+        let mut moved = Self {
+            seq: self.seq,
+            next_id: self.next_id,
+            tolerated: self.tolerated.clone(),
+            ..Self::at(&*self.run_id, None, state)
+        };
         moved.spawn(node);
         moved
     }

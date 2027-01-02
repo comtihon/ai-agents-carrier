@@ -268,6 +268,30 @@ async fn a_run_restarted_behind_a_failed_step_still_has_it() {
     assert_eq!(world.script.count("a"), 2);
 }
 
+/// The restart is behind the fan-in; the failure is still from before it.
+#[tokio::test]
+async fn after_a_restart_a_retry_still_ends_at_the_fan_in_that_went_on() {
+    let join = json!({"id": "in", "type": "join", "failure_policy": "or", "next": "tail"});
+    let first = json!({"id": "in", "type": "proceed_or", "next": "tail"});
+    for fan_in in [join, first] {
+        let world = World::new();
+        let steps = json!([
+            {"id": "fan", "type": "parallel", "targets": ["good", "bad"]},
+            {"id": "good", "type": "work", "next": "in"},
+            {"id": "bad", "type": "work", "record_fail": "boom", "fail_visits": 1, "next": "in"},
+            fan_in,
+            {"id": "tail", "type": "work"},
+        ]);
+        let run = world.run(steps).await;
+        world.runs.restart_from(&SYSTEM, &run.id, "tail").await.unwrap();
+        let run = world.settled(&run.id).await;
+        assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'bad' failed: boom")));
+        world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+        assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+        assert_eq!(["good", "bad", "tail"].map(|step| world.script.count(step)), [1, 2, 2]);
+    }
+}
+
 #[tokio::test]
 async fn restart_discards_the_step_and_what_follows() {
     let world = World::new();
