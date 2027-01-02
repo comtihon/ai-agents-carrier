@@ -255,17 +255,38 @@ async fn retry_goes_on_where_the_run_stopped_before_it_repeats_what_a_fan_in_let
 async fn a_run_restarted_behind_a_failed_step_still_has_it() {
     let world = World::new();
     let steps = json!([
-        {"id": "a", "type": "work", "fail": "boom", "fail_visits": 1},
+        {"id": "a", "type": "work", "fail": "boom", "fail_visits": 2},
         {"id": "b", "type": "work"},
+        {"id": "c", "type": "work"},
     ]);
     let run = world.run(steps).await;
     world.runs.restart_from(&SYSTEM, &run.id, "b").await.unwrap();
     let run = world.settled(&run.id).await;
     assert_eq!((run.status, &run.state["error"]), (RunStatus::Failed, &json!("step 'a' failed: boom")));
     assert_eq!(world.script.count("b"), 1);
+    // What came after the restart is done, however often the step is retried.
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(world.settled(&run.id).await.status, RunStatus::Failed);
     world.runs.retry(&SYSTEM, &run.id).await.unwrap();
     assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
-    assert_eq!(world.script.count("a"), 2);
+    assert_eq!(["a", "b", "c"].map(|step| world.script.count(step)), [3, 1, 1]);
+}
+
+/// The step between the failed one and the restart never ran.
+#[tokio::test]
+async fn a_retry_runs_what_a_restart_left_out() {
+    let world = World::new();
+    let steps = json!([
+        {"id": "a", "type": "work", "fail": "boom", "fail_visits": 1},
+        {"id": "b", "type": "work"},
+        {"id": "c", "type": "work"},
+    ]);
+    let run = world.run(steps).await;
+    world.runs.restart_from(&SYSTEM, &run.id, "c").await.unwrap();
+    assert_eq!(world.settled(&run.id).await.status, RunStatus::Failed);
+    world.runs.retry(&SYSTEM, &run.id).await.unwrap();
+    assert_eq!(json!(world.settled(&run.id).await.outcome()), "succeeded");
+    assert_eq!(["a", "b", "c"].map(|step| world.script.count(step)), [2, 1, 1]);
 }
 
 /// The restart is behind the fan-in; the failure is still from before it.

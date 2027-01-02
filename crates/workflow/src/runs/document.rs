@@ -244,7 +244,7 @@ impl Projection {
                 }
             }
             Event::Superseded { node } => {
-                tracing::debug!(run = %run.id, step = %node, "a later branch ended at the fan-in");
+                tracing::debug!(run = %run.id, step = %node, "a branch ended where the run had gone on without it");
             }
             Event::Cancelled { node, .. } => {
                 run.step_statuses.insert(node.clone(), StepStatus::Skipped);

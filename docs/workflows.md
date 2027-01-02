@@ -265,7 +265,9 @@ A retry goes on at the step the run stopped at. If the run came to its end past
 a failed branch, a retry runs only the failed steps again, up to the `join` or
 `proceed_or` that went on without them; the steps after it do not run a second
 time. To give them the new result, restart from the failed step. A step that
-failed stays failed when the run is restarted from a later one.
+failed stays failed when the run is restarted from a later one; once that run has
+come to its end, a retry goes from the failed step up to the steps that ran since
+the restart.
 
 ### `on_finish`: clean-up when a run ends
 

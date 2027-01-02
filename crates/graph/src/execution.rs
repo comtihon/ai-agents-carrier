@@ -206,7 +206,7 @@ impl<'e> Execution<'e> {
             return Admission::Launch;
         }
         match self.engine.graph.node(&token.node).map(|s| s.kind) {
-            Some(NodeKind::Join(_) | NodeKind::FirstWins) if self.checkpoint.lost_race(id, &token.node) => {
+            Some(_) if self.checkpoint.lost_race(id, &token.node) => {
                 self.checkpoint.remove(id);
                 self.events.push(Event::Superseded { node: token.node });
                 return Admission::Discard;

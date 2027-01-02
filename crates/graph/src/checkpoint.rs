@@ -31,15 +31,17 @@ pub struct Fork {
     pub node: String,
 }
 
-/// A fan-in that the run passed without this branch. The branch ends when
-/// it gets there, unless it goes through `fan_out` again: that is a new race.
+/// A step, mostly a fan-in, that the run passed without this branch. The branch
+/// ends when it gets there, unless it goes through `fan_out` again: that is a
+/// new race.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LostRace {
     pub fan_in: String,
     pub fan_out: String,
 }
 
-/// A failure of a step that a fan-in let the run go past.
+/// A failure of a step that the run went past: a fan-in let it, or somebody
+/// restarted the run behind it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tolerated {
     pub error: String,
@@ -128,15 +130,9 @@ impl Checkpoint {
     }
 
     /// The same run going on at `node` with `state`, whatever it did before.
-    /// Only the failures it went past stay, until their steps run again.
     #[must_use]
     pub fn moved_to(&self, node: &str, state: State) -> Self {
-        let mut moved = Self {
-            seq: self.seq,
-            next_id: self.next_id,
-            tolerated: self.tolerated.clone(),
-            ..Self::at(&*self.run_id, None, state)
-        };
+        let mut moved = Self { seq: self.seq, next_id: self.next_id, ..Self::at(&*self.run_id, None, state) };
         moved.spawn(node);
         moved
     }
@@ -155,9 +151,24 @@ impl Checkpoint {
         }
     }
 
+    /// Go past the failure of `node` without what it leads to: should it run
+    /// again, its branch ends at each of `steps`, and where it ended in `before`.
+    pub fn leave_behind<'a>(
+        &mut self,
+        node: &str,
+        error: &str,
+        before: Option<&Self>,
+        steps: impl IntoIterator<Item = &'a String>,
+    ) {
+        let known = before.and_then(|before| before.tolerated.get(node));
+        let mut lost = known.map(|failure| failure.lost.clone()).unwrap_or_default();
+        lost.extend(steps.into_iter().map(|step| LostRace { fan_in: step.clone(), fan_out: String::new() }));
+        self.tolerated.insert(node.to_owned(), Tolerated { error: error.to_owned(), lost });
+    }
+
     /// Add a branch that runs the failed step `node` once more. If the run went
-    /// past the failure at a fan-in, the branch ends there: what comes after is
-    /// done already.
+    /// past the failure, the branch ends where it did: what comes after is done
+    /// already.
     pub fn run_again(&mut self, node: &str) {
         let lost = self.tolerated.get(node).map(|failure| failure.lost.clone()).unwrap_or_default();
         self.spawn(node).lost = lost;

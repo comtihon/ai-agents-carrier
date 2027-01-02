@@ -101,23 +101,26 @@ impl RunService {
         };
         // Stored before the caller learns that the run starts again: whoever
         // takes the run over from here on goes on at that step.
-        if let Err(error) = self.move_to(run_id, &again, state).await {
+        if let Err(error) = self.move_to(&run, &again, state).await {
             self.release(&writer, true).await;
             return Err(error);
         }
         self.relaunch(&writer, workflow, Command::Recover, change).await
     }
 
-    /// Go on at the first of the steps `again`, as if none of them had run.
-    async fn move_to(&self, run_id: &str, again: &[String], state: Object) -> Result<()> {
+    /// Go on at the first of the steps `again`, as if none of them had run. The
+    /// steps before it that failed stay failed.
+    async fn move_to(&self, run: &Run, again: &[String], state: Object) -> Result<()> {
         let step_id = &again[0];
         let checkpoints = &self.deps().checkpoints;
-        let stored = checkpoints.load(run_id).await.map_err(Error::internal)?;
-        let mut moved = match stored {
+        let stored = checkpoints.load(&run.id).await.map_err(Error::internal)?;
+        let mut moved = match &stored {
             Some(stored) => stored.moved_to(step_id, state),
-            None => Checkpoint::at(run_id, Some(step_id), state),
+            None => Checkpoint::at(&*run.id, Some(step_id), state),
         };
-        moved.tolerated.retain(|step, _| !again.contains(step));
+        for (step, error) in failures(run).into_iter().filter(|(step, _)| !again.iter().any(|one| one == step)) {
+            moved.leave_behind(step, error, stored.as_ref(), again);
+        }
         moved.seq += 1;
         checkpoints.commit(&moved).await.map_err(Error::internal)
     }
