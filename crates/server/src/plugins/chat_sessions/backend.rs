@@ -7,8 +7,8 @@ use carrier_auth::directory::Directory;
 use carrier_auth::policy::AuthorizationPolicy;
 use carrier_auth::visibility::can_see;
 use carrier_chat::{
-    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Connection, ModelOffer, Numbered, Opened, Session,
-    TurnSlot,
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Connection, Message, ModelOffer, Numbered,
+    Opened, Session, TurnSlot,
 };
 use carrier_core::model::{AgentDefinition, Caller, Owned, Permission};
 use carrier_core::ports::Repository;
@@ -16,6 +16,7 @@ use carrier_core::{Error, Result, Value};
 use chrono::{DateTime, Utc};
 
 use super::updates::Translator;
+use crate::plugins::absent_caller;
 
 const MAX_MODEL: usize = 200;
 
@@ -25,6 +26,11 @@ pub struct MachineAgents {
     pub agents: Arc<dyn Repository<AgentDefinition>>,
     pub directory: Arc<Directory>,
     pub policy: Arc<AuthorizationPolicy>,
+}
+
+/// The agent of a session with one; the others are not ours.
+fn chosen(agent: Option<&AgentChoice>) -> Result<&AgentChoice> {
+    agent.ok_or_else(|| Error::internal("a session without an agent came to the machines"))
 }
 
 /// An error can quote the agent or its machine, and is shown.
@@ -51,8 +57,14 @@ impl AgentBackend for MachineAgents {
         Ok(offers)
     }
 
+    fn check_reading(&self, caller: &Caller, _: Option<&AgentChoice>) -> Result<()> {
+        caller.require(Permission::ChatSessions)
+    }
+
     /// Whoever sees an agent may use it, as in a workflow.
-    async fn check(&self, caller: &Caller, choice: &AgentChoice) -> Result<()> {
+    async fn check(&self, caller: &Caller, choice: Option<&AgentChoice>) -> Result<()> {
+        caller.require(Permission::ChatSessions)?;
+        let choice = chosen(choice)?;
         let agent = self.agents.get(&choice.id).await?.filter(|agent| can_see(caller, agent.standing()));
         let agent = agent.ok_or_else(|| Error::not_found("agent", &choice.id))?;
         if !Conversations::supports(&agent) {
@@ -67,26 +79,21 @@ impl AgentBackend for MachineAgents {
         Ok(())
     }
 
-    async fn check_absent(&self, user: Option<&str>, choice: &AgentChoice) -> Result<()> {
-        let caller = match user {
-            Some(id) => {
-                let subject = self.directory.absent(id).await.map_err(masked)?;
-                let mut subject =
-                    subject.ok_or_else(|| Error::Forbidden("carrier does not know the user any more".into()))?;
-                // The settings may say something else about the roles by now.
-                let verdict = self.policy.evaluate(&subject.roles);
-                subject.is_super_admin = verdict.strict.contains(&Permission::SuperAdmin);
-                let caller = Caller::User { subject, permissions: verdict.permissions };
-                caller.require(Permission::ChatSessions)?;
-                caller
-            }
-            None => Caller::System,
-        };
+    async fn check_absent(&self, user: Option<&str>, choice: Option<&AgentChoice>) -> Result<()> {
+        let needed = Permission::ChatSessions;
+        let caller = absent_caller(&self.directory, &self.policy, user, needed).await.map_err(masked)?;
         self.check(&caller, choice).await
     }
 
-    async fn admit(&self, session: &Session, since: DateTime<Utc>, is_running: bool) -> Result<Admission> {
-        let turn = self.conversations.turn(&session.id, &session.agent.id, since, is_running).await.map_err(masked)?;
+    async fn admit(
+        &self,
+        session: &Session,
+        _: Option<&str>,
+        since: DateTime<Utc>,
+        is_running: bool,
+    ) -> Result<Admission> {
+        let agent = chosen(session.agent.as_ref())?;
+        let turn = self.conversations.turn(&session.id, &agent.id, since, is_running).await.map_err(masked)?;
         Ok(match turn {
             Turn::Granted(slot) => Admission::Granted(Box::new(Held(slot))),
             Turn::Queued => Admission::Queued,
@@ -96,14 +103,14 @@ impl AgentBackend for MachineAgents {
     }
 
     async fn open(&self, session: &Session, place: Option<&Value>) -> Result<Opened> {
-        let agent = &session.agent;
+        let agent = chosen(session.agent.as_ref())?;
         let opened = self.conversations.open(&session.id, &agent.id, agent.model.as_deref(), place).await;
         let (talk, notes) = opened.map_err(masked)?;
         Ok(Opened { link: Box::new(Link::new(talk)), notes: notes.iter().map(|note| redact(note)).collect() })
     }
 
     async fn is_current(&self, session: &Session, place: &Value) -> Result<bool> {
-        self.conversations.is_current(&session.agent.id, place).await.map_err(masked)
+        self.conversations.is_current(&chosen(session.agent.as_ref())?.id, place).await.map_err(masked)
     }
 
     async fn resume(
@@ -111,12 +118,14 @@ impl AgentBackend for MachineAgents {
         session: &Session,
         place: &Value,
         connection: &Connection,
+        _: &str,
     ) -> Result<Option<Box<dyn AgentLink>>> {
-        let found = self.conversations.resume(&session.id, &session.agent.id, place, connection.last_frame).await;
+        let agent = chosen(session.agent.as_ref())?;
+        let found = self.conversations.resume(&session.id, &agent.id, place, connection.last_frame).await;
         Ok(found.map_err(masked)?.map(|talk| Box::new(Link::new(talk)) as _))
     }
 
-    async fn end(&self, place: &Value) -> Result<Option<Value>> {
+    async fn end(&self, _: &Session, place: &Value) -> Result<Option<Value>> {
         self.conversations.end(place).await.map_err(masked)
     }
 }
@@ -158,8 +167,8 @@ impl AgentLink for Link {
         }
     }
 
-    async fn prompt(&mut self, text: &str) -> Result<()> {
-        self.talk.prompt(text).await.map_err(masked)
+    async fn prompt(&mut self, message: &Message<'_>) -> Result<()> {
+        self.talk.prompt(message.text).await.map_err(masked)
     }
 
     async fn interrupt(&mut self) -> Result<()> {
@@ -167,7 +176,11 @@ impl AgentLink for Link {
         Ok(())
     }
 
-    async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
+    async fn answer(&mut self, request: &Value, answer: Option<&Answer>) -> Result<()> {
+        let option = match answer {
+            Some(Answer::Permission { answer }) => Some(answer.as_str()),
+            Some(Answer::Question { .. }) | None => None,
+        };
         self.talk.answer(request, option).await.map_err(masked)
     }
 

@@ -213,7 +213,8 @@ async fn cors_admits_the_listed_origins_only() {
 
 #[tokio::test]
 async fn a_bad_body_is_told_everything_that_is_wrong_with_it() {
-    let api = Api::from(carrier_server::app::Foundation::memory(&[]).unwrap(), carrier_server::plugins::all()).await;
+    let foundation = carrier_server::app::Foundation::memory(&[("CHAT_ENABLED", "true")]).unwrap();
+    let api = Api::from(foundation, carrier_server::plugins::all()).await;
     let refused = api.post("/api/v1/chat/resume", json!({ "answers": { "0": 1 } })).await.expect(422);
     let places: Vec<&Value> = refused["detail"].as_array().unwrap().iter().map(|error| &error["loc"]).collect();
     assert_eq!(places, [&json!(["body", "answers", "0"]), &json!(["body", "thread_id"])]);

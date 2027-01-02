@@ -65,7 +65,15 @@ test.
 
 The chat (`plugins/chat`) is a loop over `Llm`, not a graph: it has one state, the list of messages,
 and one place to wait, a question to the user. The thread is a document that is saved before and
-after each tool call.
+after each tool call. Whoever shows the turn is a `Listener` of the loop: `stream.rs` for a client of `/chat`
+that reads events while it waits, `assistant/` for a session.
+
+`plugins/chat/assistant` makes the assistant an agent of `carrier-chat`, beside the agents on machines;
+`plugins/chat_sessions/answerers.rs` chooses by the session. An agent on a machine outlives carrier, and its proxy
+repeats what was not stored. The assistant ends with carrier, so the thread keeps, in the same write as the messages,
+what the session was told and has not acknowledged (`Progress`), and another process repeats that under the same
+numbers. What a tool did is told only after that write. While a session waits for an answer of its user nobody
+follows it.
 
 Its answers are streamed (`Llm::chat_stream`), one `token` event per piece. The text passes through
 `carrier_net::mask::MaskedStream`, which holds back what may still become a secret. What is stored is

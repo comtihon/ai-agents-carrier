@@ -1,4 +1,5 @@
 use carrier_core::{Error, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::entry::{EntryKind, ToolCall, ToolKind, ToolStatus};
 
@@ -25,7 +26,7 @@ pub enum Change {
 }
 
 /// Fields that are `None` stay as they are.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUpdate {
     pub title: Option<String>,
     pub tool_kind: Option<ToolKind>,

@@ -14,6 +14,15 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// What is kept of it: `written` changes the texts a person wrote. The id
+    /// of an option is none.
+    pub(crate) fn map_texts(self, written: impl FnMut(String) -> String) -> Self {
+        match self {
+            Self::Question { answers } => Self::Question { answers: answers.into_iter().map(written).collect() },
+            Self::Permission { .. } => self,
+        }
+    }
+
     /// Whether `by` gave this very answer before. Who never heard that it
     /// arrived, as the process died meanwhile, sends it again.
     pub(crate) fn is_given(&self, kind: &EntryKind, by: &str) -> bool {

@@ -43,7 +43,8 @@ pub(crate) use absent::NoLlms;
 pub use approvals::reviewer;
 pub use execution::{shutdown_signal, Running};
 pub use extensions::{
-    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, RunnerTarget, Upgrade,
+    AgentTargets, Background, Base, Closing, Extensions, Health, ManagedItems, Plugin, Probe, Process, RunnerTarget,
+    Upgrade,
 };
 pub use foundation::{Foundation, Google};
 
@@ -105,6 +106,8 @@ pub struct Services {
 /// A carrier process that is built but not started.
 pub struct App {
     pub services: Arc<Services>,
+    /// Kept for the plugins, which only have a weak reference.
+    process: Arc<Process>,
     router: axum::Router,
     routes: Vec<crate::http::RouteInfo>,
     execution: Arc<execution::Execution>,

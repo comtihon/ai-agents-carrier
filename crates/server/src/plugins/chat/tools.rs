@@ -65,13 +65,15 @@ const MESSAGE_CHARS: usize = 200;
 /// What came of a call.
 pub struct Called {
     pub text: String,
+    pub is_failed: bool,
     /// The change it made to a draft, as an event.
     pub drafted: Option<Value>,
 }
 
-impl From<String> for Called {
-    fn from(text: String) -> Self {
-        Self { text, drafted: None }
+impl Called {
+    /// `why` may quote the model or a server.
+    pub fn failed(why: &str) -> Self {
+        Self { text: format!("Error: {}", masker().mask_text(why)), is_failed: true, drafted: None }
     }
 }
 
@@ -155,19 +157,20 @@ impl Tools {
     pub async fn call(&self, call: &ToolCall) -> Called {
         // Models call tools they were not told about, too.
         if !self.may(&call.name) {
-            return format!("Error: an administrator does not allow {} in the chat of this user", call.name).into();
+            let why = format!("an administrator does not allow {} in the chat of this user", call.name);
+            return Called::failed(&why);
         }
         if !EDITING.contains(&call.name.as_str()) {
-            return self.run(call).await.into();
+            return self.run(call).await;
         }
         let before = self.drafts().await;
-        let text = self.run(call).await;
+        let called = self.run(call).await;
         let after = self.drafts().await;
         let old = |draft: &Draft| before.iter().find(|old| old.id == draft.id).cloned();
         let new = after.into_iter().find(|draft| old(draft).is_none_or(|old| old.updated_at != draft.updated_at));
-        let Some(draft) = new else { return text.into() };
+        let Some(draft) = new else { return called };
         let old = old(&draft);
-        Called { text, drafted: Some(self.drafted(call, old, draft).await) }
+        Called { drafted: Some(self.drafted(call, old, draft).await), ..called }
     }
 
     async fn drafts(&self) -> Vec<Draft> {
@@ -188,7 +191,8 @@ impl Tools {
         };
         let changes = changes(&before, &draft.definition);
         let said = call.arguments[MESSAGE].as_str().map(str::trim).filter(|text| !text.is_empty());
-        let said = said.map(|text| masker().mask_text(&text.chars().take(MESSAGE_CHARS).collect::<String>()));
+        // Masked before it is cut: nobody recognizes half a secret.
+        let said = said.map(|text| masker().mask_text(text).chars().take(MESSAGE_CHARS).collect::<String>());
         let message = said.unwrap_or_else(|| summary(&changes));
         if let Err(error) = self.ctx.app.drafts.note(&draft, message.clone()).await {
             tracing::warn!(%error, "a message about a draft was not kept");
@@ -204,18 +208,21 @@ impl Tools {
         })
     }
 
-    async fn run(&self, call: &ToolCall) -> String {
+    async fn run(&self, call: &ToolCall) -> Called {
         let arguments = match &call.arguments {
             Value::Object(arguments) => arguments.clone(),
             Value::Null => Object::new(),
-            _ => return format!("Error: the arguments of {} must be an object", call.name),
+            _ => return Called::failed(&format!("the arguments of {} must be an object", call.name)),
         };
         if self.toolbox.has(&call.name) {
-            return cut(self.toolbox.call(self.ctx.clone(), &call.name, arguments).await.text);
+            let answer = self.toolbox.call(self.ctx.clone(), &call.name, arguments).await;
+            return Called { text: cut(answer.text), is_failed: answer.is_error, drafted: None };
         }
         tracing::info!(tool = call.name, "the chat calls a tool");
-        let text = self.elsewhere(&call.name, arguments).await.unwrap_or_else(|error| format!("Error: {error}"));
-        cut(masker().mask_text(&text))
+        match self.elsewhere(&call.name, arguments).await {
+            Ok(text) => Called { text: cut(masker().mask_text(&text)), is_failed: false, drafted: None },
+            Err(error) => Called::failed(&cut(masker().mask_text(&error.to_string()))),
+        }
     }
 
     async fn elsewhere(&self, name: &str, arguments: Object) -> Result<String> {
@@ -260,8 +267,9 @@ fn cut(text: String) -> String {
     }
 }
 
-/// The questions of a call of [`ASK_USER`].
+/// The questions of a call of [`ASK_USER`], without secrets: they are shown, and
+/// stored with their answers.
 pub fn questions(call: &ToolCall) -> Option<Vec<String>> {
     let questions: Vec<String> = serde_json::from_value(call.arguments["questions"].clone()).ok()?;
-    (!questions.is_empty()).then_some(questions)
+    (!questions.is_empty()).then(|| questions.iter().map(|text| masker().mask_text(text)).collect())
 }

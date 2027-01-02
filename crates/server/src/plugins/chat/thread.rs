@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use carrier_chat::Numbered;
 use carrier_core::model::{Caller, Document};
-use carrier_core::ports::{ChatMessage, ChatRole, Repository};
+use carrier_core::ports::{ChatMessage, ChatRole, Repository, ToolCall};
 use carrier_core::{json, Error, Result, Value};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,25 @@ pub struct Asked {
     pub questions: Vec<String>,
 }
 
+/// The answer that is given in a session of `carrier-chat`, and what a process
+/// has to know that goes on with it. Stored with the conversation, so that the
+/// two never say different things.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    /// The message it answers, by its entry in the session.
+    pub entry: String,
+    /// Who wrote that, by id. `None`: everybody, without authentication.
+    pub user: Option<String>,
+    pub connection: String,
+    /// The last number given out.
+    pub last: u64,
+    /// What was told since the session last said that it is stored.
+    pub journal: Vec<Numbered>,
+    /// The question at its end was called off.
+    pub is_over: bool,
+    pub restarts: u32,
+}
+
 /// One conversation of one caller.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
@@ -27,6 +47,9 @@ pub struct Thread {
     pub messages: Vec<ChatMessage>,
     /// Not empty while the conversation waits for `/chat/resume`.
     pub asked: Vec<Asked>,
+    /// Of a conversation that is a session of `carrier-chat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
     /// Raised by every write, so that two requests at the same time cannot
     /// both continue the conversation.
     revision: u64,
@@ -41,11 +64,15 @@ impl Document for Thread {
     }
 }
 
+/// Before the id of a session, as the owner of its conversation. The session
+/// decides who may read it, so nobody reaches it as a conversation of theirs.
+const SESSION: &str = "chat-session:";
+
 /// Characters of a conversation that are kept. Below what a model takes in,
 /// and far below what the database stores in one document.
 const MAX_CHARS: usize = 600_000;
 
-const INTERRUPTED: &str =
+pub const INTERRUPTED: &str =
     "This call was interrupted and its result is not known. Check what it did before you repeat it.";
 
 fn size(message: &ChatMessage) -> usize {
@@ -107,13 +134,27 @@ impl Thread {
         self.asked.iter().flat_map(|asked| &asked.questions).map(String::as_str).collect()
     }
 
-    fn close_open_calls(&mut self) {
-        let Some(last) = self.messages.iter().rposition(|m| m.role == ChatRole::Assistant) else { return };
+    /// Say of every call without a result that it was interrupted; which those
+    /// were.
+    pub fn close_open_calls(&mut self) -> Vec<ToolCall> {
+        let Some(last) = self.messages.iter().rposition(|m| m.role == ChatRole::Assistant) else {
+            return Vec::new();
+        };
         let answered = |id: &str| self.messages[last..].iter().any(|m| m.tool_call_id.as_deref() == Some(id));
         let calls = &self.messages[last].tool_calls;
-        let open: Vec<ChatMessage> =
-            calls.iter().filter(|call| !answered(&call.id)).map(|call| result(&call.id, INTERRUPTED)).collect();
-        self.messages.extend(open);
+        let open: Vec<ToolCall> = calls.iter().filter(|call| !answered(&call.id)).cloned().collect();
+        self.messages.extend(open.iter().map(|call| result(&call.id, INTERRUPTED)));
+        open
+    }
+
+    /// Whether the model said its last word.
+    pub fn is_answered(&self) -> bool {
+        self.messages.last().is_some_and(|last| last.role == ChatRole::Assistant && last.tool_calls.is_empty())
+    }
+
+    /// It belongs to no caller, see [`Threads::of_session`].
+    pub fn is_of_session(&self) -> bool {
+        self.owner.starts_with(SESSION)
     }
 
     /// Forget the oldest turns when it gets too long. Always whole turns: a
@@ -141,23 +182,36 @@ pub struct Threads(pub Arc<dyn Repository<Thread>>);
 impl Threads {
     /// The conversation `id` of `caller`; another one's is not there.
     pub async fn open(&self, caller: &Caller, id: &str) -> Result<Thread> {
-        self.find(caller, id).await?.ok_or_else(|| missing(id))
+        self.find(&owner(caller), id).await?.ok_or_else(|| missing(id))
     }
 
     /// Like [`Self::open`], begun when it does not exist.
     pub async fn open_or_begin(&self, caller: &Caller, id: &str) -> Result<Thread> {
-        if let Some(thread) = self.find(caller, id).await? {
-            return Ok(thread);
+        match self.find(&owner(caller), id).await? {
+            Some(thread) => Ok(thread),
+            None => self.begin(owner(caller), id).await,
         }
-        let thread =
-            Thread { id: id.to_owned(), owner: owner(caller), messages: Vec::new(), asked: Vec::new(), revision: 0 };
+    }
+
+    /// What was said in a session of `carrier-chat`, if anything was.
+    pub async fn of_session(&self, id: &str) -> Result<Option<Thread>> {
+        self.find(&format!("{SESSION}{id}"), id).await
+    }
+
+    pub async fn begin_session(&self, id: &str) -> Result<Thread> {
+        self.begin(format!("{SESSION}{id}"), id).await
+    }
+
+    async fn begin(&self, owner: String, id: &str) -> Result<Thread> {
+        let (messages, asked) = (Vec::new(), Vec::new());
+        let thread = Thread { id: id.to_owned(), owner, messages, asked, progress: None, revision: 0 };
         self.0.insert(&thread).await?;
         Ok(thread)
     }
 
-    async fn find(&self, caller: &Caller, id: &str) -> Result<Option<Thread>> {
+    async fn find(&self, owner: &str, id: &str) -> Result<Option<Thread>> {
         match self.0.get(id).await? {
-            Some(thread) if thread.owner != owner(caller) => Err(missing(id)),
+            Some(thread) if thread.owner != owner => Err(missing(id)),
             found => Ok(found),
         }
     }
@@ -183,12 +237,10 @@ fn missing(id: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use carrier_core::ports::ToolCall;
-
     use super::*;
 
     fn thread(messages: Vec<ChatMessage>) -> Thread {
-        Thread { id: "t".into(), owner: "system".into(), messages, asked: Vec::new(), revision: 0 }
+        Thread { id: "t".into(), owner: "system".into(), messages, asked: Vec::new(), progress: None, revision: 0 }
     }
 
     fn calls(ids: &[&str]) -> ChatMessage {

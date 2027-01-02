@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use carrier_core::model::Caller;
+use carrier_core::model::{Caller, Visibility};
 use carrier_core::ports::{KeyValueStore, LeaseStore};
 use carrier_core::{json, Error, Object, Result};
 use futures::future::try_join_all;
@@ -55,14 +55,21 @@ fn name_of(caller: &Caller) -> String {
 }
 
 /// What a person asks for with a new session.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewChat {
+    /// Empty: the beginning of the first message.
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub goal: String,
     #[serde(default)]
     pub project: Option<String>,
-    pub agent: AgentChoice,
+    /// `None`: the assistant.
+    #[serde(default)]
+    pub agent: Option<AgentChoice>,
+    /// Who may see it. Only the owner, until sessions can be shared.
+    #[serde(default)]
+    pub visibility: Option<Visibility>,
 }
 
 /// Fields that are `None` stay as they are.
@@ -133,7 +140,14 @@ impl Chats {
     pub async fn list(&self, caller: &Caller) -> Result<Vec<SessionView>> {
         let mine = Object::from_iter([("owner".to_owned(), owner_of(caller)?.into())]);
         let stored = self.stores.sessions.find(mine).await?;
-        let views = stored.into_iter().map(|stored| async move {
+        let is_shown = |stored: &StoredSession| {
+            let agent = stored.session.agent.as_ref();
+            // One with the assistant is begun before anybody knows whether
+            // something will be written in it.
+            let is_begun = agent.is_some() || stored.has_messages;
+            is_begun && self.backend.is_on(agent) && self.backend.check_reading(caller, agent).is_ok()
+        };
+        let views = stored.into_iter().filter(is_shown).map(|stored| async move {
             let plan = self.stores.plans.get(&stored.session.id).await?;
             let plan = plan.ok_or_else(|| Error::not_found("chat plan", &stored.session.id))?;
             Ok::<_, Error>(SessionView::new(stored.session, &plan))
@@ -151,12 +165,14 @@ impl Chats {
         within("title", &new.title, MAX_NAME)?;
         within("goal", &new.goal, MAX_GOAL)?;
         within("project", new.project.as_deref().unwrap_or_default(), MAX_NAME)?;
-        if new.title.trim().is_empty() {
-            return Err(Error::Invalid("a session needs a title".into()));
+        if new.visibility.is_some_and(|visibility| visibility != Visibility::Private) {
+            return Err(Error::Invalid("a chat cannot be shared yet: its visibility is private".into()));
         }
-        self.backend.check(caller, &new.agent).await?;
+        self.backend.check(caller, new.agent.as_ref()).await?;
         let body = json!(["create", new.title, new.goal, new.project, new.agent]);
-        let NewChat { title, goal, project, agent } = new;
+        let NewChat { title, goal, project, agent, .. } = new;
+        let written = |text: String| self.backend.written(agent.as_ref(), text);
+        let (title, goal, project) = (written(title.trim().to_owned()), written(goal), project.map(written));
         let scope = format!("{owner}:new");
         let new = NewSession { owner, title, goal, project, agent };
         let create = async { Ok(Chat::create(self.stores.clone(), new).await?.id().to_owned()) };
@@ -177,16 +193,19 @@ impl Chats {
             }
         }
         if let Some(model) = &change.model {
-            let agent = AgentChoice { model: Some(model.clone()), ..stored.session.agent };
-            self.backend.check(caller, &agent).await?;
+            let agent = stored.session.agent.clone();
+            let agent = agent.ok_or_else(|| Error::Invalid("the model of the assistant is a setting".into()))?;
+            let agent = AgentChoice { model: Some(model.clone()), ..agent };
+            self.backend.check(caller, Some(&agent)).await?;
         }
+        let title = change.title.map(|title| self.backend.written(stored.session.agent.as_ref(), title));
         open.chat
             .update_session(|session| {
-                if let Some(title) = &change.title {
+                if let Some(title) = &title {
                     session.title.clone_from(title);
                 }
-                if change.model.is_some() {
-                    session.agent.model.clone_from(&change.model);
+                if let Some(agent) = session.agent.as_mut().filter(|_| change.model.is_some()) {
+                    agent.model.clone_from(&change.model);
                 }
             })
             .await?;
@@ -227,9 +246,15 @@ impl Chats {
         if text.len() > MAX_MESSAGE {
             return Err(Error::Invalid(format!("the message is longer than {MAX_MESSAGE} bytes")));
         }
-        self.backend.check(caller, &stored.session.agent).await?;
+        let agent = stored.session.agent.as_ref();
+        self.backend.check(caller, agent).await?;
         let (body, by) = (json!(["message", text, now]), Author::User(name_of(caller)));
-        let queue = open.chat.queue(&by, op, text, now);
+        let text = self.backend.written(agent, text);
+        // Not asked about one that is a repeat.
+        let queue = async {
+            self.backend.check_message(caller, agent).await?;
+            open.chat.queue(&by, op, text, now).await
+        };
         let entry = self.operations.once(&self.scope(caller, id)?, op, &body, queue).await?;
         self.tell(&open);
         Ok(entry)
@@ -251,8 +276,11 @@ impl Chats {
             return Err(Error::Invalid(format!("the answer is longer than {MAX_ANSWERS} bytes")));
         }
         // To allow something is as much as to ask for it.
-        self.backend.check(caller, &stored.session.agent).await?;
+        let agent = stored.session.agent.as_ref();
+        self.backend.check(caller, agent).await?;
         let by = name_of(caller);
+        // Before it is compared with the stored one, which is like this too.
+        let answer = answer.map_texts(|text| self.backend.written(agent, text));
         // A repeat gets its first result, also when the session is closed now.
         let give = async {
             if stored.is_closed() {
@@ -290,6 +318,7 @@ impl Chats {
         let owner = owner_of(caller)?;
         let stored = self.stores.sessions.get(id).await?.filter(|stored| stored.owner == owner);
         let stored = stored.ok_or_else(|| Error::not_found("chat session", id))?;
+        self.backend.check_reading(caller, stored.session.agent.as_ref())?;
         Ok((self.open(id).await?, stored))
     }
 
@@ -373,7 +402,8 @@ impl Chats {
 
     async fn unfollowed(&self, followed: &HashMap<Id, String>) -> Result<Vec<String>> {
         let with_work = self.stores.sessions.find(Object::from_iter([("has_work".to_owned(), true.into())])).await?;
-        let ids = with_work.into_iter().map(|stored| stored.session.id);
+        let served = with_work.into_iter().filter(|stored| self.backend.is_on(stored.session.agent.as_ref()));
+        let ids = served.map(|stored| stored.session.id);
         Ok(ids.filter(|id| !followed.values().any(|known| known == id)).collect())
     }
 

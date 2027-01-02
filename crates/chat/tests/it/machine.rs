@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carrier_chat::{
-    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Chats, Connection, Entry, NewChat, Numbered, Opened,
-    Page, Session, SessionState, Snapshot, TurnSlot, Update,
+    Admission, AgentBackend, AgentChoice, AgentLink, AgentOffer, Answer, Chats, Connection, Entry, Message, NewChat,
+    Numbered, Opened, Page, Session, SessionState, Snapshot, TurnSlot, Update,
 };
 use carrier_core::model::{Caller, Subject};
 use carrier_core::{json, Error, Result, Value};
@@ -19,6 +19,8 @@ use crate::support::{op, World};
 
 /// Each update is the last of so many frames; the others say nothing.
 pub const FRAMES: u64 = 3;
+
+pub const SECRET: &str = "hunter2";
 
 #[derive(Default)]
 pub struct Agent {
@@ -32,6 +34,8 @@ pub struct Agent {
     pub resumed: usize,
     pub slots: usize,
     pub refuses_prompts: bool,
+    /// Entries of the messages it got, when it knows them again.
+    pub known: Option<Vec<String>>,
     /// Its socket is down: answers do not arrive, and that takes a while to see.
     pub is_deaf: bool,
     pub is_unreachable: bool,
@@ -102,17 +106,26 @@ impl AgentBackend for Machine {
         Ok(Vec::new())
     }
 
-    async fn check(&self, _: &Caller, agent: &AgentChoice) -> Result<()> {
-        let is_found = agent.id == "claude" && !self.agent().is_forbidden;
-        is_found.then_some(()).ok_or_else(|| Error::not_found("agent", &agent.id))
+    async fn check(&self, _: &Caller, agent: Option<&AgentChoice>) -> Result<()> {
+        let id = agent.map_or("claude", |agent| &agent.id);
+        let is_found = id == "claude" && !self.agent().is_forbidden;
+        is_found.then_some(()).ok_or_else(|| Error::not_found("agent", id))
     }
 
-    async fn check_absent(&self, id: Option<&str>, agent: &AgentChoice) -> Result<()> {
+    async fn check_absent(&self, id: Option<&str>, agent: Option<&AgentChoice>) -> Result<()> {
         assert_eq!(id, Some("anna"));
         self.check(&user("anna"), agent).await
     }
 
-    async fn admit(&self, _: &Session, _: DateTime<Utc>, _: bool) -> Result<Admission> {
+    /// The assistant must not see [`SECRET`].
+    fn written(&self, agent: Option<&AgentChoice>, text: String) -> String {
+        if agent.is_some() {
+            return text;
+        }
+        text.replace(SECRET, "****")
+    }
+
+    async fn admit(&self, _: &Session, _: Option<&str>, _: DateTime<Utc>, _: bool) -> Result<Admission> {
         let mut agent = self.agent();
         if agent.is_unreachable || self.is_elsewhere {
             return Ok(Admission::Unreachable);
@@ -136,7 +149,13 @@ impl AgentBackend for Machine {
         Ok(place["version"] == self.agent().version)
     }
 
-    async fn resume(&self, _: &Session, place: &Value, connection: &Connection) -> Result<Option<Box<dyn AgentLink>>> {
+    async fn resume(
+        &self,
+        _: &Session,
+        place: &Value,
+        connection: &Connection,
+        _: &str,
+    ) -> Result<Option<Box<dyn AgentLink>>> {
         let version = place["version"].as_u64().unwrap();
         let index: usize = connection.id.parse().unwrap();
         let mut agent = self.agent();
@@ -144,7 +163,7 @@ impl AgentBackend for Machine {
         Ok(agent.connections[index].is_some().then(|| self.link(index, version, connection.last_frame / FRAMES)))
     }
 
-    async fn end(&self, place: &Value) -> Result<Option<Value>> {
+    async fn end(&self, _: &Session, place: &Value) -> Result<Option<Value>> {
         let mut agent = self.agent();
         if agent.is_unreachable || self.is_elsewhere {
             return Ok(Some(place.clone()));
@@ -176,13 +195,23 @@ impl AgentLink for Link {
         Ok(())
     }
 
-    async fn prompt(&mut self, text: &str) -> Result<()> {
+    async fn prompt(&mut self, message: &Message<'_>) -> Result<()> {
         let mut agent = self.machine.agent();
         if agent.refuses_prompts {
             return Err(Error::Unavailable("the machine went away".into()));
         }
-        agent.prompts.push(text.into());
+        if let Some(known) = &mut agent.known {
+            if known.iter().any(|entry| entry == message.entry) {
+                return Ok(());
+            }
+            known.push(message.entry.into());
+        }
+        agent.prompts.push(message.text.into());
         Ok(())
+    }
+
+    fn knows_messages(&self) -> bool {
+        self.machine.agent().known.is_some()
     }
 
     async fn interrupt(&mut self) -> Result<()> {
@@ -190,12 +219,16 @@ impl AgentLink for Link {
         Ok(())
     }
 
-    async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()> {
+    async fn answer(&mut self, request: &Value, answer: Option<&Answer>) -> Result<()> {
         if self.machine.agent().is_deaf {
             tokio::time::sleep(Duration::from_secs(10)).await;
             return Err(Error::Unavailable("the machine does not answer".into()));
         }
-        self.machine.agent().answers.push((request.clone(), option.map(Into::into)));
+        let told = answer.map(|answer| match answer {
+            Answer::Permission { answer } => answer.clone(),
+            Answer::Question { answers } => answers.join(", "),
+        });
+        self.machine.agent().answers.push((request.clone(), told));
         Ok(())
     }
 
@@ -257,7 +290,16 @@ impl Process {
 
     pub async fn session(&self) -> String {
         let agent = AgentChoice { id: "claude".into(), model: None, effort: None };
-        let new = NewChat { title: "Start-up".into(), goal: String::new(), project: None, agent };
+        let new = NewChat { title: "Start-up".into(), agent: Some(agent), ..NewChat::default() };
+        self.begin(new).await
+    }
+
+    /// One that names no agent.
+    pub async fn assistant(&self) -> String {
+        self.begin(NewChat::default()).await
+    }
+
+    async fn begin(&self, new: NewChat) -> String {
         let made = self.chats.create(&user("anna"), &op("create"), new).await.unwrap();
         made.session.session.id
     }

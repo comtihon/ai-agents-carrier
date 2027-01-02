@@ -8,17 +8,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use carrier_core::{Error, Result, Value};
+use carrier_core::{Error, Result};
 use chrono::{TimeDelta, Utc};
 use tokio::time::Instant;
 
-use crate::backend::{Admission, AgentBackend, AgentLink, End, Numbered, Opened, TurnSlot, Update};
-use crate::changes::{Change, Frame, ToolUpdate};
+use crate::backend::{Admission, AgentBackend, AgentLink, End, Message, Numbered, Opened, TurnSlot, Update};
+use crate::changes::Frame;
 use crate::chat::{Chat, TurnEnd};
 use crate::chats::OpenChat;
-use crate::entry::{EntryKind, NoticeLevel, ToolCall, ToolKind, ToolStatus};
+use crate::entry::NoticeLevel;
 use crate::lease::Lease;
-use crate::session::{Ask, OpenText, OpenTool, SessionState, StoredSession, Threads, Turn, Work};
+use crate::session::{SessionState, StoredSession, Threads, Turn, Work};
+
+mod hearing;
 
 /// Text is stored at most this often; until then the proxy still has it.
 const STORE_EVERY: Duration = Duration::from_millis(500);
@@ -54,14 +56,6 @@ enum Next {
     Look,
     Listen,
     Leave,
-}
-
-/// What an inserted entry means for later updates.
-enum Role {
-    Text { is_thought: bool },
-    Tool { call: String, is_running: bool },
-    Ask(Ask),
-    Notice,
 }
 
 pub(crate) struct Follower {
@@ -141,12 +135,18 @@ impl Follower {
             }
             self.hang_up().await;
             if stored.work.must_end {
-                return self.end_agent(&stored.work.place).await;
+                return self.end_agent(stored).await;
             }
             return Ok(Next::Leave);
         };
         if self.live.is_none() {
             return self.take_up(stored, turn).await;
+        }
+        if stored.waits_for_person() {
+            // What the person does is stored, and then the session is taken up.
+            self.store().await?;
+            self.live = None;
+            return Ok(Next::Leave);
         }
         let is_interrupted = turn.interrupted.is_some();
         self.pass_answers(&stored.work, is_interrupted).await?;
@@ -161,8 +161,9 @@ impl Follower {
 
     /// End an agent that no follower holds. The machine may be connected to
     /// another process, which then does this.
-    async fn end_agent(&mut self, place: &Value) -> Result<Next> {
-        let rest = self.backend.end(place).await?;
+    async fn end_agent(&mut self, stored: &StoredSession) -> Result<Next> {
+        let place = &stored.work.place;
+        let rest = self.backend.end(&stored.session, place).await?;
         let next = if rest.is_none() { Next::Look } else { Next::Leave };
         self.chat().ended(place, rest).await?;
         Ok(next)
@@ -175,7 +176,7 @@ impl Follower {
         // Later the turn ends without, and the agent when it can be reached.
         let over_for = turn.interrupted.and_then(|since| (Utc::now() - since).to_std().ok());
         let is_over = over_for.is_some_and(|time| time >= CANCEL_GRACE);
-        match self.backend.admit(&stored.session, Utc::now(), true).await {
+        match self.backend.admit(&stored.session, stored.user(), Utc::now(), true).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Err(error) if !is_over => return Err(error),
             Ok(_) if !is_over => return Ok(Next::Leave),
@@ -186,7 +187,8 @@ impl Follower {
         }
         let resumed = match &stored.connection {
             Some(connection) => {
-                let link = match self.backend.resume(&stored.session, &stored.work.place, connection).await {
+                let place = &stored.work.place;
+                let link = match self.backend.resume(&stored.session, place, connection, &turn.entry).await {
                     Err(error) if !is_over => return Err(error),
                     link => link.ok().flatten(),
                 };
@@ -196,7 +198,10 @@ impl Follower {
         };
         self.live = resumed;
         self.threads = stored.work.threads.clone();
-        if !turn.is_sent {
+        let knows_messages = self.live.as_ref().is_some_and(|live| live.link.knows_messages());
+        if !turn.is_sent && knows_messages && !is_over {
+            self.say(stored.user(), &turn.entry).await?;
+        } else if !turn.is_sent {
             // Whether the agent has it cannot be told, and it must not do the
             // work twice. Ending the agent is the one way to be sure.
             self.cut(SessionState::Failed, Some((NoticeLevel::Warning, UNSENT)), true).await?;
@@ -210,7 +215,7 @@ impl Follower {
     async fn begin(&mut self, stored: &StoredSession) -> Result<Next> {
         let Some(next) = stored.work.queue.first() else { return Ok(Next::Look) };
         // It may have waited for days.
-        match self.backend.check_absent(stored.user(), &stored.session.agent).await {
+        match self.backend.check_absent(stored.user(), stored.session.agent.as_ref()).await {
             Ok(()) => {}
             Err(error @ (Error::NotFound(_) | Error::Forbidden(_) | Error::Invalid(_))) => {
                 self.chat().hold(SessionState::Failed, NoticeLevel::Error, format!("{DENIED}: {error}")).await?;
@@ -219,7 +224,7 @@ impl Follower {
             // Not known now: the message waits.
             Err(error) => return Err(error),
         }
-        match self.backend.admit(&stored.session, next.at, false).await {
+        match self.backend.admit(&stored.session, stored.user(), next.at, false).await {
             Ok(Admission::Granted(slot)) => self.slot = Some(slot),
             Ok(Admission::Queued) => return Ok(Next::Listen),
             Ok(Admission::Unreachable) => return Ok(Next::Leave),
@@ -243,22 +248,24 @@ impl Follower {
             self.chat().hold(SessionState::Failed, NoticeLevel::Error, shown(&error)).await?;
             return Ok(Next::Look);
         }
-        let text = self.chat().whole_text(&next.entry).await?;
         let Some(place) = self.live.as_ref().map(|live| live.link.place()) else { return Ok(Next::Look) };
         if !self.chat().begin_turn(&next.entry, &place).await? {
             self.free_slot().await;
             return Ok(Next::Look);
         }
         self.threads = Threads::default();
-        let Some(live) = &mut self.live else { return Ok(Next::Look) };
-        match live.link.prompt(&text).await {
-            Ok(()) => self.chat().sent(&next.entry).await?,
-            Err(error) => {
-                let why = shown(&error);
-                self.cut(SessionState::Failed, Some((NoticeLevel::Error, &why)), true).await?;
-            }
-        }
+        self.say(stored.user(), &next.entry).await?;
         Ok(Next::Look)
+    }
+
+    /// Give the agent the message `entry`.
+    async fn say(&mut self, user: Option<&str>, entry: &str) -> Result<()> {
+        let text = self.chat().whole_text(entry).await?;
+        let Some(live) = &mut self.live else { return Ok(()) };
+        match live.link.prompt(&Message { entry, text: &text, user }).await {
+            Ok(()) => self.chat().sent(entry).await,
+            Err(error) => self.cut(SessionState::Failed, Some((NoticeLevel::Error, &shown(&error))), true).await,
+        }
     }
 
     /// Have an agent as the session wants it. The inner error is the
@@ -284,17 +291,19 @@ impl Follower {
                 self.chat().remember(NoticeLevel::Info, note).await?;
             }
         }
-        let Some(live) = &mut self.live else { return Ok(Ok(())) };
-        Ok(live.link.configure(&stored.session.agent).await)
+        let (Some(live), Some(agent)) = (&mut self.live, &stored.session.agent) else { return Ok(Ok(())) };
+        Ok(live.link.configure(agent).await)
     }
 
     /// Give the agent the answers it waits for. In a turn that is to end,
-    /// questions without one are called off, as the protocol asks for.
+    /// questions without one are called off, as the protocol asks for. Another
+    /// message is no answer to a question, but says that none will come.
     async fn pass_answers(&mut self, work: &Work, call_off: bool) -> Result<()> {
         for ask in &work.asks {
-            let Some(answer) = self.chat().answer_to(&ask.entry, call_off).await? else { continue };
+            let call_off = call_off || (ask.is_question && !work.queue.is_empty());
+            let Some(answer) = self.chat().answer_to(ask, call_off).await? else { continue };
             let Some(live) = &mut self.live else { return Ok(()) };
-            match live.link.answer(&ask.request, answer.as_deref()).await {
+            match live.link.answer(&ask.request, answer.as_ref()).await {
                 Ok(()) => self.chat().passed_on(&ask.entry).await?,
                 // The connection is going; if it stays, this is tried again.
                 // Not the next one now: each may take a while, and the person
@@ -304,160 +313,6 @@ impl Follower {
                     return Ok(());
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// Store what the agent says until the session has to be looked at.
-    async fn listen(&mut self) -> Result<()> {
-        let look_at = Instant::now() + LOOK_EVERY;
-        loop {
-            let (store_at, stop_by) = (self.store_at, self.stop_by);
-            let heard = tokio::select! {
-                heard = next(&mut self.live) => heard,
-                () = self.open.nudge.notified() => return Ok(()),
-                () = tokio::time::sleep_until(look_at) => return Ok(()),
-                () = until(store_at) => {
-                    self.store().await?;
-                    continue;
-                }
-                () = until(stop_by) => {
-                    return self.cut(SessionState::Idle, Some((NoticeLevel::Warning, STUBBORN)), false).await;
-                }
-            };
-            match heard {
-                Some(said) => {
-                    if self.hear(said).await? {
-                        return Ok(());
-                    }
-                }
-                None if self.chat().look().await?.work.turn.is_some() => {
-                    return self.cut(SessionState::Failed, Some((NoticeLevel::Error, LOST)), false).await;
-                }
-                None => {
-                    self.store().await?;
-                    // Or another follower took the connection over.
-                    if self.lease.is_held().await {
-                        self.hang_up().await;
-                    }
-                    self.live = None;
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    /// True when the turn is over.
-    async fn hear(&mut self, Numbered { frame, update }: Numbered) -> Result<bool> {
-        let (kind, role) = match update {
-            Update::Text { text, is_thought } => {
-                let open = self.threads.text.as_ref().filter(|open| open.is_thought == is_thought);
-                if let Some(entry) = open.map(|open| open.entry.clone()) {
-                    self.change(frame, entry, Change::Append(text)).await?;
-                    return Ok(false);
-                }
-                let kind = match is_thought {
-                    true => EntryKind::Thought { text, is_open: true },
-                    false => EntryKind::Agent { text, is_open: true },
-                };
-                (kind, Role::Text { is_thought })
-            }
-            Update::Tool { call, change } => {
-                let is_over = matches!(change.status, Some(ToolStatus::Completed | ToolStatus::Failed));
-                if let Some(tool) = self.threads.tools.iter_mut().find(|tool| tool.call == call) {
-                    tool.is_running &= !is_over;
-                    let entry = tool.entry.clone();
-                    self.change(frame, entry, Change::Tool(change)).await?;
-                    return Ok(false);
-                }
-                (EntryKind::Tool(tool_call(change)), Role::Tool { call, is_running: !is_over })
-            }
-            // Nobody may be there, and the next message must not wait for it.
-            Update::Ask { request, title, .. } if self.slot.is_none() => {
-                if let Some(live) = &mut self.live {
-                    if let Err(error) = live.link.answer(&request, None).await {
-                        tracing::info!(session = self.chat().id(), %error, "a refusal did not reach the agent");
-                    }
-                }
-                let text = format!("{OUTSIDE}: {title}");
-                (EntryKind::Notice { level: NoticeLevel::Info, text }, Role::Notice)
-            }
-            Update::Ask { request, title, options } => {
-                let kind = EntryKind::Permission { title, options, answer: None, answered_by: None };
-                (kind, Role::Ask(Ask { entry: String::new(), request }))
-            }
-            Update::Notice { level, text } => (EntryKind::Notice { level, text }, Role::Notice),
-            Update::Ended(end) => {
-                self.store().await?;
-                let received = self.live.as_ref().map(|live| (live.number, frame));
-                let end = TurnEnd::from(end);
-                if end.must_end {
-                    self.hang_up().await;
-                }
-                self.chat().end_turn(&end, received).await?;
-                self.turn_is_over().await;
-                return Ok(true);
-            }
-        };
-        self.insert(frame, kind, role).await?;
-        Ok(false)
-    }
-
-    async fn change(&mut self, number: u64, entry: String, change: Change) -> Result<()> {
-        self.take(Frame { number, updates: vec![(entry, change)], ..Frame::default() });
-        self.store_at.get_or_insert_with(|| Instant::now() + STORE_EVERY);
-        if self.batch.len() >= MAX_BATCH {
-            self.store().await?;
-        }
-        Ok(())
-    }
-
-    /// Stored at once: later updates need the id of the entry.
-    async fn insert(&mut self, number: u64, kind: EntryKind, role: Role) -> Result<()> {
-        let finished = self.threads.text.take().map(|open| (open.entry, Change::Finish));
-        self.take(Frame { number, updates: finished.into_iter().collect(), inserts: vec![kind] });
-        self.store_with(role).await
-    }
-
-    /// Numbers that were skipped are frames without an update, as the link
-    /// promises, and go along empty.
-    fn take(&mut self, frame: Frame) {
-        if let Some(live) = &mut self.live {
-            let empty = (live.seen + 1..frame.number).map(|number| Frame { number, ..Frame::default() });
-            self.batch.extend(empty);
-            live.seen = frame.number;
-        }
-        self.batch.push(frame);
-    }
-
-    async fn store(&mut self) -> Result<()> {
-        if self.batch.is_empty() {
-            return Ok(());
-        }
-        self.store_with(Role::Notice).await
-    }
-
-    async fn store_with(&mut self, role: Role) -> Result<()> {
-        self.store_at = None;
-        let batch = std::mem::take(&mut self.batch);
-        let Some(number) = self.live.as_ref().map(|live| live.number) else { return Ok(()) };
-        let threads = &self.threads;
-        let inserted = self
-            .chat()
-            .apply_and(number, &batch, |inserted, stored| {
-                let work = &mut stored.work;
-                work.threads.clone_from(threads);
-                let Some(entry) = inserted.last() else { return };
-                role.take(&mut work.threads, &entry.id);
-                if let Role::Ask(Ask { request, .. }) = &role {
-                    if !work.asks.iter().any(|ask| ask.entry == entry.id) {
-                        work.asks.push(Ask { entry: entry.id.clone(), request: request.clone() });
-                    }
-                }
-            })
-            .await?;
-        if let Some(entry) = inserted.last() {
-            role.take(&mut self.threads, &entry.id);
         }
         Ok(())
     }
@@ -501,19 +356,6 @@ impl Follower {
     }
 }
 
-impl Role {
-    fn take(&self, threads: &mut Threads, entry: &str) {
-        let entry = entry.to_owned();
-        match self {
-            Self::Text { is_thought } => threads.text = Some(OpenText { entry, is_thought: *is_thought }),
-            Self::Tool { call, is_running } => {
-                threads.tools.push(OpenTool { call: call.clone(), entry, is_running: *is_running });
-            }
-            Self::Ask(_) | Self::Notice => {}
-        }
-    }
-}
-
 impl From<End> for TurnEnd {
     fn from(end: End) -> Self {
         let (state, notice) = match end {
@@ -528,17 +370,6 @@ impl From<End> for TurnEnd {
     }
 }
 
-fn tool_call(change: ToolUpdate) -> ToolCall {
-    ToolCall {
-        title: change.title.unwrap_or_else(|| "tool".into()),
-        tool_kind: change.tool_kind.unwrap_or(ToolKind::Other),
-        status: change.status.unwrap_or(ToolStatus::Pending),
-        input: change.input.unwrap_or_default(),
-        output: change.output.unwrap_or_default(),
-        diff_files: change.diff_files.unwrap_or_default(),
-    }
-}
-
 /// An internal error is for the log, not for the transcript.
 fn shown(error: &Error) -> String {
     if let Error::Internal(cause) = error {
@@ -546,18 +377,4 @@ fn shown(error: &Error) -> String {
         return "The agent could not be started: carrier had an internal error.".into();
     }
     error.to_string()
-}
-
-async fn next(live: &mut Option<Live>) -> Option<Numbered> {
-    match live {
-        Some(live) => live.link.next().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn until(moment: Option<Instant>) {
-    match moment {
-        Some(moment) => tokio::time::sleep_until(moment).await,
-        None => std::future::pending().await,
-    }
 }

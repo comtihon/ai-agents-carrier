@@ -2,22 +2,20 @@
 //! model has nothing left to call, or asks the user.
 //!
 //! A plain loop. Its state is the conversation itself, stored before a tool
-//! runs and after it, so a request can go on where another one, or another
-//! process, stopped.
+//! runs and after it, so it can go on where another request, or another
+//! process, stopped. A [`Listener`] shows what happens.
 
+use async_trait::async_trait;
 use carrier_core::model::Caller;
 use carrier_core::ports::{ChatEvent, ChatMessage, ChatRequest, ChatRole, ToolCall, UsageKind, UsageLog};
-use carrier_core::{json, Error, Result, Value};
+use carrier_core::{json, Error, Result};
 use carrier_net::mask::masker;
-use futures::channel::mpsc::UnboundedSender;
 use futures::StreamExt;
 
 use super::engine::{answering, Answering};
-use super::heads::{Heads, Status, INTERRUPTED, SIGN_OF_LIFE};
 use super::meter::{Meter, Standing};
 use super::thread::{Asked, Thread, Threads};
-use super::tools::{questions, Tools, ASK_USER};
-use crate::plugins::management::STARTED;
+use super::tools::{questions, Called, Tools, ASK_USER};
 use crate::sections::ChatSettings;
 use crate::spending::answered;
 
@@ -26,170 +24,59 @@ const PROMPT: &str = include_str!("prompt.md");
 /// Answers of the model within one turn.
 const MAX_ROUNDS: usize = 50;
 
-/// Where the events of a turn go. Nobody may be listening any more.
-#[derive(Clone)]
-pub struct Events(pub UnboundedSender<Value>);
+/// What happens in a turn. Everything but a text is told before the
+/// conversation is stored with it.
+pub enum Heard<'a> {
+    /// A piece of an answer, without secrets.
+    Text(String),
+    /// These are about to run, without a call of [`ASK_USER`].
+    Calls(Vec<&'a ToolCall>),
+    Result(&'a ToolCall, &'a Called),
+    /// The conversation waits for answers now.
+    Asks,
+}
 
-impl Events {
-    fn send(&self, event: Value) {
-        let _ = self.0.unbounded_send(event);
+/// Shows a turn to whoever wants to see it.
+#[async_trait]
+pub trait Listener: Send + Sync {
+    async fn hear(&self, thread: &Thread, heard: Heard<'_>);
+
+    /// `thread` is stored next, with whatever is added to it here.
+    fn storing(&self, thread: &mut Thread) {
+        let _ = thread;
     }
+
+    /// What was given to [`Self::storing`] last is stored.
+    fn stored(&self) {}
 }
 
-/// How a turn begins.
-pub enum Input {
-    Message(String),
-    Answers(std::collections::BTreeMap<String, String>),
-}
-
-pub struct Turn {
+pub struct Turn<L> {
     pub threads: Threads,
-    pub heads: Heads,
     pub meter: Meter,
     pub settings: ChatSettings,
     pub tools: Tools,
-    pub events: Events,
+    pub listener: L,
 }
 
-/// Marks the conversation as interrupted when the turn is dropped, because
-/// nobody listens any more.
-struct Unfinished {
-    heads: Heads,
-    thread: Option<String>,
-}
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
-        let heads = self.heads.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { heads.end(&thread, Status::Failed, Some(INTERRUPTED)).await });
-        }
-    }
-}
-
-/// The first cap that is used up.
-fn blocked(standings: &[Standing]) -> Option<&Standing> {
-    // Whoever has two waits for the later one.
-    standings.iter().filter(|standing| standing.is_blocked()).max_by_key(|standing| standing.resets_at)
-}
-
-impl Turn {
-    /// Run it; the last event says how it ended.
-    pub async fn run(self, thread_id: String, input: Input) {
-        match self.standings().await {
-            Ok(standings) => {
-                if let Some(standing) = blocked(&standings) {
-                    let whose = if standing.scope == super::meter::Kind::User { "Your" } else { "Your team's" };
-                    let until = standing.resets_at.format("%Y-%m-%d %H:%M UTC");
-                    return self.events.send(json!({
-                        "type": "error",
-                        "code": "chat_limit",
-                        "message": format!("{whose} limit for the chat is used up until {until}"),
-                        "resets_at": standing.resets_at,
-                        "usage": standing,
-                    }));
-                }
-            }
-            Err(error) => {
-                tracing::error!(%error, "the limits of the chat could not be read");
-                return self
-                    .events
-                    .send(json!({ "type": "error", "message": "The limits of the chat cannot be read" }));
-            }
-        }
-        let mut unfinished = Unfinished { heads: self.heads.clone(), thread: None };
-        let result = {
-            let work = self.work(&thread_id, input, &mut unfinished.thread);
-            tokio::pin!(work);
-            let mut signs = tokio::time::interval_at(tokio::time::Instant::now() + SIGN_OF_LIFE, SIGN_OF_LIFE);
-            loop {
-                tokio::select! {
-                    result = &mut work => break result,
-                    _ = signs.tick() => self.kept(self.heads.still_working(&thread_id).await),
-                }
-            }
-        };
-        // Not of a conversation that is another one's, or goes on elsewhere.
-        if unfinished.thread.take().is_some() {
-            let (status, error) = match &result {
-                Ok(thread) if thread.asked.is_empty() => (Status::Finished, None),
-                Ok(_) => (Status::WaitingForInput, None),
-                Err(error) => (Status::Failed, Some(masker().mask_text(&error.to_string()))),
-            };
-            self.kept(self.heads.end(&thread_id, status, error.as_deref()).await);
-        }
-        self.warn().await;
-        let last = match result {
-            Ok(thread) if thread.asked.is_empty() => json!({ "type": "done", "thread_id": thread_id }),
-            Ok(thread) => json!({ "type": "ask_context", "questions": thread.questions(), "thread_id": thread_id }),
-            Err(error) => {
-                tracing::error!(thread = thread_id, %error, "a chat turn failed");
-                json!({ "type": "error", "message": masker().mask_text(&error.to_string()) })
-            }
-        };
-        self.events.send(last);
-    }
-
-    /// The list of conversations is not worth the answer.
-    fn kept(&self, result: Result<()>) {
-        if let Err(error) = result {
-            tracing::warn!(%error, "the list of conversations is not up to date");
-        }
-    }
-
-    async fn standings(&self) -> Result<Vec<Standing>> {
-        self.meter.standings(&self.settings, self.caller().subject()).await
-    }
-
-    /// Say when a cap is nearly used up.
-    async fn warn(&self) {
-        match self.standings().await {
-            Ok(standings) => {
-                let near: Vec<_> = standings.into_iter().filter(Standing::is_near).collect();
-                if !near.is_empty() {
-                    self.events.send(json!({ "type": "usage_warning", "usage": near }));
-                }
-            }
-            Err(error) => tracing::warn!(%error, "the limits of the chat could not be read"),
-        }
-    }
-
-    fn caller(&self) -> &Caller {
+impl<L: Listener> Turn<L> {
+    pub fn caller(&self) -> &Caller {
         &self.tools.ctx.caller
     }
 
-    /// `begun` is set once the conversation is this turn's.
-    async fn begin(&self, id: &str, input: Input, begun: &mut Option<String>) -> Result<Thread> {
-        let mut said = None;
-        let mut thread = match input {
-            Input::Message(text) => {
-                let mut thread = self.threads.open_or_begin(self.caller(), id).await?;
-                let text = masker().mask_text(&text);
-                said = Some(text.clone());
-                thread.say(text);
-                thread
-            }
-            Input::Answers(answers) => {
-                let mut thread = self.threads.open(self.caller(), id).await?;
-                if thread.asked.is_empty() {
-                    return Err(Error::Conflict(format!("Conversation '{id}' does not wait for answers")));
-                }
-                thread.resume(&answers);
-                thread
-            }
-        };
-        self.threads.save(&mut thread).await?;
-        *begun = Some(id.to_owned());
-        self.kept(self.heads.begin(self.caller(), id, said.as_deref()).await);
-        if said.is_some() {
-            self.meter.message(self.caller().subject()).await?;
-        }
-        Ok(thread)
+    /// How the caller stands within their caps.
+    pub async fn standings(&self) -> Result<Vec<Standing>> {
+        self.meter.standings(&self.settings, self.caller().subject()).await
     }
 
-    async fn work(&self, id: &str, input: Input, begun: &mut Option<String>) -> Result<Thread> {
-        let mut thread = self.begin(id, input, begun).await?;
+    pub async fn save(&self, thread: &mut Thread) -> Result<()> {
+        self.listener.storing(thread);
+        self.threads.save(thread).await?;
+        self.listener.stored();
+        Ok(())
+    }
+
+    /// Let the model go on with `thread`, which ends with something to answer.
+    pub async fn go_on(&self, thread: &mut Thread) -> Result<()> {
         let engine = self.settings.engine_for(self.caller().subject());
         let llm = answering(&self.tools.ctx, engine, self.tools.allowed.clone()).await?;
         for _ in 0..MAX_ROUNDS {
@@ -197,18 +84,26 @@ impl Turn {
             messages.extend(thread.messages.iter().cloned());
             let tools = self.tools.specs().await?;
             let request = ChatRequest { model: llm.model.clone(), messages, tools, ..ChatRequest::default() };
-            let message = self.answer(&llm, request).await?;
-            let calls = message.tool_calls.clone();
+            let message = self.answer(thread, &llm, request).await?;
+            // Asked at the end, when the results of the other calls are there.
+            let (asks, calls): (Vec<_>, Vec<_>) =
+                message.tool_calls.iter().cloned().partition(|call| call.name == ASK_USER);
             thread.messages.push(message);
+            if !calls.is_empty() {
+                self.listener.hear(thread, Heard::Calls(calls.iter().collect())).await;
+            }
             // Before any tool: of two requests for one conversation only the
             // one that stored its calls runs them.
-            self.threads.save(&mut thread).await?;
-            if calls.is_empty() {
-                return Ok(thread);
+            self.save(thread).await?;
+            if calls.is_empty() && asks.is_empty() {
+                return Ok(());
             }
-            self.run_tools(&mut thread, calls).await?;
+            for call in calls {
+                self.run_tool(thread, call).await?;
+            }
+            self.ask(thread, asks).await?;
             if !thread.asked.is_empty() {
-                return Ok(thread);
+                return Ok(());
             }
         }
         Err(Error::Conflict(format!(
@@ -217,21 +112,21 @@ impl Turn {
         )))
     }
 
-    /// The next message of the model, shown while it is written. A client that
-    /// goes away drops this, which ends the request to the model.
-    async fn answer(&self, llm: &Answering, request: ChatRequest) -> Result<ChatMessage> {
+    /// The next message of the model, shown while it is written. Whoever
+    /// drops this ends the request to the model.
+    async fn answer(&self, thread: &Thread, llm: &Answering, request: ChatRequest) -> Result<ChatMessage> {
         let mut parts = llm.llm.chat_stream(request).await?;
         // A secret may be cut in two between parts.
         let mut masked = masker().stream();
         let answer = loop {
             match parts.next().await {
-                Some(Ok(ChatEvent::Text(text))) => self.show(masked.push(&text)),
+                Some(Ok(ChatEvent::Text(text))) => self.show(thread, masked.push(&text)).await,
                 Some(Ok(ChatEvent::Done(answer))) => break Ok(answer),
                 Some(Err(error)) => break Err(error),
                 None => break Err(Error::Upstream("The model's answer ended early; send the message again".into())),
             }
         };
-        self.show(masked.finish());
+        self.show(thread, masked.finish()).await;
         let answer = answer?;
         if !llm.is_counted {
             let used = answered(self.caller(), UsageKind::Chat, &answer.usage);
@@ -246,34 +141,23 @@ impl Turn {
         Ok(message)
     }
 
-    fn show(&self, content: String) {
-        if !content.is_empty() {
-            self.events.send(json!({ "type": "token", "content": content }));
+    async fn show(&self, thread: &Thread, text: String) {
+        if !text.is_empty() {
+            self.listener.hear(thread, Heard::Text(text)).await;
         }
     }
 
-    async fn run_tools(&self, thread: &mut Thread, calls: Vec<ToolCall>) -> Result<()> {
-        // Asked at the end, when the results of the other calls are there.
-        let (asks, others): (Vec<_>, Vec<_>) = calls.into_iter().partition(|call| call.name == ASK_USER);
-        for call in others {
-            let (tools, id, name) = (self.tools.clone(), call.id.clone(), call.name.clone());
-            // On its own: a client that goes away must not stop a change
-            // half way.
-            let running = tokio::spawn(async move { tools.call(&call).await });
-            let called = running.await.unwrap_or_else(|error| format!("Error: {name} failed: {error}").into());
-            if let Some(drafted) = called.drafted {
-                if let Some(workflow) = drafted["workflow_id"].as_str() {
-                    self.kept(self.heads.made_draft(&thread.id, workflow).await);
-                }
-                self.events.send(drafted);
-            }
-            let text = called.text;
-            if name == "run_workflow" {
-                self.announce(&text);
-            }
-            thread.answer(&id, text);
-            self.threads.save(thread).await?;
-        }
+    async fn run_tool(&self, thread: &mut Thread, call: ToolCall) -> Result<()> {
+        // On its own: whoever goes away must not stop a change half way.
+        let (tools, its) = (self.tools.clone(), call.clone());
+        let running = tokio::spawn(async move { tools.call(&its).await });
+        let called = running.await.unwrap_or_else(|error| Called::failed(&format!("{} failed: {error}", call.name)));
+        self.listener.hear(thread, Heard::Result(&call, &called)).await;
+        thread.answer(&call.id, called.text);
+        self.save(thread).await
+    }
+
+    async fn ask(&self, thread: &mut Thread, asks: Vec<ToolCall>) -> Result<()> {
         if asks.is_empty() {
             return Ok(());
         }
@@ -283,20 +167,10 @@ impl Turn {
                 None => thread.answer(&call.id, "Error: questions must be a list with at least one text"),
             }
         }
-        self.threads.save(thread).await
-    }
-
-    /// Tell the client about a run that was started, so that it can show it.
-    fn announce(&self, text: &str) {
-        let Ok(started) = serde_json::from_str::<Value>(text) else { return };
-        if started["__event__"] == STARTED {
-            self.events.send(json!({
-                "type": STARTED,
-                "run_id": started["run_id"],
-                "workflow_id": started["workflow_id"],
-                "workflow_name": started["workflow_name"],
-            }));
+        if !thread.asked.is_empty() {
+            self.listener.hear(thread, Heard::Asks).await;
         }
+        self.save(thread).await
     }
 
     /// With the workflows the caller may know of.

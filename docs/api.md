@@ -70,7 +70,7 @@ GET    /api/v1/statistics/teams/{id}          a team's totals (members, super ad
 GET    /api/v1/statistics/scripts             who uses every script, its creator and its last use
 GET    /api/v1/statistics/scripts/{id}        the same for one script
 
-# Chat (see "Chat" below)
+# Chat (see "Chat" below); 503 for all but the drafts unless CHAT_ENABLED is set
 POST   /api/v1/chat                           body {message, thread_id?}; answers a stream of events
 POST   /api/v1/chat/resume                    body {thread_id, answers: {"0": "...", ...}}; the same stream
 GET    /api/v1/chat/threads                   the caller's conversations: title, status, latest first
@@ -84,20 +84,20 @@ GET    /api/v1/drafts/workflows/{id}          one with its definition, notes and
 POST   /api/v1/drafts/workflows/{id}/publish  make it live; 409 when the live one changed since, unless `overwrite: true`
 ALL    /copilotkit, /copilotkit/{path}        CopilotKit remote endpoint: info and actions; agents answer 501
 
-# Chat sessions (see "Chat sessions" below); permission CHAT_SESSIONS
-GET    /api/v1/chat2/capabilities             {user_id, features}; what is not listed does not exist
-GET    /api/v1/chat2/agents                   agents the caller may use, their models, whether each can start now
+# Chat sessions (see "Chat sessions" below); 503 unless CHAT_ENABLED is set; on a machine: permission CHAT_SESSIONS
+GET    /api/v1/chat2/capabilities             {user_id, features, visibility}; also while the chat is off; what is not listed does not exist
+GET    /api/v1/chat2/agents                   agents on machines the caller may use, their models, whether each can start now; empty without the permission
 GET    /api/v1/chat2/sessions                 the caller's sessions, those that need them first
-POST   /api/v1/chat2/sessions                 body {op_id, title, goal?, project?, agent: {id, model?}}
+POST   /api/v1/chat2/sessions                 body {op_id, title?, goal?, project?, visibility?, agent?: {id, model?}}; without agent: the assistant
 GET    /api/v1/chat2/sessions/{id}            {session, plan, entries, cursor}; the newest entries
-PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?}
+PATCH  /api/v1/chat2/sessions/{id}            body {title?, model?}; model only with an agent
 DELETE /api/v1/chat2/sessions/{id}            close it: the agent ends, what was written stays readable
 GET    /api/v1/chat2/sessions/{id}/entries    a page in order: before=<pos> or after=<pos>, limit (at most 100); the newest without either
 GET    /api/v1/chat2/sessions/{id}/entries/{entry}/output  the whole of a long text, as text/plain
 GET    /api/v1/chat2/sessions/{id}/events     live changes after cursor=<cursor>, a stream
 POST   /api/v1/chat2/sessions/{id}/messages   body {op_id, text, mode?}; mode queue (default) or now
 POST   /api/v1/chat2/sessions/{id}/interrupt  body {op_id}; end the turn
-POST   /api/v1/chat2/sessions/{id}/answers    body {op_id, entry, answer}; to a permission, by the id of an option
+POST   /api/v1/chat2/sessions/{id}/answers    body {op_id, entry, answer} to a permission, by the id of an option; {op_id, entry, answers: ["..."]} to a question
 POST   /api/v1/chat2/sessions/{id}/seen       body {op_id, pos, plan_rev}; how far the caller has read
 
 # Data-source deletion approvals
@@ -313,10 +313,51 @@ carry nothing.
 
 ## Chat sessions
 
-Long work with one agent on a connected machine (`default_runtime: runner`, ACP). The session, its
-messages and its directory on the machine stay until it is closed; the agent's concurrency slot is held
-only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no features in `capabilities`);
-[Access control](access-control.md#chat-sessions) says who may use them.
+The work in a session goes on whether somebody looks or not, and over a restart. There are two kinds:
+
+- **With the assistant** (`assistant: true`, `agent: null`): the same model, tools, caps and drafts as [`/chat`](#chat),
+  for whoever has READ and WRITE. `title` is empty until the first message, and then the beginning of that. Until then the
+  session is not listed.
+- **With an agent on a connected machine** (`agent: {id, model}`; `default_runtime: runner`, ACP). The session and its
+  directory on the machine stay until it is closed; the agent's concurrency slot is held only during a turn. Off
+  unless `CHAT_SESSIONS_ENABLED` is set as well (503, and not listed);
+  [Access control](access-control.md#chat-sessions) says who may use them.
+
+`visibility` can only be `private` so far, as `capabilities` says; `team` and `public` are a 422. `work` of a session
+is for the runs that work for it, and is always empty yet.
+
+`features` is what works for the caller:
+
+| Feature | Means |
+|---|---|
+| `assistant` | Sessions without an `agent` |
+| `questions` | Entries of the kind `question`, and `answers` to them |
+| `drafts` | The event `draft`, and `drafts` of a session |
+| `agents` | Sessions with an agent on a machine; `GET /chat2/agents` |
+| `permissions` | Entries of the kind `permission` |
+| `model` | The model of such an agent can be chosen |
+| `interrupt`, `queue` | For every kind of session |
+
+Sessions with the assistant:
+
+- A tool call is an entry of the kind `tool`: its name as `title`, the arguments as `input`, the result as `output`.
+- A question is an entry `{kind: "question", questions: [{question, options}], answers}`. Answer with one text for each, in
+  their order. `answers` is `null` while it waits and `[]` when it was called off: by an interrupt, or by another message
+  instead of an answer.
+- The event `draft` has `{workflow_id, is_new, revision, message, changes, definition}`, as `workflow_draft` of `/chat`.
+  After a restart it may come twice. `drafts` of a session are the ids of the workflows drafted in it, the latest last,
+  without those published or discarded since; the drafts themselves are at `/drafts/workflows/{id}`. Secrets are masked
+  in the event and not in the draft: load the draft to change it, or the mask is saved with it.
+- A message beyond a cap is a 409 that says until when. One that waited already stays in the queue: the session is
+  `out_of_quota`, with a notice.
+- What the user writes is stored, and given to the model, with the secrets in it masked: messages, answers to questions,
+  title, goal and project. That is different on a machine, see below.
+- What the assistant says, its questions, the results of its tools and its errors have no secrets that Carrier knows
+  or that it finds by their format. In `input` a value is hidden by its name too (`password: …`), and all of `auth_json`.
+  The tool itself gets its arguments as the model wrote them. So does the model with its next request: its
+  conversation, which no route shows, keeps them until the session is closed.
+
+All sessions; what is said of a machine is for those with an agent:
 
 - Every POST carries an `op_id` its client made: 1 to 64 letters, digits, `-` or `_`. Repeating a request
   answers with the first result; the same `op_id` with another body is a 409.
@@ -327,7 +368,7 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   for ten minutes from when the message was written; then the session fails with a notice.
 - `open_entries` of a session are the questions that wait for the user. An interrupt calls them off.
 - `events` is `text/event-stream`. Each event is `id: <cursor>` and `data: {"event", "data"}` with the
-  event `entry`, `append`, `session`, `plan` or `reset`; on `reset`, load the session again. The comment
+  event `entry`, `append`, `session`, `plan`, `draft` or `reset`; on `reset`, load the session again. The comment
   `: ping` comes after 15 s of silence. The stream ends after 15 minutes: connect again with the last cursor.
 - Closing a session takes the agent's grants at once. When its machine is offline or connected to another
   process, the agent is ended once it can be reached; until then its directory stays. With the
@@ -338,7 +379,7 @@ only during a turn. Off unless `CHAT_SESSIONS_ENABLED` is set (503, and no featu
   `"token": "…"`, `Authorization: …`), are masked in everything the agent says before it is stored, in errors too; less of it in a
   permission request, see below. Text that
   could become one is held until that is clear, at most about 16 KB of it: a longer secret is only masked in
-  part. What the user writes is kept and sent to the agent as it is.
+  part. What the user writes to an agent on a machine is kept and sent as it is.
 - A permission request shows everything the agent says about the call, and says so when it is cut (at 16384
   characters). There a value is hidden by its name only if it can hardly be anything but a credential, because
   nobody should allow what they cannot see: one of at least six letters, digits and signs such as `-` or `_`

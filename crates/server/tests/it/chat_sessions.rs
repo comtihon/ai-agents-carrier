@@ -9,10 +9,12 @@ use carrier_server::plugins;
 use carrier_store::Store;
 
 use crate::access::Guarded;
+use crate::chat::CHAT_ON;
 
 const SESSIONS: &str = "/api/v1/chat2/sessions";
-const ON: [(&str, &str); 6] = [
+const ON: [(&str, &str); 7] = [
     ("CHAT_SESSIONS_ENABLED", "true"),
+    CHAT_ON,
     ("AUTH_ACCESS_ROLES", "[\"DEV\", \"ADMIN\"]"),
     ("AUTH_READ_ROLES", "[\"DEV\", \"ADMIN\"]"),
     ("AUTH_WRITE_ROLES", "[\"DEV\", \"ADMIN\"]"),
@@ -87,7 +89,7 @@ async fn a_session_exists_for_its_owner_only() {
     let admin = world.guarded.token("root", "ADMIN");
     for (method, path, body) in requests {
         world.call(&world.ben, method, &format!("{base}{path}"), body.clone(), 404).await;
-        world.call(&admin, method, &format!("{base}{path}"), body, 403).await;
+        world.call(&admin, method, &format!("{base}{path}"), body, 404).await;
     }
     assert_eq!(world.call(&world.ben, "GET", SESSIONS, Value::Null, 200).await, json!([]));
     let mine = world.call(&world.anna, "GET", SESSIONS, Value::Null, 200).await;
@@ -260,11 +262,31 @@ async fn live_changes_are_server_sent_events() {
 async fn what_works_is_told_and_switched_off_by_default() {
     let world = world().await;
     let can = world.call(&world.anna, "GET", "/api/v1/chat2/capabilities", Value::Null, 200).await;
-    assert_eq!(can, json!({ "user_id": "anna", "features": ["permissions", "interrupt", "queue", "model"] }));
+    let features = ["assistant", "questions", "drafts", "agents", "permissions", "model", "interrupt", "queue"];
+    assert_eq!(can, json!({ "user_id": "anna", "features": features, "visibility": ["private"] }));
 
     let off = Guarded::with(&ON[1..], plugins::all()).await;
     let anna = off.token("anna", "DEV");
     let can = off.call(Some(&anna), "GET", "/api/v1/chat2/capabilities", Value::Null).await.expect(200);
-    assert_eq!(can["features"], json!([]));
+    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "interrupt", "queue"]));
     off.call(Some(&anna), "POST", SESSIONS, new("s1", "coder")).await.expect(503);
+    assert_eq!(off.call(Some(&anna), "GET", "/api/v1/chat2/agents", Value::Null).await.expect(200), json!([]));
+}
+
+/// Who may use the assistant may not use machines by that.
+#[tokio::test]
+async fn a_session_on_a_machine_takes_its_own_role() {
+    let world = world().await;
+    let admin = world.guarded.token("root", "ADMIN");
+    let can = world.call(&admin, "GET", "/api/v1/chat2/capabilities", Value::Null, 200).await;
+    assert_eq!(can["features"], json!(["assistant", "questions", "drafts", "interrupt", "queue"]));
+    assert_eq!(world.call(&admin, "GET", "/api/v1/chat2/agents", Value::Null, 200).await, json!([]));
+    world.call(&admin, "POST", SESSIONS, new("s1", "coder"), 403).await;
+
+    // Hers from the time when she had the role.
+    let base = format!("{SESSIONS}/{}", world.session().await);
+    let without = world.guarded.token("anna", "ADMIN");
+    world.call(&without, "GET", &base, Value::Null, 403).await;
+    world.call(&without, "POST", &format!("{base}/messages"), json!({ "op_id": "m1", "text": "x" }), 403).await;
+    assert_eq!(world.call(&without, "GET", SESSIONS, Value::Null, 200).await, json!([]));
 }

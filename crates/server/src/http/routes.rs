@@ -197,6 +197,16 @@ impl Routes {
         self
     }
 
+    /// Answer all of them with 503 and `why`. They stay declared, so that it
+    /// can be seen what there would be.
+    pub fn switched_off(mut self, why: &'static str) -> Self {
+        for route in &mut self.0 {
+            let refuse = move |_: Request, _: Next| async move { ApiError::from(Error::Unavailable(why.into())) };
+            route.service = std::mem::take(&mut route.service).layer(from_fn(refuse));
+        }
+        self
+    }
+
     pub fn merge(mut self, other: Self) -> Self {
         self.0.extend(other.0);
         self

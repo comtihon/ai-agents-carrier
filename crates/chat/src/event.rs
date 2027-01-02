@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use carrier_core::Error;
+use carrier_core::{Error, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::entry::Entry;
@@ -18,6 +18,8 @@ pub enum Event {
     Append(Append),
     Session(SessionView),
     Plan(Plan),
+    /// What became of the draft of a workflow, as [`crate::Update::Draft`] has it.
+    Draft(Value),
     /// The cursor is unknown or too old: load the session again.
     Reset,
 }

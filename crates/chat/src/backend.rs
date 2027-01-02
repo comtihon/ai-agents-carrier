@@ -4,30 +4,65 @@ use carrier_core::{Result, Value};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::answer::Answer;
 use crate::changes::ToolUpdate;
-use crate::entry::{NoticeLevel, PermissionOption};
+use crate::entry::{NoticeLevel, PermissionOption, Question};
 use crate::session::{AgentChoice, Connection, Session};
 
-/// Reaches coding agents. Everything it hands over has its secrets masked,
-/// errors too: they are shown in the transcript.
+/// Reaches what answers in a session: a coding agent, or the assistant where no
+/// agent is named. Everything it hands over has its secrets masked, errors too:
+/// they are shown in the transcript.
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
     /// The agents `caller` may open a session with.
     async fn agents(&self, caller: &Caller) -> Result<Vec<AgentOffer>>;
 
+    /// Whether sessions with `agent` are switched on. Nobody follows the others.
+    fn is_on(&self, agent: Option<&AgentChoice>) -> bool {
+        let _ = agent;
+        true
+    }
+
+    /// Refuse a kind of session `caller` may not even read. What became of the
+    /// agent since does not matter.
+    fn check_reading(&self, caller: &Caller, agent: Option<&AgentChoice>) -> Result<()> {
+        let _ = (caller, agent);
+        Ok(())
+    }
+
     /// Refuse an agent `caller` may not use, or not in this way. Asked again
     /// with every message and answer: access can be taken away.
-    async fn check(&self, caller: &Caller, agent: &AgentChoice) -> Result<()>;
+    async fn check(&self, caller: &Caller, agent: Option<&AgentChoice>) -> Result<()>;
 
     /// [`Self::check`] for a user who is not asking now, by their id; `None` is
     /// everybody, without authentication. What cannot be known of them counts
     /// against them.
-    async fn check_absent(&self, user: Option<&str>, agent: &AgentChoice) -> Result<()>;
+    async fn check_absent(&self, user: Option<&str>, agent: Option<&AgentChoice>) -> Result<()>;
 
-    /// Ask for a place among those who use the agent, for one turn. `since`
-    /// orders the queue. `is_running`: the turn is going on already, so it gets
-    /// one over the limit.
-    async fn admit(&self, session: &Session, since: DateTime<Utc>, is_running: bool) -> Result<Admission>;
+    /// Refuse a new message of somebody who may use the agent, because they
+    /// have to wait for something.
+    async fn check_message(&self, caller: &Caller, agent: Option<&AgentChoice>) -> Result<()> {
+        let _ = (caller, agent);
+        Ok(())
+    }
+
+    /// What is stored and sent of a text a person wrote: a message, an answer
+    /// to a question, or the title, goal or project of a session.
+    fn written(&self, agent: Option<&AgentChoice>, text: String) -> String {
+        let _ = agent;
+        text
+    }
+
+    /// Ask for a place among those who use the agent, for one turn of `user`
+    /// (see [`Self::check_absent`]). `since` orders the queue. `is_running`: the
+    /// turn is going on already, so it gets one over the limit.
+    async fn admit(
+        &self,
+        session: &Session,
+        user: Option<&str>,
+        since: DateTime<Utc>,
+        is_running: bool,
+    ) -> Result<Admission>;
 
     /// Start the agent. With the `place` of an earlier link it goes on from
     /// there.
@@ -38,19 +73,20 @@ pub trait AgentBackend: Send + Sync {
     async fn is_current(&self, session: &Session, place: &Value) -> Result<bool>;
 
     /// Take up a connection another process left, after its `last_frame`, with
-    /// the prompt that was sent at `place`. `None` when it is gone for good; an
-    /// error when trying again may help.
+    /// the prompt that was sent at `place`: the message `entry`, if it arrived.
+    /// `None` when it is gone for good; an error when trying again may help.
     async fn resume(
         &self,
         session: &Session,
         place: &Value,
         connection: &Connection,
+        entry: &str,
     ) -> Result<Option<Box<dyn AgentLink>>>;
 
-    /// End the agent at `place`, and take from it what it was allowed. `None`
+    /// End the agent of `session` at `place`, and take from it what it was allowed. `None`
     /// once both are done, or need not be; until then the place to call this
     /// with again, here or in a process that reaches the machine.
-    async fn end(&self, place: &Value) -> Result<Option<Value>>;
+    async fn end(&self, session: &Session, place: &Value) -> Result<Option<Value>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +127,16 @@ pub struct Opened {
     pub notes: Vec<String>,
 }
 
+/// What a person wrote, for the agent.
+#[derive(Debug, Clone, Copy)]
+pub struct Message<'a> {
+    /// Its entry in the transcript, which no other message has.
+    pub entry: &'a str,
+    pub text: &'a str,
+    /// Who wrote it, by id; see [`AgentBackend::check_absent`].
+    pub user: Option<&'a str>,
+}
+
 /// A live connection to an agent. Dropping it leaves the agent at work, for a
 /// process that takes the session over.
 #[async_trait]
@@ -110,18 +156,29 @@ pub trait AgentLink: Send {
     /// Begin a turn. Returns when the message is on its way. Like the other
     /// calls it must not wait for long for a machine that is away: meanwhile
     /// nobody sees what the person wants.
-    async fn prompt(&mut self, text: &str) -> Result<()>;
+    async fn prompt(&mut self, message: &Message<'_>) -> Result<()>;
+
+    /// Whether the agent knows a message again, so that one that may have
+    /// arrived can be sent a second time.
+    fn knows_messages(&self) -> bool {
+        false
+    }
 
     /// Ask the agent to end the turn; [`Update::Ended`] follows.
     async fn interrupt(&mut self) -> Result<()>;
 
-    /// Answer the question `request` with an option, or call it off. May be
-    /// repeated.
-    async fn answer(&mut self, request: &Value, option: Option<&str>) -> Result<()>;
+    /// Answer the question `request`, or call it off: then nobody will answer.
+    /// May be repeated.
+    async fn answer(&mut self, request: &Value, answer: Option<&Answer>) -> Result<()>;
 
     /// What the agent says next; `None` when the connection is gone. Nothing
     /// is lost when the future is dropped.
     async fn next(&mut self) -> Option<Numbered>;
+
+    /// Everything up to `frame` is stored and is not asked for again.
+    fn stored(&mut self, frame: u64) {
+        let _ = frame;
+    }
 
     /// End the agent.
     async fn close(self: Box<Self>);
@@ -130,13 +187,14 @@ pub trait AgentLink: Send {
 /// An update with the number of the last frame it is made of. The numbers rise;
 /// one that is skipped is a frame that arrived and says nothing. A link that
 /// misses a frame ends instead, and a connection taken up again gives the same updates with the same ones.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Numbered {
     pub frame: u64,
     pub update: Update,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Update {
     /// The next piece of a message, or of what the agent thinks.
     Text {
@@ -154,6 +212,17 @@ pub enum Update {
         title: String,
         options: Vec<PermissionOption>,
     },
+    /// The agent cannot go on without an answer. It does nothing meanwhile, and
+    /// whoever takes the session over later can pass the answer on.
+    Question {
+        request: Value,
+        questions: Vec<Question>,
+    },
+    /// The draft of a workflow changed. `data` is for the clients.
+    Draft {
+        workflow_id: String,
+        data: Value,
+    },
     Notice {
         level: NoticeLevel,
         text: String,
@@ -161,7 +230,8 @@ pub enum Update {
     Ended(End),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum End {
     Done,
     /// It was interrupted.

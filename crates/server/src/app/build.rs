@@ -49,7 +49,7 @@ use uuid::Uuid;
 use super::absent::{NoLlms, NoMcp, NoTargets, NothingManaged};
 use super::announced::Announced;
 use super::execution::Execution;
-use super::extensions::{Base, Extensions, Plugin};
+use super::extensions::{Base, Extensions, Plugin, Process};
 use super::foundation::{retention, Foundation};
 use super::run_jobs::{run_jobs, RunSlot};
 use super::{App, Services};
@@ -74,6 +74,7 @@ impl App {
         let app = assemble(base, foundation, access_control, extensions).await?;
         for plugin in &plugins {
             plugin.connect(&app.services)?;
+            plugin.serve(&Arc::downgrade(&app.process));
         }
         Ok(app)
     }
@@ -533,8 +534,10 @@ async fn assemble(base: Base, foundation: Foundation, access: AccessControl, ext
     });
     let routes =
         Routes::default().merge(crate::routes::all(&services.settings.app.api_prefix)).merge(extensions.routes);
-    let (router, routes) = serve_routes(routes, Arc::clone(&services))?;
-    Ok(App { services, router, routes, execution, background: extensions.background, upgrades: extensions.upgrades })
+    let (router, inside, routes) = serve_routes(routes, Arc::clone(&services))?;
+    let process = Arc::new(Process { services: Arc::clone(&services), inside });
+    let Extensions { background, upgrades, .. } = extensions;
+    Ok(App { services, process, router, routes, execution, background, upgrades })
 }
 
 /// The settings of what is built in.

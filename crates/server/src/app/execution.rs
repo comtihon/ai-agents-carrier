@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::{upgrades, App, Closing, Services};
+use super::{upgrades, App, Closing, Process, Services};
 
 /// For running steps to finish or be handed to a peer.
 const RUN_PATIENCE: Duration = Duration::from_secs(20);
@@ -76,6 +76,8 @@ impl InstanceRole for Execution {
 /// The loops of a started process.
 pub struct Running {
     services: Arc<Services>,
+    /// For background work, which has only a weak reference to it.
+    _process: Arc<Process>,
     execution: Arc<Execution>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -113,7 +115,8 @@ impl App {
             let (background, stopped) = (Arc::clone(background), stop.clone());
             tasks.spawn(async move { background.run(stopped).await });
         }
-        Ok(Running { services, execution: Arc::clone(&self.execution), stop, tasks })
+        let (process, execution) = (Arc::clone(&self.process), Arc::clone(&self.execution));
+        Ok(Running { services, _process: process, execution, stop, tasks })
     }
 
     /// Serve until `shutdown` resolves, then let go of everything in order:

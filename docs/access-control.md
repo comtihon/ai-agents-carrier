@@ -66,8 +66,13 @@ production.
 
 ### Chat sessions
 
-A [chat session](api.md#chat-sessions) lets a person run commands on the machine of an agent. That takes
-`CHAT_SESSIONS_ENABLED=true` and the permission CHAT_SESSIONS, which only the roles in
+Who has READ and WRITE can use the [chat](chat.md), once `CHAT_ENABLED` is set. Every tool of the assistant checks the
+permission it needs, with what the writer of the message may do when it is answered; their roles are those of their
+last request. The static API key has no session: one belongs to a person. All this gives nobody a session with
+an agent on a machine.
+
+A [session on a machine](api.md#chat-sessions) lets a person run commands on the machine of an agent. That takes
+`CHAT_SESSIONS_ENABLED=true` and the permission CHAT_SESSIONS, also to read one, which only the roles in
 `AUTH_CHAT_SESSION_ROLES` have: no other role includes it, ADMIN and SUPER_ADMIN neither, and shadow mode
 does not give it away. READ, WRITE and DELETE are needed besides it, because an agent can do all of
 that; in shadow mode every authenticated caller has those three.

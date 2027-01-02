@@ -10,7 +10,7 @@ use carrier_usage::Window;
 use chrono::Utc;
 
 use crate::access::{Guarded, ADMINS_WRITE};
-use crate::chat::{calls, events, plugins, text, Script};
+use crate::chat::{calls, events, plugins, text, Script, CHAT_ON};
 
 const SETTINGS: &str = "/api/v1/settings/chat";
 
@@ -22,7 +22,8 @@ struct World {
 impl World {
     async fn new() -> Self {
         let script = Script::default();
-        let guarded = Guarded::with(&ADMINS_WRITE, plugins(&script)).await;
+        let vars = [&ADMINS_WRITE[..], &[CHAT_ON]].concat();
+        let guarded = Guarded::with(&vars, plugins(&script)).await;
         Self { script, guarded }
     }
 
@@ -149,7 +150,9 @@ async fn what_people_chat_is_in_no_statistic_of_others() {
 /// Runs wait in the queue of an agent for hours; people who chat are told.
 #[tokio::test]
 async fn whoever_chats_is_told_that_the_agent_is_busy() {
-    let guarded = Guarded::on(Guarded::foundation(&ADMINS_WRITE), carrier_server::plugins::all()).await;
+    let guarded =
+        Guarded::on(Guarded::foundation(&[&ADMINS_WRITE[..], &[CHAT_ON]].concat()), carrier_server::plugins::all())
+            .await;
     let world = World { script: Script::default(), guarded };
     let store = &world.guarded.api.app.services.store;
     let agent =

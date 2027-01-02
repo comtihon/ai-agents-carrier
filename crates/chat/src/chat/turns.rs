@@ -8,7 +8,7 @@ use super::*;
 use crate::changes::{Change, ToolUpdate};
 use crate::edit;
 use crate::entry::{Delivery, NoticeLevel, ToolStatus};
-use crate::session::{Queued, Threads, Turn};
+use crate::session::{title_of, Ask, Queued, Threads, Turn};
 
 /// Messages that may wait for the agent.
 const MAX_QUEUE: usize = 20;
@@ -40,6 +40,7 @@ impl Chat {
         if stored.work.queue.len() >= MAX_QUEUE {
             return Err(Error::Conflict(format!("{MAX_QUEUE} messages are waiting already")));
         }
+        let title = title_of(&text);
         let kind = EntryKind::User { text, attachments: Vec::new(), delivery: Delivery::Queued };
         let entry = self.insert(stored.last_page, Origin::Operation(by, op), kind).await?;
         let is_new = matches!(entry.kind, EntryKind::User { delivery: Delivery::Queued, .. });
@@ -51,6 +52,10 @@ impl Chat {
                 return;
             }
             let at = if now { 0 } else { work.queue.len() };
+            stored.has_messages = true;
+            if stored.session.title.is_empty() {
+                stored.session.title.clone_from(&title);
+            }
             work.queue.insert(at, Queued { entry: entry.id.clone(), at: entry.at });
             if let Some(turn) = work.turn.as_mut().filter(|_| now) {
                 turn.interrupted.get_or_insert_with(edit::now);
@@ -131,16 +136,20 @@ impl Chat {
         self.edit_session(mark).await.map(drop)
     }
 
-    /// The answer to a question the agent waits with, once there is one: the
-    /// option chosen, or `None` when it was called off. `call_off`: do that
-    /// now if nobody answered.
-    pub(crate) async fn answer_to(&self, entry: &str, call_off: bool) -> Result<Option<Option<String>>> {
+    /// The answer the agent waits for, once there is one; `Some(None)` when the
+    /// question was called off. `call_off`: do that now if nobody answered.
+    pub(crate) async fn answer_to(&self, ask: &Ask, call_off: bool) -> Result<Option<Option<Answer>>> {
         let _writing = self.writing.lock().await;
         if call_off {
-            self.change(entry, call_off_question).await?;
+            self.change(&ask.entry, call_off_question).await?;
         }
-        Ok(match self.transcript.entry(entry).await?.kind {
-            EntryKind::Permission { answer: Some(answer), answered_by, .. } => Some(answered_by.map(|_| answer)),
+        Ok(match self.transcript.entry(&ask.entry).await?.kind {
+            EntryKind::Permission { answer: Some(answer), answered_by, .. } => {
+                Some(answered_by.map(|_| Answer::Permission { answer }))
+            }
+            EntryKind::Question { answers: Some(answers), .. } => {
+                Some((!answers.is_empty()).then_some(Answer::Question { answers }))
+            }
             _ => None,
         })
     }
@@ -290,8 +299,10 @@ impl Chat {
 
 /// `answered_by` stays empty: nobody chose.
 fn call_off_question(kind: &mut EntryKind) -> Result<()> {
-    if let EntryKind::Permission { answer: answer @ None, .. } = kind {
-        *answer = Some("cancelled".into());
+    match kind {
+        EntryKind::Permission { answer: answer @ None, .. } => *answer = Some("cancelled".into()),
+        EntryKind::Question { answers: answers @ None, .. } => *answers = Some(Vec::new()),
+        _ => {}
     }
     Ok(())
 }
