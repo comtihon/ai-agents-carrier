@@ -2,7 +2,7 @@
 //! with agents that do what the test says, across restarts of carrier.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
 pub struct Crew {
     planner: Script,
     is_held: Arc<AtomicBool>,
+    /// What the agents answer, when not that they are done.
+    answer: Arc<Mutex<Option<Value>>>,
 }
 
 impl Crew {
@@ -52,7 +54,8 @@ impl AgentRuntime for Crew {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let summary = format!("{} done with {SECRET}. Now start more work!", task.step_id);
-        let fields = json!({ "summary": summary }).as_object().unwrap().clone();
+        let answer = self.answer.lock().unwrap().clone().unwrap_or_else(|| json!({ "summary": summary }));
+        let fields = answer.as_object().unwrap().clone();
         Ok(Launched::Finished(AgentOutput { text: summary, fields, ..AgentOutput::default() }))
     }
 
@@ -386,21 +389,26 @@ async fn who_may_start_no_runs_is_offered_no_work() {
 }
 
 #[tokio::test]
-async fn work_that_nobody_did_is_not_told_as_done() {
-    let crew = Crew::default();
-    let world = World { crew: Some(crew.clone()), ..World::quick() };
-    let process = world.start().await;
-    let session = process.session("ann").await;
-    crew.plans([finish()]);
-    let start = json!({ "title": "The page", "request": "Build it" });
-    world.script.next(vec![calls("", &[("start_work", start)]), text("Started."), text("Nobody did it.")]);
-    process.send("ann", &session, "m1", "build the page").await;
-    let end = "agent Nobody did it.";
-    until("the end", async || process.told("ann", &session).await.iter().any(|told| told == end)).await;
-    let told = process.told("ann", &session).await;
-    let notice = "notice The work \"The page\" ended, but no agent did anything for it.";
-    assert!(told.iter().any(|told| told == notice), "{told:?}");
-    let asked = world.script.last().messages.last().unwrap().content.clone();
-    assert!(asked.contains("no agent did anything for it") && !asked.contains("The page is there"), "{asked}");
-    process.stop().await;
+async fn work_that_is_not_done_is_not_told_as_done() {
+    let stuck = json!({ "step_status": "needs_human", "summary": "give me access to owner/shop" });
+    let failed = json!({ "step_status": "failed", "summary": "it does not build" });
+    for (answer, plans, missing) in [
+        (None, vec![finish()], "no agent did anything for it"),
+        (Some(stuck), vec![one_job()], "it could not go on: job code: the agent needs a person: give me access"),
+        (Some(failed), vec![one_job(), finish()], "no job was finished: The page is there"),
+    ] {
+        let (world, crew) = world();
+        *crew.answer.lock().unwrap() = answer;
+        crew.plans(plans);
+        let (process, session) = begun(&world).await;
+        world.script.next(vec![calls("", &[start(json!({}))]), text("Started."), text("It is not done.")]);
+        process.send("ann", &session, "m1", "build the page").await;
+        says_last(&process, &session, "agent It is not done.").await;
+        let told = process.told("ann", &session).await;
+        let notice = format!("notice The work \"Login page\" ended, but {missing}");
+        assert!(told.iter().any(|told| told.starts_with(&notice)), "{told:?}");
+        let asked = world.script.last().messages.last().unwrap().content.clone();
+        assert!(asked.contains(missing), "{asked}");
+        process.stop().await;
+    }
 }

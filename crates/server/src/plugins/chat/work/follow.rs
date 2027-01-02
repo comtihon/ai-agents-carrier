@@ -11,7 +11,7 @@ use carrier_core::interrupt::APPROVAL_HISTORY;
 use carrier_core::model::{AgentDefinition, Run, RunOutcome, RunStatus};
 use carrier_core::ports::{Repository, RunStore};
 use carrier_core::{json, Object, Result, Value};
-use carrier_dynamic::record::{Decision, DecisionKind, DynamicRecord, Job, JobStatus};
+use carrier_dynamic::record::{AttemptStatus, Decision, DecisionKind, DynamicRecord, Job, JobStatus};
 use carrier_expr::python_str;
 use carrier_net::jws::sha256;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -208,20 +208,29 @@ fn words(output: &Object) -> Option<String> {
     said.map(|text| text.trim().to_owned()).find(|text| !text.is_empty())
 }
 
-/// The planner says what came of the work, and could say so without having had
-/// anything done.
-const DID_NOTHING: &str = "no agent did anything for it";
-
-fn did_nothing(outcome: Option<RunOutcome>, record: &DynamicRecord) -> bool {
-    outcome == Some(RunOutcome::Succeeded) && record.jobs.iter().all(|job| job.status != JobStatus::Finished)
+/// What is missing in work whose run succeeded. The planner says what came of
+/// it, and could say so without having had anything done.
+fn shortfall(record: &DynamicRecord) -> Option<String> {
+    if record.needs_human {
+        let question = record.needs_human_question.as_deref().unwrap_or_default();
+        return Some(format!("it could not go on: {question}"));
+    }
+    let mut attempts = record.jobs.iter().flat_map(|job| &job.attempts).peekable();
+    if attempts.peek().is_none() {
+        return Some("no agent did anything for it".into());
+    }
+    let is_nothing_finished = attempts.all(|attempt| attempt.status != AttemptStatus::Finished);
+    is_nothing_finished.then(|| {
+        let summary = record.summary.as_deref().filter(|text| !text.trim().is_empty());
+        format!("no job was finished{}", summary.map(|text| format!(": {text}")).unwrap_or_default())
+    })
 }
 
 /// What came of the run in its own words, or its error.
 fn why(run: &Run, record: &DynamicRecord) -> Option<String> {
     let error = || run.state.get("error").map(python_str);
     let text = match run.outcome() {
-        Some(RunOutcome::Succeeded) if did_nothing(run.outcome(), record) => Some(DID_NOTHING.into()),
-        Some(RunOutcome::Succeeded) => record.summary.clone(),
+        Some(RunOutcome::Succeeded) => shortfall(record).or_else(|| record.summary.clone()),
         _ => record.error.clone().or_else(error).or_else(|| record.summary.clone()),
     };
     text.filter(|text| !text.trim().is_empty())
@@ -241,10 +250,12 @@ fn told(known: &SessionRun, outcome: RunOutcome, run: &Run, record: &DynamicReco
     let because = why.map(|why| format!(": {why}")).unwrap_or_else(|| ".".into());
     let title = json!(known.title);
     match outcome {
-        RunOutcome::Succeeded if did_nothing(Some(outcome), record) => {
-            (NoticeLevel::Warning, format!("The work {title} ended, but {DID_NOTHING}."))
-        }
-        RunOutcome::Succeeded => (NoticeLevel::Info, format!("The work {title} is done.")),
+        RunOutcome::Succeeded => match shortfall(record) {
+            Some(missing) => {
+                (NoticeLevel::Warning, format!("The work {title} ended, but {}", clean(&missing, SHOWN_CHARS)))
+            }
+            None => (NoticeLevel::Info, format!("The work {title} is done.")),
+        },
         _ if known.is_stopped => (NoticeLevel::Info, format!("The work {title} was stopped.")),
         RunOutcome::Cancelled => (NoticeLevel::Warning, format!("The work {title} was cancelled{because}")),
         _ => (NoticeLevel::Error, format!("The work {title} failed{because}")),
