@@ -71,7 +71,12 @@ impl IntegrationWorkflows {
     pub(super) async fn insert_builtin(&self, agent: &AgentDefinition) -> Result<Installed> {
         match self.deps.agents.insert(agent).await {
             Ok(()) => Ok(Installed::Created),
-            Err(Error::Conflict(_)) => Ok(Installed::Kept),
+            Err(Error::Conflict(_)) => {
+                if let Err(why) = self.check_builtin_free(&agent.id).await {
+                    tracing::warn!(agent = agent.id, %why, "a built-in agent was not created");
+                }
+                Ok(Installed::Kept)
+            }
             Err(error) => Err(error),
         }
     }

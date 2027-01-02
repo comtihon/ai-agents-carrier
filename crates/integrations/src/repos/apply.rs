@@ -425,7 +425,10 @@ impl Pass<'_> {
     ) -> Result<bool> {
         let (existing, version) = match repository.get_versioned(file.item.id()).await? {
             Some(Versioned { item, version }) => (Some(item), version),
-            None => (None, json!(null)),
+            None => {
+                file.item.check_new_id()?;
+                (None, json!(null))
+            }
         };
         if !self.may_replace(existing.as_ref(), file)? {
             return Ok(true);

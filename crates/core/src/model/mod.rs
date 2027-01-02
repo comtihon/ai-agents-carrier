@@ -14,7 +14,7 @@ pub use access::{
 };
 pub use agent::{AgentAddon, AgentDefinition, AgentProtocol, Capabilities, GitAccess, RuntimeKind, ServerSetting};
 pub use agent_model::is_claude_code;
-pub use builtin_agent::{ADDITIONAL_INSTRUCTIONS, GIT_ORIGIN};
+pub use builtin_agent::{ADDITIONAL_INSTRUCTIONS, BUILTIN_AGENT_IDS, GIT_ORIGIN};
 pub use data_ref::{DataRef, DataShape};
 pub use owned::{step_references, Owned, Reference, ResourceKind, Standing};
 pub use run::{Run, RunKind, RunOutcome, RunPause, RunStatus, RunnerWorkspace, StepStatus, WaitingTransition};

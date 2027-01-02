@@ -111,7 +111,10 @@ fn compare<T: Definition>(files: &[Parsed<T>], stored: &[T], preview: &mut Vec<R
         let current = stored.iter().find(|item| item.id() == file.item.id());
         let source = current.and_then(|item| item.source());
         let (action, reason) = match current {
-            None => (RestoreAction::Create, None),
+            None => match file.item.check_new_id() {
+                Ok(()) => (RestoreAction::Create, None),
+                Err(why) => (RestoreAction::Blocked, Some(why.to_string())),
+            },
             Some(item) if item.shipped() => (RestoreAction::Blocked, Some("comes with carrier".to_owned())),
             Some(_) if source.is_some() => {
                 let from = source.map_or("", |source| &source.repo_name);

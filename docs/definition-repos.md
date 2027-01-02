@@ -75,7 +75,8 @@ the App belongs to; the App's tokens are sent nowhere else.
   (or `device_key_thumbprint` instead of the key). See [Runners](#runners).
 
 An id already taken by an item that is not from this repository is not
-overwritten: the file is reported as a conflict.
+overwritten: the file is reported as a conflict. So is a new agent with the id of
+a [built-in one](agents.md#the-built-in-agents).
 
 ## Sync
 

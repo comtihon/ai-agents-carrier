@@ -70,8 +70,9 @@ Three agents for work on code come with carrier. They know no particular git hos
 **When they are there.** Carrier creates them as soon as a git integration (today: the GitHub
 App) is configured, and when a [setup](integration-packs.md#setups) needs them. A super admin can
 do it without an integration: `POST /api/v1/agents/builtin/open`. They do nothing until a workflow
-uses them. Carrier never touches an agent of yours that has one of these ids, and then says so
-instead of creating its own.
+uses them. Nobody can create an agent with one of these ids, by whatever way (422). One you made
+before they were reserved stays yours, to use, change and delete; carrier then does not create its
+own, and says so in the log.
 
 **Who sees them.** Super admins only, like everything an
 [integration ships](integration-packs.md#who-sees-it). The workflows of an integration's pack may

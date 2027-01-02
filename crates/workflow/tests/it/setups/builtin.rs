@@ -1,7 +1,7 @@
 //! The built-in agents: when they are there, what updates change about them,
 //! and which workflows may use them.
 
-use carrier_core::model::{GitAccess, Visibility};
+use carrier_core::model::{GitAccess, Visibility, BUILTIN_AGENT_IDS};
 use carrier_workflow::packs::builtin_agents;
 
 use super::*;
@@ -71,6 +71,11 @@ fn they_know_no_git_host_and_only_the_coder_writes() {
         let own = if write { "Never push to the base branch, never merge" } else { "You change nothing" };
         assert!(prompt.contains(own), "{}", agent.id);
     }
+}
+
+#[test]
+fn their_ids_are_reserved() {
+    assert_eq!(builtin_agents().unwrap().iter().map(|agent| agent.id.as_str()).collect::<Vec<_>>(), BUILTIN_AGENT_IDS);
 }
 
 #[tokio::test]
