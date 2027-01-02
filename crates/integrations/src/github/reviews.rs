@@ -112,6 +112,16 @@ fn outdated(now: &At, reason: &str) -> Submitted {
     Submitted::Done(json!({"status": "outdated", "approved": false, "head_sha": now.head, "reason": reason}))
 }
 
+/// Whether people would see nothing of `text`: it has at most comments of
+/// carrier's in front, `<!-- … -->`.
+fn is_blank(text: &str) -> bool {
+    let mut rest = text.trim();
+    while let Some((_, after)) = rest.strip_prefix("<!--").and_then(|comment| comment.split_once("-->")) {
+        rest = after.trim_start();
+    }
+    rest.is_empty()
+}
+
 /// Post `review` if the pull request still is what was reviewed. An approval
 /// that a push or a new base branch overtook is taken back.
 pub(super) async fn submit(
@@ -119,7 +129,7 @@ pub(super) async fn submit(
     review: &Review<'_>,
     (effects, key): (&Effects, &EffectKey),
 ) -> Result<Submitted> {
-    if review.text.is_empty() {
+    if is_blank(review.text) {
         return Err(Error::Invalid("submit_review needs a non-empty text: there is no review to post".into()));
     }
     let before = match pull.now().await? {

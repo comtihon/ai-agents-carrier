@@ -34,7 +34,7 @@ const WORKFLOWS: [&str; 4] = [
     include_str!("../../../packs/github/check-fork-update.yaml"),
 ];
 /// What was shipped before under the same names.
-const EARLIER: [&str; 11] = [
+const EARLIER: [&str; 12] = [
     include_str!("../../../packs/github/earlier/fix-pull-requests-1.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-1b.yaml"),
     include_str!("../../../packs/github/earlier/fix-pull-requests-2.yaml"),
@@ -45,6 +45,7 @@ const EARLIER: [&str; 11] = [
     include_str!("../../../packs/github/earlier/fix-pull-requests-7.yaml"),
     include_str!("../../../packs/github/earlier/review-pull-requests-1.yaml"),
     include_str!("../../../packs/github/earlier/review-pull-requests-2.yaml"),
+    include_str!("../../../packs/github/earlier/review-pull-requests-3.yaml"),
     include_str!("../../../packs/github/earlier/check-fork-update-1.yaml"),
 ];
 /// Setups use the built-in agents instead; installed workflows may still name

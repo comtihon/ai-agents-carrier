@@ -310,8 +310,11 @@ async fn carriers_reviews_are_found_by_the_name_github_knows() {
 #[tokio::test]
 async fn an_empty_review_and_a_verdict_from_a_template_are_refused() {
     let hub = hub().await;
-    let nothing = node(&hub, with(approval(), json!({"text": "{nothing}"}))).unwrap();
-    assert!(fatal(run(&nothing, state()).await).contains("non-empty text"));
+    // What people do not see is no review either.
+    for nothing in ["{nothing}", "<!-- carrier:reviewed bugs=pass -->\n{nothing}\n\n{nothing}"] {
+        let nothing = node(&hub, with(approval(), json!({"text": nothing}))).unwrap();
+        assert!(fatal(run(&nothing, state()).await).contains("non-empty text"));
+    }
     for bad in [
         with(approval(), json!({"verdict": "{verdict}"})),
         with(approval(), json!({"verdict": null})),

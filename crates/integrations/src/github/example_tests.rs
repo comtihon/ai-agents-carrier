@@ -1,7 +1,7 @@
 //! The workflows in `packs/github`: they can be saved, and pull requests
 //! take the right way through them. Agents are scripted, the rest is real.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use carrier_workflow::{Compiler, Definitions, RunConfig, RunDeps, RunService, St
 use super::fixture::{check, pull, with, Hub, BRANCH_PATH, REPO, SECOND};
 use super::router::{Decision, Outcome, Router};
 use super::{GitHubStep, GitHubTrigger};
+use crate::git::GitStep;
 use crate::testing::{clients, object, MemoryKv, Secrets};
 
 const EXAMPLE: &str = include_str!("../../packs/github/fix-pull-requests.yaml");
@@ -45,6 +46,9 @@ type Mail = Arc<Mutex<Vec<(Arc<Router>, Value)>>>;
 /// Calls of `merge_base_branch` the next agent makes first, and the answers.
 type Merges = Arc<Mutex<(Vec<Value>, Vec<Result<Value>>)>>;
 
+/// What single jobs got as `context`, for each visit of a dynamic step.
+type Contexts = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+
 /// `dynamic` with its real configuration and scripted agents.
 #[derive(Clone)]
 struct Agents {
@@ -52,6 +56,7 @@ struct Agents {
     script: Script,
     mail: Mail,
     merges: Merges,
+    contexts: Contexts,
     step: String,
     config: Arc<DynamicConfig>,
 }
@@ -73,7 +78,8 @@ impl StepType for Agents {
 
 #[async_trait]
 impl Node for Agents {
-    async fn run(&self, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+    async fn run(&self, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+        self.contexts.lock().unwrap().push(self.config.contexts(&ctx.state));
         let calls = std::mem::take(&mut self.merges.lock().unwrap().0);
         for call in calls {
             let answer = self.merge(call).await;
@@ -103,6 +109,7 @@ struct World {
     script: Script,
     mail: Mail,
     merges: Merges,
+    contexts: Contexts,
     /// Of the pull request.
     author: &'static str,
     workflow: &'static str,
@@ -127,7 +134,8 @@ impl World {
             .on(&format!("DELETE {issue}/labels/carrier%2Dneeds%2Dhuman"), 200, json!([]))
             .on(&format!("DELETE {issue}/labels/carrier%2Dfixing"), 200, json!([]));
         let (script, mail, merges) = (Script::default(), Mail::default(), Merges::default());
-        Self { hub: Arc::new(hub), script, mail, merges, author: "dependabot[bot]", workflow: EXAMPLE }
+        let contexts = Contexts::default();
+        Self { hub: Arc::new(hub), script, mail, merges, contexts, author: "dependabot[bot]", workflow: EXAMPLE }
     }
 
     fn visit(&self, step: &str, visit: impl FnOnce(&Hub) -> Result<Object, NodeError> + Send + 'static) {
@@ -147,6 +155,7 @@ impl World {
             script: self.script.clone(),
             mail: self.mail.clone(),
             merges: self.merges.clone(),
+            contexts: self.contexts.clone(),
             step: String::new(),
             config: Arc::default(),
         };
@@ -159,10 +168,11 @@ impl World {
             None,
             NotifyConfig::default(),
         );
-        let types: [Arc<dyn StepType>; 4] = [
+        let types: [Arc<dyn StepType>; 5] = [
             Arc::new(HumanApproval::new(Arc::new(notifier))),
             Arc::new(GitHubTrigger::new(self.hub.github.clone())),
             Arc::new(GitHubStep::new(self.hub.github.clone(), self.hub.effects.clone())),
+            Arc::new(GitStep::new(vec![self.hub.github.clone()])),
             Arc::new(agents),
         ];
         types.into_iter().for_each(|step_type| registry.register(step_type).unwrap());

@@ -1381,7 +1381,8 @@ that line in every other text it posts, and refuses it to agents.
 template, so routes decide and not a text an agent wrote. `expected_head_sha` and
 `expected_base_branch` are required and say what was reviewed (`check_mergeable` returns
 both). When the pull request has another head or another base branch by now, nothing is
-given and `status` is `outdated` instead of `posted`. An approval is taken back when that
+given and `status` is `outdated` instead of `posted`. A `text` that is empty, or has only HTML comments
+(`<!-- … -->`), which GitHub does not show, is an error. An approval is taken back when that
 happens in the same moment. A review is given once, also when the step is repeated.
 
 A `comment` can hold an approval back for the checks: with
@@ -1401,8 +1402,8 @@ GitHub lets no App approve a pull request it opened itself, nor request changes 
 review becomes a comment then, which blocks nothing. To review what carrier's coders open,
 add an [additional App](#additional-apps) with only **Pull requests: write**, for example
 `approvals`, install it on the repositories and write `app: approvals` in every
-`submit_review` and `dismiss_reviews` step. Approvals held back for the checks are given as
-that App, too. If a branch rule requires an approval, this App's counts, so then nobody but
+`submit_review` and `dismiss_reviews` step, and in a `git` step that reads the last review.
+Approvals held back for the checks are given as that App, too. If a branch rule requires an approval, this App's counts, so then nobody but
 carrier has to have looked at a change of carrier.
 
 **`operation: dismiss_reviews`** takes back the approvals carrier's App gave earlier, and
