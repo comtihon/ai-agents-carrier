@@ -101,6 +101,7 @@ pub(crate) const INDEXES: &[Index] = &[
     Index::on("schedules", &[("workflow_id", 1)]).named("workflow"),
     Index::on("chat_sessions", &[("owner", 1)]),
     Index::on("chat_sessions", &[("has_work", 1)]),
+    Index::on("chat_sessions", &[("visibility", 1), ("team_id", 1)]),
     Index::on("teams", &[("name", 1)]).unique(),
     Index::on("users", &[("team_id", 1)]),
     Index::on("integration_pack_markers", &[("integration", 1)]),

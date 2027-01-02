@@ -15,6 +15,7 @@ conformance!(
     a_version_is_replaced_once,
     counters_add_up,
     find_matches_fields,
+    a_session_that_says_nothing_is_found_by_its_owner_only,
     only_a_full_list_tells_of_what_cannot_be_read,
     unique_names_are_enforced,
     repositories_of_one_type_share_data,
@@ -226,6 +227,48 @@ async fn find_matches_fields(store: Store) {
     }
     for filter in [json!({"$where": "1"}), json!({"version": {"$gt": 0}})] {
         assert!(matches!(items.find(object(filter)).await, Err(Error::Invalid(_))));
+    }
+}
+
+/// A session of the chat as it is stored, also from before it could be shared.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Session {
+    id: String,
+    #[serde(flatten)]
+    fields: Object,
+}
+
+impl Document for Session {
+    const COLLECTION: &'static str = "chat_sessions";
+    const KIND: &'static str = "chat session";
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The filters the chat finds shared sessions with.
+async fn a_session_that_says_nothing_is_found_by_its_owner_only(store: Store) {
+    let sessions = store.repository::<Session>();
+    for (id, fields) in [
+        ("old", json!({ "owner": "ann" })),
+        ("private", json!({ "owner": "ann", "visibility": "private", "team_id": null })),
+        ("red", json!({ "owner": "ann", "visibility": "team", "team_id": "red" })),
+        ("blue", json!({ "owner": "bob", "visibility": "team", "team_id": "blue" })),
+        ("public", json!({ "owner": "bob", "visibility": "public" })),
+    ] {
+        sessions.insert(&Session { id: id.into(), fields: object(fields) }).await.unwrap();
+    }
+    for (filter, expected) in [
+        (json!({ "owner": "ann" }), vec!["old", "private", "red"]),
+        (json!({ "visibility": "public" }), vec!["public"]),
+        (json!({ "visibility": "team" }), vec!["blue", "red"]),
+        (json!({ "visibility": "team", "team_id": "red" }), vec!["red"]),
+    ] {
+        let mut found: Vec<String> =
+            sessions.find(object(filter.clone())).await.unwrap().into_iter().map(|session| session.id).collect();
+        found.sort();
+        assert_eq!(found, expected, "{filter}");
     }
 }
 
