@@ -167,10 +167,15 @@ async fn a_job_alone_gets_its_context() {
         assert!(!json!(record(&run)).to_string().contains("new: +"));
     }
 
-    let refused = carrier_dynamic::DynamicConfig::of(
-        &serde_json::from_value(step(plan(json!([{"when": "a ==", "text": "x"}])))).unwrap(),
-    );
-    assert!(refused.unwrap_err().to_string().contains("plan: job 'bugs': context: when: "));
+    // A misspelled `when` would otherwise let the text always fit.
+    for (wrong, expected) in [
+        (json!([{"when": "a ==", "text": "x"}]), "plan: job 'bugs': context: when: "),
+        (json!([{"wehn": "a == 1", "text": "x"}]), "unknown field `wehn`"),
+    ] {
+        let refused = carrier_dynamic::DynamicConfig::of(&serde_json::from_value(step(plan(wrong))).unwrap());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(expected), "{refused}");
+    }
 }
 
 #[tokio::test]

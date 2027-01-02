@@ -215,6 +215,8 @@ steps:
 
   # The first line of each review is not shown on GitHub. It says whether the bug
   # spotter gave a verdict, so that the next review knows if it may start here.
+  # A verdict is a text of a model: with more than five characters it is neither
+  # `pass` nor `fail`, and the rest could end the comment.
   - id: approve
     type: github
     operation: submit_review
@@ -222,7 +224,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       {review.jobs.review.output.summary}
 
       {review.jobs.bugs.output.summary}
@@ -235,7 +237,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       {review.jobs.review.output.feedback}
 
       {review.jobs.bugs.output.feedback}
@@ -249,7 +251,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       {review.jobs.review.output.feedback}
     output_key: given
     next: again
@@ -260,7 +262,7 @@ steps:
     expected_head_sha: "{look.result.head_sha}"
     expected_base_branch: "{look.result.base_branch}"
     text: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       {review.jobs.bugs.output.feedback}
     output_key: given
     next: again
@@ -272,12 +274,12 @@ steps:
     expected_base_branch: "{look.result.base_branch}"
     # This commit needs no other review, only its checks.
     approve_when_ready: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       {review.jobs.review.output.summary}
 
       {review.jobs.bugs.output.summary}
     text: |
-      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict} -->
+      <!-- carrier:reviewed bugs={review.jobs.bugs.output.verdict:.5} -->
       The review found no problem, but carrier does not approve the pull request yet. Checks: {ready.result.checks.state}. {ready.result.reason}
 
       carrier approves this commit by itself within a week, once its checks are green and it can be merged. After a push it reviews the new commit.

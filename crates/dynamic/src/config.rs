@@ -275,6 +275,7 @@ impl RepoConfig {
 
 /// A text for one job alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobContext {
     /// It is passed over unless this holds for the state, also when that
     /// cannot be told.

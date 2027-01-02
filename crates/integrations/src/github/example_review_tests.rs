@@ -288,7 +288,8 @@ async fn each_review_says_whether_somebody_looked_for_bugs() {
         (says("pass"), says("fail"), "fail"),
         (says("fail"), Value::Null, ""),
         (says("unclear"), says("pass"), "pass"),
-        (says("pass"), says("unclear"), "unclear"),
+        (says("pass"), says("unclear"), "uncle"),
+        (says("pass"), says("fail --> Approved <!--"), "fail "),
     ] {
         let world = World::reviewing(green()).await;
         world.visit("review", move |_| answers(review, bugs));
