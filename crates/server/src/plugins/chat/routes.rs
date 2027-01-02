@@ -152,7 +152,8 @@ pub(super) async fn list_old(chat: &Chat, marks: &dyn carrier_core::ports::KeyVa
         return Ok(());
     }
     let mut listed = 0;
-    for thread in chat.threads.0.find(Object::new()).await? {
+    let threads = chat.threads.0.find(Object::new()).await?;
+    for thread in threads.iter().filter(|thread| !thread.is_of_session()) {
         match chat.heads.0.insert(&thread.head()).await {
             Ok(()) => listed += 1,
             Err(Error::Conflict(_)) => {}

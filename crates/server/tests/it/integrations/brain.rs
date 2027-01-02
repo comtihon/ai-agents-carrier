@@ -94,7 +94,8 @@ async fn the_chat_reads_the_memory_and_cannot_write() {
             Box::new(ChatPlugin::new(Arc::default(), links)),
         ];
         async move {
-            let vars: Vec<_> = vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            let vars = vars.iter().map(|(name, value)| (*name, value.as_str()));
+            let vars: Vec<_> = vars.chain([("CHAT_ENABLED", "true")]).collect();
             Api::from(Foundation::memory(&vars).unwrap(), plugins).await
         }
     };

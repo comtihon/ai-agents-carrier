@@ -4,8 +4,35 @@ The web UI has an assistant that builds workflows, starts and explains runs, and
 the deployment. Everything it does, it does with the permissions of whoever chats. The routes and
 events are in the [API reference](api.md#chat).
 
+It is there when the deployment has it on: `CHAT_ENABLED=true`, see
+[Configuration](configuration.md#chat). Whoever has the permission WRITE can use it.
+
 Super admins set how it works under **Administration > General**, or with `PUT /api/v1/settings/chat`.
 Nothing has to be set: the default model of the deployment then answers everybody, without caps.
+
+## Upgrading: the chat is off by default {#upgrade-chat-enabled}
+
+Before `CHAT_ENABLED` the chat was always on. Now it is **off** unless the deployment sets it: `/chat`, `/copilotkit`
+and `/chat2` answer 503, and `GET /api/v1/chat2/capabilities` lists no features. To keep it, set `CHAT_ENABLED=true`
+before you upgrade. Conversations, drafts and settings are kept either way.
+
+With chat sessions on machines (`CHAT_SESSIONS_ENABLED=true`) set both: that one alone does nothing now.
+
+## Sessions
+
+A chat is a session: the user writes, without choosing an agent, and the assistant answers. The answer is made in
+Carrier and not in the request of a client, so it goes on when the browser is closed, and every client that looks
+sees the same. The routes are `/chat2`, see the [API reference](api.md#chat-sessions). A session belongs to whoever
+began it.
+
+Carrier may be restarted in the middle of an answer. What was written so far stays, a notice says what happened, and the
+assistant goes on. A tool call that was under way is **not** run again: the model is told that its result is
+not known, and can look. An answer that is interrupted so six times is given up.
+
+An interrupt ends the answer. A tool that runs at that moment goes on to its end, because a change must not stop half way.
+
+A question of the assistant waits for as long as it takes, also over restarts. Another message instead of an answer
+calls it off.
 
 ## What answers
 
@@ -46,7 +73,9 @@ when the model asks for it anyway.
 
 `caps` of a team or a user limit `tokens`, `cost_usd` and `messages` per `day` or `month` (UTC). What is
 left out is not limited. The caps of the user and of their team both apply. From 80% on the chat warns;
-at 100% it finishes the answer it is at and takes no new message before the period ends.
+at 100% it finishes the answer it is at and takes no new message before the period ends. In a session the warning
+is a notice, once per period when 80% is reached. A message that was accepted and waited while the cap was
+used up is kept, and sent when its user writes again after the period ended.
 
 Cost is what the API of the model reports, else an estimate from `prices` (US dollars per million
 tokens). A model in neither counts no cost, which `GET /api/v1/chat/usage/all` marks as `cost_incomplete`. For

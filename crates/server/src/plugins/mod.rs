@@ -22,7 +22,11 @@ use carrier_agents::default_agent::OwnerRuntimes;
 use carrier_agents::ports::KnownMachines;
 use carrier_agents::runners::RunnerHub;
 use carrier_agents::step::QueuedExecutor;
+use carrier_auth::directory::Directory;
+use carrier_auth::policy::AuthorizationPolicy;
+use carrier_core::model::{Caller, Permission};
 use carrier_core::ports::{LlmProvider, Messaging, Notifier, Publisher, RunListener};
+use carrier_core::{Error, Result};
 use carrier_integrations::gbrain::Brains;
 use carrier_integrations::github::GitHub;
 use carrier_integrations::llm::{LlmClients, LlmEndpoint};
@@ -83,6 +87,26 @@ pub struct Links {
     pub agents: OnceLock<AgentParts>,
 }
 
+/// Somebody who is not here, with what they may do as far as carrier knows:
+/// their team and visibility of now, and the roles of their last request.
+/// `None`: everybody, without authentication. Refused without `needed`.
+pub(crate) async fn absent_caller(
+    directory: &Directory,
+    policy: &AuthorizationPolicy,
+    user: Option<&str>,
+    needed: Permission,
+) -> Result<Caller> {
+    let Some(id) = user else { return Ok(Caller::System) };
+    let subject = directory.absent(id).await?;
+    let mut subject = subject.ok_or_else(|| Error::Forbidden("carrier does not know the user any more".into()))?;
+    // The settings may say something else about the roles by now.
+    let verdict = policy.evaluate(&subject.roles);
+    subject.is_super_admin = verdict.strict.contains(&Permission::SuperAdmin);
+    let caller = Caller::User { subject, permissions: verdict.permissions };
+    caller.require(needed)?;
+    Ok(caller)
+}
+
 /// Every plugin of the `carrier` program, in the order they build on each
 /// other: integrations, agents, whatever uses agents.
 pub fn all() -> Vec<Box<dyn Plugin>> {
@@ -92,7 +116,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Box::new(integrations::IntegrationsPlugin::new(Arc::clone(&links))),
         Box::new(agents::AgentsPlugin::new(Arc::clone(&links))),
         Box::new(dynamic::DynamicPlugin::new(Arc::clone(&links))),
-        Box::new(chat_sessions::ChatSessionsPlugin::new(Arc::clone(&links))),
+        Box::new(chat_sessions::ChatSessionsPlugin::new(Arc::clone(&toolbox), Arc::clone(&links))),
         Box::new(apps::AppsPlugin::new(Arc::clone(&links))),
         // Until something records the use of scripts and agents.
         Box::new(autoclean::AutocleanPlugin::default()),

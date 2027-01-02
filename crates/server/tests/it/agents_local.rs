@@ -37,6 +37,7 @@ async fn carrier(world: &World, agents: &Path) -> Carrier {
     let mut carrier = world.carrier("carrier", None);
     let python = std::env::var("PYTHON_BIN").unwrap_or_else(|_| "python3".into());
     carrier.vars = vec![
+        ("CHAT_ENABLED", "true".to_owned()),
         ("LOCAL_AGENT_DIR", agents.to_str().unwrap().to_owned()),
         ("LOCAL_AGENT_COMMAND", format!("{python} fake_agent.py")),
     ];

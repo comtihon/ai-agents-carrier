@@ -1,16 +1,18 @@
-//! Development chat sessions, `/chat2`: a person works with an agent on a
-//! connected machine, for days if need be.
+//! The chat, `/chat2`. A session that names no agent is one with the assistant
+//! (`super::chat::assistant`); in one that names an agent a person works with
+//! that agent on a connected machine, for days if need be.
 //!
-//! `carrier-chat` keeps the sessions; this connects it with carrier's agents
-//! and the API. A session is as good as a shell on the machine, so it takes a
-//! setting and a permission of its own.
+//! `carrier-chat` keeps the sessions; this connects it with what answers and
+//! with the API. A session on a machine is as good as a shell there, so it
+//! takes a setting and a permission of its own.
 
+mod answerers;
 mod backend;
 mod routes;
 mod text;
 mod updates;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use carrier_agents::conversations::{directory, Conversations};
@@ -20,29 +22,50 @@ use carrier_core::ports::Repository;
 use carrier_core::{Error, Result};
 use tokio_util::sync::CancellationToken;
 
+use self::answerers::Answerers;
 use self::backend::MachineAgents;
+use super::chat::assistant::Assistant;
+use super::chat::SWITCHED_OFF;
+use super::management::Toolbox;
 use super::Links;
-use crate::app::{Background, Base, Extensions, Plugin};
+use crate::app::{Background, Base, Extensions, Plugin, Process};
 
+/// `toolbox`: what the assistant can do.
 pub struct ChatSessionsPlugin {
+    toolbox: Arc<Toolbox>,
     links: Arc<Links>,
+    process: Arc<OnceLock<Weak<Process>>>,
 }
 
 impl ChatSessionsPlugin {
-    pub fn new(links: Arc<Links>) -> Self {
-        Self { links }
+    pub fn new(toolbox: Arc<Toolbox>, links: Arc<Links>) -> Self {
+        Self { toolbox, links, process: Arc::default() }
+    }
+
+    /// `None` unless sessions on machines are switched on.
+    fn machines(&self, base: &Base) -> Option<MachineAgents> {
+        let parts = self.links.agents.get().filter(|_| base.settings.chat_sessions.enabled)?;
+        let url = base.settings.runner_facing_url();
+        Some(MachineAgents {
+            conversations: Conversations::new(parts.executor.agents.clone(), url),
+            agents: Arc::clone(&base.agents),
+            directory: Arc::clone(&base.directory),
+            policy: Arc::clone(&base.policy),
+        })
     }
 }
 
-/// `None` when they are switched off.
+/// `None` when the chat is switched off.
 #[derive(Clone)]
-struct Service(Option<Arc<Chats>>);
+struct Service {
+    chats: Option<Arc<Chats>>,
+    /// Whether there can be sessions on machines.
+    has_machines: bool,
+}
 
 impl Service {
     fn get(&self) -> Result<&Arc<Chats>> {
-        self.0
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("chat sessions are switched off (CHAT_SESSIONS_ENABLED)".into()))
+        self.chats.as_ref().ok_or_else(|| Error::Unavailable(SWITCHED_OFF.into()))
     }
 }
 
@@ -50,26 +73,27 @@ impl Service {
 impl Plugin for ChatSessionsPlugin {
     async fn extend(&self, base: &Base) -> Result<Extensions> {
         let settings = &base.settings;
-        let agents = self.links.agents.get().filter(|_| settings.chat_sessions.enabled);
-        let chats = agents.map(|parts| {
-            let conversations = Conversations::new(parts.executor.agents.clone(), settings.runner_facing_url());
+        let machines = self.machines(base).filter(|_| settings.chat.enabled);
+        let has_machines = machines.is_some();
+        let chats = settings.chat.enabled.then(|| {
             let stores = ChatStores {
                 sessions: base.store.repository(),
                 plans: base.store.repository(),
                 pages: base.store.repository(),
                 blobs: Arc::clone(&base.blobs),
             };
-            let backend = MachineAgents {
-                conversations,
-                agents: Arc::clone(&base.agents),
-                directory: Arc::clone(&base.directory),
-                policy: Arc::clone(&base.policy),
-            };
+            let (toolbox, links) = (Arc::clone(&self.toolbox), Arc::clone(&self.links));
+            let assistant = Assistant::new(base, toolbox, links, Arc::clone(&self.process));
+            let backend = Answerers { assistant, machines };
             Arc::new(Chats::new(stores, base.store.key_values(), base.store.leases(), Arc::new(backend)))
         });
         let background = chats.iter().map(|chats| Arc::new(Following(Arc::clone(chats))) as _).collect();
-        let routes = routes::routes().under(&settings.app.api_prefix).provide(Service(chats));
+        let routes = routes::routes().under(&settings.app.api_prefix).provide(Service { chats, has_machines });
         Ok(Extensions { routes, background, ..Extensions::default() })
+    }
+
+    fn serve(&self, process: &Weak<Process>) {
+        let _ = self.process.set(Weak::clone(process));
     }
 }
 

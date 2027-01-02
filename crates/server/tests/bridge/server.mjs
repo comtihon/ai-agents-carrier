@@ -28,6 +28,7 @@ export async function startCarrier({ command, python = false, mongo, fakes, out,
   Object.assign(env, {
     PORT: String(port),
     BASE_URL: url,
+    CHAT_ENABLED: "true",
     AGENT_CALLBACK_URL: url,
     MONGODB_URI: mongo,
     MONGODB_DATABASE: database,

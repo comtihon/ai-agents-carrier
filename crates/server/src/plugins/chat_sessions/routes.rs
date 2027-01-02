@@ -1,20 +1,24 @@
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use carrier_chat::{
-    AgentOffer, Answer, Cursor, Entry, NewChat, OpId, Page, Seen, SessionChange, SessionView, Snapshot, Watch,
+    owner_of, AgentOffer, Answer, Cursor, Entry, Event, NewChat, OpId, Page, Seen, SessionChange, SessionView,
+    Snapshot, Watch,
 };
-use carrier_core::model::{Caller, Permission};
-use carrier_core::{json, Value};
+use carrier_core::model::{Caller, Permission, Visibility};
+use carrier_core::{json, Result, Value};
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
 
 use super::Service;
-use crate::http::{ApiResult, Json, Param, Params, Routes, User};
+use crate::app::Services;
+use crate::http::{ApiResult, App, Json, Param, Params, Routes, User};
 
 /// Of a request; the chat itself is stricter with each text.
 const MAX_BODY: usize = 1 << 20;
@@ -24,26 +28,32 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 const MAX_STREAM: Duration = Duration::from_secs(15 * 60);
 const MAX_PAGE: u64 = 100;
 
-/// What works. Anything a client does not find here does not exist.
-const FEATURES: [&str; 4] = ["permissions", "interrupt", "queue", "model"];
+/// What both kinds of session can do.
+const SHARED: [&str; 2] = ["interrupt", "queue"];
+/// What sessions with the assistant have besides.
+const ASSISTANT: [&str; 3] = ["assistant", "questions", "drafts"];
+/// What sessions with an agent on a machine have besides.
+const MACHINES: [&str; 3] = ["agents", "permissions", "model"];
 
+/// Who may read and write is what it is everywhere. A session on a machine
+/// takes more, which its backend checks.
 pub fn routes() -> Routes {
-    let who = Permission::ChatSessions;
+    let (read, write) = (Permission::Read, Permission::Write);
     Routes::default()
-        .user(Method::GET, "/chat2/capabilities", who, capabilities)
-        .user(Method::GET, "/chat2/agents", who, agents)
-        .user(Method::GET, "/chat2/sessions", who, list)
-        .user_with_limit(Method::POST, "/chat2/sessions", who, MAX_BODY, create)
-        .user(Method::GET, "/chat2/sessions/{id}", who, show)
-        .user_with_limit(Method::PATCH, "/chat2/sessions/{id}", who, MAX_BODY, change)
-        .user(Method::DELETE, "/chat2/sessions/{id}", who, close)
-        .user(Method::GET, "/chat2/sessions/{id}/entries", who, entries)
-        .user(Method::GET, "/chat2/sessions/{id}/entries/{entry}/output", who, output)
-        .user(Method::GET, "/chat2/sessions/{id}/events", who, events)
-        .user_with_limit(Method::POST, "/chat2/sessions/{id}/messages", who, MAX_BODY, send)
-        .user_with_limit(Method::POST, "/chat2/sessions/{id}/interrupt", who, MAX_BODY, interrupt)
-        .user_with_limit(Method::POST, "/chat2/sessions/{id}/answers", who, MAX_BODY, answer)
-        .user_with_limit(Method::POST, "/chat2/sessions/{id}/seen", who, MAX_BODY, seen)
+        .user(Method::GET, "/chat2/capabilities", read, capabilities)
+        .user(Method::GET, "/chat2/agents", read, agents)
+        .user(Method::GET, "/chat2/sessions", read, list)
+        .user_with_limit(Method::POST, "/chat2/sessions", write, MAX_BODY, create)
+        .user(Method::GET, "/chat2/sessions/{id}", read, show)
+        .user_with_limit(Method::PATCH, "/chat2/sessions/{id}", write, MAX_BODY, change)
+        .user(Method::DELETE, "/chat2/sessions/{id}", write, close)
+        .user(Method::GET, "/chat2/sessions/{id}/entries", read, entries)
+        .user(Method::GET, "/chat2/sessions/{id}/entries/{entry}/output", read, output)
+        .user(Method::GET, "/chat2/sessions/{id}/events", read, events)
+        .user_with_limit(Method::POST, "/chat2/sessions/{id}/messages", write, MAX_BODY, send)
+        .user_with_limit(Method::POST, "/chat2/sessions/{id}/interrupt", write, MAX_BODY, interrupt)
+        .user_with_limit(Method::POST, "/chat2/sessions/{id}/answers", write, MAX_BODY, answer)
+        .user_with_limit(Method::POST, "/chat2/sessions/{id}/seen", write, MAX_BODY, seen)
 }
 
 /// A request with the id its client made for it.
@@ -84,21 +94,50 @@ struct Answered {
 
 type Chats = Extension<Service>;
 
+/// What works for the caller. Anything a client does not find here does not
+/// exist.
 async fn capabilities(User(caller): User, Extension(service): Chats) -> axum::Json<Value> {
     let user = match &caller {
         Caller::User { subject, .. } => Some(&subject.id),
         Caller::System | Caller::ApiKey { .. } => None,
     };
-    let features: &[&str] = if service.0.is_some() { &FEATURES } else { &[] };
-    axum::Json(json!({ "user_id": user, "features": features }))
+    let may_chat = service.chats.is_some() && owner_of(&caller).is_ok();
+    let parts = [
+        (may_chat && caller.has(Permission::Write), &ASSISTANT),
+        (may_chat && service.has_machines && caller.has(Permission::ChatSessions), &MACHINES),
+    ];
+    let mut features: Vec<&str> =
+        parts.into_iter().filter(|(is_on, _)| *is_on).flat_map(|(_, names)| names).copied().collect();
+    if !features.is_empty() {
+        features.extend(SHARED);
+    }
+    axum::Json(json!({ "user_id": user, "features": features, "visibility": [Visibility::Private] }))
 }
 
 async fn agents(User(caller): User, Extension(service): Chats) -> ApiResult<axum::Json<Vec<AgentOffer>>> {
     Ok(axum::Json(service.get()?.agents(&caller).await?))
 }
 
-async fn list(User(caller): User, Extension(service): Chats) -> ApiResult<axum::Json<Vec<SessionView>>> {
-    Ok(axum::Json(service.get()?.list(&caller).await?))
+/// Leave out the drafts that are published or discarded: only carrier knows.
+async fn drop_old_drafts(app: &Services, caller: &Caller, views: &mut [&mut SessionView]) -> Result<()> {
+    if views.iter().all(|view| view.session.drafts.is_empty()) {
+        return Ok(());
+    }
+    let drafts = app.drafts.of(caller).await?;
+    for view in views {
+        view.session.drafts.retain(|id| drafts.iter().any(|draft| draft.workflow_id == *id));
+    }
+    Ok(())
+}
+
+async fn list(
+    State(app): App,
+    User(caller): User,
+    Extension(service): Chats,
+) -> ApiResult<axum::Json<Vec<SessionView>>> {
+    let mut views = service.get()?.list(&caller).await?;
+    drop_old_drafts(&app, &caller, &mut views.iter_mut().collect::<Vec<_>>()).await?;
+    Ok(axum::Json(views))
 }
 
 async fn create(
@@ -112,20 +151,26 @@ async fn create(
 }
 
 async fn show(
+    State(app): App,
     User(caller): User,
     Extension(service): Chats,
     Param(id): Param<String>,
 ) -> ApiResult<axum::Json<Snapshot>> {
-    Ok(axum::Json(service.get()?.get(&caller, &id).await?))
+    let mut shown = service.get()?.get(&caller, &id).await?;
+    drop_old_drafts(&app, &caller, &mut [&mut shown.session]).await?;
+    Ok(axum::Json(shown))
 }
 
 async fn change(
+    State(app): App,
     User(caller): User,
     Extension(service): Chats,
     Param(id): Param<String>,
     Json(change): Json<SessionChange>,
 ) -> ApiResult<axum::Json<SessionView>> {
-    Ok(axum::Json(service.get()?.change(&caller, &id, change).await?))
+    let mut changed = service.get()?.change(&caller, &id, change).await?;
+    drop_old_drafts(&app, &caller, &mut [&mut changed]).await?;
+    Ok(axum::Json(changed))
 }
 
 async fn close(User(caller): User, Extension(service): Chats, Param(id): Param<String>) -> ApiResult<StatusCode> {
@@ -199,6 +244,7 @@ async fn seen(
 
 /// Server-sent events: the live changes after `cursor`.
 async fn events(
+    State(app): App,
     User(caller): User,
     Extension(service): Chats,
     Param(id): Param<String>,
@@ -211,23 +257,36 @@ async fn events(
         (header::CACHE_CONTROL, "no-cache"),
         (header::HeaderName::from_static("x-accel-buffering"), "no"),
     ];
-    let lines = lines(watch).take_until(tokio::time::sleep(MAX_STREAM)).map(Ok::<_, Infallible>);
+    let lines = lines(watch, app, caller).take_until(tokio::time::sleep(MAX_STREAM)).map(Ok::<_, Infallible>);
     Ok((headers, Body::from_stream(lines)).into_response())
 }
 
-fn lines(watch: Watch) -> impl Stream<Item = String> + Send {
-    futures::stream::unfold(watch, |mut watch| async move {
+fn lines(watch: Watch, app: Arc<Services>, caller: Caller) -> impl Stream<Item = String> + Send {
+    futures::stream::unfold((watch, app, caller), |(mut watch, app, caller)| async move {
         let text = match tokio::time::timeout(PING_EVERY, watch.next()).await {
             Err(_) => ": ping\n\n".to_owned(),
             Ok(Ok(changes)) => {
-                let lines = changes.iter().map(|(cursor, event)| format!("id: {cursor}\ndata: {}\n\n", json!(**event)));
-                lines.collect()
+                let mut lines = String::new();
+                for (cursor, event) in &changes {
+                    let event = shown(&app, &caller, event).await;
+                    lines.push_str(&format!("id: {cursor}\ndata: {event}\n\n"));
+                }
+                lines
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "a chat session cannot be followed any more");
                 return None;
             }
         };
-        Some((text, watch))
+        Some((text, (watch, app, caller)))
     })
+}
+
+async fn shown(app: &Services, caller: &Caller, event: &Event) -> Value {
+    let Event::Session(view) = event else { return json!(event) };
+    let mut view = view.clone();
+    if let Err(error) = drop_old_drafts(app, caller, &mut [&mut view]).await {
+        tracing::warn!(%error, "a chat session is shown with drafts that may be gone");
+    }
+    json!(Event::Session(view))
 }

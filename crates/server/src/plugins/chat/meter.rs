@@ -139,6 +139,31 @@ impl Standing {
     pub fn is_near(&self) -> bool {
         self.part >= WARN_AT
     }
+
+    /// For whoever may not go on.
+    pub fn refusal(&self) -> String {
+        let until = self.resets_at.format("%Y-%m-%d %H:%M UTC");
+        format!("{} limit for the chat is used up until {until}", self.whose())
+    }
+
+    /// For whoever comes near the end.
+    pub fn warning(&self) -> String {
+        let (percent, until) = (self.part * 100.0, self.resets_at.format("%Y-%m-%d %H:%M UTC"));
+        format!("{} limit for the chat is used up to {percent:.0} %; it begins anew on {until}", self.whose())
+    }
+
+    fn whose(&self) -> &'static str {
+        match self.scope {
+            Kind::User => "Your",
+            Kind::Team => "Your team's",
+        }
+    }
+}
+
+/// The cap that is used up, if one is.
+pub fn blocked(standings: &[Standing]) -> Option<&Standing> {
+    // Whoever has two waits for the later one.
+    standings.iter().filter(|standing| standing.is_blocked()).max_by_key(|standing| standing.resets_at)
 }
 
 #[derive(Clone)]

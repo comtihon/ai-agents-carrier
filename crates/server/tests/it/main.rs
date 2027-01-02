@@ -15,6 +15,7 @@ mod apps;
 mod autoclean;
 mod binary;
 mod chat;
+mod chat_assistant;
 mod chat_rules;
 mod chat_sessions;
 mod concurrency;

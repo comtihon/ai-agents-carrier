@@ -6,7 +6,7 @@
 //! that says so, never with an empty success.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use carrier_auth::access::Catalog;
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::foundation::Google;
 use super::Services;
-use crate::http::Routes;
+use crate::http::{InProcess, Routes};
 
 /// What exists before any step type, runtime or integration is built.
 #[derive(Clone)]
@@ -72,6 +72,12 @@ pub struct Base {
     pub sender: Arc<SenderCheck>,
     /// Unique per process start: `host:pid:nonce`.
     pub instance_id: String,
+}
+
+/// A process as its handlers see it, for work that no request asked for.
+pub struct Process {
+    pub services: Arc<Services>,
+    pub inside: InProcess,
 }
 
 /// State of an optional dependency, for `/health/<name>`. Never carries its
@@ -252,5 +258,11 @@ pub trait Plugin: Send + Sync {
     fn connect(&self, services: &Services) -> Result<()> {
         let _ = services;
         Ok(())
+    }
+
+    /// Like [`Self::connect`], for background work that uses the services like
+    /// a request does. They are gone when the process ends.
+    fn serve(&self, process: &Weak<Process>) {
+        let _ = process;
     }
 }

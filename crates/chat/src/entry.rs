@@ -55,7 +55,8 @@ pub enum EntryKind {
     },
     Question {
         questions: Vec<Question>,
-        /// One for each question, in their order.
+        /// One for each question, in their order. Empty: the question was
+        /// called off.
         answers: Option<Vec<String>>,
     },
     Notice {

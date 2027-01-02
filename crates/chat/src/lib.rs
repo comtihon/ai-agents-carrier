@@ -7,7 +7,7 @@
 //! ports of `carrier-core`, and of carrier's crates this one depends on nothing
 //! else, so it can be moved out of carrier. Agents are reached through
 //! [`AgentBackend`], whose implementation also masks secrets before handing any
-//! text over.
+//! text over. A session that names no agent is one with the assistant.
 //!
 //! The serde form of the types here **is** the wire format. [`Session`] is
 //! stored without its goal and progress: both come from the [`Plan`].
@@ -32,7 +32,7 @@ mod session;
 
 pub use answer::Answer;
 pub use backend::{
-    Admission, AgentBackend, AgentLink, AgentOffer, End, ModelOffer, Numbered, Opened, TurnSlot, Update,
+    Admission, AgentBackend, AgentLink, AgentOffer, End, Message, ModelOffer, Numbered, Opened, TurnSlot, Update,
 };
 pub use changes::{Change, Frame, ToolUpdate};
 pub use chat::{Chat, ChatStores, NewSession, Snapshot};

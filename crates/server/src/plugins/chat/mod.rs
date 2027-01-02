@@ -4,11 +4,13 @@
 //! It has the management tools, run as the person who chats.
 
 mod allowed;
+pub(super) mod assistant;
 mod copilotkit;
 mod engine;
 mod heads;
 mod meter;
 mod routes;
+mod stream;
 mod thread;
 mod tools;
 mod turn;
@@ -32,9 +34,10 @@ use tokio_util::sync::CancellationToken;
 use self::allowed::Allowed;
 use self::heads::Heads;
 use self::meter::Meter;
+use self::stream::{Client, Events, Input, Streamed};
 use self::thread::Threads;
 use self::tools::Tools;
-use self::turn::{Events, Input, Turn};
+use self::turn::Turn;
 use super::management::{Ctx, Surface, Toolbox};
 use super::python_json::dumps;
 use super::Links;
@@ -53,6 +56,8 @@ impl ChatPlugin {
         Self { toolbox, links }
     }
 }
+
+pub(super) const SWITCHED_OFF: &str = "the chat is switched off (CHAT_ENABLED)";
 
 /// Seconds of silence a connection is trusted with.
 const SILENCE: Duration = Duration::from_secs(15);
@@ -84,6 +89,9 @@ impl Plugin for ChatPlugin {
             .under(&base.settings.app.api_prefix)
             .provide(chat.clone())
             .merge(copilotkit::routes());
+        if !base.settings.chat.enabled {
+            return Ok(Extensions { routes: routes.switched_off(SWITCHED_OFF), ..Extensions::default() });
+        }
         let old = OldThreads { chat, marks: base.store.key_values() };
         Ok(Extensions { routes, background: vec![Arc::new(old)], ..Extensions::default() })
     }
@@ -149,13 +157,12 @@ async fn stream(chat: Chat, ctx: Ctx, thread: String, input: Input) -> ApiResult
     let (sender, events) = futures::channel::mpsc::unbounded();
     let turn = Turn {
         threads: chat.threads,
-        heads: chat.heads,
         meter: chat.meter,
         settings,
         tools: Tools { toolbox: chat.toolbox, ctx, allowed },
-        events: Events(sender),
+        listener: Client { heads: chat.heads, events: Events(sender) },
     };
-    let work = turn.run(thread, input).into_stream().filter_map(|()| std::future::ready(None));
+    let work = Streamed(turn).run(thread, input).into_stream().filter_map(|()| std::future::ready(None));
     let events = futures::stream::select(events, work.boxed());
     let lines = events.map(|event| format!("data: {}\n\n", dumps(&event)));
     let lines = kept_alive(lines).map(Ok::<_, std::convert::Infallible>);

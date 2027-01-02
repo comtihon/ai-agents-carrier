@@ -115,14 +115,15 @@
 | `QUOTA_RETRY_SECONDS` | `3600` | A runtime out of quota that gave no reset time (or out of credits) is tried again after this long, and again after each failed try |
 | `QUOTA_QUEUE_TICK_SECONDS` | `30` | How often the quota queue looks for locks that are due (min 5) |
 
-## Chat sessions
+## Chat
 
 | Variable | Default | Description |
 |---|---|---|
-| `CHAT_SESSIONS_ENABLED` | `false` | Let people work with agents on connected machines in [chat sessions](api.md#chat-sessions). Each is as good as a shell on the machine, so a role of `AUTH_CHAT_SESSION_ROLES` is needed as well |
+| `CHAT_ENABLED` | `false` | The [chat](chat.md) of the product. Off: `/chat`, `/copilotkit` and `/chat2` answer 503, and clients show no chat. It was always on before this setting existed: [what to change](chat.md#upgrade-chat-enabled) |
+| `CHAT_SESSIONS_ENABLED` | `false` | Needs `CHAT_ENABLED`. Let people work with agents on connected machines in [chat sessions](api.md#chat-sessions). Each is as good as a shell on the machine, so a role of `AUTH_CHAT_SESSION_ROLES` is needed as well |
 
-Switching it off again does not end the sessions there are. The API answers 503, so nobody can read, interrupt or
-close them, and carrier no longer follows them. An agent at work is **not stopped**: it goes on without anybody
+Switching `CHAT_SESSIONS_ENABLED` off again does not end the sessions there are on machines. They are in no list and the
+API answers 503 for them, so nobody can read, interrupt or close them, and carrier no longer follows them. An agent at work is **not stopped**: it goes on without anybody
 watching until it is done, waits for an answer, or acp-web-proxy ends it after its idle time, and its grants stay
 valid until they expire. To end it, interrupt the turn and close the session before you switch the setting off, or
 stop the agent on its machine. Sessions, messages and directories are kept. Once the setting is on again, a turn

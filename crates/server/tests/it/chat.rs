@@ -12,6 +12,7 @@ use carrier_core::ports::{
 use carrier_core::{json, Error, Object, Result, Value};
 use carrier_server::app::{Base, Extensions, Foundation, Plugin};
 use carrier_server::plugins::chat::ChatPlugin;
+use carrier_server::plugins::chat_sessions::ChatSessionsPlugin;
 use carrier_server::plugins::management::Toolbox;
 use carrier_server::plugins::Links;
 use carrier_store::Store;
@@ -48,7 +49,7 @@ impl Default for Script {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum End {
+pub enum End {
     Whole,
     Broken,
     /// Never: nothing comes after the pieces.
@@ -68,6 +69,20 @@ impl Drop for OnDrop {
 impl Script {
     pub fn next(&self, answers: Vec<ChatMessage>) {
         self.answers.lock().unwrap().extend(answers);
+    }
+
+    /// How the next answer comes.
+    pub fn speaks(&self, pieces: Vec<&'static str>, end: End) {
+        *self.pieces.lock().unwrap() = Some((pieces, end));
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// How often the model was asked.
+    pub fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
     }
 
     pub fn last(&self) -> ChatRequest {
@@ -150,13 +165,19 @@ impl Plugin for Outside {
     }
 }
 
+pub const CHAT_ON: (&str, &str) = ("CHAT_ENABLED", "true");
+
 pub fn plugins(script: &Script) -> Vec<Box<dyn Plugin>> {
-    let chat = ChatPlugin::new(Arc::new(Toolbox::default()), Arc::new(Links::default()));
-    vec![Box::new(Outside(script.clone())), Box::new(chat)]
+    let (toolbox, links) = (Arc::new(Toolbox::default()), Arc::new(Links::default()));
+    vec![
+        Box::new(Outside(script.clone())),
+        Box::new(ChatSessionsPlugin::new(Arc::clone(&toolbox), Arc::clone(&links))),
+        Box::new(ChatPlugin::new(toolbox, links)),
+    ]
 }
 
 async fn api(script: &Script, store: &Store) -> Api {
-    let mut foundation = Foundation::memory(&[]).unwrap();
+    let mut foundation = Foundation::memory(&[CHAT_ON]).unwrap();
     foundation.workflows = store.repository();
     foundation.store = store.clone();
     Api::from(foundation, plugins(script)).await
@@ -337,7 +358,7 @@ async fn a_failure_ends_the_stream_and_the_conversation_goes_on() {
 #[tokio::test]
 async fn tools_run_with_the_permissions_of_the_caller() {
     let script = Script::default();
-    let guarded = Guarded::with(&[], plugins(&script)).await;
+    let guarded = Guarded::with(&[CHAT_ON], plugins(&script)).await;
     let (ann, bob) = (guarded.token("ann", "WRITER"), guarded.token("bob", "WRITER"));
     let mut secret = gate();
     secret["visibility"] = "private".into();

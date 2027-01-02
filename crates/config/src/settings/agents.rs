@@ -40,6 +40,13 @@ settings! {
 }
 
 settings! {
+    /// The chat of the product. Off: none of its routes does anything.
+    Chat {
+        enabled: bool = flag("CHAT_ENABLED", false),
+    }
+}
+
+settings! {
     /// Development chats with agents on connected machines.
     ChatSessions {
         /// A session is as good as a shell on the machine.

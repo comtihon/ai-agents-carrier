@@ -41,7 +41,7 @@ pub struct NewSession {
     pub title: String,
     pub goal: String,
     pub project: Option<String>,
-    pub agent: AgentChoice,
+    pub agent: Option<AgentChoice>,
 }
 
 /// What a client needs to show a session and to follow it from there.
@@ -100,6 +100,7 @@ impl Chat {
             agent: new.agent,
             state: SessionState::Idle,
             open_entries: Vec::new(),
+            drafts: Vec::new(),
             last_seen: Default::default(),
             created_at,
             updated_at: created_at,
@@ -109,6 +110,7 @@ impl Chat {
             session,
             owner: new.owner,
             last_page: 1,
+            has_messages: false,
             connection: None,
             work: Work::default(),
             has_work: false,
@@ -498,7 +500,7 @@ impl Chat {
                 SessionState::NeedsYou if stored.session.open_entries.is_empty() => SessionState::Working,
                 state => state,
             };
-            stored.has_work = stored.work.turn.is_some() || stored.wants_turn() || stored.work.must_end;
+            stored.has_work = stored.needs_follower();
             visible = stored.session != before;
             if visible {
                 stored.session.rev = before.rev + 1;

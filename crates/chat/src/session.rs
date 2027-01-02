@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use carrier_core::model::Document;
+use carrier_core::model::{Document, Visibility};
 use carrier_core::Value;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,9 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub project: Option<String>,
-    pub agent: AgentChoice,
+    /// `None`: the assistant of the deployment answers.
+    #[serde(default)]
+    pub agent: Option<AgentChoice>,
     pub state: SessionState,
     /// By user id.
     #[serde(default)]
@@ -48,6 +50,9 @@ pub struct Session {
     /// Permissions and questions that wait for an answer of the user.
     #[serde(default)]
     pub open_entries: Vec<String>,
+    /// Workflows that were drafted here, by id, the latest last.
+    #[serde(default)]
+    pub drafts: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub rev: u64,
@@ -58,6 +63,14 @@ pub struct Session {
 pub struct SessionView {
     #[serde(flatten)]
     pub session: Session,
+    /// It has no `agent`.
+    #[serde(default)]
+    pub assistant: bool,
+    #[serde(default = "private")]
+    pub visibility: Visibility,
+    /// Runs that were started for it. None yet.
+    #[serde(default)]
+    pub work: Vec<Value>,
     pub goal: String,
     pub plan_summary: PlanSummary,
 }
@@ -66,7 +79,30 @@ impl SessionView {
     pub fn new(mut session: Session, plan: &Plan) -> Self {
         // The view also changes with the plan, and must then look newer.
         session.rev += plan.rev;
-        Self { session, goal: plan.goal.clone(), plan_summary: plan.summary() }
+        Self {
+            assistant: session.agent.is_none(),
+            session,
+            visibility: private(),
+            work: Vec::new(),
+            goal: plan.goal.clone(),
+            plan_summary: plan.summary(),
+        }
+    }
+}
+
+/// Until sessions can be shared.
+fn private() -> Visibility {
+    Visibility::Private
+}
+
+const TITLE_CHARS: usize = 80;
+
+/// The beginning of a message, as the title of its session.
+pub(crate) fn title_of(message: &str) -> String {
+    let line = message.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    match line.char_indices().nth(TITLE_CHARS) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line.to_owned(),
     }
 }
 
@@ -100,6 +136,10 @@ pub struct StoredSession {
     pub(crate) connection: Option<Connection>,
     #[serde(default)]
     pub(crate) work: Work,
+    /// Somebody wrote something in it. Only set since there are sessions with
+    /// the assistant, and only asked of those.
+    #[serde(default)]
+    pub(crate) has_messages: bool,
     /// Somebody has to follow it. A field of its own to be searched by.
     #[serde(default)]
     pub(crate) has_work: bool,
@@ -111,6 +151,23 @@ impl StoredSession {
     pub(crate) fn wants_turn(&self) -> bool {
         let is_ready = matches!(self.session.state, SessionState::Idle | SessionState::Working);
         self.work.turn.is_none() && !self.work.queue.is_empty() && is_ready
+    }
+
+    /// The turn goes on only when the person does something, and so does the
+    /// session: nobody has to follow it meanwhile, which may be forever. Not so
+    /// with a permission: that holds up an agent at work.
+    pub(crate) fn waits_for_person(&self) -> bool {
+        let is_open = |ask: &Ask| ask.is_question && self.session.open_entries.contains(&ask.entry);
+        self.work.turn.as_ref().is_some_and(|turn| turn.is_sent && turn.interrupted.is_none())
+            && !self.work.asks.is_empty()
+            && self.work.asks.iter().all(is_open)
+            && self.work.queue.is_empty()
+            && !self.is_closed()
+    }
+
+    pub(crate) fn needs_follower(&self) -> bool {
+        let is_at_work = self.work.turn.is_some() && !self.waits_for_person();
+        is_at_work || self.wants_turn() || self.work.must_end
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -194,6 +251,9 @@ pub(crate) struct Ask {
     pub entry: String,
     /// How the backend names the question to the agent.
     pub request: Value,
+    /// Not a permission.
+    #[serde(default)]
+    pub is_question: bool,
 }
 
 impl Document for StoredSession {
