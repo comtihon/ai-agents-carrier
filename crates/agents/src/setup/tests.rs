@@ -283,8 +283,17 @@ async fn a_grant_goes_to_carriers_proxy_and_never_to_the_provider() {
 
 /// The setup of an agent that can work on repositories, or why there is none.
 async fn build_git(fields: Value, ctx: &SetupContext, grants: &Granting, git: &dyn GitServers) -> Result<AgentSetup> {
-    let registry = registry();
-    let from = Sources { registry: &registry, secrets: &SECRETS, grants, github: &GitHub, git, memory: &Memory };
+    build_git_with(&registry(), fields, ctx, grants, git).await
+}
+
+async fn build_git_with(
+    registry: &Registry,
+    fields: Value,
+    ctx: &SetupContext,
+    grants: &Granting,
+    git: &dyn GitServers,
+) -> Result<AgentSetup> {
+    let from = Sources { registry, secrets: &SECRETS, grants, github: &GitHub, git, memory: &Memory };
     AgentSetup::build(&agent(fields), ctx, &OutputPolicy::default(), from).await
 }
 
@@ -330,18 +339,14 @@ async fn without_its_git_server_an_agent_does_not_start() {
     refused(build_git(fields(), &none, &Granting::default(), &GitHub).await, "MCP_BROKER_ENABLED=true");
     let denied = SetupContext { mcp_access: vec![denied], ..SetupContext::default() };
     refused(build_git(fields(), &denied, &brokered(), &GitHub).await, "denied for this use");
-    let registry = Registry::default();
-    let grants = brokered();
-    let from = Sources {
-        registry: &registry,
-        secrets: &SECRETS,
-        grants: &grants,
-        github: &GitHub,
-        git: &GitHub,
-        memory: &Memory,
-    };
-    let undeclared = AgentSetup::build(&agent(fields()), &none, &OutputPolicy::default(), from).await;
+    let undeclared = Registry::default();
+    let undeclared = build_git_with(&undeclared, fields(), &none, &brokered(), &GitHub).await;
     refused(undeclared, "not declared in MCP_INTEGRATIONS");
+    // Through the broker too, but its credential reaches whatever it reaches.
+    let server = json!([{"name": "github", "url": "http://gh/mcp", "api_key_env": "GH_TOKEN", "broker": "proxy"}]);
+    let other_sign_in = Registry { mcp: serde_json::from_value(server).unwrap(), ..registry() };
+    let other_sign_in = build_git_with(&other_sign_in, fields(), &none, &brokered(), &GitHub).await;
+    refused(other_sign_in, "`auth: github_app`");
 
     // The grant is minted once it is known who gets the work.
     let setup = build_git(fields(), &none, &brokered(), &GitHub).await.unwrap();

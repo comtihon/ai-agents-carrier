@@ -5,7 +5,7 @@
 
 use std::iter::once;
 
-use carrier_core::integrations::McpIntegration;
+use carrier_core::integrations::{McpAuth, McpIntegration};
 use carrier_core::model::AgentDefinition;
 use carrier_core::{Error, Result};
 
@@ -33,8 +33,16 @@ impl AgentSetup {
                 "the MCP server '{name}' is not declared in MCP_INTEGRATIONS, or switched off"
             )));
         };
+        // The repositories and permissions of a grant narrow nothing but the
+        // tokens of the App.
+        if server.auth != McpAuth::GithubApp {
+            return Err(cannot(format!(
+                "the MCP server '{name}' does not sign in as the GitHub App, so nothing would keep the agent to the \
+                 repositories it may use; give it `auth: github_app` in MCP_INTEGRATIONS (see docs/github.md)"
+            )));
+        }
         // Only the broker holds an agent to its access.
-        if !server.brokered() || !from.grants.broker_active() {
+        if !from.grants.broker_active() {
             return Err(cannot(format!(
                 "the MCP server '{name}' has to be reached through the credential broker (MCP_BROKER_ENABLED=true)"
             )));

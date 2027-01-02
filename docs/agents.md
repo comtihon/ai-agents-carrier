@@ -90,7 +90,8 @@ agents cannot be deleted.
 [tools and permissions](github.md#agent-access-levels) the agents shipped before had. A step's
 `mcp_access` narrows them, and an add-on for the same server does not widen them. Without a
 configured App, without that server in `MCP_INTEGRATIONS`, without `MCP_BROKER_ENABLED=true`, or when
-the step denies the server, the agent does not start, and the step says what is missing.
+the step denies the server, the agent does not start, and the step says what is missing. The same goes
+for a server `github` without `auth: github_app`: the repositories a step allows limit only the App.
 
 Without a runtime of its own such an agent runs on the workflow owner's runtime in a dynamic step,
 like the default agent.
