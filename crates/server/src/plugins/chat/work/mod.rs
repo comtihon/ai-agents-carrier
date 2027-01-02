@@ -249,7 +249,8 @@ impl Work {
             "run_id": run_id,
             "title": title,
             "status": "running",
-            "next": "Tell the user in one sentence that it began, and end your answer. You are told when it is over.",
+            "next": "You just started this, and it is listed above from now on. Tell the user in one sentence that it \
+                     began, and end your answer. You are told when it is over.",
         })
         .to_string())
     }

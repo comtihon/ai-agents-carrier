@@ -60,7 +60,8 @@ with credentials of its own can do what those allow.
   The assistant can pass on an answer to the question it was shown, and that the user refuses something. It cannot
   approve: that takes the user, signed in, in the chat or on the page of the run. A link in a message does not do it.
 - **The result** is told by the assistant as soon as it is free, once, also when Carrier restarts in between. While it
-  tells it, it can only look at runs: what agents wrote can start nothing.
+  tells it, it can only look at runs: what agents wrote can start nothing. When the work ended and no agent did
+  anything for it, that is what it says, whatever the planner claims.
 - **Running work** can be asked about and stopped (`stop_work`), and the assistant can pass on an answer (`answer_work`). It
   cannot be changed otherwise. More on finished work is a new run, which is given the earlier result. Only the user can
   start a run again, on its page: the assistant's `retry_run` and `restart_from_step` refuse work, as `approve_run` and

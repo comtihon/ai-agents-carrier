@@ -49,6 +49,15 @@ impl Dag<'_> {
         if decision.has(ActionKind::NeedsHuman) && decision.actions.len() > 1 {
             problems.push("needs_human: must be the only action in a decision".into());
         }
+        for begins in [ActionKind::AddJobs, ActionKind::Rewind] {
+            if decision.has(ActionKind::Finish) && decision.has(begins) {
+                let name = begins.name();
+                problems.push(format!(
+                    "finish: ends everything at once, so what {name} begins would never run; \
+                     leave finish out, you are asked again when the jobs are done"
+                ));
+            }
+        }
         let ends = [ActionKind::Finish, ActionKind::Fail, ActionKind::NeedsHuman];
         if !ends.into_iter().any(|kind| decision.has(kind)) {
             problems.extend(self.unsettled(decision, situations));

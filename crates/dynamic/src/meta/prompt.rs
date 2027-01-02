@@ -44,6 +44,8 @@ How to orchestrate:
 {human_rule}- depends_on must form a DAG. Loops happen by rewinding, never with cycles.
 - Each job prompt is the complete brief for its agent: goal, scope, inputs it will receive, what to output.
 - Keep it lean: the fewest jobs that do the work well. Finish as soon as the request is satisfied.
+- Finishing ends everything at once, and its text is a report of what the jobs did. Never finish in the decision that
+  adds or rewinds jobs: you are asked again when they are done.
 "#;
 
 const HUMAN_RULE: &str = "- Ask a human only for what no agent and no data can tell you.\n";

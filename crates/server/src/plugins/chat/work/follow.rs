@@ -208,10 +208,19 @@ fn words(output: &Object) -> Option<String> {
     said.map(|text| text.trim().to_owned()).find(|text| !text.is_empty())
 }
 
+/// The planner says what came of the work, and could say so without having had
+/// anything done.
+const DID_NOTHING: &str = "no agent did anything for it";
+
+fn did_nothing(outcome: Option<RunOutcome>, record: &DynamicRecord) -> bool {
+    outcome == Some(RunOutcome::Succeeded) && record.jobs.iter().all(|job| job.status != JobStatus::Finished)
+}
+
 /// What came of the run in its own words, or its error.
 fn why(run: &Run, record: &DynamicRecord) -> Option<String> {
     let error = || run.state.get("error").map(python_str);
     let text = match run.outcome() {
+        Some(RunOutcome::Succeeded) if did_nothing(run.outcome(), record) => Some(DID_NOTHING.into()),
         Some(RunOutcome::Succeeded) => record.summary.clone(),
         _ => record.error.clone().or_else(error).or_else(|| record.summary.clone()),
     };
@@ -232,6 +241,9 @@ fn told(known: &SessionRun, outcome: RunOutcome, run: &Run, record: &DynamicReco
     let because = why.map(|why| format!(": {why}")).unwrap_or_else(|| ".".into());
     let title = json!(known.title);
     match outcome {
+        RunOutcome::Succeeded if did_nothing(Some(outcome), record) => {
+            (NoticeLevel::Warning, format!("The work {title} ended, but {DID_NOTHING}."))
+        }
         RunOutcome::Succeeded => (NoticeLevel::Info, format!("The work {title} is done.")),
         _ if known.is_stopped => (NoticeLevel::Info, format!("The work {title} was stopped.")),
         RunOutcome::Cancelled => (NoticeLevel::Warning, format!("The work {title} was cancelled{because}")),

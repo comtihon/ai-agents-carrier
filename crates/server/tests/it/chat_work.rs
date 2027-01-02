@@ -384,3 +384,23 @@ async fn who_may_start_no_runs_is_offered_no_work() {
     assert!(runs.contains("start_work") && runs.contains("run_workflow"), "{runs}");
     process.stop().await;
 }
+
+#[tokio::test]
+async fn work_that_nobody_did_is_not_told_as_done() {
+    let crew = Crew::default();
+    let world = World { crew: Some(crew.clone()), ..World::quick() };
+    let process = world.start().await;
+    let session = process.session("ann").await;
+    crew.plans([finish()]);
+    let start = json!({ "title": "The page", "request": "Build it" });
+    world.script.next(vec![calls("", &[("start_work", start)]), text("Started."), text("Nobody did it.")]);
+    process.send("ann", &session, "m1", "build the page").await;
+    let end = "agent Nobody did it.";
+    until("the end", async || process.told("ann", &session).await.iter().any(|told| told == end)).await;
+    let told = process.told("ann", &session).await;
+    let notice = "notice The work \"The page\" ended, but no agent did anything for it.";
+    assert!(told.iter().any(|told| told == notice), "{told:?}");
+    let asked = world.script.last().messages.last().unwrap().content.clone();
+    assert!(asked.contains("no agent did anything for it") && !asked.contains("The page is there"), "{asked}");
+    process.stop().await;
+}

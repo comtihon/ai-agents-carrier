@@ -424,6 +424,20 @@ async fn a_loop_back_after_a_person_was_needed_is_new_work() {
 }
 
 #[tokio::test]
+async fn nothing_is_finished_by_the_decision_that_begins_it() {
+    let world = World::new().await;
+    world.model.will(json!([add(&[code("a", &[])]), finish()]));
+    world.model.will(add(&[code("a", &[])]));
+    world.model.will(json!([act("rewind", "a", "once more"), finish()]));
+    world.model.will(finish());
+    let run = world.run(json!({})).await;
+    completed(&run);
+    assert_eq!((world.workers.ran("a"), world.model.asked()), (1, 4));
+    assert!(world.model.prompt(1).contains("what add_jobs begins would never run"), "{}", world.model.prompt(1));
+    assert!(world.model.prompt(3).contains("what rewind begins would never run"), "{}", world.model.prompt(3));
+}
+
+#[tokio::test]
 async fn a_malformed_change_of_a_job_is_sent_back_to_the_model() {
     let update = |changes: Value| with(act("update_job", "b", ""), json!({ "changes": changes }));
     for changes in [json!({"status": "finished"}), json!({"depends_on": 5}), json!({"depends_on": ["ghost"]})] {
