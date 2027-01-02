@@ -391,11 +391,20 @@ async fn who_may_start_no_runs_is_offered_no_work() {
 #[tokio::test]
 async fn work_that_is_not_done_is_not_told_as_done() {
     let stuck = json!({ "step_status": "needs_human", "summary": "give me access to owner/shop" });
-    let failed = json!({ "step_status": "failed", "summary": "it does not build" });
+    let failed = json!({ "step_status": "failed", "step_error": "it does not build" });
+    let outside = json!({ "summary": "v", "outside_change": "the base branch is broken" });
+    let edit = json!({ "path": "ci/build.yml", "find": "a", "replace": "b" });
+    let proposed = json!({ "summary": "v", "proposed_change": { "reason": "it needs a new image", "edits": [edit] } });
     for (answer, plans, missing) in [
         (None, vec![finish()], "no agent did anything for it"),
+        (Some(outside), vec![one_job()], "it could not go on: the base branch is broken"),
+        (
+            Some(proposed),
+            vec![one_job()],
+            "it could not go on: The work needs changes in files the agents may not push",
+        ),
         (Some(stuck), vec![one_job()], "it could not go on: job code: the agent needs a person: give me access"),
-        (Some(failed), vec![one_job(), finish()], "no job was finished: The page is there"),
+        (Some(failed), vec![one_job(), finish()], "no job was finished: the agent reported failure: it does not build"),
     ] {
         let (world, crew) = world();
         *crew.answer.lock().unwrap() = answer;
@@ -408,7 +417,7 @@ async fn work_that_is_not_done_is_not_told_as_done() {
         let notice = format!("notice The work \"Login page\" ended, but {missing}");
         assert!(told.iter().any(|told| told.starts_with(&notice)), "{told:?}");
         let asked = world.script.last().messages.last().unwrap().content.clone();
-        assert!(asked.contains(missing), "{asked}");
+        assert!(asked.contains(missing) && !asked.contains("The page is there"), "{asked}");
         process.stop().await;
     }
 }

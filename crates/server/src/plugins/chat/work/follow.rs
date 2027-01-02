@@ -211,9 +211,9 @@ fn words(output: &Object) -> Option<String> {
 /// What is missing in work whose run succeeded. The planner says what came of
 /// it, and could say so without having had anything done.
 fn shortfall(record: &DynamicRecord) -> Option<String> {
-    if record.needs_human {
-        let question = record.needs_human_question.as_deref().unwrap_or_default();
-        return Some(format!("it could not go on: {question}"));
+    if record.is_stuck() {
+        let why = record.obstacle().map_or_else(|| " without a person".into(), |why| format!(": {why}"));
+        return Some(format!("it could not go on{why}"));
     }
     let mut attempts = record.jobs.iter().flat_map(|job| &job.attempts).peekable();
     if attempts.peek().is_none() {
@@ -221,8 +221,9 @@ fn shortfall(record: &DynamicRecord) -> Option<String> {
     }
     let is_nothing_finished = attempts.all(|attempt| attempt.status != AttemptStatus::Finished);
     is_nothing_finished.then(|| {
-        let summary = record.summary.as_deref().filter(|text| !text.trim().is_empty());
-        format!("no job was finished{}", summary.map(|text| format!(": {text}")).unwrap_or_default())
+        let errors = record.jobs.iter().rev().filter_map(|job| job.last()?.error.as_deref());
+        let error = errors.map(str::trim).find(|text| !text.is_empty());
+        format!("no job was finished{}", error.map(|text| format!(": {text}")).unwrap_or_default())
     })
 }
 

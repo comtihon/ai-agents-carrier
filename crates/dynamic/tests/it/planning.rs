@@ -429,12 +429,16 @@ async fn nothing_is_finished_by_the_decision_that_begins_it() {
     world.model.will(json!([add(&[code("a", &[])]), finish()]));
     world.model.will(add(&[code("a", &[])]));
     world.model.will(json!([act("rewind", "a", "once more"), finish()]));
+    world.model.will(json!([with(act("update_job", "a", ""), json!({"changes": {"prompt": "better"}})), finish()]));
     world.model.will(finish());
     let run = world.run(json!({})).await;
     completed(&run);
-    assert_eq!((world.workers.ran("a"), world.model.asked()), (1, 4));
-    assert!(world.model.prompt(1).contains("what add_jobs begins would never run"), "{}", world.model.prompt(1));
-    assert!(world.model.prompt(3).contains("what rewind begins would never run"), "{}", world.model.prompt(3));
+    assert_eq!((world.workers.ran("a"), world.model.asked()), (1, 5));
+    assert_eq!(result(&run)["jobs"]["a"]["output"]["summary"], "a done");
+    for (next, name) in [(1, "add_jobs"), (3, "rewind"), (4, "update_job")] {
+        let prompt = world.model.prompt(next);
+        assert!(prompt.contains(&format!("nothing would come of {name}")), "{prompt}");
+    }
 }
 
 #[tokio::test]

@@ -73,25 +73,38 @@ impl Dag<'_> {
 /// Whether routes may treat the work as good: the step completed, and the
 /// validators passed what was pushed last, not something before it.
 fn approved(record: &DynamicRecord) -> bool {
-    let completed = record.status == DynamicStatus::Completed && !record.needs_human;
+    let completed = record.status == DynamicStatus::Completed && !record.is_stuck();
     let current = match (commits::head(record), commits::validated(record)) {
         (None, _) => true,
         (Some(head), Some(validated)) => commits::same(&head, &validated),
         (Some(_), None) => false,
     };
-    completed && record.blocked_by_repository.is_none() && record.proposed_change.is_none() && current
+    completed && current
+}
+
+impl DynamicRecord {
+    /// Whether the step ended because its agents cannot go on, although it
+    /// succeeded.
+    pub fn is_stuck(&self) -> bool {
+        self.needs_human || self.proposed_change.is_some() || self.blocked_by_repository.is_some()
+    }
+
+    /// What keeps them from it, if they said that.
+    pub fn obstacle(&self) -> Option<String> {
+        let question = match &self.proposed_change {
+            Some(change) => Some(proposal::question(change)),
+            None => self.needs_human_question.clone().filter(|_| self.needs_human),
+        };
+        let known = [question, self.blocked_by_repository.clone()];
+        known.into_iter().flatten().find(|text| !says_nothing(text))
+    }
 }
 
 /// What a person has to know when the workflow cannot go on after this step.
 /// Never empty: also when nobody asked anything. It ends up in public comments,
 /// so an error is only mentioned: it can have anything in it.
 fn explanation(record: &DynamicRecord) -> String {
-    let question = match &record.proposed_change {
-        Some(change) => Some(proposal::question(change)),
-        None => record.needs_human_question.clone().filter(|_| record.needs_human),
-    };
-    let known = [question, record.blocked_by_repository.clone()];
-    if let Some(known) = known.into_iter().flatten().find(|text| !says_nothing(text)) {
+    if let Some(known) = record.obstacle() {
         return known;
     }
     let worked =

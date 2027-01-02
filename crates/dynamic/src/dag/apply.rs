@@ -49,12 +49,14 @@ impl Dag<'_> {
         if decision.has(ActionKind::NeedsHuman) && decision.actions.len() > 1 {
             problems.push("needs_human: must be the only action in a decision".into());
         }
-        for begins in [ActionKind::AddJobs, ActionKind::Rewind] {
-            if decision.has(ActionKind::Finish) && decision.has(begins) {
-                let name = begins.name();
+        if decision.has(ActionKind::Finish) {
+            // Whatever makes an agent work would be undone at once.
+            let fits = |kind: ActionKind| matches!(kind, ActionKind::Finish | ActionKind::Remove);
+            for action in decision.actions.iter().filter(|action| !fits(action.kind)) {
                 problems.push(format!(
-                    "finish: ends everything at once, so what {name} begins would never run; \
-                     leave finish out, you are asked again when the jobs are done"
+                    "finish: ends everything at once, so nothing would come of {}; leave finish out, you are asked \
+                     again when the jobs are done",
+                    action.kind.name()
                 ));
             }
         }
